@@ -2187,7 +2187,9 @@ async fn check_apply_preflight(
 /// A plan that does not record the checkout's provenance counts as unknown
 /// and must be analyzed again, exactly like a plan without the analyzed PR
 /// head. The task branch and its uncommitted state are checked separately so
-/// the two refusals say which part moved.
+/// the two refusals say which part moved. The checkout's `HEAD` must also be
+/// that branch: another branch, or a detached `HEAD`, can hold the same tip
+/// and content, but no fix made there could be committed to the task branch.
 async fn check_plan_matches_worktree(
     plan: &PrReviewPlan,
     working_dir: &str,
@@ -2241,7 +2243,22 @@ async fn check_plan_matches_worktree(
                 .to_string(),
         ),
         Some(_) => Ok(()),
+    }?;
+    // `HEAD` itself, not the branch's tip: a detached checkout answers "HEAD".
+    let head = run_query(
+        "git",
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+        working_dir,
+    )
+    .await?;
+    if head.trim() != format!("refs/heads/{branch}") {
+        return Err(format!(
+            "The task's checkout is not on the task's branch '{branch}', so a fix made there \
+             could not be committed to it. Switch the checkout back to that branch, then apply \
+             again. Nothing was changed."
+        ));
     }
+    Ok(())
 }
 
 /// The checkout facts one analysis binds: the task branch's tip and the
@@ -3676,6 +3693,30 @@ async fn settle_delivery(
     settled
 }
 
+/// [`settle_delivery`] asked again for one item, immediately before its reply
+/// is posted. The check made when a Sync starts is stale by then: GitHub is
+/// read, and earlier replies are posted, in between, and the branch may have
+/// moved. The error is the line Sync reports for the unposted reply.
+async fn confirm_still_delivered(
+    working_dir: &str,
+    task: &Task,
+    plan: &mut PrReviewPlan,
+    idx: usize,
+    label: &str,
+) -> Result<(), String> {
+    let settled = settle_delivery(working_dir, task, plan).await;
+    if settled.indices.contains(&idx) {
+        return Ok(());
+    }
+    let why = settled.unavailable.unwrap_or_else(|| {
+        "the pull request's branch no longer holds this fix".to_string()
+    });
+    Err(format!(
+        "comment {label}: the fix could not be confirmed on the pull request's branch just \
+         before posting, so nothing was posted: {why}"
+    ))
+}
+
 /// The approved Fix items a delivery check may settle: made (`fix_done`) and
 /// approved. Shared by [`settle_delivery`] and the settling of a verified
 /// publication, so both ask the same question of the same items.
@@ -3775,7 +3816,8 @@ pub struct SyncPrRepliesResult {
     pub errors: Vec<String>,
     /// Number of approved Fix items still missing a fix on disk
     /// (`fix_done=false`), or whose fix is on disk but not yet committed and
-    /// pushed (`fix_uncommitted=true`). These are NOT replied to — a reply
+    /// pushed (`fix_uncommitted=true`), including one that could no longer be
+    /// confirmed just before its POST. These are NOT replied to — a reply
     /// claiming a fix that has not reached the pull request would be false
     /// (see #79) — the user must run Apply for them. Carried back so the UI
     /// can warn instead of silently dropping.
@@ -3789,6 +3831,11 @@ pub struct SyncPrRepliesResult {
     #[serde(default)]
     pub held_uncertain: u32,
 }
+
+/// Why Sync adopts, and for an unposted reply posts, nothing when `gh` does
+/// not say which account it posts as.
+const UNKNOWN_REPLY_ACCOUNT: &str = "the GitHub account that posts replies could not be \
+     determined, so an existing reply could not be verified";
 
 /// A reply the person approved for publication, as they saw its text. Sync
 /// posts it only while the plan still produces exactly `body` for the comment.
@@ -3895,8 +3942,9 @@ pub async fn sync_pr_review_replies_inner(
 
 /// Posts a reply only for an item the person approved in `approved`,
 /// and only with the exact text they were shown: a mismatch refuses the whole
-/// call before any GitHub write. Returns the updated plan with `reply_posted`
-/// flipped on whatever succeeded.
+/// call before any GitHub write. The pull request's branch is read back again
+/// before each POST, and a fix it no longer holds gets no reply. Returns the
+/// updated plan with `reply_posted` flipped on whatever succeeded.
 ///
 /// `persist` stores a snapshot of the plan and of the Task's reply records,
 /// together. A PR-level reply is recorded as uncertain before its POST, so a
@@ -4054,19 +4102,25 @@ where
                     continue;
                 };
                 // Discovery only adopts a reply written by this account.
-                let own = match authenticated_login.as_deref() {
-                    // Fail closed: with no verified account, no reply is ours.
-                    None => Ok(Vec::new()),
-                    Some(expected) => {
-                        discover_own_replies(&repo, &number, original_id, expected).await
-                    }
+                // Fail closed: with no verified account, no reply is ours.
+                let Some(expected) = authenticated_login.as_deref() else {
+                    unmatched += 1;
+                    errors.push(format!("comment {label} (discover): {UNKNOWN_REPLY_ACCOUNT}"));
+                    continue;
                 };
+                let own = discover_own_replies(&repo, &number, original_id, expected).await;
                 match own.map(|own| latest_own_reply(&own)) {
                     Ok(Some(found_id)) => {
                         updated_plan.items[orig_idx].reply_comment_id = Some(found_id);
                         discovered += 1;
                     }
-                    Ok(None) => unmatched += 1,
+                    Ok(None) => {
+                        unmatched += 1;
+                        errors.push(format!(
+                            "comment {label} (discover): no reply by the posting account was \
+                             found on its thread, so none was adopted. Check the pull request."
+                        ));
+                    }
                     Err(e) => errors.push(format!("comment {} (discover): {}", label, e)),
                 }
             }
@@ -4101,9 +4155,7 @@ where
                     // also refuses to post blind, which could duplicate a
                     // reply whose response was lost.
                     let own = match authenticated_login.as_deref() {
-                        None => Err("the GitHub account that posts replies could not be \
-                                     determined, so an existing reply could not be verified"
-                            .to_string()),
+                        None => Err(UNKNOWN_REPLY_ACCOUNT.to_string()),
                         Some(expected) => {
                             discover_own_replies(&repo, &number, original_id, expected).await
                         }
@@ -4147,6 +4199,19 @@ where
                             continue;
                         }
                     }
+                    if let Err(e) = confirm_still_delivered(
+                        &working_dir,
+                        &task,
+                        &mut updated_plan,
+                        orig_idx,
+                        &label,
+                    )
+                    .await
+                    {
+                        fix_pending += 1;
+                        errors.push(e);
+                        continue;
+                    }
                     post_inline_reply_only(&repo, &number, original_id, &body).await
                 }
                 // A PR-level comment has no thread, so it names the comment it
@@ -4178,6 +4243,21 @@ where
                         ));
                         continue;
                     };
+                    // Before the record below: a reply that is not sent must
+                    // not be held as possibly posted.
+                    if let Err(e) = confirm_still_delivered(
+                        &working_dir,
+                        &task,
+                        &mut updated_plan,
+                        orig_idx,
+                        &label,
+                    )
+                    .await
+                    {
+                        fix_pending += 1;
+                        errors.push(e);
+                        continue;
+                    }
                     // Recorded as uncertain before the POST: if the process
                     // dies after the POST, the saved record still holds the
                     // reply. If the record cannot be saved, nothing is posted.
@@ -28686,6 +28766,126 @@ mod tests {
                     "{:?}",
                     plan.items[0]
                 );
+                assert_eq!(synced.errors.len(), 1, "{synced:?}");
+                assert!(
+                    synced.errors[0].starts_with("comment 1")
+                        && synced.errors[0].contains("could not be determined"),
+                    "{synced:?}"
+                );
+            }
+
+            /// A thread that holds only another person's reply adopts nothing,
+            /// and the unmatched item says why.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_sync_that_adopts_no_reply_names_the_unmatched_item() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                plan.items[0].reply_posted = true;
+                plan.items[0].reply_comment_id = None;
+                plan.items[0].pr_reply_text = None;
+                let log = tmp.path().join("gh.log");
+                sync_gh(
+                    &claude,
+                    &log,
+                    "exit 1",
+                    r#"[{"id":5,"in_reply_to_id":1,"user":{"login":"someone-else"},"body":"Done."}]"#,
+                );
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!((synced.discovered, synced.unmatched), (0, 1), "{synced:?}");
+                assert_eq!(synced.errors.len(), 1, "{synced:?}");
+                assert!(
+                    synced.errors[0].starts_with("comment 1")
+                        && synced.errors[0].contains("no reply by the posting account"),
+                    "{synced:?}"
+                );
+                assert_eq!(plan.items[0].reply_comment_id, None, "{:?}", plan.items[0]);
+                assert_eq!(call_count(&log, "-X POST"), 0);
+            }
+
+            /// Installs a `gh` for Sync that force-moves the pull request's
+            /// branch back before the fix when it is asked `trigger`: the remote
+            /// moves after Sync first read it and before it posts.
+            fn gh_that_drops_the_fix_on(
+                claude: &EditingClaude,
+                repo: &RepoFixture,
+                log: &Path,
+                trigger: &str,
+            ) {
+                let before_fix = git(&repo.remote, &["rev-parse", "refs/heads/task-branch~1"]);
+                let remote = &repo.remote;
+                let script = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in *{trigger:?}*) git --git-dir={remote:?} update-ref refs/heads/task-branch {before_fix} || exit 9 ;; esac\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login} ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    login = SYNC_FIXTURE_LOGIN,
+                );
+                write_executable(&claude.gh, &script);
+            }
+
+            /// The branch moves while Sync looks for an existing reply: the fix
+            /// is no longer on it, so the threaded reply is not posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_is_not_posted_when_the_remote_head_moves_during_sync() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                gh_that_drops_the_fix_on(&claude, &repo, &log, "--paginate");
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert!(
+                    synced.errors.iter().any(|e| e.contains("nothing was posted")),
+                    "{synced:?}"
+                );
+                assert!(
+                    !plan.items[0].reply_posted && plan.items[0].fix_uncommitted,
+                    "{:?}",
+                    plan.items[0]
+                );
+            }
+
+            /// The same for a PR-level reply, which must also leave no record:
+            /// nothing was sent, so nothing is held as possibly posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_pr_level_reply_is_not_posted_when_the_remote_head_moves_during_sync() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                plan.comments[0].kind = PrCommentKind::Conversation;
+                let log = tmp.path().join("gh.log");
+                gh_that_drops_the_fix_on(&claude, &repo, &log, "api user");
+                let approved = approve_all_owed(&plan);
+
+                let (synced, plan, records) = sync_pr_review_replies_persisting(
+                    task,
+                    worktree.to_str().unwrap().to_string(),
+                    plan,
+                    &approved,
+                    |_, _| async { Ok(()) },
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(call_count(&log, "pr comment"), 0, "{synced:?}");
+                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert!(!plan.items[0].reply_uncertain, "{:?}", plan.items[0]);
+                assert!(records.is_empty(), "{records:?}");
             }
 
             /// A uniquely identified non-inline comment gets one PR-level
@@ -36143,6 +36343,37 @@ mod review_plan_provenance {
             Some(FIXTURE_BRANCH),
         )
         .await
+    }
+
+    /// A checkout switched to another branch, or detached, keeps the Task
+    /// branch's tip and the same content. It is still not the analyzed
+    /// checkout: a fix made there could never be committed to the Task branch.
+    #[tokio::test]
+    async fn a_checkout_off_the_task_branch_is_refused_with_matching_tip_and_content() {
+        for switch in [&["switch", "-q", "-c", "other"][..], &["switch", "-q", "--detach"]] {
+            let (_task, mut sent) = analyzed_plan_with_items();
+            let dir = tempfile::tempdir().unwrap();
+            real_checkout(dir.path());
+            let (tip, fingerprint) = checkout_facts(dir.path()).await;
+            sent.analyzed_worktree_oid = Some(tip);
+            sent.analyzed_worktree_fingerprint = Some(fingerprint);
+            let path = dir.path().to_str().unwrap();
+            check_plan_matches_worktree(&sent, path, Some(FIXTURE_BRANCH))
+                .await
+                .expect("the analyzed checkout is accepted");
+            let status = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(switch)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {switch:?} failed");
+
+            let error = check_plan_matches_worktree(&sent, path, Some(FIXTURE_BRANCH))
+                .await
+                .expect_err("a checkout off the task branch is refused");
+
+            assert!(error.contains("is not on the task's branch"), "{error}");
+        }
     }
 
     #[test]

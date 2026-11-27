@@ -1225,7 +1225,12 @@ async fn sync_pr_review_replies_adopts_no_reply_written_by_a_different_account()
     assert_eq!(result.unmatched, 1, "the item's own reply stays unaccounted for");
     assert_eq!(result.replied, 0);
     assert_eq!(env.gh_invocations(), 0, "no POST and no PATCH reached GitHub");
-    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert!(
+        matches!(result.errors.as_slice(), [e] if e.starts_with("comment 301")
+            && e.contains("no reply by the posting account")),
+        "the unmatched item says why: {:?}",
+        result.errors
+    );
     assert_eq!(updated_plan.items[0].reply_comment_id, None, "adoption was refused, nothing recorded");
     assert!(updated_plan.items[0].pr_reply_text.is_none(), "no body claims a rewrite that never happened");
 }
