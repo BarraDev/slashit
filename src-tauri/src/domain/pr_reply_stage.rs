@@ -136,6 +136,53 @@ pub fn applicable_evidence<'a>(
     }
 }
 
+/// Why the test evidence recorded for a fix does or does not apply to it. Only
+/// `Recorded` lets a reply say the fix was tested; the others name what a person
+/// must fix, so the display does not treat every refusal as "no evidence".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceStatus {
+    /// No evidence is recorded for this fix.
+    Missing,
+    /// Valid, passing evidence for this fix's comment and current tree.
+    Recorded,
+    /// An execution was recorded and its exit status was not 0.
+    Failed,
+    /// The record is incomplete or contradictory: no command, no tree, or an
+    /// attestation without its person's login.
+    Malformed,
+    /// The evidence is for a tree the fix no longer produces, or the fix was
+    /// undone or is no longer made.
+    Stale,
+    /// The evidence names a different review comment than this item.
+    Mismatched,
+}
+
+/// The status of the evidence recorded for `item`, in the order a person would
+/// need to act on it. `Recorded` holds exactly when [`applicable_evidence`]
+/// returns `Recorded`.
+pub fn evidence_status(item: &PrReviewItem, evidence: Option<&FixTestEvidence>) -> EvidenceStatus {
+    let Some(evidence) = evidence else {
+        return EvidenceStatus::Missing;
+    };
+    if item.comment_id != Some(evidence.comment_id) {
+        return EvidenceStatus::Mismatched;
+    }
+    if evidence.source == TestEvidenceSource::Executed && evidence.exit_code.is_some_and(|c| c != 0)
+    {
+        return EvidenceStatus::Failed;
+    }
+    if !evidence.is_passing_and_well_formed() {
+        return EvidenceStatus::Malformed;
+    }
+    match item.fix_effect.as_ref() {
+        Some(effect) if item.fix_done && effect.after_tree == evidence.tested_tree => {
+            EvidenceStatus::Recorded
+        }
+        _ => EvidenceStatus::Stale,
+    }
+}
+
 /// Whether the Task's publication record says `commit` was published: pushed,
 /// and the remote branch read back when the record was written.
 fn publication_recorded(publication: Option<&PrPublication>, commit: &str) -> bool {
@@ -249,6 +296,51 @@ mod tests {
         );
         record.state = state;
         record
+    }
+
+    #[test]
+    fn evidence_status_names_why_evidence_does_not_apply() {
+        let item = fixed_item("tree-a");
+        assert_eq!(evidence_status(&item, None), EvidenceStatus::Missing);
+        assert_eq!(
+            evidence_status(&item, Some(&evidence(1, "tree-a"))),
+            EvidenceStatus::Recorded
+        );
+        assert_eq!(
+            evidence_status(&item, Some(&evidence(2, "tree-a"))),
+            EvidenceStatus::Mismatched
+        );
+        assert_eq!(
+            evidence_status(&item, Some(&evidence(1, "tree-b"))),
+            EvidenceStatus::Stale
+        );
+        let mut failed = evidence(1, "tree-a");
+        failed.source = TestEvidenceSource::Executed;
+        failed.exit_code = Some(1);
+        failed.attested_by = None;
+        assert_eq!(evidence_status(&item, Some(&failed)), EvidenceStatus::Failed);
+        let mut no_command = evidence(1, "tree-a");
+        no_command.command = String::new();
+        assert_eq!(
+            evidence_status(&item, Some(&no_command)),
+            EvidenceStatus::Malformed
+        );
+        let undone = PrReviewItem {
+            fix_done: false,
+            ..fixed_item("tree-a")
+        };
+        assert_eq!(
+            evidence_status(&undone, Some(&evidence(1, "tree-a"))),
+            EvidenceStatus::Stale
+        );
+        // `Recorded` holds exactly when the evidence applies.
+        assert_eq!(
+            evidence_status(&undone, Some(&evidence(1, "tree-a"))) == EvidenceStatus::Recorded,
+            matches!(
+                applicable_evidence(&undone, Some(&evidence(1, "tree-a"))),
+                TestedState::Recorded(_)
+            )
+        );
     }
 
     #[test]

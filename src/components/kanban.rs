@@ -1527,6 +1527,11 @@ fn PrReviewModal(
                     if result.held_uncertain > 0 { parts.push(format!("{} held: may already be on GitHub", result.held_uncertain)); }
                     if !result.errors.is_empty() { parts.push(format!("{} errors", result.errors.len())); }
                     let msg = if parts.is_empty() { "Nothing to sync".to_string() } else { parts.join(", ") };
+                    // Each approved fix's stage and evidence status, so a refusal names what is missing.
+                    let msg = match crate::services::pr_service::reply_stage_summary(&result.reply_stages) {
+                        Some(stages) => format!("{msg}. {stages}"),
+                        None => msg,
+                    };
                     let did_work = result.replied > 0;
                     if result.errors.is_empty() && did_work {
                         toast::success(msg);

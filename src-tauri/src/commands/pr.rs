@@ -5,7 +5,8 @@ use crate::commands::task::Tasks;
 use crate::config::Storage;
 use crate::domain::github_issue_link::{parse_issue_url, IssueAddress};
 use crate::domain::pr_reply_stage::{
-    derive_stage, reply_claim_allowed, FixTestEvidence, TestEvidenceSource,
+    applicable_evidence, derive_stage, evidence_status, reply_claim_allowed, EvidenceStatus,
+    FixTestEvidence, TestEvidenceSource, TestedState,
 };
 use crate::domain::pr_reply_history::{
     self as reply_history, PrReplyRecord, ReplyKey, GITHUB_HOST,
@@ -3946,6 +3947,8 @@ async fn delivered_against_remote(
 pub struct FixReplyStage {
     pub comment_id: Option<u64>,
     pub stage: crate::domain::pr_reply_stage::ReplyStage,
+    /// Why the recorded test evidence does or does not apply to this fix.
+    pub evidence: EvidenceStatus,
 }
 
 /// Result of `sync_pr_review_replies` — counts the three operations Sync can
@@ -4307,10 +4310,14 @@ where
             delivered.indices.contains(&orig_idx),
         ) {
             fix_pending += 1;
-            errors.push(format!(
-                "comment {label}: {reason}, so nothing was posted. Record the test evidence, \
-                 then Sync again."
-            ));
+            // Say what is missing: the evidence, or the remote branch that must hold the fix.
+            let next = match applicable_evidence(&item, item.fix_test_evidence.as_ref()) {
+                TestedState::NotRecorded => "Record passing test evidence for this fix, then Sync again.",
+                TestedState::Recorded(_) => {
+                    "Push the fix so the pull request's branch holds it, then Sync again."
+                }
+            };
+            errors.push(format!("comment {label}: {reason}, so nothing was posted. {next}"));
             continue;
         }
 
@@ -4384,6 +4391,33 @@ where
                         errors.push(e);
                         continue;
                     }
+                    // Recorded as uncertain before the POST, as a PR-level reply
+                    // is: a POST whose response is lost has still posted. The
+                    // next Sync looks on the thread before it posts again, and a
+                    // record that cannot be saved means no POST.
+                    let Some(key) = item
+                        .comment_id
+                        .and_then(|id| reply_record_key(&updated_plan, &key_repository, key_pull_request, id))
+                    else {
+                        errors.push(format!(
+                            "comment {label}: the plan does not identify the comment this reply \
+                             answers, so nothing was posted. Re-analyze the PR comments."
+                        ));
+                        continue;
+                    };
+                    if let Err(e) = persist_attempt_before_post(
+                        &mut updated_plan,
+                        orig_idx,
+                        &mut records,
+                        &key,
+                        &persist,
+                        "this reply",
+                    )
+                    .await
+                    {
+                        errors.push(format!("comment {label}: {e}"));
+                        continue;
+                    }
                     post_inline_reply_only(&repo, &number, original_id, &body).await
                 }
                 // A PR-level comment has no thread, so it names the comment it
@@ -4435,31 +4469,21 @@ where
                     // reply. If the record cannot be saved, nothing is posted.
                     // The comment was found uniquely above, so its kind is known.
                     let Some(key) = item.comment_id.and_then(|id| {
-                        pr_level_key(&updated_plan, &key_repository, key_pull_request, id)
+                        reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
                     }) else {
                         continue;
                     };
-                    let was_uncertain = updated_plan.items[orig_idx].reply_uncertain;
-                    let records_before = records.clone();
-                    updated_plan.items[orig_idx].reply_uncertain = true;
-                    reply_history::record_attempt(&mut records, &key);
-                    if let Err(e) = persist(updated_plan.clone(), records.clone()).await {
-                        // No POST happens, so neither the flag nor the record may
-                        // stay: either would hold a reply that was never sent,
-                        // and every later save would carry it. An earlier
-                        // uncertainty is kept.
-                        updated_plan.items[orig_idx].reply_uncertain = was_uncertain;
-                        records = records_before;
-                        let cleared = persist(updated_plan.clone(), records.clone()).await;
-                        errors.push(format!(
-                            "comment {label}: could not record this PR-level reply before \
-                             posting it, so nothing was posted: {e}{}",
-                            if cleared.is_ok() {
-                                ""
-                            } else {
-                                " The unsent record could not be cleared either, so the reply may be held until a person checks GitHub."
-                            }
-                        ));
+                    if let Err(e) = persist_attempt_before_post(
+                        &mut updated_plan,
+                        orig_idx,
+                        &mut records,
+                        &key,
+                        &persist,
+                        "this PR-level reply",
+                    )
+                    .await
+                    {
+                        errors.push(format!("comment {label}: {e}"));
                         continue;
                     }
                     post_pr_reply(&repo, &number, None, &outgoing).await
@@ -4474,12 +4498,9 @@ where
                         updated_plan.items[orig_idx].reply_comment_id = reply_id;
                     }
                     updated_plan.items[orig_idx].pr_reply_text = Some(body);
-                    if let (true, Some(key)) = (
-                        pr_level,
-                        item.comment_id.and_then(|id| {
-                            pr_level_key(&updated_plan, &key_repository, key_pull_request, id)
-                        }),
-                    ) {
+                    if let Some(key) = item.comment_id.and_then(|id| {
+                        reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
+                    }) {
                         reply_history::record_confirmed(&mut records, &key, reply_id);
                     }
                     // The outcome is saved now, not only at the end of Sync. If
@@ -4492,9 +4513,10 @@ where
                     }
                 }
                 Err(e) => {
-                    // A threaded reply is looked up before the next POST, so
-                    // only a PR-level failure, which cannot be looked up, is
-                    // recorded as possibly posted.
+                    // Both kinds were recorded as uncertain before the POST, and
+                    // stay so after a failure: the POST may have landed. A
+                    // threaded reply is looked up on its thread before the next
+                    // POST; a PR-level one is held until a person accepts the risk.
                     if pr_level {
                         updated_plan.items[orig_idx].reply_uncertain = true;
                     }
@@ -4522,6 +4544,7 @@ where
                 task.pr_publication.as_ref(),
                 delivered.indices.contains(&idx),
             ),
+            evidence: evidence_status(item, item.fix_test_evidence.as_ref()),
         })
         .collect();
 
@@ -4565,9 +4588,10 @@ fn pr_level_items(plan: &PrReviewPlan) -> Vec<(usize, u64, PrCommentKind)> {
         .collect()
 }
 
-/// The record key of the PR-level reply to `comment_id` on the pull request
-/// `repository` `pull_request`, when the plan names that comment uniquely.
-fn pr_level_key<'a>(
+/// The record key of the reply to `comment_id` on the pull request `repository`
+/// `pull_request`, when the plan names that comment uniquely. Covers a threaded
+/// reply as well as a PR-level one: both are recorded before their POST.
+fn reply_record_key<'a>(
     plan: &PrReviewPlan,
     repository: &'a str,
     pull_request: u64,
@@ -4581,6 +4605,42 @@ fn pr_level_key<'a>(
         comment_id,
         kind: comment.kind.clone(),
     })
+}
+
+/// Records the POST of `plan.items[idx]`'s reply as uncertain, durably, before
+/// the POST is issued. A record that cannot be saved means no POST, and neither
+/// the flag nor the record may stay behind for a reply that was never sent; an
+/// earlier uncertainty is kept. `what` names the reply in the error.
+async fn persist_attempt_before_post<Persist, Saved>(
+    plan: &mut PrReviewPlan,
+    idx: usize,
+    records: &mut Vec<PrReplyRecord>,
+    key: &ReplyKey<'_>,
+    persist: &Persist,
+    what: &str,
+) -> Result<(), String>
+where
+    Persist: Fn(PrReviewPlan, Vec<PrReplyRecord>) -> Saved,
+    Saved: std::future::Future<Output = Result<(), String>> + Send,
+{
+    let was_uncertain = plan.items[idx].reply_uncertain;
+    let records_before = records.clone();
+    plan.items[idx].reply_uncertain = true;
+    reply_history::record_attempt(records, key);
+    let Err(e) = persist(plan.clone(), records.clone()).await else {
+        return Ok(());
+    };
+    plan.items[idx].reply_uncertain = was_uncertain;
+    *records = records_before;
+    let cleared = persist(plan.clone(), records.clone()).await;
+    Err(format!(
+        "could not record {what} before posting it, so nothing was posted: {e}{}",
+        if cleared.is_ok() {
+            ""
+        } else {
+            " The unsent record could not be cleared either, so the reply may be held until a person checks GitHub."
+        }
+    ))
 }
 
 /// Settles a plan's PR-level reply flags from the Task's records: an uncertain
@@ -30738,6 +30798,250 @@ mod tests {
                 assert_eq!(after_restart.replied, 0, "{after_restart:?}");
                 assert_eq!(after_restart.held_uncertain, 1, "{after_restart:?}");
                 assert_eq!(call_count(&log, "pr comment"), 1, "{:?}", gh_writes(&log));
+            }
+
+            /// The Task's reply records as the file holds them: what a restart loads.
+            async fn stored_records_after_restart(
+                state: &crate::AppState,
+                task: &Task,
+            ) -> Vec<PrReplyRecord> {
+                state
+                    .storage
+                    .load_project_tasks(task.project_id)
+                    .expect("the Task board loads")
+                    .into_iter()
+                    .find(|t| t.id == task.id)
+                    .map(|t| t.pr_reply_records)
+                    .expect("the Task is stored")
+            }
+
+            /// A threaded reply's record is written before its POST, and the
+            /// confirmed outcome is saved with the record, through real storage.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_is_recorded_before_its_post_and_survives_restart() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                let (synced, _) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1);
+                let records = stored_records_after_restart(&state, &task).await;
+                let record = records
+                    .iter()
+                    .find(|r| r.comment_id == 1)
+                    .expect("a record for the threaded reply");
+                assert_eq!(record.kind, Some(PrCommentKind::Inline), "{record:?}");
+                assert_eq!(record.state, reply_history::PrReplyState::Confirmed, "{record:?}");
+                assert_eq!(record.reply_id, Some(777), "{record:?}");
+                let stored = stored_plan_after_restart(&state, &task).await;
+                assert!(
+                    stored.items[0].reply_posted && !stored.items[0].reply_uncertain,
+                    "{:?}",
+                    stored.items[0]
+                );
+            }
+
+            /// A threaded reply whose record cannot be saved before the POST is
+            /// not posted, and neither the flag nor a record stays behind.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_is_not_posted_when_its_record_cannot_be_saved() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                // The first write after this point is the pre-POST record.
+                let fault = slashit_durable_fs::fault::fail_after(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                    0,
+                );
+                let (synced, plan) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+                drop(fault);
+
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 0, "no POST without a saved record");
+                assert!(
+                    synced
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("could not record this reply before posting it")),
+                    "{synced:?}"
+                );
+                assert!(
+                    !plan.items[0].reply_uncertain && !plan.items[0].reply_posted,
+                    "{:?}",
+                    plan.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(records.iter().all(|r| r.comment_id != 1), "{records:?}");
+            }
+
+            /// A threaded POST that landed while its outcome could not be saved is
+            /// held as uncertain on disk. After a restart the next Sync finds the
+            /// reply on its thread and adopts it: no second POST.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_posted_before_a_lost_outcome_is_adopted_after_restart() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                // Save 1 (the record before the POST) lands; save 2 (the outcome) fails.
+                let fault = slashit_durable_fs::fault::fail_after(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                    1,
+                );
+                let (first, _) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+                drop(fault);
+                assert_eq!(call_count(&log, "-X POST"), 1, "{first:?}");
+                assert!(
+                    first.errors.iter().any(|e| e.contains("recording it failed")),
+                    "{first:?}"
+                );
+
+                // After the restart the file holds the flag and the uncertain record.
+                let stored = stored_plan_after_restart(&state, &task).await;
+                assert!(
+                    stored.items[0].reply_uncertain && !stored.items[0].reply_posted,
+                    "{:?}",
+                    stored.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records.iter().any(|r| r.comment_id == 1
+                        && r.state == reply_history::PrReplyState::Uncertain),
+                    "{records:?}"
+                );
+
+                // The thread now holds this account's reply, with the approved text.
+                sync_gh(
+                    &claude,
+                    &log,
+                    &worktree,
+                    "echo 999",
+                    r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
+                );
+                let approved = approve_without_duplicate_risk(&stored);
+                let (again, plan) = sync_persisting(&state, &task, &worktree, stored, &approved)
+                    .await
+                    .unwrap();
+
+                assert_eq!(again.replied, 0, "{again:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "posted again after restart");
+                assert!(
+                    plan.items[0].reply_posted && plan.items[0].reply_comment_id == Some(901),
+                    "{:?}",
+                    plan.items[0]
+                );
+            }
+
+            /// A fix whose tree moved after its evidence was recorded gets no
+            /// reply, and its stage and evidence status say so.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_tree_change_after_the_evidence_posts_nothing_and_is_reported_stale() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                plan.items[0].fix_effect.as_mut().expect("a fix effect").after_tree =
+                    "0".repeat(40);
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+                let stage = &synced.reply_stages[0];
+                assert_eq!(stage.evidence, EvidenceStatus::Stale, "{stage:?}");
+                assert_eq!(
+                    stage.stage,
+                    crate::domain::pr_reply_stage::ReplyStage::AppliedLocally,
+                    "{stage:?}"
+                );
+            }
+
+            /// A push is not verification. With the remote head not holding the
+            /// fix, a recorded publication stops at Published and posts nothing; the
+            /// same state with the head holding the fix verifies and posts once.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn published_without_a_fresh_remote_read_posts_nothing() {
+                use crate::domain::pr_reply_stage::ReplyStage;
+                use crate::domain::publication::{PrPublication, PublicationState};
+
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let commit = plan.items[0].fix_commit.clone().expect("a fix commit");
+                let mut publication = PrPublication::pending(
+                    Uuid::new_v4(),
+                    commit,
+                    "task-branch".into(),
+                    "https://github.com/testorg/testrepo/pull/405".into(),
+                    None,
+                    chrono::Utc::now(),
+                );
+                publication.state = PublicationState::Published {};
+                let mut published = task.clone();
+                published.pr_publication = Some(publication);
+
+                // The remote head is not the fix: the earlier publication is not a read now.
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!(r#"{{"headRefOid":"{}"}}"#, "0".repeat(40)),
+                )
+                .unwrap();
+                let (synced, _) = sync_plan(&published, &worktree, plan.clone()).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::Published, "{synced:?}");
+
+                // Positive control: the fresh read finds the fix, so it verifies and posts once.
+                std::fs::remove_file(tmp.path().join("pr_head.json")).unwrap();
+                let (synced, plan) = sync_plan(&published, &worktree, plan).await.unwrap();
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::VerifiedRemotely);
+                assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
             /// A plan made for PR 405 is never published to a Task that a later
