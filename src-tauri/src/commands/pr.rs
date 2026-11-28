@@ -31070,7 +31070,10 @@ mod tests {
             }
 
             /// A fix whose tree moved after its evidence was recorded gets no
-            /// reply, and its stage and evidence status say so.
+            /// reply, and its stage and evidence status say so. The tree change
+            /// also removes the effect from the branch, so delivery refuses it too;
+            /// `stale_evidence_alone_refuses_a_reply_while_delivery_holds` isolates
+            /// the evidence gate.
             #[tokio::test(flavor = "multi_thread")]
             async fn a_tree_change_after_the_evidence_posts_nothing_and_is_reported_stale() {
                 let _guard = PATH_LOCK.lock().await;
@@ -31097,6 +31100,65 @@ mod tests {
                     crate::domain::pr_reply_stage::ReplyStage::AppliedLocally,
                     "{stage:?}"
                 );
+            }
+
+            /// The evidence gate alone refuses a reply. The branch still holds the
+            /// fix and its effect (so the delivery read verifies it, and the refusal
+            /// names the evidence, not the branch), and only the evidence names
+            /// another tree. The same state with matching evidence posts once.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn stale_evidence_alone_refuses_a_reply_while_delivery_holds() {
+                use crate::domain::pr_reply_stage::ReplyStage;
+
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let fix_tree = plan.items[0]
+                    .fix_effect
+                    .as_ref()
+                    .expect("a fix effect")
+                    .after_tree
+                    .clone();
+                plan.items[0]
+                    .fix_test_evidence
+                    .as_mut()
+                    .expect("attested evidence")
+                    .tested_tree = "0".repeat(40);
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(
+                    synced
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("no passing test evidence")),
+                    "the evidence gate, not delivery, refuses: {synced:?}"
+                );
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+                let stage = &synced.reply_stages[0];
+                assert_eq!(stage.evidence, EvidenceStatus::Stale, "{stage:?}");
+                assert_eq!(stage.stage, ReplyStage::AppliedLocally, "{stage:?}");
+
+                // Positive control: the evidence names the tree the fix produced.
+                let mut plan = plan;
+                plan.items[0]
+                    .fix_test_evidence
+                    .as_mut()
+                    .expect("attested evidence")
+                    .tested_tree = fix_tree;
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::VerifiedRemotely);
+                assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
             /// A push is not verification. With the remote head not holding the
