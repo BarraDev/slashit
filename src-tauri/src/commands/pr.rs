@@ -4,7 +4,9 @@ use crate::commands::gui_admission::GuiMutation;
 use crate::commands::task::Tasks;
 use crate::config::Storage;
 use crate::domain::github_issue_link::{parse_issue_url, IssueAddress};
-use crate::domain::pr_reply_stage::{reply_claim_allowed, FixTestEvidence, TestEvidenceSource};
+use crate::domain::pr_reply_stage::{
+    derive_stage, reply_claim_allowed, FixTestEvidence, TestEvidenceSource,
+};
 use crate::domain::pr_reply_history::{
     self as reply_history, PrReplyRecord, ReplyKey, GITHUB_HOST,
 };
@@ -3689,6 +3691,9 @@ struct SettledDelivery {
     owed_delivery: u32,
     /// Why the remote could not be asked, if it could not.
     unavailable: Option<String>,
+    /// The branch tip the remote read observed, when it was read. A reply is
+    /// posted only while the pull request's head is this commit.
+    remote_tip: Option<String>,
 }
 
 /// Whether the local task branch can no longer reach `commit`, so pushing the
@@ -3755,6 +3760,7 @@ async fn settle_delivery(
         indices: Default::default(),
         owed_delivery: owing(plan, &Default::default()),
         unavailable: None,
+        remote_tip: None,
     };
     if with_commit == 0 {
         return settled;
@@ -3791,6 +3797,7 @@ async fn settle_delivery(
     }
     let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, Some(branch)).await;
     settled.unavailable = remote.unavailable().map(str::to_string);
+    settled.remote_tip = remote.tip().map(str::to_string);
     settled.indices =
         delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
     settled.owed_delivery = owing(plan, &settled.indices);
@@ -3809,16 +3816,47 @@ async fn confirm_still_delivered(
     label: &str,
 ) -> Result<(), String> {
     let settled = settle_delivery(working_dir, task, plan).await;
-    if settled.indices.contains(&idx) {
-        return Ok(());
+    if !settled.indices.contains(&idx) {
+        let why = settled.unavailable.unwrap_or_else(|| {
+            "the pull request's branch no longer holds this fix".to_string()
+        });
+        return Err(format!(
+            "comment {label}: the fix could not be confirmed on the pull request's branch just \
+             before posting, so nothing was posted: {why}"
+        ));
     }
-    let why = settled.unavailable.unwrap_or_else(|| {
-        "the pull request's branch no longer holds this fix".to_string()
-    });
-    Err(format!(
-        "comment {label}: the fix could not be confirmed on the pull request's branch just \
-         before posting, so nothing was posted: {why}"
-    ))
+    // The branch holds the fix; the pull request must also be at the tip that
+    // read showed. A head that moved on, or cannot be read, gets no reply.
+    let pr_url = pr_url_for_task(task)
+        .map_err(|e| format!("comment {label}: {e}. Nothing was posted."))?;
+    check_pr_head_is_remote_tip(&pr_url, settled.remote_tip.as_deref())
+        .await
+        .map_err(|why| format!("comment {label}: {why} Nothing was posted."))
+}
+
+/// Reads the pull request's head now and requires it to be `remote_tip`, the
+/// branch tip the delivery read observed just before. A head that cannot be
+/// read, or differs, refuses the reply.
+///
+/// Point-in-time limitation: this is one GitHub read. The head can still move
+/// after it returns and before the POST lands; the POST is not conditional on
+/// the head, so that window is not closed here.
+async fn check_pr_head_is_remote_tip(pr_url: &str, remote_tip: Option<&str>) -> Result<(), String> {
+    let Some(tip) = remote_tip else {
+        return Err("the remote branch's tip is unknown, so the pull request head cannot be checked."
+            .to_string());
+    };
+    let head = current_pr_head_oid(pr_url)
+        .await
+        .map_err(|e| format!("the pull request head could not be read: {e}."))?;
+    if head != tip {
+        return Err(format!(
+            "the pull request head is now {} but the branch was read at {}.",
+            short_oid(&head),
+            short_oid(tip)
+        ));
+    }
+    Ok(())
 }
 
 /// The approved Fix items a delivery check may settle: made (`fix_done`) and
@@ -3901,6 +3939,15 @@ async fn delivered_against_remote(
     delivered
 }
 
+/// The lifecycle stage of one approved Fix item, as a Sync derived it. Read-only:
+/// it comes from the Task's records and this request's remote read, and is
+/// never stored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FixReplyStage {
+    pub comment_id: Option<u64>,
+    pub stage: crate::domain::pr_reply_stage::ReplyStage,
+}
+
 /// Result of `sync_pr_review_replies` — counts the three operations Sync can
 /// perform on each item: post a missing reply, discover the GitHub ID of a
 /// reply we already posted but never tracked, and rewrite the body of a
@@ -3935,6 +3982,11 @@ pub struct SyncPrRepliesResult {
     /// other text (or several copies of the approved text).
     #[serde(default)]
     pub held_uncertain: u32,
+    /// The lifecycle stage of each approved Fix item, derived from the Task's
+    /// durable records (test evidence and the publication record for the fix
+    /// commit) and this Sync's remote read. Never persisted.
+    #[serde(default)]
+    pub reply_stages: Vec<FixReplyStage>,
 }
 
 /// Why Sync adopts, and for an unposted reply posts, nothing when `gh` does
@@ -4454,6 +4506,25 @@ where
 
     }
 
+    // Derived last, from the Task's records as they were at the start and this
+    // Sync's delivery read. The publication record is the production source
+    // for `Published`; `VerifiedRemotely` needs the read that held the fix.
+    let reply_stages = updated_plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.approved && matches!(i.decision, PrReviewDecision::Fix))
+        .map(|(idx, item)| FixReplyStage {
+            comment_id: item.comment_id,
+            stage: derive_stage(
+                item,
+                item.fix_test_evidence.as_ref(),
+                task.pr_publication.as_ref(),
+                delivered.indices.contains(&idx),
+            ),
+        })
+        .collect();
+
     Ok((
         SyncPrRepliesResult {
             replied,
@@ -4463,6 +4534,7 @@ where
             fix_pending,
             awaiting_approval,
             held_uncertain,
+            reply_stages,
         },
         updated_plan,
         records,
@@ -28407,10 +28479,15 @@ mod tests {
             /// `log`. `post` is the shell run for a threaded POST, `existing`
             /// the JSON answered to the list of inline comments. It posts as
             /// the account `login`.
-            fn sync_gh(claude: &EditingClaude, log: &Path, post: &str, existing: &str) {
+            /// The fake `gh`. Its `pr view` answers the pull request head: the
+            /// JSON in `pr_head.json` beside `log` when a test wrote one, else the
+            /// worktree's HEAD, the commit a delivered fix was pushed at.
+            fn sync_gh(claude: &EditingClaude, log: &Path, worktree: &Path, post: &str, existing: &str) {
+                let head_file = log.with_file_name("pr_head.json");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login:?} ;;\n  *'-X POST'*) {post} ;;\n  *'pr comment'*) echo done ;;\n  *'--paginate'*) printf '%s' '{existing}' ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login:?} ;;\n  *'-X POST'*) {post} ;;\n  *'pr comment'*) echo done ;;\n  *'pr view'*) if [ -f {head_file:?} ]; then cat {head_file:?}; else printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {wt:?} rev-parse HEAD)\"; fi ;;\n  *'--paginate'*) printf '%s' '{existing}' ;;\n  *) echo 4242 ;;\nesac\n",
                     login = SYNC_FIXTURE_LOGIN,
+                    wt = worktree,
                 );
                 write_executable(&claude.gh, &script);
             }
@@ -28477,7 +28554,7 @@ mod tests {
                         }
                     }
                     let log = tmp.path().join("gh.log");
-                    sync_gh(&claude, &log, "echo 9001", "[]");
+                    sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
 
                     let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
 
@@ -28509,7 +28586,7 @@ mod tests {
                     e.exit_code = Some(1);
                 }
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 9001", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
 
@@ -28536,7 +28613,7 @@ mod tests {
                     e.comment_id = 999_999;
                 }
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 9001", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
 
@@ -28545,12 +28622,13 @@ mod tests {
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
-            /// A Task's publication record that says a commit was published is
-            /// not the remote holding it now. The reply gate reads the pull
-            /// request's branch itself; with the branch not holding the fix, no
-            /// reply is posted however the record reads.
+            /// A publication record for the fix commit is not the evidence a
+            /// reply needs. Delivery is established for real first (the branch
+            /// holds the fix, the PR head is at it), so the only thing that
+            /// varies is the test evidence: missing evidence alone posts
+            /// nothing, and the same state with evidence posts exactly once.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_publication_record_alone_does_not_post_a_fix_reply() {
+            async fn a_publication_record_without_test_evidence_does_not_post_a_fix_reply() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
@@ -28558,12 +28636,13 @@ mod tests {
                 let (state, tmp) = build_test_state().await;
                 let (mut task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
-                // A commit the remote never received, recorded as published.
-                let unpushed = "0".repeat(40);
-                plan.items[0].fix_commit = Some(unpushed.clone());
+                let commit = plan.items[0]
+                    .fix_commit
+                    .clone()
+                    .expect("a delivered fix records its commit");
                 let mut record = crate::domain::publication::PrPublication::pending(
                     uuid::Uuid::nil(),
-                    unpushed,
+                    commit,
                     "task-branch".into(),
                     "https://github.com/testorg/testrepo/pull/405".into(),
                     None,
@@ -28572,13 +28651,56 @@ mod tests {
                 record.state = crate::domain::publication::PublicationState::Published {};
                 task.pr_publication = Some(record);
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 9001", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
+
+                // Negative: the record is present, the evidence is not.
+                plan.items[0].fix_test_evidence = None;
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+
+                // Positive control: the same delivery with the evidence posts once.
+                let mut plan = plan;
+                attest_delivered_fixes(&mut plan);
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
+                let stages: Vec<_> = synced.reply_stages.iter().map(|s| s.stage).collect();
+                assert_eq!(
+                    stages,
+                    vec![crate::domain::pr_reply_stage::ReplyStage::VerifiedRemotely],
+                    "{synced:?}"
+                );
+            }
+
+            /// Sync posts nothing when the pull request's head is not the branch
+            /// tip its delivery read observed: the head moved on, so the reply
+            /// would not be about the commit GitHub is showing.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_when_the_pr_head_is_not_the_branch_tip() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                attest_delivered_fixes(&mut plan);
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!(r#"{{"headRefOid":"{}"}}"#, "0".repeat(40)),
+                )
+                .unwrap();
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
 
                 assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
-                assert_eq!(call_count(&log, "pr comment"), 0, "{synced:?}");
-                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(synced.errors.iter().any(|e| e.contains("pull request head is now")), "{synced:?}");
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
@@ -28689,7 +28811,7 @@ mod tests {
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 777", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
@@ -28713,7 +28835,7 @@ mod tests {
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "exit 1", "[]");
+                sync_gh(&claude, &log, &worktree, "exit 1", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 0, "{synced:?}");
@@ -28733,7 +28855,7 @@ mod tests {
 
                 // The endpoint works again: one threaded reply, no PR comment.
                 std::fs::remove_file(&log).unwrap();
-                sync_gh(&claude, &log, "echo 778", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 778", "[]");
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
                 assert_eq!(call_count(&log, "-X POST"), 1);
@@ -28754,7 +28876,7 @@ mod tests {
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 1",
                     r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
                 );
@@ -28784,7 +28906,7 @@ mod tests {
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 777",
                     r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"I will investigate.","created_at":"2026-01-01T00:00:00Z"}]"#,
                 );
@@ -28819,7 +28941,7 @@ mod tests {
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 777",
                     r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"},{"id":902,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-02T00:00:00Z"}]"#,
                 );
@@ -28844,7 +28966,7 @@ mod tests {
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 777",
                     r#"[{"id":5,"in_reply_to_id":7,"user":{"login":"someone-else"},"body":"x"}][{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
                 );
@@ -28867,7 +28989,7 @@ mod tests {
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 777", "not json");
+                sync_gh(&claude, &log, &worktree, "echo 777", "not json");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 0, "{synced:?}");
@@ -29156,7 +29278,7 @@ mod tests {
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "exit 1",
                     r#"[{"id":5,"in_reply_to_id":1,"user":{"login":"someone-else"},"body":"Done."}]"#,
                 );
@@ -29268,7 +29390,7 @@ mod tests {
                 plan.comments[0].url =
                     Some("https://github.com/testorg/testrepo/pull/405#issuecomment-1".to_string());
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 1", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 1", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
@@ -29297,7 +29419,7 @@ mod tests {
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 1", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 1", "[]");
 
                 let mut missing = plan.clone();
                 missing.comments.clear();
