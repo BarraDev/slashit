@@ -5,8 +5,8 @@ use leptos::callback::Callback;
 use wasm_bindgen::JsCast;
 use crate::models::{Task, TaskStatus};
 use crate::models::task::{
-    PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind, PrReviewItem,
-    PrReviewPlan,
+    FixTestEvidence, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind,
+    PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
 };
 use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast, TaskContextMenu, DiffModal};
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
@@ -16,7 +16,7 @@ use crate::components::task_live::{activity_from_event, changes_task_record, Act
 use crate::models::AgentEvent;
 use crate::services::task_run_service::{get_live_runs, listen_agent_events_with_ready};
 use crate::components::markdown::render_safe_markdown;
-use crate::services::{reorder_task, queue_service, promoted_message, run_queued_task, RunNowOutcome,get_task_diff, get_task_diff_stat, analyze_pr_comments, address_pr_review, sync_pr_review_replies, ApprovedPublicReply, discuss_pr_review_questions, save_pr_review_instructions, find_pr_candidates, link_existing_pr, get_pr_push_recovery, recover_private_email_and_create_pr, refresh_task_pr_state, AddressPrReviewOptions, PrCandidate, PrPushRecoveryPlan};
+use crate::services::{reorder_task, queue_service, promoted_message, run_queued_task, RunNowOutcome,get_task_diff, get_task_diff_stat, analyze_pr_comments, address_pr_review, sync_pr_review_replies, ApprovedPublicReply, discuss_pr_review_questions, save_pr_review_instructions, attest_pr_review_fix_tests, find_pr_candidates, link_existing_pr, get_pr_push_recovery, recover_private_email_and_create_pr, refresh_task_pr_state, AddressPrReviewOptions, PrCandidate, PrPushRecoveryPlan};
 use uuid::Uuid;
 use std::collections::{HashMap, HashSet};
 
@@ -1791,8 +1791,9 @@ fn PrReviewModal(
                                     .collect();
                                 let visible_count = visible.len();
                                 let hidden = total.saturating_sub(visible_count);
+                                let task_id = task.get_untracked().map(|t| t.id.to_string()).unwrap_or_default();
                                 let items_view = visible.into_iter().map(|(idx, item)| {
-                                    render_review_item(idx, item, plan, busy_memo, item_status, auto_push)
+                                    render_review_item(idx, item, task_id.clone(), plan, busy_memo, item_status, auto_push)
                                 }).collect_view();
                                 view! {
                                     <div class="space-y-2">
@@ -2047,9 +2048,120 @@ fn fix_not_delivered_hint(auto_push: bool) -> &'static str {
     }
 }
 
+/// The evidence line for an item's test evidence, in words. A Human's
+/// attestation is named as a claim, apart from an execution SlashIt observed.
+fn test_evidence_text(status: TestEvidenceStatus<'_>) -> String {
+    match status {
+        TestEvidenceStatus::Absent => "No test evidence is recorded for this fix.".to_string(),
+        TestEvidenceStatus::Current(e) => format!("{} · current for this fix", evidence_provenance(e)),
+        TestEvidenceStatus::Invalidated(e) => format!(
+            "{} · no longer applies to this fix, so a reply may not say it was tested. Record the tests again.",
+            evidence_provenance(e)
+        ),
+    }
+}
+
+/// Who or what established the test result, the command and when.
+fn evidence_provenance(e: &FixTestEvidence) -> String {
+    let when = e.recorded_at.format("%Y-%m-%d %H:%M UTC");
+    match (e.source, e.attested_by.as_deref()) {
+        (TestEvidenceSource::HumanAttested, Some(login)) => {
+            format!("Human attestation by {login} (a claim, not a run): `{}` at {when}", e.command)
+        }
+        (TestEvidenceSource::HumanAttested, None) => {
+            format!("Human attestation (a claim, not a run): `{}` at {when}", e.command)
+        }
+        (TestEvidenceSource::Executed, _) => {
+            let status = e.exit_code.map_or_else(|| "without a status".to_string(), |c| format!("exit {c}"));
+            format!("Executed by SlashIt: `{}` {status} at {when}", e.command)
+        }
+    }
+}
+
+/// The test evidence of a made fix, and the explicit Human action that records
+/// that the tests passed for it while no evidence applies. The attestation
+/// names the command the person ran; the backend binds it to this fix's tree
+/// and to the account that made it.
+fn render_test_evidence(
+    item: &PrReviewItem,
+    task_id: String,
+    plan: RwSignal<Option<PrReviewPlan>>,
+    busy: Memo<bool>,
+) -> AnyView {
+    let Some(comment_id) = item.comment_id.filter(|_| item.fix_done) else {
+        return view! { <span></span> }.into_any();
+    };
+    let status = item.test_evidence_status();
+    let current = matches!(status, TestEvidenceStatus::Current(_));
+    let text = test_evidence_text(status);
+    let command = RwSignal::new(String::new());
+    let attest_error = RwSignal::new(None::<String>);
+
+    let on_attest = move |_: leptos::ev::MouseEvent| {
+        let task_id = task_id.clone();
+        let text = command.get_untracked().trim().to_string();
+        attest_error.set(None);
+        spawn_local(async move {
+            match attest_pr_review_fix_tests(task_id, comment_id, text).await {
+                Ok(saved) => {
+                    // Only this item's evidence is taken: the browser copy may
+                    // hold edits that are not saved yet.
+                    let evidence = saved
+                        .items
+                        .iter()
+                        .find(|i| i.comment_id == Some(comment_id))
+                        .and_then(|i| i.fix_test_evidence.clone());
+                    plan.update(|opt| {
+                        if let Some(it) = opt
+                            .as_mut()
+                            .and_then(|p| p.items.iter_mut().find(|i| i.comment_id == Some(comment_id)))
+                        {
+                            it.fix_test_evidence = evidence;
+                        }
+                    });
+                    command.set(String::new());
+                    toast::success("Test attestation recorded for this fix".to_string());
+                }
+                Err(e) => attest_error.set(Some(e)),
+            }
+        });
+    };
+
+    view! {
+        <div class="text-[11px] space-y-1" data-testid="pr-review-item-test-evidence">
+            <div class=if current { "text-emerald-300/80" } else { "text-amber-300/80" }>{text}</div>
+            {(!current).then(|| view! {
+                <div class="flex items-center gap-2 flex-wrap">
+                    <input
+                        type="text"
+                        class="flex-1 min-w-[12rem] text-xs bg-white/[0.05] border border-white/10 rounded px-2 py-1 text-white/80 disabled:opacity-60"
+                        placeholder="Command you ran, e.g. cargo test -p slashit-ui"
+                        prop:value=move || command.get()
+                        on:input=move |ev| command.set(event_target_value(&ev))
+                        disabled=move || busy.get()
+                    />
+                    <button
+                        type="button"
+                        data-testid="pr-review-item-attest-tests"
+                        class="text-xs px-2 py-1 rounded border border-white/10 text-white/80 hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Record that you ran these tests and they passed for this fix. Recorded as your claim, not as a run SlashIt observed."
+                        disabled=move || busy.get() || command.get().trim().is_empty()
+                        on:click=on_attest
+                    >
+                        "I confirm these tests passed"
+                    </button>
+                </div>
+            })}
+            {move || attest_error.get().map(|e| view! { <div class="text-red-300">{e}</div> })}
+        </div>
+    }
+    .into_any()
+}
+
 fn render_review_item(
     idx: usize,
     item: PrReviewItem,
+    task_id: String,
     plan: RwSignal<Option<PrReviewPlan>>,
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
@@ -2135,6 +2247,8 @@ fn render_review_item(
         PrReviewDecisionKind::Skip => "skip",
         PrReviewDecisionKind::Question => "question",
     };
+
+    let test_evidence = render_test_evidence(&item, task_id, plan, busy);
 
     view! {
         <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string())>
@@ -2246,6 +2360,7 @@ fn render_review_item(
                         }
                     </div>
                     <div class="text-sm text-white/90 font-medium">{summary}</div>
+                    {test_evidence}
                 </div>
                 <select
                     class="text-xs bg-white/[0.05] border border-white/10 rounded px-2 py-1 text-white/80 flex-shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
@@ -3434,9 +3549,11 @@ fn KanbanTaskCard(
 #[cfg(test)]
 mod tests {
     use super::approved_after_decision_change;
-    use super::{delivered_reply_fix, reply_offered};
+    use super::{delivered_reply_fix, reply_offered, test_evidence_text};
     use super::next_card_id;
-    use crate::models::task::{PrReviewItem, PrReviewPlan};
+    use crate::models::task::{
+        FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
+    };
     use super::{awaiting_delivery, offers_pr_sync};
     use super::PrReviewDialog;
     use crate::models::{HumanReviewDecision, HumanReviewEntry, Task, TaskStatus};
@@ -3687,6 +3804,49 @@ mod tests {
         assert!(
             !dialog.auto_push.get_untracked(),
             "the cached-plan opening starts with Auto-push off"
+        );
+    }
+
+    /// The evidence line names who established the result and says whether it
+    /// still applies: an attestation is a claim, never presented as a run.
+    #[test]
+    fn test_evidence_names_its_provenance_and_whether_it_still_applies() {
+        let recorded_at = chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let attested = FixTestEvidence {
+            comment_id: 7,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test -p slashit-ui".into(),
+            exit_code: None,
+            tested_tree: "tree-a".into(),
+            recorded_at,
+            attested_by: Some("reviewer".into()),
+        };
+        let executed = FixTestEvidence {
+            source: TestEvidenceSource::Executed,
+            attested_by: None,
+            exit_code: Some(0),
+            ..attested.clone()
+        };
+
+        let current = test_evidence_text(TestEvidenceStatus::Current(&attested));
+        assert!(current.contains("Human attestation by reviewer (a claim, not a run)"), "{current}");
+        assert!(current.contains("`cargo test -p slashit-ui`"), "{current}");
+        assert!(current.contains("2026-11-28 10:00 UTC"), "{current}");
+        assert!(current.ends_with("current for this fix"), "{current}");
+
+        let run = test_evidence_text(TestEvidenceStatus::Current(&executed));
+        assert!(run.starts_with("Executed by SlashIt: `cargo test -p slashit-ui` exit 0"), "{run}");
+        assert!(!run.contains("claim"), "{run}");
+
+        let stale = test_evidence_text(TestEvidenceStatus::Invalidated(&attested));
+        assert!(stale.contains("no longer applies to this fix"), "{stale}");
+        assert!(!stale.contains("current for this fix"), "{stale}");
+
+        assert_eq!(
+            test_evidence_text(TestEvidenceStatus::Absent),
+            "No test evidence is recorded for this fix."
         );
     }
 

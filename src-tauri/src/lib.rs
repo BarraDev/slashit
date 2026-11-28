@@ -575,6 +575,7 @@ pub fn run() {
             sync_pr_review_replies,
             discuss_pr_review_questions,
             save_pr_review_instructions,
+            attest_pr_review_fix_tests,
             refresh_task_pr_state,
             create_roadmap_feature,
             update_roadmap_feature,

@@ -1,0 +1,11 @@
+CMD: cargo test -p slashit-ui --lib -- --exact config::task_board_schema_tests::every_table_of_the_board_refuses_an_unsupported_key
+   Compiling slashit-ui v0.0.4 (/home/ruiandrada/.local/state/slashit-dogfood/data/slashit-app/worktrees/slashit-dogfood-git-6368ac6b/task-9997616d-0b41-45c7-86d5-91a7165637d0/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 42.36s
+     Running unittests src/lib.rs (target/debug/deps/slashit_ui_lib-ddd3d23025ee5478)
+
+running 1 test
+test config::task_board_schema_tests::every_table_of_the_board_refuses_an_unsupported_key ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3447 filtered out; finished in 0.95s
+
+EXIT=0

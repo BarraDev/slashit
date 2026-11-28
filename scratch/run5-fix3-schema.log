@@ -1,0 +1,24 @@
+CMD: cargo test -p slashit-ui --lib -- --exact config::task_board_schema_tests::every_table_of_the_board_refuses_an_unsupported_key
+   Compiling slashit-ui v0.0.4 (/home/ruiandrada/.local/state/slashit-dogfood/data/slashit-app/worktrees/slashit-dogfood-git-6368ac6b/task-9997616d-0b41-45c7-86d5-91a7165637d0/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 41.83s
+     Running unittests src/lib.rs (target/debug/deps/slashit_ui_lib-ddd3d23025ee5478)
+
+running 1 test
+test config::task_board_schema_tests::every_table_of_the_board_refuses_an_unsupported_key ... FAILED
+
+failures:
+
+---- config::task_board_schema_tests::every_table_of_the_board_refuses_an_unsupported_key stdout ----
+
+thread 'config::task_board_schema_tests::every_table_of_the_board_refuses_an_unsupported_key' (1600961) panicked at src-tauri/src/config/task_board_schema_tests.rs:579:9:
+the fixture never sets ["attested_by"] of {"attested_by", "command", "comment_id", "exit_code", "recorded_at", "source", "tested_tree"}; extend it with the new field
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    config::task_board_schema_tests::every_table_of_the_board_refuses_an_unsupported_key
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3447 filtered out; finished in 1.00s
+
+error: test failed, to rerun pass `-p slashit-ui --lib`
+EXIT=101

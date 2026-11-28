@@ -762,6 +762,7 @@ mod orchestration {
                 last_error: None,
                 pr_reply_text: None,
                 reply_comment_id: None,
+                fix_test_evidence: None,
             };
             let plan = PrReviewPlan {
                 analyzed_head_oid: None,

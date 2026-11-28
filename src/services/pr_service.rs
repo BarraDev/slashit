@@ -264,6 +264,22 @@ pub async fn save_pr_review_instructions(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+/// Records the Human's attestation that the tests passed for one review item's
+/// fix. A fix-related reply is posted only while this record applies.
+pub async fn attest_pr_review_fix_tests(
+    task_id: String,
+    comment_id: u64,
+    command: String,
+) -> Result<crate::models::task::PrReviewPlan, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+        "taskId": task_id,
+        "commentId": comment_id,
+        "command": command,
+    })).unwrap();
+    let response = invoke("attest_pr_review_fix_tests", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
 /// Result of `sync_pr_review_replies` — mirrors `commands::pr::SyncPrRepliesResult`.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct SyncPrRepliesResult {

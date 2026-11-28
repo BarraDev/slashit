@@ -1,0 +1,31 @@
+CMD: cargo test -p slashit-ui --lib -- --exact commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_pushed_fix_records_its_commit_and_its_reply_waits_for_sync
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.46s
+     Running unittests src/lib.rs (target/debug/deps/slashit_ui_lib-ddd3d23025ee5478)
+
+running 1 test
+test commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_pushed_fix_records_its_commit_and_its_reply_waits_for_sync ... FAILED
+
+failures:
+
+---- commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_pushed_fix_records_its_commit_and_its_reply_waits_for_sync stdout ----
+Warning: Failed to load complete config from disk: Failed to read config for Project cleanup recovery
+SlashIt: managing worktrees under /tmp/.tmplPFg0A/data/worktrees
+[pr-review] applying 1 approved items per-item (auto_push=true, dry_run=false)
+[pr-review] spawning claude helper (can_edit=true, prompt_chars=1852)
+[claude-runner] spawned pid=Some(1325674)
+[pr-review] claude exit=0 stdout=238B stderr=0B
+
+thread 'commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_pushed_fix_records_its_commit_and_its_reply_waits_for_sync' (1325604) panicked at src-tauri/src/commands/pr.rs:31341:17:
+assertion `left == right` failed: SyncPrRepliesResult { replied: 0, discovered: 0, unmatched: 0, errors: ["comment 1: no passing test evidence for this fix is recorded, so nothing was posted. Record the test evidence, then Sync again."], fix_pending: 1, awaiting_approval: 0, held_uncertain: 0 }
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_pushed_fix_records_its_commit_and_its_reply_waits_for_sync
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3447 filtered out; finished in 0.36s
+
+error: test failed, to rerun pass `-p slashit-ui --lib`
+EXIT=101

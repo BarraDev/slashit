@@ -1,0 +1,32 @@
+CMD: cargo test -p slashit-ui --lib -- --exact commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_later_commit_that_keeps_the_effect_keeps_the_proof
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running unittests src/lib.rs (target/debug/deps/slashit_ui_lib-ddd3d23025ee5478)
+
+running 1 test
+test commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_later_commit_that_keeps_the_effect_keeps_the_proof ... FAILED
+
+failures:
+
+---- commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_later_commit_that_keeps_the_effect_keeps_the_proof stdout ----
+Warning: Failed to load complete config from disk: Failed to read config for Project cleanup recovery
+SlashIt: managing worktrees under /tmp/.tmpVSd1Ue/data/worktrees
+[pr-review] applying 1 approved items per-item (auto_push=true, dry_run=false)
+[pr-review] spawning claude helper (can_edit=true, prompt_chars=1852)
+[claude-runner] spawned pid=Some(1323548)
+[pr-review] claude exit=0 stdout=238B stderr=0B
+[pr-review] applying 1 approved items per-item (auto_push=true, dry_run=false)
+
+thread 'commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_later_commit_that_keeps_the_effect_keeps_the_proof' (1323461) panicked at src-tauri/src/commands/pr.rs:31713:21:
+assertion `left == right` failed: empty
+  left: (0, 0)
+ right: (1, 0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    commands::pr::tests::repo_level_pr_creation::pr_command_ownership::a_later_commit_that_keeps_the_effect_keeps_the_proof
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3447 filtered out; finished in 0.58s
+
+error: test failed, to rerun pass `-p slashit-ui --lib`
+EXIT=101

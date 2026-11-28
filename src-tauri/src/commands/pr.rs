@@ -4,6 +4,7 @@ use crate::commands::gui_admission::GuiMutation;
 use crate::commands::task::Tasks;
 use crate::config::Storage;
 use crate::domain::github_issue_link::{parse_issue_url, IssueAddress};
+use crate::domain::pr_reply_stage::{reply_claim_allowed, FixTestEvidence, TestEvidenceSource};
 use crate::domain::pr_reply_history::{
     self as reply_history, PrReplyRecord, ReplyKey, GITHUB_HOST,
 };
@@ -1527,6 +1528,11 @@ fn carry_forward_reanalysis_lifecycle(
         if prev_item.fix_done && item.fix_effect.is_none() {
             item.fix_effect = prev_item.fix_effect.clone();
         }
+        // Evidence names the comment and the tree it tested, so it is kept
+        // with the fix it describes and stops applying if either changes.
+        if prev_item.fix_done && item.fix_test_evidence.is_none() {
+            item.fix_test_evidence = prev_item.fix_test_evidence.clone();
+        }
         if prev_item.reply_posted {
             item.reply_posted = true;
         }
@@ -1622,6 +1628,78 @@ pub async fn save_pr_review_instructions(
     let saved = with_saved_instructions(stored, &plan)?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
     Ok(saved)
+}
+
+/// Records a Human attestation that the tests passed for one fix. The person
+/// names the command they ran. The record is bound to the item's comment and
+/// to the tree its fix produced, and names the GitHub account that attested,
+/// which is the provenance it keeps. A reply may say the fix was tested only
+/// while this record applies (see [`reply_claim_allowed`]).
+#[tauri::command]
+pub async fn attest_pr_review_fix_tests(
+    _gui: GuiMutation,
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    comment_id: u64,
+    command: String,
+) -> Result<PrReviewPlan, String> {
+    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return Err("The attestation needs the command that was run. Nothing was changed.".into());
+    }
+    let (_lease, _) = begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+    let task = {
+        let tasks = state.task.tasks.read().await;
+        tasks.get(&task_uuid).cloned().ok_or("Task not found")?
+    };
+    crate::commands::project::refuse_if_project_removed(&state.project.projects, task.project_id)
+        .await?;
+    let mut saved = task
+        .pr_review_plan
+        .clone()
+        .ok_or("This Task has no stored review plan. Nothing was changed.")?;
+    let attested_by = gh_authenticated_login().await.ok_or(
+        "The GitHub account could not be determined, so the attestation cannot name who made \
+         it. Nothing was changed.",
+    )?;
+    record_attestation(&mut saved, comment_id, &command, &attested_by, chrono::Utc::now())?;
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
+    Ok(saved)
+}
+
+/// Sets the Human attestation on the fix of the item `comment_id`. Only a made
+/// fix can be attested, and the record binds to the tree that fix produced, so
+/// a later change to the fix voids it. Pure: the caller supplies the account
+/// and the time, and persists the plan.
+fn record_attestation(
+    plan: &mut PrReviewPlan,
+    comment_id: u64,
+    command: &str,
+    attested_by: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let item = plan
+        .items
+        .iter_mut()
+        .find(|item| item.comment_id == Some(comment_id))
+        .ok_or("No review item has this comment. Nothing was changed.")?;
+    let (true, Some(effect)) = (item.fix_done, item.fix_effect.as_ref()) else {
+        return Err(
+            "This review item has no fix made, so there is nothing to attest. Nothing was changed."
+                .into(),
+        );
+    };
+    item.fix_test_evidence = Some(FixTestEvidence {
+        comment_id,
+        source: TestEvidenceSource::HumanAttested,
+        command: command.to_string(),
+        exit_code: None,
+        tested_tree: effect.after_tree.clone(),
+        recorded_at: at,
+        attested_by: Some(attested_by.to_string()),
+    });
+    Ok(())
 }
 
 /// The stored plan with only the sent copy's overrides taken from it. The
@@ -1931,6 +2009,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.fix_uncommitted = false;
         item.fix_commit = None;
         item.fix_effect = None;
+        item.fix_test_evidence = None;
         item.reply_posted = false;
         item.reply_uncertain = false;
         item.last_agent_summary = None;
@@ -4141,6 +4220,21 @@ where
             ));
             continue;
         };
+        // The reply says the fix was made, and tested if it claims so. Both
+        // the recorded evidence and the remote read that holds the fix must
+        // stand for that claim; the read here is the one the gate above used.
+        if let Err(reason) = reply_claim_allowed(
+            &item,
+            item.fix_test_evidence.as_ref(),
+            delivered.indices.contains(&orig_idx),
+        ) {
+            fix_pending += 1;
+            errors.push(format!(
+                "comment {label}: {reason}, so nothing was posted. Record the test evidence, \
+                 then Sync again."
+            ));
+            continue;
+        }
 
         // Case A: no reply on GitHub yet — POST a new one.
         if !item.reply_posted {
@@ -5448,6 +5542,7 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -12118,6 +12213,7 @@ mod tests {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -12205,6 +12301,7 @@ mod tests {
             reply_uncertain: false,
             pr_reply_text: Some("addressed the original wording".to_string()),
             reply_comment_id: Some(555),
+            fix_test_evidence: None,
             ..fresh_item(cid)
         }
     }
@@ -12441,6 +12538,7 @@ mod tests {
         let prev_item = PrReviewItem {
             pr_reply_text: Some("Thanks, fixed in the latest commit.".to_string()),
             reply_comment_id: Some(9999),
+            fix_test_evidence: None,
             last_agent_summary: Some("agent report".to_string()),
             ..fixed_and_replied(42)
         };
@@ -12603,6 +12701,7 @@ mod tests {
         let prev_item = PrReviewItem {
             pr_reply_text: Some("stale text".to_string()),
             reply_comment_id: Some(1),
+            fix_test_evidence: None,
             ..fixed_and_replied(7)
         };
         let prior = prior_plan(
@@ -25316,6 +25415,7 @@ mod tests {
                         last_error: None,
                         pr_reply_text: None,
                         reply_comment_id: None,
+                        fix_test_evidence: None,
                         fix_commit: None,
                         fix_effect: None,
                         proposed_change_override: None,
@@ -25838,6 +25938,7 @@ mod tests {
                     last_error: None,
                     pr_reply_text: None,
                     reply_comment_id: None,
+                    fix_test_evidence: None,
                     fix_commit: None,
                     fix_effect: None,
                     proposed_change_override: None,
@@ -28017,6 +28118,7 @@ mod tests {
                 // The second fix's comment must be in the plan for Sync to name it.
                 let mut plan = plan;
                 plan.comments.push(comment(2));
+                attest_delivered_fixes(&mut plan);
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 2, "{synced:?}");
                 assert!(
@@ -28207,6 +28309,7 @@ mod tests {
                 // offers nothing for a fix the remote does not hold yet.
                 let mut for_sync = plan;
                 for_sync.backfill_lifecycle_from_last_apply();
+                attest_delivered_fixes(&mut for_sync);
                 let (synced, plan) = sync_plan(&task, &worktree, for_sync).await.unwrap();
                 assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
@@ -28270,7 +28373,127 @@ mod tests {
                     apply(&task, plan, worktree, tmp.join("no-such-jj")).await;
                 assert!(first.pushed && first.replies_posted == 0, "{first:?}");
                 plan.backfill_lifecycle_from_last_apply();
+                attest_delivered_fixes(&mut plan);
                 (task, plan)
+            }
+
+            /// The attestation a Human records for each made fix, bound to the
+            /// tree that fix produced. Replies need it to say the fix was tested.
+            fn attest_delivered_fixes(plan: &mut PrReviewPlan) {
+                for item in plan.items.iter_mut() {
+                    let (Some(comment_id), Some(effect)) =
+                        (item.comment_id, item.fix_effect.as_ref())
+                    else {
+                        continue;
+                    };
+                    item.fix_test_evidence = Some(FixTestEvidence {
+                        comment_id,
+                        source: TestEvidenceSource::HumanAttested,
+                        command: "cargo test".into(),
+                        exit_code: None,
+                        tested_tree: effect.after_tree.clone(),
+                        recorded_at: chrono::Utc::now(),
+                        attested_by: Some(SYNC_FIXTURE_LOGIN.into()),
+                    });
+                }
+            }
+
+            /// A delivered fix with no evidence for it, or evidence that does not
+            /// apply, gets no reply: nothing is posted and the reason is named.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_without_applicable_test_evidence() {
+                for (case, mutate) in [
+                    ("no evidence", None),
+                    ("another tree", Some("other-tree")),
+                ] {
+                    let _guard = PATH_LOCK.lock().await;
+                    let repo = RepoFixture::new();
+                    let worktree = task_checkout_for_review(&repo, false);
+                    let claude = EditingClaude::install("");
+                    let (state, tmp) = build_test_state().await;
+                    let (task, mut plan) =
+                        delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                    match mutate {
+                        None => plan.items[0].fix_test_evidence = None,
+                        Some(tree) => {
+                            if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
+                                e.tested_tree = tree.into();
+                            }
+                        }
+                    }
+                    let log = tmp.path().join("gh.log");
+                    sync_gh(&claude, &log, "echo 9001", "[]");
+
+                    let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                    assert_eq!(call_count(&log, "-X POST"), 0, "{case}: {synced:?}");
+                    assert_eq!(call_count(&log, "pr comment"), 0, "{case}: {synced:?}");
+                    assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{case}: {synced:?}");
+                    assert!(
+                        synced.errors.iter().any(|e| e.contains("no passing test evidence")),
+                        "{case}: {synced:?}"
+                    );
+                    assert!(!plan.items[0].reply_posted, "{case}: {:?}", plan.items[0]);
+                }
+            }
+
+            /// Evidence for another review comment does not stand for this one.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_with_evidence_for_another_comment() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
+                    e.comment_id = 999_999;
+                }
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, "echo 9001", "[]");
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+            }
+
+            /// The attestation names the command, binds to the fix's tree and
+            /// the attesting account, and refuses an item with no fix made.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_attestation_binds_to_the_fix_it_describes_and_refuses_unfixed_items() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let _claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (_task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let comment = plan.items[0].comment_id.unwrap();
+                let tree = plan.items[0].fix_effect.as_ref().unwrap().after_tree.clone();
+                plan.items[0].fix_test_evidence = None;
+                let at = chrono::Utc::now();
+
+                record_attestation(&mut plan, comment, "cargo test", "reviewer", at).unwrap();
+
+                let evidence = plan.items[0].fix_test_evidence.clone().unwrap();
+                assert_eq!(evidence.tested_tree, tree);
+                assert_eq!(evidence.comment_id, comment);
+                assert_eq!(evidence.command, "cargo test");
+                assert_eq!(evidence.attested_by.as_deref(), Some("reviewer"));
+                assert_eq!(evidence.source, TestEvidenceSource::HumanAttested);
+                assert_eq!(evidence.recorded_at, at);
+                // The stored record survives a restart as the same record.
+                let json = serde_json::to_string(&plan).unwrap();
+                let back: PrReviewPlan = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.items[0].fix_test_evidence, Some(evidence));
+
+                plan.items[0].fix_done = false;
+                assert!(record_attestation(&mut plan, comment, "cargo test", "reviewer", at).is_err());
+                assert!(record_attestation(&mut plan, 999_999, "cargo test", "reviewer", at).is_err());
+                assert_eq!(plan.items[0].fix_test_evidence.as_ref().map(|e| e.comment_id), Some(comment));
             }
 
             /// Approves every reply the plan would post, each with the text it
@@ -29110,6 +29333,7 @@ mod tests {
                 );
                 plan.comments = comments;
                 edit(&mut plan);
+                attest_delivered_fixes(&mut plan);
                 let log = repo.checkout.parent().unwrap().join("gh-calls.log");
                 let script = format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
@@ -30437,6 +30661,8 @@ mod tests {
                 );
 
                 // Sync holds the reply until the person accepts the duplicate risk.
+                let mut applied_plan = applied_plan;
+                attest_delivered_fixes(&mut applied_plan);
                 let approved = approve_without_duplicate_risk(&applied_plan);
                 let (held, held_plan) =
                     sync_persisting(&state, &task, &worktree, applied_plan.clone(), &approved)
@@ -30479,6 +30705,7 @@ mod tests {
                     reply_posted: false,
                     reply_uncertain: false,
                     reply_comment_id: None,
+                    fix_test_evidence: None,
                     last_agent_summary: None,
                     last_error: None,
                     ..item.clone()
@@ -30576,6 +30803,9 @@ mod tests {
                 let (applied, applied_plan) =
                     apply(task, relisted, worktree, repo.checkout.join("no-such-jj")).await;
                 assert!(applied.pushed, "{applied:?}");
+                // The re-listed comment was fixed again: that fix needs its own attestation.
+                let mut applied_plan = applied_plan;
+                attest_delivered_fixes(&mut applied_plan);
                 let approved = approve_without_duplicate_risk(&applied_plan);
                 let (result, _) = sync_persisting(state, task, worktree, applied_plan, &approved)
                     .await
@@ -31104,7 +31334,7 @@ mod tests {
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-                let (result, plan) =
+                let (result, mut plan) =
                     apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
@@ -31115,6 +31345,7 @@ mod tests {
 
                 // Sync offers the delivered fix's reply, and posts it once the
                 // person has approved it (Sync takes every owed reply here).
+                attest_delivered_fixes(&mut plan);
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
                 assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
@@ -31445,7 +31676,8 @@ mod tests {
                 git(&worktree, &["push", "-q", "origin", "task-branch"]);
 
                 // The plan comes back from the board file after a restart.
-                let plan = restarted(&plan);
+                let mut plan = restarted(&plan);
+                attest_delivered_fixes(&mut plan);
                 assert!(
                     plan.items[0].fix_effect.is_some(),
                     "the retained effect is persisted"
@@ -35833,6 +36065,7 @@ mod review_plan_provenance {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
         }
     }
 
