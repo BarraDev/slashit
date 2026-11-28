@@ -2186,19 +2186,33 @@ impl Drop for StoppingMark {
 /// is still `Starting`. [`TaskExecutor::announce_stopping`] writes `Stopping`
 /// under the same lock, so a stop that arrived during the start is kept rather
 /// than overwritten. Returns whether the caller should announce `Running`.
+///
+/// The `Running` announcement is emitted while the same guard is held, so a
+/// stop that records and announces `Stopping` can never be ordered before this
+/// start's `Running` announcement, and the last announced status is the recorded
+/// one. The sink does not reenter the executor, so holding the guard is safe.
 async fn record_start_completed(
     executions: &RwLock<HashMap<Uuid, AgentExecution>>,
+    events: &SharedEventSink,
+    task_id: Uuid,
     execution_id: Uuid,
 ) -> bool {
     let mut executions = executions.write().await;
-    match executions.get_mut(&execution_id) {
+    let running = match executions.get_mut(&execution_id) {
         Some(exec) if exec.status == AgentStatus::Starting => {
             exec.status = AgentStatus::Running;
             true
         }
         Some(_) => false,
         None => true,
+    };
+    if running {
+        events.agent_event(AgentEvent::RunState {
+            task_id: task_id.to_string(),
+            status: AgentStatus::Running,
+        });
     }
+    running
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -6569,6 +6583,27 @@ impl TaskExecutor {
         // lock, but only to remove itself once it is finished, so it waits
         // here rather than deadlocking.
         let mut handles = self.running_handles.write().await;
+        // The execution is recorded Starting, and announced, under the same lock
+        // that registers the handle. A stop finds the handle only after this
+        // lock is released, so it always finds the record too; no stop can be
+        // ordered before the record it would have to change.
+        executions.write().await.insert(
+            execution_id,
+            AgentExecution {
+                id: execution_id,
+                worktree_id: None,
+                task_id: Some(task_id),
+                agent_type: provider.agent_type().to_string(),
+                status: AgentStatus::Starting,
+                started_at: chrono::Utc::now(),
+                stopped_at: None,
+            },
+        );
+        logs.write().await.insert(execution_id, Vec::new());
+        events.agent_event(AgentEvent::RunState {
+            task_id: task_id.to_string(),
+            status: AgentStatus::Starting,
+        });
 
         let handle = tokio::spawn(async move {
             // Held for the whole life of this future, not just the
@@ -6586,25 +6621,6 @@ impl TaskExecutor {
             );
             let _permit = permit;
 
-            let now = chrono::Utc::now();
-
-            // Create execution record
-            let execution = AgentExecution {
-                id: execution_id,
-                worktree_id: None,
-                task_id: Some(task_id),
-                agent_type: provider.agent_type().to_string(),
-                status: AgentStatus::Starting,
-                started_at: now,
-                stopped_at: None,
-            };
-            executions.write().await.insert(execution_id, execution);
-            logs.write().await.insert(execution_id, Vec::new());
-            events.agent_event(AgentEvent::RunState {
-                task_id: task_id.to_string(),
-                status: AgentStatus::Starting,
-            });
-
             events.agent_event(AgentEvent::Log {
                 task_id: task_id.to_string(),
                 level: LogLevel::Info,
@@ -6612,52 +6628,65 @@ impl TaskExecutor {
             });
 
             // Start the Task's coding Worker. Claude keeps its own configuration.
-            let started = if provider == CodingProvider::OpenCode {
-                start_opencode_run(
+            let start = async {
+                #[cfg(test)]
+                await_provider_start_hold(task_id).await;
+                if provider == CodingProvider::OpenCode {
+                    start_opencode_run(
+                        prompt,
+                        claude_cwd.clone(),
+                        task_model,
+                        workspace_context.clone(),
+                        lease,
+                    )
+                    .await
+                } else {
+                CodingRunner::start_claude(ClaudeRunConfig {
                     prompt,
-                    claude_cwd.clone(),
-                    task_model,
-                    workspace_context.clone(),
-                    lease,
-                )
+                    working_dir: claude_cwd.clone(),
+                    // Auto: the provider's classifier reviews each tool call. It
+                    // never falls back to bypassing permissions; see
+                    // `ClaudeRunner::start_leased` and `claude_args`.
+                    tools: ToolAccess::Full {
+                        auto_approve: Vec::new(),
+                        permission_mode: Some("auto".to_string()),
+                        denied_tools: Vec::new(),
+                    },
+                    max_turns: Some(50),
+                    max_budget_usd: None,
+                    session_id: Some(Uuid::new_v4().to_string()),
+                    resume_session: None,
+                    model: task_model,
+                    system_prompt: None,
+                    append_system_prompt: Some(match workspace_context.as_deref() {
+                        Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&working_dir)),
+                        None => worker_scratch_rule(&working_dir),
+                    }),
+                    // A Worker needs no MCP servers, so personal connectors from
+                    // the user's Claude configuration stay out of the run.
+                    disable_mcp: true,
+                    additional_dirs: claude_add_dirs.clone(),
+                    // The user's hooks, plugins and settings, and the project's own
+                    // hooks, stay out of the run. The project's CLAUDE.md still loads.
+                    isolate_customizations: true,
+                    json_schema: None,
+                }, lease)
                 .await
-            } else {
-            CodingRunner::start_claude(ClaudeRunConfig {
-                prompt,
-                working_dir: claude_cwd.clone(),
-                // Auto: the provider's classifier reviews each tool call. It
-                // never falls back to bypassing permissions; see
-                // `ClaudeRunner::start_leased` and `claude_args`.
-                tools: ToolAccess::Full {
-                    auto_approve: Vec::new(),
-                    permission_mode: Some("auto".to_string()),
-                    denied_tools: Vec::new(),
-                },
-                max_turns: Some(50),
-                max_budget_usd: None,
-                session_id: Some(Uuid::new_v4().to_string()),
-                resume_session: None,
-                model: task_model,
-                system_prompt: None,
-                append_system_prompt: Some(match workspace_context.as_deref() {
-                    Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&working_dir)),
-                    None => worker_scratch_rule(&working_dir),
-                }),
-                // A Worker needs no MCP servers, so personal connectors from
-                // the user's Claude configuration stay out of the run.
-                disable_mcp: true,
-                additional_dirs: claude_add_dirs.clone(),
-                // The user's hooks, plugins and settings, and the project's own
-                // hooks, stay out of the run. The project's CLAUDE.md still loads.
-                isolate_customizations: true,
-                json_schema: None,
-            }, lease)
-            .await
-            .map_err(|e| StartFailure::failed(e.to_string()))
+                .map_err(|e| StartFailure::failed(e.to_string()))
+                }
+            };
+            // A stop that arrives while the provider is starting ends the start:
+            // dropping it kills the child (`kill_on_drop`), so nothing is left
+            // running. Biased, so a start that has already completed is kept and
+            // the stop is then seen by the run's own wait below.
+            let started = tokio::select! {
+                biased;
+                started = start => Some(started),
+                _ = cancelled.changed() => None,
             };
             let runner = match started {
-                Ok(r) => r,
-                Err(e) => {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => {
                     let msg = format!("Failed to start {}: {}", provider.label(), e.message);
                     record_output(&logs, execution_id, LogLevel::Error, msg.clone()).await;
                     let ended = RunEnd {
@@ -6693,16 +6722,23 @@ impl TaskExecutor {
                     });
                     return;
                 }
+                None => {
+                    // Stopped while the provider was starting: no run exists to
+                    // wait for. The stop has already recorded and announced Stopping.
+                    running_handles.write().await.remove(&task_id);
+                    if let Some(exec) = executions.write().await.get_mut(&execution_id) {
+                        exec.status = AgentStatus::Stopped;
+                        exec.stopped_at = Some(chrono::Utc::now());
+                    }
+                    announcer.end = AgentStatus::Stopped;
+                    return;
+                }
             };
 
             // A stop that reached the run while the provider was starting has
             // already recorded and announced Stopping; that stays the status.
-            if record_start_completed(&executions, execution_id).await {
-                events.agent_event(AgentEvent::RunState {
-                    task_id: task_id.to_string(),
-                    status: AgentStatus::Running,
-                });
-            }
+            // Records and announces Running under one guard (see the helper).
+            record_start_completed(&executions, &events, task_id, execution_id).await;
 
             events.agent_event(AgentEvent::PhaseChange {
                 task_id: task_id.to_string(),
@@ -9229,8 +9265,12 @@ impl TaskExecutor {
     /// The execution's record moves only from a non-terminal state: a run
     /// that already ended keeps the outcome it recorded.
     async fn announce_stopping(&self, task_id: Uuid, execution_id: Option<Uuid>) {
+        // The record and its announcement share one guard, the same one a
+        // provider start uses to record and announce Running: a start cannot
+        // announce Running after this Stopping has been announced.
+        let mut executions = self.executions.write().await;
         if let Some(id) = execution_id {
-            if let Some(exec) = self.executions.write().await.get_mut(&id) {
+            if let Some(exec) = executions.get_mut(&id) {
                 if matches!(exec.status, AgentStatus::Starting | AgentStatus::Running) {
                     exec.status = AgentStatus::Stopping;
                 }
@@ -9866,12 +9906,65 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
 /// `end_ownership_under_lease` now shares with `stop_task`. Duplicating that
 /// subprocess proof at every call site would prove the same fact five times
 /// instead of once.
+/// A test-only hold on a provider start, taken before the start is attempted:
+/// the start reports `reached` and then waits for `release`, so a test can end
+/// the run while its provider is starting. Keyed by Task, so parallel tests do
+/// not see each other's holds.
+#[cfg(test)]
+pub(crate) struct StartHold {
+    pub(crate) reached: Arc<tokio::sync::Notify>,
+    pub(crate) release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+static START_HOLDS: std::sync::Mutex<Vec<(Uuid, StartHold)>> = std::sync::Mutex::new(Vec::new());
+
+/// Arm a hold for the next provider start of `task_id`.
+#[cfg(test)]
+fn hold_provider_start(task_id: Uuid) -> StartHold {
+    let hold = StartHold {
+        reached: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let armed = StartHold { reached: hold.reached.clone(), release: hold.release.clone() };
+    START_HOLDS.lock().unwrap().push((task_id, armed));
+    hold
+}
+
+/// Wait at a held provider start, if one is armed for `task_id`. Production
+/// builds have no holds, so this compiles to nothing.
+#[cfg(test)]
+async fn await_provider_start_hold(task_id: Uuid) {
+    let armed = {
+        let mut holds = START_HOLDS.lock().unwrap();
+        holds.iter().position(|(id, _)| *id == task_id).map(|i| holds.swap_remove(i).1)
+    };
+    if let Some(hold) = armed {
+        hold.reached.notify_one();
+        hold.release.notified().await;
+    }
+}
+
 /// What [`TaskExecutor::register_gated_running_execution_for_test`] hands back.
 #[cfg(test)]
 pub(crate) struct GatedOwner {
     pub(crate) release: tokio::sync::watch::Sender<bool>,
     pub(crate) cancel_seen: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) finished: Arc<std::sync::atomic::AtomicBool>,
+    /// Notified once, when the owner observes its cancellation. Waiting on it
+    /// needs no polling; a notification sent before the wait is kept.
+    pub(crate) seen: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl GatedOwner {
+    /// Waits, bounded, until the owner has observed its cancellation. A signal
+    /// that never arrives fails the test with a message instead of hanging it.
+    pub(crate) async fn await_cancel_seen(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.seen.notified())
+            .await
+            .expect("the gated owner did not observe its cancellation signal within 10 seconds");
+    }
 }
 
 #[cfg(test)]
@@ -10128,13 +10221,16 @@ impl TaskExecutor {
     ) -> GatedOwner {
         let cancel_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_signal = Arc::new(tokio::sync::Notify::new());
         let (release, mut released) = tokio::sync::watch::channel(false);
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         let seen = cancel_seen.clone();
+        let notify = seen_signal.clone();
         let done = finished.clone();
         let handle = tokio::spawn(async move {
             let _ = cancelled.changed().await;
             seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            notify.notify_one();
             let _ = released.wait_for(|open| *open).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
@@ -10150,6 +10246,7 @@ impl TaskExecutor {
             release,
             cancel_seen,
             finished,
+            seen: seen_signal,
         }
     }
 
@@ -13859,9 +13956,7 @@ mod tests {
         let (applied, ()) = tokio::join!(
             executor.apply_polled_pr_state(id, &approved),
             async {
-                while !gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::task::yield_now().await;
-                }
+                gated.await_cancel_seen().await;
                 executor.pr_statuses.observe(&key, open_reading(Some(NEWER_AT)));
                 gated.release.send(true).expect("the owner is waiting for release");
             },
@@ -14004,9 +14099,7 @@ mod tests {
         let (applied, closed) = tokio::join!(
             executor.apply_polled_pr_state(id, &approved),
             async {
-                while !gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::task::yield_now().await;
-                }
+                gated.await_cancel_seen().await;
                 let closed = executor.pr_statuses.observe(&key, closed_reading());
                 gated.release.send(true).expect("the owner is waiting for release");
                 closed
@@ -28000,6 +28093,96 @@ VERDICT: APPROVED"
         }
     }
 
+    /// The provider start, through the real spawn path: a stop that arrives
+    /// while the start is in progress ends it, and the run is recorded and
+    /// announced in one order.
+    mod provider_start {
+        use super::*;
+        use crate::events::RecordingEventSink;
+
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        /// A repository with one commit and a Task waiting to start in it.
+        async fn startable_task(
+            executor: &Arc<TaskExecutor>,
+            temps: &[tempfile::TempDir],
+        ) -> Uuid {
+            let repo = temps[0].path().join("repository");
+            std::fs::create_dir_all(&repo).unwrap();
+            git_in(&repo, &["init", "-q", "-b", "main"]);
+            git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+            let project_id = Uuid::new_v4();
+            let repository_id = Uuid::new_v4();
+            executor.repositories.write().await.insert(
+                repository_id,
+                crate::domain::Repository {
+                    id: repository_id,
+                    local_path: repo.to_string_lossy().to_string(),
+                    remote_url: None,
+                    remote_type: None,
+                    created_at: chrono::Utc::now(),
+                },
+            );
+            let mut project = test_project(project_id, ProjectScope::Standalone);
+            project.repository_id = Some(repository_id);
+            executor.projects.write().await.insert(project_id, project);
+            let mut task = create_test_task_full("held start", project_id, TaskStatus::InProgress, 0);
+            task.phase = TaskPhase::Idle;
+            let task_id = task.id;
+            executor.tasks.write().await.insert(task_id, task.clone());
+            executor.storage.save_project_tasks(project_id, &[task]).expect("seed the board");
+            task_id
+        }
+
+        /// The run states announced for `task_id`, in the order they were sent.
+        fn announced_states(recording: &RecordingEventSink, task_id: Uuid) -> Vec<serde_json::Value> {
+            recording
+                .recorded()
+                .into_iter()
+                .filter(|(name, _)| name == "agent-event")
+                .map(|(_, payload)| payload)
+                .filter(|p| {
+                    p.get("type").and_then(|t| t.as_str()) == Some("run_state")
+                        && p.get("task_id").and_then(|t| t.as_str()) == Some(task_id.to_string().as_str())
+                })
+                .map(|p| p.get("status").cloned().unwrap_or_default())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn a_stop_during_the_provider_start_ends_the_start_and_is_the_last_status() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let _agent = crate::test_helpers::FakeProgram::install("claude", "cat >/dev/null; sleep 20").await;
+            let task_id = startable_task(&executor, &temps).await;
+
+            let hold = hold_provider_start(task_id);
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            tokio::time::timeout(WAIT, hold.reached.notified())
+                .await
+                .expect("the provider start reached its hold");
+
+            // The registered run and its record agree while the start is held.
+            let execution_id = executor.running_handles.read().await[&task_id]
+                .execution_id
+                .expect("the run names its execution");
+            assert_eq!(executor.executions.read().await[&execution_id].status, AgentStatus::Starting);
+
+            // The stop cancels the start rather than waiting for it, so it returns
+            // without timing out and the held start is gone with the run.
+            tokio::time::timeout(WAIT, executor.stop_task(task_id))
+                .await
+                .expect("the stop does not wait on the held start")
+                .expect("the stop ends the run");
+            assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
+            assert_eq!(executor.executions.read().await[&execution_id].status, AgentStatus::Stopped);
+
+            let states = announced_states(&recording, task_id);
+            assert!(!states.contains(&serde_json::json!("running")), "no Running after a stop: {states:?}");
+            assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+    }
+
     /// What SlashIt says about the run it owns, which is only ever what the
     /// executor itself holds: a handle it registered, the execution record
     /// that handle names, and a stop it is carrying out. Never a task's
@@ -29087,9 +29270,7 @@ VERDICT: APPROVED"
                 async move { executor.quiesce_for_shutdown().await }
             });
             tokio::time::timeout(Duration::from_secs(5), async {
-                while !gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::task::yield_now().await;
-                }
+                gated.await_cancel_seen().await;
             })
             .await
             .expect("the owner is told to stop");
@@ -29123,7 +29304,8 @@ VERDICT: APPROVED"
         /// skipped.
         #[tokio::test]
         async fn a_stop_during_provider_start_is_not_reverted_to_running() {
-            let (executor, _temps) = test_executor();
+            let recording = Arc::new(crate::events::RecordingEventSink::new());
+            let (executor, _temps) = test_executor_with_events(recording.clone());
             let task_id = Uuid::new_v4();
             let stopped_during_start = Uuid::new_v4();
             let started = Uuid::new_v4();
@@ -29148,7 +29330,8 @@ VERDICT: APPROVED"
             // Adverse order: the stop lands first, then the start completes.
             executor.announce_stopping(task_id, Some(stopped_during_start)).await;
             assert!(
-                !record_start_completed(&executor.executions, stopped_during_start).await,
+                !record_start_completed(&executor.executions, &executor.events, task_id, stopped_during_start)
+                    .await,
                 "a completed start does not announce Running over a stop"
             );
             assert_eq!(
@@ -29156,10 +29339,20 @@ VERDICT: APPROVED"
                 AgentStatus::Stopping,
                 "the stop is still the recorded status"
             );
+            assert_eq!(
+                run_states(&recording, task_id),
+                vec![serde_json::json!("stopping")],
+                "the last announced status is the recorded Stopping"
+            );
 
             // Control: with no stop, the start completes as Running and is announced.
-            assert!(record_start_completed(&executor.executions, started).await);
+            assert!(record_start_completed(&executor.executions, &executor.events, task_id, started).await);
             assert_eq!(executor.executions.read().await[&started].status, AgentStatus::Running);
+            assert_eq!(
+                run_states(&recording, task_id),
+                vec![serde_json::json!("stopping"), serde_json::json!("running")],
+                "the start's Running is announced after the stop, in the order it was recorded"
+            );
         }
 
         /// The owner that cannot be ended refuses the observation. The refusal
