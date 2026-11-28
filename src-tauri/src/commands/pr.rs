@@ -3071,6 +3071,9 @@ pub async fn address_pr_review_inner(
                         p.fix_uncommitted = true;
                         p.fix_commit = None;
                         p.fix_effect = effect.take();
+                        // A fix made now is a new fix: evidence for an earlier
+                        // one no longer describes it, so a Human attests again.
+                        p.fix_test_evidence = None;
                         p.last_agent_summary = Some(summary.clone());
                         if reply_text.is_some() {
                             p.pr_reply_text = reply_text;
@@ -3418,7 +3421,10 @@ pub async fn address_pr_review_inner(
                             // commit has nothing more to wait for: it is
                             // unproven, gets no reply, and a later Apply makes
                             // the fix again.
-                            Survival::Absent => item.fix_effect = None,
+                            Survival::Absent => {
+                                item.fix_effect = None;
+                                item.fix_test_evidence = None;
+                            }
                         }
                     }
                     None
@@ -3434,6 +3440,7 @@ pub async fn address_pr_review_inner(
                     // anything else: commits already made are still pushed.
                     for &idx in uncommitted {
                         updated_plan.items[idx].fix_effect = None;
+                        updated_plan.items[idx].fix_test_evidence = None;
                     }
                     let note = format!(
                         "the changes made by some review fixes are no longer in the task checkout, \
@@ -3888,6 +3895,7 @@ async fn delivered_against_remote(
         if hopeless {
             plan.items[idx].fix_commit = None;
             plan.items[idx].fix_effect = None;
+            plan.items[idx].fix_test_evidence = None;
         }
     }
     delivered
@@ -12548,6 +12556,35 @@ mod tests {
             let err = with_saved_instructions(stored, &overriding(stored, Some("again"))).unwrap_err();
             assert!(err.contains("already made"), "{err}");
         }
+    }
+
+    #[test]
+    fn reanalysis_keeps_the_test_evidence_of_a_delivered_fix() {
+        let text = comment_text(42, "same", Some("2024-05-30T00:00:00Z"));
+        let evidence = FixTestEvidence {
+            comment_id: 42,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test".into(),
+            exit_code: None,
+            tested_tree: "tree-a".into(),
+            recorded_at: chrono::Utc::now(),
+            attested_by: Some("reviewer".into()),
+        };
+        let prev_item = PrReviewItem {
+            fix_test_evidence: Some(evidence.clone()),
+            ..fixed_and_replied(42)
+        };
+        let prior = prior_plan(
+            vec![prev_item],
+            vec![text.clone()],
+            Some("2024-06-01T00:00:00Z"),
+            vec![fixed_from(&text)],
+        );
+        let mut items = vec![fresh_item(42)];
+
+        carry_forward_reanalysis_lifecycle(&mut items, &prior, &[text]);
+
+        assert_eq!(items[0].fix_test_evidence, Some(evidence));
     }
 
     #[test]
@@ -28453,6 +28490,36 @@ mod tests {
                     );
                     assert!(!plan.items[0].reply_posted, "{case}: {:?}", plan.items[0]);
                 }
+            }
+
+            /// A failed execution is not evidence: its exit status is not 0, so
+            /// the fix gets no reply and the reason is named.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_after_a_failed_test_run() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
+                    e.source = TestEvidenceSource::Executed;
+                    e.attested_by = None;
+                    e.exit_code = Some(1);
+                }
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, "echo 9001", "[]");
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(call_count(&log, "pr comment"), 0, "{synced:?}");
+                assert!(
+                    synced.errors.iter().any(|e| e.contains("no passing test evidence")),
+                    "{synced:?}"
+                );
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
             /// Evidence for another review comment does not stand for this one.
