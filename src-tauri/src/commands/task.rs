@@ -876,7 +876,7 @@ pub async fn update_task(
     // seen rather than a value read before this call.
     let amend = move |staged: &mut HashMap<Uuid, Task>| -> Result<(), String> {
         let model = edit_model(staged, task_id, params.provider, params.model.as_deref())?;
-        let review_before = staged.get(&task_id).map(|t| (t.review_mode, t.reviewer_model.clone()));
+        let mode_before = staged.get(&task_id).map(|t| t.review_mode);
         if let Some(requested) = &dependencies {
             if dependency_change(staged, task_id, requested)? {
                 if let Some(task) = staged.get_mut(&task_id) {
@@ -923,14 +923,15 @@ pub async fn update_task(
             }
         }
         // An explicit Automatic request is judged even when it matches the
-        // stored configuration. A write that names no review mode, or that
-        // changes nothing in the review configuration, is not judged, so an
-        // unrelated edit still saves a legacy Task with no reviewer.
+        // stored configuration, and so is a write that switches the mode to
+        // Automatic. Clearing the reviewer of an Automatic Task is not judged:
+        // its runs then stop in Human Review with the skip reason, as the
+        // reviewer field documents. An unrelated edit still saves a legacy Task
+        // with no reviewer.
         let explicit_automatic = params.review_mode == Some(crate::domain::task::ReviewMode::Automatic);
         if let Some(task) = staged.get(&task_id) {
-            let review_after = (task.review_mode, task.reviewer_model.clone());
-            let changed = review_before.is_some_and(|before| before != review_after);
-            if explicit_automatic || changed {
+            let switched = mode_before.is_some_and(|before| before != task.review_mode);
+            if explicit_automatic || switched {
                 crate::domain::task::check_automatic_has_reviewer(
                     task.review_mode,
                     task.reviewer_model.as_deref(),

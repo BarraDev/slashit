@@ -3447,6 +3447,76 @@ mod task_configuration_writes {
         );
     }
 
+    /// Removing the reviewer of an Automatic Task is stored, and the Task keeps
+    /// its Automatic mode: its runs then stop in Human Review with the skip reason.
+    #[tokio::test]
+    async fn removing_the_reviewer_of_an_automatic_task_is_stored() {
+        let project_id = Uuid::new_v4();
+        let mut task = backlog_task(project_id, "reviewed");
+        task.review_mode = ReviewMode::Automatic;
+        task.reviewer_model = Some("sonnet".to_string());
+        let task_id = task.id;
+        let (_tmp, app) = gui_app(project_id, vec![task]).await;
+        let mut params = new_params(task_id, None, None);
+        params.reviewer_model = Some(String::new());
+        crate::commands::task::update_task(GuiMutation::untracked(), app.state(), params)
+            .await
+            .expect("removing the reviewer is stored")
+            .expect("the task exists");
+        let stored = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+        assert_eq!(stored.reviewer_model, None);
+        assert_eq!(stored.review_mode, ReviewMode::Automatic);
+    }
+
+    /// A Manual Task with no reviewer cannot be switched to Automatic, and the
+    /// refused write changes nothing.
+    #[tokio::test]
+    async fn switching_a_task_without_a_reviewer_to_automatic_is_refused() {
+        let project_id = Uuid::new_v4();
+        let mut task = backlog_task(project_id, "unreviewed");
+        task.review_mode = ReviewMode::Manual;
+        let task_id = task.id;
+        let (_tmp, app) = gui_app(project_id, vec![task]).await;
+        let message = crate::commands::task::update_task(
+            GuiMutation::untracked(),
+            app.state(),
+            new_params(task_id, None, Some(ReviewMode::Automatic)),
+        )
+        .await
+        .expect_err("an Automatic Task needs a reviewer");
+        assert!(message.contains("AI Reviewer"), "{message}");
+        let stored = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+        assert_eq!(stored.review_mode, ReviewMode::Manual);
+        assert_eq!(stored.reviewer_model, None);
+    }
+
+    /// A Task stored before review modes and reviewers existed loads as
+    /// Automatic with no reviewer, and an unrelated edit still saves it.
+    #[tokio::test]
+    async fn a_legacy_task_without_review_fields_loads_and_an_unrelated_edit_saves_it() {
+        let project_id = Uuid::new_v4();
+        let task = backlog_task(project_id, "legacy");
+        let task_id = task.id;
+        let mut record = serde_json::to_value(&task).unwrap();
+        let object = record.as_object_mut().unwrap();
+        object.remove("review_mode");
+        object.remove("reviewer_model");
+        let legacy: crate::domain::Task = serde_json::from_value(record).unwrap();
+        assert_eq!(legacy.review_mode, ReviewMode::Automatic);
+        assert_eq!(legacy.reviewer_model, None);
+
+        let (_tmp, app) = gui_app(project_id, vec![legacy]).await;
+        let mut params = new_params(task_id, None, None);
+        params.title = Some("renamed".to_string());
+        crate::commands::task::update_task(GuiMutation::untracked(), app.state(), params)
+            .await
+            .expect("an unrelated edit saves a legacy Task")
+            .expect("the task exists");
+        let stored = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+        assert_eq!(stored.title, "renamed");
+        assert_eq!(stored.reviewer_model, None);
+    }
+
     #[tokio::test]
     async fn set_review_mode_refuses_an_unknown_mode_and_changes_nothing() {
         let (_tmp, ctx) = test_ctx().await;
