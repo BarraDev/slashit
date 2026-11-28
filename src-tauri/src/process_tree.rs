@@ -66,11 +66,14 @@ impl TreeOwner {
             unreaped: AtomicBool::new(true),
         };
         #[cfg(windows)]
-        // The child is still suspended if this fails. Ending the job ends it,
-        // and so does closing the job if the owner is dropped instead.
-        #[cfg(windows)]
+        // The child is still suspended if this fails, and when the assignment
+        // is what failed it is outside the job, which cannot reach it. So it
+        // is ended directly as well.
         if let Err(e) = owner.take_ownership(&child) {
             owner.signal();
+            if let Some(handle) = owner.leader_handle {
+                windows::terminate_process(handle);
+            }
             return Err(e);
         }
         Ok((child, owner))
@@ -203,7 +206,9 @@ pub(crate) async fn wait_for_exit_without_reaping(pid: u32) {
 #[cfg(windows)]
 mod windows {
     use std::io;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
@@ -213,7 +218,8 @@ mod windows {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, WaitForSingleObject, INFINITE, THREAD_SUSPEND_RESUME,
+        GetCurrentProcess, OpenThread, ResumeThread, TerminateProcess, WaitForSingleObject,
+        INFINITE, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
     };
 
     /// `taskkill` and spawned children must not open a console window.
@@ -341,16 +347,53 @@ mod windows {
         Ok(())
     }
 
+    /// Ends the process behind `handle` directly. Used when it is not in the
+    /// job, where ending the job cannot reach it.
+    pub(super) fn terminate_process(handle: usize) {
+        // Safety: the caller still holds the child this handle belongs to.
+        unsafe {
+            TerminateProcess(handle as HANDLE, 1);
+        }
+    }
+
+    /// A second handle to the process behind `handle`, which the caller can
+    /// wait on independently of the child. `None` if it cannot be made.
+    fn duplicate(handle: usize) -> Option<usize> {
+        let mut copy: HANDLE = std::ptr::null_mut();
+        // Safety: the current-process pseudo handle is always valid, and on
+        // success `copy` receives a handle this function's caller owns.
+        let ok = unsafe {
+            let process = GetCurrentProcess();
+            DuplicateHandle(
+                process,
+                handle as HANDLE,
+                process,
+                &mut copy,
+                PROCESS_SYNCHRONIZE,
+                0,
+                0,
+            )
+        };
+        (ok != 0).then_some(copy as usize)
+    }
+
     /// Block until the process behind `handle` has exited, without reaping it.
-    /// A process handle stays valid until it is closed, so unlike a pid it
-    /// cannot be reissued while the child that holds it is alive.
+    /// The wait uses a duplicate when one can be made: reaping the child closes
+    /// its handle, and a wait still in flight would otherwise name a closed or
+    /// reissued handle value.
     pub(super) async fn wait_for_exit(handle: usize) {
+        let copy = duplicate(handle);
         let _ = tokio::task::spawn_blocking(move || {
-            // Safety: the handle belongs to the child the caller holds, which
-            // outlives this call. The caller ends the process if this would
+            let process = copy.unwrap_or(handle) as HANDLE;
+            // Safety: `process` is the child's handle, which the caller keeps
+            // open until it has reaped it, or the duplicate this closes once
+            // the wait returns. The caller ends the process if this would
             // otherwise never return.
             unsafe {
-                WaitForSingleObject(handle as HANDLE, INFINITE);
+                WaitForSingleObject(process, INFINITE);
+                if copy.is_some() {
+                    CloseHandle(process);
+                }
             }
         })
         .await;
@@ -370,7 +413,7 @@ mod windows_tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
@@ -516,19 +559,32 @@ mod windows_tests {
         true
     }
 
-    /// Gone, or a process that has exited and not yet been reclaimed by its
-    /// last handle.
+    /// Whether the process `pid` is still running. A process that has exited
+    /// but is not yet reclaimed by its last handle counts as stopped. A probe
+    /// that fails for any other reason fails the test rather than reading as
+    /// "stopped".
     fn is_running(pid: u32) -> bool {
+        const ERROR_INVALID_PARAMETER: i32 = 87;
         // Safety: a handle this function opens and closes on every path. Its
         // only use is to wait on the process with a zero timeout.
         unsafe {
             let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if handle.is_null() {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(ERROR_INVALID_PARAMETER),
+                    "opening pid {pid} for a probe: {error}"
+                );
                 return false;
             }
-            let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+            let state = WaitForSingleObject(handle, 0);
             CloseHandle(handle);
-            running
+            assert!(
+                state == WAIT_TIMEOUT || state == WAIT_OBJECT_0,
+                "probing pid {pid} failed with {state}"
+            );
+            state == WAIT_TIMEOUT
         }
     }
 
