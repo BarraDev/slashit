@@ -30,7 +30,10 @@
 //! descendant of it. It uses `--force-with-lease` for the comparison, after
 //! proving the fast-forward locally; nothing is ever rewritten.
 //!
-//! Residual limits. The pull request is read again after the record is written
+//! Residual limits. A settlement of an unsettled record reads the remote before
+//! its compare-and-set write, which is local. A remote move in between is not
+//! seen; the record then states what was read, and the next request reads the
+//! remote again. The pull request is read again after the record is written
 //! and before the push, but GitHub can still merge or close it in the moments
 //! between that read and the push, and the push then reaches the branch. A repeated request for a commit already recorded as published
 //! from the same branch to the same pull request is answered from the record,
@@ -53,6 +56,7 @@ use crate::domain::publication::{
     classify_outcome, reconcile, replay, start_refusal, PrPublication, PublicationState, PullRequestObservation,
     Replay, StartObservation,
 };
+use crate::domain::task::FixEffect;
 use crate::domain::{Task, TaskStatus};
 use crate::lifecycle::{self, RecordWriteError};
 use crate::worktree::delivery::RemoteBranch;
@@ -315,6 +319,9 @@ struct DeliveredFix {
     index: usize,
     comment_id: Option<u64>,
     commit: String,
+    /// The effect the remote read proved present in the branch tip. The write
+    /// clears the marker only while the item still records this same effect.
+    effect: FixEffect,
 }
 
 /// The review fixes of the Task's plan that `remote` provably holds, by the
@@ -338,7 +345,12 @@ async fn delivered_review_fixes(
         .into_iter()
         .filter_map(|index| {
             let item = &plan.items[index];
-            Some(DeliveredFix { index, comment_id: item.comment_id, commit: item.fix_commit.clone()? })
+            Some(DeliveredFix {
+                index,
+                comment_id: item.comment_id,
+                commit: item.fix_commit.clone()?,
+                effect: item.fix_effect.clone()?,
+            })
         })
         .collect();
     fixes.sort_by_key(|f| f.index);
@@ -376,12 +388,20 @@ async fn write_publication_settling(
             if task.pr_publication.as_ref() == expected {
                 task.pr_publication = Some(record.clone());
                 recorded.store(true, Ordering::SeqCst);
-                if let Some(plan) = task.pr_review_plan.as_mut() {
+                // A recorded residue is evidence of edits the plan does not account for
+                // (a failed fix left them in the checkout). While it stands, no marker
+                // is cleared, however the remote reads.
+                let residue_free = task.review_fix_residue.is_none();
+                if let Some(plan) = task.pr_review_plan.as_mut().filter(|_| residue_free) {
                     for fix in delivered {
                         if let Some(item) = plan.items.get_mut(fix.index) {
+                            // Only the commit and effect the remote read proved are cleared:
+                            // a later Apply that re-records the item (no commit, or another
+                            // commit and effect) keeps its marker.
                             if item.fix_done
                                 && item.comment_id == fix.comment_id
                                 && item.fix_commit.as_deref() == Some(fix.commit.as_str())
+                                && item.fix_effect.as_ref() == Some(&fix.effect)
                             {
                                 item.fix_uncommitted = false;
                             }
@@ -445,12 +465,29 @@ pub(in crate::commands::pr) async fn record_approved_publication(
             ));
         }
     }
+    let settles_matching = existing.as_ref().is_some_and(|r| same(r) && r.needs_reconciliation());
+    if settles_matching {
+        // Settling an unsettled record is a claim that the remote holds the commit.
+        // The caller's read is not taken as proof here: the remote is read again,
+        // and a record the remote does not confirm stays as it is (Pending or Unknown).
+        // The read precedes the compare-and-set write below, so the record claims only
+        // what was read; a remote move between the two is a residual limit (module docs).
+        let working_dir = resolve_repository_dir(state, task_id).await?;
+        if !remote_holds(&working_dir, branch, commit).await? {
+            return Err(format!(
+                "The publication of {} to {} is not confirmed by the remote branch, so it was not \
+                 settled as published. It stays unsettled until GitHub confirms it.",
+                short_commit(commit),
+                pr_url,
+            ));
+        }
+    }
     let now = chrono::Utc::now();
     let record = match existing.as_ref() {
         // The same publication, settled by the remote read: only its outcome and
         // update time change. Its request, the remote head it was made against and
         // its original request time stay as they were recorded.
-        Some(recorded) if same(recorded) && recorded.needs_reconciliation() => PrPublication {
+        Some(recorded) if settles_matching => PrPublication {
             state: PublicationState::Published {},
             updated_at: now,
             ..recorded.clone()
@@ -487,6 +524,14 @@ async fn refuse_while_running(state: &crate::AppState, task_id: Uuid) -> Result<
         }
     }
     Ok(())
+}
+
+/// Whether the remote branch, read now, holds `commit`. `Err` when the remote
+/// cannot be read, so an unreadable remote never confirms anything.
+async fn remote_holds(working_dir: &str, branch: &str, commit: &str) -> Result<bool, String> {
+    let remote = RemoteBranch::refresh(working_dir, Some(branch)).await;
+    let head = remote_head_of(&remote)?;
+    Ok(commit_on_remote(working_dir, commit, &head).await == Some(true))
 }
 
 /// Whether `commit` is on the remote: the remote head itself, or reachable from
@@ -761,9 +806,13 @@ mod orchestration {
     //! The publish command against a real bare remote. GitHub's answer is the
     //! only stand-in ([`super::test_seam`]); every Git effect is real.
 
-    use super::{inspect, record_approved_publication, remote_head_of, test_seam};
+    use super::{
+        inspect, record_approved_publication, remote_head_of, test_seam, write_publication_settling, DeliveredFix,
+    };
     use crate::domain::publication::{PrPublication, PublicationState};
-    use crate::domain::task::{FixEffect, HumanReviewRecord, PrReviewDecision, PrReviewItem, PrReviewPlan};
+    use crate::domain::task::{
+        FixEffect, HumanReviewRecord, PrReviewDecision, PrReviewItem, PrReviewPlan, ReviewFixResidue,
+    };
     use crate::domain::{AgentConfig, AgentType, Project, ProjectScope, Repository, Task, TaskStatus};
     use crate::test_helpers::create_test_task_full;
     use crate::worktree::delivery;
@@ -1009,6 +1058,20 @@ mod orchestration {
 
         async fn record(&self) -> Option<PrPublication> {
             self.task().await.pr_publication
+        }
+
+        /// The publication record as the board file on disk holds it.
+        fn persisted_record(&self) -> Option<PrPublication> {
+            let board = self.state.storage.load_project_tasks(self.project_id).unwrap();
+            board.into_iter().find(|t| t.id == self.task_id).unwrap().pr_publication
+        }
+
+        /// Restart: the in-memory Task is rebuilt from the board file, so what
+        /// the next request sees is exactly what was persisted.
+        async fn reload_from_disk(&self) {
+            let board = self.state.storage.load_project_tasks(self.project_id).unwrap();
+            let task = board.into_iter().find(|t| t.id == self.task_id).unwrap();
+            self.state.task.tasks.write().await.insert(self.task_id, task);
         }
 
         /// Write a publication record as a crash would have left it.
@@ -1281,6 +1344,113 @@ mod orchestration {
         assert_eq!(settled.request_id, recorded.request_id, "the retry keeps the original request");
         assert_eq!(settled.remote_before, recorded.remote_before);
         assert_eq!(settled.requested_at, recorded.requested_at);
+    }
+
+    #[tokio::test]
+    async fn a_pending_record_reloaded_from_disk_settles_with_its_full_provenance() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        // A restart rebuilds the Task from the board file.
+        fx.reload_from_disk().await;
+        assert_eq!(fx.persisted_record(), Some(recorded.clone()), "the persisted record is the recorded one");
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the reloaded pending record is settled");
+        let settled = fx.persisted_record().expect("the settled record is on disk");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the request survives the reload");
+        assert_eq!(settled.remote_before, recorded.remote_before, "the remote head before is kept");
+        assert_eq!(settled.requested_at, recorded.requested_at, "the request time is kept");
+        assert_eq!(settled.commit, recorded.commit);
+        assert_eq!(settled.branch, recorded.branch);
+        assert_eq!(settled.pr_url, recorded.pr_url);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_record_reloaded_from_disk_settles_only_once_the_remote_confirms_it() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = PrPublication {
+            state: PublicationState::Unknown { reason: "the push outcome was not read back".into() },
+            ..pending_record(&c1, &fx.base)
+        };
+        fx.leave_record(recorded.clone()).await;
+        fx.reload_from_disk().await;
+
+        // Negative control: the remote does not hold the commit, so the unknown
+        // outcome is not settled as published, and nothing on disk changes.
+        let error = record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect_err("an unconfirmed unknown record is not settled");
+        assert!(error.contains("not confirmed by the remote"), "{error}");
+        assert_eq!(fx.persisted_record(), Some(recorded.clone()), "the unknown record stays unknown on disk");
+        assert_eq!(fx.record().await, Some(recorded.clone()), "and in memory");
+
+        // Once the remote holds the commit, the same record settles, keeping its provenance.
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the confirmed unknown record is settled");
+        let settled = fx.persisted_record().expect("the settled record is on disk");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id);
+        assert_eq!(settled.remote_before, recorded.remote_before);
+        assert_eq!(settled.requested_at, recorded.requested_at);
+    }
+
+    #[tokio::test]
+    async fn a_delivered_fix_clears_its_marker_only_for_the_effect_it_proved_and_never_under_a_residue() {
+        let fx = fixture().await;
+        let (fix_commit, effect) = fx.fix_committed("fixed.txt").await;
+        fx.seed_plan_with_unpublished_fix(&fix_commit, effect.clone()).await;
+        let record = PrPublication {
+            state: PublicationState::Published {},
+            ..pending_record(&fix_commit, &fx.base)
+        };
+        let delivered = |effect: FixEffect| DeliveredFix {
+            index: 0,
+            comment_id: Some(7),
+            commit: fix_commit.clone(),
+            effect,
+        };
+        // A later Apply recorded another effect for this item: the proof is for
+        // a different edit, so the marker stays.
+        let other = FixEffect { before_tree: effect.after_tree.clone(), after_tree: effect.before_tree.clone() };
+        write_publication_settling(&fx.state, fx.task_id, None, &record, &[delivered(other)])
+            .await
+            .expect("the settled record is written");
+        assert!(fx.plan_item().await.fix_uncommitted, "a different effect does not clear the marker");
+
+        // Residue recorded for the checkout: no marker is cleared, however the
+        // remote reads.
+        let residue = ReviewFixResidue {
+            attempt_id: Uuid::new_v4(),
+            branch: BRANCH.to_string(),
+            checkout_path: fx.checkout.to_string_lossy().to_string(),
+            base_head: fx.base.clone(),
+            reason: "an AI Review fix applied, but its edits were not committed".into(),
+            commit_authorized: false,
+            apply_scope: false,
+            awaiting_commit: false,
+        };
+        fx.state.task.tasks.write().await.get_mut(&fx.task_id).unwrap().review_fix_residue = Some(residue);
+        write_publication_settling(&fx.state, fx.task_id, Some(&record), &record, &[delivered(effect.clone())])
+            .await
+            .expect("the settled record is written");
+        assert!(fx.plan_item().await.fix_uncommitted, "a standing residue keeps every marker");
+
+        // The proven effect, with no residue, clears it on disk as well as in memory.
+        fx.state.task.tasks.write().await.get_mut(&fx.task_id).unwrap().review_fix_residue = None;
+        write_publication_settling(&fx.state, fx.task_id, Some(&record), &record, &[delivered(effect)])
+            .await
+            .expect("the settled record is written");
+        assert!(!fx.plan_item().await.fix_uncommitted, "the proven effect clears the marker");
+        assert!(!fx.persisted_plan_item().fix_uncommitted, "and the cleared marker is on disk");
     }
 
     #[tokio::test]
