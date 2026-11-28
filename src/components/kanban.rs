@@ -1217,6 +1217,24 @@ fn PrReviewModal(
     let busy_memo = Memo::new(move |_| loading.get() || applying.get() || discussing.get());
     let busy = move || busy_memo.get();
 
+    // The review list's shape and row keys. Each changes only when the list
+    // itself changes, so a row is not rebuilt on every edit to another item.
+    let list_shape = Memo::new(move |_| plan.with(|p| match p {
+        None => ReviewListShape::Absent,
+        Some(p) if p.comments.is_empty() => ReviewListShape::NoComments,
+        Some(p) if p.items.is_empty() => ReviewListShape::NoItems,
+        Some(_) => ReviewListShape::Items,
+    }));
+    let visible_item_keys = Memo::new(move |_| plan.with(|p| p.as_ref().map(|p| {
+        p.items.iter().enumerate()
+            .filter(|(_, it)| item_visible(it, p))
+            .map(|(idx, it)| review_item_key(it, idx))
+            .collect::<Vec<String>>()
+    }).unwrap_or_default()));
+    let hidden_items = Memo::new(move |_| plan.with(|p| p.as_ref().map_or(0, |p| {
+        p.items.iter().filter(|it| !item_visible(it, p)).count()
+    })));
+
     // Auto-scroll the modal's scrollable body to the top whenever a fresh
     // apply/dry-run result lands, so the new result panel (rendered at the
     // top of the items list) is immediately visible without manual scrolling.
@@ -1762,50 +1780,48 @@ fn PrReviewModal(
                                 }
                             })}
 
-                            // Items list
-                            {move || plan.get().map(|p| {
-                                if p.comments.is_empty() {
-                                    return view! {
-                                        <div class="rounded-md border border-white/10 bg-white/[0.03] p-4 text-sm text-white/60">
-                                            <div class="font-medium text-white/80 mb-1">"No reviewer comments yet"</div>
-                                            <p>{format!(
-                                                "{} did not receive any review comments, conversation comments, or inline comments. Click Re-analyze once a reviewer leaves feedback.",
-                                                p.pr_url,
-                                            )}</p>
-                                        </div>
-                                    }.into_any();
-                                }
-                                if p.items.is_empty() {
-                                    return view! {
-                                        <div class="rounded-md border border-amber-500/20 bg-amber-500/[0.04] p-4 text-sm text-white/70">
-                                            <div class="font-medium text-amber-200 mb-1">"Triage returned no structured items"</div>
-                                            <p class="text-white/60">"The agent could not produce a JSON plan. Raw output below — Re-analyze, or paste a manual decision into the items list above."</p>
-                                            <pre class="mt-2 text-xs whitespace-pre-wrap font-mono text-white/50 max-h-60 overflow-y-auto">{p.raw_plan.clone()}</pre>
-                                        </div>
-                                    }.into_any();
-                                }
-                                let total = p.items.len();
-                                let visible: Vec<(usize, PrReviewItem)> = p.items.iter().enumerate()
-                                    .filter(|(_, it)| item_visible(it, &p))
-                                    .map(|(idx, it)| (idx, it.clone()))
-                                    .collect();
-                                let visible_count = visible.len();
-                                let hidden = total.saturating_sub(visible_count);
-                                let task_id = task.get_untracked().map(|t| t.id.to_string()).unwrap_or_default();
-                                let items_view = visible.into_iter().map(|(idx, item)| {
-                                    render_review_item(idx, item, task_id.clone(), plan, busy_memo, item_status, auto_push)
-                                }).collect_view();
-                                view! {
-                                    <div class="space-y-2">
-                                        {(hidden > 0).then(|| view! {
-                                            <div class="text-[11px] text-white/45 px-1">
-                                                {format!("{} hidden (already addressed before last apply)", hidden)}
-                                            </div>
-                                        })}
-                                        {items_view}
+                            // Items list. Only the list's shape is tracked here; each row is keyed by
+                            // its review item, so filtering or reordering moves rows instead of
+                            // rebinding their typed state to another comment.
+                            {move || match list_shape.get() {
+                                ReviewListShape::Absent => ().into_any(),
+                                ReviewListShape::NoComments => view! {
+                                    <div class="rounded-md border border-white/10 bg-white/[0.03] p-4 text-sm text-white/60">
+                                        <div class="font-medium text-white/80 mb-1">"No reviewer comments yet"</div>
+                                        <p>{move || plan.with(|p| p.as_ref().map(|p| format!(
+                                            "{} did not receive any review comments, conversation comments, or inline comments. Click Re-analyze once a reviewer leaves feedback.",
+                                            p.pr_url,
+                                        )).unwrap_or_default())}</p>
                                     </div>
-                                }.into_any()
-                            })}
+                                }.into_any(),
+                                ReviewListShape::NoItems => view! {
+                                    <div class="rounded-md border border-amber-500/20 bg-amber-500/[0.04] p-4 text-sm text-white/70">
+                                        <div class="font-medium text-amber-200 mb-1">"Triage returned no structured items"</div>
+                                        <p class="text-white/60">"The agent could not produce a JSON plan. Raw output below — Re-analyze, or paste a manual decision into the items list above."</p>
+                                        <pre class="mt-2 text-xs whitespace-pre-wrap font-mono text-white/50 max-h-60 overflow-y-auto">{move || plan.with(|p| p.as_ref().map(|p| p.raw_plan.clone()).unwrap_or_default())}</pre>
+                                    </div>
+                                }.into_any(),
+                                ReviewListShape::Items => {
+                                    let task_id = task.get_untracked().map(|t| t.id.to_string()).unwrap_or_default();
+                                    view! {
+                                        <div class="space-y-2">
+                                            {move || {
+                                                let hidden = hidden_items.get();
+                                                (hidden > 0).then(|| view! {
+                                                    <div class="text-[11px] text-white/45 px-1">
+                                                        {format!("{} hidden (already addressed before last apply)", hidden)}
+                                                    </div>
+                                                })
+                                            }}
+                                            <For
+                                                each=move || visible_item_keys.get()
+                                                key=|key| key.clone()
+                                                children=move |key| render_review_item(key, task_id.clone(), plan, busy_memo, item_status, auto_push)
+                                            />
+                                        </div>
+                                    }.into_any()
+                                }
+                            }}
                         </Show>
                     </div>
 
@@ -2082,23 +2098,68 @@ fn evidence_provenance(e: &FixTestEvidence) -> String {
 /// that the tests passed for it while no evidence applies. The attestation
 /// names the command the person ran; the backend binds it to this fix's tree
 /// and to the account that made it.
-fn render_test_evidence(
-    item: &PrReviewItem,
-    task_id: String,
+/// The review item a row shows, keyed by its comment. An item without a comment
+/// is keyed by its position in the plan, which is the only identity it has.
+fn review_item_key(item: &PrReviewItem, position: usize) -> String {
+    match item.comment_id {
+        Some(id) => format!("comment-{id}"),
+        None => format!("item-{position}"),
+    }
+}
+
+/// The position of the item a row key names, if the plan still holds it.
+fn review_item_position(items: &[PrReviewItem], key: &str) -> Option<usize> {
+    items.iter().enumerate().position(|(idx, it)| review_item_key(it, idx) == key)
+}
+
+/// The item a row key names, if the plan still holds it.
+fn review_item_at<'a>(items: &'a [PrReviewItem], key: &str) -> Option<&'a PrReviewItem> {
+    review_item_position(items, key).and_then(|idx| items.get(idx))
+}
+
+/// Which body the review list shows; the list is rebuilt only when this changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewListShape {
+    Absent,
+    NoComments,
+    NoItems,
+    Items,
+}
+
+/// The state a review row owns. It is created with the row, so it stays with
+/// the comment the row is keyed by, whatever else the list does.
+#[derive(Clone, Copy)]
+struct ReviewRow {
+    key: StoredValue<String>,
+    task_id: StoredValue<String>,
     plan: RwSignal<Option<PrReviewPlan>>,
     busy: Memo<bool>,
-) -> AnyView {
-    let Some(comment_id) = item.comment_id.filter(|_| item.fix_done) else {
+    item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
+    auto_push: RwSignal<bool>,
+    command: RwSignal<String>,
+    attest_error: RwSignal<Option<String>>,
+}
+
+/// Whether the evidence block is shown: while any record is stored, and for a
+/// fix that may be attested, so the record stays visible when it stops applying.
+fn shows_test_evidence(item: &PrReviewItem) -> bool {
+    item.test_attestation_target().is_some()
+        || !matches!(item.test_evidence_status(), TestEvidenceStatus::Absent)
+}
+
+fn render_test_evidence(item: &PrReviewItem, row: ReviewRow) -> AnyView {
+    if !shows_test_evidence(item) {
         return view! { <span></span> }.into_any();
-    };
+    }
+    let target = item.test_attestation_target();
     let status = item.test_evidence_status();
     let current = matches!(status, TestEvidenceStatus::Current(_));
     let text = test_evidence_text(status);
-    let command = RwSignal::new(String::new());
-    let attest_error = RwSignal::new(None::<String>);
+    let (command, attest_error, plan, busy) = (row.command, row.attest_error, row.plan, row.busy);
 
     let on_attest = move |_: leptos::ev::MouseEvent| {
-        let task_id = task_id.clone();
+        let Some(comment_id) = target else { return };
+        let task_id = row.task_id.get_value();
         let text = command.get_untracked().trim().to_string();
         attest_error.set(None);
         spawn_local(async move {
@@ -2130,7 +2191,7 @@ fn render_test_evidence(
     view! {
         <div class="text-[11px] space-y-1" data-testid="pr-review-item-test-evidence">
             <div class=if current { "text-emerald-300/80" } else { "text-amber-300/80" }>{text}</div>
-            {(!current).then(|| view! {
+            {target.map(|_| view! {
                 <div class="flex items-center gap-2 flex-wrap">
                     <input
                         type="text"
@@ -2158,15 +2219,37 @@ fn render_test_evidence(
     .into_any()
 }
 
+/// One keyed row of the review list. The row's record is read from the plan by
+/// its key, so an edit or a re-analysis shows in place; the row's typed state
+/// (the test command and its error) is created here and never moves to another
+/// comment.
 fn render_review_item(
-    idx: usize,
-    item: PrReviewItem,
+    key: String,
     task_id: String,
     plan: RwSignal<Option<PrReviewPlan>>,
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     auto_push: RwSignal<bool>,
 ) -> impl IntoView {
+    let key = StoredValue::new(key);
+    let record = Memo::new(move |_| plan.with(|p| {
+        p.as_ref().and_then(|p| review_item_at(&p.items, &key.get_value())).cloned()
+    }));
+    let row = ReviewRow {
+        key,
+        task_id: StoredValue::new(task_id),
+        plan,
+        busy,
+        item_status,
+        auto_push,
+        command: RwSignal::new(String::new()),
+        attest_error: RwSignal::new(None::<String>),
+    };
+    move || record.get().map(|item| review_item_body(item, row))
+}
+
+fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
+    let ReviewRow { key, plan, busy, item_status, auto_push, .. } = row;
     let comment_id = item.comment_id;
     let related = plan.get_untracked()
         .and_then(|p| comment_id.and_then(|id| p.comments.into_iter().find(|c| c.id == Some(id))));
@@ -2177,11 +2260,14 @@ fn render_review_item(
         .and_then(|c| c.author_association.clone())
         .unwrap_or_else(|| "UNKNOWN".to_string());
 
-    // Apply a mutation to the item at `idx` inside the (possibly absent) plan.
+    // Apply a mutation to the item this row is keyed by, inside the (possibly absent) plan.
     let update_item = move |mutate: &dyn Fn(&mut PrReviewItem)| {
+        let key = key.get_value();
         plan.update(|opt| {
-            if let Some(it) = opt.as_mut().and_then(|p| p.items.get_mut(idx)) {
-                mutate(it);
+            if let Some(p) = opt.as_mut() {
+                if let Some(idx) = review_item_position(&p.items, &key) {
+                    mutate(&mut p.items[idx]);
+                }
             }
         });
     };
@@ -2248,7 +2334,7 @@ fn render_review_item(
         PrReviewDecisionKind::Question => "question",
     };
 
-    let test_evidence = render_test_evidence(&item, task_id, plan, busy);
+    let test_evidence = render_test_evidence(&item, row);
 
     view! {
         <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string())>
@@ -2413,7 +2499,7 @@ fn render_review_item(
                             data-testid="pr-review-item-override"
                             on:input=on_change_input
                             prop:value=move || plan.with(|p| p.as_ref()
-                                .and_then(|p| p.items.get(idx))
+                                .and_then(|p| review_item_at(&p.items, &key.get_value()))
                                 .and_then(|i| i.proposed_change_override.clone())
                                 .unwrap_or_else(|| override_text.clone()))
                             disabled=move || busy.get() || instruction_locked
@@ -3550,6 +3636,7 @@ fn KanbanTaskCard(
 mod tests {
     use super::approved_after_decision_change;
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
+    use super::{review_item_at, review_item_key, review_item_position, shows_test_evidence};
     use super::next_card_id;
     use crate::models::task::{
         FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
@@ -3848,6 +3935,79 @@ mod tests {
             test_evidence_text(TestEvidenceStatus::Absent),
             "No test evidence is recorded for this fix."
         );
+    }
+
+    /// Stored evidence stays visible when its fix is undone or its item has no
+    /// comment identity; only a made fix with a comment identity takes new
+    /// attestation.
+    #[test]
+    fn stored_test_evidence_stays_visible_when_it_no_longer_applies() {
+        let mut undone = review_item(7, "fix", true);
+        undone.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
+        assert!(shows_test_evidence(&undone));
+        assert!(undone.test_attestation_target().is_none());
+        assert!(matches!(undone.test_evidence_status(), TestEvidenceStatus::Invalidated(_)));
+
+        let mut no_comment: PrReviewItem = serde_json::from_value(serde_json::json!({
+            "summary": "s", "decision": "fix", "reasoning": "r",
+            "proposed_change": "p", "approved": true, "fix_done": true,
+        }))
+        .unwrap();
+        no_comment.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
+        assert!(shows_test_evidence(&no_comment));
+        assert!(no_comment.test_attestation_target().is_none());
+
+        let mut fresh = review_item(7, "fix", true);
+        fresh.fix_done = true;
+        assert!(shows_test_evidence(&fresh), "a made fix offers an attestation");
+        assert_eq!(fresh.test_attestation_target(), Some(7));
+
+        let untouched = review_item(7, "fix", true);
+        assert!(!shows_test_evidence(&untouched));
+    }
+
+    /// A row is keyed by its comment, so filtering or reordering the list
+    /// never hands its record, or an attestation, to another comment.
+    #[test]
+    fn review_rows_follow_their_comment_through_filter_and_reorder() {
+        let mut first = review_item(7, "fix", true);
+        first.fix_done = true;
+        let second = review_item(8, "skip", false);
+        let positional: PrReviewItem = serde_json::from_value(serde_json::json!({
+            "summary": "s", "decision": "question", "reasoning": "r",
+            "proposed_change": "p", "approved": false,
+        }))
+        .unwrap();
+        let items = vec![first, second, positional];
+        let keys: Vec<String> = items.iter().enumerate()
+            .map(|(idx, it)| review_item_key(it, idx))
+            .collect();
+        assert_eq!(keys, vec!["comment-7", "comment-8", "item-2"]);
+
+        // Filtered (comment 7 hidden) and reordered: a comment's key still names
+        // its own item at its new position, and a hidden comment has no record.
+        let reordered = vec![items[1].clone()];
+        assert_eq!(review_item_at(&reordered, "comment-8").and_then(|i| i.comment_id), Some(8));
+        assert_eq!(review_item_position(&reordered, "comment-8"), Some(0));
+        assert!(review_item_at(&reordered, "comment-7").is_none(), "a hidden item has no row record");
+        let swapped = vec![items[1].clone(), items[0].clone()];
+        assert_eq!(review_item_position(&swapped, "comment-7"), Some(1));
+        assert_eq!(review_item_at(&swapped, "comment-7").map(|i| i.fix_done), Some(true));
+    }
+
+    /// Attested evidence for a comment, used to exercise the evidence gate.
+    fn attested_evidence(comment_id: u64, tree: &str) -> FixTestEvidence {
+        FixTestEvidence {
+            comment_id,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test -p slashit-frontend".into(),
+            exit_code: None,
+            tested_tree: tree.into(),
+            recorded_at: chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+            attested_by: Some("reviewer".into()),
+        }
     }
 
     /// A plan item as the backend returns it; lifecycle fields start unset.

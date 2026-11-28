@@ -430,6 +430,12 @@ impl PrReviewItem {
         }
     }
 
+    /// The comment a Human may attest tests for: the fix is made and the item
+    /// has a stable comment identity. `None` means no new attestation is offered.
+    pub fn test_attestation_target(&self) -> Option<u64> {
+        if self.fix_done { self.comment_id } else { None }
+    }
+
     /// The instruction the backend will act on: the override when it has text,
     /// otherwise the Worker's original proposal.
     pub fn effective_proposed_change(&self) -> &str {
