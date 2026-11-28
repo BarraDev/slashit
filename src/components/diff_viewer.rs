@@ -380,30 +380,50 @@ pub struct DiffViewMemory {
 /// The file being read: the last one whose section starts at or above the
 /// top of the scrolled pane. `tops` are the sections' offsets in the pane, in
 /// order.
+/// How far short of a section's top a scroll position may be and still count
+/// as having reached it. Shared by selection and restoring, so a restored
+/// position never selects a file it was not saved in.
+const SELECT_TOLERANCE: f64 = 1.0;
+
 fn current_file(tops: &[f64], scroll_top: f64) -> Option<usize> {
     if tops.is_empty() {
         return None;
     }
-    Some(tops.iter().rposition(|&top| top <= scroll_top + 1.0).unwrap_or(0))
+    Some(tops.iter().rposition(|&top| top <= scroll_top + SELECT_TOLERANCE).unwrap_or(0))
 }
 
-/// The reader's place, as a file and an offset into it.
-fn anchor_at(paths: &[String], tops: &[f64], scroll_top: f64) -> Option<DiffAnchor> {
-    let idx = current_file(tops, scroll_top)?;
+/// The file being read in a pane. A pane scrolled to its bottom reads the last
+/// file: a short last file cannot bring its header to the top, so the header
+/// position alone would name the file before it. Unscrollable panes read from
+/// the top.
+fn current_in_view(tops: &[f64], scroll_top: f64, client: f64, end: f64) -> Option<usize> {
+    let at_bottom = end > client && scroll_top + client >= end - SELECT_TOLERANCE;
+    if at_bottom {
+        tops.len().checked_sub(1)
+    } else {
+        current_file(tops, scroll_top)
+    }
+}
+
+/// The reader's place in file `idx`, as that file and an offset into it.
+fn anchor_at(paths: &[String], tops: &[f64], idx: usize, scroll_top: f64) -> Option<DiffAnchor> {
     Some(DiffAnchor {
         path: paths.get(idx)?.clone(),
-        offset: (scroll_top - tops[idx]).max(0.0),
+        offset: (scroll_top - tops.get(idx)?).max(0.0),
     })
 }
 
 /// Where to scroll a newly rendered diff so the reader is back at `anchor`.
-/// The offset is kept inside the file's section when the file shrank. `None`
+/// The offset is kept inside the file's section when the file shrank, and
+/// stops short of the next section so it is not selected instead. `None`
 /// when the file is no longer in the diff. `end` is the pane's scroll height.
 fn restored_scroll_top(anchor: &DiffAnchor, paths: &[String], tops: &[f64], end: f64) -> Option<f64> {
     let idx = paths.iter().position(|p| *p == anchor.path)?;
     let top = *tops.get(idx)?;
     let next = tops.get(idx + 1).copied().unwrap_or(end);
-    Some(top + anchor.offset.min((next - top - 1.0).max(0.0)))
+    // One pixel more than the tolerance, so the position rounds below `next - SELECT_TOLERANCE`.
+    let room = (next - top - SELECT_TOLERANCE - 1.0).max(0.0);
+    Some(top + anchor.offset.min(room))
 }
 
 /// The offsets of the file sections directly inside a diff pane.
@@ -501,8 +521,9 @@ pub fn DiffViewer(
         let Some(el) = pane.try_get_untracked().flatten() else { return };
         let tops = section_tops(&el);
         let top = f64::from(el.scroll_top());
-        current.try_set(current_file(&tops, top));
-        let anchor = paths.try_with_value(|p| anchor_at(p, &tops, top)).flatten();
+        let idx = current_in_view(&tops, top, f64::from(el.client_height()), f64::from(el.scroll_height()));
+        current.try_set(idx);
+        let anchor = idx.and_then(|idx| paths.try_with_value(|p| anchor_at(p, &tops, idx, top)).flatten());
         memory.try_update_value(|m| m.anchor = anchor);
     };
     // Back to where the reader was, once the sections are laid out.
@@ -521,7 +542,8 @@ pub fn DiffViewer(
             if let Some(top) = restored {
                 el.set_scroll_top(top.round() as i32);
             }
-            current.try_set(current_file(&tops, f64::from(el.scroll_top())));
+            let idx = current_in_view(&tops, f64::from(el.scroll_top()), f64::from(el.client_height()), end);
+            current.try_set(idx);
         });
     });
     // Open a file and bring its header to the top of the pane.
@@ -536,45 +558,59 @@ pub fn DiffViewer(
         });
     };
 
+    // Both file lists are keyed by path, each row carrying its own file record
+    // and collapse signal.
+    let rows: Vec<(usize, DiffFile, RwSignal<bool>)> = files
+        .into_iter()
+        .zip(file_signals)
+        .enumerate()
+        .map(|(idx, (file, collapsed))| (idx, file, collapsed))
+        .collect();
+
     let nav = (file_count > 1).then(|| {
-        let items = files.iter().enumerate().map(|(idx, file)| {
-            let (name, dir) = split_path(&file.path);
-            let (name, dir) = (name.to_string(), dir.to_string());
-            let (adds, dels) = (file.additions, file.deletions);
-            let collapsed = file_signals[idx];
-            let is_current = move || current.get() == Some(idx);
-            view! {
-                <li>
-                    <button
-                        data-testid="diff-file-nav-item"
-                        data-path=file.path.clone()
-                        aria-current=move || if is_current() { "true" } else { "false" }
-                        title=file.path.clone()
-                        class=move || format!(
-                            "w-full text-left px-2 py-1 rounded transition-colors {}",
-                            if is_current() { "bg-blue-500/15 text-white/90" } else { "text-white/60 hover:bg-white/[0.05] hover:text-white/80" }
-                        )
-                        on:click=move |_| jump(idx, collapsed)
-                    >
-                        <span class="flex items-center gap-2 text-xs">
-                            <span class="font-mono truncate">{name}</span>
-                            <span class="ml-auto shrink-0 text-emerald-400">{"+"}{adds}</span>
-                            <span class="shrink-0 text-red-400">{"-"}{dels}</span>
-                        </span>
-                        {(!dir.is_empty()).then(|| view! {
-                            <span class="block text-[11px] font-mono text-white/30 truncate">{dir}</span>
-                        })}
-                    </button>
-                </li>
-            }
-        }).collect_view();
+        let nav_rows = rows.clone();
         view! {
             <nav
                 data-testid="diff-file-nav"
                 aria-label="Changed files"
                 class="w-56 shrink-0 overflow-y-auto rounded-lg border border-white/[0.06] bg-white/[0.02] p-1"
             >
-                <ul class="space-y-0.5">{items}</ul>
+                <ul class="space-y-0.5">
+                    <For
+                        each=move || nav_rows.clone()
+                        key=|(_, file, _)| file.path.clone()
+                        children=move |(idx, file, collapsed)| {
+                            let (name, dir) = split_path(&file.path);
+                            let (name, dir) = (name.to_string(), dir.to_string());
+                            let (adds, dels) = (file.additions, file.deletions);
+                            let is_current = move || current.get() == Some(idx);
+                            view! {
+                                <li>
+                                    <button
+                                        data-testid="diff-file-nav-item"
+                                        data-path=file.path.clone()
+                                        aria-current=move || if is_current() { "true" } else { "false" }
+                                        title=file.path.clone()
+                                        class=move || format!(
+                                            "w-full text-left px-2 py-1 rounded transition-colors {}",
+                                            if is_current() { "bg-blue-500/15 text-white/90" } else { "text-white/60 hover:bg-white/[0.05] hover:text-white/80" }
+                                        )
+                                        on:click=move |_| jump(idx, collapsed)
+                                    >
+                                        <span class="flex items-center gap-2 text-xs">
+                                            <span class="font-mono truncate">{name}</span>
+                                            <span class="ml-auto shrink-0 text-emerald-400">{"+"}{adds}</span>
+                                            <span class="shrink-0 text-red-400">{"-"}{dels}</span>
+                                        </span>
+                                        {(!dir.is_empty()).then(|| view! {
+                                            <span class="block text-[11px] font-mono text-white/30 truncate">{dir}</span>
+                                        })}
+                                    </button>
+                                </li>
+                            }
+                        }
+                    />
+                </ul>
             </nav>
         }
     });
@@ -636,51 +672,54 @@ pub fn DiffViewer(
                     data-testid="diff-files"
                     class="relative flex-1 min-w-0 overflow-y-auto space-y-3"
                 >
-                    {files.into_iter().enumerate().map(|(idx, file)| {
-                        let path = file.path.clone();
-                        let adds = file.additions;
-                        let dels = file.deletions;
-                        let collapsed = file_signals[idx];
+                    <For
+                        each=move || rows.clone()
+                        key=|(_, file, _)| file.path.clone()
+                        children=move |(_, file, collapsed)| {
+                            let path = file.path.clone();
+                            let adds = file.additions;
+                            let dels = file.deletions;
 
-                        view! {
-                            <div data-testid="diff-file" data-diff-file=path.clone() class="rounded-lg border border-white/[0.06]">
-                                <button
-                                    data-testid="diff-file-header"
-                                    class="sticky top-0 z-10 w-full flex items-center gap-2 px-3 py-2 rounded-t-lg bg-[#15151e] hover:bg-[#1a1a24] transition-colors text-left"
-                                    aria-expanded=move || if collapsed.get() { "false" } else { "true" }
-                                    on:click=move |_| collapsed.update(|v| *v = !*v)
-                                >
-                                    <span class="text-xs text-white/40">{move || if collapsed.get() { "▶" } else { "▼" }}</span>
-                                    <span class="text-sm font-mono text-white/80 truncate">{path.clone()}</span>
-                                    <span class="ml-auto flex items-center gap-2 text-xs">
-                                        <span class="text-emerald-400">{"+"}{adds}</span>
-                                        <span class="text-red-400">{"-"}{dels}</span>
-                                    </span>
-                                </button>
+                            view! {
+                                <div data-testid="diff-file" data-diff-file=path.clone() class="rounded-lg border border-white/[0.06]">
+                                    <button
+                                        data-testid="diff-file-header"
+                                        class="sticky top-0 z-10 w-full flex items-center gap-2 px-3 py-2 rounded-t-lg bg-[#15151e] hover:bg-[#1a1a24] transition-colors text-left"
+                                        aria-expanded=move || if collapsed.get() { "false" } else { "true" }
+                                        on:click=move |_| collapsed.update(|v| *v = !*v)
+                                    >
+                                        <span class="text-xs text-white/40">{move || if collapsed.get() { "▶" } else { "▼" }}</span>
+                                        <span class="text-sm font-mono text-white/80 truncate">{path.clone()}</span>
+                                        <span class="ml-auto flex items-center gap-2 text-xs">
+                                            <span class="text-emerald-400">{"+"}{adds}</span>
+                                            <span class="text-red-400">{"-"}{dels}</span>
+                                        </span>
+                                    </button>
 
-                                <Show when=move || !collapsed.get()>
-                                    <div class="overflow-x-auto">
-                                        <pre class="text-xs font-mono leading-5 p-0 m-0">
-                                            {file.lines.iter().map(|line| {
-                                                let (bg, text_color) = match line.kind {
-                                                    LineKind::Addition => ("bg-emerald-500/10", "text-emerald-300"),
-                                                    LineKind::Deletion => ("bg-red-500/10", "text-red-300"),
-                                                    LineKind::Header => ("bg-blue-500/10", "text-blue-300"),
-                                                    LineKind::Context => ("", "text-white/50"),
-                                                };
-                                                let content = line.content.clone();
-                                                view! {
-                                                    <div class=format!("px-3 min-h-[1.25rem] {} {}", bg, text_color)>
-                                                        {content}
-                                                    </div>
-                                                }
-                                            }).collect_view()}
-                                        </pre>
-                                    </div>
-                                </Show>
-                            </div>
+                                    <Show when=move || !collapsed.get()>
+                                        <div class="overflow-x-auto">
+                                            <pre class="text-xs font-mono leading-5 p-0 m-0">
+                                                {file.lines.iter().map(|line| {
+                                                    let (bg, text_color) = match line.kind {
+                                                        LineKind::Addition => ("bg-emerald-500/10", "text-emerald-300"),
+                                                        LineKind::Deletion => ("bg-red-500/10", "text-red-300"),
+                                                        LineKind::Header => ("bg-blue-500/10", "text-blue-300"),
+                                                        LineKind::Context => ("", "text-white/50"),
+                                                    };
+                                                    let content = line.content.clone();
+                                                    view! {
+                                                        <div class=format!("px-3 min-h-[1.25rem] {} {}", bg, text_color)>
+                                                            {content}
+                                                        </div>
+                                                    }
+                                                }).collect_view()}
+                                            </pre>
+                                        </div>
+                                    </Show>
+                                </div>
+                            }
                         }
-                    }).collect_view()}
+                    />
                 </div>
             </div>
         </div>
@@ -689,7 +728,7 @@ pub fn DiffViewer(
 
 #[cfg(test)]
 mod tests {
-    use super::{anchor_at, current_file, normalize_stat, parse_diff, restored_scroll_top, split_path, DiffAnchor};
+    use super::{anchor_at, current_file, current_in_view, normalize_stat, parse_diff, restored_scroll_top, split_path, DiffAnchor};
 
     fn only_path(raw: &str) -> String {
         let files = parse_diff(raw);
@@ -898,14 +937,14 @@ mod tests {
     #[test]
     fn a_place_in_the_diff_is_kept_as_a_file_and_an_offset_into_it() {
         let names = paths(&["a.rs", "b.rs", "c.rs"]);
-        let anchor = anchor_at(&names, &[0.0, 400.0, 900.0], 650.0);
+        let anchor = anchor_at(&names, &[0.0, 400.0, 900.0], 1, 650.0);
         assert_eq!(anchor, Some(DiffAnchor { path: "b.rs".into(), offset: 250.0 }));
     }
 
     #[test]
     fn a_refresh_that_grows_an_earlier_file_keeps_the_reader_in_the_same_file() {
         let names = paths(&["a.rs", "b.rs", "c.rs"]);
-        let anchor = anchor_at(&names, &[0.0, 400.0, 900.0], 650.0).unwrap();
+        let anchor = anchor_at(&names, &[0.0, 400.0, 900.0], 1, 650.0).unwrap();
         // After the refresh `a.rs` holds 300px more: the pixel position moved,
         // the place in `b.rs` did not.
         let top = restored_scroll_top(&anchor, &names, &[0.0, 700.0, 1200.0], 2000.0);
@@ -916,11 +955,37 @@ mod tests {
     fn a_refresh_that_shrinks_the_file_keeps_the_offset_inside_it() {
         let names = paths(&["a.rs", "b.rs"]);
         let anchor = DiffAnchor { path: "a.rs".into(), offset: 600.0 };
-        let top = restored_scroll_top(&anchor, &names, &[0.0, 200.0], 800.0);
-        assert_eq!(top, Some(199.0));
+        let tops = [0.0, 200.0];
+        let top = restored_scroll_top(&anchor, &names, &tops, 800.0);
+        // Stops short of the next section, so it is not selected instead.
+        assert_eq!(top, Some(198.0));
+        assert_eq!(current_file(&tops, 198.0), Some(0));
         // The last file ends where the pane does.
         let last = DiffAnchor { path: "b.rs".into(), offset: 5000.0 };
         assert_eq!(restored_scroll_top(&last, &names, &[0.0, 200.0], 800.0), Some(799.0));
+    }
+
+    #[test]
+    fn a_restored_place_at_the_edge_of_a_file_keeps_that_file_current() {
+        let names = paths(&["a.rs", "b.rs"]);
+        let tops = [0.0, 200.0];
+        for offset in [0.0, 199.0, 200.0, 600.0] {
+            let anchor = DiffAnchor { path: "a.rs".into(), offset };
+            let top = restored_scroll_top(&anchor, &names, &tops, 800.0).unwrap();
+            assert_eq!(current_file(&tops, top), Some(0), "offset {offset} selected the next file");
+        }
+    }
+
+    #[test]
+    fn a_pane_at_its_bottom_reads_its_last_file_even_when_that_file_is_short() {
+        // Sections at 0 and 1200 in a 600px pane scrolling to 1300px: the
+        // second file cannot reach the top, so the bottom names it.
+        let tops = [0.0, 1200.0];
+        assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0), Some(1));
+        assert_eq!(current_in_view(&tops, 500.0, 600.0, 1300.0), Some(0));
+        // A pane that does not scroll reads from the top, not the bottom.
+        assert_eq!(current_in_view(&[0.0], 0.0, 600.0, 600.0), Some(0));
+        assert_eq!(current_in_view(&[], 0.0, 600.0, 1300.0), None);
     }
 
     #[test]
@@ -968,7 +1033,7 @@ pub fn DiffModal(
                                     "×"
                                 </button>
                             </div>
-                            <div class="min-h-0 p-4">
+                            <div class="min-h-0 overflow-y-auto p-4">
                                 <DiffViewer
                                     diff=diff_val
                                     stat=stat_val
