@@ -25111,6 +25111,9 @@ mod tests {
                     let task_id =
                         seed_task(&state, "/tmp", Some("task-branch"), status.clone()).await;
                     stamp_correction(&state, task_id, publication).await;
+                    let checkout = sentinel_checkout();
+                    state.task.tasks.write().await.get_mut(&task_id).unwrap().worktree_path =
+                        Some(checkout.path().display().to_string());
                     let owner = executor
                         .register_fake_running_execution_for_test(task_id)
                         .await;
@@ -25127,6 +25130,7 @@ mod tests {
                     assert!(!owner.load(Ordering::SeqCst), "{why}: the owner is not ended");
                     assert_eq!(after.branch_name, before.branch_name, "{why}: checkout branch");
                     assert_eq!(after.worktree_path, before.worktree_path, "{why}: checkout path");
+                    assert!(sentinel_kept(&checkout), "{why}: the checkout's sentinel is kept");
                     assert!(
                         after.human_review.is_approved()
                             && after.human_review.approved_tip() == Some(APPROVED_HEAD),
