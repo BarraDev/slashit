@@ -520,7 +520,11 @@ mod tests {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => !stat.contains(") Z "),
             Err(e) => {
-                assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "probing pid {pid}: {e}");
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound,
+                    "probing pid {pid}: {e}"
+                );
                 false
             }
         }
