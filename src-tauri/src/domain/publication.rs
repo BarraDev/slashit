@@ -386,6 +386,23 @@ pub fn is_post_pr_correction(task: &Task, linked_before: bool) -> bool {
         )
 }
 
+/// Whether a Task's recorded `CLOSED` reference to `key` is still watched, so
+/// a reopening is observed. Only an active post-PR correction whose publication
+/// record names that same pull request qualifies; any other closed reference
+/// stays closed and out of the poll. A reopening is admitted and decided as an
+/// `OPEN` observation is everywhere else (see `open_delivery`).
+pub fn reopen_watch_eligible(task: &Task, key: &crate::pr_status::PrKey) -> bool {
+    let published_here = task
+        .pr_publication
+        .as_ref()
+        .and_then(|p| crate::pr_status::PrKey::from_pr_url(&p.pr_url))
+        .is_some_and(|published| published == *key);
+    let linked = task.external_refs.iter().any(|r| {
+        matches!(r, crate::domain::ExternalRef::GithubPr { number, repo, .. } if key.names(repo, *number))
+    });
+    published_here && is_post_pr_correction(task, linked)
+}
+
 /// What an observation of an open or closed pull request does to its Task's
 /// status and owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -688,6 +705,36 @@ mod tests {
             p
         });
         task
+    }
+
+    #[test]
+    fn only_a_correction_watches_the_closed_reference_to_its_own_pull_request() {
+        let key = crate::pr_status::PrKey::from_pr_url(PR_URL).expect("a pull request key");
+        let closed_ref = |number: u32| crate::domain::ExternalRef::GithubPr {
+            url: format!("https://github.com/testorg/testrepo/pull/{number}"),
+            number,
+            repo: "testorg/testrepo".to_string(),
+            state: Some("CLOSED".to_string()),
+            merge_commit: None,
+        };
+        let mut task = approved_correction(TaskStatus::InProgress, published());
+        task.external_refs.push(closed_ref(key.number));
+        // Positive: an active correction whose publication names this pull
+        // request, with the reference recorded CLOSED, is watched.
+        assert!(reopen_watch_eligible(&task, &key));
+        assert!(reopen_watch_eligible(&task, &crate::pr_status::PrKey::new("TestOrg/TestRepo", key.number)));
+        // Negative control: the same closure for a different pull request
+        // number, and the same number under another repository, stay out.
+        assert!(!reopen_watch_eligible(&task, &crate::pr_status::PrKey::new("testorg/testrepo", key.number + 1)));
+        assert!(!reopen_watch_eligible(&task, &crate::pr_status::PrKey::new("other/slashit", key.number)));
+        // Negative control: a Task outside the correction statuses is not watched.
+        let mut pr_created = approved_correction(TaskStatus::PrCreated, published());
+        pr_created.external_refs.push(closed_ref(key.number));
+        assert!(!reopen_watch_eligible(&pr_created, &key));
+        // Negative control: a closed reference with no publication for it.
+        let mut unpublished = approved_correction(TaskStatus::InProgress, None);
+        unpublished.external_refs.push(closed_ref(key.number));
+        assert!(!reopen_watch_eligible(&unpublished, &key));
     }
 
     const APPROVED: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";

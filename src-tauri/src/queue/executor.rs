@@ -975,7 +975,7 @@ fn in_pr_lifecycle(task: &Task) -> bool {
 fn linked_pull_request_url(task: &Task, key: &crate::pr_status::PrKey) -> Option<String> {
     task.external_refs.iter().find_map(|r| match r {
         ExternalRef::GithubPr { url, repo, number, .. }
-            if *number == key.number && *repo == key.repo =>
+            if key.names(repo, *number) =>
         {
             Some(url.clone())
         }
@@ -1007,7 +1007,7 @@ fn is_post_pr_correction(task: &Task, key: &crate::pr_status::PrKey) -> bool {
 fn links_pull_request(task: &Task, key: &crate::pr_status::PrKey) -> bool {
     task.external_refs
         .iter()
-        .any(|r| matches!(r, ExternalRef::GithubPr { number, repo, .. } if *number == key.number && *repo == key.repo))
+        .any(|r| matches!(r, ExternalRef::GithubPr { number, repo, .. } if key.names(repo, *number)))
 }
 
 /// Every pull request a task links, whether or not the poll asks about it.
@@ -1058,12 +1058,18 @@ fn polled_pull_requests(
             else {
                 continue;
             };
-            if state.as_deref().is_some_and(|s| {
-                s.eq_ignore_ascii_case("MERGED") || s.eq_ignore_ascii_case("CLOSED")
-            }) {
+            if state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED")) {
                 continue;
             }
             let key = crate::pr_status::PrKey::new(repo.clone(), *number);
+            // A recorded closure is watched only for an active post-PR
+            // correction, so a reopening is observed; any other closed
+            // reference stays out of the poll.
+            if state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"))
+                && !crate::domain::publication::reopen_watch_eligible(task, &key)
+            {
+                continue;
+            }
             let heard_merged = || {
                 statuses
                     .get(&key)
@@ -1096,8 +1102,7 @@ fn reopen_recorded_closure(task: &mut Task, key: &crate::pr_status::PrKey, state
     let mut changed = false;
     for r in &mut task.external_refs {
         if let ExternalRef::GithubPr { number, repo, state: recorded, .. } = r {
-            if *number == key.number
-                && *repo == key.repo
+            if key.names(repo, *number)
                 && recorded.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"))
             {
                 *recorded = Some(state.to_string());
@@ -1127,8 +1132,7 @@ fn record_observed_pr_state(task: &mut Task, key: &crate::pr_status::PrKey, stat
             let final_recorded = recorded.as_deref().is_some_and(|s| {
                 s.eq_ignore_ascii_case("MERGED") || s.eq_ignore_ascii_case("CLOSED")
             });
-            if *number == key.number
-                && *repo == key.repo
+            if key.names(repo, *number)
                 && !final_recorded
                 && recorded.as_deref() != Some(state)
             {
@@ -3876,6 +3880,13 @@ impl TaskExecutor {
         if observation.state == PrState::Merged && self.merge_on_record(task_id, key).await {
             return self.record_missing_merge_commit(task_id, observation).await;
         }
+        // A reference recorded merged is final delivery. A later reading that
+        // says the pull request is open or closed (a refresh of a merged
+        // reference, or a stale reading) is not admitted: it must not move the
+        // Task to PR Created, end its owner, or reopen the reference.
+        if observation.state != PrState::Merged && self.merge_on_record(task_id, key).await {
+            return Ok(());
+        }
         let lifecycle = {
             let tasks = self.tasks.read().await;
             match tasks.get(&task_id) {
@@ -3905,8 +3916,7 @@ impl TaskExecutor {
                 matches!(
                     r,
                     ExternalRef::GithubPr { number, repo, state, .. }
-                        if *number == key.number
-                            && *repo == key.repo
+                        if key.names(repo, *number)
                             && state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED"))
                 )
             })
@@ -3929,7 +3939,7 @@ impl TaskExecutor {
             let task = tasks.get(&task_id).ok_or("Task not found")?;
             let missing = task.external_refs.iter().any(|r| {
                 matches!(r, ExternalRef::GithubPr { number, repo, state, merge_commit, .. }
-                    if *number == key.number && *repo == key.repo
+                    if key.names(repo, *number)
                         && state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED"))
                         && !merge_commit.as_deref().is_some_and(crate::worktree::restack::is_full_object_id))
             });
@@ -3978,8 +3988,7 @@ impl TaskExecutor {
                 matches!(
                     r,
                     ExternalRef::GithubPr { number, repo, state, merge_commit, .. }
-                        if *number == key_owned.number
-                            && *repo == key_owned.repo
+                        if key_owned.names(repo, *number)
                             && state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED"))
                             && !merge_commit
                                 .as_deref()
@@ -4088,7 +4097,12 @@ impl TaskExecutor {
                 && t.status == TaskStatus::HumanReview
                 && t.integration_unfinished_refusal().is_none()
                 && delivery_verified(t, &key_owned, &state_owned, head_owned.as_deref());
-            let mut changed = if delivered_now {
+            // An admitted OPEN reading reopens an eligible correction's
+            // recorded closure as state only; moving the Task still needs G2.
+            let reopened = delivered_now
+                || (state_owned == "OPEN"
+                    && crate::domain::publication::reopen_watch_eligible(t, &key_owned));
+            let mut changed = if reopened {
                 reopen_recorded_closure(t, &key_owned, &state_owned)
             } else {
                 false
@@ -4140,7 +4154,7 @@ impl TaskExecutor {
                 ..
             } = r
             {
-                if *number == key.number && *repo == key.repo {
+                if key.names(repo, *number) {
                     *s = Some(state.to_string());
                 }
             }
@@ -4163,7 +4177,7 @@ impl TaskExecutor {
                 ..
             } = r
             {
-                if *number == key.number && *repo == key.repo {
+                if key.names(repo, *number) {
                     *recorded = Some(merge_commit.to_string());
                 }
             }
@@ -11555,6 +11569,88 @@ mod tests {
             on_disk_task(&executor, project_id, id).status,
             TaskStatus::Backlog
         );
+    }
+
+    /// The background poll watches a recorded closure only for an active
+    /// post-PR correction of that pull request, so a reopening is seen; an
+    /// unrelated closed reference stays out of the poll.
+    #[test]
+    fn a_closed_correction_is_polled_for_reopening_and_an_unrelated_closure_is_not() {
+        let statuses = crate::pr_status::PrStatuses::with_program("unused", crate::pr_status::FETCH_TIMEOUT);
+        let closed = |number: u32| crate::domain::task::ExternalRef::GithubPr {
+            url: format!("https://github.com/owner/repo/pull/{number}"),
+            number,
+            repo: "owner/repo".to_string(),
+            state: Some("CLOSED".to_string()),
+            merge_commit: None,
+        };
+        let mut correction = crate::test_helpers::create_test_task_full("correction", Uuid::new_v4(), TaskStatus::InProgress, 0);
+        correction.external_refs.push(closed(7));
+        correction.pr_publication = Some(crate::domain::publication::PrPublication::pending(
+            Uuid::new_v4(),
+            "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1".to_string(),
+            "task-branch".to_string(),
+            "https://github.com/Owner/Repo/pull/7".to_string(),
+            None,
+            chrono::Utc::now(),
+        ));
+        let mut unrelated = crate::test_helpers::create_test_task_full("unrelated", Uuid::new_v4(), TaskStatus::InProgress, 0);
+        unrelated.external_refs.push(closed(8));
+        let correction_id = correction.id;
+        let tasks: HashMap<Uuid, Task> = [correction, unrelated].into_iter().map(|t| (t.id, t)).collect();
+
+        let polled = polled_pull_requests(&tasks, &statuses);
+        assert_eq!(
+            polled,
+            vec![(crate::pr_status::PrKey::new("owner/repo", 7), vec![correction_id])],
+            "only the correction's closed pull request is polled, under the canonical key"
+        );
+    }
+
+    /// A recorded merge is final delivery: a later OPEN reading for the same
+    /// pull request (a stale reading, or a refresh of a merged reference that
+    /// lacks its merge commit) must not move a Human Review Task to PR Created,
+    /// end its owner, or reopen the reference. Case variants of the repository
+    /// name are the same reference.
+    #[tokio::test]
+    async fn a_recorded_merge_is_final_and_a_later_open_reading_changes_nothing() {
+        let recording = Arc::new(crate::events::RecordingEventSink::new());
+        let (executor, _temps) = test_executor_with_events(recording.clone());
+        let (id, _project_id) = task_with_open_pr(&executor, None).await;
+        {
+            let mut tasks = executor.tasks.write().await;
+            let task = tasks.get_mut(&id).expect("task");
+            task.status = TaskStatus::HumanReview;
+            if let crate::domain::task::ExternalRef::GithubPr { repo, state, .. } =
+                &mut task.external_refs[0]
+            {
+                *repo = "Owner/Repo".to_string();
+                *state = Some("MERGED".to_string());
+            }
+        }
+        let open = crate::pr_status::PrStatus {
+            state: crate::pr_status::PrState::Open,
+            checks: crate::pr_status::ChecksState::Passing,
+            failing_checks: vec![],
+            failing_check_count: 0,
+            review_decision: None,
+            mergeable: None,
+            merge_commit: None,
+            head_oid: Some("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3".to_string()),
+        };
+        let observation = executor
+            .pr_statuses
+            .observe(&crate::pr_status::PrKey::new("owner/repo", 7), open);
+
+        executor
+            .apply_polled_pr_state(id, &observation)
+            .await
+            .expect("an OPEN reading after a recorded merge is not an error");
+
+        let after = executor.tasks.read().await.get(&id).cloned().expect("task");
+        assert_eq!(after.status, TaskStatus::HumanReview, "a merged delivery is not moved to PR Created");
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+        assert!(after.error_message.is_none());
     }
 
     // --- record_pr_poll_state("CLOSED") ---

@@ -4337,8 +4337,8 @@ where
 /// The repository and number a pull request URL names, whatever its spelling
 /// (the case of the repository, a trailing slash, a path after the number).
 fn pull_request_identity(pr_url: &str) -> Option<(String, u64)> {
-    let (repo, number) = parse_pr_url(pr_url).ok()?;
-    Some((repo.to_ascii_lowercase(), number.parse().ok()?))
+    let key = crate::pr_status::PrKey::from_pr_url(pr_url)?;
+    Some((key.repo, u64::from(key.number)))
 }
 
 /// The items of `plan` that a record describes: PR-level replies, with the
@@ -4450,7 +4450,7 @@ fn pr_reply_records_for(
 /// Whether two pull request URLs name the same pull request. Compared by
 /// repository and number, because the same pull request can be written in
 /// more than one way and a plan must never follow a different one.
-fn same_pull_request(a: &str, b: &str) -> bool {
+pub(crate) fn same_pull_request(a: &str, b: &str) -> bool {
     matches!(
         (pull_request_identity(a), pull_request_identity(b)),
         (Some(x), Some(y)) if x == y
@@ -9608,11 +9608,16 @@ fn apply_pr_link(task: &mut Task, pr_url: &str, remote_state: Option<&str>) {
         .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, pr_url)))
     {
         task.external_refs.push(ref_);
-    } else if let Some(remote) = remote_state {
+    } else {
+        // The same pull request under another spelling: the reference takes
+        // the URL the Task now records, so `pr_url` and the reference agree.
         for r in task.external_refs.iter_mut() {
             if let ExternalRef::GithubPr { url, state: s, .. } = r {
                 if same_pull_request(url, pr_url) {
-                    *s = Some(remote.to_string());
+                    *url = pr_url.to_string();
+                    if let Some(remote) = remote_state {
+                        *s = Some(remote.to_string());
+                    }
                 }
             }
         }
@@ -9621,12 +9626,7 @@ fn apply_pr_link(task: &mut Task, pr_url: &str, remote_state: Option<&str>) {
 
 /// The pull request a GitHub pull request URL names.
 fn pr_key_for_url(pr_url: &str) -> Option<crate::pr_status::PrKey> {
-    match parse_pr_url_to_ref(pr_url)? {
-        ExternalRef::GithubPr { repo, number, .. } => {
-            Some(crate::pr_status::PrKey::new(repo, number))
-        }
-        _ => None,
-    }
+    crate::pr_status::PrKey::from_pr_url(pr_url)
 }
 
 /// Ask GitHub about the pull request at `pr_url`, through the same owner the
@@ -9729,8 +9729,13 @@ pub async fn refresh_pr_status(
                     state,
                     merge_commit,
                     ..
-                } if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) => {
-                    Some(crate::pr_status::PrKey::new(repo.clone(), *number))
+                } => {
+                    let key = crate::pr_status::PrKey::new(repo.clone(), *number);
+                    // A recorded closure is asked about only for an eligible
+                    // post-PR correction, so a reopening is seen by hand too.
+                    let closed_correction = state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"))
+                        && crate::domain::publication::reopen_watch_eligible(task, &key);
+                    (asked_on_refresh(state.as_deref(), merge_commit.as_deref()) || closed_correction).then_some(key)
                 }
                 _ => None,
             })

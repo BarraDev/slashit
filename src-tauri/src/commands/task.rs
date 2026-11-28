@@ -695,8 +695,19 @@ pub async fn link_pr(
     let amend = move |staged: &mut HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_id) {
             task.pr_url = Some(pr_url.clone());
-            // Also add to external_refs if not already there
-            if !task.external_refs.iter().any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if url == &pr_url)) {
+            // A reference to the same pull request under another spelling
+            // (case, trailing slash) takes this spelling, so `pr_url` and the
+            // reference agree; otherwise the reference is added.
+            let mut linked = false;
+            for r in task.external_refs.iter_mut() {
+                if let ExternalRef::GithubPr { url, .. } = r {
+                    if crate::commands::pr::same_pull_request(url, &pr_url) {
+                        *url = pr_url.clone();
+                        linked = true;
+                    }
+                }
+            }
+            if !linked {
                 // Parse: https://github.com/{owner}/{repo}/pull/{number}
                 let parts: Vec<&str> = pr_url.trim_end_matches('/').split('/').collect();
                 if let Some(pull_idx) = parts.iter().position(|&p| p == "pull") {
@@ -1249,8 +1260,10 @@ pub(crate) async fn remove_external_ref_chosen_locked(
     expected: &ExternalRef,
 ) -> Result<Option<Task>, String> {
     let same_link = |a: &ExternalRef, b: &ExternalRef| match (a, b) {
-        (ExternalRef::GithubPr { url: a, .. }, ExternalRef::GithubPr { url: b, .. })
-        | (ExternalRef::GithubIssue { url: a, .. }, ExternalRef::GithubIssue { url: b, .. }) => {
+        (ExternalRef::GithubPr { url: a, .. }, ExternalRef::GithubPr { url: b, .. }) => {
+            crate::commands::pr::same_pull_request(a, b)
+        }
+        (ExternalRef::GithubIssue { url: a, .. }, ExternalRef::GithubIssue { url: b, .. }) => {
             a == b
         }
         _ => a == b,
@@ -1274,7 +1287,11 @@ pub(crate) async fn remove_external_ref_chosen_locked(
             // on acting on it. A different `pr_url` is another link and
             // stays.
             if let ExternalRef::GithubPr { url, .. } = &removed {
-                if task.pr_url.as_deref() == Some(url.as_str()) {
+                if task
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|linked| crate::commands::pr::same_pull_request(linked, url))
+                {
                     task.pr_url = None;
                 }
             }

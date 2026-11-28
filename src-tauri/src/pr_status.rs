@@ -54,16 +54,47 @@ pub const FAILING_NAMES_KEPT: usize = 3;
 const FIELDS: &str = "state,statusCheckRollup,reviewDecision,mergeable,mergeCommit,headRefOid";
 
 /// A pull request, as GitHub identifies it.
+///
+/// GitHub owner and repository names are case-insensitive, so the repository
+/// is stored lowercased: every spelling of the same pull request is one key,
+/// one cache entry and one generation. Two repositories with the same pull
+/// request number are different keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PrKey {
-    /// `owner/name`.
+    /// `owner/name`, lowercased.
     pub repo: String,
     pub number: u32,
 }
 
 impl PrKey {
     pub fn new(repo: impl Into<String>, number: u32) -> Self {
-        Self { repo: repo.into(), number }
+        Self {
+            repo: repo.into().to_ascii_lowercase(),
+            number,
+        }
+    }
+
+    /// The pull request a GitHub pull request URL names, in any spelling of
+    /// its case or with a trailing slash. `None` when it is not one.
+    pub fn from_pr_url(pr_url: &str) -> Option<Self> {
+        let parts: Vec<&str> = pr_url.trim().trim_end_matches('/').split('/').collect();
+        let pull_idx = parts.iter().position(|&p| p == "pull")?;
+        let gh_idx = parts.iter().position(|&p| p == "github.com")?;
+        if gh_idx + 2 >= pull_idx {
+            return None;
+        }
+        let number_text = parts.get(pull_idx + 1)?;
+        if number_text.is_empty() || !number_text.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let number: u32 = number_text.parse().ok()?;
+        Some(Self::new(format!("{}/{}", parts[gh_idx + 1], parts[gh_idx + 2]), number))
+    }
+
+    /// Whether a reference naming `repo` (in any case) and `number` is this
+    /// pull request.
+    pub fn names(&self, repo: &str, number: u32) -> bool {
+        self.number == number && self.repo.eq_ignore_ascii_case(repo)
     }
 }
 
@@ -1445,6 +1476,44 @@ mod tests {
             Err(PrFetchErrorKind::NotInstalled),
             "nothing was recorded, so the refresh asked rather than reporting a failure"
         );
+    }
+
+    #[test]
+    fn spellings_of_one_pull_request_share_one_identity_and_different_repositories_do_not() {
+        // Positive: case variants of owner and repository, and URLs with a
+        // trailing slash or another case, name the same pull request.
+        let canonical = PrKey::new("BarraDev/SlashIt", 420);
+        assert_eq!(canonical, PrKey::new("barradev/slashit", 420));
+        assert_eq!(PrKey::from_pr_url("https://github.com/BarraDev/SlashIt/pull/420/"), Some(canonical.clone()));
+        assert_eq!(PrKey::from_pr_url("https://github.com/barradev/slashit/pull/420"), Some(canonical.clone()));
+        assert!(canonical.names("BARRADEV/slashit", 420));
+        assert_eq!(PrKey::from_pr_url("https://github.com/o/r/pull/x"), None, "a non-numeric number is not a pull request");
+        // Negative control: the same number in another repository is distinct.
+        assert_ne!(PrKey::new("o/r", 7), PrKey::new("o/other", 7));
+        assert!(!PrKey::new("o/r", 7).names("o/other", 7));
+        assert!(!PrKey::new("o/r", 7).names("o/r", 8));
+    }
+
+    #[tokio::test]
+    async fn a_case_variant_of_one_pull_request_shares_its_generation_and_supersession() {
+        let cache = PrStatuses::with_program("unused", FETCH_TIMEOUT);
+        let upper = PrKey::new("Owner/Repo", 9);
+        let lower = PrKey::new("owner/repo", 9);
+        let other_repo = PrKey::new("owner/other", 9);
+
+        let first = cache.observe(&upper, status(PrState::Open, ChecksState::Passing));
+        // The same pull request asked under the other spelling is the one entry.
+        assert!(cache.is_latest(&PrObservation { key: lower.clone(), ..first.clone() }));
+        let second = cache.observe(&lower, status(PrState::Open, ChecksState::Failing));
+        assert!(!cache.is_latest(&first), "a newer reading under another spelling supersedes the older one");
+        assert!(cache.admit(&second).await);
+        assert_eq!(cache.entries_for([&upper, &lower]).len(), 1);
+
+        // Negative control: the same number in another repository is not
+        // superseded by this reading and keeps its own generation.
+        let elsewhere = cache.observe(&other_repo, status(PrState::Open, ChecksState::Passing));
+        assert!(cache.is_latest(&elsewhere));
+        assert!(cache.is_latest(&second));
     }
 
     fn status(state: PrState, checks: ChecksState) -> PrStatus {
