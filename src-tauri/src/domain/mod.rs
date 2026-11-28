@@ -20,6 +20,7 @@ pub mod storage_usage;
 pub mod integration;
 pub mod publication;
 pub mod pr_reply_history;
+pub mod pr_reply_stage;
 
 pub use repository::*;
 pub use project::*;
