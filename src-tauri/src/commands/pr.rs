@@ -3815,24 +3815,85 @@ async fn confirm_still_delivered(
     plan: &mut PrReviewPlan,
     idx: usize,
     label: &str,
-) -> Result<(), String> {
-    let settled = settle_delivery(working_dir, task, plan).await;
-    if !settled.indices.contains(&idx) {
-        let why = settled.unavailable.unwrap_or_else(|| {
-            "the pull request's branch no longer holds this fix".to_string()
-        });
-        return Err(format!(
-            "comment {label}: the fix could not be confirmed on the pull request's branch just \
-             before posting, so nothing was posted: {why}"
-        ));
+) -> (std::collections::HashSet<usize>, Result<(), String>) {
+    let read = read_pull_request_fixes(working_dir, task, plan).await;
+    if read.verified.contains(&idx) {
+        return (read.verified, Ok(()));
     }
-    // The branch holds the fix; the pull request must also be at the tip that
-    // read showed. A head that moved on, or cannot be read, gets no reply.
-    let pr_url = pr_url_for_task(task)
-        .map_err(|e| format!("comment {label}: {e}. Nothing was posted."))?;
-    check_pr_head_is_remote_tip(&pr_url, settled.remote_tip.as_deref())
-        .await
-        .map_err(|why| format!("comment {label}: {why} Nothing was posted."))
+    let why = read.refusal.unwrap_or_else(|| {
+        "the pull request's branch no longer holds this fix".to_string()
+    });
+    let refusal = Err(format!(
+        "comment {label}: the fix could not be confirmed on the pull request's branch just \
+         before posting, so nothing was posted: {why}"
+    ));
+    (read.verified, refusal)
+}
+
+/// What one read of the pull request and its branch verifies.
+struct PullRequestRead {
+    /// The approved fixes this read verifies: the branch holds each fix's commit
+    /// and surviving effect, the recorded pull request is the branch's own, and
+    /// GitHub's head for that pull request is the tip the read observed.
+    verified: std::collections::HashSet<usize>,
+    /// Why nothing more is verified, when the read could not establish it.
+    refusal: Option<String>,
+}
+
+/// One read of the pull request's identity and head, and of its remote branch.
+/// [`settle_delivery`] settles the branch part and the Task's fix records, as it
+/// always has. A fix is verified only when the pull request's own head, read
+/// from GitHub now, is the same tip, so a branch that moved on verifies nothing.
+async fn read_pull_request_fixes(
+    working_dir: &str,
+    task: &Task,
+    plan: &mut PrReviewPlan,
+) -> PullRequestRead {
+    let settled = settle_delivery(working_dir, task, plan).await;
+    if settled.indices.is_empty() {
+        return PullRequestRead {
+            verified: settled.indices,
+            refusal: settled.unavailable,
+        };
+    }
+    let head = match pr_url_for_task(task) {
+        Ok(pr_url) => check_pr_head_is_remote_tip(&pr_url, settled.remote_tip.as_deref()).await,
+        Err(e) => Err(e),
+    };
+    match head {
+        Ok(()) => PullRequestRead {
+            verified: settled.indices,
+            refusal: settled.unavailable,
+        },
+        Err(why) => PullRequestRead {
+            verified: Default::default(),
+            refusal: Some(why),
+        },
+    }
+}
+
+/// The stage of each approved Fix item. `verified` holds the items whose fix a
+/// remote read in this request verified; nothing stored can stand in for it.
+fn fix_reply_stages(
+    plan: &PrReviewPlan,
+    publication: Option<&crate::domain::publication::PrPublication>,
+    verified: &std::collections::HashSet<usize>,
+) -> Vec<FixReplyStage> {
+    plan.items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.approved && matches!(i.decision, PrReviewDecision::Fix))
+        .map(|(idx, item)| FixReplyStage {
+            comment_id: item.comment_id,
+            stage: derive_stage(
+                item,
+                item.fix_test_evidence.as_ref(),
+                publication,
+                verified.contains(&idx),
+            ),
+            evidence: evidence_status(item, item.fix_test_evidence.as_ref()),
+        })
+        .collect()
 }
 
 /// Reads the pull request's head now and requires it to be `remote_tip`, the
@@ -4124,6 +4185,7 @@ pub async fn sync_pr_review_replies_persisting<Persist, Saved>(
 ) -> Result<(SyncPrRepliesResult, PrReviewPlan, Vec<PrReplyRecord>), String>
 where
     Persist: Fn(PrReviewPlan, Vec<PrReplyRecord>) -> Saved,
+    Persist: Sync,
     Saved: std::future::Future<Output = Result<(), String>> + Send,
 {
     let pr_url = pr_url_for_task(&task)?;
@@ -4226,8 +4288,14 @@ where
     let mut discovered = 0u32;
     let mut unmatched = 0u32;
 
-    // The same rule Apply's reply pass uses, asked once for the whole plan.
-    let delivered = settle_delivery(&working_dir, &task, &mut updated_plan).await;
+    // The fixes this Sync may call delivered, from one read of the pull request
+    // and its branch. Every later check in this request replaces this set.
+    let mut verified = read_pull_request_fixes(&working_dir, &task, &mut updated_plan)
+        .await
+        .verified;
+    // Fixes this Sync posted. Each was verified by the read that gated its POST,
+    // and the stage report keeps that fact after a later read moves on.
+    let mut verified_when_posted = std::collections::HashSet::new();
 
     // Resolved once, before the reply loop: a reply on GitHub is adopted as
     // ours (or, for a lost response, takes the place of a new POST) only
@@ -4243,7 +4311,7 @@ where
         // Sync, and Sync never resurrects a reply Apply withheld for the
         // same reason. A reply already posted is only maintained below: it
         // makes no new claim.
-        if !item.fix_done || (!item.reply_posted && !delivered.indices.contains(&orig_idx)) {
+        if !item.fix_done || (!item.reply_posted && !verified.contains(&orig_idx)) {
             fix_pending += 1;
             continue;
         }
@@ -4307,7 +4375,7 @@ where
         if let Err(reason) = reply_claim_allowed(
             &item,
             item.fix_test_evidence.as_ref(),
-            delivered.indices.contains(&orig_idx),
+            verified.contains(&orig_idx),
         ) {
             fix_pending += 1;
             // Say what is missing: the evidence, or the remote branch that must hold the fix.
@@ -4342,10 +4410,23 @@ where
                     match own.map(|own| classify_existing_reply(&own, &body)) {
                         Ok(ExistingReply::Matched(found_id)) => {
                             discovered += 1;
-                            let it = &mut updated_plan.items[orig_idx];
-                            it.reply_posted = true;
-                            it.reply_comment_id = Some(found_id);
-                            it.pr_reply_text = Some(body);
+                            let key = item.comment_id.and_then(|id| {
+                                reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
+                            });
+                            adopt_threaded_reply(
+                                &mut updated_plan,
+                                orig_idx,
+                                &mut records,
+                                key.as_ref(),
+                                found_id,
+                                body,
+                            );
+                            if let Err(e) = persist(updated_plan.clone(), records.clone()).await {
+                                errors.push(format!(
+                                    "comment {label}: the reply was found on GitHub, but recording \
+                                     it failed: {e}"
+                                ));
+                            }
                             continue;
                         }
                         Ok(ExistingReply::Absent) => {}
@@ -4378,15 +4459,16 @@ where
                             continue;
                         }
                     }
-                    if let Err(e) = confirm_still_delivered(
+                    let (fresh, confirmed) = confirm_still_delivered(
                         &working_dir,
                         &task,
                         &mut updated_plan,
                         orig_idx,
                         &label,
                     )
-                    .await
-                    {
+                    .await;
+                    verified = fresh;
+                    if let Err(e) = confirmed {
                         fix_pending += 1;
                         errors.push(e);
                         continue;
@@ -4451,15 +4533,16 @@ where
                     };
                     // Before the record below: a reply that is not sent must
                     // not be held as possibly posted.
-                    if let Err(e) = confirm_still_delivered(
+                    let (fresh, confirmed) = confirm_still_delivered(
                         &working_dir,
                         &task,
                         &mut updated_plan,
                         orig_idx,
                         &label,
                     )
-                    .await
-                    {
+                    .await;
+                    verified = fresh;
+                    if let Err(e) = confirmed {
                         fix_pending += 1;
                         errors.push(e);
                         continue;
@@ -4492,6 +4575,7 @@ where
             match posted {
                 Ok(reply_id) => {
                     replied += 1;
+                    verified_when_posted.insert(orig_idx);
                     updated_plan.items[orig_idx].reply_posted = true;
                     updated_plan.items[orig_idx].reply_uncertain = false;
                     if reply_id.is_some() {
@@ -4531,22 +4615,9 @@ where
     // Derived last, from the Task's records as they were at the start and this
     // Sync's delivery read. The publication record is the production source
     // for `Published`; `VerifiedRemotely` needs the read that held the fix.
-    let reply_stages = updated_plan
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.approved && matches!(i.decision, PrReviewDecision::Fix))
-        .map(|(idx, item)| FixReplyStage {
-            comment_id: item.comment_id,
-            stage: derive_stage(
-                item,
-                item.fix_test_evidence.as_ref(),
-                task.pr_publication.as_ref(),
-                delivered.indices.contains(&idx),
-            ),
-            evidence: evidence_status(item, item.fix_test_evidence.as_ref()),
-        })
-        .collect();
+    let stage_verified: std::collections::HashSet<usize> =
+        verified.union(&verified_when_posted).copied().collect();
+    let reply_stages = fix_reply_stages(&updated_plan, task.pr_publication.as_ref(), &stage_verified);
 
     Ok((
         SyncPrRepliesResult {
@@ -4571,10 +4642,10 @@ fn pull_request_identity(pr_url: &str) -> Option<(String, u64)> {
     Some((repo.to_ascii_lowercase(), number.parse().ok()?))
 }
 
-/// The items of `plan` that a record describes: PR-level replies, with the
-/// index of each item and its comment id. An inline comment is answered in its
-/// own thread and is looked up on GitHub, so it has no record.
-fn pr_level_items(plan: &PrReviewPlan) -> Vec<(usize, u64, PrCommentKind)> {
+/// The items of `plan` that a record describes, with the index of each item and
+/// its comment id. Every reply has one, PR-level or threaded: a threaded reply's
+/// attempt is recorded before its POST too, so a reload reconciles it.
+fn reply_record_items(plan: &PrReviewPlan) -> Vec<(usize, u64, PrCommentKind)> {
     plan.items
         .iter()
         .enumerate()
@@ -4583,7 +4654,7 @@ fn pr_level_items(plan: &PrReviewPlan) -> Vec<(usize, u64, PrCommentKind)> {
             // A number that names more than one comment has no identity a record
             // can hold. Such an item is never posted (see `approved_fix_identity`).
             let comment = plan.comment_for(comment_id)?;
-            (comment.kind != PrCommentKind::Inline).then(|| (idx, comment_id, comment.kind.clone()))
+            Some((idx, comment_id, comment.kind.clone()))
         })
         .collect()
 }
@@ -4621,6 +4692,9 @@ async fn persist_attempt_before_post<Persist, Saved>(
 ) -> Result<(), String>
 where
     Persist: Fn(PrReviewPlan, Vec<PrReplyRecord>) -> Saved,
+    // `persist` is borrowed across the awaits below, so the future is `Send` only
+    // when the closure is `Sync`. Stated here rather than left to the caller.
+    Persist: Sync,
     Saved: std::future::Future<Output = Result<(), String>> + Send,
 {
     let was_uncertain = plan.items[idx].reply_uncertain;
@@ -4643,6 +4717,28 @@ where
     ))
 }
 
+/// Adopts a threaded reply that GitHub already holds, found on the thread, as
+/// this item's posted reply. The attempt record written before the POST is
+/// confirmed with the found id, so the record no longer holds the reply as
+/// uncertain, and the plan's uncertainty is cleared with it.
+fn adopt_threaded_reply(
+    plan: &mut PrReviewPlan,
+    idx: usize,
+    records: &mut Vec<PrReplyRecord>,
+    key: Option<&ReplyKey<'_>>,
+    reply_id: u64,
+    body: String,
+) {
+    let item = &mut plan.items[idx];
+    item.reply_posted = true;
+    item.reply_uncertain = false;
+    item.reply_comment_id = Some(reply_id);
+    item.pr_reply_text = Some(body);
+    if let Some(key) = key {
+        reply_history::record_confirmed(records, key, Some(reply_id));
+    }
+}
+
 /// Settles a plan's PR-level reply flags from the Task's records: an uncertain
 /// record holds the reply, and a confirmed one marks it posted. The records
 /// decide, so a plan that lost its own flags, through a re-analysis or a comment
@@ -4651,7 +4747,7 @@ fn apply_pr_reply_records(plan: &mut PrReviewPlan, records: &[PrReplyRecord]) {
     let Some((repository, pull_request)) = pull_request_identity(&plan.pr_url) else {
         return;
     };
-    for (idx, comment_id, kind) in pr_level_items(plan) {
+    for (idx, comment_id, kind) in reply_record_items(plan) {
         let key = ReplyKey {
             host: GITHUB_HOST,
             repository: &repository,
@@ -4682,7 +4778,7 @@ fn import_legacy_pr_reply_records(records: &mut Vec<PrReplyRecord>, plan: &PrRev
     let Some((repository, pull_request)) = pull_request_identity(&plan.pr_url) else {
         return;
     };
-    for (idx, comment_id, kind) in pr_level_items(plan) {
+    for (idx, comment_id, kind) in reply_record_items(plan) {
         let item = &plan.items[idx];
         let key = ReplyKey {
             host: GITHUB_HOST,
@@ -30962,6 +31058,15 @@ mod tests {
                     "{:?}",
                     plan.items[0]
                 );
+                // The adoption confirms the attempt record, and the stored copy says so.
+                assert!(!plan.items[0].reply_uncertain, "{:?}", plan.items[0]);
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records.iter().any(|r| r.comment_id == 1
+                        && r.state == reply_history::PrReplyState::Confirmed
+                        && r.reply_id == Some(901)),
+                    "{records:?}"
+                );
             }
 
             /// A fix whose tree moved after its evidence was recorded gets no
@@ -36596,6 +36701,71 @@ mod review_plan_provenance {
                 .any(|c| c.kind == PrCommentKind::Conversation),
             "conversation comments are kept"
         );
+    }
+
+    /// A threaded reply whose attempt was recorded and then found on its thread
+    /// is adopted: its record is confirmed with the found id and no longer holds
+    /// the reply as uncertain, and the plan's uncertainty is cleared with it.
+    #[test]
+    fn an_adopted_threaded_reply_confirms_its_record_and_clears_uncertainty() {
+        let mut plan = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![PrReviewItem {
+                fix_done: true,
+                reply_uncertain: true,
+                ..identity_fix(Some(12))
+            }],
+        );
+        let key = reply_record_key(&plan, "o/r", 1, 12).expect("the comment is unique");
+        let mut records = Vec::new();
+        reply_history::record_attempt(&mut records, &key);
+        assert_eq!(records[0].state, reply_history::PrReplyState::Uncertain);
+
+        adopt_threaded_reply(&mut plan, 0, &mut records, Some(&key), 901, "Fixed it.".into());
+
+        let item = &plan.items[0];
+        assert!(item.reply_posted && !item.reply_uncertain, "{item:?}");
+        assert_eq!(item.reply_comment_id, Some(901), "{item:?}");
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].state, reply_history::PrReplyState::Confirmed);
+        assert_eq!(records[0].reply_id, Some(901));
+    }
+
+    /// Re-analysis replaces the plan's flags. A threaded reply confirmed in the
+    /// Task's records must come back posted in the new plan, not be offered again.
+    #[test]
+    fn a_confirmed_threaded_record_reconciles_into_a_reanalyzed_plan() {
+        let mut fresh = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![identity_fix(Some(12))],
+        );
+        let key = reply_record_key(&fresh, "o/r", 1, 12).expect("the comment is unique");
+        let mut records = Vec::new();
+        reply_history::record_confirmed(&mut records, &key, Some(901));
+
+        apply_pr_reply_records(&mut fresh, &records);
+
+        let item = &fresh.items[0];
+        assert!(item.reply_posted && !item.reply_uncertain, "{item:?}");
+        assert_eq!(item.reply_comment_id, Some(901), "{item:?}");
+    }
+
+    /// An uncertain threaded attempt survives a reload as uncertain, so the
+    /// reconciled plan shows it was not confirmed.
+    #[test]
+    fn an_uncertain_threaded_record_reconciles_into_a_reloaded_plan() {
+        let mut fresh = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![identity_fix(Some(12))],
+        );
+        let key = reply_record_key(&fresh, "o/r", 1, 12).expect("the comment is unique");
+        let mut records = Vec::new();
+        reply_history::record_attempt(&mut records, &key);
+
+        apply_pr_reply_records(&mut fresh, &records);
+
+        assert!(fresh.items[0].reply_uncertain, "{:?}", fresh.items[0]);
+        assert!(!fresh.items[0].reply_posted, "{:?}", fresh.items[0]);
     }
 
     fn identity_comment(id: Option<u64>, kind: PrCommentKind) -> PrReviewComment {
