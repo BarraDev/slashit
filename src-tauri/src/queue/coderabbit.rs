@@ -13,6 +13,8 @@
 
 use crate::process_tree::TreeOwner;
 use serde::Deserialize;
+use std::future::Future;
+use std::pin::pin;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -128,6 +130,16 @@ fn review_args<'a>(working_dir: &'a str, base_commit: &'a str) -> [&'a str; 8] {
     ]
 }
 
+/// How a run ends before its leader exits on its own.
+enum Stop {
+    Cancelled,
+    TimedOut,
+}
+
+/// How long output is still read after a stop ends the tree. Ending the tree
+/// closes its pipes, so this only bounds a descendant that escaped the tree.
+const OUTPUT_AFTER_STOP: Duration = Duration::from_secs(5);
+
 /// Run the CodeRabbit CLI found on `PATH` and read its result.
 ///
 /// The run's process tree is owned by a [`TreeOwner`] (a process group on
@@ -150,6 +162,16 @@ pub(crate) async fn run_review(
     if !path_resolves_to_a_fixture() {
         return CodeRabbitReview::failed("unit tests run only a fixture CodeRabbit CLI");
     }
+    let stop = async {
+        tokio::select! {
+            _ = cancelled.changed() => Stop::Cancelled,
+            _ = tokio::time::sleep(timeout) => Stop::TimedOut,
+        }
+    };
+    supervise(review_command(working_dir, base_commit), stop, timeout).await
+}
+
+fn review_command(working_dir: &str, base_commit: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("coderabbit");
     command
         .args(review_args(working_dir, base_commit))
@@ -161,6 +183,16 @@ pub(crate) async fn run_review(
         // Covers the paths where this future is simply dropped (an aborted
         // task, a runtime shutdown) for the leader itself.
         .kill_on_drop(true);
+    command
+}
+
+/// Spawns `command` with its tree owned and reads its result. `stop` ends the
+/// run early; `timeout` is only named in the failure it reports.
+async fn supervise(
+    mut command: tokio::process::Command,
+    stop: impl Future<Output = Stop>,
+    timeout: Duration,
+) -> CodeRabbitReview {
     // Spawned with its tree owned (see `TreeOwner::spawn`). Declared after the
     // child it owns is not enough on its own: the tuple binds `child` first, so
     // the owner drops first, while the leader is unreaped.
@@ -181,8 +213,9 @@ pub(crate) async fn run_review(
     let mut stderr = Vec::new();
 
     // The pipes are drained while waiting: a CLI that fills one would
-    // otherwise never exit.
-    let finished = {
+    // otherwise never exit. Output written before a stop stays readable: the
+    // run is only ended, not dropped, so the pipes are read to their end.
+    let ended = {
         let drain =
             async { tokio::join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };
         // Once the leader has exited, whatever it left running is ended too.
@@ -192,25 +225,25 @@ pub(crate) async fn run_review(
             group.wait_for_leader_exit().await;
             group.signal();
         };
-        let run = async { tokio::join!(drain, end_group) };
-        tokio::select! {
+        let mut run = pin!(async { tokio::join!(drain, end_group) });
+        let finished = tokio::select! {
             biased;
-            _ = cancelled.changed() => None,
-            finished = tokio::time::timeout(timeout, run) => Some(finished),
+            finished = &mut run => Ok(finished),
+            reason = stop => Err(reason),
+        };
+        if finished.is_err() {
+            group.stop(&mut child).await;
+            let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut run).await;
         }
+        finished
     };
 
-    let Some(finished) = finished else {
-        group.stop(&mut child).await;
-        return CodeRabbitReview::default();
-    };
-    let stdout = String::from_utf8_lossy(&stdout);
-    let stderr = String::from_utf8_lossy(&stderr);
-
-    match finished {
+    match ended {
         Ok(((out_read, err_read), ())) => {
             let status = child.wait().await;
             group.reaped();
+            let stdout = String::from_utf8_lossy(&stdout);
+            let stderr = String::from_utf8_lossy(&stderr);
             let mut review = match status {
                 Ok(status) => parse_output(&stdout, &stderr, status.success(), status.code()),
                 Err(e) => CodeRabbitReview::failed(format!(
@@ -224,9 +257,11 @@ pub(crate) async fn run_review(
             }
             review
         }
-        Err(_) => {
-            group.stop(&mut child).await;
+        Err(Stop::Cancelled) => CodeRabbitReview::default(),
+        Err(Stop::TimedOut) => {
             // Whatever it reported before stalling is still worth keeping.
+            let stdout = String::from_utf8_lossy(&stdout);
+            let stderr = String::from_utf8_lossy(&stderr);
             let mut review = parse_output(&stdout, &stderr, false, None);
             review.failure = Some(format!(
                 "the CodeRabbit CLI did not finish within {} seconds and was stopped",
@@ -451,6 +486,18 @@ mod tests {
             std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
         }
 
+        /// Waits until the fixture has written `name` (a marker it writes only
+        /// after an earlier step is done), and returns once it exists.
+        async fn wait_for_marker(&self, name: &str) {
+            for _ in 0..400 {
+                if self.dir.path().join(name).exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("the fixture never wrote {name}");
+        }
+
         /// The pid the fixture recorded in `name` once it started.
         async fn recorded(&self, name: &str) -> u32 {
             for _ in 0..400 {
@@ -467,10 +514,16 @@ mod tests {
         }
     }
 
-    /// Gone, or a zombie awaiting the runtime's reaper.
+    /// Gone, or a zombie awaiting the runtime's reaper. A probe that fails for
+    /// any reason other than the process being gone fails the test.
     fn is_running(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|stat| !stat.contains(") Z "))
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat.contains(") Z "),
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "probing pid {pid}: {e}");
+                false
+            }
+        }
     }
 
     fn failure(review: &CodeRabbitReview) -> &str {
@@ -639,6 +692,22 @@ mod tests {
         assert_eq!(fixture.run().await, CodeRabbitReview::default());
     }
 
+    /// Runs the fixture's command until `stop` ends it, the way the timer does.
+    async fn run_stopped_by(
+        fixture: &Fixture,
+        stop: impl Future<Output = Stop>,
+    ) -> CodeRabbitReview {
+        supervise(
+            review_command(fixture.dir.path().to_str().unwrap(), "abc123"),
+            stop,
+            Duration::from_secs(2),
+        )
+        .await
+    }
+
+    /// The timer path: a run that never exits is ended and reported. Its
+    /// findings are asserted in the deterministic test below, not here, because
+    /// a 2-second deadline races the shell's first write on a loaded runner.
     #[tokio::test]
     async fn a_run_past_its_timeout_is_killed_and_reported() {
         let fixture = Fixture::install(&format!("printf '%s\\n' '{FINDING}'\nexec sleep 300")).await;
@@ -646,6 +715,29 @@ mod tests {
         let review = fixture
             .run_with(&mut cancelled, Duration::from_secs(2))
             .await;
+
+        assert!(failure(&review).contains("did not finish within 2 seconds"));
+        assert!(!is_running(fixture.pid().await));
+    }
+
+    /// A stop that arrives after the CLI wrote its finding keeps that finding.
+    /// The stop waits for the fixture's `emitted` marker, written after the
+    /// `echo`, so no sleep orders the two events.
+    #[tokio::test]
+    async fn output_written_before_a_timeout_is_kept() {
+        let fixture = Fixture::install(&format!(
+            "echo '{FINDING}'\necho done > \"$here/emitted\"\nexec sleep 300"
+        ))
+        .await;
+        let review = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_stopped_by(&fixture, async {
+                fixture.wait_for_marker("emitted").await;
+                Stop::TimedOut
+            }),
+        )
+        .await
+        .expect("the run did not end after its stop");
 
         assert!(failure(&review).contains("did not finish within 2 seconds"));
         assert_eq!(review.findings.len(), 1);
