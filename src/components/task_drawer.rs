@@ -584,12 +584,9 @@ pub fn TaskDrawer(
                 aria-label="Task details"
                 tabindex="-1"
                 on:keydown=on_keydown
-                // Wide while the Changes tab is open, so the diff and its
-                // file list are not squeezed into the narrow column the rest
-                // of the drawer reads well in.
                 class=move || format!(
-                    "relative h-full w-full {} bg-[#101018] border-l border-white/10 shadow-2xl flex flex-col outline-none transition-[max-width] duration-150",
-                    if tab.get() == Tab::Changes { "max-w-[min(1280px,94vw)]" } else { "max-w-[520px]" }
+                    "relative h-full w-full {} bg-[#101018] border-l border-white/10 shadow-2xl flex flex-col outline-none",
+                    drawer_width_class(tab.get() == Tab::Changes)
                 )
             >
                 {move || match task.get() {
@@ -1036,6 +1033,17 @@ struct ChangesView {
 }
 
 /// The commit a person has been shown, given the one seen before, whether the
+/// The drawer's width. Wide while the Changes tab is open, so the diff and its
+/// file list are not squeezed into the narrow column. The change is instant:
+/// an animated width moves the approval controls while they are being pressed.
+fn drawer_width_class(changes_open: bool) -> &'static str {
+    if changes_open {
+        "max-w-[min(1280px,94vw)]"
+    } else {
+        "max-w-[520px]"
+    }
+}
+
 /// Changes tab is open, and the commit of the diff that is loaded. A diff that
 /// is still loading, failed, or arrived behind another tab shows nothing.
 fn seen_tip(previous: Option<String>, on_screen: bool, loaded: Option<&str>) -> Option<String> {
@@ -1171,6 +1179,15 @@ mod tests {
         assert_eq!(review_neighbour(&tasks, second.id, ReviewStep::Previous), Some(first.id));
         assert_eq!(review_neighbour(&tasks, second.id, ReviewStep::Next), Some(third.id));
         assert_eq!(review_step(&tasks, second.id, ReviewStep::Next, false), StepOutcome::Open(third.id));
+    }
+
+    #[test]
+    fn the_drawer_width_changes_instantly_so_a_press_lands_where_it_was_read() {
+        for open in [false, true] {
+            assert!(!drawer_width_class(open).contains("transition"));
+        }
+        assert_eq!(drawer_width_class(true), "max-w-[min(1280px,94vw)]");
+        assert_eq!(drawer_width_class(false), "max-w-[520px]");
     }
 
     #[test]
