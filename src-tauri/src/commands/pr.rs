@@ -28545,6 +28545,43 @@ mod tests {
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
+            /// A Task's publication record that says a commit was published is
+            /// not the remote holding it now. The reply gate reads the pull
+            /// request's branch itself; with the branch not holding the fix, no
+            /// reply is posted however the record reads.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_publication_record_alone_does_not_post_a_fix_reply() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (mut task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                // A commit the remote never received, recorded as published.
+                let unpushed = "0".repeat(40);
+                plan.items[0].fix_commit = Some(unpushed.clone());
+                let mut record = crate::domain::publication::PrPublication::pending(
+                    uuid::Uuid::nil(),
+                    unpushed,
+                    "task-branch".into(),
+                    "https://github.com/testorg/testrepo/pull/405".into(),
+                    None,
+                    chrono::Utc::now(),
+                );
+                record.state = crate::domain::publication::PublicationState::Published {};
+                task.pr_publication = Some(record);
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, "echo 9001", "[]");
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(call_count(&log, "pr comment"), 0, "{synced:?}");
+                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+            }
+
             /// The attestation names the command, binds to the fix's tree and
             /// the attesting account, and refuses an item with no fix made.
             #[tokio::test(flavor = "multi_thread")]

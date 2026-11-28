@@ -2,12 +2,18 @@
 //! The lifecycle of a PR review fix, and the test evidence a fix-related reply
 //! needs before it may claim the fix was tested.
 //!
-//! The stages are derived from the durable facts an item already keeps
-//! ([`PrReviewItem::fix_done`], [`PrReviewItem::fix_effect`],
-//! [`PrReviewItem::fix_commit`]), from [`PrReviewItem::fix_test_evidence`], and
-//! from one input that is never stored: whether the pull request's branch was
-//! read back and holds the fix at that moment. `fix_uncommitted=false` is not
-//! proof of publication, so `Published` is reached only with that read.
+//! The stages are derived, never stored, from authoritative durable records:
+//! the item's own facts ([`PrReviewItem::fix_done`], [`PrReviewItem::fix_effect`],
+//! [`PrReviewItem::fix_commit`]), its [`PrReviewItem::fix_test_evidence`], the
+//! Task's publication record for the commit, and one input that is never
+//! stored: whether the pull request's branch was read back now and holds the
+//! fix.
+//!
+//! `Published` and `VerifiedRemotely` are different facts. `Published` is the
+//! durable record that a publication pushed this commit and read the branch
+//! back when it recorded that. `VerifiedRemotely` is a fresh read in the
+//! current request. Neither a local commit, agent output, nor a push that
+//! succeeded counts as remote verification.
 //!
 //! Test evidence is either an independent execution or an explicit Human
 //! attestation. The two are kept apart because an attestation is a person's
@@ -19,6 +25,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::publication::{PrPublication, PublicationState};
 use super::task::PrReviewItem;
 
 /// The stages of one PR review fix, in order. Each is reached only after the
@@ -32,11 +39,15 @@ pub enum ReplyStage {
     AppliedLocally,
     /// Valid test evidence is recorded for exactly this fix.
     Tested,
-    /// A commit carries the fix, and the remote has not been read back for it.
+    /// A commit carries the fix. Nothing has shown it on the remote.
     Committed,
-    /// The pull request's remote branch was read back at this moment and holds
-    /// the fix. Only a fresh read reaches this stage.
+    /// The Task's publication record for this commit is `Published`: it was
+    /// pushed and the remote branch was read back when that was recorded.
+    /// This is a past observation; the remote may have moved since.
     Published,
+    /// The pull request's remote branch was read back in the current request
+    /// and holds the fix. Only a fresh read reaches this stage.
+    VerifiedRemotely,
 }
 
 /// Where a test result came from. The two are never conflated: a reply may say
@@ -125,12 +136,21 @@ pub fn applicable_evidence<'a>(
     }
 }
 
-/// The furthest stage the durable facts reach for `item`. `remote_verified` is
-/// the result of reading the pull request's branch now; nothing stored can
-/// stand in for it.
+/// Whether the Task's publication record says `commit` was published: pushed,
+/// and the remote branch read back when the record was written.
+fn publication_recorded(publication: Option<&PrPublication>, commit: &str) -> bool {
+    publication.is_some_and(|record| {
+        record.commit == commit && matches!(record.state, PublicationState::Published {})
+    })
+}
+
+/// The furthest stage the durable facts reach for `item`. `publication` is the
+/// Task's publication record. `remote_verified` is the result of reading the
+/// pull request's branch now; nothing stored can stand in for it.
 pub fn derive_stage(
     item: &PrReviewItem,
     evidence: Option<&FixTestEvidence>,
+    publication: Option<&PrPublication>,
     remote_verified: bool,
 ) -> ReplyStage {
     if !item.fix_done {
@@ -139,18 +159,22 @@ pub fn derive_stage(
     if !matches!(applicable_evidence(item, evidence), TestedState::Recorded(_)) {
         return ReplyStage::AppliedLocally;
     }
-    if item.fix_commit.is_none() {
+    let Some(commit) = item.fix_commit.as_deref() else {
         return ReplyStage::Tested;
+    };
+    if remote_verified {
+        return ReplyStage::VerifiedRemotely;
     }
-    if !remote_verified {
-        return ReplyStage::Committed;
+    if publication_recorded(publication, commit) {
+        return ReplyStage::Published;
     }
-    ReplyStage::Published
+    ReplyStage::Committed
 }
 
 /// Whether a reply may say this fix is done and tested: the fix is made, its
-/// evidence applies, and the pull request's branch was read back holding it.
-/// The reason it may not is the error.
+/// evidence applies, and the pull request's branch was read back now holding
+/// it. The publication record is not consulted: it is a past observation, and
+/// the reason it may not stand in for the read is the error.
 pub fn reply_claim_allowed(
     item: &PrReviewItem,
     evidence: Option<&FixTestEvidence>,
@@ -162,7 +186,7 @@ pub fn reply_claim_allowed(
     if !matches!(applicable_evidence(item, evidence), TestedState::Recorded(_)) {
         return Err("no passing test evidence for this fix is recorded");
     }
-    if derive_stage(item, evidence, remote_verified) != ReplyStage::Published {
+    if derive_stage(item, evidence, None, remote_verified) != ReplyStage::VerifiedRemotely {
         return Err("the fix is not confirmed on the pull request's branch");
     }
     Ok(())
@@ -212,6 +236,19 @@ mod tests {
                 .with_timezone(&Utc),
             attested_by: Some("reviewer".into()),
         }
+    }
+
+    fn publication_of(commit: &str, state: PublicationState) -> PrPublication {
+        let mut record = PrPublication::pending(
+            uuid::Uuid::nil(),
+            commit.into(),
+            "task-branch".into(),
+            "https://github.com/testorg/testrepo/pull/1".into(),
+            None,
+            Utc::now(),
+        );
+        record.state = state;
+        record
     }
 
     #[test]
@@ -276,26 +313,54 @@ mod tests {
     fn changing_the_fix_tree_invalidates_the_evidence_and_drops_the_stage() {
         let tested_tree = evidence(1, "tree-a");
         let mut item = fixed_item("tree-a");
-        assert_eq!(derive_stage(&item, Some(&tested_tree), false), ReplyStage::Committed);
+        assert_eq!(derive_stage(&item, Some(&tested_tree), None, false), ReplyStage::Committed);
 
         item.fix_effect = Some(FixEffect {
             before_tree: "before".into(),
             after_tree: "tree-b".into(),
         });
-        assert_eq!(derive_stage(&item, Some(&tested_tree), true), ReplyStage::AppliedLocally);
+        assert_eq!(
+            derive_stage(&item, Some(&tested_tree), None, true),
+            ReplyStage::AppliedLocally,
+            "a remote read cannot revive evidence for a tree the fix no longer has"
+        );
     }
 
     #[test]
-    fn a_stored_publication_flag_is_not_proof_of_publication() {
+    fn published_and_verified_remotely_are_distinct_stages() {
         let ev = evidence(1, "tree-a");
-        let mut item = fixed_item("tree-a");
-        item.fix_uncommitted = false;
+        let item = fixed_item("tree-a");
+        let published = publication_of("abc", PublicationState::Published {});
+
         assert_eq!(
-            derive_stage(&item, Some(&ev), false),
+            derive_stage(&item, Some(&ev), None, false),
             ReplyStage::Committed,
-            "without a fresh remote read a commit is not published"
+            "a commit alone, with no publication record and no remote read, is not published"
         );
-        assert_eq!(derive_stage(&item, Some(&ev), true), ReplyStage::Published);
+        assert_eq!(
+            derive_stage(&item, Some(&ev), Some(&published), false),
+            ReplyStage::Published,
+            "a recorded publication of this commit is Published, not remote verification"
+        );
+        assert_eq!(
+            derive_stage(&item, Some(&ev), Some(&published), true),
+            ReplyStage::VerifiedRemotely
+        );
+    }
+
+    #[test]
+    fn a_publication_of_another_commit_or_an_unfinished_one_is_not_published() {
+        let ev = evidence(1, "tree-a");
+        let item = fixed_item("tree-a");
+        let other = publication_of("def", PublicationState::Published {});
+        assert_eq!(derive_stage(&item, Some(&ev), Some(&other), false), ReplyStage::Committed);
+        let pending = publication_of("abc", PublicationState::Pending {});
+        assert_eq!(derive_stage(&item, Some(&ev), Some(&pending), false), ReplyStage::Committed);
+        let unknown = publication_of(
+            "abc",
+            PublicationState::Unknown { reason: "the push outcome is unknown".into() },
+        );
+        assert_eq!(derive_stage(&item, Some(&ev), Some(&unknown), false), ReplyStage::Committed);
     }
 
     #[test]
@@ -303,11 +368,28 @@ mod tests {
         let ev = evidence(1, "tree-a");
         let mut item = fixed_item("tree-a");
         item.fix_commit = None;
-        assert_eq!(derive_stage(&item, Some(&ev), false), ReplyStage::Tested);
+        assert_eq!(derive_stage(&item, Some(&ev), None, false), ReplyStage::Tested);
         item.fix_commit = Some("abc".into());
-        assert_eq!(derive_stage(&item, Some(&ev), false), ReplyStage::Committed);
-        assert_eq!(derive_stage(&item, Some(&ev), true), ReplyStage::Published);
-        assert!(ReplyStage::Suggested < ReplyStage::Published);
+        assert_eq!(derive_stage(&item, Some(&ev), None, false), ReplyStage::Committed);
+        assert_eq!(
+            derive_stage(&item, Some(&ev), None, true),
+            ReplyStage::VerifiedRemotely
+        );
+        assert!(ReplyStage::Suggested < ReplyStage::AppliedLocally);
+        assert!(ReplyStage::AppliedLocally < ReplyStage::Tested);
+        assert!(ReplyStage::Tested < ReplyStage::Committed);
+        assert!(ReplyStage::Committed < ReplyStage::Published);
+        assert!(ReplyStage::Published < ReplyStage::VerifiedRemotely);
+    }
+
+    #[test]
+    fn stage_names_are_stable_on_the_wire() {
+        assert_eq!(
+            serde_json::to_string(&ReplyStage::VerifiedRemotely).unwrap(),
+            "\"verified_remotely\""
+        );
+        let back: ReplyStage = serde_json::from_str("\"published\"").unwrap();
+        assert_eq!(back, ReplyStage::Published);
     }
 
     #[test]
