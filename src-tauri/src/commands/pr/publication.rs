@@ -260,9 +260,8 @@ async fn observe_pull_request(
 ) -> Result<(bool, String, bool), String> {
     #[cfg(test)]
     if let Some(fixed) = test_seam::fixed() {
+        // The hook is synchronous, so its effects are in place before this returns.
         test_seam::run_hook();
-        // Lets whatever a hook started run before the request resumes.
-        tokio::task::yield_now().await;
         return Ok(fixed);
     }
     let (open, head_branch) = pull_request_state(working_dir, pr_url).await?;
@@ -865,6 +864,7 @@ mod orchestration {
         checkout: PathBuf,
         config: PathBuf,
         base: String,
+        paths: std::sync::Arc<crate::config::paths::AppPaths>,
     }
 
     async fn fixture() -> Fx {
@@ -876,7 +876,7 @@ mod orchestration {
             tmp.path().join("cache"),
             tmp.path().join("runtime"),
         ));
-        let (state, _) = crate::app_core::build_state_with_paths(paths).await.unwrap();
+        let (state, _) = crate::app_core::build_state_with_paths(paths.clone()).await.unwrap();
 
         let remote = tmp.path().join("remote.git");
         let checkout = tmp.path().join("checkout");
@@ -932,7 +932,7 @@ mod orchestration {
         state.task.tasks.write().await.insert(task_id, task.clone());
         state.storage.save_project_tasks(project_id, &[task]).unwrap();
 
-        Fx { _tmp: tmp, state, task_id, project_id, remote, checkout, config, base }
+        Fx { _tmp: tmp, state, task_id, project_id, remote, checkout, config, base, paths }
     }
 
     impl Fx {
@@ -1070,6 +1070,19 @@ mod orchestration {
         fn persisted_record(&self) -> Option<PrPublication> {
             let board = self.state.storage.load_project_tasks(self.project_id).unwrap();
             board.into_iter().find(|t| t.id == self.task_id).unwrap().pr_publication
+        }
+
+        /// A new instance built from the same directories, as a fresh process
+        /// would be: the board is read from disk, and nothing else of the old
+        /// instance is shared. The Project and its Repository are configuration,
+        /// not board state, so they are copied across as a restart would load them.
+        async fn fresh_instance(&self) -> crate::AppState {
+            let (fresh, _) = crate::app_core::build_state_with_paths(self.paths.clone()).await.unwrap();
+            let projects = self.state.project.projects.read().await.clone();
+            *fresh.project.projects.write().await = projects;
+            let repositories = self.state.repository.repositories.read().await.clone();
+            *fresh.repository.repositories.write().await = repositories;
+            fresh
         }
 
         /// Restart: the in-memory Task is rebuilt from the board file, so what
@@ -1380,6 +1393,52 @@ mod orchestration {
         assert_eq!(settled.commit, recorded.commit);
         assert_eq!(settled.branch, recorded.branch);
         assert_eq!(settled.pr_url, recorded.pr_url);
+    }
+
+    #[tokio::test]
+    async fn a_pending_record_settles_in_a_fresh_instance_built_from_the_same_directories() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        let fresh = fx.fresh_instance().await;
+        let loaded = fresh.task.tasks.read().await.get(&fx.task_id).and_then(|t| t.pr_publication.clone());
+        assert_eq!(loaded, Some(recorded.clone()), "the fresh instance loads the pending record from disk");
+
+        record_approved_publication(&fresh, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the fresh instance settles the pending record");
+        let board = fresh.storage.load_project_tasks(fx.project_id).unwrap();
+        let settled = board
+            .into_iter()
+            .find(|t| t.id == fx.task_id)
+            .and_then(|t| t.pr_publication)
+            .expect("the settled record is on disk");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the request survives the new instance");
+        assert_eq!(settled.remote_before, recorded.remote_before);
+        assert_eq!(settled.requested_at, recorded.requested_at);
+        assert_eq!(settled.commit, recorded.commit);
+    }
+
+    #[tokio::test]
+    async fn a_pending_record_the_remote_does_not_hold_stays_pending_in_a_fresh_instance() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+
+        // Negative control: the remote never received the commit.
+        let fresh = fx.fresh_instance().await;
+        let error = record_approved_publication(&fresh, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect_err("a pending record the remote does not hold is not settled");
+        assert!(error.contains("not confirmed by the remote"), "{error}");
+        let board = fresh.storage.load_project_tasks(fx.project_id).unwrap();
+        let still = board.into_iter().find(|t| t.id == fx.task_id).and_then(|t| t.pr_publication);
+        assert_eq!(still, Some(recorded), "the record on disk is unchanged");
     }
 
     #[tokio::test]
