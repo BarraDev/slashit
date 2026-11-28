@@ -2187,24 +2187,29 @@ impl Drop for StoppingMark {
 /// under the same lock, so a stop that arrived during the start is kept rather
 /// than overwritten. Returns whether the caller should announce `Running`.
 ///
-/// The `Running` announcement is emitted while the same guard is held, so a
-/// stop that records and announces `Stopping` can never be ordered before this
-/// start's `Running` announcement, and the last announced status is the recorded
-/// one. The sink does not reenter the executor, so holding the guard is safe.
+/// The record and its announcement share the `announcements` lock, which
+/// [`TaskExecutor::announce_stopping`] also takes, so a stop's `Stopping` is
+/// never announced before this start's `Running` if it was recorded after it.
+/// The execution map is locked only for the record: the announcement is sent
+/// after that guard is released, so readers are not held up by the sink.
 async fn record_start_completed(
     executions: &RwLock<HashMap<Uuid, AgentExecution>>,
+    announcements: &tokio::sync::Mutex<()>,
     events: &SharedEventSink,
     task_id: Uuid,
     execution_id: Uuid,
 ) -> bool {
-    let mut executions = executions.write().await;
-    let running = match executions.get_mut(&execution_id) {
-        Some(exec) if exec.status == AgentStatus::Starting => {
-            exec.status = AgentStatus::Running;
-            true
+    let _order = announcements.lock().await;
+    let running = {
+        let mut executions = executions.write().await;
+        match executions.get_mut(&execution_id) {
+            Some(exec) if exec.status == AgentStatus::Starting => {
+                exec.status = AgentStatus::Running;
+                true
+            }
+            Some(_) => false,
+            None => true,
         }
-        Some(_) => false,
-        None => true,
     };
     if running {
         events.agent_event(AgentEvent::RunState {
@@ -2270,6 +2275,11 @@ pub struct TaskExecutor {
     queue_manager: Arc<RwLock<QueueManager>>,
     executions: Arc<RwLock<HashMap<Uuid, AgentExecution>>>,
     running_handles: Arc<RwLock<HashMap<Uuid, RunningTask>>>,
+    /// Orders the status announcements of starts and stops. A status is recorded
+    /// and announced under this lock, which is taken before the executions guard
+    /// and is not held while that guard is. It serializes announcers only, so
+    /// readers of the execution map are never blocked by an announcement.
+    announcements: Arc<tokio::sync::Mutex<()>>,
     reviewing_handles: Arc<RwLock<HashMap<Uuid, ReviewOwner>>>,
     /// Tasks whose run is being ended right now; see [`StoppingMark`].
     ending_runs: Arc<std::sync::Mutex<HashMap<Uuid, Option<Uuid>>>>,
@@ -2610,6 +2620,7 @@ impl TaskExecutor {
             queue_manager: config.queue_manager,
             executions: config.executions,
             running_handles: Arc::new(RwLock::new(HashMap::new())),
+            announcements: Arc::new(tokio::sync::Mutex::new(())),
             reviewing_handles: Arc::new(RwLock::new(HashMap::new())),
             ending_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pr_helper_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -6605,6 +6616,7 @@ impl TaskExecutor {
 
         let tasks = self.tasks.clone();
         let executions = self.executions.clone();
+        let announcements = self.announcements.clone();
         let running_handles = self.running_handles.clone();
         let logs = self.logs.clone();
         let events = self.events.clone();
@@ -6802,7 +6814,7 @@ impl TaskExecutor {
             // A stop that reached the run while the provider was starting has
             // already recorded and announced Stopping; that stays the status.
             // Records and announces Running under one guard (see the helper).
-            record_start_completed(&executions, &events, task_id, execution_id).await;
+            record_start_completed(&executions, &announcements, &events, task_id, execution_id).await;
 
             events.agent_event(AgentEvent::PhaseChange {
                 task_id: task_id.to_string(),
@@ -9329,11 +9341,11 @@ impl TaskExecutor {
     /// The execution's record moves only from a non-terminal state: a run
     /// that already ended keeps the outcome it recorded.
     async fn announce_stopping(&self, task_id: Uuid, execution_id: Option<Uuid>) {
-        // The record and its announcement share one guard, the same one a
-        // provider start uses to record and announce Running: a start cannot
-        // announce Running after this Stopping has been announced.
-        let mut executions = self.executions.write().await;
+        // Shares the lock a provider start takes to record and announce Running,
+        // so a start cannot announce Running after this Stopping has been announced.
+        let _order = self.announcements.lock().await;
         if let Some(id) = execution_id {
+            let mut executions = self.executions.write().await;
             if let Some(exec) = executions.get_mut(&id) {
                 if matches!(exec.status, AgentStatus::Starting | AgentStatus::Running) {
                     exec.status = AgentStatus::Stopping;
@@ -29456,7 +29468,7 @@ VERDICT: APPROVED"
             // Adverse order: the stop lands first, then the start completes.
             executor.announce_stopping(task_id, Some(stopped_during_start)).await;
             assert!(
-                !record_start_completed(&executor.executions, &executor.events, task_id, stopped_during_start)
+                !record_start_completed(&executor.executions, &executor.announcements, &executor.events, task_id, stopped_during_start)
                     .await,
                 "a completed start does not announce Running over a stop"
             );
@@ -29472,7 +29484,7 @@ VERDICT: APPROVED"
             );
 
             // Control: with no stop, the start completes as Running and is announced.
-            assert!(record_start_completed(&executor.executions, &executor.events, task_id, started).await);
+            assert!(record_start_completed(&executor.executions, &executor.announcements, &executor.events, task_id, started).await);
             assert_eq!(executor.executions.read().await[&started].status, AgentStatus::Running);
             assert_eq!(
                 run_states(&recording, task_id),
