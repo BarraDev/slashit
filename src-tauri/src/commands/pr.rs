@@ -31248,6 +31248,206 @@ mod tests {
                 assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
+            /// Re-analysis as analysis lists the comment again, carrying the
+            /// lifecycle of the stored plan.
+            async fn reanalyzed_delivered_fix(
+                state: &crate::AppState,
+                task: &Task,
+                plan: &PrReviewPlan,
+            ) -> PrReviewPlan {
+                reanalyze_saved(
+                    state,
+                    task,
+                    plan,
+                    Some(plan),
+                    PR_405,
+                    plan.comments.clone(),
+                    plan.items.iter().map(triaged_again).collect(),
+                )
+                .await
+            }
+
+            /// Re-analysis keeps the test evidence of a fix that the pull request's
+            /// branch still holds, and Sync then posts the fix's reply once.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn reanalysis_keeps_evidence_for_a_fix_the_branch_still_holds() {
+                use crate::domain::pr_reply_stage::ReplyStage;
+
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let evidence = plan.items[0]
+                    .fix_test_evidence
+                    .clone()
+                    .expect("attested evidence");
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+
+                let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
+                assert_eq!(relisted.items[0].fix_test_evidence, Some(evidence.clone()));
+
+                let (synced, plan) = sync_plan(&task, &worktree, relisted).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::VerifiedRemotely);
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence));
+            }
+
+            /// Re-analysis keeps the test evidence of a delivered fix, and Sync
+            /// voids that evidence once the branch no longer holds the fix's
+            /// change. Nothing is posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn reanalysis_then_sync_voids_evidence_when_the_branch_lost_the_fix() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+
+                let mut relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
+                assert!(
+                    relisted.items[0].fix_test_evidence.is_some(),
+                    "{:?}",
+                    relisted.items[0]
+                );
+                // The change no longer exists in the branch: the effect cannot be found in it.
+                relisted.items[0]
+                    .fix_effect
+                    .as_mut()
+                    .expect("a fix effect")
+                    .after_tree = "0".repeat(40);
+
+                let (synced, plan) = sync_plan(&task, &worktree, relisted).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(
+                    plan.items[0].fix_test_evidence.is_none(),
+                    "{:?}",
+                    plan.items[0]
+                );
+                assert!(plan.items[0].fix_uncommitted, "{:?}", plan.items[0]);
+            }
+
+            /// Sync cancelled between adopting a threaded reply and its persist
+            /// (async-safety rule 9) leaves the attempt record Uncertain on disk,
+            /// not Confirmed. A retry adopts the reply that GitHub holds, with no
+            /// second POST.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_cancelled_threaded_adoption_stays_uncertain_and_retries_once() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                // The POST lands; its outcome is not saved, so the record stays Uncertain.
+                let fault = slashit_durable_fs::fault::fail_after(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                    1,
+                );
+                let (first, _) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+                drop(fault);
+                assert_eq!(call_count(&log, "-X POST"), 1, "{first:?}");
+
+                // GitHub now shows the reply on the thread, so the next Sync adopts it.
+                sync_gh(
+                    &claude,
+                    &log,
+                    &worktree,
+                    "echo 999",
+                    r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
+                );
+                let stored = stored_plan_after_restart(&state, &task).await;
+                let approved = approve_without_duplicate_risk(&stored);
+
+                // The adoption's persist signals, then never completes; the Sync future is dropped.
+                let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+                let reached = std::sync::Mutex::new(Some(reached_tx));
+                let persist = |snap: PrReviewPlan, records: Vec<PrReplyRecord>| {
+                    let signal = if snap.items[0].reply_posted {
+                        reached.lock().unwrap().take()
+                    } else {
+                        None
+                    };
+                    async move {
+                        if let Some(signal) = signal {
+                            let _ = signal.send(());
+                            std::future::pending::<()>().await;
+                        }
+                        save_review_state_on_task(
+                            &state.task.tasks,
+                            &state.storage,
+                            task.id,
+                            snap,
+                            Some(records),
+                        )
+                        .await
+                    }
+                };
+                let sync = sync_pr_review_replies_persisting(
+                    task.clone(),
+                    worktree.to_str().unwrap().to_string(),
+                    stored,
+                    &approved,
+                    persist,
+                );
+                tokio::select! {
+                    _ = sync => panic!("Sync finished without reaching the adoption's persist"),
+                    _ = reached_rx => {}
+                }
+
+                // Nothing confirmed reached the file: the reply is still held, not Confirmed.
+                let after_cancel = stored_plan_after_restart(&state, &task).await;
+                assert!(
+                    after_cancel.items[0].reply_uncertain && !after_cancel.items[0].reply_posted,
+                    "{:?}",
+                    after_cancel.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records
+                        .iter()
+                        .all(|r| r.state != reply_history::PrReplyState::Confirmed),
+                    "{records:?}"
+                );
+                assert_eq!(call_count(&log, "-X POST"), 1, "{:?}", gh_writes(&log));
+
+                // The retry adopts the reply found on the thread: no second POST, and the record is Confirmed.
+                let (again, plan) =
+                    sync_persisting(&state, &task, &worktree, after_cancel, &approved)
+                        .await
+                        .unwrap();
+                assert_eq!(again.replied, 0, "{again:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "{:?}", gh_writes(&log));
+                assert!(
+                    plan.items[0].reply_posted && plan.items[0].reply_comment_id == Some(901),
+                    "{:?}",
+                    plan.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records.iter().any(|r| r.comment_id == 1
+                        && r.state == reply_history::PrReplyState::Confirmed
+                        && r.reply_id == Some(901)),
+                    "{records:?}"
+                );
+            }
+
             /// A plan made for PR 405 is never published to a Task that a later
             /// link moved to PR 406: nothing is posted, and the stored plan is
             /// left as it was.

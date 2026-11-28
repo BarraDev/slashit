@@ -502,6 +502,21 @@ mod tests {
         assert_eq!(reply_claim_allowed(&unfixed, Some(&ev), true), Err("the fix is not made"));
     }
 
+    /// With the branch holding the fix, stale evidence alone refuses the claim;
+    /// the same delivery with evidence for the current tree is allowed.
+    #[test]
+    fn a_reply_claim_is_refused_for_stale_evidence_while_delivery_holds() {
+        let item = fixed_item("tree-a");
+        assert_eq!(
+            reply_claim_allowed(&item, Some(&evidence(1, "tree-b")), true),
+            Err("no passing test evidence for this fix is recorded")
+        );
+        assert_eq!(
+            reply_claim_allowed(&item, Some(&evidence(1, "tree-a")), true),
+            Ok(())
+        );
+    }
+
     #[test]
     fn evidence_survives_a_restart_as_the_same_record() {
         let ev = evidence(1, "tree-a");
