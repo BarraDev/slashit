@@ -45,6 +45,10 @@ pub struct PrPublication {
     pub state: PublicationState,
     pub requested_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The reason of the `Unknown` outcome this record was settled from, kept
+    /// after the remote confirmed the commit. Absent when it was never unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_from_unknown: Option<String>,
 }
 
 /// Where a publication stands. Only `Published` says the remote holds the
@@ -86,6 +90,7 @@ impl PrPublication {
             state: PublicationState::Pending {},
             requested_at: now,
             updated_at: now,
+            settled_from_unknown: None,
         }
     }
 

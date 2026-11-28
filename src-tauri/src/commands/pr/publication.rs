@@ -32,8 +32,9 @@
 //!
 //! Residual limits. A settlement of an unsettled record reads the remote before
 //! its compare-and-set write, which is local. A remote move in between is not
-//! seen; the record then states what was read, and the next request reads the
-//! remote again. The pull request is read again after the record is written
+//! seen; the settled record then reports `Published` as of its `updated_at`.
+//! The remote read that justified it is not stored, and the next request reads
+//! the remote again. The pull request is read again after the record is written
 //! and before the push, but GitHub can still merge or close it in the moments
 //! between that read and the push, and the push then reaches the branch. A repeated request for a commit already recorded as published
 //! from the same branch to the same pull request is answered from the record,
@@ -470,8 +471,8 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         // Settling an unsettled record is a claim that the remote holds the commit.
         // The caller's read is not taken as proof here: the remote is read again,
         // and a record the remote does not confirm stays as it is (Pending or Unknown).
-        // The read precedes the compare-and-set write below, so the record claims only
-        // what was read; a remote move between the two is a residual limit (module docs).
+        // The read precedes the compare-and-set write below. The settled record does not
+        // store that read; a remote move between the two is a residual limit (module docs).
         let working_dir = resolve_repository_dir(state, task_id).await?;
         if !remote_holds(&working_dir, branch, commit).await? {
             return Err(format!(
@@ -490,6 +491,10 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         Some(recorded) if settles_matching => PrPublication {
             state: PublicationState::Published {},
             updated_at: now,
+            settled_from_unknown: match &recorded.state {
+                PublicationState::Unknown { reason } => Some(reason.clone()),
+                _ => recorded.settled_from_unknown.clone(),
+            },
             ..recorded.clone()
         },
         _ => PrPublication {
@@ -501,6 +506,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
             state: PublicationState::Published {},
             requested_at: now,
             updated_at: now,
+            settled_from_unknown: None,
         },
     };
     write_publication(state, task_id, existing.as_ref(), &record)
@@ -1316,6 +1322,11 @@ mod orchestration {
             .expect("the matching unknown record is settled");
         let settled = fx.record().await.expect("a record exists");
         assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(
+            settled.settled_from_unknown.as_deref(),
+            Some("the push outcome was not read back"),
+            "the earlier unknown outcome survives settlement"
+        );
         assert_eq!(settled.request_id, recorded.request_id);
         assert_eq!(settled.remote_before, recorded.remote_before);
         assert_eq!(settled.requested_at, recorded.requested_at);

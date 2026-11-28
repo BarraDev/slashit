@@ -6675,10 +6675,13 @@ impl TaskExecutor {
                 .map_err(|e| StartFailure::failed(e.to_string()))
                 }
             };
-            // A stop that arrives while the provider is starting ends the start:
-            // dropping it kills the child (`kill_on_drop`), so nothing is left
-            // running. Biased, so a start that has already completed is kept and
-            // the stop is then seen by the run's own wait below.
+            // A stop that arrives while the provider is starting ends the start.
+            // Dropping the start signals the child's leader (`kill_on_drop`) but
+            // does not reap the process group, and nothing awaits the reap here:
+            // a child may briefly outlive the stop. Accepted residual, not a
+            // guarantee that the agent is gone when the stop returns. Biased, so
+            // a start that has already completed is kept and the stop is then
+            // seen by the run's own wait below.
             let started = tokio::select! {
                 biased;
                 started = start => Some(started),
