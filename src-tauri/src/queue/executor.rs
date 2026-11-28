@@ -2215,6 +2215,45 @@ async fn record_start_completed(
     running
 }
 
+/// How long a stopped provider start may take to finish on its own before it is
+/// dropped. Dropping it signals the process group but does not confirm the reap.
+const START_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long ending and reaping a process a stopped start produced may take.
+/// With [`START_END_TIMEOUT`] it stays under [`AGENT_SHUTDOWN_TIMEOUT`], so the
+/// stop that waits on this owner gets an answer.
+const START_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends a provider start that a stop interrupted: polls it to its end under a
+/// bound, then ends and reaps the process it produced under a bound. The start
+/// is owned by the caller and is not dropped while it may hold a process, so
+/// the group is signalled by the same path a normal run uses (`kill`), and the
+/// reap is confirmed before `Ok`.
+async fn end_interrupted_start(
+    start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, StartFailure>>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(START_END_TIMEOUT, start).await {
+        // Nothing was started, or the start failed and released what it had.
+        Ok(Err(_)) => Ok(()),
+        Ok(Ok(runner)) => match tokio::time::timeout(START_REAP_TIMEOUT, runner.kill()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(format!(
+                "The provider started and was stopped, but its process group could not be confirmed ended: {error}"
+            )),
+            Err(_) => Err(format!(
+                "The provider started and was stopped, but its process group was not confirmed ended within {} seconds.",
+                START_REAP_TIMEOUT.as_secs()
+            )),
+        },
+        // Still starting after the bound. The start is dropped when the caller
+        // returns, which signals whatever it spawned, without a confirmed reap.
+        Err(_) => Err(format!(
+            "The provider was still starting {} seconds after it was stopped, so its start was dropped; its process group was signalled but not confirmed ended.",
+            START_END_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ExecutionSnapshot {
     /// The execution's own identity. Not persisted: it is this session's
@@ -6628,10 +6667,11 @@ impl TaskExecutor {
             });
 
             // Start the Task's coding Worker. Claude keeps its own configuration.
+            // Cloned for the test hold, which must also see a stop.
+            #[cfg(test)]
+            let hold_cancel = cancelled.clone();
             let start = async {
-                #[cfg(test)]
-                await_provider_start_hold(task_id).await;
-                if provider == CodingProvider::OpenCode {
+                let started = if provider == CodingProvider::OpenCode {
                     start_opencode_run(
                         prompt,
                         claude_cwd.clone(),
@@ -6641,50 +6681,52 @@ impl TaskExecutor {
                     )
                     .await
                 } else {
-                CodingRunner::start_claude(ClaudeRunConfig {
-                    prompt,
-                    working_dir: claude_cwd.clone(),
-                    // Auto: the provider's classifier reviews each tool call. It
-                    // never falls back to bypassing permissions; see
-                    // `ClaudeRunner::start_leased` and `claude_args`.
-                    tools: ToolAccess::Full {
-                        auto_approve: Vec::new(),
-                        permission_mode: Some("auto".to_string()),
-                        denied_tools: Vec::new(),
-                    },
-                    max_turns: Some(50),
-                    max_budget_usd: None,
-                    session_id: Some(Uuid::new_v4().to_string()),
-                    resume_session: None,
-                    model: task_model,
-                    system_prompt: None,
-                    append_system_prompt: Some(match workspace_context.as_deref() {
-                        Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&working_dir)),
-                        None => worker_scratch_rule(&working_dir),
-                    }),
-                    // A Worker needs no MCP servers, so personal connectors from
-                    // the user's Claude configuration stay out of the run.
-                    disable_mcp: true,
-                    additional_dirs: claude_add_dirs.clone(),
-                    // The user's hooks, plugins and settings, and the project's own
-                    // hooks, stay out of the run. The project's CLAUDE.md still loads.
-                    isolate_customizations: true,
-                    json_schema: None,
-                }, lease)
-                .await
-                .map_err(|e| StartFailure::failed(e.to_string()))
-                }
+                    CodingRunner::start_claude(ClaudeRunConfig {
+                        prompt,
+                        working_dir: claude_cwd.clone(),
+                        // Auto: the provider's classifier reviews each tool call. It
+                        // never falls back to bypassing permissions; see
+                        // `ClaudeRunner::start_leased` and `claude_args`.
+                        tools: ToolAccess::Full {
+                            auto_approve: Vec::new(),
+                            permission_mode: Some("auto".to_string()),
+                            denied_tools: Vec::new(),
+                        },
+                        max_turns: Some(50),
+                        max_budget_usd: None,
+                        session_id: Some(Uuid::new_v4().to_string()),
+                        resume_session: None,
+                        model: task_model,
+                        system_prompt: None,
+                        append_system_prompt: Some(match workspace_context.as_deref() {
+                            Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&working_dir)),
+                            None => worker_scratch_rule(&working_dir),
+                        }),
+                        // A Worker needs no MCP servers, so personal connectors from
+                        // the user's Claude configuration stay out of the run.
+                        disable_mcp: true,
+                        additional_dirs: claude_add_dirs.clone(),
+                        // The user's hooks, plugins and settings, and the project's own
+                        // hooks, stay out of the run. The project's CLAUDE.md still loads.
+                        isolate_customizations: true,
+                        json_schema: None,
+                    }, lease)
+                    .await
+                    .map_err(|e| StartFailure::failed(e.to_string()))
+                };
+                #[cfg(test)]
+                await_provider_start_hold(task_id, hold_cancel).await;
+                started
             };
-            // A stop that arrives while the provider is starting ends the start.
-            // Dropping the start signals the child's leader (`kill_on_drop`) but
-            // does not reap the process group, and nothing awaits the reap here:
-            // a child may briefly outlive the stop. Accepted residual, not a
-            // guarantee that the agent is gone when the stop returns. Biased, so
-            // a start that has already completed is kept and the stop is then
-            // seen by the run's own wait below.
+            // The start is never dropped by this select. A stop that arrives
+            // while it runs leaves it pinned here, and the stop arm below polls
+            // it to its end under a bound, so a process it spawned is ended and
+            // reaped by its owner. Biased, so a start that has already completed
+            // is kept and the stop is then seen by the run's own wait below.
+            let mut start = std::pin::pin!(start);
             let started = tokio::select! {
                 biased;
-                started = start => Some(started),
+                started = &mut start => Some(started),
                 _ = cancelled.changed() => None,
             };
             let runner = match started {
@@ -6727,13 +6769,32 @@ impl TaskExecutor {
                 }
                 None => {
                     // Stopped while the provider was starting: no run exists to
-                    // wait for. The stop has already recorded and announced Stopping.
+                    // wait for, but a process the start spawned must be ended and
+                    // reaped before the stop is reported complete. The handle stays
+                    // registered until then, so the stop keeps waiting on this owner.
+                    let ended = end_interrupted_start(start).await;
                     running_handles.write().await.remove(&task_id);
-                    if let Some(exec) = executions.write().await.get_mut(&execution_id) {
-                        exec.status = AgentStatus::Stopped;
-                        exec.stopped_at = Some(chrono::Utc::now());
+                    match ended {
+                        Ok(()) => {
+                            if let Some(exec) = executions.write().await.get_mut(&execution_id) {
+                                exec.status = AgentStatus::Stopped;
+                                exec.stopped_at = Some(chrono::Utc::now());
+                            }
+                            announcer.end = AgentStatus::Stopped;
+                        }
+                        Err(message) => {
+                            record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
+                            if let Some(exec) = executions.write().await.get_mut(&execution_id) {
+                                exec.status = AgentStatus::Failed(message.clone());
+                                exec.stopped_at = Some(chrono::Utc::now());
+                            }
+                            announcer.end = AgentStatus::Failed(message.clone());
+                            events.agent_event(AgentEvent::Error {
+                                task_id: task_id.to_string(),
+                                message,
+                            });
+                        }
                     }
-                    announcer.end = AgentStatus::Stopped;
                     return;
                 }
             };
@@ -9909,8 +9970,9 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
 /// `end_ownership_under_lease` now shares with `stop_task`. Duplicating that
 /// subprocess proof at every call site would prove the same fact five times
 /// instead of once.
-/// A test-only hold on a provider start, taken before the start is attempted:
-/// the start reports `reached` and then waits for `release`, so a test can end
+/// A test-only hold on a provider start, taken once the start has returned (so a
+/// spawned process is live while it is held):
+/// the start reports `reached` and then waits for `release` or a stop, so a test can end
 /// the run while its provider is starting. Keyed by Task, so parallel tests do
 /// not see each other's holds.
 #[cfg(test)]
@@ -9937,14 +9999,19 @@ fn hold_provider_start(task_id: Uuid) -> StartHold {
 /// Wait at a held provider start, if one is armed for `task_id`. Production
 /// builds have no holds, so this compiles to nothing.
 #[cfg(test)]
-async fn await_provider_start_hold(task_id: Uuid) {
+async fn await_provider_start_hold(task_id: Uuid, mut cancelled: tokio::sync::watch::Receiver<bool>) {
     let armed = {
         let mut holds = START_HOLDS.lock().unwrap();
         holds.iter().position(|(id, _)| *id == task_id).map(|i| holds.swap_remove(i).1)
     };
     if let Some(hold) = armed {
         hold.reached.notify_one();
-        hold.release.notified().await;
+        // Released by the test, or by a stop: a start held after its spawn
+        // completes once it is stopped, as a real start that finishes would.
+        tokio::select! {
+            _ = hold.release.notified() => {}
+            _ = cancelled.wait_for(|stop| *stop) => {}
+        }
     }
 }
 
@@ -28128,6 +28195,8 @@ VERDICT: APPROVED"
             );
             let mut project = test_project(project_id, ProjectScope::Standalone);
             project.repository_id = Some(repository_id);
+            // No remote here, so the start needs a chosen local base to attach its checkout to.
+            project.base = Some(crate::domain::ProjectBase::PreferredLocalBranch { branch: "main".to_string() });
             executor.projects.write().await.insert(project_id, project);
             let mut task = create_test_task_full("held start", project_id, TaskStatus::InProgress, 0);
             task.phase = TaskPhase::Idle;
@@ -28182,6 +28251,60 @@ VERDICT: APPROVED"
 
             let states = announced_states(&recording, task_id);
             assert!(!states.contains(&serde_json::json!("running")), "no Running after a stop: {states:?}");
+            assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+
+        /// A stop that arrives after the provider has spawned, while its start is
+        /// still in progress, ends the whole process group and reaps it before the
+        /// stop returns. The leader and a child it started are both gone.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_stop_during_the_start_reaps_the_spawned_process_group() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let scratch = tempfile::tempdir().unwrap();
+            let leader_file = scratch.path().join("leader.pid");
+            let child_file = scratch.path().join("child.pid");
+            let script = format!(
+                "cat >/dev/null; echo $$ > '{}'; sleep 60 & echo $! > '{}'; wait",
+                leader_file.display(),
+                child_file.display()
+            );
+            let _agent = crate::test_helpers::FakeProgram::install("claude", &script).await;
+            let task_id = startable_task(&executor, &temps).await;
+
+            // The hold sits after the spawn, so the start is in progress with a live child.
+            let hold = hold_provider_start(task_id);
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            tokio::time::timeout(WAIT, hold.reached.notified())
+                .await
+                .expect("the provider start reached its hold");
+            let leader = recorded_pid(&leader_file).await;
+            let child = recorded_pid(&child_file).await;
+            assert!(process_is_running(leader), "the leader is live before the stop");
+            assert!(process_is_running(child), "the child it started is live before the stop");
+
+            tokio::time::timeout(WAIT, executor.stop_task(task_id))
+                .await
+                .expect("the stop completes within its bound")
+                .expect("the stop ends the run");
+
+            // The stop reaps the leader itself, so its entry is gone when the stop
+            // returns (a zombie would still be listed). The child is ended by the
+            // group signal and may linger as a zombie until init reaps it.
+            assert!(
+                std::fs::metadata(format!("/proc/{leader}")).is_err(),
+                "the leader was reaped before the stop returned"
+            );
+            tokio::time::timeout(WAIT, async {
+                while process_is_running(child) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the child the start spawned was ended with its group");
+
+            let states = announced_states(&recording, task_id);
             assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
         }
     }
