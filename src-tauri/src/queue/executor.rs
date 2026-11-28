@@ -2182,6 +2182,25 @@ impl Drop for StoppingMark {
     }
 }
 
+/// Completes a provider start: the execution becomes `Running` only while it
+/// is still `Starting`. [`TaskExecutor::announce_stopping`] writes `Stopping`
+/// under the same lock, so a stop that arrived during the start is kept rather
+/// than overwritten. Returns whether the caller should announce `Running`.
+async fn record_start_completed(
+    executions: &RwLock<HashMap<Uuid, AgentExecution>>,
+    execution_id: Uuid,
+) -> bool {
+    let mut executions = executions.write().await;
+    match executions.get_mut(&execution_id) {
+        Some(exec) if exec.status == AgentStatus::Starting => {
+            exec.status = AgentStatus::Running;
+            true
+        }
+        Some(_) => false,
+        None => true,
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ExecutionSnapshot {
     /// The execution's own identity. Not persisted: it is this session's
@@ -4071,16 +4090,12 @@ impl TaskExecutor {
         };
         if verified {
             // An owner that cannot be ended leaves the Task where it is: the
-            // next observation asks again, and nothing is moved half-way.
+            // next observation asks again, and nothing is moved half-way. The
+            // refusal is returned, not logged here: an explicit refresh reports
+            // it to its caller, and the background poll logs it once.
             let running = Some(self as &dyn crate::lifecycle::ExecutionOwnership);
             if let Err(e) = crate::lifecycle::end_active_ownership(running, task_id).await {
-                let message = format!("Pull request {state:?} at the approved commit was observed for task {task_id}, but its live run could not be ended, so the task stays in Human Review: {e}");
-                self.events.agent_event(AgentEvent::Log {
-                    task_id: task_id.to_string(),
-                    level: LogLevel::Warn,
-                    message,
-                });
-                return Ok(());
+                return Err(format!("Pull request {state:?} at the approved commit was observed for task {task_id}, but its live run could not be ended, so the task stays in Human Review: {e}"));
             }
         }
         let state_owned = state.to_string();
@@ -6680,14 +6695,14 @@ impl TaskExecutor {
                 }
             };
 
-            // Update status
-            if let Some(exec) = executions.write().await.get_mut(&execution_id) {
-                exec.status = AgentStatus::Running;
+            // A stop that reached the run while the provider was starting has
+            // already recorded and announced Stopping; that stays the status.
+            if record_start_completed(&executions, execution_id).await {
+                events.agent_event(AgentEvent::RunState {
+                    task_id: task_id.to_string(),
+                    status: AgentStatus::Running,
+                });
             }
-            events.agent_event(AgentEvent::RunState {
-                task_id: task_id.to_string(),
-                status: AgentStatus::Running,
-            });
 
             events.agent_event(AgentEvent::PhaseChange {
                 task_id: task_id.to_string(),
@@ -29078,9 +29093,8 @@ VERDICT: APPROVED"
             })
             .await
             .expect("the owner is told to stop");
-            for _ in 0..50 {
-                tokio::task::yield_now().await;
-            }
+            // The owner stays gated until `release` is sent, so the drain cannot
+            // complete here whatever the scheduler does. No fixed wait is needed.
             assert!(!draining.is_finished(), "still waiting for the owner to stop");
             assert_eq!(
                 executor.running_task_count().await,
@@ -29100,6 +29114,106 @@ VERDICT: APPROVED"
                 0,
                 "no owner remains after the drain"
             );
+        }
+
+        /// A stop that arrives while the provider is still starting records
+        /// and announces Stopping. The start completing afterwards must keep
+        /// that status, not revert it to Running. A start with no stop still
+        /// completes as Running, so the control proves the write is not simply
+        /// skipped.
+        #[tokio::test]
+        async fn a_stop_during_provider_start_is_not_reverted_to_running() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let stopped_during_start = Uuid::new_v4();
+            let started = Uuid::new_v4();
+            {
+                let mut executions = executor.executions.write().await;
+                for id in [stopped_during_start, started] {
+                    executions.insert(
+                        id,
+                        AgentExecution {
+                            id,
+                            worktree_id: None,
+                            task_id: Some(task_id),
+                            agent_type: "claude".to_string(),
+                            status: AgentStatus::Starting,
+                            started_at: chrono::Utc::now(),
+                            stopped_at: None,
+                        },
+                    );
+                }
+            }
+
+            // Adverse order: the stop lands first, then the start completes.
+            executor.announce_stopping(task_id, Some(stopped_during_start)).await;
+            assert!(
+                !record_start_completed(&executor.executions, stopped_during_start).await,
+                "a completed start does not announce Running over a stop"
+            );
+            assert_eq!(
+                executor.executions.read().await[&stopped_during_start].status,
+                AgentStatus::Stopping,
+                "the stop is still the recorded status"
+            );
+
+            // Control: with no stop, the start completes as Running and is announced.
+            assert!(record_start_completed(&executor.executions, started).await);
+            assert_eq!(executor.executions.read().await[&started].status, AgentStatus::Running);
+        }
+
+        /// The owner that cannot be ended refuses the observation. The refusal
+        /// is returned to the explicit caller, and the Task keeps its status,
+        /// approval, publication and live owner. The owner is released at the
+        /// end, so nothing is left running.
+        #[tokio::test]
+        async fn an_owner_that_cannot_be_ended_is_returned_to_the_caller_and_the_task_is_unchanged() {
+            use crate::domain::publication::{PrPublication, PublicationState};
+            let (executor, _temps) = test_executor();
+            let key = crate::pr_status::PrKey::new("owner/repo", 7);
+            let approved = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+            let (id, _) = seed_with_pr(
+                &executor,
+                TaskStatus::HumanReview,
+                pr_ref("owner/repo", 7, Some("OPEN")),
+            )
+            .await;
+            {
+                let mut tasks = executor.tasks.write().await;
+                let t = tasks.get_mut(&id).unwrap();
+                t.human_review.record_arrival();
+                t.human_review.approve(Some(approved.to_string()), chrono::Utc::now());
+                let mut publication = PrPublication::pending(
+                    uuid::Uuid::new_v4(),
+                    approved.to_string(),
+                    "task-branch".to_string(),
+                    "https://github.com/owner/repo/pull/7".to_string(),
+                    None,
+                    chrono::Utc::now(),
+                );
+                publication.state = PublicationState::Published {};
+                t.pr_publication = Some(publication);
+            }
+            let before = executor.tasks.read().await[&id].clone();
+            let gated = executor.register_gated_running_execution_for_test(id).await;
+
+            // The approved head is observed, which would move the Task, but its
+            // owner is never released, so the bounded join refuses the end.
+            let error = executor
+                .apply_test_state(id, &key, crate::pr_status::PrState::Open, Some(approved), None)
+                .await
+                .expect_err("an owner that cannot be ended refuses the observation");
+            assert!(error.contains("could not be ended"), "{error}");
+
+            let after = executor.tasks.read().await[&id].clone();
+            assert_eq!(after.status, TaskStatus::HumanReview, "the Task stays where it is");
+            assert_eq!(after.pr_publication, before.pr_publication, "the publication is unchanged");
+            assert!(
+                after.human_review.is_approved() && after.human_review.approved_tip() == Some(approved),
+                "the approval is unchanged"
+            );
+            assert_eq!(executor.running_task_count().await, 1, "the refused owner stays registered");
+            gated.release.send(true).expect("release the refused owner");
         }
 
         /// A real Worker with a real provider process: shutdown ends the
