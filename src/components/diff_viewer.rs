@@ -420,9 +420,13 @@ fn anchor_at(paths: &[String], tops: &[f64], idx: usize, scroll_top: f64) -> Opt
 fn restored_scroll_top(anchor: &DiffAnchor, paths: &[String], tops: &[f64], end: f64) -> Option<f64> {
     let idx = paths.iter().position(|p| *p == anchor.path)?;
     let top = *tops.get(idx)?;
-    let next = tops.get(idx + 1).copied().unwrap_or(end);
-    // One pixel more than the tolerance, so the position rounds below `next - SELECT_TOLERANCE`.
-    let room = (next - top - SELECT_TOLERANCE - 1.0).max(0.0);
+    // Inside the next section, one pixel more than the tolerance, so the position
+    // rounds below `next - SELECT_TOLERANCE`. The last file has no next section to avoid.
+    let room = match tops.get(idx + 1) {
+        Some(next) => next - top - SELECT_TOLERANCE - 1.0,
+        None => end - top - 1.0,
+    }
+    .max(0.0);
     Some(top + anchor.offset.min(room))
 }
 
