@@ -98,6 +98,16 @@ impl PrKey {
     }
 }
 
+/// Whether two GitHub pull request URLs name one pull request, in any case or
+/// trailing-slash spelling. A URL that is not a pull request URL names none,
+/// so two such URLs are never the same.
+pub fn same_pr_url(a: &str, b: &str) -> bool {
+    match (PrKey::from_pr_url(a), PrKey::from_pr_url(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// A pull request's status at one moment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrStatus {
@@ -1476,6 +1486,17 @@ mod tests {
             Err(PrFetchErrorKind::NotInstalled),
             "nothing was recorded, so the refresh asked rather than reporting a failure"
         );
+    }
+
+    #[test]
+    fn same_pr_url_compares_pull_requests_not_spellings() {
+        // Positive: case and a trailing slash are spellings of one pull request.
+        assert!(same_pr_url("https://github.com/Owner/Repo/pull/7/", "https://github.com/owner/repo/pull/7"));
+        // Negative controls: another number, another repository, and a URL that
+        // is not a pull request at all.
+        assert!(!same_pr_url("https://github.com/owner/repo/pull/7", "https://github.com/owner/repo/pull/8"));
+        assert!(!same_pr_url("https://github.com/owner/repo/pull/7", "https://github.com/owner/other/pull/7"));
+        assert!(!same_pr_url("https://example.com/not-github", "https://example.com/not-github"));
     }
 
     #[test]

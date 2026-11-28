@@ -361,7 +361,7 @@ pub fn open_delivery(
     }
     match task.pr_publication.as_ref() {
         None => NotYetObserved(format!("no publication record shows {approved} published")),
-        Some(p) if p.pr_url != pr_url => {
+        Some(p) if !crate::pr_status::same_pr_url(&p.pr_url, pr_url) => {
             NotYetObserved("the publication record names another pull request".to_string())
         }
         Some(p) if p.commit != approved => NotYetObserved(format!(
@@ -792,6 +792,24 @@ mod tests {
             "https://github.com/testorg/testrepo/pull/10".to_string();
         assert!(matches!(
             open_delivery(&other_pr, PR_URL, "OPEN", Some(APPROVED)),
+            OpenDelivery::NotYetObserved(_)
+        ));
+    }
+
+    #[test]
+    fn a_case_or_trailing_slash_variant_of_the_publication_url_is_the_same_pull_request() {
+        let task = approved_correction(TaskStatus::HumanReview, published());
+        // Positive: the same pull request under another case and a trailing slash.
+        let variant = format!("{}/", PR_URL.replace("testorg/testrepo", "TestOrg/TestRepo"));
+        assert_ne!(variant, PR_URL);
+        assert_eq!(
+            open_delivery(&task, &variant, "OPEN", Some(APPROVED)),
+            OpenDelivery::Delivered
+        );
+        // Negative control: the same number in another repository is not it.
+        let other_repo = PR_URL.replace("testorg/testrepo", "other/testrepo");
+        assert!(matches!(
+            open_delivery(&task, &other_repo, "OPEN", Some(APPROVED)),
             OpenDelivery::NotYetObserved(_)
         ));
     }

@@ -13412,6 +13412,29 @@ mod tests {
         id
     }
 
+    const CHECKOUT_SENTINEL_FILE: &str = "sentinel.txt";
+    const CHECKOUT_SENTINEL_TEXT: &str = "checkout sentinel: a refused transition must not touch it";
+
+    /// Point `task_id` at a real temporary Task Checkout holding a sentinel
+    /// file. The directory is returned so it lives as long as the test does.
+    async fn attach_sentinel_checkout(executor: &TaskExecutor, task_id: Uuid) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("checkout dir");
+        std::fs::write(dir.path().join(CHECKOUT_SENTINEL_FILE), CHECKOUT_SENTINEL_TEXT)
+            .expect("sentinel");
+        executor.tasks.write().await.get_mut(&task_id).unwrap().worktree_path =
+            Some(dir.path().display().to_string());
+        dir
+    }
+
+    /// The sentinel in `checkout` is still the text written at setup.
+    fn assert_sentinel_kept(checkout: &tempfile::TempDir, why: &str) {
+        assert_eq!(
+            std::fs::read_to_string(checkout.path().join(CHECKOUT_SENTINEL_FILE)).ok().as_deref(),
+            Some(CHECKOUT_SENTINEL_TEXT),
+            "{why}: the checkout's sentinel is kept"
+        );
+    }
+
     /// Record `state` on the task's reference to the correction's pull request,
     /// as an earlier write would have left it.
     async fn set_recorded_state(executor: &TaskExecutor, task_id: Uuid, state: &str) {
@@ -13619,6 +13642,137 @@ mod tests {
 
         let after = executor.tasks.read().await[&id].clone();
         assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"), "MERGED is final");
+    }
+
+    /// A stand-in `gh` that answers OPEN, with `head` as its full head when
+    /// one is given, and records each ask in `asks`.
+    #[cfg(unix)]
+    fn open_gh(dir: &std::path::Path, head: Option<&str>, asks: &std::path::Path) -> std::path::PathBuf {
+        let head_field = head.map(|h| format!(r#","headRefOid":"{h}""#)).unwrap_or_default();
+        fake_gh(
+            dir,
+            &format!(
+                "*) echo x >> \"{}\"; printf '%s' '{{\"state\":\"OPEN\",\"statusCheckRollup\":[],\"reviewDecision\":\"\",\"mergeable\":\"MERGEABLE\"{head_field}}}' ;;",
+                asks.display()
+            ),
+        )
+    }
+
+    /// CLOSED-to-OPEN on the background poll: a closed reference is asked about
+    /// only for an active correction whose publication names it, and an OPEN
+    /// answer at the approved head moves it, while any other answer records
+    /// the state and holds the correction.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_correction_is_reopened_by_the_background_poll_at_its_approved_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let asks = dir.path().join("asks");
+        let gh = open_gh(dir.path(), Some(APPROVED_AT), &asks);
+        let statuses = Arc::new(crate::pr_status::PrStatuses::with_program(gh, Duration::from_secs(5)));
+        let (executor, _temps) = test_executor_with_prs(statuses);
+        let id = published_correction(&executor, TaskStatus::HumanReview).await;
+        set_recorded_state(&executor, id, "CLOSED").await;
+        let before = executor.tasks.read().await[&id].clone();
+
+        executor.poll_pull_requests().await;
+
+        assert_eq!(asks_made(&asks), 1, "the closed correction's pull request is asked about");
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(after.status, TaskStatus::PrCreated, "the approved head moves the correction");
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some("OPEN"), "the reference is reopened");
+        assert_eq!(after.pr_publication, before.pr_publication, "the publication evidence is kept");
+        assert!(
+            after.human_review.is_approved() && after.human_review.approved_tip() == Some(APPROVED_AT),
+            "the approval of the approved commit stays current"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_correction_reopened_at_another_or_no_full_head_is_held_on_the_poll() {
+        for (head, why) in [(Some(NEWER_AT), "another head"), (None, "no full head")] {
+            let dir = tempfile::tempdir().unwrap();
+            let asks = dir.path().join("asks");
+            let gh = open_gh(dir.path(), head, &asks);
+            let statuses = Arc::new(crate::pr_status::PrStatuses::with_program(gh, Duration::from_secs(5)));
+            let (executor, _temps) = test_executor_with_prs(statuses);
+            let id = published_correction(&executor, TaskStatus::HumanReview).await;
+            set_recorded_state(&executor, id, "CLOSED").await;
+            let checkout = attach_sentinel_checkout(&executor, id).await;
+            let owner = executor.register_fake_running_execution_for_test(id).await;
+            let before = executor.tasks.read().await[&id].clone();
+
+            executor.poll_pull_requests().await;
+
+            assert_eq!(asks_made(&asks), 1, "{why}: asked about");
+            let after = executor.tasks.read().await[&id].clone();
+            assert_eq!(after.status, TaskStatus::HumanReview, "{why}: not moved");
+            assert_eq!(recorded_pr_state(&after).as_deref(), Some("OPEN"), "{why}: state recorded");
+            assert_correction_kept(&executor, id, &before, &owner, why).await;
+            assert!(
+                executor.running_handles.read().await.contains_key(&id),
+                "{why}: the owner stays supervised by the executor"
+            );
+            assert_sentinel_kept(&checkout, why);
+            assert_eq!(after.error_message, before.error_message, "{why}: no error");
+        }
+    }
+
+    /// Negative controls: a closed reference that is not an active correction's
+    /// own watched pull request is never asked about.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_reference_outside_an_active_correction_is_not_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let asks = dir.path().join("asks");
+        let gh = open_gh(dir.path(), Some(APPROVED_AT), &asks);
+        let statuses = Arc::new(crate::pr_status::PrStatuses::with_program(gh, Duration::from_secs(5)));
+        let (executor, _temps) = test_executor_with_prs(statuses);
+        // Not a correction: a closed pull request of a Task that is delivered.
+        seed_with_pr(&executor, TaskStatus::PrCreated, pr_ref("owner/repo", 3, Some("CLOSED"))).await;
+        // A correction whose publication names another pull request.
+        let other = published_correction(&executor, TaskStatus::HumanReview).await;
+        set_recorded_state(&executor, other, "CLOSED").await;
+        executor
+            .tasks
+            .write()
+            .await
+            .get_mut(&other)
+            .unwrap()
+            .pr_publication
+            .as_mut()
+            .unwrap()
+            .pr_url = "https://github.com/owner/repo/pull/99".to_string();
+
+        executor.poll_pull_requests().await;
+
+        assert_eq!(asks_made(&asks), 0, "no closed reference here is watched for a reopening");
+    }
+
+    /// A recorded merge is final. An OPEN or CLOSED reading of the same pull
+    /// request, on the background poll's route, ends no live owner, moves no
+    /// status and reopens no reference. Moves of a non-merged correction are
+    /// covered by the CLOSED-to-OPEN tests above.
+    #[tokio::test]
+    async fn a_recorded_merge_with_an_open_reading_keeps_its_owner_and_status() {
+        use crate::pr_status::PrState;
+        let (executor, _temps) = test_executor();
+        let key = crate::pr_status::PrKey::new("owner/repo", 7);
+
+        let (merged, _) =
+            seed_with_pr(&executor, TaskStatus::PrCreated, pr_ref("owner/repo", 7, Some("MERGED"))).await;
+        let owner = executor.register_fake_running_execution_for_test(merged).await;
+        let before = executor.tasks.read().await[&merged].clone();
+        for state in [PrState::Open, PrState::Closed] {
+            executor
+                .apply_test_state(merged, &key, state, None, None)
+                .await
+                .expect("observation applies");
+            let after = executor.tasks.read().await[&merged].clone();
+            assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "{state:?}: owner not ended");
+            assert_eq!(after.status, before.status, "{state:?}: status kept");
+            assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"), "{state:?}: MERGED is final");
+        }
     }
 
     #[tokio::test]

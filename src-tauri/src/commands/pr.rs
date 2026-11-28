@@ -9615,7 +9615,11 @@ fn apply_pr_link(task: &mut Task, pr_url: &str, remote_state: Option<&str>) {
             if let ExternalRef::GithubPr { url, state: s, .. } = r {
                 if same_pull_request(url, pr_url) {
                     *url = pr_url.to_string();
-                    if let Some(remote) = remote_state {
+                    // A recorded merge is final: a relink that reads the pull
+                    // request as open must not reopen the reference.
+                    let merged_is_final = s.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("MERGED"))
+                        && remote_state != Some("MERGED");
+                    if let (Some(remote), false) = (remote_state, merged_is_final) {
                         *s = Some(remote.to_string());
                     }
                 }
@@ -9806,11 +9810,12 @@ fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str, head: Option<&str
     let has_reference = task
         .external_refs
         .iter()
-        .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if url == pr_url));
-    let unrecorded_link = !has_reference && task.authoritative_pr_url() == Some(pr_url);
+        .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, pr_url)));
+    let unrecorded_link = !has_reference
+        && task.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, pr_url));
     let restates = unrecorded_link
         || task.external_refs.iter().any(|r| {
-            matches!(r, ExternalRef::GithubPr { url, state, .. } if url == pr_url && state.as_deref() != Some(remote))
+            matches!(r, ExternalRef::GithubPr { url, state, .. } if same_pull_request(url, pr_url) && state.as_deref() != Some(remote))
         });
     moves || restates
 }
@@ -9879,7 +9884,7 @@ pub async fn refresh_task_pr_state(
         .read()
         .await
         .get(&task_uuid)
-        .map(|t| t.authoritative_pr_url() == Some(pr_url.as_str()));
+        .map(|t| t.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, &pr_url)));
     match still_linked {
         None => return Ok(None),
         Some(false) => {
@@ -9889,6 +9894,24 @@ pub async fn refresh_task_pr_state(
             ))
         }
         Some(true) => {}
+    }
+
+    // A merge recorded on the reference is final: an open or closed reading of
+    // the same pull request authorizes nothing here. It must not move the Task
+    // to PR Created, end its owner or reopen the reference, so the Task is
+    // returned as it is, with no write. Decided under the lease, before any
+    // owner is ended.
+    if remote_state != "MERGED" {
+        let merged_here = state.task.tasks.read().await.get(&task_uuid).is_some_and(|t| {
+            t.external_refs.iter().any(|r| {
+                matches!(r, ExternalRef::GithubPr { url, state: recorded, .. }
+                    if same_pull_request(url, &pr_url)
+                        && recorded.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED")))
+            })
+        });
+        if merged_here {
+            return Ok(state.task.tasks.read().await.get(&task_uuid).cloned());
+        }
     }
 
     // The admission boundary, under the lease and before any owner is ended or
@@ -9972,7 +9995,7 @@ pub async fn refresh_task_pr_state(
             let has_reference = task
                 .external_refs
                 .iter()
-                .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if url == &target));
+                .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, &target)));
             if !has_reference {
                 if let Some(mut created) = parse_pr_url_to_ref(&target) {
                     if let ExternalRef::GithubPr { state: s, merge_commit: recorded, .. } = &mut created {
@@ -9987,7 +10010,7 @@ pub async fn refresh_task_pr_state(
             let keeps_merged = refreshed != "MERGED"
                 && task.external_refs.iter().any(|r| {
                     matches!(r, ExternalRef::GithubPr { url, state: s, .. }
-                        if url == &target && s.as_deref() == Some("MERGED"))
+                        if same_pull_request(url, &target) && s.as_deref() == Some("MERGED"))
                 });
             for r in task.external_refs.iter_mut() {
                 if let ExternalRef::GithubPr {
@@ -9998,7 +10021,10 @@ pub async fn refresh_task_pr_state(
                     ..
                 } = r
                 {
-                    if url == &target {
+                    if same_pull_request(url, &target) {
+                        // The reference takes the spelling the Task records, so
+                        // `pr_url` and the reference agree after the refresh.
+                        *url = target.clone();
                         if !keeps_merged {
                             *s = Some(refreshed.clone());
                             numbers.push(*number);
@@ -24539,6 +24565,25 @@ mod tests {
                 format!(r#"{{"state":"OPEN","headRefOid":"{head}"}}"#)
             }
 
+            /// The sentinel a real temporary Task Checkout holds, which every
+            /// refused transition must leave as it was.
+            const SENTINEL_FILE: &str = "sentinel.txt";
+            const SENTINEL_TEXT: &str = "checkout sentinel: a refused transition must not touch it";
+
+            /// A real temporary Task Checkout holding the sentinel. The caller
+            /// keeps the directory alive for as long as the checkout is used.
+            fn sentinel_checkout() -> tempfile::TempDir {
+                let dir = tempfile::tempdir().expect("checkout dir");
+                std::fs::write(dir.path().join(SENTINEL_FILE), SENTINEL_TEXT).expect("sentinel");
+                dir
+            }
+
+            /// Whether the sentinel in `checkout` is still the text written at setup.
+            fn sentinel_kept(checkout: &tempfile::TempDir) -> bool {
+                std::fs::read_to_string(checkout.path().join(SENTINEL_FILE)).ok().as_deref()
+                    == Some(SENTINEL_TEXT)
+            }
+
             /// Stamp `task_id` as a published correction: linked to the
             /// correction pull request, approved at `APPROVED_HEAD` in a new
             /// arrival, with `publication` recorded for that commit (or none).
@@ -24546,6 +24591,17 @@ mod tests {
                 state: &crate::AppState,
                 task_id: Uuid,
                 publication: Option<crate::domain::publication::PublicationState>,
+            ) {
+                stamp_correction_recorded(state, task_id, publication, None).await
+            }
+
+            /// [`stamp_correction`], with the state the reference records
+            /// (`None` as it is stamped by default).
+            async fn stamp_correction_recorded(
+                state: &crate::AppState,
+                task_id: Uuid,
+                publication: Option<crate::domain::publication::PublicationState>,
+                recorded: Option<&str>,
             ) {
                 use crate::domain::publication::PrPublication;
                 use crate::domain::task::ExternalRef;
@@ -24556,7 +24612,7 @@ mod tests {
                     url: CORRECTION_PR.to_string(),
                     number: 9,
                     repo: "testorg/testrepo".to_string(),
-                    state: None,
+                    state: recorded.map(str::to_string),
                     merge_commit: None,
                 });
                 t.human_review.record_arrival();
@@ -24589,6 +24645,7 @@ mod tests {
                 result: Result<Option<Task>, String>,
                 owner_ended: bool,
                 after: Task,
+                checkout: tempfile::TempDir,
             }
 
             /// Run `refresh_task_pr_state` once with `pr_view_json` as GitHub's
@@ -24599,13 +24656,27 @@ mod tests {
                 publication: Option<crate::domain::publication::PublicationState>,
                 pr_view_json: &str,
             ) -> CorrectionRefresh {
+                refresh_correction_recorded(status, publication, None, pr_view_json).await
+            }
+
+            /// [`refresh_correction`], for a reference that records `recorded`.
+            #[cfg(unix)]
+            async fn refresh_correction_recorded(
+                status: TaskStatus,
+                publication: Option<crate::domain::publication::PublicationState>,
+                recorded: Option<&str>,
+                pr_view_json: &str,
+            ) -> CorrectionRefresh {
                 use std::sync::atomic::Ordering;
                 use tauri::Manager;
                 let _mock = MockGh::setup(CORRECTION_PR, pr_view_json);
                 let (state, _tmp) = build_test_state().await;
                 let executor = attach_test_executor(&state);
                 let task_id = seed_task(&state, "/tmp", Some("task-branch"), status).await;
-                stamp_correction(&state, task_id, publication).await;
+                stamp_correction_recorded(&state, task_id, publication, recorded).await;
+                let checkout = sentinel_checkout();
+                state.task.tasks.write().await.get_mut(&task_id).unwrap().worktree_path =
+                    Some(checkout.path().display().to_string());
                 let owner = executor
                     .register_fake_running_execution_for_test(task_id)
                     .await;
@@ -24625,6 +24696,7 @@ mod tests {
                     result,
                     owner_ended: owner.load(Ordering::SeqCst),
                     after,
+                    checkout,
                 }
             }
 
@@ -24643,6 +24715,7 @@ mod tests {
                 assert!(!run.owner_ended, "{why}: the owner is not ended");
                 assert_eq!(after.branch_name, run.before.branch_name, "{why}: checkout branch");
                 assert_eq!(after.worktree_path, run.before.worktree_path, "{why}: checkout path");
+                assert!(sentinel_kept(&run.checkout), "{why}: the checkout's sentinel is kept");
                 assert_eq!(after.pr_url, run.before.pr_url, "{why}: link kept");
                 assert_eq!(after.human_review.entries, run.before.human_review.entries, "{why}");
                 assert_eq!(after.pr_publication, run.before.pr_publication, "{why}");
@@ -24744,6 +24817,216 @@ mod tests {
                 assert_eq!(after.worktree_path, run.before.worktree_path);
                 assert_eq!(after.error_message, run.before.error_message);
                 assert_eq!(recorded_pr_state(&after).as_deref(), Some("CLOSED"));
+            }
+
+            /// CLOSED-to-OPEN by explicit refresh: a closed correction
+            /// that GitHub reopens at its approved head moves, as the poll moves
+            /// it, and only that head does; another or no full head records the
+            /// reopening and holds the correction with its approval, publication,
+            /// owner and checkout kept.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_closed_correction_reopened_by_refresh_moves_only_at_its_approved_head() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction_recorded(
+                    TaskStatus::HumanReview,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    Some("CLOSED"),
+                    &open_at(APPROVED_HEAD),
+                )
+                .await;
+                assert!(run.result.is_ok(), "the refresh succeeds");
+                assert_eq!(run.after.status, TaskStatus::PrCreated, "the approved head moves it");
+                assert_eq!(recorded_pr_state(&run.after).as_deref(), Some("OPEN"), "reopened");
+                assert_eq!(run.after.pr_publication, run.before.pr_publication);
+
+                for (json, why) in [
+                    (open_at(OTHER_HEAD), "another head"),
+                    (r#"{"state":"OPEN"}"#.to_string(), "no full head"),
+                ] {
+                    let run = refresh_correction_recorded(
+                        TaskStatus::HumanReview,
+                        Some(crate::domain::publication::PublicationState::Published {}),
+                        Some("CLOSED"),
+                        &json,
+                    )
+                    .await;
+                    assert!(run.result.is_ok(), "{why}: the refresh succeeds");
+                    assert_correction_held(&run, "OPEN", why);
+                }
+            }
+
+            /// A merge recorded on the reference is final. An open
+            /// reading at the approved head, asked by refresh, moves nothing,
+            /// ends no owner and reopens nothing.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_recorded_merge_read_as_open_by_refresh_keeps_the_correction() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction_recorded(
+                    TaskStatus::HumanReview,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    Some("MERGED"),
+                    &open_at(APPROVED_HEAD),
+                )
+                .await;
+                assert!(run.result.is_ok(), "the refresh succeeds");
+                assert_correction_held(&run, "MERGED", "a recorded merge is final");
+            }
+
+            /// Relinking the same pull request, read as open, does not
+            /// reopen a reference recorded merged, and ends no owner.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_relink_that_reads_open_keeps_a_recorded_merge() {
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction_recorded(
+                    &state,
+                    task_id,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    Some("MERGED"),
+                )
+                .await;
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+
+                link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None)
+                    .await
+                    .expect("the relink succeeds");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "the owner is not ended");
+                assert_eq!(after.status, before.status, "status kept");
+                assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"), "MERGED is final");
+            }
+
+            /// A Task linked through another spelling of its pull request
+            /// (case and trailing slash) refreshes the one reference under the URL
+            /// the Task records, and unlinking that reference clears `pr_url`.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_equivalent_spelling_refreshes_one_reference_and_unlinks_with_it() {
+                use crate::domain::task::ExternalRef;
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(
+                    &state,
+                    task_id,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                )
+                .await;
+                let spelled = format!("{}/", CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo"));
+                state.task.tasks.write().await.get_mut(&task_id).unwrap().pr_url = Some(spelled.clone());
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let state = app.state::<crate::AppState>();
+                refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                    .await
+                    .expect("the refresh succeeds");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "held: owner not ended");
+                assert_eq!(after.status, TaskStatus::HumanReview);
+                assert_eq!(after.pr_url.as_deref(), Some(spelled.as_str()));
+                let refs: Vec<&ExternalRef> = after
+                    .external_refs
+                    .iter()
+                    .filter(|r| matches!(r, ExternalRef::GithubPr { .. }))
+                    .collect();
+                assert_eq!(refs.len(), 1, "one reference");
+                assert!(matches!(refs[0], ExternalRef::GithubPr { url, state: Some(s), .. }
+                    if *url == spelled && s == "OPEN"),
+                    "the reference takes the Task's spelling and records the reading");
+
+                let cleared = crate::commands::task::remove_external_ref_serialized(
+                    &state.task.tasks,
+                    &state.storage,
+                    &state.task_lifecycle_locks,
+                    task_id,
+                    0,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(cleared.pr_url, None, "unlinking the reference clears the delivery it names");
+                assert!(cleared.external_refs.is_empty());
+            }
+
+            /// Relink and unlink through the command paths. Relinking
+            /// the same pull request in another spelling (case and trailing
+            /// slash) through `link_pr_to_task_reserved` records that spelling
+            /// on both `pr_url` and the one reference, keeps the approval and
+            /// publication, and unlinking that reference through the
+            /// `remove_external_ref` command clears `pr_url` with it.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_equivalent_relink_and_unlink_keep_pr_url_and_the_reference_consistent() {
+                use crate::domain::task::ExternalRef;
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let _executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(
+                    &state,
+                    task_id,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                )
+                .await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let spelled = format!("{}/", CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo"));
+
+                link_pr_to_task_reserved(&state, task_id, &spelled, None)
+                    .await
+                    .expect("the relink succeeds");
+
+                let linked = state.task.tasks.read().await[&task_id].clone();
+                assert_eq!(linked.pr_url.as_deref(), Some(spelled.as_str()), "pr_url takes the spelling given");
+                let urls: Vec<String> = linked
+                    .external_refs
+                    .iter()
+                    .filter_map(|r| match r {
+                        ExternalRef::GithubPr { url, .. } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(urls, vec![spelled.clone()], "one reference, under the spelling the Task records");
+                assert_eq!(linked.human_review.entries, before.human_review.entries, "approval history kept");
+                assert!(
+                    linked.human_review.is_approved()
+                        && linked.human_review.approved_tip() == Some(APPROVED_HEAD),
+                    "the approval of the approved commit stays current"
+                );
+                assert_eq!(linked.pr_publication, before.pr_publication, "publication record kept");
+
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let cleared = crate::commands::task::remove_external_ref(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                    0,
+                    linked.external_refs[0].clone(),
+                )
+                .await
+                .expect("the unlink succeeds")
+                .expect("the task is still there");
+                assert_eq!(cleared.pr_url, None, "unlinking clears the pr_url the reference named");
+                assert!(cleared.external_refs.is_empty(), "the one reference is removed");
             }
 
             /// Check now asks the same question as the refresh: the answer's
