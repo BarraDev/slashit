@@ -31378,6 +31378,10 @@ mod tests {
                 // The adoption's persist signals, then never completes; the Sync future is dropped.
                 let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
                 let reached = std::sync::Mutex::new(Some(reached_tx));
+                // Shared references and a copied id, so the closure is `Fn` and can be called repeatedly.
+                let tasks = &state.task.tasks;
+                let storage = &state.storage;
+                let task_id = task.id;
                 let persist = |snap: PrReviewPlan, records: Vec<PrReplyRecord>| {
                     let signal = if snap.items[0].reply_posted {
                         reached.lock().unwrap().take()
@@ -31389,14 +31393,7 @@ mod tests {
                             let _ = signal.send(());
                             std::future::pending::<()>().await;
                         }
-                        save_review_state_on_task(
-                            &state.task.tasks,
-                            &state.storage,
-                            task.id,
-                            snap,
-                            Some(records),
-                        )
-                        .await
+                        save_review_state_on_task(tasks, storage, task_id, snap, Some(records)).await
                     }
                 };
                 let sync = sync_pr_review_replies_persisting(
