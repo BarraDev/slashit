@@ -2220,41 +2220,52 @@ async fn record_start_completed(
     running
 }
 
-/// How long a stopped provider start may take to finish on its own before it is
-/// dropped. Dropping it signals the process group but does not confirm the reap.
+/// How long a stopped provider start may take to finish on its own, per attempt,
+/// before that attempt is retried. The start is never dropped: dropping it only
+/// signals its process group and does not confirm the reap.
 const START_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long ending and reaping a process a stopped start produced may take.
-/// With [`START_END_TIMEOUT`] it stays under [`AGENT_SHUTDOWN_TIMEOUT`], so the
-/// stop that waits on this owner gets an answer.
+/// How long ending and reaping a process a stopped start produced may take, per
+/// attempt. With [`START_END_TIMEOUT`] it stays under [`AGENT_SHUTDOWN_TIMEOUT`],
+/// so the stop that waits on this owner gets an answer.
 const START_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Ends a provider start that a stop interrupted: polls it to its end under a
-/// bound, then ends and reaps the process it produced under a bound. The start
-/// is owned by the caller and is not dropped while it may hold a process, so
-/// the group is signalled by the same path a normal run uses (`kill`), and the
-/// reap is confirmed before `Ok`.
+/// Makes one attempt to end a provider start that a stop interrupted: polls it
+/// to its end under a bound, then ends and reaps the process it produced under a
+/// bound. `runner` keeps a started run between attempts. `Ok` means the end is
+/// confirmed; `Err` means it is not yet, and the caller must keep `start` and
+/// `runner` alive and try again rather than drop them.
 async fn end_interrupted_start(
     start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, StartFailure>>>,
+    runner: &mut Option<CodingRunner>,
 ) -> Result<(), String> {
-    match tokio::time::timeout(START_END_TIMEOUT, start).await {
-        // Nothing was started, or the start failed and released what it had.
-        Ok(Err(_)) => Ok(()),
-        Ok(Ok(runner)) => match tokio::time::timeout(START_REAP_TIMEOUT, runner.kill()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(format!(
-                "The provider started and was stopped, but its process group could not be confirmed ended: {error}"
-            )),
-            Err(_) => Err(format!(
-                "The provider started and was stopped, but its process group was not confirmed ended within {} seconds.",
-                START_REAP_TIMEOUT.as_secs()
-            )),
-        },
-        // Still starting after the bound. The start is dropped when the caller
-        // returns, which signals whatever it spawned, without a confirmed reap.
+    if runner.is_none() {
+        match tokio::time::timeout(START_END_TIMEOUT, start).await {
+            // Nothing was started, or the start failed and released what it had.
+            Ok(Err(_)) => return Ok(()),
+            Ok(Ok(started)) => *runner = Some(started),
+            Err(_) => {
+                return Err(format!(
+                    "The provider was still starting {} seconds after it was stopped; its start is kept, and its process group is not yet confirmed ended.",
+                    START_END_TIMEOUT.as_secs()
+                ));
+            }
+        }
+    }
+    let Some(started) = runner.as_ref() else {
+        return Ok(());
+    };
+    match tokio::time::timeout(START_REAP_TIMEOUT, started.kill()).await {
+        Ok(Ok(())) => {
+            *runner = None;
+            Ok(())
+        }
+        Ok(Err(error)) => Err(format!(
+            "The provider started and was stopped, but its process group could not be confirmed ended: {error}"
+        )),
         Err(_) => Err(format!(
-            "The provider was still starting {} seconds after it was stopped, so its start was dropped; its process group was signalled but not confirmed ended.",
-            START_END_TIMEOUT.as_secs()
+            "The provider started and was stopped, but its process group was not confirmed ended within {} seconds.",
+            START_REAP_TIMEOUT.as_secs()
         )),
     }
 }
@@ -6784,29 +6795,27 @@ impl TaskExecutor {
                     // wait for, but a process the start spawned must be ended and
                     // reaped before the stop is reported complete. The handle stays
                     // registered until then, so the stop keeps waiting on this owner.
-                    let ended = end_interrupted_start(start).await;
-                    running_handles.write().await.remove(&task_id);
-                    match ended {
-                        Ok(()) => {
-                            if let Some(exec) = executions.write().await.get_mut(&execution_id) {
-                                exec.status = AgentStatus::Stopped;
-                                exec.stopped_at = Some(chrono::Utc::now());
+                    // Until the end is confirmed this owner keeps the start, any
+                    // runner it produced, and its handle registered. A failed
+                    // attempt is logged and retried; it is never dropped, because
+                    // dropping signals the group without reaping it. A stop that
+                    // waits on this owner is refused, not answered as ended.
+                    let mut interrupted_runner = None;
+                    loop {
+                        match end_interrupted_start(start.as_mut(), &mut interrupted_runner).await {
+                            Ok(()) => break,
+                            Err(message) => {
+                                record_output(&logs, execution_id, LogLevel::Error, message).await;
+                                tokio::time::sleep(START_END_TIMEOUT).await;
                             }
-                            announcer.end = AgentStatus::Stopped;
-                        }
-                        Err(message) => {
-                            record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
-                            if let Some(exec) = executions.write().await.get_mut(&execution_id) {
-                                exec.status = AgentStatus::Failed(message.clone());
-                                exec.stopped_at = Some(chrono::Utc::now());
-                            }
-                            announcer.end = AgentStatus::Failed(message.clone());
-                            events.agent_event(AgentEvent::Error {
-                                task_id: task_id.to_string(),
-                                message,
-                            });
                         }
                     }
+                    running_handles.write().await.remove(&task_id);
+                    if let Some(exec) = executions.write().await.get_mut(&execution_id) {
+                        exec.status = AgentStatus::Stopped;
+                        exec.stopped_at = Some(chrono::Utc::now());
+                    }
+                    announcer.end = AgentStatus::Stopped;
                     return;
                 }
             };
@@ -9991,6 +10000,9 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
 pub(crate) struct StartHold {
     pub(crate) reached: Arc<tokio::sync::Notify>,
     pub(crate) release: Arc<tokio::sync::Notify>,
+    /// When set, a stop does not end the hold: only `release` does, so a start
+    /// can outlive the bound a stop waits for.
+    pub(crate) ignores_stop: bool,
 }
 
 #[cfg(test)]
@@ -9999,11 +10011,17 @@ static START_HOLDS: std::sync::Mutex<Vec<(Uuid, StartHold)>> = std::sync::Mutex:
 /// Arm a hold for the next provider start of `task_id`.
 #[cfg(test)]
 fn hold_provider_start(task_id: Uuid) -> StartHold {
+    hold_provider_start_with(task_id, false)
+}
+
+#[cfg(test)]
+fn hold_provider_start_with(task_id: Uuid, ignores_stop: bool) -> StartHold {
     let hold = StartHold {
         reached: Arc::new(tokio::sync::Notify::new()),
         release: Arc::new(tokio::sync::Notify::new()),
+        ignores_stop,
     };
-    let armed = StartHold { reached: hold.reached.clone(), release: hold.release.clone() };
+    let armed = StartHold { reached: hold.reached.clone(), release: hold.release.clone(), ignores_stop };
     START_HOLDS.lock().unwrap().push((task_id, armed));
     hold
 }
@@ -10020,9 +10038,13 @@ async fn await_provider_start_hold(task_id: Uuid, mut cancelled: tokio::sync::wa
         hold.reached.notify_one();
         // Released by the test, or by a stop: a start held after its spawn
         // completes once it is stopped, as a real start that finishes would.
-        tokio::select! {
-            _ = hold.release.notified() => {}
-            _ = cancelled.wait_for(|stop| *stop) => {}
+        if hold.ignores_stop {
+            hold.release.notified().await;
+        } else {
+            tokio::select! {
+                _ = hold.release.notified() => {}
+                _ = cancelled.wait_for(|stop| *stop) => {}
+            }
         }
     }
 }
@@ -28183,6 +28205,7 @@ VERDICT: APPROVED"
         use crate::events::RecordingEventSink;
 
         const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
         /// A repository with one commit and a Task waiting to start in it.
         async fn startable_task(
@@ -28319,6 +28342,58 @@ VERDICT: APPROVED"
             let states = announced_states(&recording, task_id);
             assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
         }
+        /// The attempt bound is per attempt. A start that outlives it is kept by
+        /// its owner, not dropped: the stop stays pending past the bound, the
+        /// child stays live until the start ends, and both are reaped before the
+        /// stop returns.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_start_that_outlives_the_stop_bound_is_kept_and_reaped_before_the_stop_ends() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let scratch = tempfile::tempdir().unwrap();
+            let leader_file = scratch.path().join("leader.pid");
+            let child_file = scratch.path().join("child.pid");
+            let script = format!(
+                "cat >/dev/null; echo $$ > '{}'; sleep 60 & echo $! > '{}'; wait",
+                leader_file.display(),
+                child_file.display()
+            );
+            let _agent = crate::test_helpers::FakeProgram::install("claude", &script).await;
+            let task_id = startable_task(&executor, &temps).await;
+
+            // The hold ignores the stop, so only `release` ends the start.
+            let hold = hold_provider_start_with(task_id, true);
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            tokio::time::timeout(WAIT, hold.reached.notified())
+                .await
+                .expect("the provider start reached its hold");
+            let leader = recorded_pid(&leader_file).await;
+            let child = recorded_pid(&child_file).await;
+
+            let stopping = tokio::spawn({
+                let executor = executor.clone();
+                async move { executor.stop_task(task_id).await }
+            });
+            tokio::time::sleep(START_END_TIMEOUT + std::time::Duration::from_secs(1)).await;
+            assert!(!stopping.is_finished(), "the stop waits on the owner that still holds the start");
+            assert!(process_is_running(child), "the child is live: the start was not dropped");
+            assert!(executor.running_handles.read().await.contains_key(&task_id), "the owner stays registered");
+
+            hold.release.notify_one();
+            tokio::time::timeout(LONG_WAIT, stopping)
+                .await
+                .expect("the stop completes once the start has ended")
+                .expect("the stop task did not panic")
+                .expect("the stop ends the run");
+
+            assert!(std::fs::metadata(format!("/proc/{leader}")).is_err(), "the leader was reaped");
+            assert!(!process_is_running(child), "the child was ended with its group");
+            assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
+            let states = announced_states(&recording, task_id);
+            assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+
     }
 
     /// What SlashIt says about the run it owns, which is only ever what the
