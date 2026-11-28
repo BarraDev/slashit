@@ -2878,7 +2878,7 @@ fn KanbanTaskCard(
         .map(|live| Signal::derive(move || live.0.with(|r| r.status(&task_uuid))));
     let compact = {
         let prefs = use_context::<BoardPrefs>();
-        move || prefs.is_some_and(|p| p.density.get() == CardDensity::Compact)
+        Signal::derive(move || prefs.is_some_and(|p| p.density.get() == CardDensity::Compact))
     };
 
     // Check if this task is selected
@@ -3166,12 +3166,8 @@ fn KanbanTaskCard(
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z" />
                     </svg>
                 </button>
-                {
-                    let task = task.clone();
-                    move || view! {
-                        <TaskCard task=task.clone() activity=live_activity run=live_run compact=compact() />
-                    }
-                }
+                <TaskCard task=task.clone() activity=live_activity run=live_run compact=compact />
+
                 </div>
                 // Action tabs below the card. They share the draggable element, so
                 // hover and drag styling move with the card; the drag ghost excludes them.

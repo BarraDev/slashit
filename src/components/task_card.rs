@@ -80,13 +80,11 @@ pub fn TaskCard(
     /// working only from this, never from the task's status.
     #[prop(default = None)]
     run: Option<Signal<Option<AgentStatus>>>,
-    /// Show only the title, status and priority, on one line.
-    #[prop(default = false)]
-    compact: bool,
+    /// Show only the title, status and priority, on one line. Read live, so a
+    /// density switch changes this card in place rather than rebuilding it.
+    #[prop(into)]
+    compact: Signal<bool>,
 ) -> impl IntoView {
-    if compact {
-        return view! { <CompactTaskCard task=task /> }.into_any();
-    }
     let is_stuck = task.stuck_since.is_some();
     let show_review = matches!(task.status, TaskStatus::AiReview | TaskStatus::HumanReview);
 
@@ -106,6 +104,9 @@ pub fn TaskCard(
     };
 
     let card_class = move || {
+        if compact.get() {
+            return "flex items-center gap-2 rounded-lg px-2.5 py-1.5 pr-8 bg-[#12121a] border border-white/[0.06] cursor-pointer".to_string();
+        }
         let mut classes = vec![
             "relative rounded-xl p-3.5 transition-all duration-200 cursor-pointer".to_string(),
             "bg-[#12121a] border border-white/[0.06]".to_string(),
@@ -120,8 +121,18 @@ pub fn TaskCard(
         classes.join(" ")
     };
 
+    // The card's root is the same node in both densities; only its content switches.
     view! {
-        <div data-testid="task-card" class=card_class>
+        <div
+            data-testid="task-card"
+            data-density=move || if compact.get() { "compact" } else { "detailed" }
+            class=card_class
+        >
+        {move || if compact.get() {
+            view! { <CompactTaskCardContent task=task.clone() /> }.into_any()
+        } else {
+            view! {
+                <div class="contents">
             // Running indicator (subtle glow bar at top)
             {move || badge().map(|_| view! {
                 <div class="absolute top-0 left-2 right-2 h-0.5 bg-gradient-to-r from-blue-500 via-blue-400 to-blue-500 rounded-full animate-pulse"></div>
@@ -342,8 +353,11 @@ pub fn TaskCard(
                     }
                 })}
             </div>
+                </div>
+            }.into_any()
+        }}
         </div>
-    }.into_any()
+    }
 }
 
 /// What a compact card shows: the title, the status (named as the board
@@ -365,24 +379,18 @@ impl CompactCardLine {
     }
 }
 
-/// The one-line card: title, status and priority, and nothing else. The
-/// right padding leaves room for the card's menu button.
+/// The one-line card's content: title, status and priority, and nothing else.
+/// The card's root (which carries the menu's right padding) is the caller's.
 #[component]
-fn CompactTaskCard(task: Task) -> impl IntoView {
+fn CompactTaskCardContent(task: Task) -> impl IntoView {
     let line = CompactCardLine::of(&task);
     let full_title = line.title.clone();
     view! {
-        <div
-            data-testid="task-card"
-            data-density="compact"
-            class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 pr-8 bg-[#12121a] border border-white/[0.06] cursor-pointer"
-        >
-            <span data-testid="task-title" title=full_title class="flex-1 min-w-0 truncate text-[12px] font-medium text-white/90">
-                {line.title}
-            </span>
-            <span data-testid="task-card-status" class="flex-shrink-0 text-[10px] text-white/45">{line.status}</span>
-            <span class="flex-shrink-0"><PriorityBadge priority=task.priority.clone() /></span>
-        </div>
+        <span data-testid="task-title" title=full_title class="flex-1 min-w-0 truncate text-[12px] font-medium text-white/90">
+            {line.title}
+        </span>
+        <span data-testid="task-card-status" class="flex-shrink-0 text-[10px] text-white/45">{line.status}</span>
+        <span class="flex-shrink-0"><PriorityBadge priority=task.priority.clone() /></span>
     }
 }
 
