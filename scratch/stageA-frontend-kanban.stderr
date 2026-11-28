@@ -1,0 +1,379 @@
+   Compiling slashit-frontend v0.0.4 (/home/ruiandrada/.local/state/slashit-dogfood/data/slashit-app/worktrees/slashit-dogfood-git-6368ac6b/task-9997616d-0b41-45c7-86d5-91a7165637d0)
+warning: methods `label` and `is_issue` are never used
+  --> src/models/task.rs:32:12
+   |
+31 | impl ExternalRef {
+   | ---------------- methods in this implementation
+32 |     pub fn label(&self) -> String {
+   |            ^^^^^
+...
+59 |     pub fn is_issue(&self) -> bool {
+   |            ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `ChatSession` is never constructed
+ --> src/models/session.rs:6:12
+  |
+6 | pub struct ChatSession {
+  |            ^^^^^^^^^^^
+
+warning: struct `ChatMessage` is never constructed
+  --> src/models/session.rs:15:12
+   |
+15 | pub struct ChatMessage {
+   |            ^^^^^^^^^^^
+
+warning: enum `MessageRole` is never used
+  --> src/models/session.rs:25:10
+   |
+25 | pub enum MessageRole {
+   |          ^^^^^^^^^^^
+
+warning: struct `AgentExecution` is never constructed
+ --> src/models/agent.rs:6:12
+  |
+6 | pub struct AgentExecution {
+  |            ^^^^^^^^^^^^^^
+
+warning: function `delete_workspace` is never used
+   --> src/services/workspace_service.rs:181:14
+    |
+181 | pub async fn delete_workspace(workspace_id: &str) -> Result<bool, String> {
+    |              ^^^^^^^^^^^^^^^^
+
+warning: function `toggle_subtask` is never used
+  --> src/services/task_service.rs:80:14
+   |
+80 | pub async fn toggle_subtask(task_id: String, subtask_id: String) -> Result<Option<Task>, String> {
+   |              ^^^^^^^^^^^^^^
+
+warning: function `cleanup_worktree` is never used
+  --> src/services/worktree_service.rs:10:14
+   |
+10 | pub async fn cleanup_worktree(task_id: String) -> Result<(), String> {
+   |              ^^^^^^^^^^^^^^^^
+
+warning: function `sync_existing_pr` is never used
+   --> src/services/pr_service.rs:152:14
+    |
+152 | pub async fn sync_existing_pr(task_id: String) -> Result<Option<crate::models::Task>, String> {
+    |              ^^^^^^^^^^^^^^^^
+
+warning: struct `PtyOutput` is never constructed
+  --> src/services/pty_service.rs:28:12
+   |
+28 | pub struct PtyOutput {
+   |            ^^^^^^^^^
+
+warning: struct `PtyExit` is never constructed
+  --> src/services/pty_service.rs:35:12
+   |
+35 | pub struct PtyExit {
+   |            ^^^^^^^
+
+warning: function `tauri_listen` is never used
+   --> src/services/pty_service.rs:150:8
+    |
+150 | pub fn tauri_listen(event: &str, handler: &Closure<dyn Fn(JsValue)>) {
+    |        ^^^^^^^^^^^^
+
+warning: field `project` is never read
+ --> src/components/project_card.rs:6:20
+  |
+5 | #[component]
+  | ------------ field in this struct
+6 | pub fn ProjectCard(project: Project) -> impl IntoView {
+  |                    ^^^^^^^
+
+warning: field `progress` is never read
+   --> src/components/task_card.rs:479:20
+    |
+478 | #[component]
+    | ------------ field in this struct
+479 | pub fn ProgressBar(progress: u8) -> impl IntoView {
+    |                    ^^^^^^^^
+
+warning: method `len` is never used
+   --> src/components/task_live.rs:189:12
+    |
+150 | impl LiveRuns {
+    | ------------- method in this implementation
+...
+189 |     pub fn len(&self) -> usize {
+    |            ^^^
+
+warning: associated function `for_task` is never used
+   --> src/components/task_live.rs:214:12
+    |
+213 | impl DrawerActions {
+    | ------------------ associated function in this implementation
+214 |     pub fn for_task(status: &TaskStatus, run: &TaskRunSnapshot) -> Self {
+    |            ^^^^^^^^
+
+warning: field `logs` is never read
+ --> src/components/log_viewer.rs:6:18
+  |
+5 | #[component]
+  | ------------ field in this struct
+6 | pub fn LogViewer(logs: Vec<AgentLogEntry>) -> impl IntoView {
+  |                  ^^^^
+
+warning: fields `text` and `color` are never read
+ --> src/components/badge.rs:5:14
+  |
+4 | #[component]
+  | ------------ fields in this struct
+5 | pub fn Badge(text: String, color: String) -> impl IntoView {
+  |              ^^^^          ^^^^^
+
+warning: field `category` is never read
+  --> src/components/badge.rs:14:22
+   |
+13 | #[component]
+   | ------------ field in this struct
+14 | pub fn CategoryBadge(category: crate::models::TaskCategory) -> impl IntoView {
+   |                      ^^^^^^^^
+
+warning: field `priority` is never read
+  --> src/components/badge.rs:33:22
+   |
+32 | #[component]
+   | ------------ field in this struct
+33 | pub fn PriorityBadge(priority: crate::models::TaskPriority) -> impl IntoView {
+   |                      ^^^^^^^^
+
+warning: field `complexity` is never read
+  --> src/components/badge.rs:47:24
+   |
+46 | #[component]
+   | ------------ field in this struct
+47 | pub fn ComplexityBadge(complexity: crate::models::TaskComplexity) -> impl IntoView {
+   |                        ^^^^^^^^^^
+
+warning: field `impact` is never read
+  --> src/components/badge.rs:61:20
+   |
+60 | #[component]
+   | ------------ field in this struct
+61 | pub fn ImpactBadge(impact: crate::models::TaskImpact) -> impl IntoView {
+   |                    ^^^^^^
+
+warning: field `severity` is never read
+  --> src/components/badge.rs:75:30
+   |
+74 | #[component]
+   | ------------ field in this struct
+75 | pub fn SecuritySeverityBadge(severity: crate::models::SecuritySeverity) -> impl IntoView {
+   |                              ^^^^^^^^
+
+warning: fields `progress` and `label` are never read
+ --> src/components/progress_bar.rs:5:20
+  |
+4 | #[component]
+  | ------------ fields in this struct
+5 | pub fn ProgressBar(progress: u8, label: Option<String>) -> impl IntoView {
+  |                    ^^^^^^^^      ^^^^^
+
+warning: fields `phase` and `progress` are never read
+ --> src/components/phase_badge.rs:5:19
+  |
+4 | #[component]
+  | ------------ fields in this struct
+5 | pub fn PhaseBadge(phase: crate::models::TaskPhase, progress: u8) -> impl IntoView {
+  |                   ^^^^^                            ^^^^^^^^
+
+warning: fields `subtasks` and `task_id` are never read
+ --> src/components/subtask_list.rs:8:20
+  |
+7 | #[component]
+  | ------------ fields in this struct
+8 | pub fn SubtaskList(subtasks: Vec<Subtask>, task_id: String) -> impl IntoView {
+  |                    ^^^^^^^^                ^^^^^^^
+
+warning: fields `show`, `task_id`, `task_title`, and `on_complete` are never read
+  --> src/components/worktree_cleanup_dialog.rs:10:5
+   |
+ 8 | #[component]
+   | ------------ fields in this struct
+ 9 | pub fn WorktreeCleanupDialog(
+10 |     show: RwSignal<bool>,
+   |     ^^^^
+11 |     task_id: Uuid,
+   |     ^^^^^^^
+12 |     task_title: String,
+   |     ^^^^^^^^^^
+13 |     on_complete: Callback<Uuid>,
+   |     ^^^^^^^^^^^
+
+warning: fields `task_id`, `selected_tasks`, `set_selected_tasks`, and `children` are never read
+   --> src/components/bulk_actions.rs:250:5
+    |
+248 | #[component]
+    | ------------ fields in this struct
+249 | pub fn TaskCheckbox(
+250 |     task_id: Uuid,
+    |     ^^^^^^^
+251 |     selected_tasks: Signal<Vec<Uuid>>,
+    |     ^^^^^^^^^^^^^^
+252 |     set_selected_tasks: WriteSignal<Vec<Uuid>>,
+    |     ^^^^^^^^^^^^^^^^^^
+253 |     children: Children,
+    |     ^^^^^^^^
+
+warning: field `class` is never read
+ --> src/components/icons.rs:9:33
+  |
+8 | #[component]
+  | ------------ field in this struct
+9 | pub fn KanbanIcon(#[prop(into)] class: String) -> impl IntoView {
+  |                                 ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:20:35
+   |
+19 | #[component]
+   | ------------ field in this struct
+20 | pub fn TerminalIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                                   ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:30:34
+   |
+29 | #[component]
+   | ------------ field in this struct
+30 | pub fn RoadmapIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                                  ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:41:35
+   |
+40 | #[component]
+   | ------------ field in this struct
+41 | pub fn SettingsIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                                   ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:51:34
+   |
+50 | #[component]
+   | ------------ field in this struct
+51 | pub fn ContextIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                                  ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:62:36
+   |
+61 | #[component]
+   | ------------ field in this struct
+62 | pub fn LightbulbIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                                    ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:74:31
+   |
+73 | #[component]
+   | ------------ field in this struct
+74 | pub fn PlayIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                               ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:83:31
+   |
+82 | #[component]
+   | ------------ field in this struct
+83 | pub fn StopIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                               ^^^^^
+
+warning: field `class` is never read
+  --> src/components/icons.rs:92:32
+   |
+91 | #[component]
+   | ------------ field in this struct
+92 | pub fn TrashIcon(#[prop(into)] class: String) -> impl IntoView {
+   |                                ^^^^^
+
+warning: field `class` is never read
+   --> src/components/icons.rs:102:31
+    |
+101 | #[component]
+    | ------------ field in this struct
+102 | pub fn PlusIcon(#[prop(into)] class: String) -> impl IntoView {
+    |                               ^^^^^
+
+warning: field `class` is never read
+   --> src/components/icons.rs:112:28
+    |
+111 | #[component]
+    | ------------ field in this struct
+112 | pub fn XIcon(#[prop(into)] class: String) -> impl IntoView {
+    |                            ^^^^^
+
+warning: multiple fields are never read
+  --> src/components/modals.rs:13:19
+   |
+11 | #[component]
+   | ------------ fields in this struct
+12 | pub fn ConfirmDialog(
+13 |     #[prop(into)] show: Signal<bool>,
+   |                   ^^^^
+14 |     set_show: WriteSignal<bool>,
+   |     ^^^^^^^^
+15 |     #[prop(into)] title: String,
+   |                   ^^^^^
+16 |     #[prop(into)] message: String,
+   |                   ^^^^^^^
+17 |     #[prop(default = "Delete".to_string())] confirm_text: String,
+   |                                             ^^^^^^^^^^^^
+18 |     #[prop(default = "Cancel".to_string())] cancel_text: String,
+   |                                             ^^^^^^^^^^^
+19 |     #[prop(default = false)] is_destructive: bool,
+   |                              ^^^^^^^^^^^^^^
+20 |     #[prop(into)] on_confirm: Callback<()>,
+   |                   ^^^^^^^^^^
+21 |     #[prop(optional, into)] loading: Option<Signal<bool>>,
+   |                             ^^^^^^^
+
+warning: fields `show`, `title`, `size`, `can_close`, and `content` are never read
+   --> src/components/modals.rs:120:19
+    |
+118 | #[component]
+    | ------------ fields in this struct
+119 | pub fn Modal(
+120 |     #[prop(into)] show: RwSignal<bool>,
+    |                   ^^^^
+121 |     #[prop(into)] title: String,
+    |                   ^^^^^
+122 |     #[prop(default = ModalSize::Md)] size: ModalSize,
+    |                                      ^^^^
+123 |     #[prop(default = true)] can_close: bool,
+    |                             ^^^^^^^^^
+124 |     #[prop(default = String::new())] content: String,
+    |                                      ^^^^^^^
+
+warning: variant `Warning` is never constructed
+ --> src/components/toast.rs:9:5
+  |
+6 | pub enum ToastVariant {
+  |          ------------ variant in this enum
+...
+9 |     Warning,
+  |     ^^^^^^^
+  |
+  = note: `ToastVariant` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: field `class` is never read
+   --> src/components/task_context_menu.rs:425:49
+    |
+424 | #[component]
+    | ------------ field in this struct
+425 | pub fn MoreVerticalIcon(#[prop(into, optional)] class: String) -> impl IntoView {
+    |                                                 ^^^^^
+
+warning: `slashit-frontend` (bin "slashit-frontend" test) generated 40 warnings (40 duplicates)
+warning: `slashit-frontend` (bin "slashit-frontend") generated 43 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 07s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`
+     Running unittests src/main.rs (target/debug/deps/slashit_frontend-7fef148723f5d81a)
+     Running tests/kanban_e2e.rs (target/debug/deps/kanban_e2e-a9ef1b3c35672ee2)

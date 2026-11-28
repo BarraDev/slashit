@@ -430,10 +430,13 @@ impl PrReviewItem {
         }
     }
 
-    /// The comment a Human may attest tests for: the fix is made and the item
-    /// has a stable comment identity. `None` means no new attestation is offered.
+    /// The comment a Human may attest tests for: a Fix whose change is made and
+    /// has a recorded effect, on an item with a comment identity. `None` means no
+    /// new attestation is offered. Mirrors the backend's `record_attestation`
+    /// refusals; the caller also rules out a comment identity shared by items.
     pub fn test_attestation_target(&self) -> Option<u64> {
-        if self.fix_done { self.comment_id } else { None }
+        let is_fix = matches!(self.decision, PrReviewDecisionKind::Fix);
+        if is_fix && self.fix_done && self.fix_effect.is_some() { self.comment_id } else { None }
     }
 
     /// The instruction the backend will act on: the override when it has text,

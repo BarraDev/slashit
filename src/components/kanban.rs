@@ -1226,9 +1226,9 @@ fn PrReviewModal(
         Some(_) => ReviewListShape::Items,
     }));
     let visible_item_keys = Memo::new(move |_| plan.with(|p| p.as_ref().map(|p| {
-        p.items.iter().enumerate()
+        review_item_keys(&p.items).into_iter().zip(&p.items)
             .filter(|(_, it)| item_visible(it, p))
-            .map(|(idx, it)| review_item_key(it, idx))
+            .map(|(key, _)| key)
             .collect::<Vec<String>>()
     }).unwrap_or_default()));
     let hidden_items = Memo::new(move |_| plan.with(|p| p.as_ref().map_or(0, |p| {
@@ -2098,18 +2098,34 @@ fn evidence_provenance(e: &FixTestEvidence) -> String {
 /// that the tests passed for it while no evidence applies. The attestation
 /// names the command the person ran; the backend binds it to this fix's tree
 /// and to the account that made it.
-/// The review item a row shows, keyed by its comment. An item without a comment
-/// is keyed by its position in the plan, which is the only identity it has.
-fn review_item_key(item: &PrReviewItem, position: usize) -> String {
-    match item.comment_id {
-        Some(id) => format!("comment-{id}"),
-        None => format!("item-{position}"),
-    }
+/// The key of every item in the plan, in plan order. An item is keyed by its
+/// comment only while the plan holds exactly one item for that comment. An item
+/// with no comment, or whose comment another item shares, has no stable
+/// identity: its key is positional so the row is distinct, but a row with such a
+/// key takes no stateful action (see [`is_stateful_key`]).
+fn review_item_keys(items: &[PrReviewItem]) -> Vec<String> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, it)| match it.comment_id {
+            Some(id) if items.iter().filter(|other| other.comment_id == Some(id)).count() == 1 => {
+                format!("comment-{id}")
+            }
+            Some(_) => format!("ambiguous-{idx}"),
+            None => format!("unidentified-{idx}"),
+        })
+        .collect()
+}
+
+/// Whether a row key is a stable comment identity. Only such a row may change
+/// the plan, record a decision, or attest tests; the others are read-only.
+fn is_stateful_key(key: &str) -> bool {
+    key.starts_with("comment-")
 }
 
 /// The position of the item a row key names, if the plan still holds it.
 fn review_item_position(items: &[PrReviewItem], key: &str) -> Option<usize> {
-    items.iter().enumerate().position(|(idx, it)| review_item_key(it, idx) == key)
+    review_item_keys(items).iter().position(|k| k == key)
 }
 
 /// The item a row key names, if the plan still holds it.
@@ -2147,11 +2163,13 @@ fn shows_test_evidence(item: &PrReviewItem) -> bool {
         || !matches!(item.test_evidence_status(), TestEvidenceStatus::Absent)
 }
 
-fn render_test_evidence(item: &PrReviewItem, row: ReviewRow) -> AnyView {
+/// The evidence block of an item. A read-only row shows the record but offers
+/// no attestation, since it has no stable identity to attest for.
+fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> AnyView {
     if !shows_test_evidence(item) {
         return view! { <span></span> }.into_any();
     }
-    let target = item.test_attestation_target();
+    let target = if stateful { item.test_attestation_target() } else { None };
     let status = item.test_evidence_status();
     let current = matches!(status, TestEvidenceStatus::Current(_));
     let text = test_evidence_text(status);
@@ -2231,6 +2249,9 @@ fn render_review_item(
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     auto_push: RwSignal<bool>,
 ) -> impl IntoView {
+    // A row keyed without a stable identity is read-only: it shows its record
+    // and evidence, and offers no control that could reach another item.
+    let stateful = is_stateful_key(&key);
     let key = StoredValue::new(key);
     let record = Memo::new(move |_| plan.with(|p| {
         p.as_ref().and_then(|p| review_item_at(&p.items, &key.get_value())).cloned()
@@ -2245,7 +2266,38 @@ fn render_review_item(
         command: RwSignal::new(String::new()),
         attest_error: RwSignal::new(None::<String>),
     };
-    move || record.get().map(|item| review_item_body(item, row))
+    move || record.get().map(|item| {
+        if stateful {
+            review_item_body(item, row).into_any()
+        } else {
+            review_item_read_only(item, row).into_any()
+        }
+    })
+}
+
+/// The read-only row of an item with no stable identity: its summary, decision,
+/// and any stored test evidence, with the reason its actions are unavailable.
+fn review_item_read_only(item: PrReviewItem, row: ReviewRow) -> AnyView {
+    let reason = match item.comment_id {
+        Some(_) => "Another item has the same comment, so this item's actions are unavailable.",
+        None => "This item has no comment identity, so its actions are unavailable.",
+    };
+    let decision = match item.decision {
+        PrReviewDecisionKind::Fix => "Fix",
+        PrReviewDecisionKind::Skip => "Skip",
+        PrReviewDecisionKind::Question => "Question",
+    };
+    let summary = item.summary.clone();
+    let test_evidence = render_test_evidence(&item, row, false);
+    view! {
+        <div class="rounded-lg border border-white/10 bg-white/[0.02] p-3 space-y-2" data-testid="pr-review-item-read-only">
+            <div class="text-xs text-white/45">{format!("Decision: {decision}")}</div>
+            <div class="text-sm text-white/90 font-medium">{summary}</div>
+            {test_evidence}
+            <div class="text-[11px] text-amber-300/80">{reason}</div>
+        </div>
+    }
+    .into_any()
 }
 
 fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
@@ -2334,7 +2386,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
         PrReviewDecisionKind::Question => "question",
     };
 
-    let test_evidence = render_test_evidence(&item, row);
+    let test_evidence = render_test_evidence(&item, row, true);
 
     view! {
         <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string())>
@@ -3636,10 +3688,10 @@ fn KanbanTaskCard(
 mod tests {
     use super::approved_after_decision_change;
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
-    use super::{review_item_at, review_item_key, review_item_position, shows_test_evidence};
+    use super::{is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
     use super::next_card_id;
     use crate::models::task::{
-        FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
+        FixEffect, FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
     };
     use super::{awaiting_delivery, offers_pr_sync};
     use super::PrReviewDialog;
@@ -3959,11 +4011,63 @@ mod tests {
 
         let mut fresh = review_item(7, "fix", true);
         fresh.fix_done = true;
+        fresh.fix_effect = Some(effect("tree-a"));
         assert!(shows_test_evidence(&fresh), "a made fix offers an attestation");
         assert_eq!(fresh.test_attestation_target(), Some(7));
 
         let untouched = review_item(7, "fix", true);
         assert!(!shows_test_evidence(&untouched));
+    }
+
+    /// An attestation is offered only for a Fix that is made and has a recorded
+    /// effect. A Skip or Question, or a made fix with no effect, offers none,
+    /// though any evidence already stored stays visible.
+    #[test]
+    fn attestation_needs_a_fix_decision_a_made_fix_and_a_recorded_effect() {
+        let mut skipped = review_item(7, "skip", false);
+        skipped.fix_done = true;
+        skipped.fix_effect = Some(effect("tree-a"));
+        assert_eq!(skipped.test_attestation_target(), None);
+
+        let mut question = review_item(7, "question", false);
+        question.fix_done = true;
+        question.fix_effect = Some(effect("tree-a"));
+        assert_eq!(question.test_attestation_target(), None);
+
+        let mut no_effect = review_item(7, "fix", true);
+        no_effect.fix_done = true;
+        assert_eq!(no_effect.test_attestation_target(), None);
+        no_effect.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
+        assert!(shows_test_evidence(&no_effect), "stored evidence stays visible");
+    }
+
+    /// Items that share a comment, or have none, get no stateful key, so no
+    /// row can act on or attest for another finding. A comment that is unique
+    /// keeps its stateful key.
+    #[test]
+    fn duplicate_or_missing_identities_have_no_stateful_key() {
+        let mut first = review_item(7, "fix", true);
+        first.fix_done = true;
+        first.fix_effect = Some(effect("tree-a"));
+        let duplicate = review_item(7, "fix", true);
+        let keys = review_item_keys(&[first.clone(), duplicate]);
+        assert_eq!(keys, vec!["ambiguous-0", "ambiguous-1"]);
+        assert!(keys.iter().all(|k| !is_stateful_key(k)), "{keys:?}");
+        assert!(review_item_position(&[first.clone(), review_item(7, "fix", true)], "comment-7").is_none());
+
+        // Alone, the same comment is stateful again.
+        let alone = review_item_keys(&[first]);
+        assert_eq!(alone, vec!["comment-7"]);
+        assert!(is_stateful_key(&alone[0]));
+
+        let positional: PrReviewItem = serde_json::from_value(serde_json::json!({
+            "summary": "s", "decision": "fix", "reasoning": "r",
+            "proposed_change": "p", "approved": true,
+        }))
+        .unwrap();
+        let keys = review_item_keys(&[positional]);
+        assert_eq!(keys, vec!["unidentified-0"]);
+        assert!(!is_stateful_key(&keys[0]));
     }
 
     /// A row is keyed by its comment, so filtering or reordering the list
@@ -3979,10 +4083,8 @@ mod tests {
         }))
         .unwrap();
         let items = vec![first, second, positional];
-        let keys: Vec<String> = items.iter().enumerate()
-            .map(|(idx, it)| review_item_key(it, idx))
-            .collect();
-        assert_eq!(keys, vec!["comment-7", "comment-8", "item-2"]);
+        let keys = review_item_keys(&items);
+        assert_eq!(keys, vec!["comment-7", "comment-8", "unidentified-2"]);
 
         // Filtered (comment 7 hidden) and reordered: a comment's key still names
         // its own item at its new position, and a hidden comment has no record.
@@ -3993,6 +4095,11 @@ mod tests {
         let swapped = vec![items[1].clone(), items[0].clone()];
         assert_eq!(review_item_position(&swapped, "comment-7"), Some(1));
         assert_eq!(review_item_at(&swapped, "comment-7").map(|i| i.fix_done), Some(true));
+    }
+
+    /// A recorded fix effect whose change ends at `tree`.
+    fn effect(tree: &str) -> FixEffect {
+        FixEffect { before_tree: "tree-0".into(), after_tree: tree.into() }
     }
 
     /// Attested evidence for a comment, used to exercise the evidence gate.

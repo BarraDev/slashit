@@ -1668,10 +1668,11 @@ pub async fn attest_pr_review_fix_tests(
     Ok(saved)
 }
 
-/// Sets the Human attestation on the fix of the item `comment_id`. Only a made
-/// fix can be attested, and the record binds to the tree that fix produced, so
-/// a later change to the fix voids it. Pure: the caller supplies the account
-/// and the time, and persists the plan.
+/// Sets the Human attestation on the fix of the item `comment_id`. Only a Fix
+/// that is made, with a recorded effect, can be attested, and the record binds
+/// to the tree that fix produced, so a later change to the fix voids it. A
+/// comment shared by more than one item names no single fix, so it is refused.
+/// Pure: the caller supplies the account and the time, and persists the plan.
 fn record_attestation(
     plan: &mut PrReviewPlan,
     comment_id: u64,
@@ -1679,11 +1680,28 @@ fn record_attestation(
     attested_by: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), String> {
-    let item = plan
+    let positions: Vec<usize> = plan
         .items
-        .iter_mut()
-        .find(|item| item.comment_id == Some(comment_id))
-        .ok_or("No review item has this comment. Nothing was changed.")?;
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.comment_id == Some(comment_id))
+        .map(|(position, _)| position)
+        .collect();
+    let position = match positions.as_slice() {
+        [] => return Err("No review item has this comment. Nothing was changed.".into()),
+        [position] => *position,
+        _ => {
+            return Err(
+                "More than one review item has this comment, so the attestation cannot name one \
+                 fix. Nothing was changed."
+                    .into(),
+            )
+        }
+    };
+    let item = &mut plan.items[position];
+    if !matches!(item.decision, PrReviewDecision::Fix) {
+        return Err("This review item is not a Fix, so there is no fix to attest. Nothing was changed.".into());
+    }
     let (true, Some(effect)) = (item.fix_done, item.fix_effect.as_ref()) else {
         return Err(
             "This review item has no fix made, so there is nothing to attest. Nothing was changed."
@@ -28488,7 +28506,27 @@ mod tests {
                 // The stored record survives a restart as the same record.
                 let json = serde_json::to_string(&plan).unwrap();
                 let back: PrReviewPlan = serde_json::from_str(&json).unwrap();
-                assert_eq!(back.items[0].fix_test_evidence, Some(evidence));
+                assert_eq!(back.items[0].fix_test_evidence, Some(evidence.clone()));
+
+                // A comment that another item shares names no single fix: refused,
+                // and the recorded attestation is left as it was.
+                let copy = plan.items[0].clone();
+                plan.items.push(copy);
+                let shared = record_attestation(&mut plan, comment, "cargo test", "other", at);
+                assert!(shared.unwrap_err().contains("More than one review item"));
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
+                plan.items.pop();
+
+                // Only a Fix takes an attestation.
+                plan.items[0].decision = PrReviewDecision::Skip;
+                assert!(record_attestation(&mut plan, comment, "cargo test", "other", at).is_err());
+                plan.items[0].decision = PrReviewDecision::Fix;
+
+                // A made fix with no recorded effect has nothing to bind to.
+                let effect_before = plan.items[0].fix_effect.take();
+                assert!(record_attestation(&mut plan, comment, "cargo test", "other", at).is_err());
+                plan.items[0].fix_effect = effect_before;
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence));
 
                 plan.items[0].fix_done = false;
                 assert!(record_attestation(&mut plan, comment, "cargo test", "reviewer", at).is_err());

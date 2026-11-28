@@ -1,0 +1,13 @@
+   Compiling slashit-ui v0.0.4 (/home/ruiandrada/.local/state/slashit-dogfood/data/slashit-app/worktrees/slashit-dogfood-git-6368ac6b/task-9997616d-0b41-45c7-86d5-91a7165637d0/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6m 58s
+     Running unittests src/lib.rs (target/debug/deps/slashit_ui_lib-ddd3d23025ee5478)
+     Running unittests src/main.rs (target/debug/deps/slashit_ui-2bef17cffad38c41)
+     Running unittests src/bin/slashitd.rs (target/debug/deps/slashitd-6d86e18a0f3bfcfe)
+     Running tests/cli_arguments.rs (target/debug/deps/cli_arguments-fc9b102a86939b41)
+     Running tests/ipc_integration.rs (target/debug/deps/ipc_integration-64f318b46f07427f)
+     Running tests/local_first_readiness.rs (target/debug/deps/local_first_readiness-6990c4c43e64e1d3)
+     Running tests/pr_review_integration.rs (target/debug/deps/pr_review_integration-694f8071aead88d2)
+     Running tests/queue_mutation_durability.rs (target/debug/deps/queue_mutation_durability-efde2a920f5c2835)
+     Running tests/task_ordinary_mutation_durability.rs (target/debug/deps/task_ordinary_mutation_durability-0fe0c3f67b1ac2e7)
+     Running tests/task_terminal_cleanup_lifecycle.rs (target/debug/deps/task_terminal_cleanup_lifecycle-4b40386f1ce5c85a)
+     Running tests/updater_signature.rs (target/debug/deps/updater_signature-10c0f5d80f9a4930)

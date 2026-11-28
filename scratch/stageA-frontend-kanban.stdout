@@ -1,0 +1,36 @@
+
+running 26 tests
+test components::kanban::tests::an_approval_ticked_before_an_item_became_a_fix_does_not_carry_over ... ok
+test components::kanban::tests::a_keyboard_opened_card_menu_sits_at_its_button_whatever_the_event_reports ... ok
+test components::kanban::tests::no_opening_exists_before_any_task_is_shown ... ok
+test components::kanban::tests::clearing_the_override_shows_the_original_and_clears_approval ... ok
+test components::kanban::tests::attestation_needs_a_fix_decision_a_made_fix_and_a_recorded_effect ... ok
+test components::kanban::tests::a_delivered_reply_waits_for_its_approval_to_be_recorded ... ok
+test components::kanban::tests::a_reply_is_offered_only_for_an_approved_delivered_fix_with_text ... ok
+test components::kanban::tests::stored_test_evidence_stays_visible_when_it_no_longer_applies ... ok
+test components::kanban::tests::duplicate_or_missing_identities_have_no_stateful_key ... ok
+test components::kanban::tests::a_task_completed_locally_is_not_offered_a_pull_request_it_never_had ... ok
+test components::kanban::tests::auto_push_enabled_for_one_task_is_not_inherited_by_the_next_dialog_opening ... ok
+test components::kanban::tests::the_recorded_approvals_are_the_approved_fixes_and_nothing_else ... ok
+test components::kanban::tests::sync_pr_is_offered_only_where_a_pull_request_could_exist ... ok
+test components::kanban::tests::review_rows_follow_their_comment_through_filter_and_reorder ... ok
+test components::kanban::tests::a_reply_selected_for_one_task_is_not_selected_when_another_task_opens ... ok
+test components::kanban::tests::a_disposed_dialog_shows_nothing_and_does_not_panic ... ok
+test components::kanban::tests::a_refused_operation_keeps_the_drafts ... ok
+test components::kanban::tests::test_evidence_names_its_provenance_and_whether_it_still_applies ... ok
+test components::kanban::tests::a_result_for_task_a_does_not_replace_task_b_after_b_is_opened ... ok
+test components::kanban::tests::reopening_a_task_with_a_cached_plan_also_starts_with_auto_push_off ... ok
+test components::kanban::tests::with_auto_push_on_the_unpushed_fix_hint_says_a_push_is_only_attempted ... ok
+test components::kanban::tests::a_result_for_the_task_still_shown_is_adopted ... ok
+test components::kanban::tests::a_result_from_an_earlier_opening_of_the_same_task_is_refused ... ok
+test components::kanban::tests::a_result_while_the_dialog_is_closed_still_belongs_to_the_same_opening ... ok
+test components::kanban::tests::with_auto_push_off_the_unpushed_fix_hint_says_applying_again_does_not_push ... ok
+test components::kanban::tests::the_next_card_is_the_task_after_it_in_the_column ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 448 filtered out; finished in 0.01s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
