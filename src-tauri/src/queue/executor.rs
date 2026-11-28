@@ -2156,8 +2156,8 @@ mod admission_quiesce_tests {
 async fn await_owner_exit(join: &OwnerJoin, what: &str, task_id: Uuid) -> Result<(), String> {
     let refusal = || {
         format!(
-            "the {what} for task {task_id} is still finishing up; nothing was changed, so this \
-             can simply be asked for again shortly"
+            "the {what} for task {task_id} is still stopping: its shutdown is not yet confirmed \
+             and is being retried, so ask again shortly"
         )
     };
     match join.begin_join() {
@@ -2229,6 +2229,13 @@ const START_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2)
 /// attempt. With [`START_END_TIMEOUT`] it stays under [`AGENT_SHUTDOWN_TIMEOUT`],
 /// so the stop that waits on this owner gets an answer.
 const START_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Longest pause between attempts to end a stopped start that will not finish.
+const START_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Least time between two reports of the same unfinished stop, so a process that
+/// never dies cannot fill the run's output with identical lines.
+const START_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Makes one attempt to end a provider start that a stop interrupted: polls it
 /// to its end under a bound, then ends and reaps the process it produced under a
@@ -6801,12 +6808,28 @@ impl TaskExecutor {
                     // dropping signals the group without reaping it. A stop that
                     // waits on this owner is refused, not answered as ended.
                     let mut interrupted_runner = None;
+                    let mut delay = START_END_TIMEOUT;
+                    let mut attempts: u32 = 0;
+                    let mut last_report: Option<std::time::Instant> = None;
                     loop {
                         match end_interrupted_start(start.as_mut(), &mut interrupted_runner).await {
                             Ok(()) => break,
                             Err(message) => {
-                                record_output(&logs, execution_id, LogLevel::Error, message).await;
-                                tokio::time::sleep(START_END_TIMEOUT).await;
+                                attempts = attempts.saturating_add(1);
+                                if last_report.is_none_or(|at| at.elapsed() >= START_STOP_REPORT_INTERVAL) {
+                                    last_report = Some(std::time::Instant::now());
+                                    let shown = format!(
+                                        "{message} The stop is still waiting for this process to end; attempt {attempts}."
+                                    );
+                                    record_output(&logs, execution_id, LogLevel::Error, shown.clone()).await;
+                                    events.agent_event(AgentEvent::Log {
+                                        task_id: task_id.to_string(),
+                                        level: LogLevel::Error,
+                                        message: shown,
+                                    });
+                                }
+                                tokio::time::sleep(delay).await;
+                                delay = (delay * 2).min(START_RETRY_MAX_DELAY);
                             }
                         }
                     }
@@ -29544,7 +29567,7 @@ VERDICT: APPROVED"
                     .quiesce_for_shutdown()
                     .await
                     .expect_err("an owner that ignores cancellation is not quiescent");
-                assert!(error.contains("still finishing"), "{error}");
+                assert!(error.contains("still stopping"), "{error}");
                 assert_eq!(
                     executor.running_task_count().await,
                     1,
