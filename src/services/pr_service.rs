@@ -389,6 +389,14 @@ pub async fn sync_pr_review_replies(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+/// The lifecycle stage of each approved Fix, read now. Read-only: it changes no
+/// record, and only `sync_pr_review_replies` posts.
+pub async fn get_pr_reply_stages(task_id: String) -> Result<Vec<FixReplyStage>, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+    let response = invoke("get_pr_reply_stages", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
 pub async fn refresh_task_pr_state(task_id: String) -> Result<Option<crate::models::Task>, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
     let response = invoke("refresh_task_pr_state", args).await?;

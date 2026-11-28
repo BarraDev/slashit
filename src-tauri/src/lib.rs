@@ -573,6 +573,7 @@ pub fn run() {
             address_pr_review,
             review_fix::resolve_review_fix,
             sync_pr_review_replies,
+            get_pr_reply_stages,
             discuss_pr_review_questions,
             save_pr_review_instructions,
             attest_pr_review_fix_tests,

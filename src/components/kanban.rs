@@ -1247,6 +1247,25 @@ fn PrReviewModal(
         }
     });
 
+    // The stage of each approved fix, read from the backend whenever the dialog
+    // opens (which sets `last_apply`) and after each Apply, so it shows between
+    // Syncs. A result for an earlier opening is dropped.
+    let reply_stages = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let _ = last_apply.get();
+        let Some(opening) = dialog.opening() else {
+            return;
+        };
+        reply_stages.set(String::new());
+        spawn_local(async move {
+            if let Ok(stages) = crate::services::pr_service::get_pr_reply_stages(opening.task_id.to_string()).await {
+                if dialog.shows(opening) {
+                    reply_stages.set(crate::services::pr_service::reply_stage_summary(&stages).unwrap_or_default());
+                }
+            }
+        });
+    });
+
     let trigger_analyze = move |force: bool| {
         let Some(task_value) = task.get() else { return; };
         if busy() { return; }
@@ -1532,6 +1551,9 @@ fn PrReviewModal(
                         Some(stages) => format!("{msg}. {stages}"),
                         None => msg,
                     };
+                    if dialog.shows(opening) {
+                        reply_stages.set(crate::services::pr_service::reply_stage_summary(&result.reply_stages).unwrap_or_default());
+                    }
                     let did_work = result.replied > 0;
                     if result.errors.is_empty() && did_work {
                         toast::success(msg);
@@ -1665,6 +1687,13 @@ fn PrReviewModal(
                                     </button>
                                 </div>
                             })}
+
+                            {move || {
+                                let text = reply_stages.get();
+                                (!text.is_empty()).then(|| view! {
+                                    <div class="px-3 py-2 text-xs text-stone-300 break-words" data-testid="pr-reply-stages">{text}</div>
+                                })
+                            }}
 
                             {move || last_apply.get().map(|res| {
                                 let any_failure = !res.fix_errors.is_empty()

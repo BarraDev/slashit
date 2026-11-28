@@ -4109,10 +4109,7 @@ pub async fn sync_pr_review_replies(
     // The checkout when the task still has one; the repository otherwise,
     // which holds the same remote-tracking refs and is only asked where the
     // pull request's branch is, never to run work.
-    let working_dir = match resolve_task_workspace(&state.task.tasks, task_uuid).await {
-        Ok(dir) => dir,
-        Err(_) => resolve_repository_dir(&state, task_uuid).await?,
-    };
+    let working_dir = sync_working_dir(&state, task_uuid).await?;
     let task = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
@@ -4145,6 +4142,46 @@ pub async fn sync_pr_review_replies(
     .await
     .map_err(|e| final_save_error(result.replied, e))?;
     Ok(result)
+}
+
+/// The directory a Sync reads Git from: the Task's checkout when it still has
+/// one, the repository otherwise.
+async fn sync_working_dir(state: &crate::AppState, task_uuid: Uuid) -> Result<String, String> {
+    match resolve_task_workspace(&state.task.tasks, task_uuid).await {
+        Ok(dir) => Ok(dir),
+        Err(_) => resolve_repository_dir(state, task_uuid).await,
+    }
+}
+
+/// The lifecycle stage of each approved Fix, read now. It changes nothing: it
+/// reads the Task's records and makes the same remote read a Sync makes, so the
+/// stages are visible between Syncs. Only Sync posts replies.
+#[tauri::command]
+pub async fn get_pr_reply_stages(
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+) -> Result<Vec<FixReplyStage>, String> {
+    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let task = {
+        let tasks = state.task.tasks.read().await;
+        tasks.get(&task_uuid).cloned().ok_or("Task not found")?
+    };
+    let Some(mut plan) = task.pr_review_plan.clone() else {
+        return Ok(Vec::new());
+    };
+    // A plan for another pull request has no stages on this Task's pull request.
+    let Ok(pr_url) = pr_url_for_task(&task) else {
+        return Ok(Vec::new());
+    };
+    if !same_pull_request(&plan.pr_url, &pr_url) {
+        return Ok(Vec::new());
+    }
+    plan.backfill_lifecycle_from_last_apply();
+    let working_dir = sync_working_dir(&state, task_uuid).await?;
+    let verified = read_pull_request_fixes(&working_dir, &task, &mut plan)
+        .await
+        .verified;
+    Ok(fix_reply_stages(&plan, task.pr_publication.as_ref(), &verified))
 }
 
 /// Core logic of `sync_pr_review_replies` without a store, for tests that do
@@ -36828,6 +36865,55 @@ mod review_plan_provenance {
 
         assert!(fresh.items[0].reply_uncertain, "{:?}", fresh.items[0]);
         assert!(!fresh.items[0].reply_posted, "{:?}", fresh.items[0]);
+    }
+
+    /// The stage report follows the verified set of this request, not the
+    /// records alone: a publication record stands at `Published` until a read
+    /// verifies the fix, and only then reads `VerifiedRemotely`.
+    #[test]
+    fn the_stage_report_follows_the_verified_set_not_the_records() {
+        use crate::domain::pr_reply_stage::ReplyStage;
+        use crate::domain::publication::{PrPublication, PublicationState};
+        use crate::domain::task::FixEffect;
+
+        let item = PrReviewItem {
+            fix_done: true,
+            fix_commit: Some("c1".into()),
+            fix_effect: Some(FixEffect {
+                before_tree: "b".into(),
+                after_tree: "t".into(),
+            }),
+            fix_test_evidence: Some(FixTestEvidence {
+                comment_id: 12,
+                source: TestEvidenceSource::HumanAttested,
+                command: "cargo test".into(),
+                exit_code: None,
+                tested_tree: "t".into(),
+                recorded_at: chrono::Utc::now(),
+                attested_by: Some("reviewer".into()),
+            }),
+            ..identity_fix(Some(12))
+        };
+        let plan = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![item],
+        );
+        let mut publication = PrPublication::pending(
+            Uuid::new_v4(),
+            "c1".into(),
+            "task-branch".into(),
+            PR_URL.into(),
+            None,
+            chrono::Utc::now(),
+        );
+        publication.state = PublicationState::Published {};
+        let stage_with = |verified: &std::collections::HashSet<usize>| {
+            fix_reply_stages(&plan, Some(&publication), verified)[0].stage
+        };
+
+        assert_eq!(stage_with(&Default::default()), ReplyStage::Published);
+        let verified: std::collections::HashSet<usize> = [0].into_iter().collect();
+        assert_eq!(stage_with(&verified), ReplyStage::VerifiedRemotely);
     }
 
     fn identity_comment(id: Option<u64>, kind: PrCommentKind) -> PrReviewComment {
