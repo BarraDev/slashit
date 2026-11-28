@@ -28394,6 +28394,114 @@ VERDICT: APPROVED"
             assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
         }
 
+        /// The ACP fixture binary that the OpenCode harness runs as its stand-in.
+        #[cfg(target_os = "linux")]
+        fn acp_fixture_path() -> std::path::PathBuf {
+            std::env::current_exe()
+                .expect("test executable path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("target/debug directory")
+                .join("acp_fixture_agent")
+        }
+
+        /// Makes the Task an OpenCode Task, persisted like the other OpenCode harness.
+        #[cfg(target_os = "linux")]
+        async fn make_opencode(executor: &TaskExecutor, task_id: Uuid) {
+            let mut tasks = executor.tasks.write().await;
+            let task = tasks.get_mut(&task_id).unwrap();
+            task.provider = CodingProvider::OpenCode;
+            task.model = "ollama/llama3.2:3b".to_string();
+            let project_id = task.project_id;
+            let board: Vec<_> = tasks.values().filter(|t| t.project_id == project_id).cloned().collect();
+            executor
+                .storage
+                .save_project_tasks(project_id, &board)
+                .expect("persist the provider choice");
+        }
+
+        /// A stop during OpenCode's start ends the spawned ACP process before the
+        /// stop returns, and the last status is Stopped.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_opencode_start_stopped_during_startup_ends_its_process_and_is_the_last_status() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let scratch = tempfile::tempdir().unwrap();
+            let pid_file = scratch.path().join("opencode.pid");
+            // `exec` makes the fixture the process whose pid is recorded.
+            let _agent = crate::test_helpers::FakeProgram::install(
+                "opencode",
+                &format!("echo $$ > {pid_file:?}; exec {:?} ok\n", acp_fixture_path()),
+            )
+            .await;
+            let task_id = startable_task(&executor, &temps).await;
+            make_opencode(&executor, task_id).await;
+
+            let hold = hold_provider_start(task_id);
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            tokio::time::timeout(WAIT, hold.reached.notified())
+                .await
+                .expect("the OpenCode start reached its hold");
+            let fixture = recorded_pid(&pid_file).await;
+            assert!(process_is_running(fixture), "the ACP process is live before the stop");
+
+            tokio::time::timeout(WAIT, executor.stop_task(task_id))
+                .await
+                .expect("the stop completes within its bound")
+                .expect("the stop ends the run");
+
+            assert!(!process_is_running(fixture), "the ACP process was ended before the stop returned");
+            assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
+            let states = announced_states(&recording, task_id);
+            assert!(!states.contains(&serde_json::json!("running")), "no Running after a stop: {states:?}");
+            assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+
+        /// The OpenCode start that outlives the stop bound is kept and reaped,
+        /// the same contract as the Claude case above.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_opencode_start_that_outlives_the_stop_bound_is_kept_and_reaped() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let scratch = tempfile::tempdir().unwrap();
+            let pid_file = scratch.path().join("opencode.pid");
+            let _agent = crate::test_helpers::FakeProgram::install(
+                "opencode",
+                &format!("echo $$ > {pid_file:?}; exec {:?} ok\n", acp_fixture_path()),
+            )
+            .await;
+            let task_id = startable_task(&executor, &temps).await;
+            make_opencode(&executor, task_id).await;
+
+            let hold = hold_provider_start_with(task_id, true);
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            tokio::time::timeout(WAIT, hold.reached.notified())
+                .await
+                .expect("the OpenCode start reached its hold");
+            let fixture = recorded_pid(&pid_file).await;
+
+            let stopping = tokio::spawn({
+                let executor = executor.clone();
+                async move { executor.stop_task(task_id).await }
+            });
+            tokio::time::sleep(START_END_TIMEOUT + std::time::Duration::from_secs(1)).await;
+            assert!(!stopping.is_finished(), "the stop waits on the owner that still holds the start");
+            assert!(process_is_running(fixture), "the ACP process is live: the start was not dropped");
+
+            hold.release.notify_one();
+            tokio::time::timeout(LONG_WAIT, stopping)
+                .await
+                .expect("the stop completes once the start has ended")
+                .expect("the stop task did not panic")
+                .expect("the stop ends the run");
+
+            assert!(!process_is_running(fixture), "the ACP process was ended before the stop returned");
+            let states = announced_states(&recording, task_id);
+            assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+
     }
 
     /// What SlashIt says about the run it owns, which is only ever what the
