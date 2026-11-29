@@ -93,10 +93,7 @@ impl PrPublication {
     /// Whether this record still needs the remote to be read before anything
     /// else may publish.
     pub fn needs_reconciliation(&self) -> bool {
-        matches!(
-            self.state,
-            PublicationState::Pending {} | PublicationState::Unknown { .. }
-        )
+        matches!(self.state, PublicationState::Pending {} | PublicationState::Unknown { .. })
     }
 }
 
@@ -210,9 +207,7 @@ pub fn classify_outcome(
     // These two prove this push left the branch alone, whatever it holds now.
     match push {
         Err(PushFailure::NotSent(error)) => {
-            return PublicationState::Refused {
-                reason: format!("nothing was pushed: {error}"),
-            };
+            return PublicationState::Refused { reason: format!("nothing was pushed: {error}") };
         }
         Err(PushFailure::Rejected(error)) => {
             let moved = matches!(remote_after, Ok(after) if after.as_deref() != remote_before);
@@ -274,12 +269,10 @@ pub fn reconcile(
     commit_on_remote: Option<bool>,
 ) -> Option<PublicationState> {
     let head = remote_now.as_ref().ok()?;
-    let refused = || {
-        PublicationState::Refused {
+    let refused = || PublicationState::Refused {
         reason: "the remote branch does not contain the commit, so an earlier publication did not reach \
                  it. Nothing was pushed by that record, and it is safe to publish again."
             .to_string(),
-    }
     };
     match commit_on_remote {
         Some(true) => Some(PublicationState::Published {}),
@@ -304,20 +297,14 @@ pub enum Replay {
 /// Decide what an existing record means for a new request to publish
 /// `commit` from `branch` to `pr_url`. A published record answers the request
 /// only when it is for the same commit, branch and pull request.
-pub fn replay(
-    existing: Option<&PrPublication>,
-    commit: &str,
-    branch: &str,
-    pr_url: &str,
-) -> Replay {
+pub fn replay(existing: Option<&PrPublication>, commit: &str, branch: &str, pr_url: &str) -> Replay {
     match existing {
         None => Replay::Start,
         Some(record) if record.needs_reconciliation() => Replay::MustReconcile,
-        Some(record)
-            if record.state == PublicationState::Published {}
-                && record.commit == commit
-                && record.branch == branch
-                && record.pr_url == pr_url =>
+        Some(record) if record.state == PublicationState::Published {}
+            && record.commit == commit
+            && record.branch == branch
+            && record.pr_url == pr_url =>
         {
             Replay::AlreadyPublished
         }
@@ -446,9 +433,7 @@ mod tests {
     fn a_closed_or_merged_pull_request_is_refused() {
         let mut observed = ready();
         observed.pull_request.open = false;
-        assert!(start_refusal(NEW, BRANCH, OLD, &observed)
-            .unwrap()
-            .contains("closed or merged"));
+        assert!(start_refusal(NEW, BRANCH, OLD, &observed).unwrap().contains("closed or merged"));
     }
 
     #[test]
@@ -466,9 +451,7 @@ mod tests {
     fn a_branch_that_moved_since_the_person_chose_the_commit_is_refused() {
         let mut moved = ready();
         moved.local_tip = Some(OLD.to_string());
-        assert!(start_refusal(NEW, BRANCH, OLD, &moved)
-            .unwrap()
-            .contains("no longer at the commit"));
+        assert!(start_refusal(NEW, BRANCH, OLD, &moved).unwrap().contains("no longer at the commit"));
 
         let mut missing = ready();
         missing.local_tip = None;
@@ -479,9 +462,7 @@ mod tests {
     fn a_missing_remote_branch_is_refused() {
         let mut gone = ready();
         gone.remote_head = None;
-        assert!(start_refusal(NEW, BRANCH, OLD, &gone)
-            .unwrap()
-            .contains("missing on the remote"));
+        assert!(start_refusal(NEW, BRANCH, OLD, &gone).unwrap().contains("missing on the remote"));
     }
 
     #[test]
@@ -505,18 +486,13 @@ mod tests {
     fn a_landed_push_is_published_even_when_the_push_reported_an_error() {
         let after = Ok(Some(NEW.to_string()));
         let push = Err(PushFailure::Unconfirmed("connection reset".to_string()));
-        assert_eq!(
-            classify_outcome(NEW, Some(OLD), &after, &push),
-            PublicationState::Published {}
-        );
+        assert_eq!(classify_outcome(NEW, Some(OLD), &after, &push), PublicationState::Published {});
     }
 
     #[test]
     fn a_push_the_remote_refused_with_no_change_is_refused() {
         let after = Ok(Some(OLD.to_string()));
-        let push = Err(PushFailure::Rejected(
-            "rejected (non-fast-forward)".to_string(),
-        ));
+        let push = Err(PushFailure::Rejected("rejected (non-fast-forward)".to_string()));
         assert!(matches!(
             classify_outcome(NEW, Some(OLD), &after, &push),
             PublicationState::Refused { .. }
@@ -559,12 +535,7 @@ mod tests {
     fn an_unreadable_remote_after_the_push_is_unknown_never_refused() {
         let after = Err("network down".to_string());
         assert!(matches!(
-            classify_outcome(
-                NEW,
-                Some(OLD),
-                &after,
-                &Err(PushFailure::Unconfirmed("timeout".to_string()))
-            ),
+            classify_outcome(NEW, Some(OLD), &after, &Err(PushFailure::Unconfirmed("timeout".to_string()))),
             PublicationState::Unknown { .. }
         ));
     }
@@ -599,46 +570,26 @@ mod tests {
         ));
         assert_eq!(reconcile(&pending, &Ok(Some("3".repeat(40))), None), None);
         // An unreadable remote settles nothing, whatever the ancestry says.
-        assert_eq!(
-            reconcile(&pending, &Err("offline".to_string()), Some(true)),
-            None
-        );
+        assert_eq!(reconcile(&pending, &Err("offline".to_string()), Some(true)), None);
     }
 
     #[test]
     fn a_pending_or_unknown_record_forces_reconciliation_before_a_new_request() {
-        assert_eq!(
-            replay(Some(&record(PublicationState::Pending {})), NEW, BRANCH, PR),
-            Replay::MustReconcile
-        );
+        assert_eq!(replay(Some(&record(PublicationState::Pending {})), NEW, BRANCH, PR), Replay::MustReconcile);
         let unknown = record(PublicationState::Unknown { reason: "x".into() });
-        assert_eq!(
-            replay(Some(&unknown), NEW, BRANCH, PR),
-            Replay::MustReconcile
-        );
+        assert_eq!(replay(Some(&unknown), NEW, BRANCH, PR), Replay::MustReconcile);
     }
 
     #[test]
     fn a_duplicate_request_for_a_published_commit_is_answered_without_a_push() {
         let published = record(PublicationState::Published {});
-        assert_eq!(
-            replay(Some(&published), NEW, BRANCH, PR),
-            Replay::AlreadyPublished
-        );
+        assert_eq!(replay(Some(&published), NEW, BRANCH, PR), Replay::AlreadyPublished);
         // A different commit is a new request.
         assert_eq!(replay(Some(&published), OLD, BRANCH, PR), Replay::Start);
         // The same commit and pull request from another branch is a new request.
+        assert_eq!(replay(Some(&published), NEW, "other-branch", PR), Replay::Start);
         assert_eq!(
-            replay(Some(&published), NEW, "other-branch", PR),
-            Replay::Start
-        );
-        assert_eq!(
-            replay(
-                Some(&published),
-                NEW,
-                BRANCH,
-                "https://github.com/BarraDev/slashit/pull/10"
-            ),
+            replay(Some(&published), NEW, BRANCH, "https://github.com/BarraDev/slashit/pull/10"),
             Replay::Start
         );
     }
@@ -676,8 +627,7 @@ mod tests {
             crate::domain::task::TaskStatus::PrCreated,
             0,
         );
-        task.human_review
-            .approve(tip.map(str::to_string), Utc::now());
+        task.human_review.approve(tip.map(str::to_string), Utc::now());
         task
     }
 
@@ -718,8 +668,7 @@ mod tests {
         // first approval stays in history and does not matter.
         let mut task = task_approved_at(Some(APPROVED));
         task.human_review.record_arrival();
-        task.human_review
-            .approve(Some(CORRECTION.to_string()), Utc::now());
+        task.human_review.approve(Some(CORRECTION.to_string()), Utc::now());
         task.pr_publication = Some(published(CORRECTION));
         assert_eq!(
             merged_delivery(&task, Some(CORRECTION), Some(SQUASH)),
@@ -738,10 +687,7 @@ mod tests {
             (Some(APPROVED), Some("c5c5")),
         ] {
             assert!(
-                matches!(
-                    merged_delivery(&task, head, commit),
-                    MergedDelivery::Unavailable { .. }
-                ),
+                matches!(merged_delivery(&task, head, commit), MergedDelivery::Unavailable { .. }),
                 "head {head:?}, merge commit {commit:?}"
             );
         }
@@ -785,10 +731,7 @@ mod tests {
     fn a_stale_approval_merged_at_a_later_head_is_held_naming_both_commits() {
         let task = task_approved_at(Some(APPROVED));
         let message = held_message(merged_delivery(&task, Some(CORRECTION), Some(SQUASH)));
-        assert!(
-            message.contains(APPROVED) && message.contains(CORRECTION),
-            "{message}"
-        );
+        assert!(message.contains(APPROVED) && message.contains(CORRECTION), "{message}");
     }
 
     #[test]
@@ -796,13 +739,9 @@ mod tests {
         // B approved in a new arrival, but the pull request still holds A.
         let mut task = task_approved_at(Some(APPROVED));
         task.human_review.record_arrival();
-        task.human_review
-            .approve(Some(CORRECTION.to_string()), Utc::now());
+        task.human_review.approve(Some(CORRECTION.to_string()), Utc::now());
         let message = held_message(merged_delivery(&task, Some(APPROVED), Some(SQUASH)));
-        assert!(
-            message.contains(CORRECTION) && message.contains(APPROVED),
-            "{message}"
-        );
+        assert!(message.contains(CORRECTION) && message.contains(APPROVED), "{message}");
     }
 
     #[test]

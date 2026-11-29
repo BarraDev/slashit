@@ -371,6 +371,12 @@ states the product decisions both documents share.
   only corrected ones: a pull request merged at a head nobody approved in
   SlashIt is held, not completed. The check is the same for squash, rebase and
   merge commits, and never inspects the merge commit's ancestry or tree.
+  Two proofs are kept apart. Git ancestry decides only whether a Task Checkout
+  may be admitted on a dependency's commit (see
+  [task-checkouts-and-stacks.md](task-checkouts-and-stacks.md)). Verified
+  approval evidence, as described here, decides whether a merge completes a
+  Task. Ancestry never completes a Task, and a Held delivery establishes neither
+  approval coverage nor successful completion.
   Outcomes:
   - **Delivered:** the Task completes as before, with its checkout cleaned up.
     Every approval stays in the history.
