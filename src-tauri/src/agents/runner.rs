@@ -4846,7 +4846,17 @@ mod windows_tree_diagnostics {
         String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
     }
 
+    /// Positive control for `pid_alive`: if `tasklist` output is not parsed,
+    /// every "gone" result below would be vacuous.
+    fn assert_tasklist_sees_self() {
+        assert!(
+            pid_alive(std::process::id()),
+            "tasklist did not report this test process; pid_alive results are invalid"
+        );
+    }
+
     async fn wait_until_gone(pid: u32, what: &str) {
+        assert_tasklist_sees_self();
         let deadline = Instant::now() + WAIT;
         while pid_alive(pid) {
             assert!(
@@ -4954,8 +4964,11 @@ mod windows_tree_diagnostics {
         let pid = child.id();
         child.kill().expect("kill fixture child");
         child.wait().expect("reap fixture child");
+        assert_tasklist_sees_self();
         // Reaped above, so the pid should be free. Checked again right before
         // use, because a reissued pid would make this result inconclusive.
+        // Residual race: a pid reissued between this check and taskkill would
+        // be targeted. Accepted for an isolated CI runner; not removed here.
         assert!(
             !pid_alive(pid),
             "pid {pid} is running again; the result would be inconclusive"

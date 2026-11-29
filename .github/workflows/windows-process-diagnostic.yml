@@ -1,6 +1,6 @@
-# Read-only diagnostic for process termination on Windows. Runs only on a manual
-# dispatch. It does not publish, does not write to the repository, and keeps only
-# the logs it produced.
+# Diagnostic for process termination on Windows. Runs on a push to its own branch
+# or on a manual dispatch. It does not publish, does not write to the repository,
+# and keeps only the logs it produced.
 name: Windows process diagnostic
 
 on:
