@@ -28331,6 +28331,8 @@ VERDICT: APPROVED"
                 .collect()
         }
 
+        // `FakeProgram` exists only on Unix, so this test is Unix-only too.
+        #[cfg(unix)]
         #[tokio::test]
         async fn a_stop_during_the_provider_start_ends_the_start_and_is_the_last_status() {
             let recording = Arc::new(RecordingEventSink::new());
