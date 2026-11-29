@@ -1519,13 +1519,19 @@ impl Drop for PrHelperLease {
         // through it. The critical section is one hashmap removal with no
         // `.await` inside it, so a blocking lock here never stalls the
         // runtime.
-        self.handles.lock().unwrap().remove(&self.task_id);
+        // The `Stopped` announcement is made while the entry is still held
+        // under the same lock: a new owner registers under that lock and
+        // announces `Running` only afterwards, so its `Running` cannot be
+        // overtaken by this `Stopped`.
+        let mut handles = self.handles.lock().unwrap();
+        handles.remove(&self.task_id);
         if self.kind == PrOwnerKind::Helper {
             self.events.agent_event(AgentEvent::RunState {
                 task_id: self.task_id.to_string(),
                 status: AgentStatus::Stopped,
             });
         }
+        drop(handles);
         if let Some(done_tx) = self.done_tx.take() {
             let _ = done_tx.send(true);
         }
