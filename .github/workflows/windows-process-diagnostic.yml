@@ -4,6 +4,11 @@
 name: Windows process diagnostic
 
 on:
+  # Branch-scoped: the only push that runs this workflow is to the diagnostic
+  # branch. `workflow_dispatch` is inert until the file exists on the default
+  # branch, which is intentionally not changed here.
+  push:
+    branches: [diag/windows-process-tree-fixture]
   workflow_dispatch:
 
 permissions:
@@ -43,6 +48,10 @@ jobs:
           $messages = cargo test -p slashit-ui --lib --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed with $LASTEXITCODE" }
           $messages | Set-Content -Path diagnostic-logs/build.json
+          # `cargo test` does not build this [[bin]]: no test target uses it and
+          # `test = false`. Build it explicitly with the same feature set.
+          cargo build -p slashit-ui --features acp-fixture --bin process_tree_fixture
+          if ($LASTEXITCODE -ne 0) { throw "cargo build of process_tree_fixture failed with $LASTEXITCODE" }
           $exe = $messages |
             ForEach-Object { $_ | ConvertFrom-Json -ErrorAction SilentlyContinue } |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.target.name -eq 'slashit_ui_lib' -and $_.executable } |
@@ -50,8 +59,7 @@ jobs:
             Select-Object -Last 1
           if (-not $exe) { throw "the library test executable was not reported by cargo" }
 
-          # The fixture is a [[bin]] built for the dev-dependency feature set,
-          # beside target/debug, where the tests look for it.
+          # The fixture is built above into target/debug, where fixture_path() looks.
           $fixture = Join-Path (Split-Path (Split-Path $exe -Parent) -Parent) 'process_tree_fixture.exe'
           if (-not (Test-Path $fixture)) { throw "the fixture binary is missing at $fixture" }
 
