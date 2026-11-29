@@ -262,6 +262,7 @@ async fn observe_pull_request(
     if let Some(fixed) = test_seam::fixed() {
         // The hook is synchronous, so its effects are in place before this returns.
         test_seam::run_hook();
+        test_seam::park().await;
         return Ok(fixed);
     }
     let (open, head_branch) = pull_request_state(working_dir, pr_url).await?;
@@ -308,6 +309,40 @@ mod test_seam {
         });
         if let Some(hook) = due {
             hook();
+        }
+    }
+
+    type Park = (u32, tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+    thread_local! {
+        /// An armed park: observations to let through, then the signal that the
+        /// request is parked and the gate it waits on.
+        static PARK: RefCell<Option<Park>> = const { RefCell::new(None) };
+    }
+
+    /// Park the request at the observation after `skip` earlier ones. Returns a
+    /// receiver that fires once the request is parked, and the sender that lets it go on.
+    pub(super) fn park_after(skip: u32) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        PARK.with(|p| *p.borrow_mut() = Some((skip, reached_tx, release_rx)));
+        (reached_rx, release_tx)
+    }
+
+    /// Wait at an armed park until the test releases it. The slot is taken before
+    /// the await, so no borrow is held across it.
+    pub(super) async fn park() {
+        let due = PARK.with(|p| {
+            let mut slot = p.borrow_mut();
+            let (remaining, _, _) = slot.as_mut()?;
+            if *remaining > 0 {
+                *remaining -= 1;
+                return None;
+            }
+            slot.take()
+        });
+        if let Some((_, reached, release)) = due {
+            let _ = reached.send(());
+            let _ = release.await;
         }
     }
 }
@@ -814,19 +849,54 @@ mod orchestration {
     use super::{
         inspect, record_approved_publication, remote_head_of, test_seam, write_publication_settling, DeliveredFix,
     };
+    use crate::commands::gui_admission::GuiMutation;
+    use crate::commands::task::{link_pr, remove_external_ref};
     use crate::domain::publication::{PrPublication, PublicationState};
     use crate::domain::task::{
-        FixEffect, HumanReviewRecord, PrReviewDecision, PrReviewItem, PrReviewPlan, ReviewFixResidue,
+        ExternalRef, FixEffect, HumanReviewRecord, PrReviewDecision, PrReviewItem, PrReviewPlan, ReviewFixResidue,
     };
     use crate::domain::{AgentConfig, AgentType, Project, ProjectScope, Repository, Task, TaskStatus};
     use crate::test_helpers::create_test_task_full;
     use crate::worktree::delivery;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
+    use tauri::Manager;
+    use tokio::time::timeout;
     use uuid::Uuid;
 
     const PR: &str = "https://github.com/BarraDev/slashit/pull/9";
     const BRANCH: &str = "task-branch";
+    /// Bounds every wait in the owner and parked-request tests.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn pr_reference() -> ExternalRef {
+        ExternalRef::GithubPr {
+            url: PR.to_string(),
+            number: 9,
+            repo: "BarraDev/slashit".to_string(),
+            state: Some("OPEN".to_string()),
+            merge_commit: None,
+        }
+    }
+
+    /// Give the fixture Task its pull request reference, in memory and on the board.
+    async fn reference_the_pull_request(fx: &Fx) {
+        let mut tasks = fx.state.task.tasks.write().await;
+        tasks.get_mut(&fx.task_id).unwrap().external_refs = vec![pr_reference()];
+        let board: Vec<Task> = tasks.values().cloned().collect();
+        fx.state.storage.save_project_tasks(fx.project_id, &board).unwrap();
+    }
+
+    type PrLink = (Vec<ExternalRef>, Option<String>, Option<PrPublication>);
+
+    /// The Task's link fields as memory holds them, and as the board file holds them.
+    async fn pr_link(state: &crate::AppState, project_id: Uuid, task_id: Uuid) -> (PrLink, PrLink) {
+        let memory = state.task.tasks.read().await[&task_id].clone();
+        let disk = state.storage.load_project_tasks(project_id).unwrap().into_iter().find(|t| t.id == task_id).unwrap();
+        let pick = |t: Task| (t.external_refs, t.pr_url, t.pr_publication);
+        (pick(memory), pick(disk))
+    }
 
     /// A request confirmed against the remote head as it is now, as by a person
     /// who has just inspected it. When the remote cannot be read, a head that
@@ -1905,6 +1975,99 @@ mod orchestration {
         assert_eq!(fx.record().await, Some(record), "the stored record is the refusal");
         let moved = mover.lock().unwrap().take().expect("the move ran during the re-read");
         moved.await.expect("the move finishes").expect("the move ends the owner");
+    }
+
+    /// The pull request link is owned by a publication from the moment it registers
+    /// its owner under the lifecycle lease. While it is held, removing the pull
+    /// request reference and linking another are refused, naming the flow, and the
+    /// durable Task is unchanged. Once the owner ends, removal succeeds.
+    #[tokio::test]
+    async fn a_pr_reference_change_is_refused_while_a_publication_owns_the_task_and_allowed_after() {
+        let fx = fixture().await;
+        let executor = crate::test_helpers::attach_test_executor(&fx.state);
+        reference_the_pull_request(&fx).await;
+        let (project_id, task_id) = (fx.project_id, fx.task_id);
+        let before = pr_link(&fx.state, project_id, task_id).await;
+        let app = tauri::test::mock_app();
+        app.manage(fx.state);
+
+        let lease = crate::commands::project::lease_active_task(&app.state::<crate::AppState>(), task_id)
+            .await
+            .expect("the lifecycle lease");
+        let owner = executor.begin_pr_side_effect_under_lease(task_id).await.expect("the publication registers its owner");
+        drop(lease);
+
+        let removal = remove_external_ref(GuiMutation::untracked(), app.state(), task_id.to_string(), 0, pr_reference())
+            .await
+            .expect_err("removal refused while the publication owns the Task");
+        assert!(removal.starts_with("A pull request publication or creation is running"), "{removal}");
+        assert!(removal.contains("Nothing was changed"), "{removal}");
+        let relink = link_pr(GuiMutation::untracked(), app.state(), task_id.to_string(), "https://github.com/BarraDev/slashit/pull/10".into())
+            .await
+            .expect_err("link refused while the publication owns the Task");
+        assert!(relink.starts_with("A pull request publication or creation is running"), "{relink}");
+        assert_eq!(pr_link(&app.state::<crate::AppState>(), project_id, task_id).await, before);
+
+        drop(owner);
+        let removed = remove_external_ref(GuiMutation::untracked(), app.state(), task_id.to_string(), 0, pr_reference())
+            .await
+            .expect("removal allowed once the publication has ended")
+            .expect("the Task");
+        assert!(removed.external_refs.is_empty());
+        let (memory, disk) = pr_link(&app.state::<crate::AppState>(), project_id, task_id).await;
+        assert!(memory.0.is_empty() && disk.0.is_empty(), "the removal is durable");
+    }
+
+    /// Adverse ordering: a removal attempted while a publication is parked between
+    /// its link check and its settlement (after its pending record is durable and
+    /// GitHub is read again, before the push) must not commit. The removal is
+    /// refused with the Task unchanged, and the publication then settles against
+    /// the link it was checked against.
+    #[tokio::test]
+    async fn a_pr_reference_removal_while_a_publication_is_parked_before_settlement_does_not_commit() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        // The publication registers its owner with the executor, which must be attached.
+        let _executor = crate::test_helpers::attach_test_executor(&fx.state);
+        reference_the_pull_request(&fx).await;
+        test_seam::fix_observation(true, BRANCH, true);
+        let (project_id, task_id) = (fx.project_id, fx.task_id);
+        let checkout_remote = fx.remote.clone();
+        let app = tauri::test::mock_app();
+        app.manage(fx.state);
+        let state = app.state::<crate::AppState>();
+
+        // Skip the first observation, so the park is at the re-read after the pending write.
+        let (reached, release) = test_seam::park_after(1);
+        let publishing = publish(&state, task_id, BRANCH, &c1, PR);
+        let attempt = async {
+            timeout(WAIT, reached).await.expect("the publication reached its park").expect("the park signal");
+            let parked = pr_link(&state, project_id, task_id).await;
+            assert!(matches!(parked.0 .2.as_ref().map(|r| &r.state), Some(PublicationState::Pending {})), "{:?}", parked.0 .2);
+            let refused = timeout(WAIT, remove_external_ref(GuiMutation::untracked(), app.state(), task_id.to_string(), 0, pr_reference()))
+                .await
+                .expect("the removal returned while the publication is parked")
+                .expect_err("removal refused while the publication is parked");
+            assert!(refused.starts_with("A pull request publication or creation is running"), "{refused}");
+            assert_eq!(pr_link(&state, project_id, task_id).await, parked, "the parked Task is unchanged");
+            let _ = release.send(());
+            parked
+        };
+        let (record, parked) = timeout(WAIT, async { tokio::join!(publishing, attempt) })
+            .await
+            .expect("the publication finishes once released");
+
+        let record = record.expect("the publication settles");
+        assert_eq!(record.state, PublicationState::Published {});
+        assert_eq!(git(&checkout_remote, &["for-each-ref", "--format=%(objectname)", &format!("refs/heads/{BRANCH}")]), c1);
+        assert!(parked.0 .0.len() == 1, "the parked link still named the pull request");
+
+        let removed = timeout(WAIT, remove_external_ref(GuiMutation::untracked(), app.state(), task_id.to_string(), 0, pr_reference()))
+            .await
+            .expect("the removal returned")
+            .expect("removal allowed after the publication settled")
+            .expect("the Task");
+        assert!(removed.external_refs.is_empty());
     }
 
     /// A settled write that replaced the board but was not confirmed on disk is
