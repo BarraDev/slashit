@@ -1203,6 +1203,23 @@ struct RunningTask {
     execution_id: Option<Uuid>,
 }
 
+/// Remove `task_id`'s Worker entry only if it still belongs to `execution_id`.
+/// A future removes itself through this, so a stale completion cannot remove a
+/// newer owner that was admitted for the same Task.
+async fn remove_running_if_execution(
+    handles: &RwLock<HashMap<Uuid, RunningTask>>,
+    task_id: Uuid,
+    execution_id: Uuid,
+) {
+    let mut handles = handles.write().await;
+    if handles
+        .get(&task_id)
+        .is_some_and(|owner| owner.execution_id == Some(execution_id))
+    {
+        handles.remove(&task_id);
+    }
+}
+
 /// A run whose process-tree termination was not confirmed. The runner is kept
 /// here, not dropped, so the tree stays owned until a retry confirms it ended.
 /// Keyed by Task: while an entry exists, no successor run starts for that Task,
@@ -2923,19 +2940,16 @@ impl TaskExecutor {
     }
 
     pub async fn is_task_running(&self, task_id: Uuid) -> bool {
-        let running = self
-            .running_handles
-            .read()
-            .await
-            .get(&task_id)
-            .is_some_and(|r| !r.handle.is_finished());
+        // A finished handle still counts: its entry is removed by the future's
+        // own cleanup, which a panic skips. Treating it as gone let a new owner
+        // replace it and drop a process tree nothing had confirmed ended.
+        let running = self.running_handles.read().await.contains_key(&task_id);
         running
             || self
                 .reviewing_handles
                 .read()
                 .await
-                .get(&task_id)
-                .is_some_and(|r| !r.handle.is_finished())
+                .contains_key(&task_id)
             // A PR helper -- read-only or edit-capable alike -- reads (and an
             // edit-capable one writes) the same checkout an execution or
             // review does, so the same "would deleting/reattaching this
@@ -6347,6 +6361,12 @@ impl TaskExecutor {
         // lock, but only to remove itself once it is finished, so it waits
         // here rather than deadlocking.
         let mut handles = self.running_handles.write().await;
+        // Release-mode guard, before the spawn: an existing entry means another
+        // owner for this Task, and inserting over it would drop that owner.
+        // Admission under the lease makes this unreachable.
+        if handles.contains_key(&task_id) {
+            return Err(format!("task {task_id} already has an agent working on it"));
+        }
 
         let handle = tokio::spawn(async move {
             // Held for the whole life of this future, not just the
@@ -6458,7 +6478,7 @@ impl TaskExecutor {
                     // This early return skips the removal after `runner.wait()`
                     // below, so it must remove itself here or this slot never
                     // frees up.
-                    running_handles.write().await.remove(&task_id);
+                    remove_running_if_execution(&running_handles, task_id, execution_id).await;
                     if let Some(exec) = executions.write().await.get_mut(&execution_id) {
                         exec.status = AgentStatus::Failed(msg.clone());
                         exec.stopped_at = Some(chrono::Utc::now());
@@ -6725,7 +6745,7 @@ impl TaskExecutor {
                 Self::set_task_error_static(&tasks, &storage, &events, task_id, &message, Some(ended)).await;
                 ending = Some(AgentEvent::Error { task_id: task_id.to_string(), message });
             }
-            running_handles.write().await.remove(&task_id);
+            remove_running_if_execution(&running_handles, task_id, execution_id).await;
 
             if let Some(exec) = executions.write().await.get_mut(&execution_id) {
                 // A run that ended in failure is recorded as one, as a run
@@ -7922,6 +7942,14 @@ impl TaskExecutor {
         };
         // An unresolved tree from an earlier run or review still owns the checkout.
         if self.retained_owners.lock().unwrap().contains_key(&task_id) {
+            return;
+        }
+        // A Worker that owns the Task (live, or finished but not yet removed)
+        // owns its checkout too. Admission runs under the lease, which every
+        // Worker insert also holds, so this check cannot miss a Worker.
+        if self.running_handles.read().await.contains_key(&task_id)
+            || self.reviewing_handles.read().await.contains_key(&task_id)
+        {
             return;
         }
 
@@ -21738,6 +21766,76 @@ VERDICT: APPROVED"
                 tasks.get(&task_id).unwrap().status,
                 TaskStatus::AiReview,
                 "declining is free: the task is untouched and the next pass retries it"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_finished_worker_entry_still_counts_as_running() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let handle = tokio::spawn(async {});
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask { handle, cancel, execution_id: Some(Uuid::new_v4()) },
+            );
+
+            assert!(
+                executor.is_task_running(task_id).await,
+                "a finished entry with no removal yet still owns the Task"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stale_worker_completion_cannot_remove_a_newer_owner() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let newer = Uuid::new_v4();
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask {
+                    handle: tokio::spawn(std::future::pending::<()>()),
+                    cancel,
+                    execution_id: Some(newer),
+                },
+            );
+
+            remove_running_if_execution(&executor.running_handles, task_id, Uuid::new_v4()).await;
+            assert!(
+                executor.running_handles.read().await.contains_key(&task_id),
+                "an old execution's completion must not remove the newer owner"
+            );
+
+            remove_running_if_execution(&executor.running_handles, task_id, newer).await;
+            assert!(
+                !executor.running_handles.read().await.contains_key(&task_id),
+                "the owning execution removes its own entry"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_live_worker_refuses_a_review_before_anything_is_spawned() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task = reviewing_task(Uuid::new_v4(), repo.path().to_str().unwrap(), &base_commit);
+            let task_id = task.id;
+            executor.tasks.write().await.insert(task_id, task);
+            executor.hold_running_for_test(task_id).await;
+
+            executor.spawn_review(task_id).await;
+
+            assert!(
+                executor.reviewing_handles.read().await.is_empty(),
+                "no review may start while a Worker owns the Task"
+            );
+            assert_eq!(
+                executor.tasks.read().await.get(&task_id).unwrap().status,
+                TaskStatus::AiReview,
+                "declining is free: the task is untouched"
             );
         }
 
