@@ -7565,6 +7565,16 @@ impl TaskExecutor {
         self.pr_helper_handles.lock().unwrap().contains_key(&task_id)
     }
 
+    /// Names the pull request flow that owns `task_id`, for a refusal that
+    /// must say what it waits for. A side-effect owner covers publication and
+    /// pull request creation, both of which depend on the Task's link.
+    pub fn pr_flow_holder(&self, task_id: Uuid) -> Option<&'static str> {
+        self.pr_helper_handles.lock().unwrap().get(&task_id).map(|owner| match owner.kind {
+            PrOwnerKind::Helper => "A pull request helper run",
+            PrOwnerKind::SideEffect => "A pull request publication or creation",
+        })
+    }
+
     /// Insert a PR owner into `pr_helper_handles` and hand back the lease
     /// that retires it. Only called with the task's lifecycle lease held and
     /// the map known to have no entry for the task.
