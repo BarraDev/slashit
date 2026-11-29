@@ -28419,6 +28419,70 @@ VERDICT: APPROVED"
             let states = announced_states(&recording, task_id);
             assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
         }
+
+        /// A stop during a start whose lease record fails after the spawn. The
+        /// record failure signals the provider's group itself; the start then
+        /// fails. The stop is answered as ended, and the spawn mark is kept, so
+        /// the Task stays unproven-absent. Signal, termination and retained
+        /// evidence are each checked separately.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_stop_after_a_failed_lease_record_keeps_the_spawn_mark_and_ends_the_group() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let scratch = tempfile::tempdir().unwrap();
+            let leader_file = scratch.path().join("leader.pid");
+            let child_file = scratch.path().join("child.pid");
+            let ready = scratch.path().join("ready");
+            // Both pids are written before the ready file, so the injected record
+            // failure happens only once the descendant is live.
+            let script = format!(
+                "sleep 60 & echo $! > '{}'; echo $$ > '{}'; touch '{}'; wait",
+                child_file.display(),
+                leader_file.display(),
+                ready.display()
+            );
+            let _agent = crate::test_helpers::FakeProgram::install("claude", &script).await;
+            let task_id = startable_task(&executor, &temps).await;
+
+            crate::agents::provider_lease::test_record_failure::arm(&ready);
+            let hold = hold_provider_start(task_id);
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            // The hold follows the start, so reaching it means the start has failed.
+            tokio::time::timeout(WAIT, hold.reached.notified())
+                .await
+                .expect("the failed start reached its hold");
+            let leader = recorded_pid(&leader_file).await;
+            let child = recorded_pid(&child_file).await;
+
+            // Signal and termination: the group is ended, not merely signalled.
+            tokio::time::timeout(WAIT, async {
+                while process_is_running(leader) || process_is_running(child) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the leader and the child were ended after the record failure");
+
+            // Reported outcome of the stop.
+            tokio::time::timeout(WAIT, executor.stop_task(task_id))
+                .await
+                .expect("the stop completes within its bound")
+                .expect("the stop ends the run");
+            assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
+
+            // Retained evidence: the spawn mark was never replaced by a pid, so the
+            // Task is not proven absent and no new run may treat it as clear.
+            let verdict = crate::agents::provider_lease::prove_absent(&executor.provider_lease_path(task_id));
+            assert!(
+                matches!(&verdict, Err(reason) if reason.contains("may have started")),
+                "the spawn mark is kept as recoverable evidence: {verdict:?}"
+            );
+
+            let states = announced_states(&recording, task_id);
+            assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+
         /// The attempt bound is per attempt. A start that outlives it is kept by
         /// its owner, not dropped: the stop stays pending past the bound, the
         /// child stays live until the start ends, and both are reaped before the
