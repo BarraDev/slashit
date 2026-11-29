@@ -70,7 +70,7 @@ impl TreeOwner {
         #[cfg(windows)]
         let job = windows::Job::new()?;
 
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let owner = Self {
             #[cfg(unix)]
             leader: child.id(),
@@ -79,11 +79,11 @@ impl TreeOwner {
             #[cfg(windows)]
             leader_handle: child.raw_handle().map(|handle| handle as usize),
         };
-        #[cfg(windows)]
-        // The child is still suspended if this fails. Ending the job ends it,
-        // and so does closing the job if the owner is dropped instead.
+        // The leader is still suspended and may not be in the job. If assignment
+        // failed, the job cannot end it, so the leader itself is killed here.
         #[cfg(windows)]
         if let Err(e) = owner.take_ownership(&child) {
+            let _ = child.start_kill();
             owner.signal();
             return Err(e);
         }

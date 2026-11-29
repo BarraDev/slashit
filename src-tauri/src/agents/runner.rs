@@ -1138,6 +1138,10 @@ impl Drop for ClaudeRunner {
         if let Ok(mut pid) = self.leader_pid.lock() {
             *pid = None;
         }
+        // Windows: a live run's descendants are ended by its job, not left to
+        // the reader task's clone of the owner, which may outlive this runner.
+        #[cfg(windows)]
+        self.tree.signal();
         // Still unreaped while `id()` answers, so the group id is still the
         // one this runner spawned (see `wait`).
         #[cfg(unix)]
@@ -1781,13 +1785,12 @@ impl ClaudeRunner {
         if let Ok(mut pid) = self.leader_pid.lock() {
             *pid = None;
         }
-        let status = child.wait().await.map_err(|e| format!("Wait failed: {}", e))?;
-
-        // Windows: the leader's exit leaves its descendants in the job. They are
-        // ended here, as the group is on Unix, and an unconfirmed end is
-        // reported below rather than released.
+        // The exit is read before the Windows tree is ended, so the reported
+        // status is the leader's own. The tree is ended even if the wait failed.
+        let waited = child.wait().await;
         #[cfg(windows)]
         let tree_ended = self.tree.terminate_and_confirm().await;
+        let status = waited.map_err(|e| format!("Wait failed: {}", e))?;
 
         // Recorded before either of the two `Err` returns below so a caller
         // that only wants the raw exit outcome (not this method's own blend
