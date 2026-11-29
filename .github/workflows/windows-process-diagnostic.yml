@@ -1,0 +1,116 @@
+# Read-only diagnostic for process termination on Windows. Runs only on a manual
+# dispatch. It does not publish, does not write to the repository, and keeps only
+# the logs it produced.
+name: Windows process diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-process-diagnostic-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-process-tree:
+    name: Process-tree diagnostics (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Pinned by rust-toolchain.toml (channel 1.98.1). Naming the channel is
+      # required; a bare `rustup toolchain install` is rejected.
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.98.1 --profile minimal --no-self-update
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # The library test harness does not start on Windows without the Common
+      # Controls v6 manifest that tauri-build embeds only into binaries (see the
+      # same step in ci.yml). The manifest goes into the test executable only.
+      - name: Build slashit-ui lib tests and fixture (Windows)
+        id: build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force diagnostic-logs | Out-Null
+          $messages = cargo test -p slashit-ui --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --no-run failed with $LASTEXITCODE" }
+          $messages | Set-Content -Path diagnostic-logs/build.json
+          $exe = $messages |
+            ForEach-Object { $_ | ConvertFrom-Json -ErrorAction SilentlyContinue } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.target.name -eq 'slashit_ui_lib' -and $_.executable } |
+            ForEach-Object { $_.executable } |
+            Select-Object -Last 1
+          if (-not $exe) { throw "the library test executable was not reported by cargo" }
+
+          # The fixture is a [[bin]] built for the dev-dependency feature set,
+          # beside target/debug, where the tests look for it.
+          $fixture = Join-Path (Split-Path (Split-Path $exe -Parent) -Parent) 'process_tree_fixture.exe'
+          if (-not (Test-Path $fixture)) { throw "the fixture binary is missing at $fixture" }
+
+          $manifest = Join-Path $env:RUNNER_TEMP 'diagnostic-test.manifest'
+          $xml = @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <dependency>
+              <dependentAssembly>
+                <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+              </dependentAssembly>
+            </dependency>
+          </assembly>
+          '@
+          [IO.File]::WriteAllText($manifest, $xml)
+
+          $mt = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter mt.exe |
+            Where-Object { $_.FullName -match '\\x64\\mt\.exe$' } |
+            Sort-Object FullName |
+            Select-Object -Last 1
+          if (-not $mt) { throw "mt.exe was not found in the Windows SDK" }
+
+          & $mt.FullName -nologo -manifest $manifest "-outputresource:$exe;#1"
+          if ($LASTEXITCODE -ne 0) { throw "mt.exe could not embed the manifest" }
+
+          "exe=$exe" >> $env:GITHUB_OUTPUT
+
+      # One --exact filter per test: libtest takes a single filter per run, and
+      # --exact keeps each run to exactly one diagnostic. Runs one at a time,
+      # because the tests spawn and kill real process trees. Every test runs even
+      # if an earlier one fails; the step fails at the end if any did.
+      - name: Run process-tree diagnostics (Windows)
+        shell: pwsh
+        working-directory: src-tauri
+        env:
+          TEST_EXE: ${{ steps.build.outputs.exe }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'diagnostic-logs'
+          $tests = @(
+            'diag_running_leader_tree_is_killed',
+            'diag_exited_leader_descendants_survive',
+            'diag_ownership_when_termination_not_established',
+            'diag_taskkill_failure_status'
+          )
+          $failed = @()
+          foreach ($test in $tests) {
+            $log = Join-Path $root "$test.log"
+            & $env:TEST_EXE --exact "agents::runner::windows_tree_diagnostics::$test" --test-threads=1 --nocapture 2>&1 |
+              Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { $failed += $test }
+          }
+          if ($failed.Count -gt 0) { throw "diagnostics failed: $($failed -join ', ')" }
+
+      - name: Upload diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-process-diagnostic-logs
+          path: diagnostic-logs/
+          if-no-files-found: warn
+          retention-days: 7

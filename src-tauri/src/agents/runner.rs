@@ -1589,7 +1589,7 @@ impl ClaudeRunner {
                 #[cfg(unix)]
                 Self::kill_process_group(pid);
                 #[cfg(windows)]
-                Self::kill_process_tree(pid);
+                let _ = Self::kill_process_tree(pid);
                 #[cfg(not(any(unix, windows)))]
                 let _ = pid;
             }
@@ -1625,7 +1625,7 @@ impl ClaudeRunner {
                 #[cfg(unix)]
                 Self::kill_process_group(pid);
                 #[cfg(windows)]
-                Self::kill_process_tree(pid);
+                let _ = Self::kill_process_tree(pid);
                 #[cfg(not(any(unix, windows)))]
                 let _ = pid;
             }
@@ -1636,17 +1636,21 @@ impl ClaudeRunner {
     /// walks the tree, which Windows does not do for a plain kill. Best-effort,
     /// like [`Self::kill_process_group`]: a tree that has already gone is the
     /// outcome asked for. The call blocks for the duration of `taskkill`.
+    ///
+    /// Returns `taskkill`'s exit status, so a caller can tell a confirmed kill
+    /// from one that did not happen (a non-success status is not necessarily
+    /// the tree still running). Callers that do not act on it discard it.
     #[cfg(windows)]
-    fn kill_process_tree(pid: u32) {
+    fn kill_process_tree(pid: u32) -> std::io::Result<std::process::ExitStatus> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
+        std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .status()
     }
 
     /// Signal the whole group a spawned agent leads.
@@ -4702,5 +4706,264 @@ mod child_environment_tests {
             let (_, child_home) = child.iter().find(|(name, _)| name == "HOME").expect("HOME is kept");
             assert_eq!(child_home, home, "HOME is passed through, not replaced");
         }
+    }
+}
+
+/// Windows termination diagnostics. These record what `taskkill /T /F` does to
+/// the process trees the fixture builds, and what `kill()` does with the pid
+/// afterwards. Expectations are not guessed: only the status a tree-kill call
+/// reports when it runs, and the pids it leaves behind, are read back.
+#[cfg(all(test, windows))]
+mod windows_tree_diagnostics {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    /// Failure bound for every wait. Not synchronization: each wait polls.
+    const WAIT: Duration = Duration::from_secs(10);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn fixture_path() -> PathBuf {
+        let exe = std::env::current_exe().expect("test executable path");
+        let debug_dir = exe
+            .parent()
+            .and_then(Path::parent)
+            .expect("target/debug directory");
+        let path = debug_dir.join(format!(
+            "process_tree_fixture{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert!(
+            path.exists(),
+            "the fixture is missing at {}; it is a binary of this package",
+            path.display()
+        );
+        path
+    }
+
+    fn observe(name: &str, value: impl std::fmt::Debug) {
+        eprintln!("DIAG {name} observed={value:?}");
+    }
+
+    /// Ends every recorded pid with `taskkill /T /F` when dropped, so a failed
+    /// assertion does not leave fixture processes running.
+    #[derive(Default)]
+    struct Cleanup(Vec<u32>);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    /// The `runner_owning` analogue for a fixture child that is not owned by a runner.
+    fn spawn_plain(mode: &str, dir: &Path) -> std::process::Child {
+        std::process::Command::new(fixture_path())
+            .arg(mode)
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fixture")
+    }
+
+    /// A runner that owns a fixture leader, built field by field so the test
+    /// needs no Claude CLI. Only `child` and `leader_pid` matter to `kill()`.
+    fn runner_owning(child: Child) -> ClaudeRunner {
+        let leader_pid = child.id();
+        ClaudeRunner {
+            child: Arc::new(Mutex::new(child)),
+            event_tx: broadcast::channel(16).0,
+            first_subscriber: std::sync::Mutex::new(None),
+            session_id: Arc::new(Mutex::new(None)),
+            accumulated_output: Arc::new(RwLock::new(String::new())),
+            result_event: Arc::new(RwLock::new(None)),
+            result_is_error: Arc::new(AtomicBool::new(false)),
+            reader_handle: Mutex::new(None),
+            stderr_handle: Mutex::new(None),
+            raw_stdout: Arc::new(RwLock::new(String::new())),
+            raw_stderr: Arc::new(RwLock::new(String::new())),
+            exit_status: Arc::new(RwLock::new(None)),
+            prompt_writer: Mutex::new(None),
+            prompt_written: Arc::new(AtomicBool::new(false)),
+            prompt_failure: Arc::new(RwLock::new(None)),
+            leader_pid: Arc::new(std::sync::Mutex::new(leader_pid)),
+            mode_mismatch: Arc::new(RwLock::new(None)),
+            expect_auto: false,
+            auto_confirmed: Arc::new(AtomicBool::new(false)),
+            settings_file: std::sync::Mutex::new(None),
+            prompt_file: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn spawn_runner(mode: &str, dir: &Path) -> ClaudeRunner {
+        let child = tokio::process::Command::new(fixture_path())
+            .arg(mode)
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fixture");
+        runner_owning(child)
+    }
+
+    /// Reads a pid the fixture published, waiting at most [`WAIT`].
+    async fn read_pid(dir: &Path, name: &str) -> u32 {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+                return text.trim().parse().expect("a pid file holds a pid");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name} was not written within {WAIT:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Whether `pid` names a running process. Matches the quoted PID column of
+    /// `tasklist` CSV output, which does not depend on the display locale.
+    fn pid_alive(pid: u32) -> bool {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("run tasklist");
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    async fn wait_until_gone(pid: u32, what: &str) {
+        let deadline = Instant::now() + WAIT;
+        while pid_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "{what} (pid {pid}) still running after {WAIT:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// A runner whose leader has exited but is not reaped, with one descendant
+    /// still running. Waits for the leader to be gone before returning.
+    async fn exited_leader_with_descendant(
+        dir: &Path,
+        cleanup: &mut Cleanup,
+    ) -> (ClaudeRunner, u32, u32) {
+        let runner = spawn_runner("leader-exits", dir);
+        let leader = read_pid(dir, "leader.pid").await;
+        let child = read_pid(dir, "child.pid").await;
+        cleanup.0.extend([leader, child]);
+        wait_until_gone(leader, "exited leader").await;
+        (runner, leader, child)
+    }
+
+    /// Running leader with descendants: the tree-kill status is success and
+    /// every process in the tree is gone.
+    #[tokio::test]
+    async fn diag_running_leader_tree_is_killed() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut cleanup = Cleanup::default();
+        let mut leader = spawn_plain("leader-spawns-child", dir.path());
+        let leader_pid = read_pid(dir.path(), "leader.pid").await;
+        let child_pid = read_pid(dir.path(), "child.pid").await;
+        cleanup.0.extend([leader_pid, child_pid]);
+
+        let status = ClaudeRunner::kill_process_tree(leader_pid);
+        observe("running_leader.taskkill_status", &status);
+        let status = status.expect("taskkill could not be started");
+        assert!(
+            status.success(),
+            "taskkill on a running tree reported {status}"
+        );
+        wait_until_gone(leader_pid, "leader").await;
+        wait_until_gone(child_pid, "descendant").await;
+        let _ = leader.wait();
+    }
+
+    /// Exited leader with a surviving descendant: records the taskkill status
+    /// and whether the descendant is still alive afterwards. Nothing is guessed.
+    #[tokio::test]
+    async fn diag_exited_leader_descendants_survive() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut cleanup = Cleanup::default();
+        let (runner, leader_pid, child_pid) =
+            exited_leader_with_descendant(dir.path(), &mut cleanup).await;
+
+        let status = ClaudeRunner::kill_process_tree(leader_pid);
+        observe("exited_leader.taskkill_status", &status);
+        assert!(status.is_ok(), "taskkill could not be started: {status:?}");
+        observe(
+            "exited_leader.descendant_alive_after_taskkill",
+            pid_alive(child_pid),
+        );
+
+        let killed = runner.kill().await;
+        observe("exited_leader.runner_kill_result", &killed);
+        observe(
+            "exited_leader.descendant_alive_after_kill",
+            pid_alive(child_pid),
+        );
+    }
+
+    /// Ownership after a kill that may not have ended the tree: if a descendant
+    /// survives, `kill()` must not have cleared `leader_pid`.
+    #[tokio::test]
+    async fn diag_ownership_when_termination_not_established() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut cleanup = Cleanup::default();
+        let (runner, _leader_pid, child_pid) =
+            exited_leader_with_descendant(dir.path(), &mut cleanup).await;
+
+        let killed = runner.kill().await;
+        observe("ownership.runner_kill_result", &killed);
+        let descendant_alive = pid_alive(child_pid);
+        let retained = runner
+            .leader_pid
+            .lock()
+            .map(|pid| pid.is_some())
+            .unwrap_or(false);
+        observe("ownership.descendant_alive", descendant_alive);
+        observe("ownership.leader_pid_retained", retained);
+        assert!(
+            !descendant_alive || retained,
+            "termination of the tree (descendant pid {child_pid}) was not confirmed, \
+             but kill() cleared leader_pid"
+        );
+    }
+
+    /// A pid that names no process: taskkill must report a non-success status,
+    /// and that status must reach the caller.
+    #[tokio::test]
+    async fn diag_taskkill_failure_status() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut child = spawn_plain("child", dir.path());
+        let pid = child.id();
+        child.kill().expect("kill fixture child");
+        child.wait().expect("reap fixture child");
+        // Reaped above, so the pid should be free. Checked again right before
+        // use, because a reissued pid would make this result inconclusive.
+        assert!(
+            !pid_alive(pid),
+            "pid {pid} is running again; the result would be inconclusive"
+        );
+
+        let status = ClaudeRunner::kill_process_tree(pid);
+        observe("dead_pid.taskkill_status", &status);
+        let status = status.expect("taskkill could not be started");
+        assert!(!status.success(), "taskkill on a dead pid reported success");
     }
 }

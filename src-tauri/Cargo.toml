@@ -25,6 +25,14 @@ test = false
 doc = false
 required-features = ["acp-fixture"]
 
+# Process tree for the Windows termination diagnostic. Same feature gate as above.
+[[bin]]
+name = "process_tree_fixture"
+path = "tests/fixtures/process_tree_fixture.rs"
+test = false
+doc = false
+required-features = ["acp-fixture"]
+
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }
 
