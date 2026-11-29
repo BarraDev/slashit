@@ -1092,6 +1092,9 @@ pub struct ClaudeRunner {
     /// group only through this, under the lock, so it never signals a pid that
     /// has been reaped and may be reissued. See [`Self::stop_for_mode_mismatch`].
     leader_pid: Arc<std::sync::Mutex<Option<u32>>>,
+    /// The run's process-tree owner. On Windows it is the Job Object that holds
+    /// the leader and every descendant, and it outlives the leader's exit.
+    tree: TreeHandle,
     /// Why the run was stopped at its start: the CLI reported a permission
     /// mode other than the one the run asked for. Set by the stdout reader and
     /// reported by [`Self::wait`] in place of the exit outcome.
@@ -1109,6 +1112,18 @@ pub struct ClaudeRunner {
     /// `settings_file`.
     prompt_file: std::sync::Mutex<Option<AppendPromptFile>>,
 }
+
+/// The owner of a run's process tree. Windows owns it with a Job Object; on
+/// Unix the leader's process group does that job and is signalled as before.
+#[cfg(windows)]
+type TreeHandle = Arc<crate::process_tree::TreeOwner>;
+#[cfg(not(windows))]
+type TreeHandle = ();
+
+/// The stop reason when a run's process tree is not confirmed ended. The run
+/// stays owned by its [`TreeHandle`] until that owner is dropped.
+#[cfg(windows)]
+const TREE_UNCONFIRMED: &str = "The provider's process tree did not end within the bound. It is still owned and will be ended when the run's owner is dropped.";
 
 impl Drop for ClaudeRunner {
     /// The writer is a detached task holding the pipe's write end. It ends
@@ -1303,8 +1318,15 @@ impl ClaudeRunner {
             })?;
         }
 
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
+        // On Windows the leader starts suspended and is put in its Job Object
+        // before it runs, so no descendant can start outside the job.
+        #[cfg(windows)]
+        let spawned = crate::process_tree::TreeOwner::spawn(&mut cmd)
+            .map(|(child, owner)| (child, Arc::new(owner)));
+        #[cfg(not(windows))]
+        let spawned = cmd.spawn().map(|child| (child, ()));
+        let (mut child, tree) = match spawned {
+            Ok(spawned) => spawned,
             Err(e) => {
                 // No child exists, so the mark no longer describes a provider. If
                 // it cannot be cleared it stays, which blocks absence.
@@ -1380,6 +1402,7 @@ impl ClaudeRunner {
             prompt_written: prompt_written.clone(),
             prompt_failure: Arc::new(RwLock::new(None)),
             leader_pid: Arc::new(std::sync::Mutex::new(leader_pid)),
+            tree,
             mode_mismatch: Arc::new(RwLock::new(None)),
             expect_auto,
             auto_confirmed: Arc::new(AtomicBool::new(false)),
@@ -1583,14 +1606,12 @@ impl ClaudeRunner {
             let mut child = self.child.lock().await;
 
             // Before `child.kill()`, while the pid is still the leader's: the
-            // tree goes first, as on the mode-mismatch path. Windows has no
-            // process group, so `taskkill /T` walks the tree instead.
+            // tree goes first, as on the mode-mismatch path. On Windows the
+            // tree is the Job Object, checked below, not the leader's pid.
             if let Some(pid) = child.id() {
                 #[cfg(unix)]
                 Self::kill_process_group(pid);
-                #[cfg(windows)]
-                let _ = Self::kill_process_tree(pid);
-                #[cfg(not(any(unix, windows)))]
+                #[cfg(not(unix))]
                 let _ = pid;
             }
 
@@ -1607,6 +1628,14 @@ impl ClaudeRunner {
             writer.abort();
         }
 
+        // Windows: the leader's exit does not end its descendants, so the kill
+        // is only done once the job is confirmed empty.
+        #[cfg(windows)]
+        let killed = match killed {
+            Ok(()) if !self.tree.terminate_and_confirm().await => Err(TREE_UNCONFIRMED.to_string()),
+            other => other,
+        };
+
         killed
     }
 
@@ -1617,16 +1646,18 @@ impl ClaudeRunner {
     /// pid, and only while `leader_pid` still holds it. `wait()` clears that
     /// under the same lock before it reaps, so the pid is never signalled after
     /// it may have been reissued. The run then ends, and `wait()` reports
-    /// [`Self::mode_mismatch`]. On Windows the process tree is killed instead,
-    /// because there is no process group to signal.
-    fn stop_for_mode_mismatch(leader_pid: &std::sync::Mutex<Option<u32>>) {
+    /// [`Self::mode_mismatch`]. On Windows the run's Job Object is terminated
+    /// instead, which reaches descendants that a pid walk would miss.
+    fn stop_for_mode_mismatch(leader_pid: &std::sync::Mutex<Option<u32>>, tree: &TreeHandle) {
+        #[cfg(windows)]
+        tree.signal();
+        #[cfg(not(windows))]
+        let _ = tree;
         if let Ok(pid) = leader_pid.lock() {
             if let Some(pid) = *pid {
                 #[cfg(unix)]
                 Self::kill_process_group(pid);
-                #[cfg(windows)]
-                let _ = Self::kill_process_tree(pid);
-                #[cfg(not(any(unix, windows)))]
+                #[cfg(not(unix))]
                 let _ = pid;
             }
         }
@@ -1640,7 +1671,7 @@ impl ClaudeRunner {
     /// Returns `taskkill`'s exit status, so a caller can tell a confirmed kill
     /// from one that did not happen (a non-success status is not necessarily
     /// the tree still running). Callers that do not act on it discard it.
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     fn kill_process_tree(pid: u32) -> std::io::Result<std::process::ExitStatus> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1747,6 +1778,12 @@ impl ClaudeRunner {
         }
         let status = child.wait().await.map_err(|e| format!("Wait failed: {}", e))?;
 
+        // Windows: the leader's exit leaves its descendants in the job. They are
+        // ended here, as the group is on Unix, and an unconfirmed end is
+        // reported below rather than released.
+        #[cfg(windows)]
+        let tree_ended = self.tree.terminate_and_confirm().await;
+
         // Recorded before either of the two `Err` returns below so a caller
         // that only wants the raw exit outcome (not this method's own blend
         // of exit status and the `result` event) can always read it once this
@@ -1793,6 +1830,10 @@ impl ClaudeRunner {
         // because SlashIt stopped it, and the mode is the reason to report.
         if let Some(reason) = self.mode_mismatch.read().await.clone() {
             return Err(reason);
+        }
+        #[cfg(windows)]
+        if !tree_ended {
+            return Err(TREE_UNCONFIRMED.to_string());
         }
 
         if !status.success() {
@@ -1873,6 +1914,7 @@ impl ClaudeRunner {
         let result_is_error = self.result_is_error.clone();
         let raw_stdout = self.raw_stdout.clone();
         let leader_pid = self.leader_pid.clone();
+        let tree = self.tree.clone();
         let mode_mismatch = self.mode_mismatch.clone();
         let expect_auto = self.expect_auto;
         let auto_confirmed = self.auto_confirmed.clone();
@@ -1906,7 +1948,7 @@ impl ClaudeRunner {
                                 match auto_mode_mismatch(&json) {
                                     Some(reason) => {
                                         *mode_mismatch.write().await = Some(reason);
-                                        Self::stop_for_mode_mismatch(&leader_pid);
+                                        Self::stop_for_mode_mismatch(&leader_pid, &tree);
                                     }
                                     None => auto_confirmed.store(true, Ordering::SeqCst),
                                 }
@@ -4779,6 +4821,16 @@ mod windows_tree_diagnostics {
             .expect("spawn fixture")
     }
 
+    /// An owner for a runner built without a spawned tree: an empty job on
+    /// Windows, nothing on Unix.
+    #[cfg(windows)]
+    fn test_tree() -> TreeHandle {
+        Arc::new(crate::process_tree::TreeOwner::empty().expect("job object"))
+    }
+
+    #[cfg(not(windows))]
+    fn test_tree() -> TreeHandle {}
+
     /// A runner that owns a fixture leader, built field by field so the test
     /// needs no Claude CLI. Only `child` and `leader_pid` matter to `kill()`.
     fn runner_owning(child: Child) -> ClaudeRunner {
@@ -4800,6 +4852,7 @@ mod windows_tree_diagnostics {
             prompt_written: Arc::new(AtomicBool::new(false)),
             prompt_failure: Arc::new(RwLock::new(None)),
             leader_pid: Arc::new(std::sync::Mutex::new(leader_pid)),
+            tree: test_tree(),
             mode_mismatch: Arc::new(RwLock::new(None)),
             expect_auto: false,
             auto_confirmed: Arc::new(AtomicBool::new(false)),

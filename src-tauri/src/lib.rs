@@ -5,6 +5,8 @@ pub mod commands;
 pub mod test_helpers;
 mod acp;
 mod agents;
+#[cfg(windows)]
+mod process_tree;
 pub mod config;
 mod session;
 mod queue;

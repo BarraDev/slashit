@@ -84,6 +84,16 @@ clap = { version = "4", features = ["derive"] }
 # feature below.
 tauri-plugin-wdio-webdriver = { version = "1.4", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# Job Objects and suspended process creation for owning a Claude run's process
+# tree (see `process_tree::TreeOwner`). Already in the lock file through tokio.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
 [target.'cfg(unix)'.dependencies]
 # `waitid`'s `WNOWAIT` (see `agents::runner::ClaudeRunner::wait`) needs the raw
 # syscall constants and `siginfo_t` layout, which differ between Linux and
