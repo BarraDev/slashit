@@ -101,8 +101,8 @@ jobs:
           $root = Join-Path $env:GITHUB_WORKSPACE 'diagnostic-logs'
           $tests = @(
             'diag_running_leader_tree_is_killed',
-            'diag_exited_leader_descendants_survive',
-            'diag_ownership_when_termination_not_established',
+            'diag_exited_leader_descendants_are_ended',
+            'diag_kill_confirms_tree_before_releasing_ownership',
             'diag_taskkill_failure_status'
           )
           $failed = @()

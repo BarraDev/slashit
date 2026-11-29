@@ -4873,6 +4873,22 @@ mod windows_tree_diagnostics {
         runner_owning(child)
     }
 
+    /// A runner whose leader was spawned through the process-tree owner, so its
+    /// descendants are in the job that `kill()` and `wait()` end.
+    fn spawn_owned_runner(mode: &str, dir: &Path) -> ClaudeRunner {
+        let mut cmd = tokio::process::Command::new(fixture_path());
+        cmd.arg(mode)
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (child, owner) =
+            crate::process_tree::TreeOwner::spawn(&mut cmd).expect("spawn owned fixture");
+        let mut runner = runner_owning(child);
+        runner.tree = Arc::new(owner);
+        runner
+    }
+
     /// Reads a pid the fixture published, waiting at most [`WAIT`].
     async fn read_pid(dir: &Path, name: &str) -> u32 {
         let deadline = Instant::now() + WAIT;
@@ -4934,77 +4950,75 @@ mod windows_tree_diagnostics {
         (runner, leader, child)
     }
 
-    /// Running leader with descendants: the tree-kill status is success and
-    /// every process in the tree is gone.
+    /// Running leader with descendants, through the runner's kill path. Corrected
+    /// behavior: `kill()` succeeds and every process in the owned tree is gone.
     #[tokio::test]
     async fn diag_running_leader_tree_is_killed() {
         let dir = TempDir::new().expect("temp dir");
         let mut cleanup = Cleanup::default();
-        let mut leader = spawn_plain("leader-spawns-child", dir.path());
+        let runner = spawn_owned_runner("leader-spawns-child", dir.path());
         let leader_pid = read_pid(dir.path(), "leader.pid").await;
         let child_pid = read_pid(dir.path(), "child.pid").await;
         cleanup.0.extend([leader_pid, child_pid]);
 
-        let status = ClaudeRunner::kill_process_tree(leader_pid);
-        observe("running_leader.taskkill_status", &status);
-        let status = status.expect("taskkill could not be started");
-        assert!(
-            status.success(),
-            "taskkill on a running tree reported {status}"
-        );
+        let killed = runner.kill().await;
+        observe("running_leader.runner_kill_result", &killed);
+        assert!(killed.is_ok(), "kill() reported {killed:?}");
         wait_until_gone(leader_pid, "leader").await;
         wait_until_gone(child_pid, "descendant").await;
-        let _ = leader.wait();
     }
 
-    /// Exited leader with a surviving descendant: records the taskkill status
-    /// and whether the descendant is still alive afterwards. Nothing is guessed.
+    /// Exited leader with a descendant still running. Corrected behavior: the
+    /// descendant is ended through the owned job, not only the leader.
     #[tokio::test]
-    async fn diag_exited_leader_descendants_survive() {
+    async fn diag_exited_leader_descendants_are_ended() {
         let dir = TempDir::new().expect("temp dir");
         let mut cleanup = Cleanup::default();
-        let (runner, leader_pid, child_pid) =
-            exited_leader_with_descendant(dir.path(), &mut cleanup).await;
-
-        let status = ClaudeRunner::kill_process_tree(leader_pid);
-        observe("exited_leader.taskkill_status", &status);
-        assert!(status.is_ok(), "taskkill could not be started: {status:?}");
+        let runner = spawn_owned_runner("leader-exits", dir.path());
+        let leader_pid = read_pid(dir.path(), "leader.pid").await;
+        let child_pid = read_pid(dir.path(), "child.pid").await;
+        cleanup.0.extend([leader_pid, child_pid]);
+        wait_until_gone(leader_pid, "exited leader").await;
         observe(
-            "exited_leader.descendant_alive_after_taskkill",
+            "exited_leader.descendant_alive_before_kill",
             pid_alive(child_pid),
         );
 
         let killed = runner.kill().await;
         observe("exited_leader.runner_kill_result", &killed);
-        observe(
-            "exited_leader.descendant_alive_after_kill",
-            pid_alive(child_pid),
-        );
+        assert!(killed.is_ok(), "kill() reported {killed:?}");
+        wait_until_gone(child_pid, "descendant").await;
     }
 
-    /// Ownership after a kill that may not have ended the tree: if a descendant
-    /// survives, `kill()` must not have cleared `leader_pid`.
+    /// After a successful kill the owner is released only once the job is
+    /// confirmed empty. A successful terminate call alone is not evidence.
     #[tokio::test]
-    async fn diag_ownership_when_termination_not_established() {
+    async fn diag_kill_confirms_tree_before_releasing_ownership() {
         let dir = TempDir::new().expect("temp dir");
         let mut cleanup = Cleanup::default();
-        let (runner, _leader_pid, child_pid) =
-            exited_leader_with_descendant(dir.path(), &mut cleanup).await;
+        let runner = spawn_owned_runner("leader-exits", dir.path());
+        let leader_pid = read_pid(dir.path(), "leader.pid").await;
+        let child_pid = read_pid(dir.path(), "child.pid").await;
+        cleanup.0.extend([leader_pid, child_pid]);
+        wait_until_gone(leader_pid, "exited leader").await;
 
         let killed = runner.kill().await;
         observe("ownership.runner_kill_result", &killed);
-        let descendant_alive = pid_alive(child_pid);
-        let retained = runner
+        assert!(killed.is_ok(), "kill() reported {killed:?}");
+        let cleared = runner
             .leader_pid
             .lock()
-            .map(|pid| pid.is_some())
+            .map(|pid| pid.is_none())
             .unwrap_or(false);
-        observe("ownership.descendant_alive", descendant_alive);
-        observe("ownership.leader_pid_retained", retained);
+        observe("ownership.leader_pid_cleared", cleared);
+        assert!(cleared, "leader_pid must be cleared after a confirmed kill");
         assert!(
-            !descendant_alive || retained,
-            "termination of the tree (descendant pid {child_pid}) was not confirmed, \
-             but kill() cleared leader_pid"
+            !pid_alive(child_pid),
+            "descendant {child_pid} survived a kill that reported success"
+        );
+        assert!(
+            runner.tree.terminate_and_confirm().await,
+            "the owned job still holds processes after a confirmed kill"
         );
     }
 
