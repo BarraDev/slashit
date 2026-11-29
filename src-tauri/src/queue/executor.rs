@@ -1640,8 +1640,8 @@ impl std::fmt::Display for PrHelperRefusal {
 /// What is not bounded by that is a process wedged in an uninterruptible
 /// syscall (blocked disk/NFS I/O), which no signal can shorten -- and the
 /// caller is holding the task's lifecycle lease for every moment of this
-/// wait, so an unbounded one hangs a Stop with no way out. Same order of
-/// magnitude as [`crate::lifecycle::ACQUIRE_TIMEOUT`], and the same shape of
+/// wait, so an unbounded one hangs a Stop with no way out. It is the same
+/// duration as [`crate::lifecycle::ACQUIRE_TIMEOUT`] (10 seconds each), and the same shape of
 /// answer: a timeout here is not a failed stop, it is nothing attempted yet.
 const AGENT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2226,8 +2226,9 @@ async fn record_start_completed(
 const START_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long ending and reaping a process a stopped start produced may take, per
-/// attempt. With [`START_END_TIMEOUT`] it stays under [`AGENT_SHUTDOWN_TIMEOUT`],
-/// so the stop that waits on this owner gets an answer.
+/// attempt. One attempt's end and reap together, [`START_END_TIMEOUT`] plus this,
+/// finish within [`AGENT_SHUTDOWN_TIMEOUT`]. A stop that waits longer than that is
+/// refused, not answered as ended, while the owner keeps retrying.
 const START_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Longest pause between attempts to end a stopped start that will not finish.
@@ -28407,6 +28408,95 @@ VERDICT: APPROVED"
             tokio::time::timeout(LONG_WAIT, stopping)
                 .await
                 .expect("the stop completes once the start has ended")
+                .expect("the stop task did not panic")
+                .expect("the stop ends the run");
+
+            assert!(std::fs::metadata(format!("/proc/{leader}")).is_err(), "the leader was reaped");
+            assert!(!process_is_running(child), "the child was ended with its group");
+            assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
+            let states = announced_states(&recording, task_id);
+            assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+
+        /// Waits until the run announces a log line that names `attempt`. The
+        /// test observes the failure itself, so it never sleeps for it.
+        async fn wait_for_announced_attempt(recording: &RecordingEventSink, task_id: Uuid, attempt: u32) {
+            let needle = format!("attempt {attempt}.");
+            tokio::time::timeout(LONG_WAIT, async {
+                loop {
+                    let announced = recording.recorded().into_iter().any(|(name, payload)| {
+                        name == "agent-event"
+                            && payload.get("type").and_then(|t| t.as_str()) == Some("log")
+                            && payload.get("task_id").and_then(|t| t.as_str()) == Some(task_id.to_string().as_str())
+                            && payload.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.contains(&needle))
+                    });
+                    if announced {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the failed termination attempt is announced to the run");
+        }
+
+        /// A termination attempt that fails keeps its owner and stays visible.
+        /// The first attempt to end an interrupted start fails at its bound: the
+        /// stop stays pending, the owner stays registered, the status stays
+        /// Stopping, and the failure is announced. Once the start ends, a later
+        /// attempt succeeds and completes the shutdown.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_failed_termination_attempt_keeps_its_owner_visible_until_a_later_attempt_completes() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let scratch = tempfile::tempdir().unwrap();
+            let leader_file = scratch.path().join("leader.pid");
+            let child_file = scratch.path().join("child.pid");
+            let script = format!(
+                "cat >/dev/null; echo $$ > '{}'; sleep 60 & echo $! > '{}'; wait",
+                leader_file.display(),
+                child_file.display()
+            );
+            let _agent = crate::test_helpers::FakeProgram::install("claude", &script).await;
+            let task_id = startable_task(&executor, &temps).await;
+
+            // The hold ignores the stop, so the first attempt cannot end the start.
+            let hold = hold_provider_start_with(task_id, true);
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            tokio::time::timeout(WAIT, hold.reached.notified())
+                .await
+                .expect("the provider start reached its hold");
+            let leader = recorded_pid(&leader_file).await;
+            let child = recorded_pid(&child_file).await;
+            let execution_id = executor.running_handles.read().await[&task_id]
+                .execution_id
+                .expect("the run names its execution");
+
+            let stopping = tokio::spawn({
+                let executor = executor.clone();
+                async move { executor.stop_task(task_id).await }
+            });
+
+            // The first attempt fails at its bound, and the failure is announced.
+            wait_for_announced_attempt(&recording, task_id, 1).await;
+            assert!(!stopping.is_finished(), "the stop stays pending after a failed attempt");
+            assert!(
+                executor.running_handles.read().await.contains_key(&task_id),
+                "the owner stays registered after a failed attempt"
+            );
+            assert_eq!(
+                executor.executions.read().await[&execution_id].status,
+                AgentStatus::Stopping,
+                "the status stays Stopping after a failed attempt"
+            );
+            assert!(process_is_running(child), "the child is live: the failed attempt ended nothing");
+
+            // Ending the start lets a later attempt succeed and complete the shutdown.
+            hold.release.notify_one();
+            tokio::time::timeout(LONG_WAIT, stopping)
+                .await
+                .expect("the stop completes once a later attempt succeeds")
                 .expect("the stop task did not panic")
                 .expect("the stop ends the run");
 
