@@ -1260,8 +1260,10 @@ pub(crate) async fn remove_external_ref_chosen_locked(
     expected: &ExternalRef,
 ) -> Result<Option<Task>, String> {
     let same_link = |a: &ExternalRef, b: &ExternalRef| match (a, b) {
+        // Identical stored text names the same record even when it does not
+        // parse as a GitHub pull request; removal must be able to find it.
         (ExternalRef::GithubPr { url: a, .. }, ExternalRef::GithubPr { url: b, .. }) => {
-            crate::commands::pr::same_pull_request(a, b)
+            a == b || crate::commands::pr::same_pull_request(a, b)
         }
         (ExternalRef::GithubIssue { url: a, .. }, ExternalRef::GithubIssue { url: b, .. }) => {
             a == b
@@ -1290,7 +1292,7 @@ pub(crate) async fn remove_external_ref_chosen_locked(
                 if task
                     .pr_url
                     .as_deref()
-                    .is_some_and(|linked| crate::commands::pr::same_pull_request(linked, url))
+                    .is_some_and(|linked| linked == url || crate::commands::pr::same_pull_request(linked, url))
                 {
                     task.pr_url = None;
                 }

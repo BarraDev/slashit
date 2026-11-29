@@ -225,14 +225,20 @@ fn full_task(project_id: Uuid) -> Task {
         reply_id: Some(3),
         kind: Some(crate::domain::task::PrCommentKind::Review),
     }];
-    task.pr_publication = Some(crate::domain::publication::PrPublication::pending(
-        Uuid::new_v4(),
-        commit('e'),
-        "task-branch".into(),
-        "https://github.com/BarraDev/slashit/pull/1".into(),
-        Some(commit('f')),
-        chrono::Utc::now(),
-    ));
+    // A publication the remote confirmed after an unknown outcome: the one state
+    // that sets `settled_from_unknown`, so the fixture populates that field.
+    task.pr_publication = Some(crate::domain::publication::PrPublication {
+        state: crate::domain::publication::PublicationState::Published {},
+        settled_from_unknown: Some("the push outcome was not read back".into()),
+        ..crate::domain::publication::PrPublication::pending(
+            Uuid::new_v4(),
+            commit('e'),
+            "task-branch".into(),
+            "https://github.com/BarraDev/slashit/pull/1".into(),
+            Some(commit('f')),
+            chrono::Utc::now(),
+        )
+    });
     task.pending_republish = Some(PendingRepublish {
         parent_branch: "parent".into(),
         parent_pr: 7,

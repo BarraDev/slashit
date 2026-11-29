@@ -12812,6 +12812,51 @@ mod tests {
         );
     }
 
+    /// A chosen pull request reference is removed only by the text it was
+    /// chosen by, or by an equivalent spelling. Text that does not parse as a
+    /// pull request matches only itself, and a different malformed text is
+    /// refused with nothing removed.
+    #[tokio::test]
+    async fn removal_matches_the_chosen_pull_request_text_only() {
+        let (executor, _temps) = test_executor();
+        let text = "https://example.invalid/pr/7";
+        let pr = |url: &str| ExternalRef::GithubPr {
+            url: url.to_string(),
+            number: 7,
+            repo: "owner/repo".to_string(),
+            state: None,
+            merge_commit: None,
+        };
+        let (id, _) = seed_with_pr(&executor, TaskStatus::PrCreated, pr(text)).await;
+        executor.tasks.write().await.get_mut(&id).unwrap().pr_url = Some(text.to_string());
+
+        let refused = crate::commands::task::remove_external_ref_chosen_serialized(
+            &executor.tasks,
+            &executor.storage,
+            &executor.lifecycle,
+            id,
+            0,
+            &pr("https://example.invalid/pr/8"),
+        )
+        .await;
+        assert!(refused.is_err(), "a different malformed text is refused");
+        assert_eq!(executor.tasks.read().await[&id].external_refs.len(), 1);
+
+        let removed = crate::commands::task::remove_external_ref_chosen_serialized(
+            &executor.tasks,
+            &executor.storage,
+            &executor.lifecycle,
+            id,
+            0,
+            &pr(text),
+        )
+        .await
+        .expect("identical text is removed")
+        .expect("task");
+        assert!(removed.external_refs.is_empty());
+        assert_eq!(removed.pr_url, None, "the pr_url naming the removed link is cleared");
+    }
+
     /// Removing a reference with no lifecycle meaning does not wait for the
     /// lease; removal without any poll is otherwise as before.
     #[tokio::test]
