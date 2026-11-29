@@ -103,6 +103,7 @@ jobs:
             'diag_running_leader_tree_is_killed',
             'diag_exited_leader_descendants_are_ended',
             'diag_kill_confirms_tree_before_releasing_ownership',
+            'diag_dropped_run_ends_its_tree',
             'diag_taskkill_failure_status'
           )
           $failed = @()

@@ -5030,6 +5030,22 @@ mod windows_tree_diagnostics {
         );
     }
 
+    /// A live run dropped without `kill()`. Its owner must end the tree, so no
+    /// descendant outlives the runner.
+    #[tokio::test]
+    async fn diag_dropped_run_ends_its_tree() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut cleanup = Cleanup::default();
+        let runner = spawn_owned_runner("leader-spawns-child", dir.path());
+        let leader_pid = read_pid(dir.path(), "leader.pid").await;
+        let child_pid = read_pid(dir.path(), "child.pid").await;
+        cleanup.0.extend([leader_pid, child_pid]);
+
+        drop(runner);
+        wait_until_gone(leader_pid, "leader").await;
+        wait_until_gone(child_pid, "descendant").await;
+    }
+
     /// A pid that names no process: taskkill must report a non-success status,
     /// and that status must reach the caller.
     #[tokio::test]
