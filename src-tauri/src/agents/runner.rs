@@ -1630,10 +1630,15 @@ impl ClaudeRunner {
 
         // Windows: the leader's exit does not end its descendants, so the kill
         // is only done once the job is confirmed empty.
+        // Always runs, even when the leader's kill failed (for example, the
+        // leader had already exited): descendants are ended regardless.
         #[cfg(windows)]
-        let killed = match killed {
-            Ok(()) if !self.tree.terminate_and_confirm().await => Err(TREE_UNCONFIRMED.to_string()),
-            other => other,
+        let killed = {
+            let confirmed = self.tree.terminate_and_confirm().await;
+            match killed {
+                Ok(()) if !confirmed => Err(TREE_UNCONFIRMED.to_string()),
+                other => other,
+            }
         };
 
         killed
