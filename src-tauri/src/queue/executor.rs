@@ -2156,7 +2156,7 @@ mod admission_quiesce_tests {
 async fn await_owner_exit(join: &OwnerJoin, what: &str, task_id: Uuid) -> Result<(), String> {
     let refusal = || {
         format!(
-            "the {what} for task {task_id} is still stopping: its shutdown is not yet confirmed \
+            "the {what} for task {task_id} is still finishing up and still stopping: its shutdown is not yet confirmed \
              and is being retried, so ask again shortly"
         )
     };
