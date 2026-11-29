@@ -364,9 +364,29 @@ states the product decisions both documents share.
   commit, and `pr_publication` records that commit as published to that pull
   request. Anything less is "not yet observed": the Task stays in Human Review
   and the approval stays current.
-- **Rule D is unchanged.** A merged pull request completes a Task only when
-  the exact approved revision is the one merged. Otherwise the Task is held for
-  a person to decide.
+- **Rule D: a merge completes a Task only on delivery evidence.** A pull
+  request reported merged completes its Task (in PR Created or Human Review)
+  only when the head GitHub merged, from the same answer as the merge commit,
+  is the commit the current approval recorded. This applies to every Task, not
+  only corrected ones: a pull request merged at a head nobody approved in
+  SlashIt is held, not completed. The check is the same for squash, rebase and
+  merge commits, and never inspects the merge commit's ancestry or tree.
+  Outcomes:
+  - **Delivered:** the Task completes as before, with its checkout cleaned up.
+    Every approval stays in the history.
+  - **Unavailable** (GitHub gave no full head or merge commit): nothing is
+    written, and the next poll or refresh asks again.
+  - **Held** (no current approval, a legacy approval with no recorded commit,
+    a head other than the approved commit, or an unsettled or contradictory
+    publication record): the merge and its commit are recorded and the Task
+    shows the reason. Its status, checkout, branch, approvals and publication
+    record are kept, and nothing is cleaned up. A hold is not reconsidered
+    automatically, because GitHub does not move a merged head. A person resolves
+    it by moving the Task to Done (an explicit, recorded decision), by opening
+    a follow-up Task for the missing work, or, for an unsettled publication, by
+    publishing again.
+  This rule applies on the background poll, on Check now, and on the Kanban
+  refresh and link paths that finish a Task on a merged answer.
 
 ### Local delivery
 

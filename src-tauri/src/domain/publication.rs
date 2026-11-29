@@ -23,6 +23,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::task::{HumanReviewDecision, Task};
+use crate::worktree::restack::is_full_object_id;
+
 /// The publication most recently requested for a Task. One record is kept:
 /// a new request replaces it only once the previous one is settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +93,10 @@ impl PrPublication {
     /// Whether this record still needs the remote to be read before anything
     /// else may publish.
     pub fn needs_reconciliation(&self) -> bool {
-        matches!(self.state, PublicationState::Pending {} | PublicationState::Unknown { .. })
+        matches!(
+            self.state,
+            PublicationState::Pending {} | PublicationState::Unknown { .. }
+        )
     }
 }
 
@@ -204,7 +210,9 @@ pub fn classify_outcome(
     // These two prove this push left the branch alone, whatever it holds now.
     match push {
         Err(PushFailure::NotSent(error)) => {
-            return PublicationState::Refused { reason: format!("nothing was pushed: {error}") };
+            return PublicationState::Refused {
+                reason: format!("nothing was pushed: {error}"),
+            };
         }
         Err(PushFailure::Rejected(error)) => {
             let moved = matches!(remote_after, Ok(after) if after.as_deref() != remote_before);
@@ -266,10 +274,12 @@ pub fn reconcile(
     commit_on_remote: Option<bool>,
 ) -> Option<PublicationState> {
     let head = remote_now.as_ref().ok()?;
-    let refused = || PublicationState::Refused {
+    let refused = || {
+        PublicationState::Refused {
         reason: "the remote branch does not contain the commit, so an earlier publication did not reach \
                  it. Nothing was pushed by that record, and it is safe to publish again."
             .to_string(),
+    }
     };
     match commit_on_remote {
         Some(true) => Some(PublicationState::Published {}),
@@ -294,19 +304,102 @@ pub enum Replay {
 /// Decide what an existing record means for a new request to publish
 /// `commit` from `branch` to `pr_url`. A published record answers the request
 /// only when it is for the same commit, branch and pull request.
-pub fn replay(existing: Option<&PrPublication>, commit: &str, branch: &str, pr_url: &str) -> Replay {
+pub fn replay(
+    existing: Option<&PrPublication>,
+    commit: &str,
+    branch: &str,
+    pr_url: &str,
+) -> Replay {
     match existing {
         None => Replay::Start,
         Some(record) if record.needs_reconciliation() => Replay::MustReconcile,
-        Some(record) if record.state == PublicationState::Published {}
-            && record.commit == commit
-            && record.branch == branch
-            && record.pr_url == pr_url =>
+        Some(record)
+            if record.state == PublicationState::Published {}
+                && record.commit == commit
+                && record.branch == branch
+                && record.pr_url == pr_url =>
         {
             Replay::AlreadyPublished
         }
         Some(_) => Replay::Start,
     }
+}
+
+/// What GitHub's merged answer means for a Task (Rule D of
+/// `docs/architecture/post-pr-corrections.md`). Merge evidence is the one
+/// `gh pr view` answer: its full `headRefOid` (the head at merge time) and its
+/// full `mergeCommit`. Approval evidence is the current approval's recorded
+/// commit. Delivered means the approved commit is the head GitHub merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergedDelivery {
+    /// The approved commit is the merged head, and nothing contradicts it.
+    Delivered,
+    /// The answer cannot decide it: no full head or no full merge commit.
+    /// Nothing is recorded, and the next read asks again.
+    Unavailable { reason: String },
+    /// The merge is known and is not an approved delivery. The stable blocker
+    /// records it with this message, and the Task is not completed.
+    Held { message: String },
+}
+
+/// Decide whether a Task reported merged at `merged_head` (GitHub's
+/// `headRefOid` for the same answer) with merge commit `merge_commit` was
+/// delivered by its approved commit.
+///
+/// Squash, rebase and merge commits are not told apart: the merge commit is
+/// never checked for ancestry or tree, only that the head GitHub merged is the
+/// approved commit. Pure, so every row of the table is testable without GitHub.
+pub fn merged_delivery(
+    task: &Task,
+    merged_head: Option<&str>,
+    merge_commit: Option<&str>,
+) -> MergedDelivery {
+    let (Some(head), Some(commit)) = (
+        merged_head.filter(|h| is_full_object_id(h)),
+        merge_commit.filter(|c| is_full_object_id(c)),
+    ) else {
+        return MergedDelivery::Unavailable {
+            reason: "GitHub reported no full head or merge commit for the merged pull request, \
+                     so nothing was recorded. Refresh again."
+                .to_string(),
+        };
+    };
+    let held = |why: String| MergedDelivery::Held {
+        message: format!(
+            "The pull request is merged, but the task was not finished: merged head {head}, \
+             merge commit {commit}: {why}."
+        ),
+    };
+    let approved = match task.human_review.current_decision() {
+        Some(entry) if entry.decision == HumanReviewDecision::Approved => entry,
+        _ => {
+            return held(
+                "no approval of this task is current, so nothing approved was merged".to_string(),
+            )
+        }
+    };
+    let Some(tip) = approved.approved_tip.as_deref() else {
+        return held("the current approval records no commit".to_string());
+    };
+    if head != tip {
+        return held(format!(
+            "the approved commit is {tip}, but the merged head is {head}"
+        ));
+    }
+    if let Some(record) = &task.pr_publication {
+        if record.needs_reconciliation() {
+            return held(format!(
+                "the publication of {} is not settled; publish again to settle it",
+                record.commit
+            ));
+        }
+        if record.commit != tip || !matches!(record.state, PublicationState::Published {}) {
+            return held(format!(
+                "the publication record does not show the approved commit {tip} as published"
+            ));
+        }
+    }
+    MergedDelivery::Delivered
 }
 
 #[cfg(test)]
@@ -353,7 +446,9 @@ mod tests {
     fn a_closed_or_merged_pull_request_is_refused() {
         let mut observed = ready();
         observed.pull_request.open = false;
-        assert!(start_refusal(NEW, BRANCH, OLD, &observed).unwrap().contains("closed or merged"));
+        assert!(start_refusal(NEW, BRANCH, OLD, &observed)
+            .unwrap()
+            .contains("closed or merged"));
     }
 
     #[test]
@@ -371,7 +466,9 @@ mod tests {
     fn a_branch_that_moved_since_the_person_chose_the_commit_is_refused() {
         let mut moved = ready();
         moved.local_tip = Some(OLD.to_string());
-        assert!(start_refusal(NEW, BRANCH, OLD, &moved).unwrap().contains("no longer at the commit"));
+        assert!(start_refusal(NEW, BRANCH, OLD, &moved)
+            .unwrap()
+            .contains("no longer at the commit"));
 
         let mut missing = ready();
         missing.local_tip = None;
@@ -382,7 +479,9 @@ mod tests {
     fn a_missing_remote_branch_is_refused() {
         let mut gone = ready();
         gone.remote_head = None;
-        assert!(start_refusal(NEW, BRANCH, OLD, &gone).unwrap().contains("missing on the remote"));
+        assert!(start_refusal(NEW, BRANCH, OLD, &gone)
+            .unwrap()
+            .contains("missing on the remote"));
     }
 
     #[test]
@@ -406,13 +505,18 @@ mod tests {
     fn a_landed_push_is_published_even_when_the_push_reported_an_error() {
         let after = Ok(Some(NEW.to_string()));
         let push = Err(PushFailure::Unconfirmed("connection reset".to_string()));
-        assert_eq!(classify_outcome(NEW, Some(OLD), &after, &push), PublicationState::Published {});
+        assert_eq!(
+            classify_outcome(NEW, Some(OLD), &after, &push),
+            PublicationState::Published {}
+        );
     }
 
     #[test]
     fn a_push_the_remote_refused_with_no_change_is_refused() {
         let after = Ok(Some(OLD.to_string()));
-        let push = Err(PushFailure::Rejected("rejected (non-fast-forward)".to_string()));
+        let push = Err(PushFailure::Rejected(
+            "rejected (non-fast-forward)".to_string(),
+        ));
         assert!(matches!(
             classify_outcome(NEW, Some(OLD), &after, &push),
             PublicationState::Refused { .. }
@@ -455,7 +559,12 @@ mod tests {
     fn an_unreadable_remote_after_the_push_is_unknown_never_refused() {
         let after = Err("network down".to_string());
         assert!(matches!(
-            classify_outcome(NEW, Some(OLD), &after, &Err(PushFailure::Unconfirmed("timeout".to_string()))),
+            classify_outcome(
+                NEW,
+                Some(OLD),
+                &after,
+                &Err(PushFailure::Unconfirmed("timeout".to_string()))
+            ),
             PublicationState::Unknown { .. }
         ));
     }
@@ -490,26 +599,46 @@ mod tests {
         ));
         assert_eq!(reconcile(&pending, &Ok(Some("3".repeat(40))), None), None);
         // An unreadable remote settles nothing, whatever the ancestry says.
-        assert_eq!(reconcile(&pending, &Err("offline".to_string()), Some(true)), None);
+        assert_eq!(
+            reconcile(&pending, &Err("offline".to_string()), Some(true)),
+            None
+        );
     }
 
     #[test]
     fn a_pending_or_unknown_record_forces_reconciliation_before_a_new_request() {
-        assert_eq!(replay(Some(&record(PublicationState::Pending {})), NEW, BRANCH, PR), Replay::MustReconcile);
+        assert_eq!(
+            replay(Some(&record(PublicationState::Pending {})), NEW, BRANCH, PR),
+            Replay::MustReconcile
+        );
         let unknown = record(PublicationState::Unknown { reason: "x".into() });
-        assert_eq!(replay(Some(&unknown), NEW, BRANCH, PR), Replay::MustReconcile);
+        assert_eq!(
+            replay(Some(&unknown), NEW, BRANCH, PR),
+            Replay::MustReconcile
+        );
     }
 
     #[test]
     fn a_duplicate_request_for_a_published_commit_is_answered_without_a_push() {
         let published = record(PublicationState::Published {});
-        assert_eq!(replay(Some(&published), NEW, BRANCH, PR), Replay::AlreadyPublished);
+        assert_eq!(
+            replay(Some(&published), NEW, BRANCH, PR),
+            Replay::AlreadyPublished
+        );
         // A different commit is a new request.
         assert_eq!(replay(Some(&published), OLD, BRANCH, PR), Replay::Start);
         // The same commit and pull request from another branch is a new request.
-        assert_eq!(replay(Some(&published), NEW, "other-branch", PR), Replay::Start);
         assert_eq!(
-            replay(Some(&published), NEW, BRANCH, "https://github.com/BarraDev/slashit/pull/10"),
+            replay(Some(&published), NEW, "other-branch", PR),
+            Replay::Start
+        );
+        assert_eq!(
+            replay(
+                Some(&published),
+                NEW,
+                BRANCH,
+                "https://github.com/BarraDev/slashit/pull/10"
+            ),
             Replay::Start
         );
     }
@@ -534,5 +663,192 @@ mod tests {
             let back: PrPublication = toml::from_str(&text).expect("deserialize");
             assert_eq!(back, r);
         }
+    }
+
+    const APPROVED: &str = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
+    const CORRECTION: &str = "b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4";
+    const SQUASH: &str = "c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5";
+
+    fn task_approved_at(tip: Option<&str>) -> Task {
+        let mut task = crate::test_helpers::create_test_task_full(
+            "Delivered",
+            Uuid::new_v4(),
+            crate::domain::task::TaskStatus::PrCreated,
+            0,
+        );
+        task.human_review
+            .approve(tip.map(str::to_string), Utc::now());
+        task
+    }
+
+    fn published(commit: &str) -> PrPublication {
+        let mut record = PrPublication::pending(
+            Uuid::new_v4(),
+            commit.to_string(),
+            BRANCH.to_string(),
+            PR.to_string(),
+            None,
+            Utc::now(),
+        );
+        record.state = PublicationState::Published {};
+        record
+    }
+
+    fn held_message(verdict: MergedDelivery) -> String {
+        match verdict {
+            MergedDelivery::Held { message } => message,
+            other => panic!("expected Held, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_squash_merge_of_the_approved_commit_is_delivered_without_ancestry() {
+        // SQUASH is a new commit with no ancestry to APPROVED. Only the
+        // merged head is compared, so the merge commit is never checked.
+        let task = task_approved_at(Some(APPROVED));
+        assert_eq!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Delivered
+        );
+    }
+
+    #[test]
+    fn a_correction_published_and_merged_at_its_approved_head_is_delivered() {
+        // B approved in a second arrival, published at B, merged at B. The
+        // first approval stays in history and does not matter.
+        let mut task = task_approved_at(Some(APPROVED));
+        task.human_review.record_arrival();
+        task.human_review
+            .approve(Some(CORRECTION.to_string()), Utc::now());
+        task.pr_publication = Some(published(CORRECTION));
+        assert_eq!(
+            merged_delivery(&task, Some(CORRECTION), Some(SQUASH)),
+            MergedDelivery::Delivered
+        );
+        assert_eq!(task.human_review.entries.len(), 2, "history is kept");
+    }
+
+    #[test]
+    fn an_abbreviated_or_missing_head_or_merge_commit_is_unavailable() {
+        let task = task_approved_at(Some(APPROVED));
+        for (head, commit) in [
+            (Some("a3a3a3a"), Some(SQUASH)),
+            (None, Some(SQUASH)),
+            (Some(APPROVED), None),
+            (Some(APPROVED), Some("c5c5")),
+        ] {
+            assert!(
+                matches!(
+                    merged_delivery(&task, head, commit),
+                    MergedDelivery::Unavailable { .. }
+                ),
+                "head {head:?}, merge commit {commit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_premature_merge_with_no_current_approval_is_held() {
+        // A correction awaits review in a new arrival with no decision yet.
+        let mut task = task_approved_at(Some(APPROVED));
+        task.human_review.record_arrival();
+        let message = held_message(merged_delivery(&task, Some(APPROVED), Some(SQUASH)));
+        assert!(message.contains("no approval"), "{message}");
+    }
+
+    #[test]
+    fn a_merge_under_changes_requested_is_held() {
+        let mut task = task_approved_at(Some(APPROVED));
+        task.human_review.record_arrival();
+        task.human_review.push(
+            crate::domain::task::HumanReviewDecision::ChangesRequested,
+            Some("fix it".to_string()),
+            Utc::now(),
+        );
+        assert!(matches!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { .. }
+        ));
+    }
+
+    #[test]
+    fn a_withdrawn_approval_is_held() {
+        let mut task = task_approved_at(Some(APPROVED));
+        task.human_review.withdraw_approval();
+        assert!(matches!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { .. }
+        ));
+    }
+
+    #[test]
+    fn a_stale_approval_merged_at_a_later_head_is_held_naming_both_commits() {
+        let task = task_approved_at(Some(APPROVED));
+        let message = held_message(merged_delivery(&task, Some(CORRECTION), Some(SQUASH)));
+        assert!(
+            message.contains(APPROVED) && message.contains(CORRECTION),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn an_approved_correction_merged_at_the_old_head_is_held() {
+        // B approved in a new arrival, but the pull request still holds A.
+        let mut task = task_approved_at(Some(APPROVED));
+        task.human_review.record_arrival();
+        task.human_review
+            .approve(Some(CORRECTION.to_string()), Utc::now());
+        let message = held_message(merged_delivery(&task, Some(APPROVED), Some(SQUASH)));
+        assert!(
+            message.contains(CORRECTION) && message.contains(APPROVED),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_legacy_approval_with_no_recorded_commit_is_held() {
+        let task = task_approved_at(None);
+        assert!(matches!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unsettled_publication_is_held_even_at_the_approved_head() {
+        let mut task = task_approved_at(Some(APPROVED));
+        task.pr_publication = Some(PrPublication::pending(
+            Uuid::new_v4(),
+            APPROVED.to_string(),
+            BRANCH.to_string(),
+            PR.to_string(),
+            None,
+            Utc::now(),
+        ));
+        assert!(matches!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { .. }
+        ));
+    }
+
+    #[test]
+    fn a_publication_record_naming_another_commit_is_held() {
+        let mut task = task_approved_at(Some(APPROVED));
+        task.pr_publication = Some(published(OLD));
+        assert!(matches!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { .. }
+        ));
+    }
+
+    #[test]
+    fn an_absent_publication_record_is_not_a_contradiction() {
+        // Delivered by Create PR: no record exists, so the approval decides.
+        let task = task_approved_at(Some(APPROVED));
+        assert!(task.pr_publication.is_none());
+        assert_eq!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Delivered
+        );
     }
 }
