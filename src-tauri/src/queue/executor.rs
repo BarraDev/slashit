@@ -1201,11 +1201,44 @@ struct RunningTask {
     /// run's status is readable from the moment it is registered, not only
     /// once the future has inserted its record.
     execution_id: Option<Uuid>,
+    /// Shared with the run's future, which records here whether its process
+    /// tree is still owned. Shared rather than kept only in this entry, because
+    /// a stop takes the entry out of the map while it joins the future.
+    termination: Arc<std::sync::Mutex<Termination>>,
 }
 
-/// Remove `task_id`'s Worker entry only if it still belongs to `execution_id`.
-/// A future removes itself through this, so a stale completion cannot remove a
-/// newer owner that was admitted for the same Task.
+/// What a Worker run knows about its process tree. The entry owns the tree
+/// until positive evidence says it ended: only a completed kill sets `cleaned`.
+#[derive(Default)]
+struct Termination {
+    /// Some while the tree may still be alive: the runner is owned here.
+    runner: Option<Arc<CodingRunner>>,
+    /// Why termination was not confirmed, shown to the Human.
+    unconfirmed: Option<String>,
+    /// Set only by a completed kill, or by a run that never launched a process.
+    cleaned: bool,
+}
+
+/// Termination state for an entry that never had a process tree to confirm.
+#[cfg(test)]
+fn released_termination() -> Arc<std::sync::Mutex<Termination>> {
+    Arc::new(std::sync::Mutex::new(Termination {
+        runner: None,
+        unconfirmed: None,
+        cleaned: true,
+    }))
+}
+
+impl RunningTask {
+    fn is_cleaned(&self) -> bool {
+        self.termination.lock().unwrap().cleaned
+    }
+}
+
+/// Remove `task_id`'s Worker entry only if it still belongs to `execution_id`
+/// and its termination is confirmed. A future removes itself through this, so a
+/// stale completion cannot remove a newer owner, and an unconfirmed tree stays
+/// owned.
 async fn remove_running_if_execution(
     handles: &RwLock<HashMap<Uuid, RunningTask>>,
     task_id: Uuid,
@@ -1214,7 +1247,7 @@ async fn remove_running_if_execution(
     let mut handles = handles.write().await;
     if handles
         .get(&task_id)
-        .is_some_and(|owner| owner.execution_id == Some(execution_id))
+        .is_some_and(|owner| owner.execution_id == Some(execution_id) && owner.is_cleaned())
     {
         handles.remove(&task_id);
     }
@@ -1231,17 +1264,22 @@ struct RetainedRun {
 
 type RetainedOwners = Arc<std::sync::Mutex<HashMap<Uuid, RetainedRun>>>;
 
+/// The message a Task is held with when its process tree is not confirmed ended.
+fn unconfirmed_message(reason: &str) -> String {
+    format!(
+        "The Worker's process tree could not be confirmed ended ({reason}). The Task Checkout was preserved; the Task is held for recovery until termination is confirmed."
+    )
+}
+
 /// Keep a run's runner after its termination was not confirmed, and return the
-/// message the Task is held with. Used by the run cleanup and the review path.
+/// message the Task is held with. Used by the review path.
 fn retain_unconfirmed(
     retained: &RetainedOwners,
     task_id: Uuid,
     runner: CodingRunner,
     reason: &str,
 ) -> String {
-    let message = format!(
-        "The Worker's process tree could not be confirmed ended ({reason}). The Task Checkout was preserved; the Task is held for recovery until termination is confirmed."
-    );
+    let message = unconfirmed_message(reason);
     // Retained before the caller's handle leaves its map, so a Stop never sees
     // the run as gone while its tree may still be alive. The start and review
     // guards keep one unresolved owner per Task; a second one would replace
@@ -2905,6 +2943,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: tokio::spawn(std::future::pending::<()>()),
                 cancel,
                 execution_id: None,
@@ -3063,16 +3102,13 @@ impl TaskExecutor {
         // agree.
         self.reconcile_admission().await;
 
-        // A panic inside a spawned task's future skips its own cleanup code
-        // entirely (unwinding runs no further statements in that task), so it
-        // cannot be relied on to remove its own entry. Pruning finished
-        // handles here — reachable on every poll tick — is the backstop that
-        // catches that case regardless of which future code path forgets to
-        // clean up after itself.
+        // A finished handle alone does not release a Worker: a panic skips the
+        // run's cleanup, and the tree may still be alive. An entry is pruned
+        // only once it is finished and its termination is confirmed.
         self.running_handles
             .write()
             .await
-            .retain(|_, r| !r.handle.is_finished());
+            .retain(|_, r| !(r.handle.is_finished() && r.is_cleaned()));
         self.reviewing_handles
             .write()
             .await
@@ -5901,6 +5937,18 @@ impl TaskExecutor {
         request: StartRequest,
         external_permit: Option<AdmissionPermit>,
     ) -> Result<bool, String> {
+        // A run whose process tree is not confirmed ended still owns the Task
+        // Checkout, so no successor starts over it. Asked before the running
+        // check, so the refusal names the unconfirmed tree rather than a run.
+        // A pending start declines quietly, as for a running Task.
+        if self.worker_retained(task_id).await || self.retained_owners.lock().unwrap().contains_key(&task_id) {
+            return match request {
+                StartRequest::Pending => Ok(false),
+                StartRequest::Direct | StartRequest::NewAttempt { .. } => Err(format!(
+                    "task {task_id} was not started: its previous Worker's process tree is not confirmed ended. Ask for Stop again to retry the termination."
+                )),
+            };
+        }
         // One agent per task. Asked before the task is read: a run's future
         // writes its outcome without the lease and only then leaves
         // `running_handles`, so once this says nothing is running, the read
@@ -5911,19 +5959,6 @@ impl TaskExecutor {
                 StartRequest::Direct | StartRequest::NewAttempt { .. } => {
                     Err(format!("task {task_id} already has an agent working on it"))
                 }
-            };
-        }
-        // A run whose process tree is not confirmed ended still owns the Task
-        // Checkout, so no successor starts over it. Checked after the running
-        // check: the run's future retains its owner before it leaves
-        // `running_handles`, so a start that sees the run gone also sees the
-        // retained owner. A pending start declines quietly, as for a running Task.
-        if self.retained_owners.lock().unwrap().contains_key(&task_id) {
-            return match request {
-                StartRequest::Pending => Ok(false),
-                StartRequest::Direct | StartRequest::NewAttempt { .. } => Err(format!(
-                    "task {task_id} was not started: its previous Worker's process tree is not confirmed ended. Ask for Stop again to retry the termination."
-                )),
             };
         }
         if self.task_project_removed(task_id).await {
@@ -6347,7 +6382,6 @@ impl TaskExecutor {
         let storage = self.storage.clone();
         let working_dir_for_commit = working_dir.clone();
         let run_tools = self.run_tools.clone();
-        let retained_owners = self.retained_owners.clone();
         #[cfg(test)]
         let force_unconfirmed = self.force_unconfirmed_termination.clone();
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
@@ -6367,8 +6401,13 @@ impl TaskExecutor {
         if handles.contains_key(&task_id) {
             return Err(format!("task {task_id} already has an agent working on it"));
         }
+        // Created with the entry, before the spawn, so the runner has an owner
+        // from the moment the future can start a process.
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        let termination_run = termination.clone();
 
         let handle = tokio::spawn(async move {
+            let termination = termination_run;
             // Held for the whole life of this future, not just the
             // synchronous call that started it: capacity is returned when
             // `_permit` drops, which is exactly when this future -- the
@@ -6454,7 +6493,7 @@ impl TaskExecutor {
             .map_err(|e| StartFailure::failed(e.to_string()))
             };
             let runner = match started {
-                Ok(r) => r,
+                Ok(r) => Arc::new(r),
                 Err(e) => {
                     let msg = format!("Failed to start {}: {}", provider.label(), e.message);
                     record_output(&logs, execution_id, LogLevel::Error, msg.clone()).await;
@@ -6477,7 +6516,9 @@ impl TaskExecutor {
                     .await;
                     // This early return skips the removal after `runner.wait()`
                     // below, so it must remove itself here or this slot never
-                    // frees up.
+                    // frees up. No process was launched, so there is nothing to
+                    // confirm: the entry is released before it removes itself.
+                    termination.lock().unwrap().cleaned = true;
                     remove_running_if_execution(&running_handles, task_id, execution_id).await;
                     if let Some(exec) = executions.write().await.get_mut(&execution_id) {
                         exec.status = AgentStatus::Failed(msg.clone());
@@ -6492,6 +6533,9 @@ impl TaskExecutor {
                     return;
                 }
             };
+
+            // The entry now owns the process tree until a completed kill releases it.
+            termination.lock().unwrap().runner = Some(runner.clone());
 
             // Update status
             if let Some(exec) = executions.write().await.get_mut(&execution_id) {
@@ -6736,16 +6780,29 @@ impl TaskExecutor {
             if let Some(drain) = event_drain.take() {
                 drain.drain().await;
             }
-            if let Err(reason) = killed {
-                // Retained before the handle leaves `running_handles`, so a Stop
-                // never sees the run as gone while its tree may still be alive.
-                let message = retain_unconfirmed(&retained_owners, task_id, runner, &reason);
-                record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
-                let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
-                Self::set_task_error_static(&tasks, &storage, &events, task_id, &message, Some(ended)).await;
-                ending = Some(AgentEvent::Error { task_id: task_id.to_string(), message });
+            match killed {
+                Ok(()) => {
+                    // A completed kill is the only evidence that releases the tree.
+                    {
+                        let mut state = termination.lock().unwrap();
+                        state.runner = None;
+                        state.unconfirmed = None;
+                        state.cleaned = true;
+                    }
+                    remove_running_if_execution(&running_handles, task_id, execution_id).await;
+                }
+                Err(reason) => {
+                    // Not confirmed: the entry keeps the runner and stays in the map,
+                    // so the tree stays owned and the Task stays held. Nothing removes it
+                    // here; a stop or a retry does, once termination is confirmed.
+                    let message = unconfirmed_message(&reason);
+                    termination.lock().unwrap().unconfirmed = Some(message.clone());
+                    record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
+                    let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
+                    Self::set_task_error_static(&tasks, &storage, &events, task_id, &message, Some(ended)).await;
+                    ending = Some(AgentEvent::Error { task_id: task_id.to_string(), message });
+                }
             }
-            remove_running_if_execution(&running_handles, task_id, execution_id).await;
 
             if let Some(exec) = executions.write().await.get_mut(&execution_id) {
                 // A run that ended in failure is recorded as one, as a run
@@ -6769,6 +6826,7 @@ impl TaskExecutor {
                 handle,
                 cancel,
                 execution_id: Some(execution_id),
+                termination,
             },
         );
         Ok(true)
@@ -6879,12 +6937,91 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Retry the termination of a Worker run whose tree is not confirmed ended.
+    /// Only a completed kill releases the entry, and the runner is cloned out
+    /// before the bounded kill, so a cancelled retry leaves the state unchanged.
+    /// `Ok(false)` when no Worker entry holds an unconfirmed tree.
+    async fn retry_worker_termination(&self, task_id: Uuid) -> Result<bool, String> {
+        let (runner, execution_id) = {
+            let handles = self.running_handles.read().await;
+            let Some(owner) = handles.get(&task_id) else {
+                return Ok(false);
+            };
+            let state = owner.termination.lock().unwrap();
+            if state.cleaned {
+                return Ok(false);
+            }
+            // A live future still owns its own cleanup; only a finished one is retried.
+            if !owner.handle.is_finished() {
+                return Err(format!(
+                    "the agent for task {task_id} is still finishing up; nothing was changed, so this can simply be asked for again shortly"
+                ));
+            }
+            let Some(runner) = state.runner.clone() else {
+                return Ok(false);
+            };
+            (runner, owner.execution_id)
+        };
+        let killed = match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, runner.kill()).await {
+            Ok(result) => result,
+            Err(_) => Err("the retry did not finish within its bound".to_string()),
+        };
+        #[cfg(test)]
+        let killed = if self.force_unconfirmed_termination.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("injected by a test: termination was not confirmed".to_string())
+        } else {
+            killed
+        };
+        let reason = match killed {
+            Ok(()) => {
+                if let Some(execution_id) = execution_id {
+                    let mut handles = self.running_handles.write().await;
+                    if let Some(owner) = handles.get(&task_id) {
+                        if owner.execution_id == Some(execution_id) {
+                            let mut state = owner.termination.lock().unwrap();
+                            state.runner = None;
+                            state.unconfirmed = None;
+                            state.cleaned = true;
+                            drop(state);
+                            handles.remove(&task_id);
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+            Err(reason) => reason,
+        };
+        let stored = self
+            .running_handles
+            .read()
+            .await
+            .get(&task_id)
+            .and_then(|owner| owner.termination.lock().unwrap().unconfirmed.clone())
+            .unwrap_or_default();
+        Err(format!(
+            "Stop was not confirmed: the Worker's process tree is still not confirmed ended ({reason}). {stored} Nothing was changed; ask for the Stop again."
+        ))
+    }
+
+    /// Whether a Worker entry for `task_id` has ended without confirming its
+    /// process tree. A live run is not counted: it is uncleaned until it ends.
+    async fn worker_retained(&self, task_id: Uuid) -> bool {
+        self.running_handles
+            .read()
+            .await
+            .get(&task_id)
+            .is_some_and(|owner| owner.handle.is_finished() && !owner.is_cleaned())
+    }
+
     /// Retry the termination of a run whose tree was not confirmed ended, once
     /// and bounded by [`AGENT_SHUTDOWN_TIMEOUT`]. `Ok(false)` when nothing is
     /// retained. On confirmation the retained owner is removed, which releases
     /// it exactly once. Otherwise it stays retained and the error says so.
     /// Callers hold the Task's lifecycle lease.
     async fn retry_unconfirmed_termination(&self, task_id: Uuid) -> Result<bool, String> {
+        if self.retry_worker_termination(task_id).await? {
+            return Ok(true);
+        }
         let runner = match self.retained_owners.lock().unwrap().get(&task_id) {
             Some(owner) => owner.runner.clone(),
             None => return Ok(false),
@@ -7051,21 +7188,45 @@ impl TaskExecutor {
             // task it names -- it only forgets about it. Borrowing keeps
             // `owner` intact so it can be put back exactly as if this call
             // had never reached in.
-            match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, &mut owner.handle).await {
-                Ok(_) => self.announce_stopped(task_id),
-                Err(_) => {
-                    // Still live, so still owning the checkout: put it back
-                    // exactly where it was found rather than leave the map
-                    // disagreeing with reality, and refuse instead of telling
-                    // a caller ownership ended when the agent has not
-                    // actually stopped.
-                    self.running_handles.write().await.insert(task_id, owner);
+            // A finished handle is not joined again: a JoinHandle yields its output
+            // once, and polling it again panics. Its effects are complete already.
+            let ended = owner.handle.is_finished()
+                || tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, &mut owner.handle)
+                    .await
+                    .is_ok();
+            if !ended {
+                // Still live, so still owning the checkout: put it back
+                // exactly where it was found rather than leave the map
+                // disagreeing with reality, and refuse instead of telling
+                // a caller ownership ended when the agent has not
+                // actually stopped.
+                self.running_handles.write().await.insert(task_id, owner);
+                return Err(format!(
+                    "the agent for task {task_id} is still finishing up; nothing was \
+                     changed, so this can simply be asked for again shortly"
+                ));
+            }
+            if !owner.is_cleaned() {
+                // The run ended without confirming its tree (or panicked before
+                // its cleanup). The entry keeps the tree owned; the retry either
+                // confirms it and releases the entry, or refuses the stop.
+                self.running_handles.write().await.insert(task_id, owner);
+                self.retry_worker_termination(task_id).await?;
+                // A run that died before it had a tree to kill is still unreleased.
+                if self
+                    .running_handles
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .is_some_and(|owner| !owner.is_cleaned())
+                {
                     return Err(format!(
-                        "the agent for task {task_id} is still finishing up; nothing was \
-                         changed, so this can simply be asked for again shortly"
+                        "the agent for task {task_id} ended without confirming its process tree; the Task is held for recovery"
                     ));
                 }
+                return Ok(Some(TaskStatus::InProgress));
             }
+            self.announce_stopped(task_id);
             return Ok(Some(TaskStatus::InProgress));
         }
 
@@ -9795,6 +9956,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -9917,6 +10079,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -9965,6 +10128,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -10009,6 +10173,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -10041,6 +10206,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -10062,6 +10228,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -14490,6 +14657,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -18138,6 +18306,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -18240,6 +18409,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -18444,6 +18614,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle,
                 cancel,
                 execution_id: None,
@@ -21780,7 +21951,7 @@ VERDICT: APPROVED"
             let (cancel, _watch) = tokio::sync::watch::channel(false);
             executor.running_handles.write().await.insert(
                 task_id,
-                RunningTask { handle, cancel, execution_id: Some(Uuid::new_v4()) },
+                RunningTask { handle, cancel, execution_id: Some(Uuid::new_v4()), termination: released_termination() },
             );
 
             assert!(
@@ -21798,6 +21969,7 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
+                    termination: released_termination(),
                     handle: tokio::spawn(std::future::pending::<()>()),
                     cancel,
                     execution_id: Some(newer),
@@ -23611,7 +23783,7 @@ VERDICT: APPROVED"
                 stop.as_ref().is_err_and(|error| error.contains("not confirmed")),
                 "an unconfirmed Stop is refused, not reported as stopped: {stop:?}"
             );
-            assert!(w.executor.retained_owners.lock().unwrap().contains_key(&w.task_id));
+            assert!(w.executor.worker_retained(w.task_id).await);
             let task = w.in_memory().await;
             assert_eq!(task.status, TaskStatus::Error, "held in Error, not settled to Backlog");
             assert!(task.worker_recovery_refusal().is_some(), "held for recovery");
@@ -23632,12 +23804,58 @@ VERDICT: APPROVED"
             assert_eq!(agent.launches("claude"), 1, "no successor is launched over the tree");
 
             assert!(w.executor.stop_task(w.task_id).await.is_err(), "still unconfirmed");
-            assert!(w.executor.retained_owners.lock().unwrap().contains_key(&w.task_id));
+            assert!(w.executor.worker_retained(w.task_id).await);
 
             w.executor.force_unconfirmed_termination.store(false, SeqCst);
             assert_eq!(w.executor.stop_task(w.task_id).await, Ok(()));
-            assert!(!w.executor.retained_owners.lock().unwrap().contains_key(&w.task_id));
+            assert!(!w.executor.worker_retained(w.task_id).await);
             assert_eq!(w.executor.retry_unconfirmed_termination(w.task_id).await, Ok(false));
+        }
+
+        /// A Worker whose future ended before its cleanup confirmed the tree (a
+        /// panic does this) is not released by its finished handle. The prune
+        /// keeps it, a successor start declines, and only a confirmed release
+        /// lets the prune remove it.
+        #[tokio::test]
+        async fn a_finished_worker_without_confirmed_cleanup_is_kept_and_blocks_a_successor() {
+            let w = world(Class::Created).await;
+            edit_description(&w, "prompt A").await;
+            approve_input(&w, 1, None).await;
+            let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+            let handle = tokio::spawn(async {});
+            let fake_execution = Uuid::new_v4();
+            w.executor.running_handles.write().await.insert(
+                w.task_id,
+                RunningTask {
+                    handle,
+                    cancel: tokio::sync::watch::channel(false).0,
+                    execution_id: Some(fake_execution),
+                    termination: termination.clone(),
+                },
+            );
+            // Bounded wait for the empty future to finish; nothing else is awaited.
+            for _ in 0..1000 {
+                if w.executor.worker_retained(w.task_id).await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(w.executor.worker_retained(w.task_id).await, "the finished entry is unreleased");
+
+            w.executor.check_and_execute().await;
+            assert_eq!(
+                w.executor.running_handles.read().await.get(&w.task_id).and_then(|o| o.execution_id),
+                Some(fake_execution),
+                "the prune keeps an unreleased entry"
+            );
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(false));
+
+            termination.lock().unwrap().cleaned = true;
+            w.executor.check_and_execute().await;
+            // The pass may then start a run of its own for the approved Task, so
+            // the question is whether the fake entry is still the owner.
+            let owner = w.executor.running_handles.read().await.get(&w.task_id).and_then(|o| o.execution_id);
+            assert_ne!(owner, Some(fake_execution), "a confirmed entry is pruned");
         }
 
         /// A retained owner refuses only its own Task. A Stop and a start for an
@@ -23666,7 +23884,7 @@ VERDICT: APPROVED"
                 start.as_ref().err().is_none_or(|error| !error.contains("not confirmed")),
                 "an unrelated start is not refused by this owner: {start:?}"
             );
-            assert!(w.executor.retained_owners.lock().unwrap().contains_key(&w.task_id));
+            assert!(w.executor.worker_retained(w.task_id).await);
 
             w.executor.force_unconfirmed_termination.store(false, SeqCst);
             assert_eq!(w.executor.stop_task(w.task_id).await, Ok(()));
@@ -26862,6 +27080,7 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
+                    termination: released_termination(),
                     handle,
                     cancel,
                     execution_id: Some(execution_id),
@@ -26943,6 +27162,7 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
+                    termination: released_termination(),
                     handle,
                     cancel,
                     execution_id: Some(Uuid::new_v4()),
@@ -27144,6 +27364,7 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
+                    termination: released_termination(),
                     handle,
                     cancel,
                     execution_id: Some(execution_id),
@@ -27238,6 +27459,7 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
+                    termination: released_termination(),
                     handle,
                     cancel,
                     execution_id: None,
@@ -27276,6 +27498,7 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
+                    termination: released_termination(),
                     handle,
                     cancel,
                     execution_id: Some(execution_id),
