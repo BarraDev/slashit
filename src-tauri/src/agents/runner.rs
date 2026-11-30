@@ -1213,10 +1213,10 @@ async fn end_unrecorded_group(child: &mut tokio::process::Child, pid: u32, messa
     let mut group_empty = false;
     if reaped {
         for _ in 0..80 {
-            // Safety: signal 0 only tests whether the group still has members.
-            if unsafe { libc::killpg(pid as libc::pid_t, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
+            // Observation only (signal 0). On Windows this reports an error, so
+            // the start stays unresolved rather than being marked ended.
+            use crate::process_tree::Kernel;
+            if matches!(crate::process_tree::SystemKernel.group_present(pid), Ok(false)) {
                 group_empty = true;
                 break;
             }
