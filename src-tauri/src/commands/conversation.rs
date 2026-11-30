@@ -905,13 +905,13 @@ where
         // Owned from here: the launch may create a process, and the lease keeps
         // that owner if the Run ends before the tree is confirmed ended.
         let tree = lease.process();
-        let _launch = tree.begin_launch()?;
-        let runner = start(tree.register())
-            .await
-            .map_err(|error| {
-                tree.launch_failed(&error);
-                error.to_string()
-            })?;
+        let mut launch = tree.begin_launch()?;
+        let started = start(tree.register()).await;
+        launch.settled();
+        let runner = started.map_err(|error| {
+            tree.launch_failed(&error);
+            error.to_string()
+        })?;
         let outcome = tokio::select! {
             result = runner.wait() => match result {
                 Ok(_) => match runner.final_structured_output().await {

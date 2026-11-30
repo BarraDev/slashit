@@ -1316,7 +1316,7 @@ impl ProcessOwner {
             return Err("an earlier process in this flow is not confirmed ended; this launch is refused until it is".into());
         }
         state.cleaned = false;
-        Ok(LaunchGuard(self.0.clone()))
+        Ok(LaunchGuard::arm(self.0.clone()))
     }
     /// The registration a launch hands its process owner to, called as soon as
     /// the child exists.
@@ -1351,11 +1351,30 @@ impl ProcessOwner {
 /// Held for the length of one launch. A launch that ends without creating a
 /// process (dropped or failed before its child existed) owns nothing, so its
 /// tree is released here rather than held with no handle to end it.
-pub(crate) struct LaunchGuard(Arc<std::sync::Mutex<Termination>>);
+pub(crate) struct LaunchGuard {
+    termination: Arc<std::sync::Mutex<Termination>>,
+    armed: bool,
+}
+
+impl LaunchGuard {
+    /// Armed until the launch's start settles: a drop before that (a panic, or
+    /// the future abandoned) releases a tree that never registered a process.
+    pub(crate) fn arm(termination: Arc<std::sync::Mutex<Termination>>) -> Self {
+        Self { termination, armed: true }
+    }
+    /// The start returned. Its outcome is settled by its caller, so the guard
+    /// no longer releases anything: an unresolved start stays held.
+    pub(crate) fn settled(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for LaunchGuard {
     fn drop(&mut self) {
-        let mut state = self.0.lock().unwrap();
+        if !self.armed {
+            return;
+        }
+        let mut state = self.termination.lock().unwrap();
         if state.process.is_none() && state.contained.is_empty() && state.runner.is_none() {
             state.release();
         }
@@ -1535,6 +1554,17 @@ mod unhandled_hold_tests {
         drop(tree.begin_launch().expect("admitted"));
         assert!(tree.is_released());
         assert!(kill_held_tree(tree.termination(), false).await.is_ok());
+    }
+
+    /// Once its start has settled, the guard releases nothing: an unresolved start
+    /// with no process handle stays held for its caller to decide.
+    #[tokio::test]
+    async fn a_settled_launch_with_no_process_is_left_to_its_caller() {
+        let tree = ProcessOwner::detached();
+        let mut guard = tree.begin_launch().expect("admitted");
+        guard.settled();
+        drop(guard);
+        assert!(!tree.is_released(), "the caller settles an unresolved start, not the guard");
     }
 
     /// The LaunchGuard only releases a tree that never registered a process. A
@@ -7313,6 +7343,7 @@ impl TaskExecutor {
             #[cfg(test)]
             let hold_cancel = cancelled.clone();
             let start = async {
+                let mut launch = LaunchGuard::arm(termination.clone());
                 let started = if provider == CodingProvider::OpenCode {
                     start_opencode_run(
                         prompt,
@@ -7358,6 +7389,7 @@ impl TaskExecutor {
                 };
                 #[cfg(test)]
                 await_provider_start_hold(task_id, hold_cancel).await;
+                launch.settled();
                 started
             };
             // The start is never dropped by this select. A stop that arrives
@@ -8744,8 +8776,10 @@ impl TaskExecutor {
         // A start that ends without registering a process (dropped, or panicking,
         // before its child existed) releases the tree here. Otherwise it would
         // stay held with no handle to end it. See `LaunchGuard`.
-        let _launch = LaunchGuard(termination.clone());
-        let runner = match start.await {
+        let mut launch = LaunchGuard::arm(termination.clone());
+        let started = start.await;
+        launch.settled();
+        let runner = match started {
             Ok(runner) => Arc::new(runner),
             Err(error) => {
                 // Only a launch that proved no process existed releases the tree.

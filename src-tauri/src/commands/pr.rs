@@ -6052,13 +6052,13 @@ async fn run_claude_pr_helper(
 
     // The tree is owned before the launch can create a process. A failed
     // launch that may have spawned one keeps its owner for a retry.
-    let _launch = tree.begin_launch()?;
-    let runner = crate::agents::runner::ClaudeRunner::start_leased(config, lease, tree.register())
-        .await
-        .map_err(|e| {
-            tree.launch_failed(&e);
-            format!("Failed to spawn claude: {}", e)
-        })?;
+    let mut launch = tree.begin_launch()?;
+    let started = crate::agents::runner::ClaudeRunner::start_leased(config, lease, tree.register()).await;
+    launch.settled();
+    let runner = started.map_err(|e| {
+        tree.launch_failed(&e);
+        format!("Failed to spawn claude: {}", e)
+    })?;
 
     // Never raced against `ClaudeRunner::start_leased` itself -- only `wait()`, for
     // the same reason `run_cancellable_agent`'s own doc gives: an outer
