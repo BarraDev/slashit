@@ -168,6 +168,13 @@ pub(crate) fn launch_supervised(
     launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Result<Launched, LaunchFailure> {
+    // The supervisor is a task on the current runtime. Checked before anything
+    // is marked or created, so no child can exist without its supervisor.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(LaunchFailure::NotCreated(std::io::Error::other(
+            "the process supervisor needs a Tokio runtime",
+        )));
+    }
     // If every owner is dropped without a clean shutdown, the child dies
     // with its handle instead of outliving SlashIt.
     command.kill_on_drop(true);
@@ -203,10 +210,13 @@ pub(crate) fn launch_supervised(
     let (exit_tx, exit_rx) = watch::channel(None);
     let authority = ProcessAuthority::new(control, exit_rx);
     let leader_waits = Arc::new(AtomicUsize::new(0));
-    // Registration precedes every fallible step below. From here the child has
-    // an owner, and `held` moves into it.
-    register(authority.clone());
     let stdio = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    // Supervision is established before registration. From here the child is
+    // supervised, and `held` moves into the supervisor. Nothing between the
+    // child's creation and this point can panic: the runtime was checked above,
+    // and the registration callback cannot panic (see `register_process`). So
+    // a child is never registered without a supervisor, nor supervised without
+    // an owner that receives its authority.
     tokio::spawn(supervise(
         child,
         pid,
@@ -216,6 +226,7 @@ pub(crate) fn launch_supervised(
         kernel,
         held,
     ));
+    register(authority.clone());
 
     if let Some(message) = created_failure {
         authority.request_kill();
@@ -253,6 +264,27 @@ pub(crate) fn launch_supervised(
         #[cfg(test)]
         leader_waits,
     })
+}
+
+#[cfg(test)]
+mod spawn_boundary_tests {
+    use super::*;
+
+    /// The supervisor is a task on the current runtime, so no child may be
+    /// created without one. Outside a runtime the launch must refuse before the
+    /// child is created: the launch closure is never reached.
+    #[test]
+    fn no_child_is_created_outside_a_runtime() {
+        let mut command = Command::new("true");
+        let result = launch_supervised(
+            &mut command,
+            None,
+            Box::new(()),
+            |_| panic!("a child must not be created without a runtime"),
+            |_| panic!("nothing is registered without a child"),
+        );
+        assert!(matches!(result, Err(LaunchFailure::NotCreated(_))));
+    }
 }
 
 /// Why [`run_bounded`] did not collect a finished run.
