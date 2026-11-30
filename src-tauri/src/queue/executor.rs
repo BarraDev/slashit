@@ -1320,6 +1320,154 @@ mod registration_tests {
     }
 }
 
+#[cfg(test)]
+mod poisoned_unwind_tests {
+    use super::*;
+
+    const CHILD: &str = "SLASHIT_POISONED_UNWIND_CHILD";
+
+    fn poison(termination: &Arc<std::sync::Mutex<Termination>>) {
+        let poisoner = termination.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poisons the termination lock");
+        })
+        .join();
+        assert!(termination.is_poisoned());
+    }
+
+    /// A panic unwinds through a launch guard whose termination lock is
+    /// poisoned. The guard must neither panic (a second panic during unwinding
+    /// aborts the process) nor release the unread tree. The scenario runs in a
+    /// child process, so an abort fails this test instead of the whole harness.
+    #[test]
+    fn a_launch_guard_unwinding_past_a_poisoned_lock_does_not_abort() {
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "queue::executor::poisoned_unwind_tests::a_launch_guard_unwinding_past_a_poisoned_lock_does_not_abort",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .expect("the test binary can run itself");
+            assert!(status.success(), "the child must finish without aborting: {status}");
+            return;
+        }
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        poison(&termination);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = LaunchGuard::arm(termination.clone());
+            panic!("the launch panicked before its process was registered");
+        }));
+        assert!(outcome.is_err(), "the launch panic reaches the caller");
+        let state = termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!state.cleaned, "a poisoned state is not released while unwinding");
+    }
+
+    /// The owner read from a drop must treat a poisoned state as unreleased.
+    #[test]
+    fn a_poisoned_tree_state_reads_as_not_released() {
+        let owner = ProcessOwner(Arc::new(std::sync::Mutex::new(Termination {
+            cleaned: true,
+            ..Default::default()
+        })));
+        poison(&owner.0);
+        assert!(!owner.is_released());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod auto_settlement_tests {
+    use super::*;
+    use crate::process_tree::{Exit, ExitReport, TreeEnd};
+
+    /// An authority whose supervisor has already reported the tree confirmed.
+    fn confirmed_authority() -> ProcessAuthority {
+        let (control, _requests) = tokio::sync::mpsc::unbounded_channel();
+        let (report, exit) = tokio::sync::watch::channel::<ExitReport>(None);
+        report.send_replace(Some(Ok(Exit {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            group: TreeEnd::Confirmed,
+        })));
+        ProcessAuthority::new(control, exit)
+    }
+
+    /// An authority whose supervisor has not reported an end yet.
+    fn unconfirmed_authority() -> ProcessAuthority {
+        let (control, _requests) = tokio::sync::mpsc::unbounded_channel();
+        let (_report, exit) = tokio::sync::watch::channel::<ExitReport>(None);
+        ProcessAuthority::new(control, exit)
+    }
+
+    fn owner_with(process: Option<ProcessAuthority>, contained: Vec<ProcessAuthority>) -> Arc<std::sync::Mutex<Termination>> {
+        Arc::new(std::sync::Mutex::new(Termination {
+            process,
+            contained,
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_authority_settles_its_owner_once() {
+        let owner = owner_with(Some(confirmed_authority()), Vec::new());
+        settle_confirmed(&owner);
+        let state = owner.lock().unwrap();
+        assert!(state.cleaned && state.process.is_none(), "the confirmed owner is settled");
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_authority_is_not_settled() {
+        let owner = owner_with(Some(unconfirmed_authority()), Vec::new());
+        settle_confirmed(&owner);
+        assert!(!owner.lock().unwrap().cleaned, "no report means no settlement");
+    }
+
+    #[tokio::test]
+    async fn one_unconfirmed_extra_authority_keeps_the_whole_owner() {
+        let owner = owner_with(Some(confirmed_authority()), vec![unconfirmed_authority()]);
+        settle_confirmed(&owner);
+        assert!(!owner.lock().unwrap().cleaned, "every retained authority must be confirmed");
+    }
+
+    #[tokio::test]
+    async fn a_stale_confirmed_report_never_releases_a_newer_launch() {
+        let owner = owner_with(Some(confirmed_authority()), Vec::new());
+        settle_confirmed(&owner);
+        // A newer launch of the same owner, registered and still unconfirmed.
+        {
+            let mut state = owner.lock().unwrap();
+            state.cleaned = false;
+            state.process = Some(unconfirmed_authority());
+        }
+        settle_confirmed(&owner);
+        let state = owner.lock().unwrap();
+        assert!(!state.cleaned && state.process.is_some(), "the newer launch keeps its owner");
+    }
+
+    #[tokio::test]
+    async fn an_owner_holding_no_authority_is_not_settled() {
+        let owner = owner_with(None, Vec::new());
+        settle_confirmed(&owner);
+        assert!(!owner.lock().unwrap().cleaned, "nothing confirmed means nothing settled");
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_owner_is_not_settled() {
+        let owner = owner_with(Some(confirmed_authority()), Vec::new());
+        let poisoner = owner.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poisons the owner");
+        })
+        .join();
+        settle_confirmed(&owner);
+        let state = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!state.cleaned, "a poisoned owner is preserved, not settled");
+    }
+}
+
 /// Test seam: the checkout whose next launch panics after its start has
 /// returned a registered and supervised process, with the flag saying whether
 /// the returned runner is leaked (`true`, so no kill is requested by its drop) or
@@ -1400,8 +1548,10 @@ impl ProcessOwner {
         record_termination(&self.0, killed);
     }
     /// Whether the tree is confirmed ended, so its owner may be removed.
+    /// A poisoned state is not released: it is read from drops that may run
+    /// during unwinding, and an unreadable tree must stay owned.
     pub(crate) fn is_released(&self) -> bool {
-        self.0.lock().unwrap().cleaned
+        self.0.lock().is_ok_and(|state| state.cleaned)
     }
     /// An owner for a flow that has no executor to register it with. Its
     /// launches are still settled by the same rules, but nothing else can see it.
@@ -1436,7 +1586,12 @@ impl Drop for LaunchGuard {
         if !self.armed {
             return;
         }
-        let mut state = self.termination.lock().unwrap();
+        // Runs while a panic may be unwinding, so it must not panic (a second
+        // panic aborts the process). A poisoned lock may hide a partly applied
+        // update, so nothing is released from it: the tree stays owned.
+        let Ok(mut state) = self.termination.lock() else {
+            return;
+        };
         if state.process.is_none() && state.contained.is_empty() && state.runner.is_none() {
             state.release();
         }
@@ -1500,6 +1655,30 @@ fn unconfirmed_message(reason: &str) -> String {
 
 /// Record the outcome of a kill in the owner's termination state. A confirmed
 /// kill releases the tree; a failed one keeps the runner owned and the reason.
+/// Settles an owner from positive evidence only: every process authority it
+/// still retains has a confirmed report from its own supervisor. The reports are
+/// read from the authorities the owner holds now, under the termination lock, so
+/// a report from an earlier launch cannot release a newer one. A poisoned or
+/// unconfirmed state is left as it is. Callers settle only finished owners.
+fn settle_confirmed(termination: &Arc<std::sync::Mutex<Termination>>) {
+    let Ok(mut state) = termination.lock() else {
+        return;
+    };
+    if state.cleaned {
+        return;
+    }
+    let confirmed = |authority: &ProcessAuthority| {
+        matches!(
+            &*authority.exit_receiver().borrow(),
+            Some(Ok(crate::process_tree::Exit { group: crate::process_tree::TreeEnd::Confirmed, .. }))
+        )
+    };
+    let settled = state.process.as_ref().is_some_and(confirmed) && state.contained.iter().all(confirmed);
+    if settled {
+        state.release();
+    }
+}
+
 fn record_termination(termination: &Arc<std::sync::Mutex<Termination>>, killed: &Result<(), String>) {
     let mut state = termination.lock().unwrap();
     match killed {
@@ -1806,8 +1985,13 @@ impl ProjectRunLease {
 
 impl Drop for ProjectRunLease {
     fn drop(&mut self) {
-        // Owners lock first, then termination, the same order everywhere.
-        let mut owners = self.owners.lock().unwrap();
+        // Owners lock first, then termination, the same order everywhere. Runs
+        // during unwinding, so a poisoned map keeps the capacity with the lost
+        // entry instead of panicking or releasing it.
+        let Ok(mut owners) = self.owners.lock() else {
+            std::mem::forget(self.permit.take());
+            return;
+        };
         let Some(owner) = owners.get_mut(&self.conversation_id).filter(|owner| owner.run_id == self.run_id) else {
             return;
         };
@@ -2088,7 +2272,15 @@ impl Drop for PrHelperLease {
         // held helper is not announced Stopped: it is Stopping until it ends.
         // The announcement is made under the same lock: a new owner registers
         // under that lock and announces `Running` only afterwards.
-        let mut handles = self.handles.lock().unwrap();
+        // Unwinding-safe: a poisoned map may be partly updated, so the entry is
+        // neither removed nor announced, and its capacity is kept with it.
+        let Ok(mut handles) = self.handles.lock() else {
+            std::mem::forget(self._permit.take());
+            if let Some(done_tx) = self.done_tx.take() {
+                let _ = done_tx.send(true);
+            }
+            return;
+        };
         if handles.get(&self.task_id).is_some_and(|owner| owner.run_id == self.run_id) {
             if self.tree.is_released() {
                 handles.remove(&self.task_id);
@@ -3972,6 +4164,16 @@ impl TaskExecutor {
         // agree.
         self.reconcile_admission().await;
 
+        // A finished owner whose supervisors have confirmed every tree it holds
+        // is settled here, from that evidence, before the prune below. A
+        // running owner is never settled, so a Reviewer's legs keep their
+        // capacity until the whole review has ended.
+        for owner in self.running_handles.read().await.values().filter(|r| r.handle.is_finished()) {
+            settle_confirmed(&owner.termination);
+        }
+        for owner in self.reviewing_handles.read().await.values().filter(|r| r.handle.is_finished()) {
+            settle_confirmed(&owner.termination);
+        }
         // A finished handle alone does not release a Worker: a panic skips the
         // run's cleanup, and the tree may still be alive. An entry is pruned
         // only once it is finished and its termination is confirmed.
@@ -25060,6 +25262,73 @@ VERDICT: APPROVED"
             assert_eq!(free_permits(&executor), limit, "the permit is released exactly once");
             executor.stop_task(task_id).await.expect("a repeated stop is harmless");
             assert_eq!(free_permits(&executor), limit, "a repeated stop releases nothing more");
+        }
+
+        /// Waits until the supervisor of the owner's retained authority reports
+        /// its tree confirmed ended. The report is observed, not recorded.
+        async fn await_confirmed_report(owner: &Arc<std::sync::Mutex<Termination>>) {
+            let authority = owner
+                .lock()
+                .unwrap()
+                .process
+                .clone()
+                .expect("the panicked launch left its process authority registered");
+            let mut exit = authority.exit_receiver();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                exit.wait_for(|report| {
+                    matches!(
+                        report,
+                        Some(Ok(crate::process_tree::Exit {
+                            group: crate::process_tree::TreeEnd::Confirmed,
+                            ..
+                        }))
+                    )
+                }),
+            )
+            .await
+            .expect("the supervisor reports the drop-requested kill")
+            .expect("the supervisor stays alive while its report is awaited");
+        }
+
+        /// Production-path Reviewer regression, automatic settlement. The same
+        /// panic with a dropped runner, settled by the next poller pass once the
+        /// supervisor's confirmed report exists. No Stop is needed, and the
+        /// finished owner is removed by that pass.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_dropped_runner_settles_on_the_next_poll_once_its_supervisor_confirms() {
+            let _path_guard = PATH_LOCK.lock().await;
+            let _mock = MockClaude::install("review");
+            let (repo, base_commit) = git_repo_with_change();
+            let working_dir = repo.path().to_str().unwrap().to_string();
+            let (executor, task_id, owner, limit) =
+                panicked_review(false, &working_dir, &base_commit).await;
+            let panicked_review_id = executor.reviewing_handles.read().await.get(&task_id).map(|r| r.review_id);
+            await_confirmed_report(&owner).await;
+            assert!(!owner.lock().unwrap().cleaned, "nothing settles before a poll pass");
+
+            executor.poll_once_for_test().await;
+
+            assert!(owner.lock().unwrap().cleaned, "the poll settles the finished review from its report");
+            let still_held = executor
+                .reviewing_handles
+                .read()
+                .await
+                .values()
+                .any(|r| Arc::ptr_eq(&r.termination, &owner));
+            assert!(!still_held, "the settled owner is removed by the same pass");
+            // The same pass may relaunch the Task's review, which is the existing
+            // admission rule for a review-ready Task with no live owner. That
+            // relaunch takes exactly one permit; the settled owner's permit is back.
+            let relaunched = executor.reviewing_handles.read().await.get(&task_id).map(|r| r.review_id);
+            assert_ne!(relaunched, panicked_review_id, "the settled review is not the one holding capacity");
+            drop(owner);
+            let reserved = usize::from(relaunched.is_some());
+            assert_eq!(
+                free_permits(&executor),
+                limit - reserved,
+                "the settled permit returns exactly once; only a relaunch holds one"
+            );
         }
 
         /// Production-path Reviewer regression, dropped-runner case. The same
