@@ -273,6 +273,9 @@ mod spawn_boundary_tests {
     /// The supervisor is a task on the current runtime, so no child may be
     /// created without one. Outside a runtime the launch must refuse before the
     /// child is created: the launch closure is never reached.
+    // The launch closure's return type is fixed by `launch_supervised`, whose
+    // `StartError` is large; the lint is about that signature, not this test.
+    #[allow(clippy::result_large_err)]
     #[test]
     fn no_child_is_created_outside_a_runtime() {
         let mut command = Command::new("true");
