@@ -72,7 +72,7 @@ impl CodingRunner {
     pub async fn start_opencode(
         config: OpenCodeRunConfig,
         lease: Option<ProviderLease>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, LaunchError> {
         OpenCodeRunner::start(config, lease).await.map(Self::OpenCode)
     }
 

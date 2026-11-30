@@ -146,24 +146,6 @@ fn workspace_context(root: &std::path::Path) -> WorkspaceContext {
     WorkspaceContext { text, skipped }
 }
 
-/// Why a coding run did not start. A refusal is decided before any process is
-/// spawned, so no provider runs behind it. A failure after the attempt to
-/// start may have left a process, and it keeps the recovery rules.
-struct StartFailure {
-    message: String,
-    refused_before_spawn: bool,
-}
-
-impl StartFailure {
-    fn refused(message: String) -> Self {
-        Self { message, refused_before_spawn: true }
-    }
-
-    fn failed(message: String) -> Self {
-        Self { message, refused_before_spawn: false }
-    }
-}
-
 /// Starts an OpenCode Worker for a Task. Each input OpenCode cannot honor is
 /// refused here; none is dropped silently. That covers the model choice and the
 /// host platform. No coding run gives OpenCode an extra directory, so that
@@ -247,9 +229,9 @@ async fn start_opencode_run(
     model: Option<String>,
     instructions: Option<String>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
-) -> Result<CodingRunner, StartFailure> {
+) -> Result<CodingRunner, LaunchError> {
     if let Some(message) = opencode_refusal(model.as_deref()) {
-        return Err(StartFailure::refused(message));
+        return Err(LaunchError::before_spawn(message));
     }
     // OpenCode has no system-prompt slot, so the rule Claude receives as an
     // appended system prompt is sent ahead of the Task prompt.
@@ -269,17 +251,6 @@ async fn start_opencode_run(
         lease,
     )
     .await
-    .map_err(StartFailure::failed)
-}
-
-/// A start failure that was not a refusal may have spawned a process, so it is
-/// a start that may have edited the checkout, not one that never started.
-fn opencode_start_failure(failure: StartFailure) -> LaunchError {
-    if failure.refused_before_spawn {
-        LaunchError::before_spawn(failure.message)
-    } else {
-        LaunchError::after_spawn(failure.message)
-    }
 }
 
 /// A coding run whose start is on disk.
@@ -1256,6 +1227,153 @@ struct RunningTask {
     /// run's status is readable from the moment it is registered, not only
     /// once the future has inserted its record.
     execution_id: Option<Uuid>,
+    /// Shared with the run's future, which records here whether its process
+    /// tree is still owned. Shared rather than kept only in this entry, because
+    /// a stop takes the entry out of the map while it joins the future.
+    termination: Arc<std::sync::Mutex<Termination>>,
+}
+
+/// What a Worker run knows about its process tree. The entry owns the tree
+/// until positive evidence says it ended: only a completed kill sets `cleaned`.
+#[derive(Default)]
+struct Termination {
+    /// Some while the tree may still be alive: the runner is owned here.
+    runner: Option<Arc<CodingRunner>>,
+    /// Why termination was not confirmed, shown to the Human.
+    unconfirmed: Option<String>,
+    /// Set only by a completed kill, or by a run that never launched a process.
+    cleaned: bool,
+}
+
+/// Termination state for an entry that never had a process tree to confirm.
+fn released_termination() -> Arc<std::sync::Mutex<Termination>> {
+    Arc::new(std::sync::Mutex::new(Termination {
+        runner: None,
+        unconfirmed: None,
+        cleaned: true,
+    }))
+}
+
+impl RunningTask {
+    fn is_cleaned(&self) -> bool {
+        self.termination.lock().unwrap().cleaned
+    }
+}
+
+/// Remove `task_id`'s Worker entry only if it still belongs to `execution_id`
+/// and its termination is confirmed. A future removes itself through this, so a
+/// stale completion cannot remove a newer owner, and an unconfirmed tree stays
+/// owned.
+async fn remove_running_if_execution(
+    handles: &RwLock<HashMap<Uuid, RunningTask>>,
+    task_id: Uuid,
+    execution_id: Uuid,
+) {
+    let mut handles = handles.write().await;
+    if handles
+        .get(&task_id)
+        .is_some_and(|owner| owner.execution_id == Some(execution_id) && owner.is_cleaned())
+    {
+        handles.remove(&task_id);
+    }
+}
+
+/// Remove a review entry only if it still belongs to `review_id` and its tree
+/// is confirmed ended. Same rule as [`remove_running_if_execution`].
+async fn remove_reviewing_if_execution(
+    handles: &RwLock<HashMap<Uuid, ReviewOwner>>,
+    task_id: Uuid,
+    review_id: Uuid,
+) {
+    let mut handles = handles.write().await;
+    if handles
+        .get(&task_id)
+        .is_some_and(|owner| owner.review_id == review_id && owner.termination.lock().unwrap().cleaned)
+    {
+        handles.remove(&task_id);
+    }
+}
+
+/// The message a Task is held with when its process tree is not confirmed ended.
+fn unconfirmed_message(reason: &str) -> String {
+    format!(
+        "The Worker's process tree could not be confirmed ended ({reason}). The Task Checkout was preserved; the Task is held for recovery until termination is confirmed."
+    )
+}
+
+/// Record the outcome of a kill in the owner's termination state. A confirmed
+/// kill releases the tree; a failed one keeps the runner owned and the reason.
+fn record_termination(termination: &Arc<std::sync::Mutex<Termination>>, killed: &Result<(), String>) {
+    let mut state = termination.lock().unwrap();
+    match killed {
+        Ok(()) => {
+            state.runner = None;
+            state.unconfirmed = None;
+            state.cleaned = true;
+        }
+        Err(reason) => state.unconfirmed = Some(unconfirmed_message(reason)),
+    }
+}
+
+/// Why an owner still holds its tree, if it does: an unconfirmed kill, or a
+/// finished run that ended without confirming its cleanup.
+fn held_reason(finished: bool, state: &Termination) -> Option<String> {
+    state.unconfirmed.clone().or_else(|| {
+        (finished && !state.cleaned).then(|| "its run ended without confirming its process tree".to_string())
+    })
+}
+
+#[cfg(test)]
+mod unhandled_hold_tests {
+    use super::*;
+
+    /// Negative control: an owner that was never released but has no handle to
+    /// end must not be confirmed ended by a retry.
+    #[tokio::test]
+    async fn a_hold_without_a_handle_is_never_confirmed_by_a_retry() {
+        let held = Arc::new(std::sync::Mutex::new(Termination {
+            runner: None,
+            unconfirmed: Some("the launch failed".into()),
+            cleaned: false,
+        }));
+        assert!(kill_held_tree(&held, false).await.is_err());
+        assert!(kill_held_tree(&released_termination(), false).await.is_ok());
+    }
+}
+
+/// Kill the tree a `Termination` still holds, once and bounded by
+/// [`AGENT_SHUTDOWN_TIMEOUT`]. Nothing is recorded until the kill returns, so a
+/// caller dropped mid-kill leaves the state as it was. Nothing held: a no-op.
+async fn kill_held_tree(
+    termination: &Arc<std::sync::Mutex<Termination>>,
+    injected_failure: bool,
+) -> Result<(), String> {
+    let runner = {
+        let state = termination.lock().unwrap();
+        match state.runner.clone() {
+            Some(runner) => runner,
+            // Nothing to end. An owner that is not released but has no handle
+            // (a launch that may have started a process) cannot be confirmed.
+            None => {
+                return if state.cleaned {
+                    Ok(())
+                } else {
+                    Err("the launch that may have started a process left no handle to end it".to_string())
+                };
+            }
+        }
+    };
+    let killed = match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, runner.kill()).await {
+        Ok(result) => result,
+        Err(_) => Err("the retry did not finish within its bound".to_string()),
+    };
+    let killed = if injected_failure {
+        Err("injected by a test: termination was not confirmed".to_string())
+    } else {
+        killed
+    };
+    record_termination(termination, &killed);
+    killed
 }
 
 /// A fresh Project Conversation Run registered with the existing executor.
@@ -1304,6 +1422,17 @@ impl Drop for ProjectRunLease {
 struct ReviewOwner {
     handle: OwnerJoin,
     cancel: tokio::sync::watch::Sender<bool>,
+    /// Identifies this review, so its own removal cannot remove a newer one.
+    review_id: Uuid,
+    /// Shared with the review's future, as for [`RunningTask`]: a review that
+    /// ends with an unconfirmed tree keeps the entry, and the Stop retries it.
+    termination: Arc<std::sync::Mutex<Termination>>,
+}
+
+impl ReviewOwner {
+    fn is_cleaned(&self) -> bool {
+        self.termination.lock().unwrap().cleaned
+    }
 }
 
 /// The join handle of a live execution or review owner, shared between its
@@ -1354,6 +1483,13 @@ impl OwnerJoin {
             JoinState::Joining => false,
             JoinState::Joined => true,
         }
+    }
+
+    /// Whether a stop has joined this owner and finished with it. A finished
+    /// handle that no stop has joined is not joined: its own cleanup may still
+    /// be pending.
+    fn is_joined(&self) -> bool {
+        matches!(&*self.lock(), JoinState::Joined)
     }
 
     /// Whether `other` names this same owner (the same map value), so a stop
@@ -2244,20 +2380,28 @@ const START_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_sec
 /// never dies cannot fill the run's output with identical lines.
 const START_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What an interrupted start came to, once it had settled or been ended.
+enum InterruptedStart {
+    /// No process remains: the start released what it had, or the process it
+    /// produced was confirmed ended and reaped.
+    Ended,
+    /// The start failed after a process may have been created, and no handle to
+    /// end it can be retried: the owner stays held with this reason.
+    Unresolved(String),
+}
+
 /// Makes one attempt to end a provider start that a stop interrupted: polls it
-/// to its end under a bound, then ends and reaps the process it produced under a
-/// bound. `runner` keeps a started run between attempts. `Ok` means the end is
-/// confirmed; `Err` means it is not yet, and the caller must keep `start` and
-/// `runner` alive and try again rather than drop them.
+/// to its settlement under a bound, then ends and reaps the process it produced
+/// under a bound. `settled` keeps the outcome between attempts, so a start that
+/// has settled is never polled again. `Err` means the end is not yet confirmed,
+/// and the caller must keep `start` and `settled` alive and try again.
 async fn end_interrupted_start(
-    start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, StartFailure>>>,
-    runner: &mut Option<CodingRunner>,
-) -> Result<(), String> {
-    if runner.is_none() {
+    start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, LaunchError>>>,
+    settled: &mut Option<Result<CodingRunner, LaunchError>>,
+) -> Result<InterruptedStart, String> {
+    if settled.is_none() {
         match tokio::time::timeout(START_END_TIMEOUT, start).await {
-            // Nothing was started, or the start failed and released what it had.
-            Ok(Err(_)) => return Ok(()),
-            Ok(Ok(started)) => *runner = Some(started),
+            Ok(result) => *settled = Some(result),
             Err(_) => {
                 return Err(format!(
                     "The provider was still starting {} seconds after it was stopped; its start is kept, and its process group is not yet confirmed ended.",
@@ -2266,21 +2410,19 @@ async fn end_interrupted_start(
             }
         }
     }
-    let Some(started) = runner.as_ref() else {
-        return Ok(());
-    };
-    match tokio::time::timeout(START_REAP_TIMEOUT, started.kill()).await {
-        Ok(Ok(())) => {
-            *runner = None;
-            Ok(())
-        }
-        Ok(Err(error)) => Err(format!(
-            "The provider started and was stopped, but its process group could not be confirmed ended: {error}"
-        )),
-        Err(_) => Err(format!(
-            "The provider started and was stopped, but its process group was not confirmed ended within {} seconds.",
-            START_REAP_TIMEOUT.as_secs()
-        )),
+    match settled.as_ref().expect("the start settled above") {
+        Err(error) if !error.owner_remains() => Ok(InterruptedStart::Ended),
+        Err(error) => Ok(InterruptedStart::Unresolved(error.to_string())),
+        Ok(started) => match tokio::time::timeout(START_REAP_TIMEOUT, started.kill()).await {
+            Ok(Ok(())) => Ok(InterruptedStart::Ended),
+            Ok(Err(error)) => Err(format!(
+                "The provider started and was stopped, but its process group could not be confirmed ended: {error}"
+            )),
+            Err(_) => Err(format!(
+                "The provider started and was stopped, but its process group was not confirmed ended within {} seconds.",
+                START_REAP_TIMEOUT.as_secs()
+            )),
+        },
     }
 }
 
@@ -2305,6 +2447,10 @@ pub struct TaskExecutor {
     /// and is not held while that guard is. It serializes announcers only, so
     /// readers of the execution map are never blocked by an announcement.
     announcements: Arc<tokio::sync::Mutex<()>>,
+    /// Test seam: makes the next run cleanups report an unconfirmed termination
+    /// after their real kill, so the recovery path can be exercised.
+    #[cfg(test)]
+    force_unconfirmed_termination: Arc<std::sync::atomic::AtomicBool>,
     reviewing_handles: Arc<RwLock<HashMap<Uuid, ReviewOwner>>>,
     /// Tasks whose run is being ended right now; see [`StoppingMark`].
     ending_runs: Arc<std::sync::Mutex<HashMap<Uuid, Option<Uuid>>>>,
@@ -2646,6 +2792,8 @@ impl TaskExecutor {
             executions: config.executions,
             running_handles: Arc::new(RwLock::new(HashMap::new())),
             announcements: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            force_unconfirmed_termination: Arc::default(),
             reviewing_handles: Arc::new(RwLock::new(HashMap::new())),
             ending_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pr_helper_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2833,6 +2981,8 @@ impl TaskExecutor {
         let mut task_ids = self.running_handles.read().await.keys().copied().collect::<Vec<_>>();
         task_ids.extend(self.reviewing_handles.read().await.keys().copied());
         task_ids.extend(self.pr_helper_handles.lock().unwrap().keys().copied());
+        // A tree whose termination is unconfirmed is retried here, and a shutdown
+        // that cannot confirm it reports that instead of completing.
         task_ids.sort_unstable();
         task_ids.dedup();
         let mut first_error = None;
@@ -2841,6 +2991,7 @@ impl TaskExecutor {
                 let lease = self.lifecycle.acquire(task_id).await?;
                 self.end_task_owners_under_lease(task_id).await?;
                 self.end_pr_helper_owner_under_lease(task_id).await?;
+                self.retry_unconfirmed_termination(task_id).await?;
                 drop(lease);
                 Ok::<(), String>(())
             }
@@ -3139,6 +3290,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(tokio::spawn(std::future::pending::<()>())),
                 cancel,
                 execution_id: None,
@@ -3174,19 +3326,24 @@ impl TaskExecutor {
     }
 
     pub async fn is_task_running(&self, task_id: Uuid) -> bool {
+        // An entry is live until a stop has joined it, and for as long as its
+        // process tree is not confirmed ended: a panic skips the future's own
+        // cleanup, and a finished handle is not evidence that the tree is gone.
+        // A joined entry whose end is confirmed is not live; the next stop
+        // removes it.
         let running = self
             .running_handles
             .read()
             .await
             .get(&task_id)
-            .is_some_and(|r| !r.handle.is_finished());
+            .is_some_and(|r| !r.handle.is_joined() || !r.is_cleaned());
         running
             || self
                 .reviewing_handles
                 .read()
                 .await
                 .get(&task_id)
-                .is_some_and(|r| !r.handle.is_finished())
+                .is_some_and(|r| !r.handle.is_joined() || !r.is_cleaned())
             // A PR helper -- read-only or edit-capable alike -- reads (and an
             // edit-capable one writes) the same checkout an execution or
             // review does, so the same "would deleting/reattaching this
@@ -3300,20 +3457,17 @@ impl TaskExecutor {
         // agree.
         self.reconcile_admission().await;
 
-        // A panic inside a spawned task's future skips its own cleanup code
-        // entirely (unwinding runs no further statements in that task), so it
-        // cannot be relied on to remove its own entry. Pruning finished
-        // handles here — reachable on every poll tick — is the backstop that
-        // catches that case regardless of which future code path forgets to
-        // clean up after itself.
+        // A finished handle alone does not release a Worker: a panic skips the
+        // run's cleanup, and the tree may still be alive. An entry is pruned
+        // only once it is finished and its termination is confirmed.
         self.running_handles
             .write()
             .await
-            .retain(|_, r| !r.handle.is_finished());
+            .retain(|_, r| !(r.handle.is_finished() && r.is_cleaned()));
         self.reviewing_handles
             .write()
             .await
-            .retain(|_, r| !r.handle.is_finished());
+            .retain(|_, r| !(r.handle.is_finished() && r.is_cleaned()));
 
         // Review-ready work is admitted *before* any new coding execution
         // this pass. Otherwise a queue that never empties keeps handing every
@@ -6214,6 +6368,18 @@ impl TaskExecutor {
         request: StartRequest,
         external_permit: Option<AdmissionPermit>,
     ) -> Result<bool, String> {
+        // A run whose process tree is not confirmed ended still owns the Task
+        // Checkout, so no successor starts over it. Asked before the running
+        // check, so the refusal names the unconfirmed tree rather than a run.
+        // A pending start declines quietly, as for a running Task.
+        if self.task_unresolved(task_id).await {
+            return match request {
+                StartRequest::Pending => Ok(false),
+                StartRequest::Direct | StartRequest::NewAttempt { .. } => Err(format!(
+                    "task {task_id} was not started: its previous run's process tree is not confirmed ended. Ask for Stop again to retry the termination."
+                )),
+            };
+        }
         // One agent per task. Asked before the task is read: a run's future
         // writes its outcome without the lease and only then leaves
         // `running_handles`, so once this says nothing is running, the read
@@ -6648,6 +6814,8 @@ impl TaskExecutor {
         let storage = self.storage.clone();
         let working_dir_for_commit = working_dir.clone();
         let run_tools = self.run_tools.clone();
+        #[cfg(test)]
+        let force_unconfirmed = self.force_unconfirmed_termination.clone();
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         // Named before the future exists so the registered run can already be
         // asked its status; the future records the execution under this id.
@@ -6659,6 +6827,16 @@ impl TaskExecutor {
         // lock, but only to remove itself once it is finished, so it waits
         // here rather than deadlocking.
         let mut handles = self.running_handles.write().await;
+        // Release-mode guard, before the spawn: an existing entry means another
+        // owner for this Task, and inserting over it would drop that owner.
+        // Admission under the lease makes this unreachable.
+        if handles.contains_key(&task_id) {
+            return Err(format!("task {task_id} already has an agent working on it"));
+        }
+        // Created with the entry, before the spawn, so the runner has an owner
+        // from the moment the future can start a process.
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        let termination_run = termination.clone();
         // The execution is recorded Starting, and announced, under the same lock
         // that registers the handle. A stop finds the handle only after this
         // lock is released, so it always finds the record too; no stop can be
@@ -6682,6 +6860,7 @@ impl TaskExecutor {
         });
 
         let handle = tokio::spawn(async move {
+            let termination = termination_run;
             // Held for the whole life of this future, not just the
             // synchronous call that started it: capacity is returned when
             // `_permit` drops, which is exactly when this future -- the
@@ -6749,7 +6928,6 @@ impl TaskExecutor {
                         json_schema: None,
                     }, lease)
                     .await
-                    .map_err(|e| StartFailure::failed(e.to_string()))
                 };
                 #[cfg(test)]
                 await_provider_start_hold(task_id, hold_cancel).await;
@@ -6767,17 +6945,17 @@ impl TaskExecutor {
                 _ = cancelled.changed() => None,
             };
             let runner = match started {
-                Some(Ok(r)) => r,
+                Some(Ok(r)) => Arc::new(r),
                 Some(Err(e)) => {
-                    let msg = format!("Failed to start {}: {}", provider.label(), e.message);
+                    let msg = format!("Failed to start {}: {e}", provider.label());
                     record_output(&logs, execution_id, LogLevel::Error, msg.clone()).await;
                     let ended = RunEnd {
                         run,
                         tools: take_run_tools(&run_tools, task_id),
                         timeline_reason: None,
                     };
-                    // A refusal left no process behind, so the Task is not
-                    // sent to recovery for a provider that never ran.
+                    // A launch that left no process, or confirmed its process
+                    // ended, is not sent to recovery. An unresolved one is.
                     Self::set_task_error_static_with_provider_exit(
                         &tasks,
                         &storage,
@@ -6785,13 +6963,18 @@ impl TaskExecutor {
                         task_id,
                         &msg,
                         Some(ended),
-                        e.refused_before_spawn,
+                        !e.owner_remains(),
                     )
                     .await;
                     // This early return skips the removal after `runner.wait()`
-                    // below, so it must remove itself here or this slot never
-                    // frees up.
-                    running_handles.write().await.remove(&task_id);
+                    // below, so it removes itself here, unless the launch may
+                    // have left a process: that entry stays owned, with its reason.
+                    if e.owner_remains() {
+                        termination.lock().unwrap().unconfirmed = Some(unconfirmed_message(&e.to_string()));
+                    } else {
+                        termination.lock().unwrap().cleaned = true;
+                        remove_running_if_execution(&running_handles, task_id, execution_id).await;
+                    }
                     if let Some(exec) = executions.write().await.get_mut(&execution_id) {
                         exec.status = AgentStatus::Failed(msg.clone());
                         exec.stopped_at = Some(chrono::Utc::now());
@@ -6807,22 +6990,20 @@ impl TaskExecutor {
                 None => {
                     // Stopped while the provider was starting: no run exists to
                     // wait for, but a process the start spawned must be ended and
-                    // reaped before the stop is reported complete. The handle stays
-                    // registered until then, so the stop keeps waiting on this owner.
-                    // Until the end is confirmed this owner keeps the start, any
-                    // runner it produced, and its handle registered. A failed
-                    // attempt is logged and retried; it is never dropped, because
-                    // dropping signals the group without reaping it. A stop that
-                    // waits on this owner is refused, not answered as ended.
-                    let mut interrupted_runner = None;
+                    // reaped before the stop is reported complete. The owner stays
+                    // registered, and its tree stays owned, until that is confirmed.
+                    // A failed attempt is logged and retried; it is never dropped,
+                    // because dropping signals the group without reaping it.
+                    let mut settled = None;
                     let mut delay = START_END_TIMEOUT;
                     let mut attempts: u32 = 0;
                     let mut last_report: Option<std::time::Instant> = None;
-                    loop {
-                        match end_interrupted_start(start.as_mut(), &mut interrupted_runner).await {
-                            Ok(()) => break,
+                    let outcome = loop {
+                        match end_interrupted_start(start.as_mut(), &mut settled).await {
+                            Ok(outcome) => break outcome,
                             Err(message) => {
                                 attempts = attempts.saturating_add(1);
+                                termination.lock().unwrap().unconfirmed = Some(unconfirmed_message(&message));
                                 if last_report.is_none_or(|at| at.elapsed() >= START_STOP_REPORT_INTERVAL) {
                                     last_report = Some(std::time::Instant::now());
                                     let shown = format!(
@@ -6839,16 +7020,58 @@ impl TaskExecutor {
                                 delay = (delay * 2).min(START_RETRY_MAX_DELAY);
                             }
                         }
+                    };
+                    match outcome {
+                        InterruptedStart::Ended => {
+                            // A confirmed end is the only evidence that releases the entry.
+                            {
+                                let mut state = termination.lock().unwrap();
+                                state.runner = None;
+                                state.unconfirmed = None;
+                                state.cleaned = true;
+                            }
+                            remove_running_if_execution(&running_handles, task_id, execution_id).await;
+                            if let Some(exec) = executions.write().await.get_mut(&execution_id) {
+                                exec.status = AgentStatus::Stopped;
+                                exec.stopped_at = Some(chrono::Utc::now());
+                            }
+                            announcer.end = AgentStatus::Stopped;
+                        }
+                        InterruptedStart::Unresolved(reason) => {
+                            // The start may have left a process, and no retry can end it:
+                            // the entry keeps its reason and stays owned, and the Task is
+                            // sent to recovery. Nothing removes the entry here.
+                            let message = unconfirmed_message(&reason);
+                            termination.lock().unwrap().unconfirmed = Some(message.clone());
+                            record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
+                            let ended = RunEnd {
+                                run,
+                                tools: take_run_tools(&run_tools, task_id),
+                                timeline_reason: None,
+                            };
+                            Self::set_task_error_static_with_provider_exit(
+                                &tasks,
+                                &storage,
+                                &events,
+                                task_id,
+                                &message,
+                                Some(ended),
+                                false,
+                            )
+                            .await;
+                            if let Some(exec) = executions.write().await.get_mut(&execution_id) {
+                                exec.status = AgentStatus::Stopped;
+                                exec.stopped_at = Some(chrono::Utc::now());
+                            }
+                            announcer.end = AgentStatus::Stopped;
+                        }
                     }
-                    running_handles.write().await.remove(&task_id);
-                    if let Some(exec) = executions.write().await.get_mut(&execution_id) {
-                        exec.status = AgentStatus::Stopped;
-                        exec.stopped_at = Some(chrono::Utc::now());
-                    }
-                    announcer.end = AgentStatus::Stopped;
                     return;
                 }
             };
+
+            // The entry now owns the process tree until a completed kill releases it.
+            termination.lock().unwrap().runner = Some(runner.clone());
 
             // A stop that reached the run while the provider was starting has
             // already recorded and announced Stopping; that stays the status.
@@ -7076,14 +7299,42 @@ impl TaskExecutor {
             }
 
             // Cleanup — the one path every outcome reaches, cancellation
-            // included.
-            let _ = runner.kill().await;
+            // included. An unconfirmed termination is not a stop: the runner
+            // stays held in its owner entry, and the Task is held for recovery.
+            #[allow(unused_mut)]
+            let mut killed = runner.kill().await;
+            #[cfg(test)]
+            if force_unconfirmed.load(std::sync::atomic::Ordering::SeqCst) {
+                killed = Err("injected by a test: termination was not confirmed".to_string());
+            }
             // A stopped run's calls are recorded by `stop_task` once this
             // future has ended, so the ones already sent are handled first.
             if let Some(drain) = event_drain.take() {
                 drain.drain().await;
             }
-            running_handles.write().await.remove(&task_id);
+            match killed {
+                Ok(()) => {
+                    // A completed kill is the only evidence that releases the tree.
+                    {
+                        let mut state = termination.lock().unwrap();
+                        state.runner = None;
+                        state.unconfirmed = None;
+                        state.cleaned = true;
+                    }
+                    remove_running_if_execution(&running_handles, task_id, execution_id).await;
+                }
+                Err(reason) => {
+                    // Not confirmed: the entry keeps the runner and stays in the map,
+                    // so the tree stays owned and the Task stays held. Nothing removes it
+                    // here; a stop or a retry does, once termination is confirmed.
+                    let message = unconfirmed_message(&reason);
+                    termination.lock().unwrap().unconfirmed = Some(message.clone());
+                    record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
+                    let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
+                    Self::set_task_error_static(&tasks, &storage, &events, task_id, &message, Some(ended)).await;
+                    ending = Some(AgentEvent::Error { task_id: task_id.to_string(), message });
+                }
+            }
 
             if let Some(exec) = executions.write().await.get_mut(&execution_id) {
                 // A run that ended in failure is recorded as one, as a run
@@ -7107,6 +7358,7 @@ impl TaskExecutor {
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: Some(execution_id),
+                termination,
             },
         );
         Ok(true)
@@ -7217,6 +7469,115 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Retry the termination of a Worker run whose tree is not confirmed ended.
+    /// Only a completed kill releases the entry, and the runner is cloned out
+    /// before the bounded kill, so a cancelled retry leaves the state unchanged.
+    /// `Ok(false)` when no Worker entry holds an unconfirmed tree.
+    async fn retry_worker_termination(&self, task_id: Uuid) -> Result<bool, String> {
+        let (termination, execution_id) = {
+            let handles = self.running_handles.read().await;
+            let Some(owner) = handles.get(&task_id) else {
+                return Ok(false);
+            };
+            if owner.is_cleaned() {
+                return Ok(false);
+            }
+            // A live future still owns its own cleanup; only a finished one is retried.
+            if !owner.handle.is_finished() {
+                return Err(format!(
+                    "the agent for task {task_id} is still finishing up; nothing was changed, so this can simply be asked for again shortly"
+                ));
+            }
+            (owner.termination.clone(), owner.execution_id)
+        };
+        if termination.lock().unwrap().runner.is_none() {
+            return Ok(false);
+        }
+        match kill_held_tree(&termination, self.injected_termination_failure()).await {
+            Ok(()) => {
+                if let Some(execution_id) = execution_id {
+                    remove_running_if_execution(&self.running_handles, task_id, execution_id).await;
+                }
+                Ok(true)
+            }
+            Err(reason) => Err(format!(
+                "Stop was not confirmed: the Worker's process tree is still not confirmed ended ({reason}). Nothing was changed; ask for the Stop again."
+            )),
+        }
+    }
+
+    /// Why `task_id` still owns a process tree that is not confirmed ended, if
+    /// it does. Both owner maps count: an entry holding an unconfirmed tree, and
+    /// a finished run that never confirmed its cleanup, keep the Task held.
+    async fn unresolved_reason(&self, task_id: Uuid) -> Option<String> {
+        let worker = self.running_handles.read().await.get(&task_id).and_then(|owner| {
+            held_reason(owner.handle.is_finished(), &owner.termination.lock().unwrap())
+        });
+        let review = self.reviewing_handles.read().await.get(&task_id).and_then(|owner| {
+            held_reason(owner.handle.is_finished(), &owner.termination.lock().unwrap())
+        });
+        worker.or(review)
+    }
+
+    /// Whether `task_id` is held by an owner whose tree is not confirmed ended.
+    async fn task_unresolved(&self, task_id: Uuid) -> bool {
+        self.unresolved_reason(task_id).await.is_some()
+    }
+
+    /// Retry the termination of an AI review whose tree was not confirmed ended,
+    /// once and bounded. `Ok(false)` when nothing is held. On confirmation the
+    /// entry is removed by identity, which releases it exactly once.
+    async fn retry_review_termination(&self, task_id: Uuid) -> Result<bool, String> {
+        let (termination, review_id) = {
+            let handles = self.reviewing_handles.read().await;
+            let Some(owner) = handles.get(&task_id) else {
+                return Ok(false);
+            };
+            if owner.is_cleaned() {
+                return Ok(false);
+            }
+            if !owner.handle.is_finished() {
+                return Err(format!(
+                    "the AI review for task {task_id} is still finishing up; nothing was changed, so this can simply be asked for again shortly"
+                ));
+            }
+            (owner.termination.clone(), owner.review_id)
+        };
+        if termination.lock().unwrap().runner.is_none() {
+            return Ok(false);
+        }
+        match kill_held_tree(&termination, self.injected_termination_failure()).await {
+            Ok(()) => {
+                remove_reviewing_if_execution(&self.reviewing_handles, task_id, review_id).await;
+                Ok(true)
+            }
+            Err(reason) => Err(format!(
+                "Stop was not confirmed: the AI review's process tree is still not confirmed ended ({reason}). Nothing was changed; ask for the Stop again."
+            )),
+        }
+    }
+
+    /// Retry the termination of whichever owner of `task_id` holds an
+    /// unconfirmed tree: a Worker first, then an AI review.
+    async fn retry_unconfirmed_termination(&self, task_id: Uuid) -> Result<bool, String> {
+        if self.retry_worker_termination(task_id).await? {
+            return Ok(true);
+        }
+        self.retry_review_termination(task_id).await
+    }
+
+    /// Test seam: whether the next termination retry is forced to fail.
+    fn injected_termination_failure(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.force_unconfirmed_termination.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     /// End a task's execution at the user's request.
     ///
     /// `Ok` means the agent process is gone *and* the stop is on disk, so a
@@ -7261,6 +7622,9 @@ impl TaskExecutor {
 
         let ended = self.end_task_owners_under_lease(task_id).await?;
         let helper_ended = self.end_pr_helper_owner_under_lease(task_id).await?;
+        // A run whose tree was not confirmed ended is still owned. A Stop that
+        // cannot confirm it refuses, and settles nothing.
+        self.retry_unconfirmed_termination(task_id).await?;
 
         // `ended` names which map actually held (and joined) a live owner,
         // which is the status the caller provably found the task in a moment
@@ -7365,19 +7729,21 @@ impl TaskExecutor {
         // An execution is joined first, then a review. Each join must finish
         // before its entry is removed, so the owner is never absent from the
         // map while it may still be running. A failed join returns with the
-        // other owner still registered and already cancelled.
+        // other owner still registered and already cancelled. An entry is
+        // released only by its own identity, and only once its tree is
+        // confirmed ended: a finished handle alone is not that evidence.
         let mut ended = None;
         if let Some((join, _, _)) = running {
             await_owner_exit(&join, "agent", task_id).await?;
-            self.announce_stopped(task_id);
-            // Joined, so the entry is spent. Removed only if it is still this
-            // owner's: the run may already have removed its own. A removal
-            // cancelled here leaves a `Joined` entry that the next stop
-            // finishes and that the poll tick's retain prunes.
-            let mut handles = self.running_handles.write().await;
-            if handles.get(&task_id).is_some_and(|run| run.handle.is_same_owner(&join)) {
-                handles.remove(&task_id);
+            if !self.release_worker_owner(task_id, &join).await {
+                self.retry_worker_termination(task_id).await?;
+                if !self.release_worker_owner(task_id, &join).await {
+                    return Err(format!(
+                        "the agent for task {task_id} ended without confirming its process tree; the Task is held for recovery"
+                    ));
+                }
             }
+            self.announce_stopped(task_id);
             ended = Some(TaskStatus::InProgress);
         }
         // Whatever this join waits for (including any durable write the review
@@ -7387,15 +7753,52 @@ impl TaskExecutor {
         // never races a review that is still mid-flight.
         if let Some((join, _)) = reviewing {
             await_owner_exit(&join, "AI review", task_id).await?;
-            self.announce_stopped(task_id);
-            let mut handles = self.reviewing_handles.write().await;
-            if handles.get(&task_id).is_some_and(|review| review.handle.is_same_owner(&join)) {
-                handles.remove(&task_id);
+            if !self.release_review_owner(task_id, &join).await {
+                self.retry_review_termination(task_id).await?;
+                if !self.release_review_owner(task_id, &join).await {
+                    return Err(format!(
+                        "the AI review for task {task_id} ended without confirming its process tree; the Task is held for recovery"
+                    ));
+                }
             }
+            self.announce_stopped(task_id);
             ended = ended.or(Some(TaskStatus::AiReview));
         }
         drop(mark);
         Ok(ended)
+    }
+
+    /// Releases the Worker entry that `join` belongs to, if its tree is confirmed
+    /// ended. `true` when the entry is released or was already gone; `false` when
+    /// it is still held, so the caller must retry the termination.
+    async fn release_worker_owner(&self, task_id: Uuid, join: &OwnerJoin) -> bool {
+        let mut handles = self.running_handles.write().await;
+        match handles.get(&task_id) {
+            Some(run) if run.handle.is_same_owner(join) => {
+                if !run.is_cleaned() {
+                    return false;
+                }
+                handles.remove(&task_id);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Releases the review entry that `join` belongs to, under the same rule as
+    /// [`Self::release_worker_owner`].
+    async fn release_review_owner(&self, task_id: Uuid, join: &OwnerJoin) -> bool {
+        let mut handles = self.reviewing_handles.write().await;
+        match handles.get(&task_id) {
+            Some(review) if review.handle.is_same_owner(join) => {
+                if !review.is_cleaned() {
+                    return false;
+                }
+                handles.remove(&task_id);
+                true
+            }
+            _ => true,
+        }
     }
 
     /// Admit a new PR-helper Claude invocation for `task_id`, or refuse.
@@ -7820,10 +8223,12 @@ impl TaskExecutor {
         config: ClaudeRunConfig,
         lease: Option<crate::agents::provider_lease::ProviderLease>,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
+        termination: Arc<std::sync::Mutex<Termination>>,
     ) -> Result<Option<AgentRun>, LaunchError> {
         Self::run_started_cancellably(
             async move { CodingRunner::start_claude(config, lease).await },
             cancelled,
+            termination,
         )
         .await
     }
@@ -7833,11 +8238,29 @@ impl TaskExecutor {
     async fn run_started_cancellably(
         start: impl std::future::Future<Output = Result<CodingRunner, LaunchError>>,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
+        termination: Arc<std::sync::Mutex<Termination>>,
     ) -> Result<Option<AgentRun>, LaunchError> {
         if *cancelled.borrow() {
             return Ok(None);
         }
-        let runner = start.await?;
+        // A leg after an unconfirmed one must not start over its live tree.
+        if let Some(message) = termination.lock().unwrap().unconfirmed.clone() {
+            return Err(LaunchError::before_spawn(message));
+        }
+        // Ownership before effects: the launch may spawn a process, so the tree
+        // is owned from here until a kill confirms it ended.
+        termination.lock().unwrap().cleaned = false;
+        let runner = match start.await {
+            Ok(runner) => Arc::new(runner),
+            Err(error) => {
+                // Only a launch that proved no process existed releases the tree.
+                if !error.owner_remains() {
+                    termination.lock().unwrap().cleaned = true;
+                }
+                return Err(error);
+            }
+        };
+        termination.lock().unwrap().runner = Some(runner.clone());
         tokio::select! {
             biased;
             result = runner.wait() => {
@@ -7846,11 +8269,20 @@ impl TaskExecutor {
                 // Read after `wait()`, which has drained the stream, so the
                 // answer is complete. Only the AI Reviewer reads it.
                 let final_answer = runner.final_result_text().await;
-                let _ = runner.kill().await;
-                Ok(Some(AgentRun { success, failure, final_answer }))
+                let killed = runner.kill().await;
+                record_termination(&termination, &killed);
+                match killed {
+                    Ok(()) => Ok(Some(AgentRun { success, failure, final_answer })),
+                    // Not a verdict: the review failed, and its tree stays owned.
+                    Err(_) => {
+                        let message = termination.lock().unwrap().unconfirmed.clone();
+                        Ok(Some(AgentRun { success: false, failure: message, final_answer }))
+                    }
+                }
             }
             _ = cancelled.changed() => {
-                let _ = runner.kill().await;
+                let killed = runner.kill().await;
+                record_termination(&termination, &killed);
                 Ok(None)
             }
         }
@@ -8222,6 +8654,18 @@ impl TaskExecutor {
         let Some(_lease) = self.lifecycle.try_acquire(task_id).await else {
             return; // another lifecycle operation owns this task right now
         };
+        // An unresolved tree from an earlier run or review still owns the checkout.
+        if self.task_unresolved(task_id).await {
+            return;
+        }
+        // A Worker that owns the Task (live, or finished but not yet removed)
+        // owns its checkout too. Admission runs under the lease, which every
+        // Worker insert also holds, so this check cannot miss a Worker.
+        if self.running_handles.read().await.contains_key(&task_id)
+            || self.reviewing_handles.read().await.contains_key(&task_id)
+        {
+            return;
+        }
 
         // One owner per task, across both classes: registering a review over a
         // live execution would leave two owners for one checkout. Checked under
@@ -8426,6 +8870,11 @@ impl TaskExecutor {
 
         let tasks = self.tasks.clone();
         let reviewing_handles = self.reviewing_handles.clone();
+        // One identity and one termination state for the whole review: its
+        // legs share the tree they own, and its removals check the identity.
+        let review_id = Uuid::new_v4();
+        let termination = released_termination();
+        let termination_owner = termination.clone();
         let events = self.events.clone();
         let storage = self.storage.clone();
         // The residue record is written under the lease only for each short
@@ -8487,7 +8936,7 @@ impl TaskExecutor {
                 Ok(d) => d,
                 Err(e) => {
                     if *cancelled.borrow() {
-                        reviewing_handles.write().await.remove(&task_id);
+                        remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                         return;
                     }
                     events.agent_event(AgentEvent::Log {
@@ -8514,7 +8963,7 @@ impl TaskExecutor {
                         trail,
                     )
                     .await;
-                    reviewing_handles.write().await.remove(&task_id);
+                    remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                     return;
                 }
             };
@@ -8522,7 +8971,7 @@ impl TaskExecutor {
 
             if diff.trim().is_empty() {
                 if *cancelled.borrow() {
-                    reviewing_handles.write().await.remove(&task_id);
+                    remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                     return;
                 }
                 events.agent_event(AgentEvent::Log {
@@ -8539,7 +8988,7 @@ impl TaskExecutor {
                 )];
                 Self::transition_to_human_review(&tasks, &storage, &events, task_id, None, trail)
                     .await;
-                reviewing_handles.write().await.remove(&task_id);
+                remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                 return;
             }
 
@@ -8549,7 +8998,7 @@ impl TaskExecutor {
                 match tasks_r.get(&task_id) {
                     Some(t) => build_review_prompt(t, &diff),
                     None => {
-                        reviewing_handles.write().await.remove(&task_id);
+                        remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                         return;
                     }
                 }
@@ -8570,6 +9019,7 @@ impl TaskExecutor {
             // by the fix-agent stage and by the final signoff writes.
             let mut cancelled_for_claude = cancelled.clone();
             let working_dir_for_claude = working_dir.clone();
+            let termination_for_claude = termination.clone();
             let claude_review = async move {
                 match Self::run_cancellable_agent(
                     ClaudeRunConfig {
@@ -8595,6 +9045,7 @@ impl TaskExecutor {
                     },
                     None,
                     &mut cancelled_for_claude,
+                    termination_for_claude,
                 )
                 .await
                 {
@@ -8662,7 +9113,7 @@ impl TaskExecutor {
             // owns telling the user it ended; this future's only job past
             // this point is to get out of the way.
             if *cancelled.borrow() {
-                reviewing_handles.write().await.remove(&task_id);
+                remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                 return;
             }
 
@@ -8704,7 +9155,7 @@ impl TaskExecutor {
                         trail,
                     )
                     .await;
-                    reviewing_handles.write().await.remove(&task_id);
+                    remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                     return;
                 }
             };
@@ -8743,7 +9194,7 @@ impl TaskExecutor {
                     match tasks_r.get(&task_id) {
                         Some(t) => (build_fix_prompt(t, &findings), fix_agent_launch(t)),
                         None => {
-                            reviewing_handles.write().await.remove(&task_id);
+                            remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                             return;
                         }
                     }
@@ -8826,6 +9277,7 @@ impl TaskExecutor {
                                     },
                                     fix_lease,
                                     &mut cancelled,
+                                    termination.clone(),
                                 )
                                 .await
                             }
@@ -8845,9 +9297,9 @@ impl TaskExecutor {
                                             fix_lease,
                                         )
                                         .await
-                                        .map_err(opencode_start_failure)
                                     },
                                     &mut cancelled,
+                                    termination.clone(),
                                 )
                                 .await
                             }
@@ -8899,7 +9351,7 @@ impl TaskExecutor {
                         // A stop that arrived while the fix agent finished
                         // owns the checkout now: commit nothing into it.
                         if *cancelled.borrow() {
-                            reviewing_handles.write().await.remove(&task_id);
+                            remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                             return;
                         }
                         let (title, branch) = {
@@ -9020,7 +9472,7 @@ impl TaskExecutor {
                         // Cancelled during the fix agent's run: it has
                         // already been killed by `run_cancellable_agent`.
                         // Nothing durable is recorded on this path either.
-                        reviewing_handles.write().await.remove(&task_id);
+                        remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                         return;
                     }
                     // The reason already says whether a fix agent process
@@ -9036,7 +9488,7 @@ impl TaskExecutor {
                 };
 
                 if *cancelled.borrow() {
-                    reviewing_handles.write().await.remove(&task_id);
+                    remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
                     return;
                 }
 
@@ -9138,10 +9590,18 @@ impl TaskExecutor {
                 .await;
             }
 
-            reviewing_handles.write().await.remove(&task_id);
+            remove_reviewing_if_execution(&reviewing_handles, task_id, review_id).await;
         });
 
-        handles.insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel });
+        handles.insert(
+            task_id,
+            ReviewOwner {
+                handle: OwnerJoin::new(handle),
+                cancel,
+                review_id,
+                termination: termination_owner,
+            },
+        );
     }
 
     /// Move a task to `HumanReview`/`Complete`, durably before the board can
@@ -10008,6 +10468,12 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
     /// the task's next run replaces them. [`Self::stop_task`] does not come
     /// through here: it records its run's calls with the stop.
     async fn end_ownership_under_lease(&self, task_id: Uuid) -> Result<(), String> {
+        // A tree whose termination is unconfirmed still owns the Task Checkout.
+        // A transition must not commit past it; it is refused until a Stop confirms.
+        let unresolved = self.unresolved_reason(task_id).await;
+        if let Some(reason) = unresolved {
+            return Err(format!("this change was refused: {reason}"));
+        }
         self.end_task_owners_under_lease(task_id).await?;
         // Under the lease no run of this task can start, and the one that
         // was running has ended, so the buffer can only be that run's.
@@ -10132,6 +10598,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -10186,7 +10653,7 @@ impl TaskExecutor {
         self.reviewing_handles
             .write()
             .await
-            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel });
+            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel, review_id: Uuid::new_v4(), termination: released_termination() });
         cleaned_up
     }
 
@@ -10211,7 +10678,7 @@ impl TaskExecutor {
         self.reviewing_handles
             .write()
             .await
-            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel });
+            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel, review_id: Uuid::new_v4(), termination: released_termination() });
     }
 
     /// Register a live execution owner whose cleanup, once cancelled, makes
@@ -10254,6 +10721,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -10302,6 +10770,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -10346,6 +10815,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -10381,6 +10851,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -10403,6 +10874,7 @@ impl TaskExecutor {
         self.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -15865,7 +16337,7 @@ mod tests {
             .reviewing_handles
             .write()
             .await
-            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel });
+            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel, review_id: Uuid::new_v4(), termination: released_termination() });
 
         executor.check_and_execute().await;
 
@@ -15916,6 +16388,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -19572,7 +20045,7 @@ mod tests {
             .running_handles
             .write()
             .await
-            .insert(task_id, RunningTask { handle, cancel, execution_id: None });
+            .insert(task_id, RunningTask { handle, cancel, execution_id: None, termination: released_termination() });
         owner
     }
 
@@ -19582,7 +20055,7 @@ mod tests {
             .reviewing_handles
             .write()
             .await
-            .insert(task_id, ReviewOwner { handle, cancel });
+            .insert(task_id, ReviewOwner { handle, cancel, review_id: Uuid::new_v4(), termination: released_termination() });
         owner
     }
 
@@ -19731,6 +20204,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -19833,6 +20307,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -20041,6 +20516,7 @@ mod tests {
         executor.running_handles.write().await.insert(
             task_id,
             RunningTask {
+                termination: released_termination(),
                 handle: OwnerJoin::new(handle),
                 cancel,
                 execution_id: None,
@@ -22383,8 +22859,9 @@ VERDICT: APPROVED"
                 let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     TaskExecutor::run_started_cancellably(
-                        async move { start.await.map_err(opencode_start_failure) },
+                        async move { start.await },
                         &mut cancel_rx,
+                        released_termination(),
                     ),
                 )
                 .await
@@ -23053,7 +23530,7 @@ VERDICT: APPROVED"
                 .reviewing_handles
                 .write()
                 .await
-                .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel });
+            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel, review_id: Uuid::new_v4(), termination: released_termination() });
 
             let result = executor.stop_task(task_id).await;
             assert!(
@@ -23364,6 +23841,55 @@ VERDICT: APPROVED"
             );
         }
 
+        #[tokio::test]
+        async fn a_finished_worker_entry_still_counts_as_running() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let handle = tokio::spawn(async {});
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask { handle: OwnerJoin::new(handle), cancel, execution_id: Some(Uuid::new_v4()), termination: released_termination() },
+            );
+
+            assert!(
+                executor.is_task_running(task_id).await,
+                "a finished entry with no removal yet still owns the Task"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stale_worker_completion_cannot_remove_a_newer_owner() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let newer = Uuid::new_v4();
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask {
+                    termination: released_termination(),
+                    handle: OwnerJoin::new(tokio::spawn(std::future::pending::<()>())),
+                    cancel,
+                    execution_id: Some(newer),
+                },
+            );
+
+            remove_running_if_execution(&executor.running_handles, task_id, Uuid::new_v4()).await;
+            assert!(
+                executor.running_handles.read().await.contains_key(&task_id),
+                "an old execution's completion must not remove the newer owner"
+            );
+
+            remove_running_if_execution(&executor.running_handles, task_id, newer).await;
+            assert!(
+                !executor.running_handles.read().await.contains_key(&task_id),
+                "the owning execution removes its own entry"
+            );
+        }
+
         /// A review must not register over a live execution of the same Task:
         /// that would leave two owners for one checkout.
         #[tokio::test]
@@ -23382,6 +23908,11 @@ VERDICT: APPROVED"
                 "a review must not register while an execution owns the Task"
             );
             assert!(executor.running_handles.read().await.contains_key(&task_id));
+            assert_eq!(
+                executor.tasks.read().await.get(&task_id).unwrap().status,
+                TaskStatus::AiReview,
+                "declining is free: the task is untouched"
+            );
             execution.release.send(()).expect("the execution is still waiting for release");
         }
 
@@ -25137,6 +25668,133 @@ VERDICT: APPROVED"
                     Some("sonnet"),
                 );
             }
+        }
+
+        /// A run whose process tree is not confirmed ended is not a Stop. The Stop
+        /// is refused, the owner stays retained, the Task is held for recovery and
+        /// no successor starts. A later confirmed retry releases the owner once.
+        #[tokio::test]
+        async fn an_unconfirmed_termination_is_retained_and_released_once_confirmed() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let w = world(Class::Created).await;
+            edit_description(&w, "prompt A").await;
+            approve_input(&w, 1, None).await;
+            let agent = fake_agent().await;
+
+            w.executor.force_unconfirmed_termination.store(true, SeqCst);
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            assert!(agent_invoked(&agent).await, "the run starts");
+
+            let stop = w.executor.stop_task(w.task_id).await;
+            assert!(
+                stop.as_ref().is_err_and(|error| error.contains("not confirmed")),
+                "an unconfirmed Stop is refused, not reported as stopped: {stop:?}"
+            );
+            assert!(w.executor.task_unresolved(w.task_id).await);
+            let task = w.in_memory().await;
+            assert_eq!(task.status, TaskStatus::Error, "held in Error, not settled to Backlog");
+            assert!(task.worker_recovery_refusal().is_some(), "held for recovery");
+
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(false));
+            // The status gate also declines a Pending start, so the Direct request
+            // is what exercises the retained-owner refusal itself.
+            let lease = w.executor.lifecycle.acquire(w.task_id).await.unwrap();
+            let direct = w
+                .executor
+                .start_execution_under_lease(&lease, w.task_id, StartRequest::Direct, None)
+                .await;
+            drop(lease);
+            assert!(
+                direct.as_ref().is_err_and(|error| error.contains("not confirmed")),
+                "a Direct start is refused by the retained owner: {direct:?}"
+            );
+            assert_eq!(agent.launches("claude"), 1, "no successor is launched over the tree");
+
+            assert!(w.executor.stop_task(w.task_id).await.is_err(), "still unconfirmed");
+            assert!(w.executor.task_unresolved(w.task_id).await);
+
+            w.executor.force_unconfirmed_termination.store(false, SeqCst);
+            assert_eq!(w.executor.stop_task(w.task_id).await, Ok(()));
+            assert!(!w.executor.task_unresolved(w.task_id).await);
+            assert_eq!(w.executor.retry_unconfirmed_termination(w.task_id).await, Ok(false));
+        }
+
+        /// A Worker whose future ended before its cleanup confirmed the tree (a
+        /// panic does this) is not released by its finished handle. The prune
+        /// keeps it, a successor start declines, and only a confirmed release
+        /// lets the prune remove it.
+        #[tokio::test]
+        async fn a_finished_worker_without_confirmed_cleanup_is_kept_and_blocks_a_successor() {
+            let w = world(Class::Created).await;
+            edit_description(&w, "prompt A").await;
+            approve_input(&w, 1, None).await;
+            let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+            let handle = tokio::spawn(async {});
+            let fake_execution = Uuid::new_v4();
+            w.executor.running_handles.write().await.insert(
+                w.task_id,
+                RunningTask {
+                    handle: OwnerJoin::new(handle),
+                    cancel: tokio::sync::watch::channel(false).0,
+                    execution_id: Some(fake_execution),
+                    termination: termination.clone(),
+                },
+            );
+            // Bounded wait for the empty future to finish; nothing else is awaited.
+            for _ in 0..1000 {
+                if w.executor.task_unresolved(w.task_id).await {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(w.executor.task_unresolved(w.task_id).await, "the finished entry is unreleased");
+
+            w.executor.check_and_execute().await;
+            assert_eq!(
+                w.executor.running_handles.read().await.get(&w.task_id).and_then(|o| o.execution_id),
+                Some(fake_execution),
+                "the prune keeps an unreleased entry"
+            );
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(false));
+
+            termination.lock().unwrap().cleaned = true;
+            w.executor.check_and_execute().await;
+            // The pass may then start a run of its own for the approved Task, so
+            // the question is whether the fake entry is still the owner.
+            let owner = w.executor.running_handles.read().await.get(&w.task_id).and_then(|o| o.execution_id);
+            assert_ne!(owner, Some(fake_execution), "a confirmed entry is pruned");
+        }
+
+        /// A retained owner refuses only its own Task. A Stop and a start for an
+        /// unrelated Task are not refused on account of it.
+        #[tokio::test]
+        async fn a_retained_owner_refuses_only_its_own_task() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let w = world(Class::Created).await;
+            edit_description(&w, "prompt A").await;
+            approve_input(&w, 1, None).await;
+            let agent = fake_agent().await;
+
+            w.executor.force_unconfirmed_termination.store(true, SeqCst);
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            assert!(agent_invoked(&agent).await, "the run starts");
+            assert!(w.executor.stop_task(w.task_id).await.is_err(), "its own Stop is refused");
+
+            let unrelated = Uuid::new_v4();
+            let stop = w.executor.stop_task(unrelated).await;
+            assert!(
+                stop.as_ref().err().is_none_or(|error| !error.contains("not confirmed")),
+                "an unrelated Stop is not refused by this owner: {stop:?}"
+            );
+            let start = w.executor.spawn_task_execution(unrelated, None).await;
+            assert!(
+                start.as_ref().err().is_none_or(|error| !error.contains("not confirmed")),
+                "an unrelated start is not refused by this owner: {start:?}"
+            );
+            assert!(w.executor.task_unresolved(w.task_id).await);
+
+            w.executor.force_unconfirmed_termination.store(false, SeqCst);
+            assert_eq!(w.executor.stop_task(w.task_id).await, Ok(()));
         }
 
         /// The approval named `sonnet`; the reviewer was replaced before the start.
@@ -28791,7 +29449,8 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
-                    handle: OwnerJoin::new(handle),
+                termination: released_termination(),
+                handle: OwnerJoin::new(handle),
                     cancel,
                     execution_id: Some(execution_id),
                 },
@@ -28872,7 +29531,8 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
-                    handle: OwnerJoin::new(handle),
+                termination: released_termination(),
+                handle: OwnerJoin::new(handle),
                     cancel,
                     execution_id: Some(Uuid::new_v4()),
                 },
@@ -28954,7 +29614,7 @@ VERDICT: APPROVED"
                 .reviewing_handles
                 .write()
                 .await
-                .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel });
+            .insert(task_id, ReviewOwner { handle: OwnerJoin::new(handle), cancel, review_id: Uuid::new_v4(), termination: released_termination() });
 
             let run = executor.task_run(task_id).await;
             assert!(run.live);
@@ -29077,7 +29737,8 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
-                    handle: OwnerJoin::new(handle),
+                termination: released_termination(),
+                handle: OwnerJoin::new(handle),
                     cancel,
                     execution_id: Some(execution_id),
                 },
@@ -29175,7 +29836,8 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
-                    handle: OwnerJoin::new(handle),
+                termination: released_termination(),
+                handle: OwnerJoin::new(handle),
                     cancel,
                     execution_id: None,
                 },
@@ -29213,7 +29875,8 @@ VERDICT: APPROVED"
             executor.running_handles.write().await.insert(
                 task_id,
                 RunningTask {
-                    handle: OwnerJoin::new(handle),
+                termination: released_termination(),
+                handle: OwnerJoin::new(handle),
                     cancel,
                     execution_id: Some(execution_id),
                 },

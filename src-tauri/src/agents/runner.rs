@@ -1143,7 +1143,20 @@ impl Drop for ClaudeRunner {
 #[derive(Debug)]
 pub struct LaunchError {
     message: String,
-    spawned: bool,
+    termination: LaunchTermination,
+}
+
+/// What is known about a provider process after a failed launch. Only
+/// `NoProcess` and `Ended` release the Task's ownership; `Unresolved` keeps it
+/// held for recovery. A failed launch is never read as "no process" by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchTermination {
+    /// No provider process was created.
+    NoProcess,
+    /// A process was created and is confirmed reaped, with its group ended.
+    Ended,
+    /// A process was created, or may have been, and its end is not confirmed.
+    Unresolved,
 }
 
 impl LaunchError {
@@ -1151,21 +1164,88 @@ impl LaunchError {
     pub fn before_spawn(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            spawned: false,
+            termination: LaunchTermination::NoProcess,
         }
     }
 
-    /// A failure after a process was spawned.
+    /// A failure after a process was spawned, whose end is not confirmed.
     pub fn after_spawn(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            spawned: true,
+            termination: LaunchTermination::Unresolved,
+        }
+    }
+
+    /// A failure after a process was spawned and confirmed ended.
+    pub fn ended_after_spawn(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            termination: LaunchTermination::Ended,
         }
     }
 
     /// Whether a provider process existed when the start failed.
     pub fn spawned(&self) -> bool {
-        self.spawned
+        self.termination != LaunchTermination::NoProcess
+    }
+
+    /// The termination evidence this failure carries.
+    pub fn termination(&self) -> LaunchTermination {
+        self.termination
+    }
+
+    /// Whether the failed launch still owns a provider process whose end is
+    /// unconfirmed, so the Task's ownership must stay held.
+    pub fn owner_remains(&self) -> bool {
+        self.termination == LaunchTermination::Unresolved
+    }
+}
+
+/// Ends and reaps a provider whose group could not be recorded. The lease has
+/// already signalled the group, so this waits for the leader and then checks that
+/// the group is empty. The start is `Ended` only when both are confirmed; otherwise
+/// it stays `Unresolved` and keeps its owner held.
+async fn end_unrecorded_group(child: &mut tokio::process::Child, pid: u32, message: &str) -> LaunchError {
+    let reaped = matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await,
+        Ok(Ok(_))
+    );
+    let mut group_empty = false;
+    if reaped {
+        for _ in 0..80 {
+            // Safety: signal 0 only tests whether the group still has members.
+            if unsafe { libc::killpg(pid as libc::pid_t, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                group_empty = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+    if group_empty {
+        LaunchError::ended_after_spawn(message)
+    } else {
+        LaunchError::after_spawn(message)
+    }
+}
+
+#[cfg(test)]
+mod launch_termination_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unresolved_launch_keeps_its_owner() {
+        assert!(!LaunchError::before_spawn("refused").owner_remains());
+        assert!(!LaunchError::ended_after_spawn("exited").owner_remains());
+        assert!(LaunchError::after_spawn("unknown").owner_remains());
+    }
+
+    #[test]
+    fn spawned_tracks_whether_a_process_may_exist() {
+        assert!(!LaunchError::before_spawn("refused").spawned());
+        assert!(LaunchError::ended_after_spawn("exited").spawned());
+        assert!(LaunchError::after_spawn("unknown").spawned());
     }
 }
 
@@ -1329,11 +1409,14 @@ impl ClaudeRunner {
                     "The provider exited before its process could be recorded.",
                 )
             })?;
-            lease.record_group(pid).map_err(|e| {
-                LaunchError::after_spawn(format!(
-                    "The provider's lease could not be recorded, so the provider was ended: {e}"
-                ))
-            })?;
+            if let Err(e) = lease.record_group(pid) {
+                return Err(end_unrecorded_group(
+                    &mut child,
+                    pid,
+                    &format!("The provider's lease could not be recorded, so the provider was ended: {e}"),
+                )
+                .await);
+            }
         }
 
         // Take stdout here, while the child is still ours alone, and hand it

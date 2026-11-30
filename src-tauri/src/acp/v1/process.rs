@@ -209,7 +209,7 @@ pub(super) fn spawn_with(
         // must leave evidence that a provider may be running.
         lease
             .mark_spawning()
-            .map_err(|error| AcpError::Spawn(excerpt(&format!("lease mark: {error}"))))?;
+            .map_err(|error| AcpError::NotSpawned(excerpt(&format!("lease mark: {error}"))))?;
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -218,7 +218,7 @@ pub(super) fn spawn_with(
             if let Some(lease) = &lease {
                 let _ = lease.clear_spawn_mark();
             }
-            return Err(AcpError::Spawn(excerpt(&error.to_string())));
+            return Err(AcpError::NotSpawned(excerpt(&error.to_string())));
         }
     };
     let pid = child.id();
