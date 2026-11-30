@@ -201,9 +201,15 @@ pub(super) fn spawn_with(
     })
 }
 
-/// Ends a child that no supervisor owns. The reap is bounded by `CONFIRM_WAIT`;
-/// the group is confirmed only after a reap, and `held` is released after the
-/// attempt whatever its result. Used when a start fails after the spawn.
+/// Kill-and-wait rounds before the leader is waited on without another signal.
+const END_ROUNDS: usize = 3;
+
+/// Ends a child that no supervisor owns. The task keeps the child, its group and
+/// `held` until the leader is reaped. Each round waits at most `CONFIRM_WAIT`
+/// and signals again if the leader is still running, so the group is not
+/// confirmed and `held` is not released while the leader may run. After
+/// `END_ROUNDS` the leader is waited on without another signal, as the
+/// supervisor waits on its leader. Used when a start fails after the spawn.
 fn end_unsupervised(
     mut child: Child,
     pid: Option<u32>,
@@ -218,17 +224,27 @@ fn end_unsupervised(
     group.signal();
     let _ = child.start_kill();
     tokio::spawn(async move {
-        // Bounded: a leader that does not exit is never reaped here, so the
-        // group is not marked reaped and is not confirmed. `held` is released
-        // after the attempt either way. The provider's own inherited lease
-        // descriptor, not this copy, keeps the lock while the provider lives.
-        if matches!(
-            tokio::time::timeout(CONFIRM_WAIT, child.wait()).await,
-            Ok(Ok(_))
-        ) {
-            group.reaped();
-            let _ = group.confirm(CONFIRM_WAIT).await;
+        let mut reaped = false;
+        for _ in 0..END_ROUNDS {
+            if matches!(
+                tokio::time::timeout(CONFIRM_WAIT, child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                reaped = true;
+                break;
+            }
+            group.signal();
+            let _ = child.start_kill();
         }
+        if !reaped {
+            // One wait with no further signal, as the supervisor waits on its leader.
+            // An error means the owned child is already reaped (ECHILD on Unix), so
+            // the group may be observed. Unbounded: a leader that never exits holds
+            // `held`; shortcut: no bound here, since releasing before the reap is worse.
+            let _ = child.wait().await;
+        }
+        group.reaped();
+        let _ = group.confirm(CONFIRM_WAIT).await;
         drop(held);
     });
 }
@@ -426,6 +442,7 @@ mod tests {
     use super::*;
     use crate::process_tree::{confirm_group_empty, LeaderWait, WaitOutcome};
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering::SeqCst;
 
     const LONG: Duration = Duration::from_secs(30);
@@ -743,5 +760,117 @@ mod tests {
 
         assert_eq!(kernel.kill_calls.load(SeqCst), 1);
         assert!(unconfirmed(&exit.borrow()));
+    }
+
+    /// Reports each release of the resource it holds. The report is `true`
+    /// when the child named by `pid` had already been reaped at that moment.
+    struct Release {
+        pid: Arc<AtomicU32>,
+        released: mpsc::UnboundedSender<bool>,
+    }
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let pid = self.pid.load(SeqCst) as libc::pid_t;
+            // Safety: signal 0 only tests whether the process exists.
+            let reaped = pid != 0
+                && unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let _ = self.released.send(reaped);
+        }
+    }
+
+    /// A start that created a real child and then failed, as a Windows resume
+    /// failure does. The child is real, so the tests observe its reap.
+    fn created_failure(
+        command: &mut Command,
+        pid: &AtomicU32,
+    ) -> Result<(Child, Arc<dyn Kernel>), StartError> {
+        let (child, kernel) = start_tree(command)?;
+        pid.store(child.id().unwrap_or(0), SeqCst);
+        Err(StartError::Created {
+            error: std::io::Error::other("the resume failed"),
+            child,
+            kernel,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_created_child_is_reaped_before_its_held_resource_is_released() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lease = crate::agents::provider_lease::acquire(&dir.path().join("lease"))
+            .expect("acquire")
+            .expect("unix lease");
+        let pid = Arc::new(AtomicU32::new(0));
+        let (released, mut releases) = mpsc::unbounded_channel();
+        let held = Release { pid: pid.clone(), released };
+
+        let result = spawn_with(&spec("sh", &["-c", "sleep 30"]), Some(lease), Box::new(held), |command| {
+            created_failure(command, &pid)
+        });
+
+        assert!(matches!(result, Err(AcpError::Spawn(_))));
+        let reaped = tokio::time::timeout(LONG, releases.recv())
+            .await
+            .expect("the held resource was never released")
+            .expect("the held resource was dropped without a report");
+        assert!(reaped, "the held resource was released while the child was still running");
+        // The drop happens once: the channel closes after that one report.
+        assert!(releases.recv().await.is_none(), "the held resource was released twice");
+    }
+
+    #[tokio::test]
+    async fn a_created_start_keeps_the_spawn_mark_so_no_new_attempt_is_admitted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lease_path = dir.path().join("lease");
+        let lease = crate::agents::provider_lease::acquire(&lease_path)
+            .expect("acquire")
+            .expect("unix lease");
+        let pid = Arc::new(AtomicU32::new(0));
+        let (released, mut releases) = mpsc::unbounded_channel();
+        let held = Release { pid: pid.clone(), released };
+        let result = spawn_with(&spec("sh", &["-c", "sleep 30"]), Some(lease), Box::new(held), |command| {
+            created_failure(command, &pid)
+        });
+        assert!(matches!(result, Err(AcpError::Spawn(_))));
+        // Wait for the reap, so the lock held by the child's inherited copy is free.
+        tokio::time::timeout(LONG, releases.recv())
+            .await
+            .expect("the held resource was never released")
+            .expect("the held resource was dropped without a report");
+
+        // Read from the record, not by taking the lock: a concurrent test's fork
+        // can briefly hold a copy of the descriptor, which would make a locked
+        // check flaky. The record is the durable evidence that must survive.
+        assert!(
+            crate::agents::provider_lease::record_forbids_start(&lease_path),
+            "the spawn mark was cleared although a process was created"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_that_created_nothing_clears_the_mark_and_releases_held_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lease_path = dir.path().join("lease");
+        let lease = crate::agents::provider_lease::acquire(&lease_path)
+            .expect("acquire")
+            .expect("unix lease");
+        let (released, mut releases) = mpsc::unbounded_channel();
+        let held = Release {
+            pid: Arc::new(AtomicU32::new(0)),
+            released,
+        };
+
+        let result = spawn_with(&spec("sh", &["-c", "exit 0"]), Some(lease), Box::new(held), |_| {
+            Err(StartError::NotCreated(std::io::Error::other("no such file")))
+        });
+
+        assert!(matches!(result, Err(AcpError::NotSpawned(_))));
+        assert!(releases.try_recv().is_ok(), "the held resource was kept after a failed start");
+        // The record is empty again: nothing was spawned, so nothing forbids a start.
+        assert!(
+            !crate::agents::provider_lease::record_forbids_start(&lease_path),
+            "the spawn mark was kept although no process was created"
+        );
     }
 }
