@@ -18,10 +18,12 @@
 //!   running.
 
 use std::io;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, watch};
 
 /// Bound for [`Group::confirm`] after the reap. Not synchronization: it only
 /// stops a wait on a tree that will not end.
@@ -91,6 +93,8 @@ pub(crate) trait LeaderWait: Send {
 /// runs, so it cannot start a process outside the job. When assignment or
 /// resume fails, the leader is ended here and the error is returned, so the
 /// caller never runs a process it cannot end.
+// The Err variant owns a live child by design, so the owner is never lost on a failed start.
+#[allow(clippy::result_large_err)]
 pub(crate) fn start(command: &mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError> {
     #[cfg(unix)]
     {
@@ -111,6 +115,8 @@ pub(crate) fn start(command: &mut Command) -> Result<(Child, Arc<dyn Kernel>), S
 /// that nothing is running.
 pub(crate) enum StartError {
     NotCreated(io::Error),
+    /// Only the Windows start constructs this; other platforms never fail after creating a child.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Created {
         error: io::Error,
         child: Child,
@@ -340,6 +346,74 @@ impl Drop for Group {
         // its kernel allows it (for a Job Object, that ends its members).
         if !self.observed_empty {
             self.signal();
+        }
+    }
+}
+
+/// Requests a supervisor understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+    Kill,
+}
+
+/// A reaped child and what became of its tree.
+#[derive(Debug, Clone)]
+pub(crate) struct Exit {
+    pub status: ExitStatus,
+    pub group: TreeEnd,
+}
+
+/// What a supervisor reports: `None` until its child is reaped, then the exit,
+/// or the reason the child's exit could not be observed.
+pub(crate) type ExitReport = Option<Result<Exit, String>>;
+
+/// The handle to a live process tree's owner, which is provider-neutral.
+///
+/// The supervisor keeps the child and its `held` resources from the moment the
+/// child exists until its tree is confirmed ended. A holder of this handle can
+/// end the tree at any later time, including after the start that created it
+/// failed. Cloning it does not clone the owner.
+#[derive(Clone)]
+pub(crate) struct ProcessAuthority {
+    control: mpsc::UnboundedSender<Control>,
+    exit: watch::Receiver<ExitReport>,
+}
+
+impl ProcessAuthority {
+    pub(crate) fn new(control: mpsc::UnboundedSender<Control>, exit: watch::Receiver<ExitReport>) -> Self {
+        Self { control, exit }
+    }
+
+    /// The supervisor's reports, from the current one on.
+    pub(crate) fn exit_receiver(&self) -> watch::Receiver<ExitReport> {
+        self.exit.clone()
+    }
+
+    /// Asks the supervisor to end the tree, without waiting for it.
+    pub(crate) fn request_kill(&self) {
+        // A supervisor that already finished has nothing left to end.
+        let _ = self.control.send(Control::Kill);
+    }
+
+    /// Asks the supervisor to end the tree and waits until it confirms the end,
+    /// for at most `bound`. `Ok` is positive evidence only: a confirmed report,
+    /// either already present or produced by this request. Any other outcome is
+    /// an unconfirmed end, and the owner keeps its resources.
+    pub(crate) async fn end(&self, bound: Duration) -> Result<(), String> {
+        let mut exit = self.exit_receiver();
+        self.request_kill();
+        let wait = async {
+            exit.wait_for(|report| matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))))
+                .await
+                .map(|_| ())
+        };
+        match tokio::time::timeout(bound, wait).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("the process supervisor stopped without confirming its tree ended".into()),
+            Err(_) => Err(format!(
+                "the process tree was not confirmed ended within {} seconds",
+                bound.as_secs()
+            )),
         }
     }
 }
@@ -616,6 +690,7 @@ mod windows {
     /// outside the job, and a never-resumed leader has no descendants, so ending
     /// and reaping it is complete for that case; the job's observation after the
     /// reap then reads empty.
+    #[allow(clippy::result_large_err)]
     pub(super) fn start(command: &mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError> {
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let job = Job::new().map_err(StartError::NotCreated)?;
@@ -1172,5 +1247,78 @@ mod leader_wait_tests {
         });
         let result = leader_exited(kernel, None, Arc::new(AtomicUsize::new(0))).await;
         assert!(result.is_err());
+    }
+}
+
+/// A stand-in owner for tests of the callers of [`ProcessAuthority`]: each kill
+/// request is counted, and the tree is reported confirmed on the attempts
+/// `confirm_on` selects. The owner lives while the handle's control channel does.
+#[cfg(test)]
+pub(crate) fn fake_authority(
+    confirm_on: impl Fn(usize) -> bool + Send + 'static,
+) -> (ProcessAuthority, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (control, mut requests) = mpsc::unbounded_channel();
+    let (report, exit) = watch::channel(None);
+    let kills = Arc::new(AtomicUsize::new(0));
+    let counted = kills.clone();
+    tokio::spawn(async move {
+        while let Some(Control::Kill) = requests.recv().await {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if confirm_on(attempt) {
+                let status = {
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::process::ExitStatusExt::from_raw(0)
+                    }
+                    #[cfg(windows)]
+                    {
+                        std::os::windows::process::ExitStatusExt::from_raw(0)
+                    }
+                };
+                report.send_replace(Some(Ok(Exit { status, group: TreeEnd::Confirmed })));
+            }
+        }
+    });
+    (ProcessAuthority::new(control, exit), kills)
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    const LONG: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn end_is_positive_evidence_once_the_tree_is_confirmed() {
+        let (authority, kills) = fake_authority(|_| true);
+        authority.end(LONG).await.expect("a confirmed end");
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        // A report that is already confirmed answers without another kill.
+        authority.end(LONG).await.expect("the earlier confirmation still holds");
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_end_is_bounded_and_a_later_end_can_still_confirm() {
+        // The first kill cannot confirm the tree; the second can.
+        let (authority, kills) = fake_authority(|attempt| attempt >= 2);
+        let first = authority.end(Duration::from_millis(50)).await;
+        assert!(first.is_err(), "an end that never confirms must not report success");
+        assert!(first.unwrap_err().contains("not confirmed ended within"));
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+
+        authority.end(LONG).await.expect("the recovery confirms the tree");
+        assert_eq!(kills.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_stopped_without_a_report_is_not_a_confirmed_end() {
+        let (control, _requests) = mpsc::unbounded_channel::<Control>();
+        let (report, exit) = watch::channel::<ExitReport>(None);
+        drop(report);
+        let authority = ProcessAuthority::new(control, exit);
+        let error = authority.end(LONG).await.expect_err("no owner can confirm");
+        assert!(error.contains("stopped without confirming"), "{error}");
     }
 }

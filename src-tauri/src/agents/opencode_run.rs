@@ -66,6 +66,7 @@ use super::provider_lease::ProviderLease;
 use super::runner::{provider_env, LaunchError};
 use crate::acp::v1::connection::{AcpError, AgentEvent, Connection, EventStream, SessionRef};
 use crate::acp::v1::process::SpawnSpec;
+use crate::process_tree::ProcessAuthority;
 use crate::acp::v1::types::{
     config_option_value, PermissionDecision, PermissionKind, PermissionOption, SessionUpdate,
     StopReason,
@@ -326,11 +327,14 @@ mod spawn_error_tests {
     }
 }
 
-/// Maps a spawn failure. Only `NotSpawned` proves no child existed. Other
-/// spawn failures came after a child was created, so the end is unconfirmed.
+/// Maps a spawn failure. `NotSpawned` and `InvalidWorkingDirectory` are refused
+/// before any child is created. Other spawn failures came after a child was
+/// created, so the end is unconfirmed and the registered owner keeps it.
 fn spawn_error(error: AcpError) -> LaunchError {
     match error {
-        AcpError::NotSpawned(message) => LaunchError::before_spawn(message),
+        AcpError::NotSpawned(message) | AcpError::InvalidWorkingDirectory(message) => {
+            LaunchError::before_spawn(message)
+        }
         other => LaunchError::after_spawn(other.to_string()),
     }
 }
@@ -342,9 +346,14 @@ impl OpenCodeRunner {
     /// process was ended. The configuration directory is handed to the
     /// process supervisor, which removes it once the process has been reaped,
     /// so no path, including a kill or a failed start, removes it earlier.
+    ///
+    /// `register` receives the process's owner as soon as the child exists,
+    /// before any protocol step can fail. A start that fails after the spawn
+    /// leaves that owner registered, so its caller can still end the process.
     pub async fn start(
         config: OpenCodeRunConfig,
         lease: Option<ProviderLease>,
+        register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
         // Checked before anything starts, so a run without a model never
         // spawns OpenCode.
@@ -378,7 +387,7 @@ impl OpenCodeRunner {
         check_opencode_version(&spec.program, &spec.cwd, &spec.env)
             .await
             .map_err(LaunchError::before_spawn)?;
-        let connection = Connection::spawn_holding(&spec, lease, Box::new(config_dir))
+        let connection = Connection::spawn_registered(&spec, lease, Box::new(config_dir), register)
             .map_err(spawn_error)?;
         let (session, stream) = match establish(&connection, &config, &model).await {
             Ok(established) => established,
@@ -768,7 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_streams_its_text_and_tool_activity_and_ends_with_end_turn() {
-        let run = OpenCodeRunner::start(fixture("ok"), None).await.expect("start");
+        let run = OpenCodeRunner::start(fixture("ok"), None, |_| {}).await.expect("start");
         let mut events = run.subscribe();
         assert_eq!(run.wait().await, Ok(true));
         let seen = sent(&mut events);
@@ -797,7 +806,7 @@ mod tests {
         let mut config = fixture("config-echo");
         config.instructions = Some("### CLAUDE.md\n\nShared rule.".to_string());
         assert!(config.additional_dirs.is_empty());
-        let run = OpenCodeRunner::start(config, None).await.expect("start");
+        let run = OpenCodeRunner::start(config, None, |_| {}).await.expect("start");
         assert_eq!(run.wait().await, Ok(true));
         let output = run.get_output().await;
 
@@ -811,7 +820,7 @@ mod tests {
     /// the policy only, and no instruction file.
     #[tokio::test]
     async fn a_run_without_workspace_instructions_is_configured_as_before() {
-        let run = OpenCodeRunner::start(fixture("config-echo"), None).await.expect("start");
+        let run = OpenCodeRunner::start(fixture("config-echo"), None, |_| {}).await.expect("start");
         assert_eq!(run.wait().await, Ok(true));
         let output = run.get_output().await;
 
@@ -822,7 +831,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_selected_model_is_set_before_the_prompt_and_reported_at_start() {
-        let run = OpenCodeRunner::start(fixture("model-echo"), None)
+        let run = OpenCodeRunner::start(fixture("model-echo"), None, |_| {})
             .await
             .expect("start");
         let mut events = run.subscribe();
@@ -839,7 +848,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_the_agent_refuses_fails_the_start_and_no_prompt_is_sent() {
-        let error = match OpenCodeRunner::start(fixture("model-refuse"), None).await {
+        let error = match OpenCodeRunner::start(fixture("model-refuse"), None, |_| {}).await {
             Err(error) => error,
             Ok(_) => panic!("a refused model must not start a run"),
         };
@@ -848,7 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_the_agent_does_not_report_as_current_fails_the_start() {
-        let error = match OpenCodeRunner::start(fixture("model-mismatch"), None).await {
+        let error = match OpenCodeRunner::start(fixture("model-mismatch"), None, |_| {}).await {
             Err(error) => error,
             Ok(_) => panic!("a model the agent did not report must not start a run"),
         };
@@ -862,7 +871,7 @@ mod tests {
         // A program that does not exist: a spawn attempt would fail with a
         // different message, so this message proves nothing was spawned.
         config.program = "/nonexistent/slashit-opencode-probe".into();
-        let error = match OpenCodeRunner::start(config, None).await {
+        let error = match OpenCodeRunner::start(config, None, |_| {}).await {
             Err(error) => error,
             Ok(_) => panic!("a run with no model must not start"),
         };
@@ -871,7 +880,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_permission_request_is_refused_and_the_run_does_not_approve_it() {
-        let run = OpenCodeRunner::start(fixture("permission"), None)
+        let run = OpenCodeRunner::start(fixture("permission"), None, |_| {})
             .await
             .expect("start");
         let mut events = run.subscribe();
@@ -895,7 +904,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = fixture("permission-then-edit");
         config.working_dir = dir.path().to_path_buf();
-        let run = OpenCodeRunner::start(config, None).await.expect("start");
+        let run = OpenCodeRunner::start(config, None, |_| {}).await.expect("start");
         assert_eq!(run.wait().await, Ok(true));
         assert_eq!(run.refused_permissions(), vec!["tool call tc-1".to_string()]);
         assert!(dir.path().join("permitted-change.txt").exists());
@@ -905,7 +914,7 @@ mod tests {
     async fn a_frame_that_arrives_after_the_input_closes_does_not_hang_wait() {
         // The turn ends normally, `wait` closes the agent's input, and the
         // agent sends one more frame before it exits. `wait` must still return.
-        let run = OpenCodeRunner::start(fixture("notify-after-eof"), None)
+        let run = OpenCodeRunner::start(fixture("notify-after-eof"), None, |_| {})
             .await
             .expect("start");
         let outcome = tokio::time::timeout(Duration::from_secs(30), run.wait())
@@ -916,11 +925,36 @@ mod tests {
 
     #[tokio::test]
     async fn a_bad_protocol_version_is_a_startup_failure() {
-        let error = OpenCodeRunner::start(fixture("bad-version"), None)
+        let error = OpenCodeRunner::start(fixture("bad-version"), None, |_| {})
             .await
             .err()
             .expect("start must fail");
         assert!(error.to_string().contains("protocol version"), "{error}");
+    }
+
+    /// A start that fails after its child exists registers the child's owner
+    /// before it fails, and the end it reports is confirmed.
+    #[tokio::test]
+    async fn a_failed_start_after_the_spawn_hands_its_owner_to_the_registration() {
+        let registered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = registered.clone();
+        let error = OpenCodeRunner::start(fixture("bad-version"), None, move |authority| {
+            sink.lock().unwrap().push(authority);
+        })
+        .await
+        .err()
+        .expect("start must fail");
+        assert!(!error.owner_remains(), "the failed start confirmed its process ended: {error}");
+        let owners = registered.lock().unwrap();
+        assert_eq!(owners.len(), 1, "registered exactly once, with the child");
+        let report = owners[0].exit_receiver().borrow().clone();
+        assert!(
+            matches!(
+                report,
+                Some(Ok(crate::process_tree::Exit { group: crate::process_tree::TreeEnd::Confirmed, .. }))
+            ),
+            "{report:?}"
+        );
     }
 
     #[test]
@@ -953,7 +987,7 @@ mod tests {
         let (_dir, program) = versioned_program("opencode v1.18.33");
         let mut config = fixture("ok");
         config.program = program;
-        let error = match OpenCodeRunner::start(config, None).await {
+        let error = match OpenCodeRunner::start(config, None, |_| {}).await {
             Err(error) => error,
             Ok(_) => panic!("a V1 OpenCode must not start"),
         };
@@ -968,7 +1002,7 @@ mod tests {
             let (_dir, program) = versioned_program(report);
             let mut config = fixture("ok");
             config.program = program;
-            let run = OpenCodeRunner::start(config, None).await.expect(report);
+            let run = OpenCodeRunner::start(config, None, |_| {}).await.expect(report);
             assert_eq!(run.wait().await, Ok(true), "{report}");
         }
     }
@@ -977,7 +1011,7 @@ mod tests {
     async fn a_missing_executable_is_not_reported_as_a_version_problem() {
         let mut config = fixture("ok");
         config.program = "/nonexistent/slashit-opencode-probe".into();
-        let error = match OpenCodeRunner::start(config, None).await {
+        let error = match OpenCodeRunner::start(config, None, |_| {}).await {
             Err(error) => error,
             Ok(_) => panic!("a missing executable must not start"),
         };
@@ -989,12 +1023,12 @@ mod tests {
         let mut config = fixture("ok");
         config.program = "/bin/sh".into();
         config.args = vec!["-c".into(), "exit 0".into()];
-        assert!(OpenCodeRunner::start(config, None).await.is_err());
+        assert!(OpenCodeRunner::start(config, None, |_| {}).await.is_err());
     }
 
     #[tokio::test]
     async fn a_process_that_exits_during_the_turn_fails_the_run() {
-        let run = OpenCodeRunner::start(fixture("exit-on-prompt"), None)
+        let run = OpenCodeRunner::start(fixture("exit-on-prompt"), None, |_| {})
             .await
             .expect("start");
         assert!(run.wait().await.is_err());
@@ -1002,7 +1036,7 @@ mod tests {
 
     #[tokio::test]
     async fn kill_ends_a_run_that_is_waiting_on_the_agent() {
-        let run = OpenCodeRunner::start(fixture("permission"), None)
+        let run = OpenCodeRunner::start(fixture("permission"), None, |_| {})
             .await
             .expect("start");
         // Whether the cancel lands before or after the turn ends, the run
@@ -1025,7 +1059,7 @@ mod tests {
         let lease = crate::agents::provider_lease::acquire(&path)
             .expect("acquire")
             .expect("unix lease");
-        let run = OpenCodeRunner::start(fixture("ignore-eof"), Some(lease))
+        let run = OpenCodeRunner::start(fixture("ignore-eof"), Some(lease), |_| {})
             .await
             .expect("start");
         drop(run);
@@ -1046,7 +1080,7 @@ mod tests {
         let lease = crate::agents::provider_lease::acquire(&path)
             .expect("acquire")
             .expect("unix lease");
-        let run = OpenCodeRunner::start(fixture("ok"), Some(lease))
+        let run = OpenCodeRunner::start(fixture("ok"), Some(lease), |_| {})
             .await
             .expect("start");
         assert_eq!(run.wait().await, Ok(true));
@@ -1079,7 +1113,7 @@ mod tests {
     async fn a_dropped_live_run_keeps_its_configuration_until_its_agent_has_ended() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lease_path = dir.path().join("lease");
-        let run = OpenCodeRunner::start(fixture("ignore-eof"), Some(lease_at(&lease_path)))
+        let run = OpenCodeRunner::start(fixture("ignore-eof"), Some(lease_at(&lease_path)), |_| {})
             .await
             .expect("start");
         let config = run.config_path.clone();
@@ -1104,7 +1138,7 @@ mod tests {
     async fn a_finished_run_removes_its_configuration_once_its_agent_has_ended() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lease_path = dir.path().join("lease");
-        let run = OpenCodeRunner::start(fixture("ok"), Some(lease_at(&lease_path)))
+        let run = OpenCodeRunner::start(fixture("ok"), Some(lease_at(&lease_path)), |_| {})
             .await
             .expect("start");
         let config = run.config_path.clone();
@@ -1119,7 +1153,7 @@ mod tests {
     async fn a_cancelled_run_removes_its_configuration_once_its_agent_has_been_reaped() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lease_path = dir.path().join("lease");
-        let run = OpenCodeRunner::start(fixture("permission"), Some(lease_at(&lease_path)))
+        let run = OpenCodeRunner::start(fixture("permission"), Some(lease_at(&lease_path)), |_| {})
             .await
             .expect("start");
         let config = run.config_path.clone();
@@ -1136,7 +1170,7 @@ mod tests {
     async fn a_failed_start_ends_its_agent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lease_path = dir.path().join("lease");
-        let error = OpenCodeRunner::start(fixture("bad-version"), Some(lease_at(&lease_path)))
+        let error = OpenCodeRunner::start(fixture("bad-version"), Some(lease_at(&lease_path)), |_| {})
             .await
             .err()
             .expect("start must fail");

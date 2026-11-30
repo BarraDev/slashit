@@ -14,7 +14,7 @@
 use super::connection::AcpError;
 use super::frame::excerpt;
 use crate::agents::provider_lease::ProviderLease;
-pub(super) use crate::process_tree::TreeEnd;
+pub(super) use crate::process_tree::{Control, Exit, ExitReport, ProcessAuthority, TreeEnd};
 use crate::process_tree::{leader_exited, start as start_tree, Group, Kernel, StartError, CONFIRM_WAIT};
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
@@ -27,22 +27,6 @@ use tokio::sync::{mpsc, watch};
 
 /// How many stderr lines are kept for error reports.
 const STDERR_TAIL_LINES: usize = 20;
-
-/// What the supervisor reports once the child has been reaped.
-pub(super) type ExitReport = Option<Result<Exit, String>>;
-
-/// A reaped child and what became of its process group.
-#[derive(Debug, Clone)]
-pub(super) struct Exit {
-    pub status: ExitStatus,
-    pub group: TreeEnd,
-}
-
-/// Requests the supervisor understands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Control {
-    Kill,
-}
 
 /// How to start the agent. The working directory must be absolute.
 #[derive(Debug, Clone)]
@@ -67,8 +51,7 @@ pub(super) struct Owned {
     pub stdin: ChildStdin,
     pub stdout: BufReader<ChildStdout>,
     pub stderr: ChildStderr,
-    pub control: mpsc::UnboundedSender<Control>,
-    pub exit: watch::Receiver<ExitReport>,
+    pub authority: ProcessAuthority,
     /// Leader waits this child has started. Test evidence of the waiter bound.
     #[cfg(test)]
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -77,31 +60,42 @@ pub(super) struct Owned {
 
 /// Starts the child and hands its pipes to separate owners.
 ///
+/// The child is supervised from the moment it exists. `register` receives its
+/// [`ProcessAuthority`] before any other step that can fail, so every later
+/// failure (lease, pipes, or the start itself) leaves an owner that can end the
+/// tree. See [`spawn_with`].
+///
 /// With a `lease`, the provider's lease is marked before the spawn, inherited
 /// by the child, and its process group recorded once the child exists. A
 /// provider that cannot be recorded is ended before anything can use it. The
 /// child leads its own process group, so ending the run ends the tools it
 /// started too. See `agents::provider_lease`.
 ///
-/// `held` is dropped only after the child has been reaped, on every path that
-/// starts one. A caller puts there what the child reads, such as its
-/// configuration directory.
+/// `held` is dropped only after the child has been reaped and its tree is
+/// confirmed ended, on every path that starts one. A caller puts there what the
+/// child reads, such as its configuration directory.
 pub(super) fn spawn(
     spec: &SpawnSpec,
     lease: Option<ProviderLease>,
     held: Box<dyn Send>,
+    register: impl FnOnce(ProcessAuthority),
 ) -> Result<Owned, AcpError> {
-    spawn_with(spec, lease, held, start_tree)
+    spawn_with(spec, lease, held, start_tree, register)
 }
 
 /// Starts the child with `launch`, which returns it with the kernel that owns
 /// its tree. Production passes `process_tree::start`; tests pass one that
 /// substitutes a scripted kernel.
+///
+/// Every failure after `launch` returns a child is ended through the
+/// supervisor that `register` was given, never by a separate loop. Nothing
+/// between `launch` returning and `register` can fail or wait.
 pub(super) fn spawn_with(
     spec: &SpawnSpec,
     lease: Option<ProviderLease>,
     held: Box<dyn Send>,
     launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
+    register: impl FnOnce(ProcessAuthority),
 ) -> Result<Owned, AcpError> {
     if !spec.cwd.is_absolute() {
         return Err(AcpError::InvalidWorkingDirectory(
@@ -129,8 +123,8 @@ pub(super) fn spawn_with(
             .mark_spawning()
             .map_err(|error| AcpError::NotSpawned(excerpt(&format!("lease mark: {error}"))))?;
     }
-    let (mut child, kernel) = match launch(&mut command) {
-        Ok(started) => started,
+    let (mut child, kernel, created_failure) = match launch(&mut command) {
+        Ok((child, kernel)) => (child, kernel, None),
         Err(StartError::NotCreated(error)) => {
             // No child exists, so the mark no longer describes a provider.
             if let Some(lease) = &lease {
@@ -138,48 +132,26 @@ pub(super) fn spawn_with(
             }
             return Err(AcpError::NotSpawned(excerpt(&error.to_string())));
         }
-        Err(StartError::Created {
-            error,
+        // A suspended process exists, so the spawn mark stays: the record
+        // still says a provider may have run. The start is reported as a
+        // failure after a spawn, never as NotSpawned.
+        Err(StartError::Created { error, child, kernel }) => (
             child,
             kernel,
-        }) => {
-            // A suspended process exists, so the spawn mark stays: the record
-            // still says a provider may have run. The tree is ended and its
-            // termination is confirmed in the background; the start is reported
-            // as a failure after a spawn, never as NotSpawned.
-            let pid = child.id();
-            end_unsupervised(child, pid, held, kernel);
-            return Err(AcpError::Spawn(excerpt(&format!(
+            Some(AcpError::Spawn(excerpt(&format!(
                 "the agent process was created but its start failed, so it was ended: {error}"
-            ))));
-        }
+            )))),
+        ),
     };
     let pid = child.id();
-    if let Some(lease) = &lease {
-        let recorded = match pid {
-            Some(pid) => lease.record_group(pid).map_err(|error| error.to_string()),
-            None => Err("the provider exited before its process could be recorded".into()),
-        };
-        if let Err(message) = recorded {
-            // The group is ended here, while the lock is still held, so no
-            // provider runs that a later attempt could not account for.
-            end_unsupervised(child, pid, held, kernel);
-            return Err(AcpError::Spawn(excerpt(&format!(
-                "the provider's lease could not be recorded, so it was ended: {message}"
-            ))));
-        }
-    }
-
-    let (Some(stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
-        end_unsupervised(child, pid, held, kernel);
-        return Err(AcpError::Spawn("the provider's pipes were not captured".into()));
-    };
-
     let (control, control_rx) = mpsc::unbounded_channel();
     let (exit_tx, exit_rx) = watch::channel(None);
+    let authority = ProcessAuthority::new(control, exit_rx);
     let leader_waits = Arc::new(AtomicUsize::new(0));
+    // Registration precedes every fallible step below. From here the child has
+    // an owner, and `held` moves into it.
+    register(authority.clone());
+    let stdio = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     tokio::spawn(supervise(
         child,
         pid,
@@ -190,90 +162,43 @@ pub(super) fn spawn_with(
         held,
     ));
 
+    if let Some(error) = created_failure {
+        authority.request_kill();
+        return Err(error);
+    }
+    if let Some(lease) = &lease {
+        let recorded = match pid {
+            Some(pid) => lease.record_group(pid).map_err(|error| error.to_string()),
+            None => Err("the provider exited before its process could be recorded".into()),
+        };
+        if let Err(message) = recorded {
+            // Ended by the supervisor. The lease stays held by the child until
+            // it is reaped, because the child inherited it.
+            authority.request_kill();
+            return Err(AcpError::Spawn(excerpt(&format!(
+                "the provider's lease could not be recorded, so it was ended: {message}"
+            ))));
+        }
+    }
+
+    let (Some(stdin), Some(stdout), Some(stderr)) = stdio else {
+        authority.request_kill();
+        return Err(AcpError::Spawn("the provider's pipes were not captured".into()));
+    };
+
     Ok(Owned {
         stdin,
         stdout: BufReader::new(stdout),
         stderr,
-        control,
-        exit: exit_rx,
+        authority,
         #[cfg(test)]
         leader_waits,
     })
 }
 
-/// Kill-and-wait rounds before the leader is waited on without another signal.
-const END_ROUNDS: usize = 3;
-
-/// Ends a child that no supervisor owns. The task keeps the child, its group and
-/// `held` until the leader is reaped. Each round waits at most `CONFIRM_WAIT`
-/// and signals again if the leader is still running, so the group is not
-/// confirmed and `held` is not released while the leader may run. After
-/// `END_ROUNDS` the leader is waited on without another signal, as the
-/// supervisor waits on its leader. Used when a start fails after the spawn.
-fn end_unsupervised(
-    mut child: Child,
-    pid: Option<u32>,
-    held: Box<dyn Send>,
-    kernel: Arc<dyn Kernel>,
-) {
-    // Ended through the same Group as supervision, so the tree is observed
-    // after the reap and before `held` is released.
-    // shortcut: the observed outcome is discarded because the caller has already
-    // failed with its own error; surfacing TreeEnd here needs a caller that waits.
-    let mut group = Group::new(kernel, pid);
-    group.signal();
-    let _ = child.start_kill();
-    tokio::spawn(async move {
-        let mut reaped = false;
-        for _ in 0..END_ROUNDS {
-            if matches!(
-                tokio::time::timeout(CONFIRM_WAIT, child.wait()).await,
-                Ok(Ok(_))
-            ) {
-                reaped = true;
-                break;
-            }
-            group.signal();
-            let _ = child.start_kill();
-        }
-        if !reaped {
-            // No further signal, as the supervisor waits on its leader.
-            await_reap(&mut child).await;
-        }
-        group.reaped();
-        // `held` outlives an unconfirmed group, as it does in supervision.
-        confirm_then_release(&mut group, held).await;
-    });
-}
-
-/// Waits until the leader is reaped. A wait error does not establish a reap, so
-/// the wait is tried again after a pause. Each attempt is bounded by
-/// `CONFIRM_WAIT`; the retention itself has no bound, because the owner has no
-/// recovery handle yet (the open item in the ownership contract).
-async fn await_reap(child: &mut Child) -> ExitStatus {
-    loop {
-        match tokio::time::timeout(CONFIRM_WAIT, child.wait()).await {
-            Ok(Ok(status)) => return status,
-            _ => tokio::time::sleep(CONFIRM_WAIT).await,
-        }
-    }
-}
-
-/// Releases `held` only once the group is confirmed ended. Each attempt is
-/// bounded, and an unconfirmed group keeps `held`.
-async fn confirm_then_release(group: &mut Group, held: Box<dyn Send>) {
-    // A group may report unconfirmed without waiting (a distrusted one), so the
-    // pause between attempts is what yields to the runtime.
-    while group.confirm(CONFIRM_WAIT).await != TreeEnd::Confirmed {
-        tokio::time::sleep(CONFIRM_WAIT).await;
-    }
-    drop(held);
-}
-
 /// Owns the child. Ends its process group on request or when every handle is
-/// gone, and reports the status once it has been reaped. `held` is dropped
-/// right after that report, so what it holds outlives the process but not the
-/// retention of an unconfirmed tree.
+/// gone, and reports the status once it has been reaped. `held` is dropped only
+/// once the tree is confirmed ended.
 async fn supervise(
     mut child: Child,
     pid: Option<u32>,
@@ -304,25 +229,25 @@ async fn supervise(
                 let status = match status {
                     Ok(status) => status,
                     Err(error) => {
-                        // Reported, but not a reap: the group and `held` stay here
-                        // until the leader is reaped, so a caller that stopped
-                        // waiting does not release what the process may still need.
-                        let _ = exit.send(Some(Err(excerpt(&error.to_string()))));
-                        await_reap(&mut child).await
+                        // Not a reap. The tree can no longer be verified, so it
+                        // is never signalled again; the owner keeps the child and
+                        // `held` and still answers kill requests.
+                        group.distrust(format!("the leader could not be waited on: {error}"));
+                        exit.send_replace(Some(Err(excerpt(&error.to_string()))));
+                        retain_unconfirmed(control, &mut group, &exit, None, held).await;
+                        return;
                     }
                 };
                 // Reaped: the tree is signalled only where its kernel allows it.
                 group.reaped();
                 let end = group.confirm(CONFIRM_WAIT).await;
                 let confirmed = end == TreeEnd::Confirmed;
-                let _ = exit.send(Some(Ok(Exit { status, group: end })));
-                if !confirmed {
-                    retain_unconfirmed(control, &mut group, &exit, status).await;
-                    // `held` outlives the owner's handles too: it goes only once the group is confirmed.
-                    confirm_then_release(&mut group, held).await;
-                    return;
+                exit.send_replace(Some(Ok(Exit { status, group: end })));
+                if confirmed {
+                    drop(held);
+                } else {
+                    retain_unconfirmed(control, &mut group, &exit, Some(status), held).await;
                 }
-                drop(held);
                 return;
             }
             command = control.recv(), if control_open => match command {
@@ -340,32 +265,45 @@ async fn supervise(
     }
 }
 
-/// Keeps an unconfirmed tree's owner alive so it can still be ended. Each
-/// `Kill` ends the tree again where its kernel allows that, then observes it
-/// and reports a confirmed end once it is seen. The owner returns when the tree
-/// is confirmed or every handle to the connection has closed. Dropping `group`
-/// then ends whatever the platform can still end. The report stays unconfirmed
-/// until a retry confirms it, so a caller that already failed is not told
-/// otherwise.
+/// Keeps an unconfirmed tree's owner reachable, with no timer. The owner waits
+/// for a kill request, which is the only way a holder recovers it: each request
+/// ends the tree again where its kernel allows that, then observes it. A
+/// confirmed end is reported and releases `held`. Until then `held` stays with
+/// the owner, and the report stays unconfirmed, so a caller that already failed
+/// is not told otherwise.
+///
+/// When every authority handle has gone, no holder can end or observe the tree
+/// again. The owner then parks without polling and keeps `held`: releasing it
+/// would remove what the process may still read. The executor keeps a handle
+/// until it confirms the end, so this is reached only by a caller that dropped
+/// its handle, and it ends with the runtime.
 ///
 /// Unix: a failed signal before the reap is sticky, because a numeric group is
-/// never signalled after its leader is reaped. On Unix this owner therefore only
-/// keeps the report unconfirmed; a confirmed report needs a kernel that may
+/// never signalled after its leader is reaped. On Unix this owner therefore
+/// only keeps the report unconfirmed; a confirmed report needs a kernel that may
 /// signal after the reap (the Windows job kernel).
 async fn retain_unconfirmed(
     mut control: mpsc::UnboundedReceiver<Control>,
     group: &mut Group,
     exit: &watch::Sender<ExitReport>,
-    status: ExitStatus,
+    status: Option<ExitStatus>,
+    held: Box<dyn Send>,
 ) {
     while let Some(Control::Kill) = control.recv().await {
         group.signal();
-        let end = group.confirm(CONFIRM_WAIT).await;
-        if end == TreeEnd::Confirmed {
-            let _ = exit.send(Some(Ok(Exit { status, group: end })));
+        if group.confirm(CONFIRM_WAIT).await == TreeEnd::Confirmed {
+            // `status` is None only after a failed wait, which distrusts the tree,
+            // so this confirmation cannot come from that path.
+            if let Some(status) = status {
+                exit.send_replace(Some(Ok(Exit { status, group: TreeEnd::Confirmed })));
+            }
+            drop(held);
             return;
         }
     }
+    // Unconfirmed, with no handle left: `held` stays alive, parked.
+    let _held = held;
+    std::future::pending::<()>().await;
 }
 
 /// Writes queued frames to stdin. `None` closes stdin, which is the spec's
@@ -466,6 +404,15 @@ pub(super) fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    /// `spawn_with` for a test that does not need the registered owner.
+    fn spawn_unregistered(
+        spec: &SpawnSpec,
+        lease: Option<ProviderLease>,
+        held: Box<dyn Send>,
+        launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
+    ) -> Result<Owned, AcpError> {
+        spawn_with(spec, lease, held, launch, |_| {})
+    }
     use crate::process_tree::{confirm_group_empty, LeaderWait, WaitOutcome};
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicU32;
@@ -604,12 +551,12 @@ mod tests {
     /// Spawns a child under `kernel` and returns its reaped report.
     async fn reaped(scripted: Arc<Scripted>, spec: &SpawnSpec) -> Exit {
         let kernel: Arc<dyn Kernel> = scripted;
-        let owned = spawn_with(spec, None, Box::new(()), |command| {
+        let owned = spawn_unregistered(spec, None, Box::new(()), |command| {
             let (child, _) = start_tree(command)?;
             Ok((child, kernel))
         })
         .expect("spawn");
-        let mut exit = owned.exit.clone();
+        let mut exit = owned.authority.exit_receiver();
         let report = tokio::time::timeout(LONG, exit.wait_for(Option::is_some))
             .await
             .expect("the supervisor reports in time")
@@ -733,7 +680,7 @@ mod tests {
     /// can send requests and watch the report.
     fn owned_child(kernel: Arc<Scripted>) -> Owned {
         let kernel: Arc<dyn Kernel> = kernel;
-        spawn_with(&spec("sh", &["-c", "exit 0"]), None, Box::new(()), |command| {
+        spawn_unregistered(&spec("sh", &["-c", "exit 0"]), None, Box::new(()), |command| {
             let (child, _) = start_tree(command)?;
             Ok((child, kernel))
         })
@@ -761,10 +708,10 @@ mod tests {
         // alive; a later request ends the tree again where its kernel allows.
         let kernel = Scripted::recovering_after_reap(vec![Step::Exited], "killpg: EPERM");
         let owned = owned_child(kernel.clone());
-        let mut exit = owned.exit.clone();
+        let mut exit = owned.authority.exit_receiver();
         next_report(&mut exit, unconfirmed).await;
 
-        owned.control.send(Control::Kill).expect("the owner is alive");
+        owned.authority.request_kill();
         next_report(&mut exit, confirmed).await;
 
         assert_eq!(kernel.kill_calls.load(SeqCst), 2);
@@ -775,12 +722,12 @@ mod tests {
         // Negative control for the test above: a kernel that cannot name its tree
         // after the reap is never signalled again, and the report stays unconfirmed.
         let kernel = Scripted::new(vec![Step::Exited], Some("killpg: EPERM"));
-        let Owned { control, exit, .. } = owned_child(kernel.clone());
-        let mut exit = exit;
+        let Owned { authority, .. } = owned_child(kernel.clone());
+        let mut exit = authority.exit_receiver();
         next_report(&mut exit, unconfirmed).await;
 
-        control.send(Control::Kill).expect("the owner is alive");
-        drop(control);
+        authority.request_kill();
+        drop(authority);
         // With no handle left, the owner keeps the unconfirmed group and its
         // resources; it does not signal the numeric group again or report a
         // confirmed end. Give it a moment to act on the closed channel.
@@ -834,7 +781,7 @@ mod tests {
         let (released, mut releases) = mpsc::unbounded_channel();
         let held = Release { pid: pid.clone(), released };
 
-        let result = spawn_with(&spec("sh", &["-c", "sleep 30"]), Some(lease), Box::new(held), |command| {
+        let result = spawn_unregistered(&spec("sh", &["-c", "sleep 30"]), Some(lease), Box::new(held), |command| {
             created_failure(command, &pid)
         });
 
@@ -858,7 +805,7 @@ mod tests {
         let pid = Arc::new(AtomicU32::new(0));
         let (released, mut releases) = mpsc::unbounded_channel();
         let held = Release { pid: pid.clone(), released };
-        let result = spawn_with(&spec("sh", &["-c", "sleep 30"]), Some(lease), Box::new(held), |command| {
+        let result = spawn_unregistered(&spec("sh", &["-c", "sleep 30"]), Some(lease), Box::new(held), |command| {
             created_failure(command, &pid)
         });
         assert!(matches!(result, Err(AcpError::Spawn(_))));
@@ -890,7 +837,7 @@ mod tests {
             released,
         };
 
-        let result = spawn_with(&spec("sh", &["-c", "exit 0"]), Some(lease), Box::new(held), |_| {
+        let result = spawn_unregistered(&spec("sh", &["-c", "exit 0"]), Some(lease), Box::new(held), |_| {
             Err(StartError::NotCreated(std::io::Error::other("no such file")))
         });
 
@@ -925,16 +872,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wait_error_in_end_unsupervised_does_not_release_held() {
+    async fn a_wait_error_after_a_failed_start_does_not_release_held() {
         let child = externally_reaped_child();
-        let kernel: Arc<dyn Kernel> = Scripted::new(Vec::new(), None);
+        let kernel: Arc<dyn Kernel> = Scripted::new(vec![Step::Exited], None);
         let (released, mut releases) = mpsc::unbounded_channel();
         let held = Release {
             pid: Arc::new(AtomicU32::new(0)),
             released,
         };
 
-        end_unsupervised(child, None, Box::new(held), kernel);
+        let result = spawn_unregistered(&spec("sh", &["-c", "exit 0"]), None, Box::new(held), |_| {
+            Err(StartError::Created {
+                error: std::io::Error::other("start failed"),
+                child,
+                kernel,
+            })
+        });
+        assert!(matches!(result, Err(AcpError::Spawn(_))));
 
         // A failed wait establishes no reap, so `held` must still be retained.
         assert!(
@@ -953,11 +907,11 @@ mod tests {
             released,
         };
 
-        let owned = spawn_with(&spec("sh", &["-c", "exit 0"]), None, Box::new(held), |_| {
+        let owned = spawn_unregistered(&spec("sh", &["-c", "exit 0"]), None, Box::new(held), |_| {
             Ok((child, kernel))
         })
         .expect("spawn");
-        let mut exit = owned.exit.clone();
+        let mut exit = owned.authority.exit_receiver();
         next_report(&mut exit, |report| matches!(report, Some(Err(_)))).await;
 
         assert!(

@@ -2,6 +2,7 @@
 use crate::agents::coding_run::{CodingRunEvent, CodingRunner};
 use crate::agents::opencode_run::OpenCodeRunConfig;
 use crate::agents::runner::{ClaudeRunConfig, LaunchError, ToolAccess};
+use crate::process_tree::ProcessAuthority;
 use crate::domain::task::ActivityKind;
 use crate::domain::task::CodingProvider;
 use crate::domain::task::is_opencode_model_id;
@@ -229,6 +230,7 @@ async fn start_opencode_run(
     model: Option<String>,
     instructions: Option<String>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
+    register: impl FnOnce(ProcessAuthority) + Send,
 ) -> Result<CodingRunner, LaunchError> {
     if let Some(message) = opencode_refusal(model.as_deref()) {
         return Err(LaunchError::before_spawn(message));
@@ -249,6 +251,7 @@ async fn start_opencode_run(
             instructions,
         },
         lease,
+        register,
     )
     .await
 }
@@ -1239,16 +1242,46 @@ struct RunningTask {
 struct Termination {
     /// Some while the tree may still be alive: the runner is owned here.
     runner: Option<Arc<CodingRunner>>,
+    /// The owner of the tree, registered as soon as the process exists and
+    /// before any protocol step can fail. A stop or retry ends the tree through
+    /// it when no runner was returned. One registration per start: a second is
+    /// refused by keeping the first (see [`register_process`]).
+    process: Option<ProcessAuthority>,
     /// Why termination was not confirmed, shown to the Human.
     unconfirmed: Option<String>,
     /// Set only by a completed kill, or by a run that never launched a process.
     cleaned: bool,
 }
 
+impl Termination {
+    /// Positive evidence that the tree ended: releases every handle to it. The
+    /// only place that sets `cleaned` after a launch.
+    fn release(&mut self) {
+        self.runner = None;
+        self.process = None;
+        self.unconfirmed = None;
+        self.cleaned = true;
+    }
+}
+
+/// The registration a start gives its process owner to. Called as soon as the
+/// child exists, on every path that creates one.
+fn register_process(termination: Arc<std::sync::Mutex<Termination>>) -> impl FnOnce(ProcessAuthority) + Send {
+    move |authority| {
+        let mut state = termination.lock().unwrap();
+        // A second owner is dropped here, which ends its own child: a dropped
+        // authority closes its control channel, and the supervisor then kills.
+        if state.process.is_none() {
+            state.process = Some(authority);
+        }
+    }
+}
+
 /// Termination state for an entry that never had a process tree to confirm.
 fn released_termination() -> Arc<std::sync::Mutex<Termination>> {
     Arc::new(std::sync::Mutex::new(Termination {
         runner: None,
+        process: None,
         unconfirmed: None,
         cleaned: true,
     }))
@@ -1306,11 +1339,7 @@ fn unconfirmed_message(reason: &str) -> String {
 fn record_termination(termination: &Arc<std::sync::Mutex<Termination>>, killed: &Result<(), String>) {
     let mut state = termination.lock().unwrap();
     match killed {
-        Ok(()) => {
-            state.runner = None;
-            state.unconfirmed = None;
-            state.cleaned = true;
-        }
+        Ok(()) => state.release(),
         Err(reason) => state.unconfirmed = Some(unconfirmed_message(reason)),
     }
 }
@@ -1333,39 +1362,132 @@ mod unhandled_hold_tests {
     async fn a_hold_without_a_handle_is_never_confirmed_by_a_retry() {
         let held = Arc::new(std::sync::Mutex::new(Termination {
             runner: None,
+            process: None,
             unconfirmed: Some("the launch failed".into()),
             cleaned: false,
         }));
         assert!(kill_held_tree(&held, false).await.is_err());
         assert!(kill_held_tree(&released_termination(), false).await.is_ok());
     }
+
+    fn held_with(
+        process: Option<crate::process_tree::ProcessAuthority>,
+        unconfirmed: bool,
+        cleaned: bool,
+    ) -> Arc<std::sync::Mutex<Termination>> {
+        Arc::new(std::sync::Mutex::new(Termination {
+            runner: None,
+            process,
+            unconfirmed: unconfirmed.then(|| "the launch failed".to_string()),
+            cleaned,
+        }))
+    }
+
+    /// A start that failed after its process was created leaves the registered
+    /// owner, so a stop ends the process with no runner. The entry is released
+    /// once, with every handle.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_registered_process_when_no_runner_was_returned() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (authority, kills) = crate::process_tree::fake_authority(|_| true);
+        let held = held_with(Some(authority), true, false);
+        assert!(kill_held_tree(&held, false).await.is_ok());
+        assert_eq!(kills.load(SeqCst), 1);
+        let state = held.lock().unwrap();
+        assert!(state.cleaned && state.process.is_none() && state.unconfirmed.is_none());
+    }
+
+    /// Negative control: without a registered owner, the same entry has nothing
+    /// that can end the process, so it is refused, not released.
+    #[tokio::test]
+    async fn without_a_registered_owner_a_stop_cannot_reach_the_process() {
+        let held = held_with(None, true, false);
+        assert!(kill_held_tree(&held, false).await.is_err());
+        assert!(!held.lock().unwrap().cleaned, "a launch that may have spawned stays owned");
+    }
+
+    /// An end that cannot confirm keeps the registered owner. A later retry that
+    /// confirms releases it exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_registered_owner_is_kept_until_a_retry_confirms_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+        let held = held_with(Some(authority), true, false);
+        assert!(kill_held_tree(&held, false).await.is_err());
+        {
+            let state = held.lock().unwrap();
+            assert!(state.process.is_some() && !state.cleaned && state.unconfirmed.is_some());
+        }
+        assert!(kill_held_tree(&held, false).await.is_ok());
+        assert_eq!(kills.load(SeqCst), 2);
+        let state = held.lock().unwrap();
+        assert!(state.cleaned && state.process.is_none());
+    }
+
+    /// A task that registers an owner and then panics keeps that owner in the
+    /// entry. Only the registration and the entry are exercised here. The
+    /// production start path is not: that needs a provider fixture.
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_after_registration_keeps_the_process_owner_in_the_entry() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (authority, kills) = crate::process_tree::fake_authority(|_| true);
+        let held = held_with(None, false, false);
+        let registrar = register_process(held.clone());
+        let start = tokio::spawn(async move {
+            registrar(authority);
+            panic!("injected by a test: the start panicked after its process was created");
+        });
+        assert!(start.await.is_err(), "the start panicked");
+        let owned = held.lock().unwrap().process.is_some();
+        assert!(owned && !held.lock().unwrap().cleaned, "the panic kept the owner");
+        assert!(kill_held_tree(&held, false).await.is_ok());
+        assert_eq!(kills.load(SeqCst), 1);
+    }
+
+    /// The first registration owns the tree. A second one for the same start is
+    /// not allowed to replace it, so the first owner still ends the process.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_registration_does_not_replace_the_first_owner() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (first, first_kills) = crate::process_tree::fake_authority(|_| true);
+        let (second, _) = crate::process_tree::fake_authority(|_| true);
+        let held = held_with(None, false, false);
+        register_process(held.clone())(first);
+        register_process(held.clone())(second);
+        assert!(kill_held_tree(&held, false).await.is_ok());
+        assert_eq!(first_kills.load(SeqCst), 1);
+    }
 }
 
 /// Kill the tree a `Termination` still holds, once and bounded by
 /// [`AGENT_SHUTDOWN_TIMEOUT`]. Nothing is recorded until the kill returns, so a
-/// caller dropped mid-kill leaves the state as it was. Nothing held: a no-op.
+/// caller dropped mid-kill leaves the state as it was.
+///
+/// A runner ends its own process. Without a runner, the registered process
+/// owner ends the tree, which is the only handle a failed start leaves. With
+/// neither, `cleaned` decides: a launch that never created a process is
+/// released, and any other unreleased entry is not confirmed ended.
 async fn kill_held_tree(
     termination: &Arc<std::sync::Mutex<Termination>>,
     injected_failure: bool,
 ) -> Result<(), String> {
-    let runner = {
+    let (runner, process) = {
         let state = termination.lock().unwrap();
-        match state.runner.clone() {
-            Some(runner) => runner,
-            // Nothing to end. An owner that is not released but has no handle
-            // (a launch that may have started a process) cannot be confirmed.
-            None => {
-                return if state.cleaned {
-                    Ok(())
-                } else {
-                    Err("the launch that may have started a process left no handle to end it".to_string())
-                };
-            }
-        }
+        (state.runner.clone(), state.process.clone())
     };
-    let killed = match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, runner.kill()).await {
-        Ok(result) => result,
-        Err(_) => Err("the retry did not finish within its bound".to_string()),
+    let killed = match (runner, process) {
+        (Some(runner), _) => match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, runner.kill()).await {
+            Ok(result) => result,
+            Err(_) => Err("the retry did not finish within its bound".to_string()),
+        },
+        (None, Some(process)) => process.end(AGENT_SHUTDOWN_TIMEOUT).await,
+        (None, None) => {
+            return if termination.lock().unwrap().cleaned {
+                Ok(())
+            } else {
+                Err("the launch that may have started a process left no handle to end it".to_string())
+            };
+        }
     };
     let killed = if injected_failure {
         Err("injected by a test: termination was not confirmed".to_string())
@@ -2398,6 +2520,7 @@ enum InterruptedStart {
 async fn end_interrupted_start(
     start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, LaunchError>>>,
     settled: &mut Option<Result<CodingRunner, LaunchError>>,
+    termination: &Arc<std::sync::Mutex<Termination>>,
 ) -> Result<InterruptedStart, String> {
     if settled.is_none() {
         match tokio::time::timeout(START_END_TIMEOUT, start).await {
@@ -2412,7 +2535,20 @@ async fn end_interrupted_start(
     }
     match settled.as_ref().expect("the start settled above") {
         Err(error) if !error.owner_remains() => Ok(InterruptedStart::Ended),
-        Err(error) => Ok(InterruptedStart::Unresolved(error.to_string())),
+        // A start that failed after its process was created. The owner it
+        // registered ends the process, under the same bound as a stop.
+        Err(error) => {
+            let process = termination.lock().unwrap().process.clone();
+            match process {
+                None => Ok(InterruptedStart::Unresolved(error.to_string())),
+                Some(process) => match process.end(START_REAP_TIMEOUT).await {
+                    Ok(()) => Ok(InterruptedStart::Ended),
+                    Err(reason) => Err(format!(
+                        "The provider start failed after its process was created, and that process is not confirmed ended: {reason}"
+                    )),
+                },
+            }
+        }
         Ok(started) => match tokio::time::timeout(START_REAP_TIMEOUT, started.kill()).await {
             Ok(Ok(())) => Ok(InterruptedStart::Ended),
             Ok(Err(error)) => Err(format!(
@@ -6898,6 +7034,7 @@ impl TaskExecutor {
                         task_model,
                         workspace_context.clone(),
                         lease,
+                        register_process(termination.clone()),
                     )
                     .await
                 } else {
@@ -6976,7 +7113,7 @@ impl TaskExecutor {
                     if e.owner_remains() {
                         termination.lock().unwrap().unconfirmed = Some(unconfirmed_message(&e.to_string()));
                     } else {
-                        termination.lock().unwrap().cleaned = true;
+                        termination.lock().unwrap().release();
                         remove_running_if_execution(&running_handles, task_id, execution_id).await;
                     }
                     if let Some(exec) = executions.write().await.get_mut(&execution_id) {
@@ -7003,7 +7140,7 @@ impl TaskExecutor {
                     let mut attempts: u32 = 0;
                     let mut last_report: Option<std::time::Instant> = None;
                     let outcome = loop {
-                        match end_interrupted_start(start.as_mut(), &mut settled).await {
+                        match end_interrupted_start(start.as_mut(), &mut settled, &termination).await {
                             Ok(outcome) => break outcome,
                             Err(message) => {
                                 attempts = attempts.saturating_add(1);
@@ -7028,12 +7165,7 @@ impl TaskExecutor {
                     match outcome {
                         InterruptedStart::Ended => {
                             // A confirmed end is the only evidence that releases the entry.
-                            {
-                                let mut state = termination.lock().unwrap();
-                                state.runner = None;
-                                state.unconfirmed = None;
-                                state.cleaned = true;
-                            }
+                            termination.lock().unwrap().release();
                             remove_running_if_execution(&running_handles, task_id, execution_id).await;
                             if let Some(exec) = executions.write().await.get_mut(&execution_id) {
                                 exec.status = AgentStatus::Stopped;
@@ -7319,12 +7451,7 @@ impl TaskExecutor {
             match killed {
                 Ok(()) => {
                     // A completed kill is the only evidence that releases the tree.
-                    {
-                        let mut state = termination.lock().unwrap();
-                        state.runner = None;
-                        state.unconfirmed = None;
-                        state.cleaned = true;
-                    }
+                    termination.lock().unwrap().release();
                     remove_running_if_execution(&running_handles, task_id, execution_id).await;
                 }
                 Err(reason) => {
@@ -7494,9 +7621,6 @@ impl TaskExecutor {
             }
             (owner.termination.clone(), owner.execution_id)
         };
-        if termination.lock().unwrap().runner.is_none() {
-            return Ok(false);
-        }
         match kill_held_tree(&termination, self.injected_termination_failure()).await {
             Ok(()) => {
                 if let Some(execution_id) = execution_id {
@@ -7547,9 +7671,6 @@ impl TaskExecutor {
             }
             (owner.termination.clone(), owner.review_id)
         };
-        if termination.lock().unwrap().runner.is_none() {
-            return Ok(false);
-        }
         match kill_held_tree(&termination, self.injected_termination_failure()).await {
             Ok(()) => {
                 remove_reviewing_if_execution(&self.reviewing_handles, task_id, review_id).await;
@@ -8290,7 +8411,7 @@ impl TaskExecutor {
             Err(error) => {
                 // Only a launch that proved no process existed releases the tree.
                 if !error.owner_remains() {
-                    termination.lock().unwrap().cleaned = true;
+                    termination.lock().unwrap().release();
                 }
                 return Err(error);
             }
@@ -9324,6 +9445,7 @@ impl TaskExecutor {
                             // process, so it counts as a run that may have edited.
                             CodingProvider::OpenCode => {
                                 let opencode_dir = working_dir.clone();
+                                let fix_termination = termination.clone();
                                 Self::run_started_cancellably(
                                     async move {
                                         start_opencode_run(
@@ -9332,6 +9454,7 @@ impl TaskExecutor {
                                             fix_model,
                                             None,
                                             fix_lease,
+                                            register_process(fix_termination),
                                         )
                                         .await
                                     },
@@ -22892,6 +23015,7 @@ VERDICT: APPROVED"
                     Some("ollama/llama3.2:3b".to_string()),
                     None,
                     None,
+                    |_| {},
                 );
                 let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -29407,6 +29531,7 @@ VERDICT: APPROVED"
             let unconfirmed = OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Joined)));
             let termination = Arc::new(std::sync::Mutex::new(Termination {
                 runner: None,
+                process: None,
                 unconfirmed: Some("the kill was not confirmed".into()),
                 cleaned: false,
             }));

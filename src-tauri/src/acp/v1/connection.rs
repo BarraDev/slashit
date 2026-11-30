@@ -18,7 +18,7 @@
 //!   elicitation) are answered with "method not found".
 
 use super::frame::{self, FrameError, Message};
-use super::process::{self, Control, LineRead, SpawnSpec, StderrTail};
+use super::process::{self, LineRead, ProcessAuthority, SpawnSpec, StderrTail};
 use super::types::{
     self, AgentCapabilities, PermissionDecision, PermissionKind, PermissionOption,
     PermissionOutcome, SessionUpdate, StopReason, PROTOCOL_VERSION,
@@ -191,8 +191,7 @@ struct State {
 
 struct Shared {
     outbound: mpsc::Sender<Option<Vec<u8>>>,
-    control: mpsc::UnboundedSender<Control>,
-    exit: watch::Receiver<process::ExitReport>,
+    authority: ProcessAuthority,
     events: mpsc::UnboundedSender<AgentEvent>,
     event_backlog: AtomicUsize,
     event_rx: StdMutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
@@ -211,7 +210,7 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let _ = self.shared.control.send(Control::Kill);
+        self.shared.authority.request_kill();
     }
 }
 
@@ -243,20 +242,32 @@ impl Connection {
     /// is dropped only after the child has been reaped, on a kill, a shutdown
     /// and a start that fails after the spawn alike. A run puts there the
     /// configuration directory the child was started with. See `process::spawn`.
+    #[cfg(test)]
     pub fn spawn_holding(
         spec: &SpawnSpec,
         lease: Option<crate::agents::provider_lease::ProviderLease>,
         held: Box<dyn Send>,
     ) -> Result<Self, AcpError> {
-        let owned = process::spawn(spec, lease, held)?;
+        Self::spawn_registered(spec, lease, held, |_| {})
+    }
+
+    /// [`Self::spawn_holding`], with `register` given the process's owner as
+    /// soon as the child exists. It is called on every path that creates a
+    /// child, including a failed start, so the caller can end the tree later.
+    pub(crate) fn spawn_registered(
+        spec: &SpawnSpec,
+        lease: Option<crate::agents::provider_lease::ProviderLease>,
+        held: Box<dyn Send>,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, AcpError> {
+        let owned = process::spawn(spec, lease, held, register)?;
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let (events, events_rx) = mpsc::unbounded_channel();
         process::spawn_writer(owned.stdin, outbound_rx);
         let stderr = process::spawn_stderr_capture(owned.stderr);
         let shared = Arc::new(Shared {
             outbound,
-            control: owned.control,
-            exit: owned.exit,
+            authority: owned.authority,
             events,
             event_backlog: AtomicUsize::new(0),
             event_rx: StdMutex::new(Some(events_rx)),
@@ -481,7 +492,7 @@ impl Connection {
     /// protocol shutdown. Clones of a connection keep it alive, so dropping the
     /// last one does not reach this on its own.
     pub fn force_kill(&self) {
-        let _ = self.shared().control.send(Control::Kill);
+        self.shared().authority.request_kill();
     }
 
     /// Closes stdin, waits up to `grace` for the agent to exit, kills it if
@@ -498,12 +509,12 @@ impl Connection {
         fail_pending(&shared, &closed);
         let _ = shared.outbound.try_send(None);
 
-        let mut exit = shared.exit.clone();
+        let mut exit = shared.authority.exit_receiver();
         if tokio::time::timeout(grace, wait_for_exit(&mut exit))
             .await
             .is_err()
         {
-            let _ = shared.control.send(Control::Kill);
+            shared.authority.request_kill();
         }
         match tokio::time::timeout(REAP_TIMEOUT, wait_for_exit(&mut exit)).await {
             Ok(result) => result,
@@ -690,7 +701,7 @@ fn fail(shared: &Arc<Shared>, error: AcpError, kill: bool) {
     };
     fail_pending(shared, &error);
     if kill {
-        let _ = shared.control.send(Control::Kill);
+        shared.authority.request_kill();
     }
     let _ = shared.events.send(AgentEvent::Closed { reason });
 }
