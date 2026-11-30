@@ -1359,7 +1359,7 @@ pub(crate) struct LaunchGuard {
 impl LaunchGuard {
     /// Armed until the launch's start settles: a drop before that (a panic, or
     /// the future abandoned) releases a tree that never registered a process.
-    pub(crate) fn arm(termination: Arc<std::sync::Mutex<Termination>>) -> Self {
+    fn arm(termination: Arc<std::sync::Mutex<Termination>>) -> Self {
         Self { termination, armed: true }
     }
     /// The start returned. Its outcome is settled by its caller, so the guard
