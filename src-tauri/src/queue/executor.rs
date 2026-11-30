@@ -1247,6 +1247,12 @@ struct Termination {
     /// it when no runner was returned. One registration per start: a second is
     /// refused by keeping the first (see [`register_process`]).
     process: Option<ProcessAuthority>,
+    /// Owners of processes that a second registration for the same start
+    /// brought in. Not expected in production: each start launches one process
+    /// and registers it once. If that invariant is ever broken, the extra owner
+    /// is kept here and ended with the first one, never dropped, because
+    /// dropping an owner whose kill is unconfirmed leaves nothing to retry it.
+    contained: Vec<ProcessAuthority>,
     /// Why termination was not confirmed, shown to the Human.
     unconfirmed: Option<String>,
     /// Set only by a completed kill, or by a run that never launched a process.
@@ -1259,6 +1265,7 @@ impl Termination {
     fn release(&mut self) {
         self.runner = None;
         self.process = None;
+        self.contained.clear();
         self.unconfirmed = None;
         self.cleaned = true;
     }
@@ -1269,10 +1276,10 @@ impl Termination {
 fn register_process(termination: Arc<std::sync::Mutex<Termination>>) -> impl FnOnce(ProcessAuthority) + Send {
     move |authority| {
         let mut state = termination.lock().unwrap();
-        // A second owner is dropped here, which ends its own child: a dropped
-        // authority closes its control channel, and the supervisor then kills.
         if state.process.is_none() {
             state.process = Some(authority);
+        } else {
+            state.contained.push(authority);
         }
     }
 }
@@ -1280,10 +1287,8 @@ fn register_process(termination: Arc<std::sync::Mutex<Termination>>) -> impl FnO
 /// Termination state for an entry that never had a process tree to confirm.
 fn released_termination() -> Arc<std::sync::Mutex<Termination>> {
     Arc::new(std::sync::Mutex::new(Termination {
-        runner: None,
-        process: None,
-        unconfirmed: None,
         cleaned: true,
+        ..Default::default()
     }))
 }
 
@@ -1365,6 +1370,7 @@ mod unhandled_hold_tests {
             process: None,
             unconfirmed: Some("the launch failed".into()),
             cleaned: false,
+            ..Default::default()
         }));
         assert!(kill_held_tree(&held, false).await.is_err());
         assert!(kill_held_tree(&released_termination(), false).await.is_ok());
@@ -1380,6 +1386,7 @@ mod unhandled_hold_tests {
             process,
             unconfirmed: unconfirmed.then(|| "the launch failed".to_string()),
             cleaned,
+            ..Default::default()
         }))
     }
 
@@ -1457,6 +1464,45 @@ mod unhandled_hold_tests {
         assert!(kill_held_tree(&held, false).await.is_ok());
         assert_eq!(first_kills.load(SeqCst), 1);
     }
+
+    /// Containment: a second owner for one start is ended with the first, and
+    /// the entry is released once both are confirmed.
+    #[tokio::test(start_paused = true)]
+    async fn a_contained_duplicate_is_ended_with_the_first_owner() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (first, first_kills) = crate::process_tree::fake_authority(|_| true);
+        let (second, second_kills) = crate::process_tree::fake_authority(|_| true);
+        let held = held_with(None, false, false);
+        register_process(held.clone())(first);
+        register_process(held.clone())(second);
+        assert!(kill_held_tree(&held, false).await.is_ok());
+        assert_eq!((first_kills.load(SeqCst), second_kills.load(SeqCst)), (1, 1));
+        let state = held.lock().unwrap();
+        assert!(state.cleaned && state.process.is_none() && state.contained.is_empty());
+    }
+
+    /// Exceptional containment: an unconfirmed duplicate stays owned, so the
+    /// entry is held until a retry confirms it. Negative control: if the
+    /// registration dropped the duplicate instead, nothing would retry its kill
+    /// and the entry would release.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_duplicate_keeps_the_entry_until_a_retry_confirms_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (first, first_kills) = crate::process_tree::fake_authority(|_| true);
+        let (second, second_kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+        let held = held_with(None, false, false);
+        register_process(held.clone())(first);
+        register_process(held.clone())(second);
+        assert!(kill_held_tree(&held, false).await.is_err(), "the duplicate was not confirmed");
+        {
+            let state = held.lock().unwrap();
+            assert!(!state.cleaned && state.contained.len() == 1, "the duplicate is retained");
+        }
+        assert!(kill_held_tree(&held, false).await.is_ok());
+        assert_eq!((first_kills.load(SeqCst), second_kills.load(SeqCst)), (2, 2));
+        let state = held.lock().unwrap();
+        assert!(state.cleaned && state.contained.is_empty());
+    }
 }
 
 /// Kill the tree a `Termination` still holds, once and bounded by
@@ -1471,11 +1517,11 @@ async fn kill_held_tree(
     termination: &Arc<std::sync::Mutex<Termination>>,
     injected_failure: bool,
 ) -> Result<(), String> {
-    let (runner, process) = {
+    let (runner, process, contained) = {
         let state = termination.lock().unwrap();
-        (state.runner.clone(), state.process.clone())
+        (state.runner.clone(), state.process.clone(), state.contained.clone())
     };
-    let killed = match (runner, process) {
+    let mut killed = match (runner, process) {
         (Some(runner), _) => match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, runner.kill()).await {
             Ok(result) => result,
             Err(_) => Err("the retry did not finish within its bound".to_string()),
@@ -1489,6 +1535,10 @@ async fn kill_held_tree(
             };
         }
     };
+    // Every owner ends its own tree. The first failure is the one reported.
+    for extra in contained {
+        killed = killed.and(extra.end(AGENT_SHUTDOWN_TIMEOUT).await);
+    }
     let killed = if injected_failure {
         Err("injected by a test: termination was not confirmed".to_string())
     } else {
@@ -29535,6 +29585,7 @@ VERDICT: APPROVED"
                 process: None,
                 unconfirmed: Some("the kill was not confirmed".into()),
                 cleaned: false,
+                ..Default::default()
             }));
             let (cancel, _watch) = tokio::sync::watch::channel(false);
             executor.running_handles.write().await.insert(

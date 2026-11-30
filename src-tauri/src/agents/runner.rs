@@ -4107,7 +4107,13 @@ mod tests {
         );
         let path = settings_path_in(&argv);
         assert!(path.file_name().unwrap().to_string_lossy().starts_with(SETTINGS_FILE_PREFIX), "{path:?}");
-        assert!(!path.exists(), "{path:?} outlived its run");
+        // Released when the supervisor confirms the tree ended, which can land
+        // just after `wait` returns: the report is sent before the held files drop.
+        let started = std::time::Instant::now();
+        while path.exists() {
+            assert!(started.elapsed() < DEADLINE, "{path:?} outlived its confirmed-ended run");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// A runner dropped before its run ends still removes the settings file,
