@@ -1257,6 +1257,10 @@ struct Termination {
     unconfirmed: Option<String>,
     /// Set only by a completed kill, or by a run that never launched a process.
     cleaned: bool,
+    /// The execution capacity this run's tree occupies. Held for as long as the
+    /// tree is owned, not merely as long as its future runs: an unconfirmed tree
+    /// keeps its capacity. Released with the tree, exactly once, by `release`.
+    permit: Option<AdmissionPermit>,
 }
 
 impl Termination {
@@ -1267,6 +1271,7 @@ impl Termination {
         self.process = None;
         self.contained.clear();
         self.unconfirmed = None;
+        self.permit = None;
         self.cleaned = true;
     }
 }
@@ -1280,6 +1285,77 @@ fn register_process(termination: Arc<std::sync::Mutex<Termination>>) -> impl FnO
             state.process = Some(authority);
         } else {
             state.contained.push(authority);
+        }
+    }
+}
+
+/// The process owner of one start, shared by every owner kind. Launches
+/// register into it, and only a confirmed kill releases it, so the settlement
+/// rules exist once here rather than per owner.
+#[derive(Clone)]
+pub(crate) struct ProcessOwner(Arc<std::sync::Mutex<Termination>>);
+
+impl ProcessOwner {
+    /// Owns nothing until a launch begins: a Run or operation that never
+    /// spawns a process releases on drop.
+    fn new() -> Self {
+        Self(released_termination())
+    }
+    fn termination(&self) -> &Arc<std::sync::Mutex<Termination>> {
+        &self.0
+    }
+    /// Takes ownership of the tree before a launch can create a process. Refused
+    /// while an earlier launch on this owner is unconfirmed: its process may
+    /// still run, and a second launch must not share or overwrite its owner.
+    /// The guard releases the tree if the launch ends without registering one.
+    pub(crate) fn begin_launch(&self) -> Result<LaunchGuard, String> {
+        let mut state = self.0.lock().unwrap();
+        if !state.cleaned {
+            return Err("an earlier process in this flow is not confirmed ended; this launch is refused until it is".into());
+        }
+        state.cleaned = false;
+        Ok(LaunchGuard(self.0.clone()))
+    }
+    /// The registration a launch hands its process owner to, called as soon as
+    /// the child exists.
+    pub(crate) fn register(&self) -> Box<dyn FnOnce(ProcessAuthority) + Send> {
+        Box::new(register_process(self.0.clone()))
+    }
+    /// Settles a failed launch: one that may have created a process stays owned
+    /// with its reason, and one that did not release the tree.
+    pub(crate) fn launch_failed(&self, error: &crate::agents::runner::LaunchError) {
+        let mut state = self.0.lock().unwrap();
+        if error.owner_remains() {
+            state.unconfirmed = Some(unconfirmed_message(&error.to_string()));
+        } else {
+            state.release();
+        }
+    }
+    /// Records the outcome of ending the tree. Only a confirmed end releases it.
+    pub(crate) fn tree_ended(&self, killed: &Result<(), String>) {
+        record_termination(&self.0, killed);
+    }
+    /// Whether the tree is confirmed ended, so its owner may be removed.
+    pub(crate) fn is_released(&self) -> bool {
+        self.0.lock().unwrap().cleaned
+    }
+    /// An owner for a flow that has no executor to register it with. Its
+    /// launches are still settled by the same rules, but nothing else can see it.
+    pub(crate) fn detached() -> Self {
+        Self::new()
+    }
+}
+
+/// Held for the length of one launch. A launch that ends without creating a
+/// process (dropped or failed before its child existed) owns nothing, so its
+/// tree is released here rather than held with no handle to end it.
+pub(crate) struct LaunchGuard(Arc<std::sync::Mutex<Termination>>);
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap();
+        if state.process.is_none() && state.contained.is_empty() && state.runner.is_none() {
+            state.release();
         }
     }
 }
@@ -1345,7 +1421,8 @@ fn record_termination(termination: &Arc<std::sync::Mutex<Termination>>, killed: 
     let mut state = termination.lock().unwrap();
     match killed {
         Ok(()) => state.release(),
-        Err(reason) => state.unconfirmed = Some(unconfirmed_message(reason)),
+        Err(reason) if !state.cleaned => state.unconfirmed = Some(unconfirmed_message(reason)),
+        Err(_) => {}
     }
 }
 
@@ -1429,6 +1506,45 @@ mod unhandled_hold_tests {
         assert_eq!(kills.load(SeqCst), 2);
         let state = held.lock().unwrap();
         assert!(state.cleaned && state.process.is_none());
+    }
+
+    /// Finding 1: a second launch on a shared owner is refused while the first
+    /// launch's tree is unconfirmed, and it is admitted once a retry confirms it.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_launch_on_a_shared_owner_is_refused_while_the_first_is_unconfirmed() {
+        let tree = ProcessOwner::detached();
+        let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+        let guard = tree.begin_launch().expect("first launch admitted");
+        tree.register()(authority);
+        drop(guard);
+        assert!(tree.begin_launch().is_err(), "the unconfirmed process keeps the owner");
+        assert!(kill_held_tree(tree.termination(), false).await.is_err());
+        assert!(tree.begin_launch().is_err(), "still refused after a failed retry");
+        assert!(kill_held_tree(tree.termination(), false).await.is_ok());
+        assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 2);
+        tree.begin_launch().expect("admitted once confirmed");
+    }
+
+    /// Finding 2: a launch that never registered a process releases its tree
+    /// when its guard drops, instead of leaving a hold with no handle to end it.
+    #[tokio::test]
+    async fn a_launch_that_creates_no_process_is_released_when_dropped() {
+        let tree = ProcessOwner::detached();
+        drop(tree.begin_launch().expect("admitted"));
+        assert!(tree.is_released());
+        assert!(kill_held_tree(tree.termination(), false).await.is_ok());
+    }
+
+    /// The LaunchGuard only releases a tree that never registered a process. A
+    /// registered process stays owned when its launch ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_with_a_registered_process_is_not_released_by_its_guard() {
+        let tree = ProcessOwner::detached();
+        let (authority, _kills) = crate::process_tree::fake_authority(|_| false);
+        let guard = tree.begin_launch().expect("admitted");
+        tree.register()(authority);
+        drop(guard);
+        assert!(!tree.is_released(), "a registered process stays owned");
     }
 
     /// A task that registers an owner and then panics keeps that owner in the
@@ -1554,14 +1670,29 @@ async fn kill_held_tree(
 /// synthetic Task id.
 pub struct ProjectRunLease {
     conversation_id: Uuid,
+    /// Identifies this Run, so a stale lease cannot remove a newer owner.
+    run_id: Uuid,
     owners: Arc<std::sync::Mutex<HashMap<Uuid, ProjectRunOwner>>>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
-    _permit: Option<AdmissionPermit>,
+    tree: ProcessOwner,
+    permit: Option<AdmissionPermit>,
 }
 
+/// The logical owner of one Conversation Run. It is removed only when its
+/// process tree is confirmed ended (`Termination::cleaned`). Otherwise the
+/// lease hands it the capacity permit and the entry stays held for a stop to
+/// retry (see [`TaskExecutor::recover_project_run`]).
 struct ProjectRunOwner {
+    run_id: Uuid,
     cancel: tokio::sync::watch::Sender<bool>,
     counts_as_agent: bool,
+    tree: ProcessOwner,
+    /// Set once the lease has ended while the tree may still run. A held
+    /// owner has no live Run future left to end the tree, so only a stop or
+    /// shutdown retries it.
+    held: bool,
+    /// Capacity kept while the tree is unconfirmed.
+    permit: Option<AdmissionPermit>,
 }
 
 impl ProjectRunLease {
@@ -1571,11 +1702,25 @@ impl ProjectRunLease {
     pub fn is_cancelled(&self) -> bool {
         *self.cancel_rx.borrow()
     }
+    /// The process owner of this Run's launch.
+    pub(crate) fn process(&self) -> ProcessOwner {
+        self.tree.clone()
+    }
 }
 
 impl Drop for ProjectRunLease {
     fn drop(&mut self) {
-        self.owners.lock().unwrap().remove(&self.conversation_id);
+        // Owners lock first, then termination, the same order everywhere.
+        let mut owners = self.owners.lock().unwrap();
+        let Some(owner) = owners.get_mut(&self.conversation_id).filter(|owner| owner.run_id == self.run_id) else {
+            return;
+        };
+        if owner.tree.is_released() {
+            owners.remove(&self.conversation_id);
+        } else {
+            owner.held = true;
+            owner.permit = self.permit.take();
+        }
     }
 }
 
@@ -1750,9 +1895,19 @@ impl Drop for JoinWait {
 /// task's branch. It is ended and waited on exactly like a helper; `kind`
 /// only decides what beginning a new one refuses.
 struct PrHelperOwner {
+    /// Identifies this owner, so a stale lease cannot remove a newer one.
+    run_id: Uuid,
     cancel: tokio::sync::watch::Sender<bool>,
     done: tokio::sync::watch::Receiver<bool>,
     kind: PrOwnerKind,
+    /// The process owner a PR-helper launch registers into. Released (nothing
+    /// to end) for a side-effect reservation.
+    tree: ProcessOwner,
+    /// Set when the lease ended with the tree unconfirmed. The flow is gone, so
+    /// only an end or shutdown can retry the tree.
+    held: bool,
+    /// Capacity kept while the tree is unconfirmed.
+    permit: Option<AdmissionPermit>,
 }
 
 /// Which PR flow a [`PrHelperOwner`] entry stands for.
@@ -1785,9 +1940,11 @@ enum PrOwnerKind {
 /// effect until its durable link, and is retired on drop the same way.
 pub struct PrHelperLease {
     task_id: Uuid,
+    run_id: Uuid,
     kind: PrOwnerKind,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     done_tx: Option<tokio::sync::watch::Sender<bool>>,
+    tree: ProcessOwner,
     _permit: Option<AdmissionPermit>,
     handles: Arc<std::sync::Mutex<HashMap<Uuid, PrHelperOwner>>>,
     events: SharedEventSink,
@@ -1796,6 +1953,11 @@ pub struct PrHelperLease {
 impl PrHelperLease {
     pub fn task_id(&self) -> Uuid {
         self.task_id
+    }
+
+    /// The process owner of this flow's PR-helper launch.
+    pub(crate) fn process(&self) -> ProcessOwner {
+        self.tree.clone()
     }
 
     /// A receiver a caller can race a subprocess `wait()` against, exactly
@@ -1824,30 +1986,39 @@ impl Drop for PrHelperLease {
         // `RwLock` the other two handle maps use) for the same reason
         // `AdmissionPermit`'s own release path is: `Drop` cannot `.await`,
         // and this must run on every exit path, including a panic unwinding
-        // through it. The critical section is one hashmap removal with no
-        // `.await` inside it, so a blocking lock here never stalls the
-        // runtime.
-        // The `Stopped` announcement is made while the entry is still held
-        // under the same lock: a new owner registers under that lock and
-        // announces `Running` only afterwards, so its `Running` cannot be
-        // overtaken by this `Stopped`.
+        // through it. The critical section has no `.await` inside it.
+        // The entry is removed only when its tree is confirmed ended. Otherwise
+        // it is held, with its capacity, and a stop or shutdown retries it. A
+        // held helper is not announced Stopped: it is Stopping until it ends.
+        // The announcement is made under the same lock: a new owner registers
+        // under that lock and announces `Running` only afterwards.
         let mut handles = self.handles.lock().unwrap();
-        handles.remove(&self.task_id);
-        if self.kind == PrOwnerKind::Helper {
-            self.events.agent_event(AgentEvent::RunState {
-                task_id: self.task_id.to_string(),
-                status: AgentStatus::Stopped,
-            });
+        if handles.get(&self.task_id).is_some_and(|owner| owner.run_id == self.run_id) {
+            if self.tree.is_released() {
+                handles.remove(&self.task_id);
+                if self.kind == PrOwnerKind::Helper {
+                    self.events.agent_event(AgentEvent::RunState {
+                        task_id: self.task_id.to_string(),
+                        status: AgentStatus::Stopped,
+                    });
+                }
+            } else if let Some(owner) = handles.get_mut(&self.task_id) {
+                owner.held = true;
+                owner.permit = self._permit.take();
+                if self.kind == PrOwnerKind::Helper {
+                    self.events.agent_event(AgentEvent::RunState {
+                        task_id: self.task_id.to_string(),
+                        status: AgentStatus::Stopping,
+                    });
+                }
+            }
         }
         drop(handles);
         if let Some(done_tx) = self.done_tx.take() {
             let _ = done_tx.send(true);
         }
-        // `self.permit` (an `Option<AdmissionPermit>`) is dropped along with
-        // the rest of `self` right after this method returns, which is what
-        // actually returns capacity -- never earlier, and never by this
-        // method explicitly, so it is dropped in the same place for every
-        // exit path rather than only the ones that remember to do it.
+        // `self._permit` is dropped with the rest of `self` unless it was
+        // moved into a held owner above.
     }
 }
 
@@ -3190,6 +3361,17 @@ impl TaskExecutor {
             return Err(error);
         }
 
+        // A Conversation Run whose tree is unconfirmed gets one bounded retry.
+        // Its owner stays held, and the drain below reports it, if it still is.
+        for conversation_id in self.held_project_runs() {
+            if let Err(error) = self.recover_project_run(conversation_id).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+
         // Then wait until each Conversation Run's lease drops.
         const PROJECT_RUN_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
         let deadline = tokio::time::Instant::now() + PROJECT_RUN_DRAIN;
@@ -3210,6 +3392,12 @@ impl TaskExecutor {
             return Err("execution ownership remains after shutdown drain; instance ownership must remain held".into());
         }
         Ok(())
+    }
+
+    /// Test access to one admission slot, for capacity assertions in other modules.
+    #[cfg(test)]
+    pub(crate) fn try_take_slot_for_test(&self) -> Option<AdmissionPermit> {
+        self.admission.try_acquire()
     }
 
     /// Register one Project-scoped fresh Run with the same capacity gate used
@@ -3240,19 +3428,65 @@ impl TaskExecutor {
             return Err("A Run is already active for this Conversation".into());
         }
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        // Owns nothing until a launch begins (`ProjectRunLease::begin_launch`).
+        let tree = ProcessOwner::new();
+        let run_id = Uuid::new_v4();
         owners.insert(
             conversation_id,
             ProjectRunOwner {
+                run_id,
                 cancel: cancel_tx.clone(),
                 counts_as_agent: reserve_capacity,
+                tree: tree.clone(),
+                held: false,
+                permit: None,
             },
         );
         Ok(ProjectRunLease {
             conversation_id,
+            run_id,
             owners: self.project_runs.clone(),
             cancel_rx,
-            _permit: permit,
+            tree,
+            permit,
         })
+    }
+
+    /// Retries the end of a Conversation Run whose lease ended while its tree
+    /// was unconfirmed. Bounded by [`AGENT_SHUTDOWN_TIMEOUT`]. A confirmed end
+    /// removes the owner exactly once. A Run that still has its lease is ended
+    /// by its own cancellation, so there is nothing to retry here.
+    pub async fn recover_project_run(&self, conversation_id: Uuid) -> Result<(), String> {
+        let (run_id, tree) = {
+            let owners = self.project_runs.lock().unwrap();
+            match owners.get(&conversation_id) {
+                Some(owner) if owner.held => (owner.run_id, owner.tree.clone()),
+                _ => return Ok(()),
+            }
+        };
+        let killed = kill_held_tree(tree.termination(), false).await;
+        if killed.is_ok() {
+            let removed = {
+                let mut owners = self.project_runs.lock().unwrap();
+                let current = owners
+                    .get(&conversation_id)
+                    .is_some_and(|owner| owner.run_id == run_id && owner.tree.is_released());
+                if current { owners.remove(&conversation_id) } else { None }
+            };
+            drop(removed);
+        }
+        killed
+    }
+
+    /// Ids of Conversation Runs whose lease ended with an unconfirmed tree.
+    fn held_project_runs(&self) -> Vec<Uuid> {
+        self.project_runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, owner)| owner.held)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     pub fn project_run_is_live(&self, conversation_id: Uuid) -> bool {
@@ -3275,15 +3509,14 @@ impl TaskExecutor {
             .count()
     }
 
+    /// Asks the Run to end. A held owner, whose lease is gone, has no receiver
+    /// left, so the signal is recorded without requiring one. Follow it with
+    /// [`Self::recover_project_run`] to retry an unconfirmed tree.
     pub fn stop_project_run(&self, conversation_id: Uuid) -> Result<(), String> {
         let owners = self.project_runs.lock().unwrap();
-        let sender = owners
-            .get(&conversation_id)
-            .map(|owner| owner.cancel.clone())
-            .ok_or("No live Run for this Conversation")?;
-        sender
-            .send(true)
-            .map_err(|_| "Conversation Run already ended".to_string())
+        let owner = owners.get(&conversation_id).ok_or("No live Run for this Conversation")?;
+        owner.cancel.send_replace(true);
+        Ok(())
     }
 
     /// Return the executor-owned provider flows in two forms for safety
@@ -7049,6 +7282,9 @@ impl TaskExecutor {
             status: AgentStatus::Starting,
         });
 
+        // The capacity follows the tree (see `Termination::permit`), so it is set
+        // before the future exists. A panic or a dropped future cannot return it.
+        termination.lock().unwrap().permit = Some(permit);
         let handle = tokio::spawn(async move {
             let termination = termination_run;
             // Held for the whole life of this future, not just the
@@ -7064,8 +7300,6 @@ impl TaskExecutor {
                 executions.clone(),
                 execution_id,
             );
-            let _permit = permit;
-
             events.agent_event(AgentEvent::Log {
                 task_id: task_id.to_string(),
                 level: LogLevel::Info,
@@ -8195,14 +8429,23 @@ impl TaskExecutor {
     ) -> PrHelperLease {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-        self.pr_helper_handles.lock().unwrap().insert(
+        let run_id = Uuid::new_v4();
+        let tree = ProcessOwner::new();
+        let previous = self.pr_helper_handles.lock().unwrap().insert(
             task_id,
             PrHelperOwner {
+                run_id,
                 cancel: cancel_tx,
                 done: done_rx,
                 kind,
+                tree: tree.clone(),
+                held: false,
+                permit: None,
             },
         );
+        // The caller holds the Task's lease and checked the map, so nothing can
+        // be replaced here. A replaced owner would be an invariant violation.
+        debug_assert!(previous.is_none(), "a PR owner was registered over a live one");
         if kind == PrOwnerKind::Helper {
             self.events.agent_event(AgentEvent::RunState {
                 task_id: task_id.to_string(),
@@ -8212,9 +8455,11 @@ impl TaskExecutor {
 
         PrHelperLease {
             task_id,
+            run_id,
             kind,
             cancel_rx,
             done_tx: Some(done_tx),
+            tree,
             _permit: permit,
             handles: self.pr_helper_handles.clone(),
             events: self.events.clone(),
@@ -8253,16 +8498,53 @@ impl TaskExecutor {
                 status: AgentStatus::Stopping,
             });
         }
-        if *done.borrow() {
-            return Ok(true);
+        if !*done.borrow() {
+            let finished = tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, done.changed()).await;
+            if finished.is_err() {
+                return Err(format!(
+                    "the pull request helper or operation for task {task_id} is still finishing \
+                     up; nothing was changed, so this can simply be asked for again shortly"
+                ));
+            }
         }
-        match tokio::time::timeout(AGENT_SHUTDOWN_TIMEOUT, done.changed()).await {
-            Ok(_) => Ok(true),
-            Err(_) => Err(format!(
-                "the pull request helper or operation for task {task_id} is still finishing \
-                 up; nothing was changed, so this can simply be asked for again shortly"
-            )),
+        // The flow has finished. A tree it left unconfirmed is retried here.
+        self.retry_held_pr_owner(task_id).await?;
+        Ok(true)
+    }
+
+    /// Ends the tree of a PR owner whose flow finished with it unconfirmed.
+    /// Bounded by [`AGENT_SHUTDOWN_TIMEOUT`]. The entry is removed only after a
+    /// confirmed end, exactly once, and an unconfirmed end keeps it held with
+    /// the reason, so the caller refuses whatever it was about to do.
+    async fn retry_held_pr_owner(&self, task_id: Uuid) -> Result<(), String> {
+        let (run_id, tree) = {
+            let map = self.pr_helper_handles.lock().unwrap();
+            match map.get(&task_id) {
+                Some(owner) if owner.held => (owner.run_id, owner.tree.clone()),
+                _ => return Ok(()),
+            }
+        };
+        kill_held_tree(tree.termination(), false).await.map_err(|reason| {
+            format!(
+                "the pull request helper or operation for task {task_id} is still held: its process tree was not confirmed ended ({reason})"
+            )
+        })?;
+        let removed = {
+            let mut map = self.pr_helper_handles.lock().unwrap();
+            let current = map
+                .get(&task_id)
+                .is_some_and(|owner| owner.run_id == run_id && owner.tree.is_released());
+            if current { map.remove(&task_id) } else { None }
+        };
+        if let Some(owner) = removed {
+            if owner.kind == PrOwnerKind::Helper {
+                self.events.agent_event(AgentEvent::RunState {
+                    task_id: task_id.to_string(),
+                    status: AgentStatus::Stopped,
+                });
+            }
         }
+        Ok(())
     }
 
     /// Record a stopped task as work that is waiting for a person again.
@@ -9108,14 +9390,14 @@ impl TaskExecutor {
         // remove itself, which blocks until the insert below releases it.
         let mut handles = self.reviewing_handles.write().await;
 
+        termination.lock().unwrap().permit = Some(permit);
         let handle = tokio::spawn(async move {
-            // Held for the whole life of this future -- the reviewer agent,
+            // The reviewer agent,
             // the fix agent, and everything between them are one continuous
             // ownership flow, and it does not release or reacquire this
             // permit when it moves from one `ClaudeRunner` to the next. See
             // `crate::queue::admission`.
             let _announcer = RunEndAnnouncer::new(events.clone(), task_id);
-            let _permit = permit;
             // A review flow keeps no execution record; owning its handle is
             // what makes it live, and it is working from the first moment.
             events.agent_event(AgentEvent::RunState {
@@ -16084,6 +16366,278 @@ mod tests {
         drop(lease);
         assert!(!executor.project_run_is_live(conversation_id));
         assert_eq!(executor.running_task_count().await, 0);
+    }
+
+    /// A Conversation start that fails after its process exists, driven through
+    /// the production Run path. The owner must survive the failed start.
+    fn failing_after_spawn() -> impl std::future::Future<Output = Result<crate::agents::runner::ClaudeRunner, crate::agents::runner::LaunchError>> {
+        async {
+            Err(crate::agents::runner::LaunchError::after_spawn(
+                "the launch failed after its process was created",
+            ))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conversation_start_failure_after_spawn_keeps_the_owner_until_a_retry_confirms_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (executor, _temps) = test_executor();
+        let conversation = Uuid::new_v4();
+        let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+        let lease = executor.begin_project_run(conversation, false).await.unwrap();
+        let (result, lease) = crate::commands::conversation::run_with_lease_started(lease, move |register| async move {
+            register(authority);
+            failing_after_spawn().await
+        })
+        .await;
+        assert!(result.is_err());
+        drop(lease);
+        assert!(executor.project_run_is_live(conversation), "the unconfirmed tree keeps its owner");
+        assert!(executor.recover_project_run(conversation).await.is_err(), "the first retry is not confirmed");
+        assert!(executor.project_run_is_live(conversation), "still held after the failed retry");
+        executor.recover_project_run(conversation).await.expect("the second retry confirms");
+        assert!(!executor.project_run_is_live(conversation));
+        assert_eq!(kills.load(SeqCst), 2);
+        assert_eq!(executor.active_project_run_count(), 0);
+    }
+
+    /// Negative control for the retention above: a start that proved no process
+    /// existed releases its owner when the lease drops, so nothing is held.
+    #[tokio::test]
+    async fn conversation_start_refused_before_spawn_releases_its_owner() {
+        let (executor, _temps) = test_executor();
+        let conversation = Uuid::new_v4();
+        let lease = executor.begin_project_run(conversation, false).await.unwrap();
+        let (result, lease) = crate::commands::conversation::run_with_lease_started(lease, |_| async {
+            Err::<crate::agents::runner::ClaudeRunner, _>(crate::agents::runner::LaunchError::before_spawn("refused"))
+        })
+        .await;
+        assert!(result.is_err());
+        drop(lease);
+        assert!(!executor.project_run_is_live(conversation));
+    }
+
+    /// A panic after the process owner is registered unwinds through the lease.
+    /// The owner is retained, and a stop ends the tree exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn conversation_panic_after_registration_keeps_the_owner() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (executor, _temps) = test_executor();
+        let conversation = Uuid::new_v4();
+        let (authority, kills) = crate::process_tree::fake_authority(|_| true);
+        let lease = executor.begin_project_run(conversation, false).await.unwrap();
+        let run = tokio::spawn(crate::commands::conversation::run_with_lease_started(lease, move |register| async move {
+            register(authority);
+            panic!("injected by a test: the Run panicked after its process was registered");
+            #[allow(unreachable_code)]
+            Err::<crate::agents::runner::ClaudeRunner, _>(crate::agents::runner::LaunchError::after_spawn("unreachable"))
+        }));
+        assert!(run.await.is_err(), "the Run panicked");
+        assert!(executor.project_run_is_live(conversation), "the panic kept the owner");
+        executor.stop_project_run(conversation).expect("the held owner accepts the stop");
+        executor.recover_project_run(conversation).await.expect("the retained owner ends the tree");
+        assert_eq!(kills.load(SeqCst), 1);
+        assert!(!executor.project_run_is_live(conversation));
+    }
+
+    /// Stop races a start that has not registered its process yet. The live Run
+    /// keeps its owner, and the failed start that registers afterwards is held
+    /// until the retry confirms it.
+    #[tokio::test(start_paused = true)]
+    async fn stop_racing_a_start_does_not_remove_the_owner_before_registration() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (executor, _temps) = test_executor();
+        let conversation = Uuid::new_v4();
+        let (authority, kills) = crate::process_tree::fake_authority(|_| true);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let lease = executor.begin_project_run(conversation, false).await.unwrap();
+        let run = tokio::spawn(crate::commands::conversation::run_with_lease_started(lease, move |register| async move {
+            // The launch has begun (the tree is owned) but has not registered yet.
+            entered_tx.send(()).expect("the test is waiting");
+            gate_rx.await.expect("the test releases the gate");
+            register(authority);
+            failing_after_spawn().await
+        }));
+        entered_rx.await.expect("the start began");
+        executor.stop_project_run(conversation).expect("stop while the start is pending");
+        executor
+            .recover_project_run(conversation)
+            .await
+            .expect("a Run with a live lease is not retried");
+        assert!(executor.project_run_is_live(conversation), "the pending start keeps its owner");
+        gate_tx.send(()).unwrap();
+        let (result, lease) = run.await.unwrap();
+        assert!(result.is_err());
+        drop(lease);
+        assert!(executor.project_run_is_live(conversation), "registered before release, so held");
+        executor.recover_project_run(conversation).await.expect("the retry confirms");
+        assert_eq!(kills.load(SeqCst), 1);
+        assert!(!executor.project_run_is_live(conversation));
+    }
+
+    /// A held Conversation owner does not block another Conversation or a Task
+    /// start, and its termination is released exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_conversation_owner_does_not_block_independent_progress() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (executor, _temps) = test_executor();
+        let held = Uuid::new_v4();
+        let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+        let lease = executor.begin_project_run(held, false).await.unwrap();
+        let (_, lease) = crate::commands::conversation::run_with_lease_started(lease, move |register| async move {
+            register(authority);
+            failing_after_spawn().await
+        })
+        .await;
+        drop(lease);
+        assert!(executor.project_run_is_live(held));
+
+        let other = executor.begin_project_run(Uuid::new_v4(), false).await.expect("another Conversation starts");
+        drop(other);
+        let task = Uuid::new_v4();
+        let task_lease = executor
+            .try_begin_pr_helper(task, PrHelperPurpose::Editing)
+            .await
+            .expect("a Task start is admitted while the owner is held");
+        drop(task_lease);
+
+        assert!(executor.recover_project_run(held).await.is_err());
+        executor.recover_project_run(held).await.expect("confirmed on retry");
+        assert_eq!(kills.load(SeqCst), 2);
+        // Exactly once: the owner is gone, so a further retry ends nothing.
+        executor.recover_project_run(held).await.expect("no owner left to end");
+        assert_eq!(kills.load(SeqCst), 2);
+    }
+
+    /// Stale lease destruction: a lease whose run id no longer matches the
+    /// owner for its Conversation must not remove that newer owner.
+    #[tokio::test]
+    async fn a_stale_lease_does_not_remove_a_newer_owner_for_the_same_conversation() {
+        let (executor, _temps) = test_executor();
+        let conversation = Uuid::new_v4();
+        let stale = executor.begin_project_run(conversation, false).await.unwrap();
+        executor
+            .project_runs
+            .lock()
+            .unwrap()
+            .get_mut(&conversation)
+            .expect("the owner exists")
+            .run_id = Uuid::new_v4();
+        drop(stale);
+        assert!(executor.project_run_is_live(conversation), "the newer owner is kept");
+    }
+
+    /// Every free admission permit, taken and then returned by the caller.
+    async fn take_all_permits(executor: &TaskExecutor) -> Vec<AdmissionPermit> {
+        let mut taken = Vec::new();
+        while let Some(permit) = executor.admission.try_acquire() {
+            taken.push(permit);
+        }
+        taken
+    }
+
+    /// Starts a Conversation Run whose launch fails after its process exists,
+    /// then drops its lease. The owner is held with its capacity permit.
+    async fn held_conversation_run(
+        executor: &TaskExecutor,
+        conversation: Uuid,
+        confirm_on: impl Fn(usize) -> bool + Send + 'static,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let lease = executor.begin_project_run(conversation, true).await.expect("admitted");
+        let (authority, kills) = crate::process_tree::fake_authority(confirm_on);
+        let (_, lease) = crate::commands::conversation::run_with_lease_started(lease, move |register| async move {
+            register(authority);
+            failing_after_spawn().await
+        })
+        .await;
+        drop(lease);
+        kills
+    }
+
+    /// Capacity: an unresolved run keeps its permit, leaves the rest usable,
+    /// and saturation refuses new capacity-consuming work.
+    #[tokio::test(start_paused = true)]
+    async fn an_unresolved_run_retains_its_permit_and_independent_work_uses_the_rest() {
+        let (executor, _temps) = test_executor();
+        let limit = take_all_permits(&executor).await.len();
+        assert!(limit >= 2, "the test needs at least two slots");
+
+        let _kills = held_conversation_run(&executor, Uuid::new_v4(), |attempt| attempt >= 2).await;
+        assert_eq!(take_all_permits(&executor).await.len(), limit - 1, "the unresolved run keeps its permit");
+
+        let independent = executor
+            .begin_project_run(Uuid::new_v4(), true)
+            .await
+            .expect("independent work uses a remaining slot");
+        assert_eq!(take_all_permits(&executor).await.len(), limit - 2);
+        drop(independent);
+
+        let saturated = take_all_permits(&executor).await;
+        assert!(saturated.len() < limit, "saturated");
+        assert!(
+            executor.begin_project_run(Uuid::new_v4(), true).await.is_err(),
+            "saturated capacity refuses further capacity-consuming work"
+        );
+        drop(saturated);
+    }
+
+    /// Recovery under full saturation: Stop and retry need no permit, an
+    /// unconfirmed retry keeps the permit, a confirmed one releases it exactly
+    /// once, and the waiting execution then proceeds.
+    #[tokio::test(start_paused = true)]
+    async fn stop_and_recovery_stay_available_under_saturation_and_release_exactly_once() {
+        let (executor, _temps) = test_executor();
+        let conversation = Uuid::new_v4();
+        let kills = held_conversation_run(&executor, conversation, |attempt| attempt >= 2).await;
+        let _rest = take_all_permits(&executor).await;
+        assert!(executor.admission.try_acquire().is_none(), "every slot is occupied");
+
+        executor.stop_project_run(conversation).expect("stop reaches the held owner");
+        assert!(executor.recover_project_run(conversation).await.is_err(), "first retry is not confirmed");
+        assert!(executor.project_run_is_live(conversation));
+        assert!(
+            executor.admission.try_acquire().is_none(),
+            "an unsuccessful recovery preserves the permit"
+        );
+
+        executor.recover_project_run(conversation).await.expect("second retry confirms");
+        assert!(!executor.project_run_is_live(conversation));
+        let freed = executor.admission.try_acquire().expect("the confirmed recovery released a slot");
+        assert!(executor.admission.try_acquire().is_none(), "exactly one slot was released");
+        drop(freed);
+
+        executor.recover_project_run(conversation).await.expect("a repeat finds nothing to end");
+        assert_eq!(kills.load(std::sync::atomic::Ordering::SeqCst), 2, "no second kill");
+        assert_eq!(take_all_permits(&executor).await.len(), 1, "no extra slot appeared");
+
+        assert!(
+            executor.begin_project_run(Uuid::new_v4(), true).await.is_ok(),
+            "the waiting execution proceeds once capacity is released"
+        );
+    }
+
+    /// Stale settlement: a lease whose run id no longer matches its owner
+    /// releases only its own permit, never the permit of another execution.
+    #[tokio::test]
+    async fn a_stale_lease_releases_only_its_own_permit() {
+        let (executor, _temps) = test_executor();
+        let limit = take_all_permits(&executor).await.len();
+        let stale_conversation = Uuid::new_v4();
+        let stale = executor.begin_project_run(stale_conversation, true).await.unwrap();
+        executor
+            .project_runs
+            .lock()
+            .unwrap()
+            .get_mut(&stale_conversation)
+            .expect("the owner exists")
+            .run_id = Uuid::new_v4();
+        let other = executor.begin_project_run(Uuid::new_v4(), true).await.unwrap();
+        drop(stale);
+        assert!(executor.project_run_is_live(stale_conversation), "the newer owner is kept");
+        assert_eq!(take_all_permits(&executor).await.len(), limit - 1, "only the other run's slot is in use");
+        drop(other);
+        assert_eq!(take_all_permits(&executor).await.len(), limit);
     }
 
     #[tokio::test]

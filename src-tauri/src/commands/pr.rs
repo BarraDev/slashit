@@ -1207,6 +1207,7 @@ pub async fn analyze_pr_comments(
     // Triage runs `ToolAccess::ReadOnly` (see `run_claude_pr_helper(.., false, ..)`).
     let (_lease, cancel_rx) =
         begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+    let tree = helper_process(&_lease);
     // The snapshot the carry-forward and the final save use is read under the
     // helper lease. A Sync or Apply that recorded a reply or fix during the
     // fetch above is in it; the earlier clone would be written back over it.
@@ -1225,7 +1226,7 @@ pub async fn analyze_pr_comments(
     let records = pr_reply_records_for(task_records, stored_plan.as_ref());
     let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
     let (mut items, raw_output) =
-        triage_pr_comments(&task, &pr_url, &working_dir, &comments, cancel_rx).await?;
+        triage_pr_comments_owned(&task, &pr_url, &working_dir, &comments, cancel_rx, tree).await?;
     eprintln!("[pr-review] parsed {} items", items.len());
 
     // Carry over lifecycle flags from the prior plan for items whose
@@ -1304,6 +1305,19 @@ pub async fn triage_pr_comments(
     comments: &[PrReviewComment],
     cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(Vec<PrReviewItem>, String), String> {
+    triage_pr_comments_owned(task, pr_url, working_dir, comments, cancel_rx, crate::queue::ProcessOwner::detached())
+        .await
+}
+
+/// [`triage_pr_comments`] for a helper run under an executor-held lease.
+pub(crate) async fn triage_pr_comments_owned(
+    task: &Task,
+    pr_url: &str,
+    working_dir: &str,
+    comments: &[PrReviewComment],
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    tree: crate::queue::ProcessOwner,
+) -> Result<(Vec<PrReviewItem>, String), String> {
     let (collaborators, others): (Vec<_>, Vec<_>) = comments
         .iter()
         .cloned()
@@ -1325,6 +1339,7 @@ pub async fn triage_pr_comments(
             false,
             cancel_rx.clone(),
             None,
+            tree.clone(),
         )
         .await?;
         eprintln!("[pr-review] triage of {label}: {} chars", raw_output.len());
@@ -1640,6 +1655,7 @@ pub async fn discuss_pr_review_questions(
     // Discuss runs `ToolAccess::ReadOnly` (see `run_claude_pr_helper(.., false, ..)`).
     let (_lease, cancel_rx) =
         begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+    let tree = helper_process(&_lease);
     // Read under the lease, so a Sync or Apply that finished after the frontend
     // loaded the plan is in the stored plan the copy is checked against.
     let task = {
@@ -1654,7 +1670,7 @@ pub async fn discuss_pr_review_questions(
         refuse_stale_copy_for_discuss(stored, &plan)?;
         stamp_human_edit_revision(stored, &mut plan);
     }
-    let merged = discuss_pr_review_questions_inner(task, working_dir, plan, cancel_rx).await?;
+    let merged = discuss_pr_review_questions_owned(task, working_dir, plan, cancel_rx, tree).await?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, merged.clone()).await?;
     Ok(merged)
 }
@@ -1717,6 +1733,17 @@ pub async fn discuss_pr_review_questions_inner(
     plan: PrReviewPlan,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<PrReviewPlan, String> {
+    discuss_pr_review_questions_owned(task, working_dir, plan, cancel_rx, crate::queue::ProcessOwner::detached()).await
+}
+
+/// [`discuss_pr_review_questions_inner`] for a helper run under an executor-held lease.
+pub(crate) async fn discuss_pr_review_questions_owned(
+    task: Task,
+    working_dir: String,
+    plan: PrReviewPlan,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    tree: crate::queue::ProcessOwner,
+) -> Result<PrReviewPlan, String> {
     // Discuss saves the plan it is sent, so a plan for another pull request
     // would be re-discussed and stored under this Task's link.
     refuse_other_pull_request(&plan.pr_url, &pr_url_for_task(&task)?)?;
@@ -1764,7 +1791,7 @@ pub async fn discuss_pr_review_questions_inner(
             .collect();
         let prompt = build_discuss_prompt(&task, &plan.pr_url, &batch, &group, &new_prompt_nonce());
         let raw_output =
-            run_claude_pr_helper(prompt, working_dir.clone(), false, cancel_rx.clone(), None)
+            run_claude_pr_helper(prompt, working_dir.clone(), false, cancel_rx.clone(), None, tree.clone())
                 .await?;
         eprintln!("[pr-review] discuss of {label}: {} chars", raw_output.len());
         if raw_output.trim().is_empty() {
@@ -1878,6 +1905,7 @@ pub async fn address_pr_review(
         PrHelperPurpose::Editing
     };
     let (_lease, cancel_rx) = begin_pr_helper(&state, task_uuid, purpose).await?;
+    let tree = helper_process(&_lease);
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
     let task = {
         let tasks = state.task.tasks.read().await;
@@ -1916,13 +1944,14 @@ pub async fn address_pr_review(
     // A dry run is the same flag that makes every provider call below
     // read-only and skips the commit, push and replies; anything else can edit.
     let dry_run = options.dry_run;
-    let (result, updated_plan) = address_pr_review_inner(
+    let (result, updated_plan) = address_pr_review_owned(
         task,
         working_dir,
         plan,
         options,
         progress,
         cancel_rx,
+        tree,
         crate::review_fix_residue::Ledger::of(&state),
     )
     .await?;
@@ -2681,6 +2710,32 @@ pub async fn address_pr_review_inner(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     ledger: crate::review_fix_residue::Ledger,
 ) -> Result<(PrReviewApplyResult, PrReviewPlan), String> {
+    address_pr_review_owned(
+        task,
+        working_dir,
+        plan,
+        options,
+        progress,
+        cancel_rx,
+        crate::queue::ProcessOwner::detached(),
+        ledger,
+    )
+    .await
+}
+
+/// [`address_pr_review_inner`] for a run under the Task's executor-held helper
+/// lease: every helper launch registers its process into `tree`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn address_pr_review_owned(
+    task: Task,
+    working_dir: String,
+    plan: PrReviewPlan,
+    options: AddressPrReviewOptions,
+    progress: ProgressSink,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    tree: crate::queue::ProcessOwner,
+    ledger: crate::review_fix_residue::Ledger,
+) -> Result<(PrReviewApplyResult, PrReviewPlan), String> {
     // The Task's provider lease, read from the same storage the ledger writes to.
     let provider_lease_path = crate::queue::task_provider_lease_path(&ledger.storage, task.id);
     let pr_url = pr_url_for_task(&task)?;
@@ -2805,7 +2860,7 @@ pub async fn address_pr_review_inner(
                 true,
                 &new_prompt_nonce(),
             );
-            match run_claude_pr_helper(prompt, working_dir.clone(), false, cancel_rx.clone(), None)
+            match run_claude_pr_helper(prompt, working_dir.clone(), false, cancel_rx.clone(), None, tree.clone())
                 .await
             {
                 Ok(summary) => {
@@ -2916,7 +2971,7 @@ pub async fn address_pr_review_inner(
                             residue_attempt = Some(attempt);
                             apply_ran = true;
                             head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
-                            run_claude_pr_helper(prompt, working_dir.clone(), true, cancel_rx.clone(), lease).await
+                            run_claude_pr_helper(prompt, working_dir.clone(), true, cancel_rx.clone(), lease, tree.clone()).await
                         }
                         Err(error) => Err(error),
                     },
@@ -5981,6 +6036,7 @@ async fn run_claude_pr_helper(
     can_edit: bool,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
+    tree: crate::queue::ProcessOwner,
 ) -> Result<String, String> {
     eprintln!(
         "[pr-review] spawning claude helper (can_edit={}, prompt_chars={})",
@@ -5994,9 +6050,15 @@ async fn run_claude_pr_helper(
 
     let config = pr_helper_run_config(prompt, working_dir, can_edit);
 
-    let runner = crate::agents::runner::ClaudeRunner::start_leased(config, lease, |_| {})
+    // The tree is owned before the launch can create a process. A failed
+    // launch that may have spawned one keeps its owner for a retry.
+    let _launch = tree.begin_launch()?;
+    let runner = crate::agents::runner::ClaudeRunner::start_leased(config, lease, tree.register())
         .await
-        .map_err(|e| format!("Failed to spawn claude: {}", e))?;
+        .map_err(|e| {
+            tree.launch_failed(&e);
+            format!("Failed to spawn claude: {}", e)
+        })?;
 
     // Never raced against `ClaudeRunner::start_leased` itself -- only `wait()`, for
     // the same reason `run_cancellable_agent`'s own doc gives: an outer
@@ -6009,13 +6071,28 @@ async fn run_claude_pr_helper(
     };
 
     let Some(wait_result) = wait_result else {
-        let _ = runner.kill().await;
+        let killed = runner.kill().await;
+        tree.tree_ended(&killed);
         // `kill` signals the process group but does not reap the direct child.
         // Wait before releasing the helper lease so lifecycle transitions and
         // checkout cleanup cannot proceed while the provider still exists.
         let _ = runner.wait().await;
         return Err("PR helper cancelled: task ownership changed before the run finished".into());
     };
+    // The run has ended. Only a confirmed kill releases the tree, and an
+    // unconfirmed one is reported rather than read as a finished helper.
+    let killed = runner.kill().await;
+    tree.tree_ended(&killed);
+    if let Err(reason) = killed {
+        // A failed wait keeps its own error, which is the more specific one.
+        let message = format!(
+            "PR helper's process tree could not be confirmed ended ({reason}); the Task stays held until it is"
+        );
+        return Err(match &wait_result {
+            Ok(_) => message,
+            Err(error) => format!("claude wait failed: {error}; {message}"),
+        });
+    }
 
     let Some((success, exit_code)) = runner.exit_status().await else {
         // `wait()` itself failed before an exit status was ever observed
@@ -6150,16 +6227,27 @@ async fn begin_pr_helper(
 /// releases the claim, so the caller holds it until the helper has finished.
 struct PrHelperHold {
     _guard: Box<dyn std::any::Any + Send>,
+    /// The process owner the helper's launches register into.
+    tree: crate::queue::ProcessOwner,
 }
 
 impl PrHelperHold {
     fn executor(lease: crate::queue::PrHelperLease) -> Self {
-        Self { _guard: Box::new(lease) }
+        let tree = lease.process();
+        Self { _guard: Box::new(lease), tree }
     }
 
     fn lifecycle(lease: crate::lifecycle::LifecycleLease) -> Self {
-        Self { _guard: Box::new(lease) }
+        Self { _guard: Box::new(lease), tree: crate::queue::ProcessOwner::detached() }
     }
+}
+
+/// The process owner for a helper run under `hold`, or a detached one where
+/// no executor holds the Task.
+fn helper_process(hold: &Option<PrHelperHold>) -> crate::queue::ProcessOwner {
+    hold.as_ref()
+        .map(|hold| hold.tree.clone())
+        .unwrap_or_else(crate::queue::ProcessOwner::detached)
 }
 
 /// Reserve `task_id` for this command's PR side effects -- a branch-tip
@@ -24159,6 +24247,7 @@ mod tests {
                         true,
                         cancel_rx,
                         None,
+                        crate::queue::ProcessOwner::detached(),
                     )
                     .await
                 });
@@ -24277,6 +24366,7 @@ mod tests {
                         can_edit,
                         tokio::sync::watch::channel(false).1,
                         None,
+                        crate::queue::ProcessOwner::detached(),
                     )
                     .await
                     .expect_err("an answer to a prompt claude never read is not a success");
@@ -24320,6 +24410,7 @@ mod tests {
                     .await
                     .expect("first flow must be admitted");
                 let cancel_rx = first.cancel_receiver();
+                let tree = first.process();
                 let handle = tokio::spawn(async move {
                     let _lease = first;
                     run_claude_pr_helper(
@@ -24328,6 +24419,7 @@ mod tests {
                         true,
                         cancel_rx,
                         None,
+                        tree,
                     )
                     .await
                 });
@@ -24346,6 +24438,158 @@ mod tests {
                     .await
                     .expect("end the first flow");
                 let _ = handle.await;
+            }
+
+            /// Cancellation after the helper's `claude` exists: the flow ends the
+            /// real process tree through its registered owner, and the owner is
+            /// released once that end is confirmed.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_pr_helper_cancelled_after_spawn_releases_its_owner_once_confirmed() {
+                let _guard = PATH_LOCK.lock().await;
+                let mock = BlockingClaude::install();
+
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id = Uuid::new_v4();
+
+                let first = executor
+                    .try_begin_pr_helper(task_id, crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .expect("flow must be admitted");
+                let cancel_rx = first.cancel_receiver();
+                let tree = first.process();
+                let handle = tokio::spawn(async move {
+                    let _lease = first;
+                    run_claude_pr_helper(
+                        "fix it".to_string(),
+                        std::env::temp_dir().display().to_string(),
+                        true,
+                        cancel_rx,
+                        None,
+                        tree,
+                    )
+                    .await
+                });
+                wait_for_pid(|| mock.leader_pid()).await;
+
+                let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
+                    Some(executor.as_ref());
+                crate::lifecycle::end_active_ownership(running, task_id)
+                    .await
+                    .expect("the cancelled flow confirms its tree ended");
+                let outcome = handle.await.expect("the flow task finished");
+                assert!(outcome.is_err(), "a cancelled helper does not succeed");
+                assert!(!executor.pr_helper_owns(task_id), "the confirmed end released the owner");
+            }
+
+            /// A PR helper with an unconfirmed tree keeps its admission slot
+            /// through a failed end, and a confirmed end releases it exactly once.
+            #[tokio::test(start_paused = true)]
+            async fn an_unconfirmed_pr_helper_keeps_its_slot_until_a_confirmed_end() {
+                use std::sync::atomic::Ordering::SeqCst;
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id = Uuid::new_v4();
+                let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+                let lease = executor
+                    .try_begin_pr_helper(task_id, crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .expect("flow admitted");
+                let tree = lease.process();
+                let _launch = tree.begin_launch().expect("launch admitted");
+                tree.register()(authority);
+                drop(lease);
+
+                let mut rest = Vec::new();
+                while let Some(permit) = executor.try_take_slot_for_test() {
+                    rest.push(permit);
+                }
+                let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+                assert!(crate::lifecycle::end_active_ownership(running, task_id).await.is_err());
+                assert!(executor.pr_helper_owns(task_id));
+                assert!(executor.try_take_slot_for_test().is_none(), "a failed end keeps the slot");
+
+                crate::lifecycle::end_active_ownership(running, task_id)
+                    .await
+                    .expect("the second end confirms");
+                assert!(!executor.pr_helper_owns(task_id));
+                assert_eq!(kills.load(SeqCst), 2);
+                let freed = executor.try_take_slot_for_test().expect("the confirmed end released the slot");
+                assert!(executor.try_take_slot_for_test().is_none(), "exactly one slot");
+                drop(freed);
+                drop(rest);
+            }
+
+            /// A PR helper whose tree its flow could not confirm ended keeps its
+            /// owner after the flow has finished. Each end retries the kill, and
+            /// the owner is removed only when a retry confirms it. Another Task
+            /// is admitted meanwhile.
+            #[tokio::test(start_paused = true)]
+            async fn an_unconfirmed_pr_helper_tree_is_retained_and_retried_by_each_end() {
+                use std::sync::atomic::Ordering::SeqCst;
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id = Uuid::new_v4();
+                let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+                let lease = executor
+                    .try_begin_pr_helper(task_id, crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .expect("first flow admitted");
+                let tree = lease.process();
+                let _launch = tree.begin_launch().expect("launch admitted");
+                tree.register()(authority);
+                drop(lease);
+                assert!(executor.pr_helper_owns(task_id), "the unconfirmed tree keeps its owner");
+
+                let other = executor
+                    .try_begin_pr_helper(Uuid::new_v4(), crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .expect("another Task is admitted while the first is held");
+                drop(other);
+
+                let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+                assert!(
+                    crate::lifecycle::end_active_ownership(running, task_id).await.is_err(),
+                    "the first end is not confirmed"
+                );
+                assert!(executor.pr_helper_owns(task_id), "still held after the failed end");
+                crate::lifecycle::end_active_ownership(running, task_id)
+                    .await
+                    .expect("the second end confirms the tree");
+                assert!(!executor.pr_helper_owns(task_id));
+                assert_eq!(kills.load(SeqCst), 2);
+            }
+
+            /// A PR helper flow that panics after its launch registered its
+            /// tree drops its lease during the unwind. The owner is retained,
+            /// and an end ends the tree once and then releases it.
+            #[tokio::test(start_paused = true)]
+            async fn a_pr_helper_panic_after_registration_keeps_its_owner() {
+                use std::sync::atomic::Ordering::SeqCst;
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id = Uuid::new_v4();
+                let (authority, kills) = crate::process_tree::fake_authority(|_| true);
+                let lease = executor
+                    .try_begin_pr_helper(task_id, crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .expect("flow admitted");
+                let tree = lease.process();
+                let flow = tokio::spawn(async move {
+                    let _lease = lease;
+                    let _launch = tree.begin_launch().expect("launch admitted");
+                    tree.register()(authority);
+                    panic!("injected by a test: the flow panicked after its launch registered");
+                });
+                assert!(flow.await.is_err(), "the flow panicked");
+                assert!(executor.pr_helper_owns(task_id), "the panic kept the owner");
+
+                let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+                crate::lifecycle::end_active_ownership(running, task_id)
+                    .await
+                    .expect("the end ends the retained tree");
+                assert_eq!(kills.load(SeqCst), 1);
+                assert!(!executor.pr_helper_owns(task_id));
             }
 
             /// Spec §"REQUIRED ACTIVE-TASK PR REGRESSION": a task whose
