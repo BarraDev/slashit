@@ -400,7 +400,7 @@ pub(super) fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::process_tree::{confirm_group_empty, WaitOutcome};
+    use crate::process_tree::{confirm_group_empty, LeaderWait, WaitOutcome};
     use std::collections::VecDeque;
     use std::sync::atomic::Ordering::SeqCst;
 
@@ -471,18 +471,19 @@ mod tests {
         }
     }
 
+    /// The scripted leader wait. It holds the script, as a real waiter holds
+    /// only the leader handle.
+    struct ScriptedLeader(Arc<Scripted>);
+
+    impl LeaderWait for ScriptedLeader {
+        fn wait_slice(&mut self) -> WaitOutcome {
+            self.0.next_wait()
+        }
+    }
+
     impl Kernel for Scripted {
-        fn wait_leader(&self, _pid: u32) -> WaitOutcome {
-            self.wait_calls.fetch_add(1, SeqCst);
-            let step = lock(&self.waits)
-                .pop_front()
-                .unwrap_or(Step::Failed("the script ran out"));
-            match step {
-                Step::Exited => WaitOutcome::Exited,
-                Step::Interrupted => WaitOutcome::Interrupted,
-                Step::Failed(reason) => WaitOutcome::Failed(reason.to_string()),
-                Step::Panic => panic!("injected waitid fault"),
-            }
+        fn leader_waiter(self: Arc<Self>, _pid: u32) -> Box<dyn LeaderWait> {
+            Box::new(ScriptedLeader(self))
         }
 
         fn kill_group(&self, _pid: u32) -> Result<(), String> {
@@ -503,6 +504,21 @@ mod tests {
 
         fn signals_after_reap(&self) -> bool {
             self.after_reap
+        }
+    }
+
+    impl Scripted {
+        fn next_wait(&self) -> WaitOutcome {
+            self.wait_calls.fetch_add(1, SeqCst);
+            let step = lock(&self.waits)
+                .pop_front()
+                .unwrap_or(Step::Failed("the script ran out"));
+            match step {
+                Step::Exited => WaitOutcome::Exited,
+                Step::Interrupted => WaitOutcome::Interrupted,
+                Step::Failed(reason) => WaitOutcome::Failed(reason.to_string()),
+                Step::Panic => panic!("injected waitid fault"),
+            }
         }
     }
 

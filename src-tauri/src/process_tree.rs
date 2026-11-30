@@ -18,7 +18,7 @@
 //!   running.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
@@ -48,6 +48,10 @@ pub(crate) enum WaitOutcome {
     /// Only Unix waits can be interrupted.
     #[cfg_attr(not(unix), allow(dead_code))]
     Interrupted,
+    /// The wait's bounded slice ended with the leader still running. Nothing is
+    /// known; the caller repeats the wait until it is stopped.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    TimedOut,
     /// The leader's state cannot be observed. Its tree must not be signalled.
     Failed(String),
 }
@@ -56,8 +60,10 @@ pub(crate) enum WaitOutcome {
 /// [`start`] returns. Tests inject faults through this seam, so the error paths
 /// run without touching any real process.
 pub(crate) trait Kernel: Send + Sync + 'static {
-    /// Waits for the leader to exit without reaping it.
-    fn wait_leader(&self, pid: u32) -> WaitOutcome;
+    /// Creates the waiter for the leader's exit. The waiter must not hold the
+    /// tree's own resources (such as a Job Object): a blocked wait then cannot
+    /// keep the tree alive or stop its kill-on-close.
+    fn leader_waiter(self: Arc<Self>, pid: u32) -> Box<dyn LeaderWait>;
     /// Ends the tree's remaining members. Called only while the leader is
     /// unreaped. A tree that is already gone counts as ended.
     fn kill_group(&self, pid: u32) -> Result<(), String>;
@@ -70,6 +76,12 @@ pub(crate) trait Kernel: Send + Sync + 'static {
     fn signals_after_reap(&self) -> bool {
         false
     }
+}
+
+/// One wait for the leader's exit, run on a blocking thread. Each call waits at
+/// most one bounded slice, so the thread can be stopped between slices.
+pub(crate) trait LeaderWait: Send {
+    fn wait_slice(&mut self) -> WaitOutcome;
 }
 
 /// Spawns `command` as the leader of a tree and returns the child with the
@@ -96,26 +108,8 @@ pub(crate) struct SystemKernel;
 
 #[cfg(unix)]
 impl Kernel for SystemKernel {
-    fn wait_leader(&self, pid: u32) -> WaitOutcome {
-        // Safety: `siginfo_t` is plain data and `waitid` fills it in.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let status = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if status == 0 {
-            return WaitOutcome::Exited;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            WaitOutcome::Interrupted
-        } else {
-            WaitOutcome::Failed(format!("waitid: {error}"))
-        }
+    fn leader_waiter(self: Arc<Self>, pid: u32) -> Box<dyn LeaderWait> {
+        Box::new(UnixLeader(pid))
     }
 
     fn kill_group(&self, pid: u32) -> Result<(), String> {
@@ -146,14 +140,45 @@ impl Kernel for SystemKernel {
     }
 }
 
+/// The Unix leader wait. It holds only the pid, so it owns no tree resource.
+/// The `waitid` call has no timeout; see `leader_exited` for what that means.
+#[cfg(unix)]
+struct UnixLeader(u32);
+
+#[cfg(unix)]
+impl LeaderWait for UnixLeader {
+    fn wait_slice(&mut self) -> WaitOutcome {
+        let pid = self.0;
+        // Safety: `siginfo_t` is plain data and `waitid` fills it in.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if status == 0 {
+            return WaitOutcome::Exited;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            WaitOutcome::Interrupted
+        } else {
+            WaitOutcome::Failed(format!("waitid: {error}"))
+        }
+    }
+}
+
 /// Stand-in on platforms without a tree kernel. It can never confirm emptiness.
 #[cfg(not(unix))]
 pub(crate) struct SystemKernel;
 
 #[cfg(not(unix))]
 impl Kernel for SystemKernel {
-    fn wait_leader(&self, _pid: u32) -> WaitOutcome {
-        WaitOutcome::Exited
+    fn leader_waiter(self: Arc<Self>, _pid: u32) -> Box<dyn LeaderWait> {
+        Box::new(ExitedLeader)
     }
 
     fn kill_group(&self, _pid: u32) -> Result<(), String> {
@@ -162,6 +187,17 @@ impl Kernel for SystemKernel {
 
     fn group_present(&self, _pid: u32) -> Result<bool, String> {
         Err("no process group is observable on this platform".into())
+    }
+}
+
+/// The waiter of the stand-in kernel, which never reports a live leader.
+#[cfg(not(unix))]
+struct ExitedLeader;
+
+#[cfg(not(unix))]
+impl LeaderWait for ExitedLeader {
+    fn wait_slice(&mut self) -> WaitOutcome {
+        WaitOutcome::Exited
     }
 }
 
@@ -290,43 +326,66 @@ pub(crate) async fn confirm_group_empty(kernel: &dyn Kernel, pid: u32, bound: Du
 /// Completes once the leader has exited, without reaping it. The caller then
 /// ends the tree before the reap lets the id go.
 ///
-/// The blocking wait is started here, once per child, and is not cancelled by
-/// the caller. Interrupted waits are retried inside that one blocking task.
+/// The blocking wait is started by the returned future, once per child. It
+/// holds only the leader's waiter, never the tree's resources, so it cannot keep
+/// a Job Object alive. Interrupted and timed-out slices are repeated inside that
+/// one blocking task.
+///
+/// Dropping the future stops the wait after its current slice. Unix waits have no
+/// slice bound, so a Unix wait ends only when the leader exits.
 ///
 /// Resolves to `Err` when the leader's state cannot be observed. The tree must
 /// then not be signalled.
-pub(crate) async fn leader_exited(
+pub(crate) fn leader_exited(
     kernel: Arc<dyn Kernel>,
     pid: Option<u32>,
     leader_waits: Arc<AtomicUsize>,
-) -> Result<(), String> {
-    let Some(pid) = pid else {
-        return Err("the child's process id is unknown".into());
+) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+    let waiter = match pid {
+        Some(pid) => Ok(kernel.leader_waiter(pid)),
+        None => Err("the child's process id is unknown".to_string()),
     };
-    leader_waits.fetch_add(1, Ordering::SeqCst);
-    let waited = tokio::task::spawn_blocking(move || loop {
-        match kernel.wait_leader(pid) {
-            WaitOutcome::Exited => return Ok(()),
-            WaitOutcome::Interrupted => continue,
-            WaitOutcome::Failed(reason) => return Err(reason),
+    async move {
+        let mut waiter = waiter?;
+        leader_waits.fetch_add(1, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_on_drop = StopOnDrop(stop.clone());
+        let waited = tokio::task::spawn_blocking(move || loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err("the leader wait was stopped before the leader exited".to_string());
+            }
+            match waiter.wait_slice() {
+                WaitOutcome::Exited => return Ok(()),
+                WaitOutcome::Interrupted | WaitOutcome::TimedOut => continue,
+                WaitOutcome::Failed(reason) => return Err(reason),
+            }
+        })
+        .await;
+        match waited {
+            Ok(result) => result,
+            Err(error) => Err(format!("the leader wait did not finish: {error}")),
         }
-    })
-    .await;
-    match waited {
-        Ok(result) => result,
-        Err(error) => Err(format!("the leader wait did not finish: {error}")),
+    }
+}
+
+/// Sets the flag its wait loop reads, when the owning future is dropped.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{Kernel, WaitOutcome};
+    use super::{Kernel, LeaderWait, WaitOutcome};
     use std::io;
     use std::os::windows::io::RawHandle;
     use std::sync::Arc;
     use tokio::process::{Child, Command};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
@@ -336,7 +395,7 @@ mod windows {
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenThread, ResumeThread, TerminateProcess, WaitForSingleObject,
-        CREATE_SUSPENDED, INFINITE, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
+        CREATE_SUSPENDED, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -348,6 +407,29 @@ mod windows {
     /// Bound for a failed start's leader to exit after it is ended. Not
     /// synchronization: it only stops a wait on a process that will not end.
     const START_FAILURE_WAIT_MS: u32 = 5_000;
+
+    /// One leader wait slice. A blocked wait is stopped between slices, so a
+    /// leader that never exits cannot hold its thread past the owner's drop.
+    const LEADER_WAIT_SLICE_MS: u32 = 100;
+
+    /// The leader process handle alone. It never refers to the job, so a wait
+    /// that is still running cannot keep the job's kill-on-close from firing.
+    struct JobLeader(Arc<Handle>);
+
+    impl LeaderWait for JobLeader {
+        fn wait_slice(&mut self) -> WaitOutcome {
+            // Safety: the handle is owned by this waiter and by the kernel's Arc,
+            // so it stays open for the call.
+            match unsafe { WaitForSingleObject(self.0 .0, LEADER_WAIT_SLICE_MS) } {
+                WAIT_OBJECT_0 => WaitOutcome::Exited,
+                WAIT_TIMEOUT => WaitOutcome::TimedOut,
+                _ => WaitOutcome::Failed(format!(
+                    "waiting for the leader: {}",
+                    io::Error::last_os_error()
+                )),
+            }
+        }
+    }
 
     /// An owned kernel handle, closed exactly once.
     pub(super) struct Handle(HANDLE);
@@ -443,19 +525,12 @@ mod windows {
     /// handle so the leader can be waited on while the child is still owned.
     pub(super) struct JobKernel {
         job: Job,
-        leader: Handle,
+        leader: Arc<Handle>,
     }
 
     impl Kernel for JobKernel {
-        fn wait_leader(&self, _pid: u32) -> WaitOutcome {
-            // Safety: `leader` is a process handle this kernel owns until it drops.
-            match unsafe { WaitForSingleObject(self.leader.0, INFINITE) } {
-                WAIT_OBJECT_0 => WaitOutcome::Exited,
-                _ => WaitOutcome::Failed(format!(
-                    "waiting for the leader: {}",
-                    io::Error::last_os_error()
-                )),
-            }
+        fn leader_waiter(self: Arc<Self>, _pid: u32) -> Box<dyn LeaderWait> {
+            Box::new(JobLeader(self.leader.clone()))
         }
 
         fn kill_group(&self, _pid: u32) -> Result<(), String> {
@@ -488,7 +563,13 @@ mod windows {
             return Err(io::Error::other("the child exited before it was owned"));
         };
         match take_ownership(&job, &child, leader) {
-            Ok(leader) => Ok((child, Arc::new(JobKernel { job, leader }))),
+            Ok(leader) => Ok((
+                child,
+                Arc::new(JobKernel {
+                    job,
+                    leader: Arc::new(leader),
+                }),
+            )),
             Err(error) => {
                 // The leader is either still suspended outside the job, or it
                 // was assigned and not resumed. Ending it directly covers both.
@@ -958,5 +1039,96 @@ mod unix_tests {
         let end = group.terminate(&mut child).await;
 
         assert_eq!(end, TreeEnd::Confirmed);
+    }
+}
+
+/// A leader wait that never ends on its own. Dropping the future that started it
+/// must stop the blocking wait, so a leader that never exits cannot pin a thread.
+#[cfg(test)]
+mod leader_wait_tests {
+    use super::{leader_exited, Kernel, LeaderWait, WaitOutcome};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct NeverExits {
+        slices: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for NeverExits {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl LeaderWait for NeverExits {
+        fn wait_slice(&mut self) -> WaitOutcome {
+            self.slices.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+            WaitOutcome::TimedOut
+        }
+    }
+
+    struct Stubborn {
+        slices: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Kernel for Stubborn {
+        fn leader_waiter(self: Arc<Self>, _pid: u32) -> Box<dyn LeaderWait> {
+            Box::new(NeverExits {
+                slices: self.slices.clone(),
+                dropped: self.dropped.clone(),
+            })
+        }
+
+        fn kill_group(&self, _pid: u32) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn group_present(&self, _pid: u32) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_leader_wait_stops_its_blocking_slices() {
+        let slices = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let kernel: Arc<dyn Kernel> = Arc::new(Stubborn {
+            slices: slices.clone(),
+            dropped: dropped.clone(),
+        });
+        let task = tokio::spawn(leader_exited(
+            kernel,
+            Some(7),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+
+        // Let the wait run for a few slices, then drop it.
+        while slices.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.abort();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the blocking wait kept running after its future was dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_pid_fails_without_waiting() {
+        let kernel: Arc<dyn Kernel> = Arc::new(Stubborn {
+            slices: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicBool::new(false)),
+        });
+        let result = leader_exited(kernel, None, Arc::new(AtomicUsize::new(0))).await;
+        assert!(result.is_err());
     }
 }
