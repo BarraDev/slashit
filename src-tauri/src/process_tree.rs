@@ -22,6 +22,7 @@ use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
@@ -482,6 +483,114 @@ pub(crate) fn leader_exited(
             Ok(result) => result,
             Err(error) => Err(format!("the leader wait did not finish: {error}")),
         }
+    }
+}
+
+/// Why [`run_bounded`] did not collect a finished run.
+#[derive(Debug)]
+pub(crate) enum BoundedError {
+    /// The program could not be created, so no process exists.
+    NotStarted(String),
+    /// Its stdout passed the limit.
+    OutputTooLarge(u64),
+    /// Its stdout could not be read.
+    Read(String),
+    /// The deadline passed before the program finished. Its tree was ended.
+    TimedOut,
+    /// Its exit, or the emptiness of its process group, could not be confirmed.
+    Unconfirmed(String),
+}
+
+/// Reads `reader` to its end, refusing more than `limit` bytes. The read stops
+/// at `limit + 1`, so an endless stream is refused without growing the buffer.
+pub(crate) async fn read_bounded(reader: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>, BoundedError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| BoundedError::Read(error.to_string()))?;
+    if bytes.len() as u64 > limit {
+        return Err(BoundedError::OutputTooLarge(limit));
+    }
+    Ok(bytes)
+}
+
+/// Runs `command` to completion within `timeout`, collecting at most `max_output`
+/// bytes of stdout. The caller sets stdin and stderr. The tree is ended on every
+/// path, so no background member outlives the run.
+///
+/// The tree is signalled only while the leader is unreaped: the leader is what
+/// keeps the group id from being reissued. The reap comes after that signal, and
+/// success needs the group observed empty afterwards. A tree that cannot be
+/// confirmed ended is an error even when the program's output was complete.
+pub(crate) async fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+) -> Result<(ExitStatus, Vec<u8>), BoundedError> {
+    command.stdout(std::process::Stdio::piped()).kill_on_drop(true);
+    let (mut child, kernel) = match start(command) {
+        Ok(started) => started,
+        Err(StartError::NotCreated(error)) => return Err(BoundedError::NotStarted(error.to_string())),
+        Err(StartError::Created { error, mut child, kernel }) => {
+            let mut group = Group::new(kernel, child.id());
+            return Err(match end_tree(&mut child, &mut group).await {
+                Ok(_) => BoundedError::NotStarted(error.to_string()),
+                Err(reason) => BoundedError::Unconfirmed(reason),
+            });
+        }
+    };
+    let pid = child.id();
+    let mut group = Group::new(kernel.clone(), pid);
+    let outcome = match child.stdout.take() {
+        None => Err(BoundedError::Read("the output is not piped".into())),
+        Some(stdout) => {
+            let deadline = tokio::time::Instant::now() + timeout;
+            collect_until(stdout, kernel, pid, max_output, deadline).await
+        }
+    };
+    // Every outcome ends the tree here, while the leader is still unreaped.
+    match end_tree(&mut child, &mut group).await {
+        Err(reason) => Err(BoundedError::Unconfirmed(reason)),
+        Ok(status) => outcome.map(|bytes| (status, bytes)),
+    }
+}
+
+/// The bounded part of [`run_bounded`]: stdout to its end, then the leader's
+/// exit. Neither reaps the leader.
+async fn collect_until(
+    stdout: tokio::process::ChildStdout,
+    kernel: Arc<dyn Kernel>,
+    pid: Option<u32>,
+    max_output: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, BoundedError> {
+    let bytes = match tokio::time::timeout_at(deadline, read_bounded(stdout, max_output)).await {
+        Ok(read) => read?,
+        Err(_) => return Err(BoundedError::TimedOut),
+    };
+    let exited = leader_exited(kernel, pid, Arc::new(AtomicUsize::new(0)));
+    match tokio::time::timeout_at(deadline, exited).await {
+        Ok(Ok(())) => Ok(bytes),
+        Ok(Err(reason)) => Err(BoundedError::Unconfirmed(reason)),
+        Err(_) => Err(BoundedError::TimedOut),
+    }
+}
+
+/// Ends the tree of an unreaped leader, reaps it, and confirms the tree empty.
+/// Returns the leader's status only when the tree is confirmed ended.
+async fn end_tree(child: &mut Child, group: &mut Group) -> Result<ExitStatus, String> {
+    group.signal();
+    let status = match tokio::time::timeout(CONFIRM_WAIT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => return Err(format!("the leader could not be reaped: {error}")),
+        Err(_) => return Err("the leader was not reaped after its tree was ended".into()),
+    };
+    group.reaped();
+    match group.confirm(CONFIRM_WAIT).await {
+        TreeEnd::Confirmed => Ok(status),
+        TreeEnd::Unconfirmed(reason) => Err(reason),
     }
 }
 

@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::domain::task::{is_opencode_model_id, CodingProvider};
+use crate::process_tree::BoundedError;
 
 /// Bounds one `opencode models` execution.
 const OPENCODE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -87,35 +88,6 @@ pub fn parse_opencode_models(stdout: &str) -> Vec<RuntimeModel> {
         .collect()
 }
 
-/// Reads at most `limit` bytes from `reader`. A stream longer than that is an
-/// error, so a runaway process cannot grow the buffer without bound.
-async fn read_capped(reader: impl tokio::io::AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>, String> {
-    use tokio::io::AsyncReadExt;
-    let mut bytes = Vec::new();
-    // One byte past the limit tells an exact-size stream from a longer one.
-    reader
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| format!("OpenCode output could not be read: {e}"))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("OpenCode listed more than {limit} bytes of models"));
-    }
-    Ok(bytes)
-}
-
-/// Kills the process group `pid` leads, so a private server it started does not
-/// outlive the listing. The leader itself is also killed on drop.
-fn kill_group(group: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = group {
-        // Safety: `pid` is the leader of the group made by `process_group(0)`.
-        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    let _ = group;
-}
-
 /// Runs `opencode models` under the same isolated configuration a Worker gets,
 /// so the picker lists only models a Worker can select. `--standalone` keeps the
 /// listing off the shared background service, which does not read this
@@ -161,42 +133,20 @@ async fn run_listing(
             None,
         ))
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("OpenCode could not be started: {e}"))?;
-    let group = child.id();
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "OpenCode output is not piped".to_string())?;
-    let listing = async {
-        let bytes = read_capped(stdout, max_output).await?;
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("OpenCode could not be run: {e}"))?;
-        Ok::<_, String>((status, bytes))
-    };
-    let (status, bytes) = match tokio::time::timeout(timeout, listing).await {
-        Ok(Ok(listed)) => {
-            // A background process that kept its stdout closed would otherwise outlive the listing.
-            kill_group(group);
-            listed
-        }
-        Ok(Err(error)) => {
-            kill_group(group);
-            return Err(error);
-        }
-        Err(_) => {
-            kill_group(group);
-            return Err("OpenCode did not list its models in time".to_string());
-        }
-    };
+        .stderr(std::process::Stdio::null());
+    // The shared run ends the whole process group, including a private server
+    // the listing started, on every path: no lease or admission applies here.
+    let (status, bytes) = crate::process_tree::run_bounded(&mut command, timeout, max_output)
+        .await
+        .map_err(|error| match error {
+            BoundedError::NotStarted(reason) => format!("OpenCode could not be started: {reason}"),
+            BoundedError::OutputTooLarge(limit) => format!("OpenCode listed more than {limit} bytes of models"),
+            BoundedError::Read(reason) => format!("OpenCode output could not be read: {reason}"),
+            BoundedError::TimedOut => "OpenCode did not list its models in time".to_string(),
+            BoundedError::Unconfirmed(reason) => {
+                format!("OpenCode's processes could not be confirmed ended: {reason}")
+            }
+        })?;
     if !status.success() {
         return Err(format!("OpenCode exited with {status} while listing its models"));
     }
@@ -289,7 +239,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_listing_within_the_bound_is_read_whole() {
-        let bytes = read_capped(&b"ollama/llama3.2:3b\n"[..], 64).await.expect("within the bound");
+        let bytes = crate::process_tree::read_bounded(&b"ollama/llama3.2:3b\n"[..], 64)
+            .await
+            .expect("within the bound");
         assert_eq!(bytes, b"ollama/llama3.2:3b\n");
     }
 
@@ -297,16 +249,18 @@ mod tests {
     /// The reader here is endless, so the read must stop at the bound.
     #[tokio::test]
     async fn an_endless_listing_stops_at_the_bound() {
-        let error = read_capped(tokio::io::repeat(b'a'), 1024)
+        let error = crate::process_tree::read_bounded(tokio::io::repeat(b'a'), 1024)
             .await
             .expect_err("an endless stream is refused");
-        assert!(error.contains("more than 1024 bytes"), "{error}");
+        assert!(matches!(error, BoundedError::OutputTooLarge(1024)), "{error:?}");
     }
 
     #[tokio::test]
     async fn a_listing_of_exactly_the_bound_is_accepted() {
         let exact = [b'a'; 16];
-        let bytes = read_capped(&exact[..], 16).await.expect("exactly the bound is allowed");
+        let bytes = crate::process_tree::read_bounded(&exact[..], 16)
+            .await
+            .expect("exactly the bound is allowed");
         assert_eq!(bytes.len(), 16);
     }
 
