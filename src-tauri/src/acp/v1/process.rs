@@ -237,16 +237,37 @@ fn end_unsupervised(
             let _ = child.start_kill();
         }
         if !reaped {
-            // One wait with no further signal, as the supervisor waits on its leader.
-            // An error means the owned child is already reaped (ECHILD on Unix), so
-            // the group may be observed. Unbounded: a leader that never exits holds
-            // `held`; shortcut: no bound here, since releasing before the reap is worse.
-            let _ = child.wait().await;
+            // No further signal, as the supervisor waits on its leader.
+            await_reap(&mut child).await;
         }
         group.reaped();
-        let _ = group.confirm(CONFIRM_WAIT).await;
-        drop(held);
+        // `held` outlives an unconfirmed group, as it does in supervision.
+        confirm_then_release(&mut group, held).await;
     });
+}
+
+/// Waits until the leader is reaped. A wait error does not establish a reap, so
+/// the wait is tried again after a pause. Each attempt is bounded by
+/// `CONFIRM_WAIT`; the retention itself has no bound, because the owner has no
+/// recovery handle yet (the open item in the ownership contract).
+async fn await_reap(child: &mut Child) -> ExitStatus {
+    loop {
+        match tokio::time::timeout(CONFIRM_WAIT, child.wait()).await {
+            Ok(Ok(status)) => return status,
+            _ => tokio::time::sleep(CONFIRM_WAIT).await,
+        }
+    }
+}
+
+/// Releases `held` only once the group is confirmed ended. Each attempt is
+/// bounded, and an unconfirmed group keeps `held`.
+async fn confirm_then_release(group: &mut Group, held: Box<dyn Send>) {
+    // A group may report unconfirmed without waiting (a distrusted one), so the
+    // pause between attempts is what yields to the runtime.
+    while group.confirm(CONFIRM_WAIT).await != TreeEnd::Confirmed {
+        tokio::time::sleep(CONFIRM_WAIT).await;
+    }
+    drop(held);
 }
 
 /// Owns the child. Ends its process group on request or when every handle is
@@ -283,8 +304,11 @@ async fn supervise(
                 let status = match status {
                     Ok(status) => status,
                     Err(error) => {
+                        // Reported, but not a reap: the group and `held` stay here
+                        // until the leader is reaped, so a caller that stopped
+                        // waiting does not release what the process may still need.
                         let _ = exit.send(Some(Err(excerpt(&error.to_string()))));
-                        return;
+                        await_reap(&mut child).await
                     }
                 };
                 // Reaped: the tree is signalled only where its kernel allows it.
@@ -292,11 +316,13 @@ async fn supervise(
                 let end = group.confirm(CONFIRM_WAIT).await;
                 let confirmed = end == TreeEnd::Confirmed;
                 let _ = exit.send(Some(Ok(Exit { status, group: end })));
-                drop(held);
-                if confirmed {
+                if !confirmed {
+                    retain_unconfirmed(control, &mut group, &exit, status).await;
+                    // `held` outlives the owner's handles too: it goes only once the group is confirmed.
+                    confirm_then_release(&mut group, held).await;
                     return;
                 }
-                retain_unconfirmed(control, group, exit, status).await;
+                drop(held);
                 return;
             }
             command = control.recv(), if control_open => match command {
@@ -328,8 +354,8 @@ async fn supervise(
 /// signal after the reap (the Windows job kernel).
 async fn retain_unconfirmed(
     mut control: mpsc::UnboundedReceiver<Control>,
-    mut group: Group,
-    exit: watch::Sender<ExitReport>,
+    group: &mut Group,
+    exit: &watch::Sender<ExitReport>,
     status: ExitStatus,
 ) {
     while let Some(Control::Kill) = control.recv().await {
@@ -755,8 +781,11 @@ mod tests {
 
         control.send(Control::Kill).expect("the owner is alive");
         drop(control);
-        // The owner returns once it has handled the request and no handle is left.
-        assert!(exit.changed().await.is_err());
+        // With no handle left, the owner keeps the unconfirmed group and its
+        // resources; it does not signal the numeric group again or report a
+        // confirmed end. Give it a moment to act on the closed channel.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!confirmed(&exit.borrow()));
 
         assert_eq!(kernel.kill_calls.load(SeqCst), 1);
         assert!(unconfirmed(&exit.borrow()));
@@ -871,6 +900,69 @@ mod tests {
         assert!(
             !crate::agents::provider_lease::record_forbids_start(&lease_path),
             "the spawn mark was kept although no process was created"
+        );
+    }
+
+    /// Starts `sleep 30` with piped stdio and reaps it outside the owner, so
+    /// every wait the owner makes on it fails.
+    fn externally_reaped_child() -> Child {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let (mut child, _) = start_tree(&mut command).expect("start");
+        let pid = child.id().expect("pid") as libc::pid_t;
+        // Safety: `pid` is this test's own child; the test reaps it here.
+        let mut status = 0;
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        }
+        assert!(child.try_wait().is_err(), "the fixture must make the owner's wait fail");
+        child
+    }
+
+    #[tokio::test]
+    async fn a_wait_error_in_end_unsupervised_does_not_release_held() {
+        let child = externally_reaped_child();
+        let kernel: Arc<dyn Kernel> = Scripted::new(Vec::new(), None);
+        let (released, mut releases) = mpsc::unbounded_channel();
+        let held = Release {
+            pid: Arc::new(AtomicU32::new(0)),
+            released,
+        };
+
+        end_unsupervised(child, None, Box::new(held), kernel);
+
+        // A failed wait establishes no reap, so `held` must still be retained.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), releases.recv()).await.is_err(),
+            "held was released after a wait error that established no reap"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_error_in_supervision_reports_and_keeps_held() {
+        let child = externally_reaped_child();
+        let kernel: Arc<dyn Kernel> = Scripted::new(vec![Step::Exited], None);
+        let (released, mut releases) = mpsc::unbounded_channel();
+        let held = Release {
+            pid: Arc::new(AtomicU32::new(0)),
+            released,
+        };
+
+        let owned = spawn_with(&spec("sh", &["-c", "exit 0"]), None, Box::new(held), |_| {
+            Ok((child, kernel))
+        })
+        .expect("spawn");
+        let mut exit = owned.exit.clone();
+        next_report(&mut exit, |report| matches!(report, Some(Err(_)))).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), releases.recv()).await.is_err(),
+            "held was released by supervision after a wait error"
         );
     }
 }

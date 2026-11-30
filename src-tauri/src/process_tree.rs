@@ -422,7 +422,7 @@ impl Drop for StopOnDrop {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Kernel, LeaderWait, WaitOutcome};
+    use super::{Kernel, LeaderWait, StartError, WaitOutcome};
     use std::io;
     use std::os::windows::io::RawHandle;
     use std::sync::Arc;
