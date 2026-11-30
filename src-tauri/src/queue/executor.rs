@@ -23890,6 +23890,74 @@ VERDICT: APPROVED"
             );
         }
 
+        /// Negative control target: `release_worker_owner` must release only the
+        /// entry whose join it was given. A Stop that joined an older owner must
+        /// not remove a newer, confirmed-ended owner that replaced it.
+        #[tokio::test]
+        async fn a_stale_worker_release_cannot_remove_a_newer_owner() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            let older = OwnerJoin::new(tokio::spawn(async {}));
+            let newer = OwnerJoin::new(tokio::spawn(std::future::pending::<()>()));
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask {
+                    handle: newer.clone(),
+                    cancel,
+                    execution_id: Some(Uuid::new_v4()),
+                    termination: released_termination(),
+                },
+            );
+
+            assert!(
+                executor.release_worker_owner(task_id, &older).await,
+                "a release for an owner that is no longer registered reports released"
+            );
+            assert!(
+                executor.running_handles.read().await.contains_key(&task_id),
+                "a stale join must not remove the newer owner"
+            );
+
+            assert!(executor.release_worker_owner(task_id, &newer).await);
+            assert!(
+                !executor.running_handles.read().await.contains_key(&task_id),
+                "the owner's own join releases its confirmed entry"
+            );
+        }
+
+        /// Reviewer counterpart of
+        /// [`a_stale_worker_release_cannot_remove_a_newer_owner`].
+        #[tokio::test]
+        async fn a_stale_review_release_cannot_remove_a_newer_review() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            let older = OwnerJoin::new(tokio::spawn(async {}));
+            let newer = OwnerJoin::new(tokio::spawn(std::future::pending::<()>()));
+            executor.reviewing_handles.write().await.insert(
+                task_id,
+                ReviewOwner {
+                    handle: newer.clone(),
+                    cancel,
+                    review_id: Uuid::new_v4(),
+                    termination: released_termination(),
+                },
+            );
+
+            assert!(executor.release_review_owner(task_id, &older).await);
+            assert!(
+                executor.reviewing_handles.read().await.contains_key(&task_id),
+                "a stale join must not remove the newer review"
+            );
+
+            assert!(executor.release_review_owner(task_id, &newer).await);
+            assert!(
+                !executor.reviewing_handles.read().await.contains_key(&task_id),
+                "the review's own join releases its confirmed entry"
+            );
+        }
+
         /// A review must not register over a live execution of the same Task:
         /// that would leave two owners for one checkout.
         #[tokio::test]
