@@ -70,6 +70,13 @@ pub enum AcpError {
     FrameTooLarge,
     #[error("the agent process closed its output. Recent stderr: {stderr}")]
     ProcessExited { stderr: String },
+    /// No provider process was created: the spawn or the lease mark failed
+    /// before a child existed. Only this variant proves that no process exists.
+    #[error("the agent process was not started: {0}")]
+    NotSpawned(String),
+    /// The agent was reaped, but its process group may still be running.
+    #[error("the agent process exited, but its process group may still be running: {0}")]
+    TreeUnconfirmed(String),
     #[error("the connection is closed: {0}")]
     Closed(String),
     #[error("the agent sent an unexpected stop reason: {0}")]
@@ -499,8 +506,7 @@ impl Connection {
             let _ = shared.control.send(Control::Kill);
         }
         match tokio::time::timeout(REAP_TIMEOUT, wait_for_exit(&mut exit)).await {
-            Ok(Ok(status)) => Ok(status),
-            Ok(Err(reason)) => Err(AcpError::Closed(reason)),
+            Ok(result) => result,
             Err(_) => Err(AcpError::ReapTimeout),
         }
     }
@@ -699,21 +705,22 @@ fn fail_pending(shared: &Arc<Shared>, error: &AcpError) {
     }
 }
 
+/// Waits for the supervisor's report. `Ok` means the child was reaped and its
+/// process group is known to be ended. A reaped leader whose group may still
+/// run is `TreeUnconfirmed`, never `Ok`: leader exit does not prove tree exit.
 async fn wait_for_exit(
     exit: &mut watch::Receiver<process::ExitReport>,
-) -> Result<ExitStatus, String> {
+) -> Result<ExitStatus, AcpError> {
     match exit.wait_for(Option::is_some).await {
         Ok(report) => match report.clone() {
             Some(Ok(process::Exit { status, group: process::GroupEnd::Ended })) => Ok(status),
             Some(Ok(process::Exit { status, group: process::GroupEnd::Unconfirmed(reason) })) => {
-                Err(format!(
-                    "the provider exited ({status:?}), but its process group may still be running: {reason}"
-                ))
+                Err(AcpError::TreeUnconfirmed(format!("exit {status:?}: {reason}")))
             }
-            Some(Err(reason)) => Err(reason),
-            None => Err("the exit status is not available".to_string()),
+            Some(Err(reason)) => Err(AcpError::Closed(reason)),
+            None => Err(AcpError::Closed("the exit status is not available".to_string())),
         },
-        Err(_) => Err("the supervisor stopped without a status".to_string()),
+        Err(_) => Err(AcpError::Closed("the supervisor stopped without a status".to_string())),
     }
 }
 
@@ -921,7 +928,7 @@ mod tests {
         })))
         .expect("the receiver is held");
         let error = wait_for_exit(&mut rx).await.expect_err("an unconfirmed group fails");
-        assert!(error.contains("killpg: Operation not permitted"), "{error}");
+        assert!(error.to_string().contains("killpg: Operation not permitted"), "{error}");
     }
 
     #[tokio::test]

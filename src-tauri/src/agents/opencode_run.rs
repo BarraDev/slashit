@@ -63,8 +63,8 @@ use tokio::task::JoinHandle;
 
 use super::coding_run::CodingRunEvent;
 use super::provider_lease::ProviderLease;
-use super::runner::provider_env;
-use crate::acp::v1::connection::{AgentEvent, Connection, EventStream, SessionRef};
+use super::runner::{provider_env, LaunchError};
+use crate::acp::v1::connection::{AcpError, AgentEvent, Connection, EventStream, SessionRef};
 use crate::acp::v1::process::SpawnSpec;
 use crate::acp::v1::types::{
     config_option_value, PermissionDecision, PermissionKind, PermissionOption, SessionUpdate,
@@ -277,6 +277,64 @@ async fn select_model(
     }
 }
 
+/// The steps after the process exists: the protocol, the session and the
+/// model. Any error here is answered by `end_failed_start`.
+async fn establish(
+    connection: &Connection,
+    config: &OpenCodeRunConfig,
+    model: &str,
+) -> Result<(SessionRef, EventStream), String> {
+    connection.initialize().await.map_err(|e| e.to_string())?;
+    let session = connection
+        .new_session_with_dirs(&config.working_dir, &config.additional_dirs)
+        .await
+        .map_err(|e| e.to_string())?;
+    // The model is selected before the prompt is sent, and the run stops
+    // here unless OpenCode reports that model as the current one.
+    select_model(connection, &session, model).await?;
+    let stream = connection
+        .take_events()
+        .ok_or_else(|| "the OpenCode event stream was already taken".to_string())?;
+    Ok((session, stream))
+}
+
+/// Ends the process a failed start spawned. `shutdown` is `Ok` only when the
+/// child is reaped and its process group is confirmed ended, so the launch is
+/// released only on that evidence. A leader that exited with its group unknown
+/// stays held. Output closing is not treated as exit.
+async fn end_failed_start(connection: &Connection, message: String) -> LaunchError {
+    match connection.shutdown(EXIT_GRACE).await {
+        Ok(_) => LaunchError::ended_after_spawn(message),
+        Err(e) => LaunchError::after_spawn(format!(
+            "{message}. The OpenCode process could not be confirmed ended: {e}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod spawn_error_tests {
+    use super::*;
+    use crate::agents::runner::LaunchTermination;
+
+    #[test]
+    fn only_a_spawn_that_created_no_child_releases_the_launch() {
+        let none = spawn_error(AcpError::NotSpawned("no such file".into()));
+        assert_eq!(none.termination(), LaunchTermination::NoProcess);
+        assert!(!none.owner_remains());
+        // A spawn failure after the child existed keeps the owner held.
+        assert!(spawn_error(AcpError::Spawn("pipes were not captured".into())).owner_remains());
+    }
+}
+
+/// Maps a spawn failure. Only `NotSpawned` proves no child existed. Other
+/// spawn failures came after a child was created, so the end is unconfirmed.
+fn spawn_error(error: AcpError) -> LaunchError {
+    match error {
+        AcpError::NotSpawned(message) => LaunchError::before_spawn(message),
+        other => LaunchError::after_spawn(other.to_string()),
+    }
+}
+
 impl OpenCodeRunner {
     /// Starts the process, initializes the protocol, creates a session and
     /// sends the prompt. `lease`, when present, is held by the process for
@@ -287,25 +345,25 @@ impl OpenCodeRunner {
     pub async fn start(
         config: OpenCodeRunConfig,
         lease: Option<ProviderLease>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, LaunchError> {
         // Checked before anything starts, so a run without a model never
         // spawns OpenCode.
         let model = config.model.clone().ok_or_else(|| {
-            "This OpenCode run names no model, so it was not started. SlashIt does not run OpenCode's default model.".to_string()
+            LaunchError::before_spawn("This OpenCode run names no model, so it was not started. SlashIt does not run OpenCode's default model.")
         })?;
         // Empty and private to this run, so the user's global OpenCode
         // configuration is not read (see `policy_env`).
         let config_dir = tempfile::Builder::new()
             .prefix("slashit-opencode-config-")
             .tempdir()
-            .map_err(|e| format!("The OpenCode configuration directory could not be created: {e}"))?;
+            .map_err(|e| LaunchError::before_spawn(format!("The OpenCode configuration directory could not be created: {e}")))?;
         let config_path = config_dir
             .path()
             .to_str()
-            .ok_or_else(|| "The OpenCode configuration directory path is not UTF-8".to_string())?
+            .ok_or_else(|| LaunchError::before_spawn("The OpenCode configuration directory path is not UTF-8"))?
             .to_string();
         let instructions = match &config.instructions {
-            Some(text) => Some(write_instructions(config_dir.path(), text)?),
+            Some(text) => Some(write_instructions(config_dir.path(), text).map_err(LaunchError::before_spawn)?),
             None => None,
         };
         let spec = SpawnSpec {
@@ -317,20 +375,15 @@ impl OpenCodeRunner {
             request_timeout: REQUEST_TIMEOUT,
             permission_timeout: PERMISSION_TIMEOUT,
         };
-        check_opencode_version(&spec.program, &spec.cwd, &spec.env).await?;
-        let connection = Connection::spawn_holding(&spec, lease, Box::new(config_dir))
-            .map_err(|e| e.to_string())?;
-        connection.initialize().await.map_err(|e| e.to_string())?;
-        let session = connection
-            .new_session_with_dirs(&config.working_dir, &config.additional_dirs)
+        check_opencode_version(&spec.program, &spec.cwd, &spec.env)
             .await
-            .map_err(|e| e.to_string())?;
-        // The model is selected before the prompt is sent, and the run stops
-        // here unless OpenCode reports that model as the current one.
-        select_model(&connection, &session, &model).await?;
-        let stream = connection
-            .take_events()
-            .ok_or_else(|| "the OpenCode event stream was already taken".to_string())?;
+            .map_err(LaunchError::before_spawn)?;
+        let connection = Connection::spawn_holding(&spec, lease, Box::new(config_dir))
+            .map_err(spawn_error)?;
+        let (session, stream) = match establish(&connection, &config, &model).await {
+            Ok(established) => established,
+            Err(message) => return Err(end_failed_start(&connection, message).await),
+        };
 
         let (events, first) = broadcast::channel(512);
         let output = Arc::new(RwLock::new(String::new()));
@@ -790,7 +843,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("a refused model must not start a run"),
         };
-        assert!(error.contains("did not accept the model"), "{error}");
+        assert!(error.to_string().contains("did not accept the model"), "{error}");
     }
 
     #[tokio::test]
@@ -799,7 +852,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("a model the agent did not report must not start a run"),
         };
-        assert!(error.contains("reports the model"), "{error}");
+        assert!(error.to_string().contains("reports the model"), "{error}");
     }
 
     #[tokio::test]
@@ -813,7 +866,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("a run with no model must not start"),
         };
-        assert!(error.contains("names no model"), "{error}");
+        assert!(error.to_string().contains("names no model"), "{error}");
     }
 
     #[tokio::test]
@@ -867,7 +920,7 @@ mod tests {
             .await
             .err()
             .expect("start must fail");
-        assert!(error.contains("protocol version"), "{error}");
+        assert!(error.to_string().contains("protocol version"), "{error}");
     }
 
     #[test]
@@ -904,8 +957,8 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("a V1 OpenCode must not start"),
         };
-        assert!(error.contains("version 1"), "{error}");
-        assert!(error.contains("requires OpenCode V2"), "{error}");
+        assert!(error.to_string().contains("version 1"), "{error}");
+        assert!(error.to_string().contains("requires OpenCode V2"), "{error}");
     }
 
     #[cfg(unix)]
@@ -928,7 +981,7 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("a missing executable must not start"),
         };
-        assert!(!error.contains("OpenCode V2"), "{error}");
+        assert!(!error.to_string().contains("OpenCode V2"), "{error}");
     }
 
     #[tokio::test]
@@ -1087,7 +1140,7 @@ mod tests {
             .await
             .err()
             .expect("start must fail");
-        assert!(error.contains("protocol version"), "{error}");
+        assert!(error.to_string().contains("protocol version"), "{error}");
         eventually("the failed start's agent was not ended", || {
             crate::agents::provider_lease::prove_absent(&lease_path).is_ok()
         })
