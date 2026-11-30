@@ -15,7 +15,7 @@ use super::connection::AcpError;
 use super::frame::excerpt;
 use crate::agents::provider_lease::ProviderLease;
 pub(super) use crate::process_tree::TreeEnd;
-use crate::process_tree::{leader_exited, start as start_tree, Group, Kernel, CONFIRM_WAIT};
+use crate::process_tree::{leader_exited, start as start_tree, Group, Kernel, StartError, CONFIRM_WAIT};
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::AtomicUsize;
@@ -101,7 +101,7 @@ pub(super) fn spawn_with(
     spec: &SpawnSpec,
     lease: Option<ProviderLease>,
     held: Box<dyn Send>,
-    launch: impl FnOnce(&mut Command) -> std::io::Result<(Child, Arc<dyn Kernel>)>,
+    launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
 ) -> Result<Owned, AcpError> {
     if !spec.cwd.is_absolute() {
         return Err(AcpError::InvalidWorkingDirectory(
@@ -131,12 +131,27 @@ pub(super) fn spawn_with(
     }
     let (mut child, kernel) = match launch(&mut command) {
         Ok(started) => started,
-        Err(error) => {
+        Err(StartError::NotCreated(error)) => {
             // No child exists, so the mark no longer describes a provider.
             if let Some(lease) = &lease {
                 let _ = lease.clear_spawn_mark();
             }
             return Err(AcpError::NotSpawned(excerpt(&error.to_string())));
+        }
+        Err(StartError::Created {
+            error,
+            child,
+            kernel,
+        }) => {
+            // A suspended process exists, so the spawn mark stays: the record
+            // still says a provider may have run. The tree is ended and its
+            // termination is confirmed in the background; the start is reported
+            // as a failure after a spawn, never as NotSpawned.
+            let pid = child.id();
+            end_unsupervised(child, pid, held, kernel);
+            return Err(AcpError::Spawn(excerpt(&format!(
+                "the agent process was created but its start failed, so it was ended: {error}"
+            ))));
         }
     };
     let pid = child.id();
@@ -186,8 +201,9 @@ pub(super) fn spawn_with(
     })
 }
 
-/// Ends a child that no supervisor owns, and drops `held` only once the child
-/// has been reaped. Used when a start fails after the spawn.
+/// Ends a child that no supervisor owns. The reap is bounded by `CONFIRM_WAIT`;
+/// the group is confirmed only after a reap, and `held` is released after the
+/// attempt whatever its result. Used when a start fails after the spawn.
 fn end_unsupervised(
     mut child: Child,
     pid: Option<u32>,
@@ -202,9 +218,17 @@ fn end_unsupervised(
     group.signal();
     let _ = child.start_kill();
     tokio::spawn(async move {
-        let _ = child.wait().await;
-        group.reaped();
-        let _ = group.confirm(CONFIRM_WAIT).await;
+        // Bounded: a leader that does not exit is never reaped here, so the
+        // group is not marked reaped and is not confirmed. `held` is released
+        // after the attempt either way. The provider's own inherited lease
+        // descriptor, not this copy, keeps the lock while the provider lives.
+        if matches!(
+            tokio::time::timeout(CONFIRM_WAIT, child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            group.reaped();
+            let _ = group.confirm(CONFIRM_WAIT).await;
+        }
         drop(held);
     });
 }

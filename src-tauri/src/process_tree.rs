@@ -91,15 +91,58 @@ pub(crate) trait LeaderWait: Send {
 /// runs, so it cannot start a process outside the job. When assignment or
 /// resume fails, the leader is ended here and the error is returned, so the
 /// caller never runs a process it cannot end.
-pub(crate) fn start(command: &mut Command) -> io::Result<(Child, Arc<dyn Kernel>)> {
+pub(crate) fn start(command: &mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError> {
     #[cfg(unix)]
     {
         command.process_group(0);
-        let child = command.spawn()?;
+        let child = command.spawn().map_err(StartError::NotCreated)?;
         Ok((child, Arc::new(SystemKernel)))
     }
     #[cfg(windows)]
     windows::start(command)
+}
+
+/// Why [`start`] did not return a running, owned child.
+///
+/// `NotCreated` proves that no process exists. `Created` means a process exists
+/// that is not yet owned by a running supervisor (on Windows, a suspended leader
+/// whose assignment or resume failed). It carries that child and its kernel, so
+/// the caller can end the tree and confirm it. A `Created` failure never claims
+/// that nothing is running.
+pub(crate) enum StartError {
+    NotCreated(io::Error),
+    Created {
+        error: io::Error,
+        child: Child,
+        kernel: Arc<dyn Kernel>,
+    },
+}
+
+impl std::fmt::Debug for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCreated(error) => f.debug_tuple("NotCreated").field(error).finish(),
+            Self::Created { error, .. } => f.debug_struct("Created").field("error", error).finish_non_exhaustive(),
+        }
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCreated(error) => write!(f, "{error}"),
+            Self::Created { error, .. } => write!(f, "{error}"),
+        }
+    }
+}
+
+impl From<StartError> for io::Error {
+    fn from(error: StartError) -> Self {
+        match error {
+            StartError::NotCreated(error) => error,
+            StartError::Created { error, .. } => error,
+        }
+    }
 }
 
 /// The process calls of a Unix leader's group.
@@ -394,7 +437,7 @@ mod windows {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenThread, ResumeThread, TerminateProcess, WaitForSingleObject,
+        GetCurrentProcess, OpenThread, ResumeThread, WaitForSingleObject,
         CREATE_SUSPENDED, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -404,13 +447,19 @@ mod windows {
     /// `taskkill` and spawned children must not open a console window.
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// Bound for a failed start's leader to exit after it is ended. Not
-    /// synchronization: it only stops a wait on a process that will not end.
-    const START_FAILURE_WAIT_MS: u32 = 5_000;
-
     /// One leader wait slice. A blocked wait is stopped between slices, so a
     /// leader that never exits cannot hold its thread past the owner's drop.
     const LEADER_WAIT_SLICE_MS: u32 = 100;
+
+    /// Stands in for a leader whose handle is not held. It reports failure, so the
+    /// tree is never read as observed exited through the leader alone.
+    struct LeaderUnavailable;
+
+    impl LeaderWait for LeaderUnavailable {
+        fn wait_slice(&mut self) -> WaitOutcome {
+            WaitOutcome::Failed("the leader's process handle is not held".into())
+        }
+    }
 
     /// The leader process handle alone. It never refers to the job, so a wait
     /// that is still running cannot keep the job's kill-on-close from firing.
@@ -525,12 +574,17 @@ mod windows {
     /// handle so the leader can be waited on while the child is still owned.
     pub(super) struct JobKernel {
         job: Job,
-        leader: Arc<Handle>,
+        /// `None` when the leader's handle could not be duplicated or the child
+        /// had already exited; then the leader cannot be waited on.
+        leader: Option<Arc<Handle>>,
     }
 
     impl Kernel for JobKernel {
         fn leader_waiter(self: Arc<Self>, _pid: u32) -> Box<dyn LeaderWait> {
-            Box::new(JobLeader(self.leader.clone()))
+            match &self.leader {
+                Some(leader) => Box::new(JobLeader(leader.clone())),
+                None => Box::new(LeaderUnavailable),
+            }
         }
 
         fn kill_group(&self, _pid: u32) -> Result<(), String> {
@@ -555,62 +609,50 @@ mod windows {
     }
 
     /// Starts `command` suspended, assigns it to a new job, and resumes it.
-    pub(super) fn start(command: &mut Command) -> io::Result<(Child, Arc<dyn Kernel>)> {
+    ///
+    /// Nothing is waited for here: a failure after the suspended spawn returns
+    /// `StartError::Created` with the child and its job kernel, and the caller
+    /// ends the tree through `Group`. A failed assignment leaves the leader
+    /// outside the job, and a never-resumed leader has no descendants, so ending
+    /// and reaping it is complete for that case; the job's observation after the
+    /// reap then reads empty.
+    pub(super) fn start(command: &mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError> {
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let job = Job::new()?;
-        let child = command.spawn()?;
+        let job = Job::new().map_err(StartError::NotCreated)?;
+        let child = command.spawn().map_err(StartError::NotCreated)?;
         let Some(leader) = child.raw_handle() else {
-            return Err(io::Error::other("the child exited before it was owned"));
-        };
-        match take_ownership(&job, &child, leader) {
-            Ok(leader) => Ok((
+            // The child exists but its handle is gone: it is already exiting
+            // and can be ended only through its job.
+            let kernel: Arc<dyn Kernel> = Arc::new(JobKernel { job, leader: None });
+            return Err(StartError::Created {
+                error: io::Error::other("the child exited before it was owned"),
                 child,
-                Arc::new(JobKernel {
-                    job,
-                    leader: Arc::new(leader),
-                }),
-            )),
-            Err(error) => {
-                // The leader is either still suspended outside the job, or it
-                // was assigned and not resumed. Ending it directly covers both.
-                let _ = job.terminate();
-                // Safety: the child, and so its process handle, is still held.
-                // Bounded wait: the leader is suspended or was never resumed, so
-                // it cannot run user code while it exits. Success is claimed only
-                // when the exit is observed; otherwise the error says so.
-                let unended = unsafe {
-                    if TerminateProcess(leader as HANDLE, 1) == 0 {
-                        Some(format!("TerminateProcess: {}", io::Error::last_os_error()))
-                    } else if WaitForSingleObject(leader as HANDLE, START_FAILURE_WAIT_MS)
-                        == WAIT_OBJECT_0
-                    {
-                        None
-                    } else {
-                        Some(format!(
-                            "the leader was not observed to exit within {START_FAILURE_WAIT_MS} ms"
-                        ))
-                    }
-                };
-                match unended {
-                    None => Err(error),
-                    Some(note) => Err(io::Error::new(
-                        error.kind(),
-                        format!("{error}; the suspended leader may still run: {note}"),
-                    )),
-                }
-            }
+                kernel,
+            });
+        };
+        // The leader's copy is taken before the assignment, so the leader can
+        // be waited on even when the assignment or the resume fails.
+        let leader_copy = duplicate(leader).ok().map(Arc::new);
+        let outcome = job
+            .assign(leader as HANDLE)
+            .and_then(|()| {
+                let pid = child
+                    .id()
+                    .ok_or_else(|| io::Error::other("the child exited before it was owned"))?;
+                resume_threads(pid)
+            });
+        let kernel: Arc<dyn Kernel> = Arc::new(JobKernel {
+            job,
+            leader: leader_copy,
+        });
+        match outcome {
+            Ok(()) => Ok((child, kernel)),
+            Err(error) => Err(StartError::Created {
+                error,
+                child,
+                kernel,
+            }),
         }
-    }
-
-    /// Assigns the suspended leader to `job`, keeps a handle to it, and resumes it.
-    fn take_ownership(job: &Job, child: &Child, leader: RawHandle) -> io::Result<Handle> {
-        job.assign(leader as HANDLE)?;
-        let copy = duplicate(leader)?;
-        let pid = child
-            .id()
-            .ok_or_else(|| io::Error::other("the child exited before it was owned"))?;
-        resume_threads(pid)?;
-        Ok(copy)
     }
 
     /// A second handle to the process behind `handle`, with the single right
