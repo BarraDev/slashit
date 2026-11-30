@@ -1257,9 +1257,12 @@ struct Termination {
     unconfirmed: Option<String>,
     /// Set only by a completed kill, or by a run that never launched a process.
     cleaned: bool,
-    /// The execution capacity this run's tree occupies. Held for as long as the
-    /// tree is owned, not merely as long as its future runs: an unconfirmed tree
-    /// keeps its capacity. Released with the tree, exactly once, by `release`.
+    /// The execution capacity of the logical execution this state belongs to.
+    /// It is not released by a process confirmation: one execution can run
+    /// several processes (a review's legs, then its fix), and capacity belongs
+    /// to the execution. It is released when the owning entry is removed, which
+    /// happens only once the execution has settled, and it is dropped exactly
+    /// once, with the last handle to this state.
     permit: Option<AdmissionPermit>,
 }
 
@@ -1271,7 +1274,6 @@ impl Termination {
         self.process = None;
         self.contained.clear();
         self.unconfirmed = None;
-        self.permit = None;
         self.cleaned = true;
     }
 }
@@ -8739,6 +8741,10 @@ impl TaskExecutor {
         // Ownership before effects: the launch may spawn a process, so the tree
         // is owned from here until a kill confirms it ended.
         termination.lock().unwrap().cleaned = false;
+        // A start that ends without registering a process (dropped, or panicking,
+        // before its child existed) releases the tree here. Otherwise it would
+        // stay held with no handle to end it. See `LaunchGuard`.
+        let _launch = LaunchGuard(termination.clone());
         let runner = match start.await {
             Ok(runner) => Arc::new(runner),
             Err(error) => {
@@ -16553,6 +16559,114 @@ mod tests {
         .await;
         drop(lease);
         kills
+    }
+
+    /// A review's legs share one termination, and so one execution capacity.
+    /// A confirmed Reviewer end must keep the slot for the Fix leg that follows,
+    /// and only the final settlement (the entry's removal) returns it.
+    #[tokio::test]
+    async fn a_reviewer_confirmed_end_keeps_the_capacity_for_its_fix_leg() {
+        let (executor, _temps) = test_executor();
+        let limit = take_all_permits(&executor).await.len();
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        termination.lock().unwrap().permit = Some(executor.try_take_slot_for_test().expect("one slot"));
+
+        // Reviewer leg: launched, then its process confirmed ended.
+        termination.lock().unwrap().cleaned = false;
+        record_termination(&termination, &Ok(()));
+        assert!(termination.lock().unwrap().cleaned, "the Reviewer's process is confirmed ended");
+        assert_eq!(take_all_permits(&executor).await.len(), limit - 1, "the Fix leg still owns the slot");
+
+        // Fix leg: launched and confirmed ended.
+        termination.lock().unwrap().cleaned = false;
+        record_termination(&termination, &Ok(()));
+        assert_eq!(take_all_permits(&executor).await.len(), limit - 1, "still owned until settlement");
+
+        // Final settlement: the entry is removed, releasing the slot exactly once.
+        drop(termination);
+        assert_eq!(take_all_permits(&executor).await.len(), limit);
+    }
+
+    /// A start that panics before its process exists leaves the tree released
+    /// (not held with no handle) and does not strand capacity: settlement at
+    /// entry removal returns the slot.
+    #[tokio::test]
+    async fn a_worker_panic_before_process_creation_releases_the_tree() {
+        let (executor, _temps) = test_executor();
+        let limit = take_all_permits(&executor).await.len();
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        termination.lock().unwrap().permit = Some(executor.try_take_slot_for_test().expect("one slot"));
+        let shared = termination.clone();
+        let run = tokio::spawn(async move {
+            let mut cancelled = tokio::sync::watch::channel(false).1;
+            TaskExecutor::run_started_cancellably(
+                async {
+                    panic!("injected by a test: the start panicked before its process existed");
+                },
+                &mut cancelled,
+                shared,
+            )
+            .await
+            .map(|_| ())
+        });
+        assert!(run.await.is_err(), "the start panicked");
+        assert!(termination.lock().unwrap().cleaned, "no process was created, so the tree is released");
+        assert!(termination.lock().unwrap().process.is_none());
+        drop(termination);
+        assert_eq!(take_all_permits(&executor).await.len(), limit, "settlement returned the slot");
+    }
+
+    /// A start that panics after its process registered keeps the process
+    /// authority and the tree owned. Only a confirmed end releases them, and the
+    /// slot is held until then.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_panic_after_registration_keeps_the_process_and_its_capacity() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (executor, _temps) = test_executor();
+        let limit = take_all_permits(&executor).await.len();
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        termination.lock().unwrap().permit = Some(executor.try_take_slot_for_test().expect("one slot"));
+        let (authority, kills) = crate::process_tree::fake_authority(|_| true);
+        let shared = termination.clone();
+        let run = tokio::spawn(async move {
+            let mut cancelled = tokio::sync::watch::channel(false).1;
+            let for_start = shared.clone();
+            TaskExecutor::run_started_cancellably(
+                async move {
+                    register_process(for_start)(authority);
+                    panic!("injected by a test: the start panicked after its process registered");
+                },
+                &mut cancelled,
+                shared,
+            )
+            .await
+            .map(|_| ())
+        });
+        assert!(run.await.is_err(), "the start panicked");
+        assert!(!termination.lock().unwrap().cleaned, "the registered process stays owned");
+        assert!(termination.lock().unwrap().process.is_some());
+        assert_eq!(take_all_permits(&executor).await.len(), limit - 1, "the slot is held");
+        kill_held_tree(&termination, false).await.expect("a retry confirms the tree");
+        assert_eq!(kills.load(SeqCst), 1);
+        drop(termination);
+        assert_eq!(take_all_permits(&executor).await.len(), limit);
+    }
+
+    /// Cancellation before a launch starts: no start future runs, so no process
+    /// can be created, and the owner keeps nothing it did not take.
+    #[tokio::test]
+    async fn cancellation_before_a_launch_starts_no_process() {
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        let (cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
+        cancel_tx.send(true).expect("receiver alive");
+        let started = TaskExecutor::run_started_cancellably(
+            async { panic!("the start must not be polled once cancelled") },
+            &mut cancelled,
+            termination.clone(),
+        )
+        .await;
+        assert!(matches!(started, Ok(None)));
+        assert!(termination.lock().unwrap().process.is_none());
     }
 
     /// Capacity: an unresolved run keeps its permit, leaves the rest usable,
