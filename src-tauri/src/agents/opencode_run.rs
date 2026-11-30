@@ -90,6 +90,10 @@ const PERMISSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Bounds the `--version` probe that runs before each Worker starts.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The most stdout the version probe may write. A version report is one line; a
+/// larger stream is treated as no report, which leaves the launch to decide.
+const VERSION_PROBE_MAX_OUTPUT: u64 = 64 * 1024;
+
 /// The OpenCode permission policy every Worker runs under, in OpenCode's V2
 /// `permissions` form. Every action not named is denied, and the last matching
 /// rule wins. Allowed: read, glob, grep, edit (which also covers `write`) and
@@ -186,13 +190,13 @@ async fn check_opencode_version(
         .env_clear()
         .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(VERSION_PROBE_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) if output.status.success() => output,
+        .stderr(std::process::Stdio::null());
+    // The probe's whole process group is ended on every path, not only its leader.
+    let stdout = match crate::process_tree::run_bounded(&mut command, VERSION_PROBE_TIMEOUT, VERSION_PROBE_MAX_OUTPUT).await {
+        Ok((status, stdout)) if status.success() => stdout,
         _ => return Ok(()),
     };
-    match major_version(&String::from_utf8_lossy(&output.stdout)) {
+    match major_version(&String::from_utf8_lossy(&stdout)) {
         Some(major) if major < 2 => Err(format!(
             "The OpenCode executable {program} is OpenCode version {major}. SlashIt's OpenCode Coding Worker requires OpenCode V2, which uses the V2 permission format. Install OpenCode V2 and make sure it is the executable SlashIt starts, then try again."
         )),
