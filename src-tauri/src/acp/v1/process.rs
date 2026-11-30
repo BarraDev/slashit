@@ -111,36 +111,91 @@ pub(super) fn spawn_with(
         .envs(spec.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // If every owner is dropped without a clean shutdown, the child dies
-        // with its handle instead of outliving SlashIt.
-        .kill_on_drop(true);
-    if let Some(lease) = &lease {
-        lease.inherit_into(&mut command);
+        .stderr(Stdio::piped());
+    let launched = launch_supervised(&mut command, lease.as_ref(), held, launch, register).map_err(|failure| {
+        match failure {
+            LaunchFailure::LeaseNotMarked(error) => {
+                AcpError::NotSpawned(excerpt(&format!("lease mark: {error}")))
+            }
+            LaunchFailure::NotCreated(error) => AcpError::NotSpawned(excerpt(&error.to_string())),
+            LaunchFailure::Created { message, .. } => AcpError::Spawn(excerpt(&message)),
+        }
+    })?;
+    Ok(Owned {
+        stdin: launched.stdin,
+        stdout: BufReader::new(launched.stdout),
+        stderr: launched.stderr,
+        authority: launched.authority,
+        #[cfg(test)]
+        leader_waits: launched.leader_waits,
+    })
+}
+
+/// What a failed launch leaves behind.
+pub(crate) enum LaunchFailure {
+    /// No child exists, and the lease could not be marked before the spawn.
+    LeaseNotMarked(std::io::Error),
+    /// No child exists, because the spawn itself failed.
+    NotCreated(std::io::Error),
+    /// A child exists and is supervised. Its tree is already being ended, and
+    /// `authority` confirms that end. The registration holds the same owner.
+    Created { message: String, authority: ProcessAuthority },
+}
+
+/// A launched child with its supervisor running. The caller owns the pipes.
+pub(crate) struct Launched {
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+    pub stderr: ChildStderr,
+    pub authority: ProcessAuthority,
+    /// Leader waits this child has started. Test evidence of the waiter bound.
+    #[cfg(test)]
+    pub leader_waits: Arc<AtomicUsize>,
+}
+
+/// The one launch path for every provider process: lease marking and
+/// inheritance, creation, registration, supervision, lease recording and pipe
+/// capture. `command` is the caller's, with its arguments, environment and
+/// stdio already set. `register` receives the authority before any step that
+/// can fail, so every later failure leaves an owner that can end the tree.
+///
+/// `held` is dropped only once the child is reaped and its tree confirmed
+/// ended, on every path that launches one.
+pub(crate) fn launch_supervised(
+    command: &mut Command,
+    lease: Option<&ProviderLease>,
+    held: Box<dyn Send>,
+    launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<Launched, LaunchFailure> {
+    // If every owner is dropped without a clean shutdown, the child dies
+    // with its handle instead of outliving SlashIt.
+    command.kill_on_drop(true);
+    if let Some(lease) = lease {
+        lease.inherit_into(command);
         // Before the spawn: a crash between the spawn and the group record
         // must leave evidence that a provider may be running.
         lease
             .mark_spawning()
-            .map_err(|error| AcpError::NotSpawned(excerpt(&format!("lease mark: {error}"))))?;
+            .map_err(LaunchFailure::LeaseNotMarked)?;
     }
-    let (mut child, kernel, created_failure) = match launch(&mut command) {
+    let (mut child, kernel, created_failure) = match launch(command) {
         Ok((child, kernel)) => (child, kernel, None),
         Err(StartError::NotCreated(error)) => {
             // No child exists, so the mark no longer describes a provider.
-            if let Some(lease) = &lease {
+            if let Some(lease) = lease {
                 let _ = lease.clear_spawn_mark();
             }
-            return Err(AcpError::NotSpawned(excerpt(&error.to_string())));
+            return Err(LaunchFailure::NotCreated(error));
         }
         // A suspended process exists, so the spawn mark stays: the record
-        // still says a provider may have run. The start is reported as a
-        // failure after a spawn, never as NotSpawned.
+        // still says a provider may have run.
         Err(StartError::Created { error, child, kernel }) => (
             child,
             kernel,
-            Some(AcpError::Spawn(excerpt(&format!(
+            Some(format!(
                 "the agent process was created but its start failed, so it was ended: {error}"
-            )))),
+            )),
         ),
     };
     let pid = child.id();
@@ -162,11 +217,11 @@ pub(super) fn spawn_with(
         held,
     ));
 
-    if let Some(error) = created_failure {
+    if let Some(message) = created_failure {
         authority.request_kill();
-        return Err(error);
+        return Err(LaunchFailure::Created { message, authority });
     }
-    if let Some(lease) = &lease {
+    if let Some(lease) = lease {
         let recorded = match pid {
             Some(pid) => lease.record_group(pid).map_err(|error| error.to_string()),
             None => Err("the provider exited before its process could be recorded".into()),
@@ -175,20 +230,24 @@ pub(super) fn spawn_with(
             // Ended by the supervisor. The lease stays held by the child until
             // it is reaped, because the child inherited it.
             authority.request_kill();
-            return Err(AcpError::Spawn(excerpt(&format!(
-                "the provider's lease could not be recorded, so it was ended: {message}"
-            ))));
+            return Err(LaunchFailure::Created {
+                message: format!("the provider's lease could not be recorded, so it was ended: {message}"),
+                authority,
+            });
         }
     }
 
     let (Some(stdin), Some(stdout), Some(stderr)) = stdio else {
         authority.request_kill();
-        return Err(AcpError::Spawn("the provider's pipes were not captured".into()));
+        return Err(LaunchFailure::Created {
+            message: "the provider's pipes were not captured".into(),
+            authority,
+        });
     };
 
-    Ok(Owned {
+    Ok(Launched {
         stdin,
-        stdout: BufReader::new(stdout),
+        stdout,
         stderr,
         authority,
         #[cfg(test)]

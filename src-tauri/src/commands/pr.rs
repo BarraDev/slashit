@@ -5994,7 +5994,7 @@ async fn run_claude_pr_helper(
 
     let config = pr_helper_run_config(prompt, working_dir, can_edit);
 
-    let runner = crate::agents::runner::ClaudeRunner::start_leased(config, lease)
+    let runner = crate::agents::runner::ClaudeRunner::start_leased(config, lease, |_| {})
         .await
         .map_err(|e| format!("Failed to spawn claude: {}", e))?;
 

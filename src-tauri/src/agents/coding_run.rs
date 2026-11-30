@@ -64,8 +64,9 @@ impl CodingRunner {
     pub async fn start_claude(
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
     ) -> Result<Self, LaunchError> {
-        ClaudeRunner::start_leased(config, lease).await.map(Self::Claude)
+        ClaudeRunner::start_leased(config, lease, register).await.map(Self::Claude)
     }
 
     /// Start an OpenCode run over ACP. See [`OpenCodeRunner::start`]. `register`

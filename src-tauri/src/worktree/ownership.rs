@@ -553,7 +553,7 @@ mod tests {
             ])
             .env("GIT_TRACE", "1")
             .output()
-            .expect("run the test binary");
+            .unwrap_or_else(|e| panic!("{}", crate::test_helpers::reexec_failure("worktree ownership", &e)));
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}\n{stderr}");

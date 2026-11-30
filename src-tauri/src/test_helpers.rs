@@ -356,6 +356,21 @@ impl Drop for RemoveOnDrop {
 /// entry itself, so the publication follows no destination symlink and
 /// rewrites no file another link shares: both keep saying what they said
 /// before, and the published entry has an inode of its own.
+/// Diagnostic for the intermittent `NotFound` when a test re-executes its own
+/// binary. Runs only on the failure path, so passing runs keep their timing.
+/// Returns the panic message: the executable's path and state, the working
+/// directory, `/proc/self/exe`, and the spawn error.
+pub fn reexec_failure(site: &str, error: &std::io::Error) -> String {
+    let exe = std::env::current_exe();
+    let exe_state = match &exe {
+        Ok(path) => format!("path={} metadata={:?}", path.display(), std::fs::metadata(path).map(|m| (m.len(), m.is_file()))),
+        Err(e) => format!("current_exe error={e}"),
+    };
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_else(|e| format!("error={e}"));
+    let proc_exe = std::fs::read_link("/proc/self/exe").map(|p| p.display().to_string()).unwrap_or_else(|e| format!("error={e}"));
+    format!("re-execution failed at {site}: {error} (kind={:?}, raw_os_error={:?}); {exe_state}; cwd={cwd}; /proc/self/exe={proc_exe}", error.kind(), error.raw_os_error())
+}
+
 #[cfg(unix)]
 pub fn write_executable(path: &std::path::Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -1284,7 +1299,7 @@ mod shadow_tests {
             .env("PATH", std::env::join_paths(path).expect("join PATH"))
             .env("SLASHIT_SHADOW_PROBE", mode)
             .output()
-            .expect("run the probe");
+            .unwrap_or_else(|e| panic!("{}", reexec_failure("run_probe", &e)));
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("1 passed") || mode == "abort",
             "the probe did not run: {}",

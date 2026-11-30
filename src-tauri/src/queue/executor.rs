@@ -7067,7 +7067,7 @@ impl TaskExecutor {
                         // hooks, stay out of the run. The project's CLAUDE.md still loads.
                         isolate_customizations: true,
                         json_schema: None,
-                    }, lease)
+                    }, lease, register_process(termination.clone()))
                     .await
                 };
                 #[cfg(test)]
@@ -8381,8 +8381,9 @@ impl TaskExecutor {
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
         termination: Arc<std::sync::Mutex<Termination>>,
     ) -> Result<Option<AgentRun>, LaunchError> {
+        let register = register_process(termination.clone());
         Self::run_started_cancellably(
-            async move { CodingRunner::start_claude(config, lease).await },
+            async move { CodingRunner::start_claude(config, lease, register).await },
             cancelled,
             termination,
         )

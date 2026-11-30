@@ -2012,7 +2012,7 @@ pub(crate) mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("re-execute the test binary as the first instance")
+            .unwrap_or_else(|e| panic!("{}", crate::test_helpers::reexec_failure("ipc spawn_child", &e)))
     }
 
     async fn wait_for_file(path: &std::path::Path, child: &mut std::process::Child) {
@@ -2352,7 +2352,7 @@ pub(crate) mod tests {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("re-execute the test binary as the first instance");
+            .unwrap_or_else(|e| panic!("{}", crate::test_helpers::reexec_failure("ipc git-run spawn", &e)));
 
         wait_for_file(&root.path().join("panicked"), &mut child).await;
         wait_for_file(&root.path().join("quiescing"), &mut child).await;

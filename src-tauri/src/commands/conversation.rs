@@ -888,7 +888,7 @@ async fn run_with_lease(
     let mut cancel_rx = lease.cancel_receiver();
     let result = async {
         if *cancel_rx.borrow() { return Err(RUN_STOPPED.into()); }
-        let runner = ClaudeRunner::start_leased(config, None).await?;
+        let runner = ClaudeRunner::start_leased(config, None, |_| {}).await?;
         tokio::select! {
             result = runner.wait() => {
                 result?;
