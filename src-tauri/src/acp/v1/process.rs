@@ -194,13 +194,17 @@ fn end_unsupervised(
     held: Box<dyn Send>,
     kernel: Arc<dyn Kernel>,
 ) {
-    // The child is still unreaped here, so its tree is ours to end.
-    if let Some(pid) = pid {
-        let _ = kernel.kill_group(pid);
-    }
+    // Ended through the same Group as supervision, so the tree is observed
+    // after the reap and before `held` is released.
+    // shortcut: the observed outcome is discarded because the caller has already
+    // failed with its own error; surfacing TreeEnd here needs a caller that waits.
+    let mut group = Group::new(kernel, pid);
+    group.signal();
     let _ = child.start_kill();
     tokio::spawn(async move {
         let _ = child.wait().await;
+        group.reaped();
+        let _ = group.confirm(CONFIRM_WAIT).await;
         drop(held);
     });
 }

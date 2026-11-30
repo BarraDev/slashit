@@ -30,7 +30,10 @@ pub(crate) const CONFIRM_WAIT: Duration = Duration::from_secs(10);
 /// Whether the termination of a tree is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TreeEnd {
-    /// No member of the tree remains, observed after the leader was reaped.
+    /// The tree is observed empty after the leader was reaped: on Unix, no
+    /// process remains in the leader's process group; on Windows, the Job
+    /// Object reports no active process. Descendants that left the group or
+    /// job (for example by `setsid`, or breakaway) are not observed.
     Confirmed,
     /// Members may remain, or emptiness could not be verified.
     Unconfirmed(String),
@@ -327,6 +330,10 @@ mod windows {
     /// `taskkill` and spawned children must not open a console window.
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    /// Bound for a failed start's leader to exit after it is ended. Not
+    /// synchronization: it only stops a wait on a process that will not end.
+    const START_FAILURE_WAIT_MS: u32 = 5_000;
+
     /// An owned kernel handle, closed exactly once.
     pub(super) struct Handle(HANDLE);
 
@@ -465,8 +472,13 @@ mod windows {
                 // was assigned and not resumed. Ending it directly covers both.
                 let _ = job.terminate();
                 // Safety: the child, and so its process handle, is still held.
+                // Bounded wait: the leader is suspended or was never resumed, so
+                // it cannot run user code while it exits. The outcome is not
+                // reported as confirmed termination; the error is returned.
                 unsafe {
-                    TerminateProcess(leader as HANDLE, 1);
+                    if TerminateProcess(leader as HANDLE, 1) != 0 {
+                        WaitForSingleObject(leader as HANDLE, START_FAILURE_WAIT_MS);
+                    }
                 }
                 Err(error)
             }
