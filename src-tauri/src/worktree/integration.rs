@@ -542,106 +542,35 @@ pub async fn uncommitted_paths_within(path: &str, limit: std::time::Duration) ->
 }
 
 async fn uncommitted_paths_with_program(program: &str, path: &str, limit: std::time::Duration) -> Result<Vec<String>, String> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
+    use crate::acp::v1::process::BoundedError;
     let mut command = crate::host_process::tokio_command(program);
     command
         .args(STATUS_ARGS)
         .current_dir(path)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command.spawn().map_err(|e| format!("Failed to run git: {e}"))?;
-    let pid = child.id();
-    let mut stdout_pipe = child.stdout.take();
-    // Stderr is drained by its own task, so Git never blocks on a full stderr
-    // pipe while stdout is being read, and the stdout read can end on its own.
-    // Past the cap, stderr is discarded but still drained, so Git cannot stall
-    // on a full pipe and the stdout overflow is what gets reported.
-    let stderr_task = child.stderr.take().map(|mut pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            (&mut pipe).take(STATUS_OUTPUT_LIMIT).read_to_end(&mut buf).await?;
-            tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
-            Ok(buf)
-        })
-    });
-    // `None`: stdout passed the cap, so the read stopped without waiting for
-    // Git, which is then killed the same way as a timed-out one.
-    // Set once `child.wait()` has reaped Git. After that its pid may be reused,
-    // so no group signal may be sent.
-    let reaped = std::sync::atomic::AtomicBool::new(false);
-    let finished = tokio::time::timeout(limit, async {
-        let mut stdout = Vec::new();
-        let read_out = match stdout_pipe.as_mut() {
-            Some(pipe) => pipe.take(STATUS_OUTPUT_LIMIT + 1).read_to_end(&mut stdout).await.map(|_| ()),
-            None => Ok(()),
-        };
-        if stdout.len() as u64 > STATUS_OUTPUT_LIMIT {
-            return None;
-        }
-        let status = child.wait().await;
-        if status.is_ok() {
-            reaped.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let (stderr, err_read) = match stderr_task {
-            Some(task) => match task.await {
-                Ok(Ok(buf)) => (buf, Ok(())),
-                Ok(Err(e)) => (Vec::new(), Err(e)),
-                Err(e) => (Vec::new(), Err(std::io::Error::other(e))),
-            },
-            None => (Vec::new(), Ok(())),
-        };
-        Some((status, stdout, stderr, read_out.and(err_read)))
-    })
-    .await;
-    // Only signals are sent: a process stuck in uninterruptible I/O may not
-    // die promptly, and the bound must hold. The dropped `kill_on_drop` child
-    // is reaped in the background.
-    let stop_git = |child: &mut tokio::process::Child| {
-        // Signal the group only while Git is unreaped, so `pid` still names
-        // the group leader and cannot have been reused.
-        #[cfg(unix)]
-        if let Some(pid) = pid {
-            if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
-                // Safety: `pid` leads the group created by `process_group(0)`.
-                unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (pid, &reaped);
-        let _ = child.start_kill();
-    };
-    match finished {
-        Err(_) => {
-            stop_git(&mut child);
-            Err(format!("reading the checkout's status timed out after {} seconds", limit.as_secs()))
-        }
-        // A cut-short listing is not the complete set of uncommitted paths,
-        // so it is reported as an error rather than a partial list.
-        Ok(None) => {
-            stop_git(&mut child);
-            Err(format!(
-                "git status output exceeded {STATUS_OUTPUT_LIMIT} bytes, so the list of uncommitted paths is incomplete"
-            ))
-        }
-        Ok(Some((Err(e), _, _, _))) => Err(format!("git status could not be waited for: {e}")),
-        Ok(Some((Ok(status), _, stderr, _))) if !status.success() => Err(format!(
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    // The shared run ends git's whole process group on a timeout, an overflow or
+    // a failure, and confirms it empty before it returns. The read writes nothing.
+    match crate::acp::v1::process::run_bounded(&mut command, limit, STATUS_OUTPUT_LIMIT, std::future::pending()).await {
+        Ok(run) if run.status.success() => Ok(parse_status(&String::from_utf8_lossy(&run.stdout))),
+        Ok(run) => Err(format!(
             "git status failed (exit {:?}): {}",
-            status.code(),
-            String::from_utf8_lossy(&stderr).trim()
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr).trim()
         )),
-        // A pipe that could not be read is not a complete answer: a short
-        // stdout would otherwise drop paths from the note without a word.
-        Ok(Some((Ok(_), _, _, Err(e)))) => Err(format!("git status output could not be read: {e}")),
-        Ok(Some((Ok(_), stdout, _, Ok(())))) => Ok(parse_status(&String::from_utf8_lossy(&stdout))),
+        Err(BoundedError::NotStarted(error)) => Err(format!("Failed to run git: {error}")),
+        Err(BoundedError::TimedOut) => Err(format!(
+            "reading the checkout's status timed out after {} seconds",
+            limit.as_secs()
+        )),
+        // A cut-short listing is not the complete set of uncommitted paths, so it is
+        // reported as an error rather than a partial list.
+        Err(BoundedError::OutputTooLarge(_)) => Err(format!(
+            "git status output exceeded {STATUS_OUTPUT_LIMIT} bytes, so the list of uncommitted paths is incomplete"
+        )),
+        Err(BoundedError::Read(reason)) => Err(format!("git status output could not be read: {reason}")),
+        Err(BoundedError::Cancelled) => Err("git status was stopped".to_string()),
+        Err(BoundedError::Unconfirmed(reason)) => Err(format!("git status could not be confirmed stopped: {reason}")),
     }
 }
 

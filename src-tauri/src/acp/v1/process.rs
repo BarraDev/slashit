@@ -255,29 +255,13 @@ pub(crate) fn launch_supervised(
     })
 }
 
-/// Which output stream a bounded run exceeded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stream {
-    Stdout,
-    Stderr,
-}
-
-impl Stream {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Stream::Stdout => "stdout",
-            Stream::Stderr => "stderr",
-        }
-    }
-}
-
 /// Why [`run_bounded`] did not collect a finished run.
 #[derive(Debug)]
 pub(crate) enum BoundedError {
     /// The program could not be created, so no process exists.
-    NotStarted(String),
-    /// A stream passed the limit. Its tree was ended.
-    OutputTooLarge(Stream, u64),
+    NotStarted(std::io::Error),
+    /// Stdout passed the limit. Its tree was ended.
+    OutputTooLarge(u64),
     /// A stream could not be read. Its tree was ended.
     Read(String),
     /// The deadline passed. Its tree was ended.
@@ -298,11 +282,7 @@ pub(crate) struct BoundedRun {
 
 /// Reads `reader` to its end, refusing more than `limit` bytes. The read stops
 /// at `limit + 1`, so an endless stream is refused without growing the buffer.
-pub(crate) async fn read_bounded(
-    reader: impl AsyncRead + Unpin,
-    limit: u64,
-    stream: Stream,
-) -> Result<Vec<u8>, BoundedError> {
+pub(crate) async fn read_bounded(reader: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>, BoundedError> {
     let mut bytes = Vec::new();
     reader
         .take(limit + 1)
@@ -310,13 +290,24 @@ pub(crate) async fn read_bounded(
         .await
         .map_err(|error| BoundedError::Read(error.to_string()))?;
     if bytes.len() as u64 > limit {
-        return Err(BoundedError::OutputTooLarge(stream, limit));
+        return Err(BoundedError::OutputTooLarge(limit));
     }
     Ok(bytes)
 }
 
+/// Reads `reader` to its end and keeps its first `limit` bytes. The rest is read
+/// and discarded, so the writer never stalls on a full pipe. This is for
+/// diagnostic output, where the kept head is the diagnostic; a read error ends
+/// the kept text, not the run.
+async fn read_head(mut reader: impl AsyncRead + Unpin, limit: u64) -> Vec<u8> {
+    let mut head = Vec::new();
+    let _ = (&mut reader).take(limit).read_to_end(&mut head).await;
+    let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    head
+}
+
 /// Runs `command` to completion within `timeout`, collecting at most `max_output`
-/// bytes of each stream. The arguments, environment and working directory are the
+/// bytes of stdout and keeping the head of stderr. The arguments, environment and working directory are the
 /// caller's; stdio is set here, because the shared launch captures all three.
 ///
 /// The run is launched by [`launch_supervised`], so its tree has an owner from
@@ -336,11 +327,11 @@ pub(crate) async fn run_bounded(
     let launched = match launch_supervised(command, None, Box::new(()), start_tree, |_| {}) {
         Ok(launched) => launched,
         Err(LaunchFailure::NotCreated(error) | LaunchFailure::LeaseNotMarked(error)) => {
-            return Err(BoundedError::NotStarted(error.to_string()));
+            return Err(BoundedError::NotStarted(error));
         }
         Err(LaunchFailure::Created { message, authority }) => {
             return Err(match authority.end(CONFIRM_WAIT).await {
-                Ok(()) => BoundedError::NotStarted(message),
+                Ok(()) => BoundedError::NotStarted(std::io::Error::other(message)),
                 Err(reason) => BoundedError::Unconfirmed(reason),
             });
         }
@@ -372,12 +363,12 @@ async fn collect_run(
 ) -> Result<BoundedRun, BoundedError> {
     let streams = async move {
         tokio::join!(
-            read_bounded(stdout, max_output, Stream::Stdout),
-            read_bounded(stderr, max_output, Stream::Stderr),
+            read_bounded(stdout, max_output),
+            read_head(stderr, max_output),
         )
     };
     let (stdout, stderr) = match tokio::time::timeout_at(deadline, streams).await {
-        Ok((stdout, stderr)) => (stdout?, stderr?),
+        Ok((stdout, stderr)) => (stdout?, stderr),
         Err(_) => return Err(BoundedError::TimedOut),
     };
     let mut exit = authority.exit_receiver();

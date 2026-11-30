@@ -8855,11 +8855,10 @@ impl TaskExecutor {
             Ok(run) if run.status.success() => String::from_utf8_lossy(&run.stdout).into_owned(),
             Ok(run) => format!("CodeRabbit warning: {}", String::from_utf8_lossy(&run.stderr)),
             Err(BoundedError::Cancelled) => String::new(),
-            Err(BoundedError::NotStarted(reason)) | Err(BoundedError::Read(reason)) => {
-                format!("CodeRabbit error: {reason}")
-            }
-            Err(BoundedError::OutputTooLarge(stream, limit)) => {
-                format!("CodeRabbit error: {} passed {limit} bytes", stream.name())
+            Err(BoundedError::NotStarted(reason)) => format!("CodeRabbit error: {reason}"),
+            Err(BoundedError::Read(reason)) => format!("CodeRabbit error: {reason}"),
+            Err(BoundedError::OutputTooLarge(limit)) => {
+                format!("CodeRabbit error: stdout passed {limit} bytes")
             }
             Err(BoundedError::TimedOut) => format!(
                 "CodeRabbit error: it did not finish within {} minutes",
