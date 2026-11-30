@@ -1282,12 +1282,41 @@ impl Termination {
 /// child exists, on every path that creates one.
 fn register_process(termination: Arc<std::sync::Mutex<Termination>>) -> impl FnOnce(ProcessAuthority) + Send {
     move |authority| {
-        let mut state = termination.lock().unwrap();
+        // Cannot panic: the child exists and this is its only owner, so a
+        // poisoned lock must not leave it unregistered.
+        let mut state = termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.process.is_none() {
             state.process = Some(authority);
         } else {
             state.contained.push(authority);
         }
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    /// Registration runs before any fallible step of a launch, and the child
+    /// has no other owner until it does. It must store the authority even when
+    /// the termination lock was poisoned by an earlier panic; otherwise the
+    /// launch guard would find no process and release a live tree.
+    #[tokio::test]
+    async fn registration_stores_the_authority_even_after_the_lock_was_poisoned() {
+        let termination = released_termination();
+        let poisoner = termination.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poisons the termination lock");
+        })
+        .join();
+        assert!(termination.is_poisoned());
+
+        let (authority, _kills) = crate::process_tree::fake_authority(|_| true);
+        register_process(termination.clone())(authority);
+
+        let state = termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.process.is_some(), "the registered authority is stored");
     }
 }
 
