@@ -6380,6 +6380,10 @@ impl TaskExecutor {
                 )),
             };
         }
+        // A residual owner of a confirmed-ended tree is settled first, so it
+        // does not refuse an otherwise eligible start. Durable recovery was
+        // refused above, and nothing here has touched the Checkout yet.
+        self.settle_residual_owners_under_lease(task_id).await;
         // One agent per task. Asked before the task is read: a run's future
         // writes its outcome without the lease and only then leaves
         // `running_handles`, so once this says nothing is running, the read
@@ -7801,6 +7805,37 @@ impl TaskExecutor {
         }
     }
 
+    /// Under the Task's lifecycle lease, removes a residual owner that a
+    /// cancelled removal left behind: one that was joined by a stop and whose
+    /// process tree is confirmed ended. Only that exact entry is removed, by the
+    /// identity-checked release. Every other owner stays registered, so the
+    /// admission that follows refuses it before any Checkout effect.
+    ///
+    /// The caller must already have refused a Task with unresolved recovery
+    /// work, because confirmed termination does not settle that obligation.
+    async fn settle_residual_owners_under_lease(&self, task_id: Uuid) {
+        let worker = self
+            .running_handles
+            .read()
+            .await
+            .get(&task_id)
+            .filter(|run| run.handle.is_joined() && run.is_cleaned())
+            .map(|run| run.handle.clone());
+        if let Some(join) = worker {
+            self.release_worker_owner(task_id, &join).await;
+        }
+        let review = self
+            .reviewing_handles
+            .read()
+            .await
+            .get(&task_id)
+            .filter(|owner| owner.handle.is_joined() && owner.is_cleaned())
+            .map(|owner| owner.handle.clone());
+        if let Some(join) = review {
+            self.release_review_owner(task_id, &join).await;
+        }
+    }
+
     /// Admit a new PR-helper Claude invocation for `task_id`, or refuse.
     ///
     /// Same shape as `spawn_task_execution`/`spawn_review`'s own admission:
@@ -8658,6 +8693,8 @@ impl TaskExecutor {
         if self.task_unresolved(task_id).await {
             return;
         }
+        // Same settlement as the Worker start: a confirmed-ended residual does not block.
+        self.settle_residual_owners_under_lease(task_id).await;
         // A Worker that owns the Task (live, or finished but not yet removed)
         // owns its checkout too. Admission runs under the lease, which every
         // Worker insert also holds, so this check cannot miss a Worker.
@@ -29269,6 +29306,128 @@ VERDICT: APPROVED"
             assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
             let states = announced_states(&recording, task_id);
             assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");
+        }
+
+        /// Number of Git worktrees the repository lists. A refused start must not
+        /// add one, so this is the Checkout boundary the admission tests read.
+        fn worktree_count(repo: &std::path::Path) -> usize {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["worktree", "list", "--porcelain"])
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count()
+        }
+
+        /// A residual owner joined by a stop with its tree confirmed ended is
+        /// settled under the lease before the start, and the start then attaches the
+        /// Checkout. The residual is replaced by the new owner, not kept.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_joined_confirmed_residual_is_settled_before_the_checkout_and_the_start_proceeds() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let _agent = crate::test_helpers::FakeProgram::install("claude", "cat >/dev/null; sleep 60").await;
+            let task_id = startable_task(&executor, &temps).await;
+            let repo = temps[0].path().join("repository");
+            let residual = OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Joined)));
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask { handle: residual.clone(), cancel, execution_id: None, termination: released_termination() },
+            );
+
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(true));
+            assert!(
+                executor.tasks.read().await.get(&task_id).unwrap().worktree_path.is_some(),
+                "the start attached its Checkout after settling the residual"
+            );
+            assert_eq!(worktree_count(&repo), 2, "the repository gained the Task's worktree");
+            {
+                let handles = executor.running_handles.read().await;
+                let current = handles.get(&task_id).expect("the new start owns the Task");
+                assert!(!current.handle.is_same_owner(&residual), "the residual was settled, not kept");
+            }
+            tokio::time::timeout(LONG_WAIT, executor.stop_task(task_id))
+                .await
+                .expect("the stop completes")
+                .expect("the stop ends the new run");
+        }
+
+        /// An unjoined owner is not settled even when its termination is confirmed:
+        /// its own run may still be finishing. The start is refused before any Checkout
+        /// effect, and the owner stays registered. Negative control: settling it without
+        /// the joined check lets the start run.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_unjoined_owner_refuses_the_start_before_the_checkout() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let _agent = crate::test_helpers::FakeProgram::install("claude", "cat >/dev/null; sleep 60").await;
+            let task_id = startable_task(&executor, &temps).await;
+            let repo = temps[0].path().join("repository");
+            let still_running = OwnerJoin::new(tokio::spawn(std::future::pending::<()>()));
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask { handle: still_running.clone(), cancel, execution_id: None, termination: released_termination() },
+            );
+
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(false));
+            assert!(
+                executor.tasks.read().await.get(&task_id).unwrap().worktree_path.is_none(),
+                "no Checkout was attached for a refused start"
+            );
+            assert_eq!(worktree_count(&repo), 1, "the repository gained no worktree");
+            assert!(
+                executor
+                    .running_handles
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .is_some_and(|owner| owner.handle.is_same_owner(&still_running)),
+                "the live owner is not replaced"
+            );
+        }
+
+        /// A joined owner whose tree is not confirmed ended is unresolved work:
+        /// the start is refused before the Checkout, and the owner stays registered.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_unconfirmed_joined_owner_refuses_the_start_before_the_checkout() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let _agent = crate::test_helpers::FakeProgram::install("claude", "cat >/dev/null; sleep 60").await;
+            let task_id = startable_task(&executor, &temps).await;
+            let repo = temps[0].path().join("repository");
+            let unconfirmed = OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Joined)));
+            let termination = Arc::new(std::sync::Mutex::new(Termination {
+                runner: None,
+                unconfirmed: Some("the kill was not confirmed".into()),
+                cleaned: false,
+            }));
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask { handle: unconfirmed.clone(), cancel, execution_id: None, termination },
+            );
+
+            assert_eq!(executor.spawn_task_execution(task_id, None).await, Ok(false));
+            assert!(executor.tasks.read().await.get(&task_id).unwrap().worktree_path.is_none());
+            assert_eq!(worktree_count(&repo), 1, "the repository gained no worktree");
+            assert!(
+                executor
+                    .running_handles
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .is_some_and(|owner| owner.handle.is_same_owner(&unconfirmed)),
+                "the unconfirmed owner is not released"
+            );
         }
 
         /// Waits until the run announces a log line that names `attempt`. The
