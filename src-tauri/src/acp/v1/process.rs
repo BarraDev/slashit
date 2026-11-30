@@ -210,8 +210,9 @@ fn end_unsupervised(
 }
 
 /// Owns the child. Ends its process group on request or when every handle is
-/// gone, and reports the status once it has been reaped. `_held` is dropped
-/// after that report, so what it holds outlives the process.
+/// gone, and reports the status once it has been reaped. `held` is dropped
+/// right after that report, so what it holds outlives the process but not the
+/// retention of an unconfirmed tree.
 async fn supervise(
     mut child: Child,
     pid: Option<u32>,
@@ -219,7 +220,7 @@ async fn supervise(
     exit: watch::Sender<ExitReport>,
     leader_waits: Arc<AtomicUsize>,
     kernel: Arc<dyn Kernel>,
-    _held: Box<dyn Send>,
+    held: Box<dyn Send>,
 ) {
     // One leader wait for the child's whole life. Each request below only
     // loops back to the select; it never starts another wait, so a burst of
@@ -239,15 +240,23 @@ async fn supervise(
                 }
             }
             status = child.wait(), if leader_done => {
-                let report = match status {
-                    Ok(status) => {
-                        // Reaped: the tree is observed from here on, never signalled.
-                        group.reaped();
-                        Ok(Exit { status, group: group.confirm(CONFIRM_WAIT).await })
+                let status = match status {
+                    Ok(status) => status,
+                    Err(error) => {
+                        let _ = exit.send(Some(Err(excerpt(&error.to_string()))));
+                        return;
                     }
-                    Err(error) => Err(excerpt(&error.to_string())),
                 };
-                let _ = exit.send(Some(report));
+                // Reaped: the tree is signalled only where its kernel allows it.
+                group.reaped();
+                let end = group.confirm(CONFIRM_WAIT).await;
+                let confirmed = end == TreeEnd::Confirmed;
+                let _ = exit.send(Some(Ok(Exit { status, group: end })));
+                drop(held);
+                if confirmed {
+                    return;
+                }
+                retain_unconfirmed(control, group, exit, status).await;
                 return;
             }
             command = control.recv(), if control_open => match command {
@@ -261,6 +270,34 @@ async fn supervise(
                     let _ = child.start_kill();
                 }
             },
+        }
+    }
+}
+
+/// Keeps an unconfirmed tree's owner alive so it can still be ended. Each
+/// `Kill` ends the tree again where its kernel allows that, then observes it
+/// and reports a confirmed end once it is seen. The owner returns when the tree
+/// is confirmed or every handle to the connection has closed. Dropping `group`
+/// then ends whatever the platform can still end. The report stays unconfirmed
+/// until a retry confirms it, so a caller that already failed is not told
+/// otherwise.
+///
+/// Unix: a failed signal before the reap is sticky, because a numeric group is
+/// never signalled after its leader is reaped. On Unix this owner therefore only
+/// keeps the report unconfirmed; a confirmed report needs a kernel that may
+/// signal after the reap (the Windows job kernel).
+async fn retain_unconfirmed(
+    mut control: mpsc::UnboundedReceiver<Control>,
+    mut group: Group,
+    exit: watch::Sender<ExitReport>,
+    status: ExitStatus,
+) {
+    while let Some(Control::Kill) = control.recv().await {
+        group.signal();
+        let end = group.confirm(CONFIRM_WAIT).await;
+        if end == TreeEnd::Confirmed {
+            let _ = exit.send(Some(Ok(Exit { status, group: end })));
+            return;
         }
     }
 }
@@ -382,6 +419,12 @@ mod tests {
     struct Scripted {
         waits: StdMutex<VecDeque<Step>>,
         kill_error: Option<&'static str>,
+        /// Whether `kill_error` applies only to the first kill, so a retry can
+        /// succeed.
+        kill_error_once: bool,
+        /// Whether the kernel names the tree by a handle, so it may be signalled
+        /// after the reap. Windows' job kernel is the production case.
+        after_reap: bool,
         /// Answers to `group_present`, in order. Once empty, the group reads
         /// as observed empty.
         probes: StdMutex<VecDeque<Result<bool, &'static str>>>,
@@ -403,7 +446,24 @@ mod tests {
             Arc::new(Self {
                 waits: StdMutex::new(steps.into()),
                 kill_error,
+                kill_error_once: false,
+                after_reap: false,
                 probes: StdMutex::new(probes.into()),
+                wait_calls: AtomicUsize::new(0),
+                kill_calls: AtomicUsize::new(0),
+                probe_calls: AtomicUsize::new(0),
+            })
+        }
+
+        /// A kernel whose first kill fails and whose later kills succeed, and
+        /// which may be signalled after the reap, as a Job Object can be.
+        fn recovering_after_reap(steps: Vec<Step>, first_kill_error: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                waits: StdMutex::new(steps.into()),
+                kill_error: Some(first_kill_error),
+                kill_error_once: true,
+                after_reap: true,
+                probes: StdMutex::new(VecDeque::new()),
                 wait_calls: AtomicUsize::new(0),
                 kill_calls: AtomicUsize::new(0),
                 probe_calls: AtomicUsize::new(0),
@@ -426,8 +486,11 @@ mod tests {
         }
 
         fn kill_group(&self, _pid: u32) -> Result<(), String> {
-            self.kill_calls.fetch_add(1, SeqCst);
-            self.kill_error.map_or(Ok(()), |reason| Err(reason.to_string()))
+            let call = self.kill_calls.fetch_add(1, SeqCst);
+            match self.kill_error {
+                Some(reason) if !self.kill_error_once || call == 0 => Err(reason.to_string()),
+                _ => Ok(()),
+            }
         }
 
         fn group_present(&self, _pid: u32) -> Result<bool, String> {
@@ -436,6 +499,10 @@ mod tests {
                 .pop_front()
                 .unwrap_or(Ok(false))
                 .map_err(str::to_string)
+        }
+
+        fn signals_after_reap(&self) -> bool {
+            self.after_reap
         }
     }
 
@@ -577,5 +644,64 @@ mod tests {
             group.confirm(Duration::from_millis(50)).await,
             TreeEnd::Unconfirmed("killpg: EPERM".to_string())
         );
+    }
+
+    /// Starts a child under `kernel` and returns its owner's handles, so a test
+    /// can send requests and watch the report.
+    fn owned_child(kernel: Arc<Scripted>) -> Owned {
+        let kernel: Arc<dyn Kernel> = kernel;
+        spawn_with(&spec("sh", &["-c", "exit 0"]), None, Box::new(()), |command| {
+            let (child, _) = start_tree(command)?;
+            Ok((child, kernel))
+        })
+        .expect("spawn")
+    }
+
+    async fn next_report(exit: &mut watch::Receiver<ExitReport>, wanted: fn(&ExitReport) -> bool) {
+        tokio::time::timeout(LONG, exit.wait_for(|report| wanted(report)))
+            .await
+            .expect("the owner reports in time")
+            .expect("the owner is running");
+    }
+
+    fn unconfirmed(report: &ExitReport) -> bool {
+        matches!(report, Some(Ok(Exit { group: TreeEnd::Unconfirmed(_), .. })))
+    }
+
+    fn confirmed(report: &ExitReport) -> bool {
+        matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. })))
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_tree_is_ended_again_on_request_and_then_confirmed() {
+        // The first end fails, so the report is unconfirmed. The owner stays
+        // alive; a later request ends the tree again where its kernel allows.
+        let kernel = Scripted::recovering_after_reap(vec![Step::Exited], "killpg: EPERM");
+        let owned = owned_child(kernel.clone());
+        let mut exit = owned.exit.clone();
+        next_report(&mut exit, unconfirmed).await;
+
+        owned.control.send(Control::Kill).expect("the owner is alive");
+        next_report(&mut exit, confirmed).await;
+
+        assert_eq!(kernel.kill_calls.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_numeric_group_is_never_signalled_after_its_reap() {
+        // Negative control for the test above: a kernel that cannot name its tree
+        // after the reap is never signalled again, and the report stays unconfirmed.
+        let kernel = Scripted::new(vec![Step::Exited], Some("killpg: EPERM"));
+        let Owned { control, exit, .. } = owned_child(kernel.clone());
+        let mut exit = exit;
+        next_report(&mut exit, unconfirmed).await;
+
+        control.send(Control::Kill).expect("the owner is alive");
+        drop(control);
+        // The owner returns once it has handled the request and no handle is left.
+        assert!(exit.changed().await.is_err());
+
+        assert_eq!(kernel.kill_calls.load(SeqCst), 1);
+        assert!(unconfirmed(&exit.borrow()));
     }
 }

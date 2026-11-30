@@ -64,6 +64,12 @@ pub(crate) trait Kernel: Send + Sync + 'static {
     /// Whether the tree still has members, observed only. Called after the
     /// leader is reaped, so it must never be used to signal.
     fn group_present(&self, pid: u32) -> Result<bool, String>;
+    /// Whether [`Kernel::kill_group`] may still be called after the leader is
+    /// reaped. Only a tree named by a handle that cannot be reissued qualifies;
+    /// a numeric group id can be reissued once its leader is reaped.
+    fn signals_after_reap(&self) -> bool {
+        false
+    }
 }
 
 /// Spawns `command` as the leader of a tree and returns the child with the
@@ -161,18 +167,24 @@ impl Kernel for SystemKernel {
 
 /// One child's tree as supervision knows it: the single authority over it.
 ///
-/// A tree is signalled only while its leader is unreaped and while no earlier
-/// wait failed to observe the leader. After [`Group::reaped`] it is observed
-/// only, and the result of [`Group::confirm`] is the only termination evidence.
-/// Dropping an unreaped group ends the tree, so cancellation cannot leave it
-/// running.
+/// A tree is signalled only while its leader is unreaped, unless its kernel
+/// names it by a handle ([`Kernel::signals_after_reap`]), and only while no
+/// earlier wait failed to observe the leader. Otherwise it is observed only, and
+/// the result of [`Group::confirm`] is the only termination evidence. Dropping
+/// an unreaped group ends the tree, so cancellation cannot leave it running.
 pub(crate) struct Group {
     kernel: Arc<dyn Kernel>,
     pid: Option<u32>,
     trusted: bool,
     reaped: bool,
-    /// The first reason the tree cannot be confirmed ended.
+    /// The reason the tree's ownership was lost. Permanent.
     failure: Option<String>,
+    /// The reason the latest signal failed. Cleared by a later successful signal,
+    /// so a retried end can recover.
+    signal_failure: Option<String>,
+    /// Whether [`Group::confirm`] has observed the tree empty. Nothing is ended
+    /// after that, not even on drop.
+    observed_empty: bool,
 }
 
 impl Group {
@@ -183,6 +195,8 @@ impl Group {
             trusted: true,
             reaped: false,
             failure: None,
+            signal_failure: None,
+            observed_empty: false,
         };
         if pid.is_none() {
             group.distrust("the child's process id is unknown".into());
@@ -191,43 +205,41 @@ impl Group {
     }
 
     /// Ends the tree's remaining processes, if its ownership still holds.
-    /// Never after the reap.
+    /// After the reap, only a kernel that names the tree by a handle may signal.
     pub(crate) fn signal(&mut self) {
         let Some(pid) = self.pid else { return };
-        if !self.trusted || self.reaped {
+        if !self.trusted || (self.reaped && !self.kernel.signals_after_reap()) {
             return;
         }
-        if let Err(reason) = self.kernel.kill_group(pid) {
-            self.note_unconfirmed(reason);
-        }
+        self.signal_failure = self.kernel.kill_group(pid).err();
     }
 
     /// Records that the tree's ownership can no longer be verified, so it is
     /// never signalled again.
     pub(crate) fn distrust(&mut self, reason: String) {
         self.trusted = false;
-        self.note_unconfirmed(reason);
+        self.failure.get_or_insert(reason);
     }
 
-    /// Marks the leader reaped. From here on the tree is observed only.
+    /// Marks the leader reaped. From here on the tree is observed only, unless
+    /// its kernel allows signals after the reap.
     pub(crate) fn reaped(&mut self) {
         self.reaped = true;
     }
 
-    /// Keeps the first reason the tree could not be confirmed ended.
-    fn note_unconfirmed(&mut self, reason: String) {
-        self.failure.get_or_insert(reason);
-    }
-
     /// Confirms the tree empty after the leader has been reaped. Never signals.
-    pub(crate) async fn confirm(&self, bound: Duration) -> TreeEnd {
-        if let Some(reason) = &self.failure {
+    pub(crate) async fn confirm(&mut self, bound: Duration) -> TreeEnd {
+        // The first reason: a failed signal is recorded before any later
+        // ownership loss, and a distrusted tree is never signalled again.
+        if let Some(reason) = self.signal_failure.as_ref().or(self.failure.as_ref()) {
             return TreeEnd::Unconfirmed(reason.clone());
         }
         let Some(pid) = self.pid else {
             return TreeEnd::Unconfirmed("the child's process id is unknown".into());
         };
-        confirm_group_empty(self.kernel.as_ref(), pid, bound).await
+        let end = confirm_group_empty(self.kernel.as_ref(), pid, bound).await;
+        self.observed_empty = end == TreeEnd::Confirmed;
+        end
     }
 
     /// Ends the tree, reaps the leader, then confirms it empty.
@@ -245,8 +257,11 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         // Cancellation while the leader is unreaped ends the tree. After the
-        // reap this does nothing.
-        self.signal();
+        // reap, only a tree that was not observed empty is ended, and only where
+        // its kernel allows it (for a Job Object, that ends its members).
+        if !self.observed_empty {
+            self.signal();
+        }
     }
 }
 
@@ -455,6 +470,13 @@ mod windows {
                 .map(|count| count > 0)
                 .map_err(|error| format!("querying the job: {error}"))
         }
+
+        /// The job is named by its handle, which the OS does not reissue while
+        /// it is open, so a termination that failed can be retried after the
+        /// leader is reaped.
+        fn signals_after_reap(&self) -> bool {
+            true
+        }
     }
 
     /// Starts `command` suspended, assigns it to a new job, and resumes it.
@@ -473,14 +495,28 @@ mod windows {
                 let _ = job.terminate();
                 // Safety: the child, and so its process handle, is still held.
                 // Bounded wait: the leader is suspended or was never resumed, so
-                // it cannot run user code while it exits. The outcome is not
-                // reported as confirmed termination; the error is returned.
-                unsafe {
-                    if TerminateProcess(leader as HANDLE, 1) != 0 {
-                        WaitForSingleObject(leader as HANDLE, START_FAILURE_WAIT_MS);
+                // it cannot run user code while it exits. Success is claimed only
+                // when the exit is observed; otherwise the error says so.
+                let unended = unsafe {
+                    if TerminateProcess(leader as HANDLE, 1) == 0 {
+                        Some(format!("TerminateProcess: {}", io::Error::last_os_error()))
+                    } else if WaitForSingleObject(leader as HANDLE, START_FAILURE_WAIT_MS)
+                        == WAIT_OBJECT_0
+                    {
+                        None
+                    } else {
+                        Some(format!(
+                            "the leader was not observed to exit within {START_FAILURE_WAIT_MS} ms"
+                        ))
                     }
+                };
+                match unended {
+                    None => Err(error),
+                    Some(note) => Err(io::Error::new(
+                        error.kind(),
+                        format!("{error}; the suspended leader may still run: {note}"),
+                    )),
                 }
-                Err(error)
             }
         }
     }
