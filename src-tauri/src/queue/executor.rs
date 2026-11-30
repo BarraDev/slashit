@@ -1291,6 +1291,39 @@ fn register_process(termination: Arc<std::sync::Mutex<Termination>>) -> impl FnO
     }
 }
 
+/// Test seam: the checkout whose next launch panics after its start has
+/// returned a registered and supervised process, with the flag saying whether
+/// the returned runner is leaked (`true`, so no kill is requested by its drop) or
+/// dropped normally (`false`, so its drop requests the kill the supervisor
+/// confirms). Consumed by that one launch.
+#[cfg(test)]
+static PANIC_AFTER_START: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn panic_after_start_for_test<T>(
+    working_dir: &str,
+    start: impl std::future::Future<Output = Result<T, LaunchError>>,
+) -> Result<T, LaunchError> {
+    let armed = {
+        let mut slot = PANIC_AFTER_START.lock().unwrap();
+        if slot.as_ref().is_some_and(|(dir, _)| dir == working_dir) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    let value = start.await;
+    if let Some((_, keep_runner)) = armed {
+        if keep_runner {
+            if let Ok(runner) = value {
+                std::mem::forget(runner);
+            }
+        }
+        panic!("injected by a test: the launch panicked after its process registered and was supervised");
+    }
+    value
+}
+
 /// The process owner of one start, shared by every owner kind. Launches
 /// register into it, and only a confirmed kill releases it, so the settlement
 /// rules exist once here rather than per owner.
@@ -1665,6 +1698,13 @@ async fn kill_held_tree(
     termination: &Arc<std::sync::Mutex<Termination>>,
     injected_failure: bool,
 ) -> Result<(), String> {
+    // The injected failure models a kill that did not confirm. It is decided
+    // before any kill is requested, so the tree stays exactly as it was.
+    if injected_failure {
+        let killed = Err("injected by a test: termination was not confirmed".to_string());
+        record_termination(termination, &killed);
+        return killed;
+    }
     let (runner, process, contained) = {
         let state = termination.lock().unwrap();
         (state.runner.clone(), state.process.clone(), state.contained.clone())
@@ -1687,11 +1727,6 @@ async fn kill_held_tree(
     for extra in contained {
         killed = killed.and(extra.end(AGENT_SHUTDOWN_TIMEOUT).await);
     }
-    let killed = if injected_failure {
-        Err("injected by a test: termination was not confirmed".to_string())
-    } else {
-        killed
-    };
     record_termination(termination, &killed);
     killed
 }
@@ -8748,8 +8783,13 @@ impl TaskExecutor {
         termination: Arc<std::sync::Mutex<Termination>>,
     ) -> Result<Option<AgentRun>, LaunchError> {
         let register = register_process(termination.clone());
+        #[cfg(test)]
+        let working_dir = config.working_dir.clone();
+        let start = async move { CodingRunner::start_claude(config, lease, register).await };
+        #[cfg(test)]
+        let start = async move { panic_after_start_for_test(&working_dir, start).await };
         Self::run_started_cancellably(
-            async move { CodingRunner::start_claude(config, lease, register).await },
+            start,
             cancelled,
             termination,
         )
@@ -24885,6 +24925,167 @@ VERDICT: APPROVED"
                 "declining is free: the task is untouched"
             );
             execution.release.send(()).expect("the execution is still waiting for release");
+        }
+
+        /// Permits the executor can still hand out. Takes them and gives them back.
+        fn free_permits(executor: &TaskExecutor) -> usize {
+            let mut taken = Vec::new();
+            while let Some(permit) = executor.admission.try_acquire() {
+                taken.push(permit);
+            }
+            taken.len()
+        }
+
+        /// Start a production Reviewer through `spawn_review`, arming the start seam
+        /// for its checkout, and wait until its review task has finished by
+        /// panicking. Returns the executor, the mock, the Task id, the owner's
+        /// termination, and the free-permit count before the review.
+        async fn panicked_review(
+            keep_runner: bool,
+            working_dir: &str,
+            base_commit: &str,
+        ) -> (Arc<TaskExecutor>, Uuid, Arc<std::sync::Mutex<Termination>>, usize) {
+            let (executor, _temps) = test_executor();
+            executor
+                .queue_manager
+                .write()
+                .await
+                .set_config(crate::config::queue::QueueConfig {
+                    use_coderabbit: false,
+                    ..Default::default()
+                })
+                .await;
+            let task = reviewing_task(Uuid::new_v4(), working_dir, base_commit);
+            let task_id = task.id;
+            executor.tasks.write().await.insert(task_id, task);
+            let limit = free_permits(&executor);
+
+            *PANIC_AFTER_START.lock().unwrap() = Some((working_dir.to_string(), keep_runner));
+            executor.spawn_review(task_id).await;
+
+            let owner = {
+                let mut found = None;
+                for _ in 0..400 {
+                    if let Some(owner) = executor.reviewing_handles.read().await.get(&task_id) {
+                        if owner.handle.is_finished() {
+                            found = Some(owner.termination.clone());
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                found.expect("a panicked review leaves its owner registered")
+            };
+            (executor, task_id, owner, limit)
+        }
+
+        /// Production-path Reviewer regression, unresolved case. The real
+        /// `spawn_review` launches the reviewer; its start panics after the process
+        /// registered and was supervised, and the returned runner is lost, so no
+        /// kill was requested. The exact owner stays registered with the live
+        /// process, the capacity stays reserved, and an unconfirmed kill keeps all
+        /// of it. A stop that confirms the tree releases the owner and the permit
+        /// exactly once.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_reviewer_panic_after_registration_keeps_the_process_and_its_capacity() {
+            let _path_guard = PATH_LOCK.lock().await;
+            let mock = MockClaude::install("review");
+            let (repo, base_commit) = git_repo_with_change();
+            let working_dir = repo.path().to_str().unwrap().to_string();
+            let (executor, task_id, owner, limit) =
+                panicked_review(true, &working_dir, &base_commit).await;
+
+            // Fixture readiness: the reviewer's blocking role wrote its pid, so the
+            // process existed and was blocked when the panic was observed.
+            let pid = wait_for_pidfile(&mock).await;
+            assert!(pid_is_alive(pid), "the reviewer process is still alive");
+            {
+                let state = owner.lock().unwrap();
+                assert!(state.process.is_some(), "the process authority is retained");
+                assert!(!state.cleaned, "an owner with a live process is not released");
+            }
+            assert_eq!(
+                free_permits(&executor),
+                limit - 1,
+                "the review's capacity stays reserved after the panic"
+            );
+            assert!(executor.is_task_running(task_id).await, "the Task stays owned");
+
+            // An unconfirmed kill keeps the owner, the process, and the permit.
+            assert!(
+                kill_held_tree(&owner, true).await.is_err(),
+                "the injected kill failure is reported"
+            );
+            assert!(pid_is_alive(pid), "an unconfirmed kill leaves the process owned");
+            assert!(executor.reviewing_handles.read().await.contains_key(&task_id));
+            assert_eq!(free_permits(&executor), limit - 1);
+
+            // A stop that confirms the tree releases the owner and the permit once.
+            executor.stop_task(task_id).await.expect("the stop reaches the retained owner");
+            assert!(!pid_is_alive(pid), "the confirmed stop ends the reviewer process");
+            assert!(owner.lock().unwrap().cleaned, "the confirmed stop releases the owner");
+            assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+            // The permit lives with the last handle to the owner's state, so the
+            // test's own handle must go before the capacity can come back.
+            drop(owner);
+            assert_eq!(free_permits(&executor), limit, "the permit is released exactly once");
+            executor.stop_task(task_id).await.expect("a repeated stop is harmless");
+            assert_eq!(free_permits(&executor), limit, "a repeated stop releases nothing more");
+        }
+
+        /// Production-path Reviewer regression, dropped-runner case. The same
+        /// panic, but the returned runner is dropped normally, so its drop
+        /// requests a kill and the supervisor ends the tree. That report is
+        /// positive evidence, yet nothing records it on its own: the owner keeps
+        /// the tree and the permit until a Stop records the confirmed end, and
+        /// the permit is then released exactly once. Drop alone never releases.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_reviewer_panic_with_a_dropped_runner_is_released_only_by_a_confirmed_stop() {
+            let _path_guard = PATH_LOCK.lock().await;
+            // Installs the stand-in `claude` on PATH; the test reads no pid from it.
+            let _mock = MockClaude::install("review");
+            let (repo, base_commit) = git_repo_with_change();
+            let working_dir = repo.path().to_str().unwrap().to_string();
+            let (executor, task_id, owner, limit) =
+                panicked_review(false, &working_dir, &base_commit).await;
+
+            // The supervisor reports the end its drop-requested kill produced.
+            let authority = owner
+                .lock()
+                .unwrap()
+                .process
+                .clone()
+                .expect("the panicked launch left its process authority registered");
+            let mut exit = authority.exit_receiver();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                exit.wait_for(|report| {
+                    matches!(
+                        report,
+                        Some(Ok(crate::process_tree::Exit {
+                            group: crate::process_tree::TreeEnd::Confirmed,
+                            ..
+                        }))
+                    )
+                }),
+            )
+            .await
+            .expect("the supervisor reports the drop-requested kill")
+            .expect("the supervisor stays alive while its report is awaited");
+
+            // Positive evidence is not bookkeeping: nothing has recorded it yet.
+            assert!(!owner.lock().unwrap().cleaned, "the owner is released only by a recorded confirmation");
+            assert!(executor.reviewing_handles.read().await.contains_key(&task_id));
+            assert_eq!(free_permits(&executor), limit - 1, "the permit stays reserved until a Stop");
+
+            executor.stop_task(task_id).await.expect("the stop records the confirmed end");
+            assert!(owner.lock().unwrap().cleaned);
+            assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+            // The permit lives with the last handle to the owner's state.
+            drop(owner);
+            assert_eq!(free_permits(&executor), limit, "the permit is released exactly once");
+            executor.stop_task(task_id).await.expect("a repeated stop is harmless");
+            assert_eq!(free_permits(&executor), limit, "a repeated stop releases nothing more");
         }
 
         /// Try to start a review of `task_id` and prove it declined: nothing
