@@ -14,9 +14,11 @@
 use super::connection::AcpError;
 use super::frame::excerpt;
 use crate::agents::provider_lease::ProviderLease;
+pub(super) use crate::process_tree::TreeEnd;
+use crate::process_tree::{leader_exited, Group, Kernel, SystemKernel, CONFIRM_WAIT};
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -33,92 +35,7 @@ pub(super) type ExitReport = Option<Result<Exit, String>>;
 #[derive(Debug, Clone)]
 pub(super) struct Exit {
     pub status: ExitStatus,
-    pub group: GroupEnd,
-}
-
-/// Whether the child's process group is known to be ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum GroupEnd {
-    /// SIGKILL was delivered to the group, or the group was already empty.
-    /// On a platform without process groups, the leader alone is ended.
-    Ended,
-    /// The group could not be signalled, or its ownership could not be
-    /// verified, so processes it left behind may still be running.
-    Unconfirmed(String),
-}
-
-/// What one leader wait observed.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum WaitOutcome {
-    /// The leader has exited and is still unreaped.
-    Exited,
-    /// The wait was interrupted by a signal. Nothing is known, so it is retried.
-    Interrupted,
-    /// The leader's state cannot be observed. Its group must not be signalled.
-    Failed(String),
-}
-
-/// The kernel calls behind supervision. Production uses `SystemKernel`. Tests
-/// inject faults through this seam, so the error paths run without signalling
-/// any real process group.
-pub(super) trait Kernel: Send + Sync + 'static {
-    /// One `waitid(P_PID, pid, WEXITED | WNOWAIT)`. Leaves the leader unreaped.
-    fn wait_leader(&self, pid: u32) -> WaitOutcome;
-    /// `killpg(pid, SIGKILL)`. A group that is already gone counts as ended.
-    fn kill_group(&self, pid: u32) -> Result<(), String>;
-}
-
-/// The operating system's process calls.
-pub(super) struct SystemKernel;
-
-#[cfg(unix)]
-impl Kernel for SystemKernel {
-    fn wait_leader(&self, pid: u32) -> WaitOutcome {
-        // Safety: `siginfo_t` is plain data and `waitid` fills it in.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let status = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if status == 0 {
-            return WaitOutcome::Exited;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            WaitOutcome::Interrupted
-        } else {
-            WaitOutcome::Failed(format!("waitid: {error}"))
-        }
-    }
-
-    fn kill_group(&self, pid: u32) -> Result<(), String> {
-        // Safety: callers signal only a group whose leader is still unreaped
-        // (see `Group`), so the group id still belongs to this process.
-        if unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) } == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(format!("killpg: {error}"))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Kernel for SystemKernel {
-    fn wait_leader(&self, _pid: u32) -> WaitOutcome {
-        WaitOutcome::Exited
-    }
-
-    fn kill_group(&self, _pid: u32) -> Result<(), String> {
-        Ok(())
-    }
+    pub group: TreeEnd,
 }
 
 /// Requests the supervisor understands.
@@ -282,56 +199,6 @@ fn end_unsupervised(mut child: Child, pid: Option<u32>, held: Box<dyn Send>) {
     });
 }
 
-/// The supervisor's view of the child's process group. A group is signalled
-/// only while its id is known to belong to this process: before the leader
-/// has been reaped, and only if no earlier wait failed to observe the leader.
-struct Group {
-    kernel: Arc<dyn Kernel>,
-    pid: Option<u32>,
-    trusted: bool,
-    end: GroupEnd,
-}
-
-impl Group {
-    fn new(kernel: Arc<dyn Kernel>, pid: Option<u32>) -> Self {
-        let mut group = Self {
-            kernel,
-            pid,
-            trusted: true,
-            end: GroupEnd::Ended,
-        };
-        if pid.is_none() {
-            group.distrust("the child's process id is unknown".into());
-        }
-        group
-    }
-
-    /// Ends the group's remaining processes, if its ownership still holds.
-    fn signal(&mut self) {
-        let Some(pid) = self.pid else { return };
-        if !self.trusted {
-            return;
-        }
-        if let Err(reason) = self.kernel.kill_group(pid) {
-            self.note_unconfirmed(reason);
-        }
-    }
-
-    /// Records that the group's ownership can no longer be verified, so it
-    /// is never signalled again.
-    fn distrust(&mut self, reason: String) {
-        self.trusted = false;
-        self.note_unconfirmed(reason);
-    }
-
-    /// Keeps the first reason the group could not be confirmed ended.
-    fn note_unconfirmed(&mut self, reason: String) {
-        if self.end == GroupEnd::Ended {
-            self.end = GroupEnd::Unconfirmed(reason);
-        }
-    }
-}
-
 /// Owns the child. Ends its process group on request or when every handle is
 /// gone, and reports the status once it has been reaped. `_held` is dropped
 /// after that report, so what it holds outlives the process.
@@ -363,7 +230,7 @@ async fn supervise(
             }
             status = child.wait(), if leader_done => {
                 let report = match status {
-                    Ok(status) => Ok(Exit { status, group: group.end.clone() }),
+                    Ok(status) => Ok(Exit { status, group: group.confirm(CONFIRM_WAIT).await }),
                     Err(error) => Err(excerpt(&error.to_string())),
                 };
                 let _ = exit.send(Some(report));
@@ -381,40 +248,6 @@ async fn supervise(
                 }
             },
         }
-    }
-}
-
-/// Completes once the leader has exited, without reaping it. The caller then
-/// ends the leader's process group before the reap lets the id go.
-///
-/// On Unix the leader is waited for without reaping, so its process group id
-/// still belongs to this process. The blocking wait is started here, once per
-/// child, and is not cancelled by the caller. Interrupted waits are retried
-/// inside that one blocking task.
-///
-/// Resolves to `Err` when the leader's state cannot be observed. The group
-/// must then not be signalled, because its id may no longer belong to this
-/// process.
-async fn leader_exited(
-    kernel: Arc<dyn Kernel>,
-    pid: Option<u32>,
-    leader_waits: Arc<AtomicUsize>,
-) -> Result<(), String> {
-    let Some(pid) = pid else {
-        return Err("the child's process id is unknown".into());
-    };
-    leader_waits.fetch_add(1, Ordering::SeqCst);
-    let waited = tokio::task::spawn_blocking(move || loop {
-        match kernel.wait_leader(pid) {
-            WaitOutcome::Exited => return Ok(()),
-            WaitOutcome::Interrupted => continue,
-            WaitOutcome::Failed(reason) => return Err(reason),
-        }
-    })
-    .await;
-    match waited {
-        Ok(result) => result,
-        Err(error) => Err(format!("the leader wait did not finish: {error}")),
     }
 }
 
@@ -516,6 +349,7 @@ pub(super) fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::process_tree::{confirm_group_empty, WaitOutcome};
     use std::collections::VecDeque;
     use std::sync::atomic::Ordering::SeqCst;
 
@@ -534,17 +368,31 @@ mod tests {
     struct Scripted {
         waits: StdMutex<VecDeque<Step>>,
         kill_error: Option<&'static str>,
+        /// Answers to `group_present`, in order. Once empty, the group reads
+        /// as observed empty.
+        probes: StdMutex<VecDeque<Result<bool, &'static str>>>,
         wait_calls: AtomicUsize,
         kill_calls: AtomicUsize,
+        probe_calls: AtomicUsize,
     }
 
     impl Scripted {
         fn new(steps: Vec<Step>, kill_error: Option<&'static str>) -> Arc<Self> {
+            Self::with_probes(steps, kill_error, Vec::new())
+        }
+
+        fn with_probes(
+            steps: Vec<Step>,
+            kill_error: Option<&'static str>,
+            probes: Vec<Result<bool, &'static str>>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 waits: StdMutex::new(steps.into()),
                 kill_error,
+                probes: StdMutex::new(probes.into()),
                 wait_calls: AtomicUsize::new(0),
                 kill_calls: AtomicUsize::new(0),
+                probe_calls: AtomicUsize::new(0),
             })
         }
     }
@@ -566,6 +414,14 @@ mod tests {
         fn kill_group(&self, _pid: u32) -> Result<(), String> {
             self.kill_calls.fetch_add(1, SeqCst);
             self.kill_error.map_or(Ok(()), |reason| Err(reason.to_string()))
+        }
+
+        fn group_present(&self, _pid: u32) -> Result<bool, String> {
+            self.probe_calls.fetch_add(1, SeqCst);
+            lock(&self.probes)
+                .pop_front()
+                .unwrap_or(Ok(false))
+                .map_err(str::to_string)
         }
     }
 
@@ -599,7 +455,7 @@ mod tests {
         let exit = reaped(kernel.clone(), &spec("sh", &["-c", "exit 3"])).await;
         assert_eq!(kernel.wait_calls.load(SeqCst), 3);
         assert_eq!(kernel.kill_calls.load(SeqCst), 1);
-        assert_eq!(exit.group, GroupEnd::Ended);
+        assert_eq!(exit.group, TreeEnd::Confirmed);
         assert_eq!(exit.status.code(), Some(3));
     }
 
@@ -609,7 +465,7 @@ mod tests {
             let kernel = Scripted::new(vec![Step::Failed(failure)], None);
             let exit = reaped(kernel.clone(), &spec("sh", &["-c", "exit 0"])).await;
             assert_eq!(kernel.kill_calls.load(SeqCst), 0, "{failure}");
-            assert_eq!(exit.group, GroupEnd::Unconfirmed(failure.to_string()));
+            assert_eq!(exit.group, TreeEnd::Unconfirmed(failure.to_string()));
             assert!(exit.status.success(), "the leader is still reaped: {failure}");
         }
     }
@@ -620,7 +476,7 @@ mod tests {
         let exit = reaped(kernel.clone(), &spec("sh", &["-c", "exit 0"])).await;
         assert_eq!(kernel.kill_calls.load(SeqCst), 0);
         assert!(
-            matches!(&exit.group, GroupEnd::Unconfirmed(reason) if reason.contains("did not finish")),
+            matches!(&exit.group, TreeEnd::Unconfirmed(reason) if reason.contains("did not finish")),
             "{:?}",
             exit.group
         );
@@ -634,12 +490,12 @@ mod tests {
         assert_eq!(kernel.kill_calls.load(SeqCst), 1);
         assert_eq!(
             exit.group,
-            GroupEnd::Unconfirmed("killpg: Operation not permitted (EPERM)".to_string())
+            TreeEnd::Unconfirmed("killpg: Operation not permitted (EPERM)".to_string())
         );
     }
 
-    #[test]
-    fn a_distrusted_group_is_never_signalled_again() {
+    #[tokio::test]
+    async fn a_distrusted_group_is_never_signalled_again() {
         let kernel = Scripted::new(Vec::new(), None);
         let mut group = Group::new(kernel.clone(), Some(4242));
         // Before the leader is known to have failed, the group is ours.
@@ -649,26 +505,58 @@ mod tests {
         group.signal();
         assert_eq!(kernel.kill_calls.load(SeqCst), 1);
         assert_eq!(
-            group.end,
-            GroupEnd::Unconfirmed("waitid: No child processes (ECHILD)".to_string())
+            group.confirm(Duration::from_millis(50)).await,
+            TreeEnd::Unconfirmed("waitid: No child processes (ECHILD)".to_string())
         );
     }
 
-    #[test]
-    fn a_group_without_a_known_leader_is_never_signalled() {
+    #[tokio::test]
+    async fn a_group_without_a_known_leader_is_never_signalled() {
         let kernel = Scripted::new(Vec::new(), None);
         let mut group = Group::new(kernel.clone(), None);
         group.signal();
         assert_eq!(kernel.kill_calls.load(SeqCst), 0);
-        assert!(matches!(group.end, GroupEnd::Unconfirmed(_)));
+        assert!(matches!(
+            group.confirm(Duration::from_millis(50)).await,
+            TreeEnd::Unconfirmed(_)
+        ));
     }
 
-    #[test]
-    fn the_first_unconfirmed_reason_is_kept() {
+    #[tokio::test]
+    async fn a_group_observed_present_after_reap_stays_unconfirmed_and_unsignalled() {
+        // The leader was reaped; the group keeps reporting members past the bound.
+        let kernel = Scripted::with_probes(Vec::new(), None, vec![Ok(true); 64]);
+        let end = confirm_group_empty(kernel.as_ref(), 4242, Duration::from_millis(120)).await;
+        assert!(matches!(end, TreeEnd::Unconfirmed(ref r) if r.contains("not signalled again")), "{end:?}");
+        assert_eq!(kernel.kill_calls.load(SeqCst), 0, "observation must never signal");
+    }
+
+    #[tokio::test]
+    async fn a_group_that_empties_after_reap_is_confirmed() {
+        let kernel = Scripted::with_probes(Vec::new(), None, vec![Ok(true), Ok(false)]);
+        let end = confirm_group_empty(kernel.as_ref(), 4242, Duration::from_secs(5)).await;
+        assert_eq!(end, TreeEnd::Confirmed);
+        assert_eq!(kernel.probe_calls.load(SeqCst), 2);
+        assert_eq!(kernel.kill_calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_group_probe_after_reap_is_unconfirmed() {
+        let kernel = Scripted::with_probes(Vec::new(), None, vec![Err("probing the process group: EPERM")]);
+        let end = confirm_group_empty(kernel.as_ref(), 4242, Duration::from_secs(5)).await;
+        assert_eq!(end, TreeEnd::Unconfirmed("probing the process group: EPERM".into()));
+        assert_eq!(kernel.kill_calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn the_first_unconfirmed_reason_is_kept() {
         let kernel = Scripted::new(Vec::new(), Some("killpg: EPERM"));
         let mut group = Group::new(kernel, Some(4242));
         group.signal();
         group.distrust("waitid: EINVAL".to_string());
-        assert_eq!(group.end, GroupEnd::Unconfirmed("killpg: EPERM".to_string()));
+        assert_eq!(
+            group.confirm(Duration::from_millis(50)).await,
+            TreeEnd::Unconfirmed("killpg: EPERM".to_string())
+        );
     }
 }

@@ -646,7 +646,7 @@ async fn a_burst_of_kill_requests_starts_one_leader_wait() {
     let report = exit.borrow().clone();
     let exit = report.expect("a report").expect("the child was reaped");
     assert_eq!(exit.status.signal(), Some(libc::SIGKILL), "{:?}", exit.status);
-    assert_eq!(exit.group, process::GroupEnd::Ended);
+    assert_eq!(exit.group, process::TreeEnd::Confirmed);
     assert_eq!(owned.leader_waits.load(Ordering::SeqCst), 1);
 }
 

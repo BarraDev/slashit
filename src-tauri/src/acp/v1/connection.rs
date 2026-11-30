@@ -713,8 +713,8 @@ async fn wait_for_exit(
 ) -> Result<ExitStatus, AcpError> {
     match exit.wait_for(Option::is_some).await {
         Ok(report) => match report.clone() {
-            Some(Ok(process::Exit { status, group: process::GroupEnd::Ended })) => Ok(status),
-            Some(Ok(process::Exit { status, group: process::GroupEnd::Unconfirmed(reason) })) => {
+            Some(Ok(process::Exit { status, group: process::TreeEnd::Confirmed })) => Ok(status),
+            Some(Ok(process::Exit { status, group: process::TreeEnd::Unconfirmed(reason) })) => {
                 Err(AcpError::TreeUnconfirmed(format!("exit {status:?}: {reason}")))
             }
             Some(Err(reason)) => Err(AcpError::Closed(reason)),
@@ -924,7 +924,7 @@ mod tests {
         let (tx, mut rx) = watch::channel::<process::ExitReport>(None);
         tx.send(Some(Ok(process::Exit {
             status: ExitStatus::from_raw(0),
-            group: process::GroupEnd::Unconfirmed("killpg: Operation not permitted".into()),
+            group: process::TreeEnd::Unconfirmed("killpg: Operation not permitted".into()),
         })))
         .expect("the receiver is held");
         let error = wait_for_exit(&mut rx).await.expect_err("an unconfirmed group fails");
@@ -936,7 +936,7 @@ mod tests {
         let (tx, mut rx) = watch::channel::<process::ExitReport>(None);
         tx.send(Some(Ok(process::Exit {
             status: ExitStatus::from_raw(0),
-            group: process::GroupEnd::Ended,
+            group: process::TreeEnd::Confirmed,
         })))
         .expect("the receiver is held");
         let status = wait_for_exit(&mut rx).await.expect("an ended group reports its status");
