@@ -8827,57 +8827,47 @@ impl TaskExecutor {
         working_dir: &str,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
     ) -> String {
+        use crate::acp::v1::process::{run_bounded, BoundedError};
+        // Chosen bounds, not measured ones: a review that exceeds either is
+        // abandoned with an error, and its tree is ended first.
+        const CODERABBIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+        const CODERABBIT_MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+
         if *cancelled.borrow() {
             return String::new();
         }
-        let mut child = match tokio::process::Command::new("coderabbit")
-            .args([
-                "review",
-                "--prompt-only",
-                "--type",
-                "uncommitted",
-                "--cwd",
-                working_dir,
-                "--no-color",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // A dropped review future (an aborted task, a runtime shutdown)
-            // must not leave the CLI running. Cancellation kills it explicitly
-            // below; this covers the paths where the future is simply dropped.
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => return format!("CodeRabbit error: {}", e),
+        let mut command = tokio::process::Command::new("coderabbit");
+        command.args([
+            "review",
+            "--prompt-only",
+            "--type",
+            "uncommitted",
+            "--cwd",
+            working_dir,
+            "--no-color",
+        ]);
+        // A stop or a dropped review ends the CLI's whole process group through
+        // the shared run, which confirms the end before it returns.
+        let stopped = async {
+            let _ = cancelled.changed().await;
         };
-
-        let status = tokio::select! {
-            biased;
-            status = child.wait() => Some(status),
-            _ = cancelled.changed() => None,
-        };
-
-        let Some(status) = status else {
-            let _ = child.kill().await;
-            let _ = child.wait().await; // reap; no zombie left behind
-            return String::new();
-        };
-
-        use tokio::io::AsyncReadExt;
-        let mut stdout_buf = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_string(&mut stdout_buf).await;
-        }
-        let mut stderr_buf = String::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr_buf).await;
-        }
-
-        match status {
-            Ok(s) if s.success() => stdout_buf,
-            Ok(_) => format!("CodeRabbit warning: {}", stderr_buf),
-            Err(e) => format!("CodeRabbit error: {}", e),
+        match run_bounded(&mut command, CODERABBIT_TIMEOUT, CODERABBIT_MAX_OUTPUT, stopped).await {
+            Ok(run) if run.status.success() => String::from_utf8_lossy(&run.stdout).into_owned(),
+            Ok(run) => format!("CodeRabbit warning: {}", String::from_utf8_lossy(&run.stderr)),
+            Err(BoundedError::Cancelled) => String::new(),
+            Err(BoundedError::NotStarted(reason)) | Err(BoundedError::Read(reason)) => {
+                format!("CodeRabbit error: {reason}")
+            }
+            Err(BoundedError::OutputTooLarge(stream, limit)) => {
+                format!("CodeRabbit error: {} passed {limit} bytes", stream.name())
+            }
+            Err(BoundedError::TimedOut) => format!(
+                "CodeRabbit error: it did not finish within {} minutes",
+                CODERABBIT_TIMEOUT.as_secs() / 60
+            ),
+            Err(BoundedError::Unconfirmed(reason)) => {
+                format!("CodeRabbit error: its process could not be confirmed ended: {reason}")
+            }
         }
     }
 
@@ -33527,5 +33517,77 @@ VERDICT: APPROVED"
             !running,
             "dropping the review left its CLI (pid {pid}) running"
         );
+    }
+
+    /// A review whose output is larger than a pipe buffer must still finish. A
+    /// CLI blocked writing cannot exit, so reading its output only after its exit
+    /// would wait until the deadline.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_review_writing_more_than_a_pipe_buffer_returns_all_of_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let _fake = crate::test_helpers::FakeProgram::install(
+            "coderabbit",
+            "head -c 262144 /dev/zero | tr '\\0' a",
+        )
+        .await;
+        let (_cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
+        let review = TaskExecutor::run_cancellable_coderabbit(
+            scratch.path().to_str().unwrap(),
+            &mut cancelled,
+        );
+        let output = tokio::time::timeout(std::time::Duration::from_secs(20), review)
+            .await
+            .expect("the review finished instead of waiting on a full pipe");
+        assert_eq!(output.len(), 262144);
+        assert!(output.bytes().all(|byte| byte == b'a'));
+    }
+
+    /// Cancelling a review ends the CLI and the background child it started,
+    /// and returns no output.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_a_review_ends_the_descendants_it_started() {
+        let scratch = tempfile::tempdir().unwrap();
+        let child_file = scratch.path().join("child.pid");
+        let child_tmp = scratch.path().join("child.tmp");
+        let _fake = crate::test_helpers::FakeProgram::install(
+            "coderabbit",
+            &format!(
+                "sleep 60 &\necho $! > '{}' && mv '{}' '{}'\nexec sleep 60",
+                child_tmp.display(),
+                child_tmp.display(),
+                child_file.display()
+            ),
+        )
+        .await;
+        let (cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
+        let mut review = Box::pin(TaskExecutor::run_cancellable_coderabbit(
+            scratch.path().to_str().unwrap(),
+            &mut cancelled,
+        ));
+        let child = tokio::select! {
+            _ = &mut review => panic!("the review ended before its descendant was observed"),
+            pid = recorded_pid(&child_file) => pid,
+        };
+
+        cancel_tx.send(true).expect("the review is still listening");
+        let output = tokio::time::timeout(std::time::Duration::from_secs(20), &mut review)
+            .await
+            .expect("the cancelled review returned");
+        assert!(output.is_empty(), "a cancelled review returns no output: {output:?}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut running = process_is_running(child);
+        while running && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            running = process_is_running(child);
+        }
+        if running {
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+            }
+        }
+        assert!(!running, "cancelling the review left its descendant (pid {child}) running");
     }
 }

@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::domain::task::{is_opencode_model_id, CodingProvider};
-use crate::acp::v1::process::BoundedError;
+use crate::acp::v1::process::{run_bounded, BoundedError, Stream};
 
 /// Bounds one `opencode models` execution.
 const OPENCODE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -132,21 +132,23 @@ async fn run_listing(
             config_path,
             None,
         ))
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null());
     // The shared run ends the whole process group, including a private server
     // the listing started, on every path: no lease or admission applies here.
-    let (status, bytes) = crate::acp::v1::process::run_bounded(&mut command, timeout, max_output)
+    let run = run_bounded(&mut command, timeout, max_output, std::future::pending())
         .await
         .map_err(|error| match error {
             BoundedError::NotStarted(reason) => format!("OpenCode could not be started: {reason}"),
-            BoundedError::OutputTooLarge(limit) => format!("OpenCode listed more than {limit} bytes of models"),
+            BoundedError::OutputTooLarge(Stream::Stdout, limit) => format!("OpenCode listed more than {limit} bytes of models"),
+            BoundedError::OutputTooLarge(Stream::Stderr, limit) => format!("OpenCode wrote more than {limit} bytes to stderr"),
             BoundedError::Read(reason) => format!("OpenCode output could not be read: {reason}"),
             BoundedError::TimedOut => "OpenCode did not list its models in time".to_string(),
+            BoundedError::Cancelled => "OpenCode did not list its models".to_string(),
             BoundedError::Unconfirmed(reason) => {
                 format!("OpenCode's processes could not be confirmed ended: {reason}")
             }
         })?;
+    let (status, bytes) = (run.status, run.stdout);
     if !status.success() {
         return Err(format!("OpenCode exited with {status} while listing its models"));
     }
@@ -239,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_listing_within_the_bound_is_read_whole() {
-        let bytes = crate::acp::v1::process::read_bounded(&b"ollama/llama3.2:3b\n"[..], 64)
+        let bytes = crate::acp::v1::process::read_bounded(&b"ollama/llama3.2:3b\n"[..], 64, Stream::Stdout)
             .await
             .expect("within the bound");
         assert_eq!(bytes, b"ollama/llama3.2:3b\n");
@@ -249,16 +251,16 @@ mod tests {
     /// The reader here is endless, so the read must stop at the bound.
     #[tokio::test]
     async fn an_endless_listing_stops_at_the_bound() {
-        let error = crate::acp::v1::process::read_bounded(tokio::io::repeat(b'a'), 1024)
+        let error = crate::acp::v1::process::read_bounded(tokio::io::repeat(b'a'), 1024, Stream::Stdout)
             .await
             .expect_err("an endless stream is refused");
-        assert!(matches!(error, BoundedError::OutputTooLarge(1024)), "{error:?}");
+        assert!(matches!(error, BoundedError::OutputTooLarge(Stream::Stdout, 1024)), "{error:?}");
     }
 
     #[tokio::test]
     async fn a_listing_of_exactly_the_bound_is_accepted() {
         let exact = [b'a'; 16];
-        let bytes = crate::acp::v1::process::read_bounded(&exact[..], 16)
+        let bytes = crate::acp::v1::process::read_bounded(&exact[..], 16, Stream::Stdout)
             .await
             .expect("exactly the bound is allowed");
         assert_eq!(bytes.len(), 16);

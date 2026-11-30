@@ -255,24 +255,54 @@ pub(crate) fn launch_supervised(
     })
 }
 
+/// Which output stream a bounded run exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl Stream {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Stream::Stdout => "stdout",
+            Stream::Stderr => "stderr",
+        }
+    }
+}
+
 /// Why [`run_bounded`] did not collect a finished run.
 #[derive(Debug)]
 pub(crate) enum BoundedError {
     /// The program could not be created, so no process exists.
     NotStarted(String),
-    /// Its stdout passed the limit. Its tree was ended.
-    OutputTooLarge(u64),
-    /// Its stdout could not be read. Its tree was ended.
+    /// A stream passed the limit. Its tree was ended.
+    OutputTooLarge(Stream, u64),
+    /// A stream could not be read. Its tree was ended.
     Read(String),
     /// The deadline passed. Its tree was ended.
     TimedOut,
+    /// The caller's cancellation arrived first. Its tree was ended.
+    Cancelled,
     /// Its tree could not be confirmed ended. The supervisor keeps its owner.
     Unconfirmed(String),
 }
 
+/// A finished run: its exit status and both of its output streams.
+#[derive(Debug)]
+pub(crate) struct BoundedRun {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 /// Reads `reader` to its end, refusing more than `limit` bytes. The read stops
 /// at `limit + 1`, so an endless stream is refused without growing the buffer.
-pub(crate) async fn read_bounded(reader: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>, BoundedError> {
+pub(crate) async fn read_bounded(
+    reader: impl AsyncRead + Unpin,
+    limit: u64,
+    stream: Stream,
+) -> Result<Vec<u8>, BoundedError> {
     let mut bytes = Vec::new();
     reader
         .take(limit + 1)
@@ -280,25 +310,27 @@ pub(crate) async fn read_bounded(reader: impl AsyncRead + Unpin, limit: u64) -> 
         .await
         .map_err(|error| BoundedError::Read(error.to_string()))?;
     if bytes.len() as u64 > limit {
-        return Err(BoundedError::OutputTooLarge(limit));
+        return Err(BoundedError::OutputTooLarge(stream, limit));
     }
     Ok(bytes)
 }
 
 /// Runs `command` to completion within `timeout`, collecting at most `max_output`
-/// bytes of stdout. The arguments, environment and working directory are the
+/// bytes of each stream. The arguments, environment and working directory are the
 /// caller's; stdio is set here, because the shared launch captures all three.
 ///
 /// The run is launched by [`launch_supervised`], so its tree has an owner from
 /// creation. That owner ends the group while the leader is unreaped, reports a
 /// run as finished only after its tree is confirmed empty, and keeps the owner
-/// of an unconfirmed tree. Dropping this future ends the tree as well: the
-/// owner's handle goes with it.
+/// of an unconfirmed tree. `cancelled` resolves when the caller stops the run;
+/// the tree is then ended and confirmed before this returns. Dropping this
+/// future ends the tree as well, because the owner's handle goes with it.
 pub(crate) async fn run_bounded(
     command: &mut Command,
     timeout: Duration,
     max_output: u64,
-) -> Result<(ExitStatus, Vec<u8>), BoundedError> {
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<BoundedRun, BoundedError> {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let deadline = tokio::time::Instant::now() + timeout;
     let launched = match launch_supervised(command, None, Box::new(()), start_tree, |_| {}) {
@@ -313,18 +345,40 @@ pub(crate) async fn run_bounded(
             });
         }
     };
-    let Launched { stdin, stdout, mut stderr, authority, .. } = launched;
-    // Closing stdin tells the run nothing more is coming. Its stderr is discarded
-    // until the tree's pipes close.
+    let Launched { stdin, stdout, stderr, authority, .. } = launched;
+    // Closing stdin tells the run nothing more is coming.
     drop(stdin);
-    tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-    });
 
-    let bytes = match tokio::time::timeout_at(deadline, read_bounded(stdout, max_output)).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(error)) => return Err(end_run(&authority, error).await),
-        Err(_) => return Err(end_run(&authority, BoundedError::TimedOut).await),
+    let finished = tokio::select! {
+        biased;
+        () = cancelled => Err(BoundedError::Cancelled),
+        collected = collect_run(stdout, stderr, &authority, max_output, deadline) => collected,
+    };
+    match finished {
+        Ok(run) => Ok(run),
+        Err(error) => Err(end_run(&authority, error).await),
+    }
+}
+
+/// The bounded collection in [`run_bounded`]: both streams to their end, then the
+/// supervisor's report. The two streams are read together, so a full stderr
+/// cannot stall a run that is still writing stdout. Nothing here ends the tree.
+async fn collect_run(
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    authority: &ProcessAuthority,
+    max_output: u64,
+    deadline: tokio::time::Instant,
+) -> Result<BoundedRun, BoundedError> {
+    let streams = async move {
+        tokio::join!(
+            read_bounded(stdout, max_output, Stream::Stdout),
+            read_bounded(stderr, max_output, Stream::Stderr),
+        )
+    };
+    let (stdout, stderr) = match tokio::time::timeout_at(deadline, streams).await {
+        Ok((stdout, stderr)) => (stdout?, stderr?),
+        Err(_) => return Err(BoundedError::TimedOut),
     };
     let mut exit = authority.exit_receiver();
     let report = match tokio::time::timeout_at(deadline, finished_report(&mut exit)).await {
@@ -332,10 +386,10 @@ pub(crate) async fn run_bounded(
         Ok(Err(_)) => {
             return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into()));
         }
-        Err(_) => return Err(end_run(&authority, BoundedError::TimedOut).await),
+        Err(_) => return Err(BoundedError::TimedOut),
     };
     match report {
-        Some(Ok(Exit { status, group: TreeEnd::Confirmed })) => Ok((status, bytes)),
+        Some(Ok(Exit { status, group: TreeEnd::Confirmed })) => Ok(BoundedRun { status, stdout, stderr }),
         Some(Ok(Exit { group: TreeEnd::Unconfirmed(reason), .. })) | Some(Err(reason)) => {
             Err(BoundedError::Unconfirmed(reason))
         }
@@ -1098,7 +1152,7 @@ mod run_bounded_tests {
     #[tokio::test]
     async fn a_program_that_cannot_be_created_is_reported_not_started() {
         let mut command = Command::new("/nonexistent/slashit-program");
-        let error = run_bounded(&mut command, Duration::from_secs(5), 1024)
+        let error = run_bounded(&mut command, Duration::from_secs(5), 1024, std::future::pending())
             .await
             .expect_err("no program exists to run");
         assert!(matches!(error, BoundedError::NotStarted(_)), "{error:?}");
@@ -1114,7 +1168,7 @@ mod run_bounded_tests {
         let task = tokio::spawn(async move {
             let mut command = Command::new("/bin/sh");
             command.arg("-c").arg(script);
-            run_bounded(&mut command, Duration::from_secs(60), 1024).await
+            run_bounded(&mut command, Duration::from_secs(60), 1024, std::future::pending()).await
         });
 
         let mut child = None;

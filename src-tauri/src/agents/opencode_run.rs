@@ -192,8 +192,8 @@ async fn check_opencode_version(
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // The probe's whole process group is ended on every path, not only its leader.
-    let stdout = match crate::acp::v1::process::run_bounded(&mut command, VERSION_PROBE_TIMEOUT, VERSION_PROBE_MAX_OUTPUT).await {
-        Ok((status, stdout)) if status.success() => stdout,
+    let stdout = match crate::acp::v1::process::run_bounded(&mut command, VERSION_PROBE_TIMEOUT, VERSION_PROBE_MAX_OUTPUT, std::future::pending()).await {
+        Ok(run) if run.status.success() => run.stdout,
         _ => return Ok(()),
     };
     match major_version(&String::from_utf8_lossy(&stdout)) {
