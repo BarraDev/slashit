@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::domain::task::{is_opencode_model_id, CodingProvider};
-use crate::process_tree::BoundedError;
+use crate::acp::v1::process::BoundedError;
 
 /// Bounds one `opencode models` execution.
 const OPENCODE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -136,7 +136,7 @@ async fn run_listing(
         .stderr(std::process::Stdio::null());
     // The shared run ends the whole process group, including a private server
     // the listing started, on every path: no lease or admission applies here.
-    let (status, bytes) = crate::process_tree::run_bounded(&mut command, timeout, max_output)
+    let (status, bytes) = crate::acp::v1::process::run_bounded(&mut command, timeout, max_output)
         .await
         .map_err(|error| match error {
             BoundedError::NotStarted(reason) => format!("OpenCode could not be started: {reason}"),
@@ -239,7 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_listing_within_the_bound_is_read_whole() {
-        let bytes = crate::process_tree::read_bounded(&b"ollama/llama3.2:3b\n"[..], 64)
+        let bytes = crate::acp::v1::process::read_bounded(&b"ollama/llama3.2:3b\n"[..], 64)
             .await
             .expect("within the bound");
         assert_eq!(bytes, b"ollama/llama3.2:3b\n");
@@ -249,7 +249,7 @@ mod tests {
     /// The reader here is endless, so the read must stop at the bound.
     #[tokio::test]
     async fn an_endless_listing_stops_at_the_bound() {
-        let error = crate::process_tree::read_bounded(tokio::io::repeat(b'a'), 1024)
+        let error = crate::acp::v1::process::read_bounded(tokio::io::repeat(b'a'), 1024)
             .await
             .expect_err("an endless stream is refused");
         assert!(matches!(error, BoundedError::OutputTooLarge(1024)), "{error:?}");
@@ -258,7 +258,7 @@ mod tests {
     #[tokio::test]
     async fn a_listing_of_exactly_the_bound_is_accepted() {
         let exact = [b'a'; 16];
-        let bytes = crate::process_tree::read_bounded(&exact[..], 16)
+        let bytes = crate::acp::v1::process::read_bounded(&exact[..], 16)
             .await
             .expect("exactly the bound is allowed");
         assert_eq!(bytes.len(), 16);

@@ -21,7 +21,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
@@ -253,6 +253,109 @@ pub(crate) fn launch_supervised(
         #[cfg(test)]
         leader_waits,
     })
+}
+
+/// Why [`run_bounded`] did not collect a finished run.
+#[derive(Debug)]
+pub(crate) enum BoundedError {
+    /// The program could not be created, so no process exists.
+    NotStarted(String),
+    /// Its stdout passed the limit. Its tree was ended.
+    OutputTooLarge(u64),
+    /// Its stdout could not be read. Its tree was ended.
+    Read(String),
+    /// The deadline passed. Its tree was ended.
+    TimedOut,
+    /// Its tree could not be confirmed ended. The supervisor keeps its owner.
+    Unconfirmed(String),
+}
+
+/// Reads `reader` to its end, refusing more than `limit` bytes. The read stops
+/// at `limit + 1`, so an endless stream is refused without growing the buffer.
+pub(crate) async fn read_bounded(reader: impl AsyncRead + Unpin, limit: u64) -> Result<Vec<u8>, BoundedError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| BoundedError::Read(error.to_string()))?;
+    if bytes.len() as u64 > limit {
+        return Err(BoundedError::OutputTooLarge(limit));
+    }
+    Ok(bytes)
+}
+
+/// Runs `command` to completion within `timeout`, collecting at most `max_output`
+/// bytes of stdout. The arguments, environment and working directory are the
+/// caller's; stdio is set here, because the shared launch captures all three.
+///
+/// The run is launched by [`launch_supervised`], so its tree has an owner from
+/// creation. That owner ends the group while the leader is unreaped, reports a
+/// run as finished only after its tree is confirmed empty, and keeps the owner
+/// of an unconfirmed tree. Dropping this future ends the tree as well: the
+/// owner's handle goes with it.
+pub(crate) async fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+) -> Result<(ExitStatus, Vec<u8>), BoundedError> {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let deadline = tokio::time::Instant::now() + timeout;
+    let launched = match launch_supervised(command, None, Box::new(()), start_tree, |_| {}) {
+        Ok(launched) => launched,
+        Err(LaunchFailure::NotCreated(error) | LaunchFailure::LeaseNotMarked(error)) => {
+            return Err(BoundedError::NotStarted(error.to_string()));
+        }
+        Err(LaunchFailure::Created { message, authority }) => {
+            return Err(match authority.end(CONFIRM_WAIT).await {
+                Ok(()) => BoundedError::NotStarted(message),
+                Err(reason) => BoundedError::Unconfirmed(reason),
+            });
+        }
+    };
+    let Launched { stdin, stdout, mut stderr, authority, .. } = launched;
+    // Closing stdin tells the run nothing more is coming. Its stderr is discarded
+    // until the tree's pipes close.
+    drop(stdin);
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    });
+
+    let bytes = match tokio::time::timeout_at(deadline, read_bounded(stdout, max_output)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return Err(end_run(&authority, error).await),
+        Err(_) => return Err(end_run(&authority, BoundedError::TimedOut).await),
+    };
+    let mut exit = authority.exit_receiver();
+    let report = match tokio::time::timeout_at(deadline, finished_report(&mut exit)).await {
+        Ok(Ok(report)) => report,
+        Ok(Err(_)) => {
+            return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into()));
+        }
+        Err(_) => return Err(end_run(&authority, BoundedError::TimedOut).await),
+    };
+    match report {
+        Some(Ok(Exit { status, group: TreeEnd::Confirmed })) => Ok((status, bytes)),
+        Some(Ok(Exit { group: TreeEnd::Unconfirmed(reason), .. })) | Some(Err(reason)) => {
+            Err(BoundedError::Unconfirmed(reason))
+        }
+        None => Err(BoundedError::Unconfirmed("the process supervisor reported no exit".into())),
+    }
+}
+
+/// Waits for the supervisor's report and returns it owned. The watch guard is
+/// dropped here, so it is never held across a later await in the caller.
+async fn finished_report(exit: &mut watch::Receiver<ExitReport>) -> Result<ExitReport, watch::error::RecvError> {
+    exit.wait_for(|report| report.is_some()).await.map(|report| report.clone())
+}
+
+/// Ends a run that failed before it finished, and reports the failure. When the
+/// end cannot be confirmed, that is the failure instead.
+async fn end_run(authority: &ProcessAuthority, failure: BoundedError) -> BoundedError {
+    match authority.end(CONFIRM_WAIT).await {
+        Ok(()) => failure,
+        Err(reason) => BoundedError::Unconfirmed(reason),
+    }
 }
 
 /// Owns the child. Ends its process group on request or when every handle is
@@ -977,5 +1080,64 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), releases.recv()).await.is_err(),
             "held was released by supervision after a wait error"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod run_bounded_tests {
+    use super::*;
+
+    /// Whether `pid` is alive and not a zombie, read from `/proc`.
+    fn process_is_running(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_that_cannot_be_created_is_reported_not_started() {
+        let mut command = Command::new("/nonexistent/slashit-program");
+        let error = run_bounded(&mut command, Duration::from_secs(5), 1024)
+            .await
+            .expect_err("no program exists to run");
+        assert!(matches!(error, BoundedError::NotStarted(_)), "{error:?}");
+    }
+
+    /// Dropping the run's future is cancellation. Its background descendant, in
+    /// the same group, must end as well, not only the leader.
+    #[tokio::test]
+    async fn cancelling_the_run_ends_its_background_descendant() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let pid_file = dir.path().join("child.pid");
+        let script = format!("/bin/sleep 30 & echo $! > '{}'; /bin/sleep 30", pid_file.display());
+        let task = tokio::spawn(async move {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(script);
+            run_bounded(&mut command, Duration::from_secs(60), 1024).await
+        });
+
+        let mut child = None;
+        for _ in 0..500 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    child = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let child = child.expect("the run recorded its background child");
+        assert!(process_is_running(child), "the background child is running before cancellation");
+
+        task.abort();
+        let _ = task.await;
+        for _ in 0..500 {
+            if !process_is_running(child) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("background child {child} outlived the cancelled run");
     }
 }
