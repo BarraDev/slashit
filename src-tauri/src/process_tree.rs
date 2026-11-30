@@ -1,282 +1,314 @@
 // SPDX-License-Identifier: MPL-2.0
-// shortcut: no production caller yet; the Claude runner and ACP supervisor adopt this next, then remove the allow below.
-#![allow(dead_code)]
-//! Termination of a child process together with the descendants it started.
+//! Ownership and termination of a spawned child together with the processes it
+//! starts.
 //!
-//! A child spawned with `process_group(0)` leads its own process group, and
-//! every descendant that does not leave that group shares its id. On Unix the
-//! group is signalled. [`TreeOwner`] wraps that for a spawned child.
+//! [`start`] spawns a child as the leader of a tree and returns the [`Kernel`]
+//! that acts on that tree. One [`Group`] per child is the single authority: it
+//! signals the tree only while the leader is unreaped and confirms emptiness
+//! only after the reap, and it is the only owner that supervision uses.
 //!
-//! Windows has no process group in this sense, and `taskkill /T` finds
-//! descendants through their parent pid, so it cannot reach a descendant once
-//! the leader has exited. [`TreeOwner`] therefore puts the child in a Job
-//! Object: membership outlives the parent, terminating the job ends every
-//! member, and closing its last handle ends them too.
-//!
-//! The leader's pid doubles as the group id only while the leader is unreaped.
-//! Once it is reaped the number can be reissued, so callers signal a group only
-//! before the reap, or after an `waitid(WNOWAIT)` that keeps the zombie in place
-//! (see [`wait_for_exit_without_reaping`]).
+//! - Unix: the leader leads its own process group, and descendants that stay in
+//!   it share its id. The group is signalled with `killpg` only before the reap,
+//!   because the leader's zombie is what pins that id. Afterwards the numeric id
+//!   may be reissued, so the group is observed, never signalled.
+//! - Windows: the leader is created suspended, put in a Job Object, and only
+//!   then resumed. Membership outlives the leader, the job's handle identity
+//!   does not depend on a reusable number, and emptiness is read from the job's
+//!   `ActiveProcesses`. Closing the job's last handle ends the members still
+//!   running.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
-/// Bound for [`TreeOwner::terminate`]'s wait. Not synchronization: it only
+/// Bound for [`Group::confirm`] after the reap. Not synchronization: it only
 /// stops a wait on a tree that will not end.
 pub(crate) const CONFIRM_WAIT: Duration = Duration::from_secs(10);
 
 /// Whether the termination of a tree is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TreeEnd {
-    /// No member of the tree remains.
+    /// No member of the tree remains, observed after the leader was reaped.
     Confirmed,
     /// Members may remain, or emptiness could not be verified.
     Unconfirmed(String),
 }
 
-/// The process tree of one spawned child: the child and whatever it starts.
-///
-/// Dropping it ends the tree on any path the owner does not finish normally,
-/// including a dropped future. Declare it after the [`Child`] it owns, so it
-/// drops first, while the leader is still unreaped.
-pub(crate) struct TreeOwner {
-    #[cfg(unix)]
-    leader: Option<u32>,
-    #[cfg(windows)]
-    job: windows::Job,
-    /// The leader's process handle as an integer, so the owner stays `Send`.
-    /// Valid while the child is unreaped, which is all this is used for.
-    #[cfg(windows)]
-    leader_handle: Option<usize>,
-    unreaped: AtomicBool,
+/// What one leader wait observed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    /// The leader has exited and is still unreaped.
+    Exited,
+    /// The wait was interrupted by a signal. Nothing is known, so it is retried.
+    /// Only Unix waits can be interrupted.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Interrupted,
+    /// The leader's state cannot be observed. Its tree must not be signalled.
+    Failed(String),
 }
 
-impl TreeOwner {
-    /// Spawns `command` as the leader of a tree this owner ends.
-    ///
-    /// On Windows the child starts suspended and is put in its job before it
-    /// runs, so it cannot start a process outside the job. A failure to create
-    /// the job or to take ownership returns an error and leaves nothing running,
-    /// so the caller never runs a process it cannot end.
-    pub(crate) fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
-        #[cfg(unix)]
+/// The platform calls behind one child's tree. Production uses the kernel that
+/// [`start`] returns. Tests inject faults through this seam, so the error paths
+/// run without touching any real process.
+pub(crate) trait Kernel: Send + Sync + 'static {
+    /// Waits for the leader to exit without reaping it.
+    fn wait_leader(&self, pid: u32) -> WaitOutcome;
+    /// Ends the tree's remaining members. Called only while the leader is
+    /// unreaped. A tree that is already gone counts as ended.
+    fn kill_group(&self, pid: u32) -> Result<(), String>;
+    /// Whether the tree still has members, observed only. Called after the
+    /// leader is reaped, so it must never be used to signal.
+    fn group_present(&self, pid: u32) -> Result<bool, String>;
+}
+
+/// Spawns `command` as the leader of a tree and returns the child with the
+/// kernel that acts on its tree.
+///
+/// On Windows the child starts suspended and is in its Job Object before it
+/// runs, so it cannot start a process outside the job. When assignment or
+/// resume fails, the leader is ended here and the error is returned, so the
+/// caller never runs a process it cannot end.
+pub(crate) fn start(command: &mut Command) -> io::Result<(Child, Arc<dyn Kernel>)> {
+    #[cfg(unix)]
+    {
         command.process_group(0);
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-            command.creation_flags(CREATE_SUSPENDED | windows::CREATE_NO_WINDOW);
-        }
-        #[cfg(windows)]
-        let job = windows::Job::new()?;
-
         let child = command.spawn()?;
-        let owner = Self {
-            #[cfg(unix)]
-            leader: child.id(),
-            #[cfg(windows)]
-            job,
-            #[cfg(windows)]
-            leader_handle: child.raw_handle().map(|handle| handle as usize),
-            unreaped: AtomicBool::new(true),
-        };
-        #[cfg(windows)]
-        // The child is still suspended if this fails, and when the assignment
-        // is what failed it is outside the job, which cannot reach it. So it
-        // is ended directly as well.
-        if let Err(e) = owner.take_ownership(&child) {
-            owner.signal();
-            if let Some(handle) = owner.leader_handle {
-                windows::terminate_process(handle);
-            }
-            return Err(e);
-        }
-        Ok((child, owner))
+        Ok((child, Arc::new(SystemKernel)))
     }
-
-    /// Puts the suspended leader in the job, then resumes it.
     #[cfg(windows)]
-    fn take_ownership(&self, child: &Child) -> io::Result<()> {
-        let handle = self
-            .leader_handle
-            .ok_or_else(|| io::Error::other("the child exited before it was owned"))?;
-        self.job
-            .assign(handle as windows_sys::Win32::Foundation::HANDLE)?;
-        let pid = child
-            .id()
-            .ok_or_else(|| io::Error::other("the child exited before it was owned"))?;
-        windows::resume_threads(pid)
+    windows::start(command)
+}
+
+/// The process calls of a Unix leader's group.
+#[cfg(unix)]
+pub(crate) struct SystemKernel;
+
+#[cfg(unix)]
+impl Kernel for SystemKernel {
+    fn wait_leader(&self, pid: u32) -> WaitOutcome {
+        // Safety: `siginfo_t` is plain data and `waitid` fills it in.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if status == 0 {
+            return WaitOutcome::Exited;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINTR) {
+            WaitOutcome::Interrupted
+        } else {
+            WaitOutcome::Failed(format!("waitid: {error}"))
+        }
     }
 
-    /// Ends every process in the tree. A no-op once the leader is reaped.
-    pub(crate) fn signal(&self) {
-        if !self.unreaped.load(Ordering::SeqCst) {
+    fn kill_group(&self, pid: u32) -> Result<(), String> {
+        // Safety: callers signal only a group whose leader is still unreaped
+        // (see `Group`), so the group id still belongs to this process.
+        if unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(format!("killpg: {error}"))
+        }
+    }
+
+    fn group_present(&self, pid: u32) -> Result<bool, String> {
+        // Safety: signal 0 delivers nothing; it only tests for members.
+        if unsafe { libc::killpg(pid as libc::pid_t, 0) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(format!("probing the process group: {error}"))
+        }
+    }
+}
+
+/// Stand-in on platforms without a tree kernel. It can never confirm emptiness.
+#[cfg(not(unix))]
+pub(crate) struct SystemKernel;
+
+#[cfg(not(unix))]
+impl Kernel for SystemKernel {
+    fn wait_leader(&self, _pid: u32) -> WaitOutcome {
+        WaitOutcome::Exited
+    }
+
+    fn kill_group(&self, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn group_present(&self, _pid: u32) -> Result<bool, String> {
+        Err("no process group is observable on this platform".into())
+    }
+}
+
+/// One child's tree as supervision knows it: the single authority over it.
+///
+/// A tree is signalled only while its leader is unreaped and while no earlier
+/// wait failed to observe the leader. After [`Group::reaped`] it is observed
+/// only, and the result of [`Group::confirm`] is the only termination evidence.
+/// Dropping an unreaped group ends the tree, so cancellation cannot leave it
+/// running.
+pub(crate) struct Group {
+    kernel: Arc<dyn Kernel>,
+    pid: Option<u32>,
+    trusted: bool,
+    reaped: bool,
+    /// The first reason the tree cannot be confirmed ended.
+    failure: Option<String>,
+}
+
+impl Group {
+    pub(crate) fn new(kernel: Arc<dyn Kernel>, pid: Option<u32>) -> Self {
+        let mut group = Self {
+            kernel,
+            pid,
+            trusted: true,
+            reaped: false,
+            failure: None,
+        };
+        if pid.is_none() {
+            group.distrust("the child's process id is unknown".into());
+        }
+        group
+    }
+
+    /// Ends the tree's remaining processes, if its ownership still holds.
+    /// Never after the reap.
+    pub(crate) fn signal(&mut self) {
+        let Some(pid) = self.pid else { return };
+        if !self.trusted || self.reaped {
             return;
         }
-        #[cfg(unix)]
-        if let Some(pid) = self.leader {
-            kill_process_group(pid);
+        if let Err(reason) = self.kernel.kill_group(pid) {
+            self.note_unconfirmed(reason);
         }
-        #[cfg(windows)]
-        self.job.terminate();
     }
 
-    /// Ends the tree, reaps the leader, then waits, bounded, until no member
-    /// remains. `Confirmed` is returned only on positive evidence: the group
-    /// (Unix) or job (Windows) is observed empty. A signal alone, or a reaped
-    /// leader alone, is `Unconfirmed`.
-    pub(crate) async fn terminate(&self, child: &mut Child) -> TreeEnd {
+    /// Records that the tree's ownership can no longer be verified, so it is
+    /// never signalled again.
+    pub(crate) fn distrust(&mut self, reason: String) {
+        self.trusted = false;
+        self.note_unconfirmed(reason);
+    }
+
+    /// Marks the leader reaped. From here on the tree is observed only.
+    pub(crate) fn reaped(&mut self) {
+        self.reaped = true;
+    }
+
+    /// Keeps the first reason the tree could not be confirmed ended.
+    fn note_unconfirmed(&mut self, reason: String) {
+        self.failure.get_or_insert(reason);
+    }
+
+    /// Confirms the tree empty after the leader has been reaped. Never signals.
+    pub(crate) async fn confirm(&self, bound: Duration) -> TreeEnd {
+        if let Some(reason) = &self.failure {
+            return TreeEnd::Unconfirmed(reason.clone());
+        }
+        let Some(pid) = self.pid else {
+            return TreeEnd::Unconfirmed("the child's process id is unknown".into());
+        };
+        confirm_group_empty(self.kernel.as_ref(), pid, bound).await
+    }
+
+    /// Ends the tree, reaps the leader, then confirms it empty.
+    #[cfg(test)]
+    pub(crate) async fn terminate(&mut self, child: &mut Child) -> TreeEnd {
         self.signal();
         if let Err(error) = child.kill().await {
             return TreeEnd::Unconfirmed(format!("the leader could not be reaped: {error}"));
         }
         self.reaped();
-        self.confirm_empty().await
-    }
-
-    /// Bounded wait until the tree holds no process. Only meaningful after
-    /// the leader is reaped on Unix, because the group id is then no longer
-    /// pinned by a zombie.
-    async fn confirm_empty(&self) -> TreeEnd {
-        let deadline = tokio::time::Instant::now() + CONFIRM_WAIT;
-        loop {
-            match self.remaining() {
-                Ok(0) => return TreeEnd::Confirmed,
-                Ok(count) if tokio::time::Instant::now() >= deadline => {
-                    return TreeEnd::Unconfirmed(format!("{count} process(es) remain in the tree"));
-                }
-                Err(reason) => return TreeEnd::Unconfirmed(reason),
-                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-    }
-
-    /// Members still alive: `Ok(0)` only on positive evidence that none is.
-    fn remaining(&self) -> Result<u32, String> {
-        #[cfg(unix)]
-        {
-            let Some(pid) = self.leader else {
-                return Err("the leader's process id is unknown".into());
-            };
-            // Safety: signal 0 only tests whether the group still has members.
-            if unsafe { libc::killpg(pid as libc::pid_t, 0) } == 0 {
-                return Ok(1);
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                Ok(0)
-            } else {
-                Err(format!("probing the process group: {error}"))
-            }
-        }
-        #[cfg(windows)]
-        {
-            self.job
-                .active_processes()
-                .map_err(|error| format!("querying the job: {error}"))
-        }
-    }
-
-    /// Waits for the leader to exit without reaping it, so the tree can still be
-    /// signalled afterwards. Returns at once if the leader was never adopted.
-    pub(crate) async fn wait_for_leader_exit(&self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.leader {
-            wait_for_exit_without_reaping(pid).await;
-        }
-        #[cfg(windows)]
-        if let Some(handle) = self.leader_handle {
-            windows::wait_for_exit(handle).await;
-        }
-    }
-
-    /// Recorded right after the leader's reap, after which its pid may be reissued.
-    pub(crate) fn reaped(&self) {
-        self.unreaped.store(false, Ordering::SeqCst);
+        self.confirm(CONFIRM_WAIT).await
     }
 }
 
-impl Drop for TreeOwner {
+impl Drop for Group {
     fn drop(&mut self) {
-        // On Windows, dropping the job closes its last handle, which ends any
-        // member still running.
+        // Cancellation while the leader is unreaped ends the tree. After the
+        // reap this does nothing.
         self.signal();
     }
 }
 
-/// Signal the whole group `pid` leads.
-///
-/// Best-effort by design: the only failure is a group that has already gone,
-/// which is the outcome being asked for.
-#[cfg(unix)]
-pub(crate) fn kill_process_group(pid: u32) {
-    // Safety: the caller passes the pid of a child it spawned as the leader of
-    // its own group (`process_group(0)`), while that child is still unreaped, so
-    // the group id equals the pid and still belongs to this process.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+/// Polls the tree `pid` until it is observed empty, or `bound` elapses. Only
+/// valid after the leader is reaped: no signal is sent, because the numeric id
+/// may already be reissued to an unrelated group. `Confirmed` needs an observed
+/// absence; any other outcome is `Unconfirmed` with its reason.
+pub(crate) async fn confirm_group_empty(kernel: &dyn Kernel, pid: u32, bound: Duration) -> TreeEnd {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        match kernel.group_present(pid) {
+            Ok(false) => return TreeEnd::Confirmed,
+            Ok(true) if tokio::time::Instant::now() >= deadline => {
+                return TreeEnd::Unconfirmed(
+                    "the process group still has members after its leader was reaped; \
+                     its id is not signalled again"
+                        .into(),
+                );
+            }
+            Ok(true) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(reason) => return TreeEnd::Unconfirmed(reason),
+        }
     }
 }
 
-/// Kill the process `pid` and every descendant it started, by walking the tree
-/// from `pid`. This only reaches descendants while `pid` still exists, so a
-/// [`TreeOwner`] is the way to own a tree whose leader may exit first. Used for
-/// processes that are not spawned through an owner. Best-effort, like
-/// [`kill_process_group`]: a tree that has already gone is the outcome asked
-/// for. The call blocks for the duration of `taskkill`.
-#[cfg(windows)]
-pub(crate) fn kill_process_tree(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(windows::CREATE_NO_WINDOW)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-/// Block until the leader has exited, without reaping it.
+/// Completes once the leader has exited, without reaping it. The caller then
+/// ends the tree before the reap lets the id go.
 ///
-/// An ordinary wait reaps as part of reporting the exit, and once that
-/// happens the pid -- which doubles as the process group id -- can be reissued
-/// to an unrelated process. `WNOWAIT` leaves the zombie in place instead, so
-/// whatever runs immediately after this call still owns that number. The real
-/// reap still has to happen; this only buys the caller a safe window to act
-/// before it does.
+/// The blocking wait is started here, once per child, and is not cancelled by
+/// the caller. Interrupted waits are retried inside that one blocking task.
 ///
-/// A blocking syscall, so this runs on a blocking-pool thread rather than tying
-/// up the async runtime for however long the child runs. Best-effort: the only
-/// failure this can see is the child having already gone (`ECHILD`), and the
-/// reap that follows reports that outcome on its own.
-#[cfg(unix)]
-pub(crate) async fn wait_for_exit_without_reaping(pid: u32) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        loop {
-            // Safety: `info` is a correctly sized out-parameter the kernel only
-            // ever writes into.
-            let ret =
-                unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
-            if ret == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                break;
-            }
+/// Resolves to `Err` when the leader's state cannot be observed. The tree must
+/// then not be signalled.
+pub(crate) async fn leader_exited(
+    kernel: Arc<dyn Kernel>,
+    pid: Option<u32>,
+    leader_waits: Arc<AtomicUsize>,
+) -> Result<(), String> {
+    let Some(pid) = pid else {
+        return Err("the child's process id is unknown".into());
+    };
+    leader_waits.fetch_add(1, Ordering::SeqCst);
+    let waited = tokio::task::spawn_blocking(move || loop {
+        match kernel.wait_leader(pid) {
+            WaitOutcome::Exited => return Ok(()),
+            WaitOutcome::Interrupted => continue,
+            WaitOutcome::Failed(reason) => return Err(reason),
         }
     })
     .await;
+    match waited {
+        Ok(result) => result,
+        Err(error) => Err(format!("the leader wait did not finish: {error}")),
+    }
 }
 
 #[cfg(windows)]
 mod windows {
+    use super::{Kernel, WaitOutcome};
     use std::io;
+    use std::os::windows::io::RawHandle;
+    use std::sync::Arc;
+    use tokio::process::{Child, Command};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        CloseHandle, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
@@ -286,31 +318,45 @@ mod windows {
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenThread, ResumeThread, TerminateProcess, WaitForSingleObject,
-        INFINITE, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
+        CREATE_SUSPENDED, INFINITE, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
 
     /// `taskkill` and spawned children must not open a console window.
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    /// An unnamed Job Object. Its members are ended when it is terminated, and
-    /// when its last handle closes: this value's `Drop`.
-    pub(super) struct Job(HANDLE);
+    /// An owned kernel handle, closed exactly once.
+    pub(super) struct Handle(HANDLE);
 
-    // Safety: a job handle names a kernel object, and the calls made on it are
-    // thread-safe.
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
+    // Safety: a kernel handle names an object that the calls made on it are
+    // thread-safe for. The handle is closed only by `Drop`.
+    unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // Safety: `self.0` is closed once, here.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// The tree's Job Object. Its members are ended when it is terminated, and
+    /// when its last handle closes, with `KILL_ON_JOB_CLOSE`.
+    struct Job(Handle);
 
     impl Job {
-        /// A job that ends its members when its last handle closes.
-        pub(super) fn new() -> io::Result<Self> {
+        fn new() -> io::Result<Self> {
             // Safety: null security attributes and name create an unnamed job.
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
             // Owned from here, so an error below closes it.
-            let job = Job(handle);
+            let job = Job(Handle(handle));
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             // Safety: `limits` is the structure the information class names, and
@@ -331,24 +377,24 @@ mod windows {
 
         /// Puts `process` in the job. Its children are then in the job too,
         /// including after `process` itself has exited.
-        pub(super) fn assign(&self, process: HANDLE) -> io::Result<()> {
+        fn assign(&self, process: HANDLE) -> io::Result<()> {
             // Safety: both handles are valid for the duration of the call.
-            if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+            if unsafe { AssignProcessToJobObject(self.0 .0, process) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         }
 
-        /// Processes currently in the job. Zero is positive evidence the job
-        /// is empty: `ActiveProcesses` counts members that have not yet exited.
-        pub(super) fn active_processes(&self) -> io::Result<u32> {
+        /// Processes currently in the job. Zero is positive evidence the job is
+        /// empty: `ActiveProcesses` counts members that have not yet exited.
+        fn active_processes(&self) -> io::Result<u32> {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
             let mut returned = 0u32;
             // Safety: `info` is the structure the information class names, and
             // its size is passed with it.
             let ok = unsafe {
                 QueryInformationJobObject(
-                    self.0,
+                    self.0 .0,
                     JobObjectBasicAccountingInformation,
                     (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                     std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -361,32 +407,113 @@ mod windows {
             Ok(info.ActiveProcesses)
         }
 
-        /// Ends every process in the job. Best-effort: an empty job is the
-        /// outcome asked for, and closing the handle still ends members.
-        pub(super) fn terminate(&self) {
-            // Safety: `self.0` is a job handle this value owns.
-            unsafe {
-                TerminateJobObject(self.0, 1);
+        /// Ends every process in the job.
+        fn terminate(&self) -> io::Result<()> {
+            // Safety: `self.0 .0` is a job handle this value owns.
+            if unsafe { TerminateJobObject(self.0 .0, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    /// The Windows tree kernel: the job, and a duplicate of the leader's process
+    /// handle so the leader can be waited on while the child is still owned.
+    pub(super) struct JobKernel {
+        job: Job,
+        leader: Handle,
+    }
+
+    impl Kernel for JobKernel {
+        fn wait_leader(&self, _pid: u32) -> WaitOutcome {
+            // Safety: `leader` is a process handle this kernel owns until it drops.
+            match unsafe { WaitForSingleObject(self.leader.0, INFINITE) } {
+                WAIT_OBJECT_0 => WaitOutcome::Exited,
+                _ => WaitOutcome::Failed(format!(
+                    "waiting for the leader: {}",
+                    io::Error::last_os_error()
+                )),
+            }
+        }
+
+        fn kill_group(&self, _pid: u32) -> Result<(), String> {
+            self.job
+                .terminate()
+                .map_err(|error| format!("terminating the job: {error}"))
+        }
+
+        fn group_present(&self, _pid: u32) -> Result<bool, String> {
+            self.job
+                .active_processes()
+                .map(|count| count > 0)
+                .map_err(|error| format!("querying the job: {error}"))
+        }
+    }
+
+    /// Starts `command` suspended, assigns it to a new job, and resumes it.
+    pub(super) fn start(command: &mut Command) -> io::Result<(Child, Arc<dyn Kernel>)> {
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let job = Job::new()?;
+        let child = command.spawn()?;
+        let Some(leader) = child.raw_handle() else {
+            return Err(io::Error::other("the child exited before it was owned"));
+        };
+        match take_ownership(&job, &child, leader) {
+            Ok(leader) => Ok((child, Arc::new(JobKernel { job, leader }))),
+            Err(error) => {
+                // The leader is either still suspended outside the job, or it
+                // was assigned and not resumed. Ending it directly covers both.
+                let _ = job.terminate();
+                // Safety: the child, and so its process handle, is still held.
+                unsafe {
+                    TerminateProcess(leader as HANDLE, 1);
+                }
+                Err(error)
             }
         }
     }
 
-    impl Drop for Job {
-        fn drop(&mut self) {
-            // Safety: `self.0` is closed once, here. With KILL_ON_JOB_CLOSE this
-            // ends any member still running.
-            unsafe {
-                CloseHandle(self.0);
-            }
+    /// Assigns the suspended leader to `job`, keeps a handle to it, and resumes it.
+    fn take_ownership(job: &Job, child: &Child, leader: RawHandle) -> io::Result<Handle> {
+        job.assign(leader as HANDLE)?;
+        let copy = duplicate(leader)?;
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("the child exited before it was owned"))?;
+        resume_threads(pid)?;
+        Ok(copy)
+    }
+
+    /// A second handle to the process behind `handle`, with the single right
+    /// needed to wait on it.
+    fn duplicate(handle: RawHandle) -> io::Result<Handle> {
+        let mut copy: HANDLE = std::ptr::null_mut();
+        // Safety: the current-process pseudo handle is always valid, and on
+        // success `copy` receives a handle the returned value owns.
+        let ok = unsafe {
+            let process = GetCurrentProcess();
+            DuplicateHandle(
+                process,
+                handle as HANDLE,
+                process,
+                &mut copy,
+                PROCESS_SYNCHRONIZE,
+                0,
+                0,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(Handle(copy))
     }
 
     /// Resumes every thread of the suspended process `pid`. A process created
     /// suspended has only its main thread, so this resumes that one thread.
-    pub(super) fn resume_threads(pid: u32) -> io::Result<()> {
+    fn resume_threads(pid: u32) -> io::Result<()> {
         // Safety: a snapshot of all threads; closed below on every path.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
+        if snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
         let result = resume_listed(snapshot, pid);
@@ -435,71 +562,21 @@ mod windows {
         }
         Ok(())
     }
-
-    /// Ends the process behind `handle` directly. Used when it is not in the
-    /// job, where ending the job cannot reach it.
-    pub(super) fn terminate_process(handle: usize) {
-        // Safety: the caller still holds the child this handle belongs to.
-        unsafe {
-            TerminateProcess(handle as HANDLE, 1);
-        }
-    }
-
-    /// A second handle to the process behind `handle`, which the caller can
-    /// wait on independently of the child. `None` if it cannot be made.
-    fn duplicate(handle: usize) -> Option<usize> {
-        let mut copy: HANDLE = std::ptr::null_mut();
-        // Safety: the current-process pseudo handle is always valid, and on
-        // success `copy` receives a handle this function's caller owns.
-        let ok = unsafe {
-            let process = GetCurrentProcess();
-            DuplicateHandle(
-                process,
-                handle as HANDLE,
-                process,
-                &mut copy,
-                PROCESS_SYNCHRONIZE,
-                0,
-                0,
-            )
-        };
-        (ok != 0).then_some(copy as usize)
-    }
-
-    /// Block until the process behind `handle` has exited, without reaping it.
-    /// The wait uses a duplicate when one can be made: reaping the child closes
-    /// its handle, and a wait still in flight would otherwise name a closed or
-    /// reissued handle value.
-    pub(super) async fn wait_for_exit(handle: usize) {
-        let copy = duplicate(handle);
-        let _ = tokio::task::spawn_blocking(move || {
-            let process = copy.unwrap_or(handle) as HANDLE;
-            // Safety: `process` is the child's handle, which the caller keeps
-            // open until it has reaped it, or the duplicate this closes once
-            // the wait returns. The caller ends the process if this would
-            // otherwise never return.
-            unsafe {
-                WaitForSingleObject(process, INFINITE);
-                if copy.is_some() {
-                    CloseHandle(process);
-                }
-            }
-        })
-        .await;
-    }
 }
 
-/// Runtime checks of [`TreeOwner`] on Windows. They run in the Windows test job
-/// (`.github/workflows/ci.yml`, `updater-transport`), which builds this crate's
-/// library test executable and runs the `process_tree` tests from it.
+/// Runtime checks of the Windows tree on Windows. They run in the Windows test
+/// job (`.github/workflows/ci.yml`, `updater-transport`), which builds this
+/// crate's library test executable and runs the `process_tree` tests from it.
 ///
 /// The fixture is that same executable, started with only `fixture_entry`
 /// selected and a mode in the environment. No shell or `PATH` program is
 /// involved, so every process tree here is deterministic.
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::TreeOwner;
+    use super::{leader_exited, start, Group};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -612,25 +689,27 @@ mod windows_tests {
 
     /// Runs the fixture the way `queue::coderabbit::run_review` does: its
     /// output is drained while the leader's exit is awaited, and the tree is
-    /// ended once the leader has exited. `stop` ends the run early through
-    /// the same path a timeout or cancellation takes.
-    /// Whether the run completed before `stop` ended it.
+    /// ended once the leader has exited. `stop` ends the run early through the
+    /// path a timeout or cancellation takes. Returns whether the run completed.
     async fn run_until(
         mut command: tokio::process::Command,
         stop: impl std::future::Future<Output = ()>,
     ) -> bool {
-        let (mut child, owner) = TreeOwner::spawn(&mut command).expect("spawn an owned tree");
+        let (mut child, kernel) = start(&mut command).expect("spawn an owned tree");
+        let pid = child.id();
+        let mut group = Group::new(kernel.clone(), pid);
         let mut out = child.stdout.take().expect("stdout");
         let mut err = child.stderr.take().expect("stderr");
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 
         let completed = {
+            let group = &mut group;
             let drain =
                 async { tokio::join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };
             let end_group = async {
-                owner.wait_for_leader_exit().await;
-                owner.signal();
+                let _ = leader_exited(kernel, pid, Arc::new(AtomicUsize::new(0))).await;
+                group.signal();
             };
             tokio::select! {
                 biased;
@@ -640,11 +719,11 @@ mod windows_tests {
         };
 
         if !completed {
-            let _ = owner.terminate(&mut child).await;
+            let _ = group.terminate(&mut child).await;
             return false;
         }
         child.wait().await.expect("the leader's exit status");
-        owner.reaped();
+        group.reaped();
         true
     }
 
@@ -788,247 +867,31 @@ mod windows_tests {
     }
 
     #[tokio::test]
-    async fn dropping_the_owner_ends_the_whole_tree() {
+    async fn dropping_the_group_ends_the_whole_tree() {
         let fixture = Fixture::new();
         let unrelated = Unrelated::start(&fixture);
         let mut command = fixture.command("sleep_with_descendant");
-        let (mut child, owner) = TreeOwner::spawn(&mut command).expect("spawn an owned tree");
+        let (mut child, kernel) = start(&mut command).expect("spawn an owned tree");
+        let group = Group::new(kernel, child.id());
         let (leader, descendant) = (
             fixture.recorded("leader").await,
             fixture.recorded("descendant").await,
         );
 
-        drop(owner);
+        drop(group);
         assert!(wait_until_stopped(&[leader, descendant]).await);
         assert!(
             is_running(unrelated.pid()),
             "an unrelated process was ended"
         );
-        // The leader was never reaped by the owner; reap it now.
+        // The leader was never reaped by the group; reap it now.
         let _ = child.kill().await;
     }
 }
 
-/// What one leader wait observed.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum WaitOutcome {
-    /// The leader has exited and is still unreaped.
-    Exited,
-    /// The wait was interrupted by a signal. Nothing is known, so it is retried.
-    Interrupted,
-    /// The leader's state cannot be observed. Its group must not be signalled.
-    Failed(String),
-}
-
-/// The kernel calls behind supervision. Production uses `SystemKernel`. Tests
-/// inject faults through this seam, so the error paths run without signalling
-/// any real process group.
-pub(crate) trait Kernel: Send + Sync + 'static {
-    /// One `waitid(P_PID, pid, WEXITED | WNOWAIT)`. Leaves the leader unreaped.
-    fn wait_leader(&self, pid: u32) -> WaitOutcome;
-    /// `killpg(pid, SIGKILL)`. A group that is already gone counts as ended.
-    fn kill_group(&self, pid: u32) -> Result<(), String>;
-    /// Whether the group `pid` still has members, observed only (signal 0).
-    /// Called after the leader is reaped, so it must never be used to signal.
-    fn group_present(&self, pid: u32) -> Result<bool, String>;
-}
-
-/// The operating system's process calls.
-pub(crate) struct SystemKernel;
-
-#[cfg(unix)]
-impl Kernel for SystemKernel {
-    fn wait_leader(&self, pid: u32) -> WaitOutcome {
-        // Safety: `siginfo_t` is plain data and `waitid` fills it in.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let status = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if status == 0 {
-            return WaitOutcome::Exited;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EINTR) {
-            WaitOutcome::Interrupted
-        } else {
-            WaitOutcome::Failed(format!("waitid: {error}"))
-        }
-    }
-
-    fn kill_group(&self, pid: u32) -> Result<(), String> {
-        // Safety: callers signal only a group whose leader is still unreaped
-        // (see `Group`), so the group id still belongs to this process.
-        if unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) } == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(format!("killpg: {error}"))
-        }
-    }
-
-    fn group_present(&self, pid: u32) -> Result<bool, String> {
-        // Safety: signal 0 delivers nothing; it only tests for members.
-        if unsafe { libc::killpg(pid as libc::pid_t, 0) } == 0 {
-            return Ok(true);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(false)
-        } else {
-            Err(format!("probing the process group: {error}"))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Kernel for SystemKernel {
-    fn wait_leader(&self, _pid: u32) -> WaitOutcome {
-        WaitOutcome::Exited
-    }
-
-    fn kill_group(&self, _pid: u32) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// No group is observable here, so emptiness cannot be confirmed. The
-    /// Windows owner replaces this kernel (see the Job Object step).
-    fn group_present(&self, _pid: u32) -> Result<bool, String> {
-        Err("no process group is observable on this platform".into())
-    }
-}
-
-/// One child's process group as the supervisor knows it. A group is signalled
-/// only while its id is known to belong to this process: before the leader
-/// has been reaped, and only if no earlier wait failed to observe the leader.
-///
-/// Signal delivery is not termination. After [`Group::confirm`] the group is
-/// observed, not signalled, and the result is the only termination evidence.
-pub(crate) struct Group {
-    kernel: Arc<dyn Kernel>,
-    pid: Option<u32>,
-    trusted: bool,
-    /// The first reason the group cannot be confirmed ended, set before the
-    /// reap. Once set, no confirmation is attempted.
-    failure: Option<String>,
-}
-
-impl Group {
-    pub(crate) fn new(kernel: Arc<dyn Kernel>, pid: Option<u32>) -> Self {
-        let mut group = Self {
-            kernel,
-            pid,
-            trusted: true,
-            failure: None,
-        };
-        if pid.is_none() {
-            group.distrust("the child's process id is unknown".into());
-        }
-        group
-    }
-
-    /// Ends the group's remaining processes, if its ownership still holds.
-    pub(crate) fn signal(&mut self) {
-        let Some(pid) = self.pid else { return };
-        if !self.trusted {
-            return;
-        }
-        if let Err(reason) = self.kernel.kill_group(pid) {
-            self.note_unconfirmed(reason);
-        }
-    }
-
-    /// Records that the group's ownership can no longer be verified, so it
-    /// is never signalled again.
-    pub(crate) fn distrust(&mut self, reason: String) {
-        self.trusted = false;
-        self.note_unconfirmed(reason);
-    }
-
-    /// Keeps the first reason the group could not be confirmed ended.
-    fn note_unconfirmed(&mut self, reason: String) {
-        self.failure.get_or_insert(reason);
-    }
-
-    /// Confirms the group empty after the leader has been reaped. Never signals.
-    pub(crate) async fn confirm(&self, bound: Duration) -> TreeEnd {
-        if let Some(reason) = &self.failure {
-            return TreeEnd::Unconfirmed(reason.clone());
-        }
-        let Some(pid) = self.pid else {
-            return TreeEnd::Unconfirmed("the child's process id is unknown".into());
-        };
-        confirm_group_empty(self.kernel.as_ref(), pid, bound).await
-    }
-}
-
-/// Polls the group `pid` until it is observed empty, or `bound` elapses. Only
-/// valid after the leader is reaped: no signal is sent, because the numeric id
-/// may already be reissued to an unrelated group. `Confirmed` needs an observed
-/// absence; any other outcome is `Unconfirmed` with its reason.
-pub(crate) async fn confirm_group_empty(kernel: &dyn Kernel, pid: u32, bound: Duration) -> TreeEnd {
-    let deadline = tokio::time::Instant::now() + bound;
-    loop {
-        match kernel.group_present(pid) {
-            Ok(false) => return TreeEnd::Confirmed,
-            Ok(true) if tokio::time::Instant::now() >= deadline => {
-                return TreeEnd::Unconfirmed(
-                    "the process group still has members after its leader was reaped; \
-                     its id is not signalled again"
-                        .into(),
-                );
-            }
-            Ok(true) => tokio::time::sleep(Duration::from_millis(50)).await,
-            Err(reason) => return TreeEnd::Unconfirmed(reason),
-        }
-    }
-}
-
-/// Completes once the leader has exited, without reaping it. The caller then
-/// ends the leader's process group before the reap lets the id go.
-///
-/// On Unix the leader is waited for without reaping, so its process group id
-/// still belongs to this process. The blocking wait is started here, once per
-/// child, and is not cancelled by the caller. Interrupted waits are retried
-/// inside that one blocking task.
-///
-/// Resolves to `Err` when the leader's state cannot be observed. The group
-/// must then not be signalled, because its id may no longer belong to this
-/// process.
-pub(crate) async fn leader_exited(
-    kernel: Arc<dyn Kernel>,
-    pid: Option<u32>,
-    leader_waits: Arc<AtomicUsize>,
-) -> Result<(), String> {
-    let Some(pid) = pid else {
-        return Err("the child's process id is unknown".into());
-    };
-    leader_waits.fetch_add(1, Ordering::SeqCst);
-    let waited = tokio::task::spawn_blocking(move || loop {
-        match kernel.wait_leader(pid) {
-            WaitOutcome::Exited => return Ok(()),
-            WaitOutcome::Interrupted => continue,
-            WaitOutcome::Failed(reason) => return Err(reason),
-        }
-    })
-    .await;
-    match waited {
-        Ok(result) => result,
-        Err(error) => Err(format!("the leader wait did not finish: {error}")),
-    }
-}
-
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod unix_tests {
-    use super::{TreeEnd, TreeOwner};
+    use super::{start, Group, TreeEnd};
     use std::time::Duration;
 
     #[tokio::test]
@@ -1040,10 +903,11 @@ mod unix_tests {
         command.stdin(std::process::Stdio::null());
         command.stdout(std::process::Stdio::null());
         command.stderr(std::process::Stdio::null());
-        let (mut child, owner) = TreeOwner::spawn(&mut command).expect("spawn an owned tree");
+        let (mut child, kernel) = start(&mut command).expect("spawn an owned tree");
+        let mut group = Group::new(kernel, child.id());
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        let end = owner.terminate(&mut child).await;
+        let end = group.terminate(&mut child).await;
 
         assert_eq!(end, TreeEnd::Confirmed);
     }

@@ -15,7 +15,7 @@ use super::connection::AcpError;
 use super::frame::excerpt;
 use crate::agents::provider_lease::ProviderLease;
 pub(super) use crate::process_tree::TreeEnd;
-use crate::process_tree::{leader_exited, Group, Kernel, SystemKernel, CONFIRM_WAIT};
+use crate::process_tree::{leader_exited, start as start_tree, Group, Kernel, CONFIRM_WAIT};
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::AtomicUsize;
@@ -71,6 +71,7 @@ pub(super) struct Owned {
     pub exit: watch::Receiver<ExitReport>,
     /// Leader waits this child has started. Test evidence of the waiter bound.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub leader_waits: Arc<AtomicUsize>,
 }
 
@@ -90,15 +91,17 @@ pub(super) fn spawn(
     lease: Option<ProviderLease>,
     held: Box<dyn Send>,
 ) -> Result<Owned, AcpError> {
-    spawn_with(spec, lease, held, Arc::new(SystemKernel))
+    spawn_with(spec, lease, held, start_tree)
 }
 
-/// `spawn`, with the kernel calls supplied by the caller.
+/// Starts the child with `launch`, which returns it with the kernel that owns
+/// its tree. Production passes `process_tree::start`; tests pass one that
+/// substitutes a scripted kernel.
 pub(super) fn spawn_with(
     spec: &SpawnSpec,
     lease: Option<ProviderLease>,
     held: Box<dyn Send>,
-    kernel: Arc<dyn Kernel>,
+    launch: impl FnOnce(&mut Command) -> std::io::Result<(Child, Arc<dyn Kernel>)>,
 ) -> Result<Owned, AcpError> {
     if !spec.cwd.is_absolute() {
         return Err(AcpError::InvalidWorkingDirectory(
@@ -118,8 +121,6 @@ pub(super) fn spawn_with(
         // If every owner is dropped without a clean shutdown, the child dies
         // with its handle instead of outliving SlashIt.
         .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
     if let Some(lease) = &lease {
         lease.inherit_into(&mut command);
         // Before the spawn: a crash between the spawn and the group record
@@ -128,8 +129,8 @@ pub(super) fn spawn_with(
             .mark_spawning()
             .map_err(|error| AcpError::NotSpawned(excerpt(&format!("lease mark: {error}"))))?;
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    let (mut child, kernel) = match launch(&mut command) {
+        Ok(started) => started,
         Err(error) => {
             // No child exists, so the mark no longer describes a provider.
             if let Some(lease) = &lease {
@@ -147,7 +148,7 @@ pub(super) fn spawn_with(
         if let Err(message) = recorded {
             // The group is ended here, while the lock is still held, so no
             // provider runs that a later attempt could not account for.
-            end_unsupervised(child, pid, held);
+            end_unsupervised(child, pid, held, kernel);
             return Err(AcpError::Spawn(excerpt(&format!(
                 "the provider's lease could not be recorded, so it was ended: {message}"
             ))));
@@ -157,7 +158,7 @@ pub(super) fn spawn_with(
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
-        end_unsupervised(child, pid, held);
+        end_unsupervised(child, pid, held, kernel);
         return Err(AcpError::Spawn("the provider's pipes were not captured".into()));
     };
 
@@ -187,10 +188,15 @@ pub(super) fn spawn_with(
 
 /// Ends a child that no supervisor owns, and drops `held` only once the child
 /// has been reaped. Used when a start fails after the spawn.
-fn end_unsupervised(mut child: Child, pid: Option<u32>, held: Box<dyn Send>) {
-    // The child is still unreaped here, so its group id is ours to signal.
+fn end_unsupervised(
+    mut child: Child,
+    pid: Option<u32>,
+    held: Box<dyn Send>,
+    kernel: Arc<dyn Kernel>,
+) {
+    // The child is still unreaped here, so its tree is ours to end.
     if let Some(pid) = pid {
-        let _ = SystemKernel.kill_group(pid);
+        let _ = kernel.kill_group(pid);
     }
     let _ = child.start_kill();
     tokio::spawn(async move {
@@ -230,7 +236,11 @@ async fn supervise(
             }
             status = child.wait(), if leader_done => {
                 let report = match status {
-                    Ok(status) => Ok(Exit { status, group: group.confirm(CONFIRM_WAIT).await }),
+                    Ok(status) => {
+                        // Reaped: the tree is observed from here on, never signalled.
+                        group.reaped();
+                        Ok(Exit { status, group: group.confirm(CONFIRM_WAIT).await })
+                    }
                     Err(error) => Err(excerpt(&error.to_string())),
                 };
                 let _ = exit.send(Some(report));
@@ -438,8 +448,13 @@ mod tests {
     }
 
     /// Spawns a child under `kernel` and returns its reaped report.
-    async fn reaped(kernel: Arc<Scripted>, spec: &SpawnSpec) -> Exit {
-        let owned = spawn_with(spec, None, Box::new(()), kernel).expect("spawn");
+    async fn reaped(scripted: Arc<Scripted>, spec: &SpawnSpec) -> Exit {
+        let kernel: Arc<dyn Kernel> = scripted;
+        let owned = spawn_with(spec, None, Box::new(()), |command| {
+            let (child, _) = start_tree(command)?;
+            Ok((child, kernel))
+        })
+        .expect("spawn");
         let mut exit = owned.exit.clone();
         let report = tokio::time::timeout(LONG, exit.wait_for(Option::is_some))
             .await
