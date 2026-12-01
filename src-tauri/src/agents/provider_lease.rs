@@ -252,6 +252,16 @@ mod imp {
             }
         }
 
+        /// Replaces a record that does not name this launch's group. The group it
+        /// names is not the one SlashIt ended, so it must not prove absence. The
+        /// text matches no pid and no v2 record, so every judgement protects the
+        /// Task until a person inspects it. shortcut: a permanent hold, not a
+        /// recovery; the mismatch is not reachable through the child's own
+        /// `getpgid`, so upgrade to a recorded-group settlement when one exists.
+        pub fn mark_unverified(&self) -> io::Result<()> {
+            write_record(&self.file, "unverified\n")
+        }
+
         /// Writes the legacy pid record. Test-only: the launch path does not write
         /// records after the child, so a second writer can never disagree with the
         /// child's own record.
@@ -533,6 +543,10 @@ mod imp {
         pub fn inherit_into(&self, _command: &mut tokio::process::Command) {}
 
         pub fn verify_child(&self, _pid: u32) -> Result<(), String> {
+            Ok(())
+        }
+
+        pub fn mark_unverified(&self) -> io::Result<()> {
             Ok(())
         }
 
@@ -1428,6 +1442,40 @@ mod v2_judgement_tests {
         damaged[30] ^= 0x01;
         std::fs::write(&path, damaged).unwrap();
         assert!(prove_absent(&path).is_err(), "a record that does not decode is never absence");
+    }
+
+    /// A child record that names another pid, another attempt, or no group is a
+    /// failed verification. Once the launch marks that record unverified, no
+    /// judgement may prove absence from it, even when the group it named is gone.
+    #[test]
+    fn a_child_record_for_another_group_fails_and_is_never_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut lease = acquire(&path).unwrap().unwrap();
+        lease.bind_attempt(attempt());
+        let other_attempt = Attempt { id: 9, nonce: 1 };
+        std::fs::write(&path, record::encode(&Record::Group { attempt: attempt(), pid: 4242 })).unwrap();
+        assert!(lease.verify_child(4242).is_ok(), "the child's own group verifies");
+        assert!(lease.verify_child(4243).is_err(), "a pid other than the one spawn returned fails");
+        std::fs::write(&path, record::encode(&Record::Group { attempt: other_attempt, pid: 4242 })).unwrap();
+        assert!(lease.verify_child(4242).is_err(), "another attempt's group fails");
+        std::fs::write(&path, record::encode(&Record::Intent(attempt()))).unwrap();
+        assert!(lease.verify_child(4242).is_err(), "an intent is not the child's group");
+
+        // The named group is a finished one, so the record would prove absence if
+        // it were left as it is. Checked through the record, which needs no lock.
+        let mut finished = std::process::Command::new("true").process_group(0).spawn().unwrap();
+        let gone = finished.id();
+        finished.wait().unwrap();
+        std::fs::write(&path, record::encode(&Record::Group { attempt: attempt(), pid: gone })).unwrap();
+        assert!(!record_forbids_start(&path), "precondition: the named group is gone");
+        lease.mark_unverified().unwrap();
+        drop(lease);
+        assert!(
+            prove_absent_once_settled(&path).is_err(),
+            "an unverified record never proves absence"
+        );
+        assert!(record_forbids_start(&path), "and it forbids a start");
     }
 
     #[test]

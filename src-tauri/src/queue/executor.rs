@@ -30999,7 +30999,7 @@ VERDICT: APPROVED"
         /// evidence are each checked separately.
         #[cfg(unix)]
         #[tokio::test]
-        async fn a_stop_after_a_failed_lease_record_ends_the_group_and_keeps_its_record() {
+        async fn a_stop_after_a_failed_lease_record_ends_the_group_and_leaves_the_task_unproven() {
             let recording = Arc::new(RecordingEventSink::new());
             let (executor, temps) = test_executor_with_events(recording.clone());
             let scratch = tempfile::tempdir().unwrap();
@@ -31043,16 +31043,15 @@ VERDICT: APPROVED"
                 .expect("the stop ends the run");
             assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
 
-            // The injected failure is the parent's read of the child's record, so
-            // the record itself is intact: the child's group record survives the
-            // stop. Its group is empty now, so the record proves absence.
+            // The injected failure is a failed verification of the child's record.
+            // The launch then marks the record unverified, so the Task is not proven
+            // absent even though its group is empty. The Task needs a person.
             let lease_path = executor.provider_lease_path(task_id);
-            assert!(
-                crate::agents::provider_lease::recorded_group(&lease_path).is_some(),
-                "the child's group record survives the stop"
-            );
             let verdict = crate::agents::provider_lease::prove_absent(&lease_path);
-            assert!(verdict.is_ok(), "an ended, empty recorded group proves absence: {verdict:?}");
+            assert!(
+                matches!(&verdict, Err(reason) if reason.contains("may have started")),
+                "a failed verification is never absence: {verdict:?}"
+            );
 
             let states = announced_states(&recording, task_id);
             assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");

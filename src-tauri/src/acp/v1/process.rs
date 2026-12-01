@@ -242,6 +242,10 @@ pub(crate) fn launch_supervised(
             None => Err("the provider exited before its process could be recorded".into()),
         };
         if let Err(message) = recorded {
+            // The record does not name this launch's group, so once that group
+            // ends it must not prove absence. A failed write leaves the record
+            // as it was; the child is still ended below.
+            let _ = lease.mark_unverified();
             // Ended by the supervisor. The lease stays held by the child until
             // it is reaped, because the child inherited it.
             authority.request_kill();
