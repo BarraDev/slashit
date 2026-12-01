@@ -172,6 +172,9 @@ pub fn run() {
     let shutdown_tx = Arc::new(shutdown_tx);
     let shutdown_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shutdown_attempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Set once the shutdown signal is sent. From then on the executor is settled
+    // and the IPC server is ending, so a quit only re-checks auxiliary trees.
+    let teardown_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The exclusive endpoint claim, parked here after the drain and dropped
     // only at `RunEvent::Exit`, so no in-flight command can still be writing
@@ -373,27 +376,22 @@ pub fn run() {
                     // their process groups outlive this process, and the same
                     // fail-closed rule as the executor drain applies (no timeout
                     // into a release). Each attempt is bounded by CONFIRM_WAIT.
-                    // Trees are checked before the shutdown signal, so one that
-                    // appears during teardown is rare. It gets three bounded rounds.
-                    // Then this instance keeps its ownership and does not exit:
-                    // exiting would release a tree it has not confirmed ended.
-                    let mut rounds = 0u32;
-                    loop {
-                        let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
-                        if unended == 0 {
-                            break;
-                        }
-                        rounds += 1;
-                        if rounds == 3 {
-                            eprintln!(
-                                "SlashIt: {unended} auxiliary process tree(s) remain unconfirmed after three \
-                                 bounded attempts; this instance keeps their ownership and will not exit. \
-                                 End it manually if the trees are gone."
-                            );
-                            std::future::pending::<()>().await;
-                        }
-                    }
+                    // A tree that appears during teardown is rare, because the trees were
+                    // checked before the shutdown signal. If one remains, this instance
+                    // keeps its ownership and stays open. Each later quit runs one
+                    // bounded check, and the process exits only when none remains.
                     *ownership_slot.lock().unwrap() = Some(ownership);
+                    let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
+                    if unended != 0 {
+                        eprintln!(
+                            "SlashIt: {unended} auxiliary process tree(s) remain unconfirmed; this instance keeps \
+                             its ownership and stays open. Quit again to check once more."
+                        );
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.show();
+                        }
+                        return;
+                    }
                     shutdown_complete.store(true, std::sync::atomic::Ordering::Release);
                     // An update restart waits for the same drain as a quit.
                     if result.is_ok()
@@ -683,6 +681,21 @@ pub fn run() {
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
                 if !shutdown_complete.load(std::sync::atomic::Ordering::Acquire) {
                     api.prevent_exit();
+                    // After the shutdown signal, the only pending work is a tree that
+                    // stayed unconfirmed. A quit checks it once, with no retry loop.
+                    if teardown_started.load(std::sync::atomic::Ordering::SeqCst) {
+                        let shutdown_complete = shutdown_complete.clone();
+                        let app = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
+                            if unended == 0 {
+                                shutdown_complete.store(true, std::sync::atomic::Ordering::Release);
+                                app.exit(0);
+                            } else {
+                                eprintln!("SlashIt: {unended} auxiliary process tree(s) are still unconfirmed; the instance stays open");
+                            }
+                        });
+                    } else
                     // One attempt at a time. The shutdown signal is sent only after
                     // the owners settle, so a refused attempt leaves the IPC server,
                     // the poller and the window running; a later quit retries.
@@ -690,6 +703,7 @@ pub fn run() {
                         let executor = app_handle.state::<AppState>().executor.get().cloned();
                         let shutdown_tx = shutdown_tx.clone();
                         let shutdown_attempt = shutdown_attempt.clone();
+                        let teardown_started = teardown_started.clone();
                         tauri::async_runtime::spawn(async move {
                             // One deadline covers the executor settlement and the
                             // auxiliary trees, which are retained outside the executor.
@@ -719,6 +733,7 @@ pub fn run() {
                             }
                             match settled {
                                 Ok(()) => {
+                                    teardown_started.store(true, std::sync::atomic::Ordering::SeqCst);
                                     let _ = shutdown_tx.send(true);
                                 }
                                 Err(error) => {

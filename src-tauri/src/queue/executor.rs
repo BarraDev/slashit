@@ -32675,6 +32675,28 @@ VERDICT: APPROVED"
                 .expect("a repeated preparation settles again");
         }
 
+        /// A refused attempt reopens admission, and a later attempt succeeds once
+        /// the slow owner has stopped. Repeated attempts never double-release it.
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_shutdown_succeeds_once_the_slow_owner_stops() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let gated = executor.register_gated_running_execution_for_test(task_id).await;
+            let budget = || tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+
+            executor.prepare_shutdown(budget()).await.expect_err("the owner has not stopped");
+            assert!(gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "the owner was told to stop");
+            assert!(executor.is_accepting_work(), "the refused attempt reopened admission");
+            assert_eq!(executor.running_task_count().await, 1, "the owner stays registered");
+
+            gated.release.send(true).expect("release");
+            executor.prepare_shutdown(budget()).await.expect("the owner stopped, so the attempt settles");
+            assert!(gated.finished.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(executor.running_task_count().await, 0);
+            assert!(executor.is_shutdown_pending(), "a settled attempt holds admission for the teardown");
+            executor.quiesce_for_shutdown().await.expect("a repeated drain finds nothing left to stop");
+        }
+
         /// A held shutdown refuses new starts but admits a Stop, which ends
         /// owners and starts nothing. A committed fence refuses both.
         #[tokio::test(start_paused = true)]
