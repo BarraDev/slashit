@@ -15,14 +15,14 @@ use super::connection::AcpError;
 use super::frame::excerpt;
 use crate::agents::provider_lease::ProviderLease;
 pub(super) use crate::process_tree::{Control, Exit, ExitReport, ProcessAuthority, TreeEnd};
-use crate::process_tree::{leader_exited, start as start_tree, Group, Kernel, StartError, CONFIRM_WAIT};
+use crate::process_tree::{leader_exited, reap, reaped, start as start_tree, Group, Kernel, Leader, StartError, CONFIRM_WAIT};
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
 /// How many stderr lines are kept for error reports.
@@ -94,7 +94,7 @@ pub(super) fn spawn_with(
     spec: &SpawnSpec,
     lease: Option<ProviderLease>,
     held: Box<dyn Send>,
-    launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
+    launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Result<Owned, AcpError> {
     if !spec.cwd.is_absolute() {
@@ -165,7 +165,7 @@ pub(crate) fn launch_supervised(
     command: &mut Command,
     lease: Option<&ProviderLease>,
     held: Box<dyn Send>,
-    launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
+    launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Result<Launched, LaunchFailure> {
     // The supervisor is a task on the current runtime. Checked before anything
@@ -491,7 +491,7 @@ async fn end_run(authority: &ProcessAuthority, failure: BoundedError) -> Bounded
 /// gone, and reports the status once it has been reaped. `held` is dropped only
 /// once the tree is confirmed ended.
 async fn supervise(
-    mut child: Child,
+    mut child: Leader,
     pid: Option<u32>,
     mut control: mpsc::UnboundedReceiver<Control>,
     exit: watch::Sender<ExitReport>,
@@ -507,6 +507,9 @@ async fn supervise(
     let mut leader = Box::pin(leader_exited(kernel, pid, leader_waits));
     let mut leader_done = false;
     let mut control_open = true;
+    // Started once the leader's exit is observed. It lives in this task, so a
+    // cancelled poll of the select below does not lose the reap.
+    let mut reaper: Option<tokio::task::JoinHandle<std::io::Result<ExitStatus>>> = None;
     loop {
         tokio::select! {
             outcome = &mut leader, if !leader_done => {
@@ -515,8 +518,11 @@ async fn supervise(
                     Ok(()) => group.signal(),
                     Err(reason) => group.distrust(reason),
                 }
+                // The reap follows the signal, so the group is ended before the
+                // leader's id can be released.
+                reaper = child.take_child().map(reap);
             }
-            status = child.wait(), if leader_done => {
+            status = reaped_leader(&mut reaper), if leader_done => {
                 let status = match status {
                     Ok(status) => status,
                     Err(error) => {
@@ -544,15 +550,26 @@ async fn supervise(
             command = control.recv(), if control_open => match command {
                 Some(Control::Kill) => {
                     group.signal();
-                    let _ = child.start_kill();
+                    child.start_kill();
                 }
                 None => {
                     control_open = false;
                     group.signal();
-                    let _ = child.start_kill();
+                    child.start_kill();
                 }
             },
         }
+    }
+}
+
+/// Polls the reap started once the leader exited. Without a reap yet, it waits
+/// forever, and the select arm guard keeps it from being chosen.
+async fn reaped_leader(
+    reaper: &mut Option<tokio::task::JoinHandle<std::io::Result<ExitStatus>>>,
+) -> std::io::Result<ExitStatus> {
+    match reaper.as_mut() {
+        Some(handle) => reaped(handle).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -700,7 +717,7 @@ mod tests {
         spec: &SpawnSpec,
         lease: Option<ProviderLease>,
         held: Box<dyn Send>,
-        launch: impl FnOnce(&mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError>,
+        launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
     ) -> Result<Owned, AcpError> {
         spawn_with(spec, lease, held, launch, |_| {})
     }
@@ -1052,7 +1069,7 @@ mod tests {
     fn created_failure(
         command: &mut Command,
         pid: &AtomicU32,
-    ) -> Result<(Child, Arc<dyn Kernel>), StartError> {
+    ) -> Result<(Leader, Arc<dyn Kernel>), StartError> {
         let (child, kernel) = start_tree(command)?;
         pid.store(child.id().unwrap_or(0), SeqCst);
         Err(StartError::Created {
@@ -1141,9 +1158,85 @@ mod tests {
         );
     }
 
+    /// A failure after the operating system created the provider keeps the spawn
+    /// mark and ends the provider. The failure is injected only after the provider
+    /// has written its pid, so the provider really ran before it was ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failure_after_creation_keeps_the_mark_and_ends_the_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lease_path = dir.path().join("lease");
+        let marker = dir.path().join("pid");
+        let lease = crate::agents::provider_lease::acquire(&lease_path)
+            .expect("acquire")
+            .expect("unix lease");
+        let (released, mut releases) = mpsc::unbounded_channel();
+        let held = Release {
+            pid: Arc::new(AtomicU32::new(0)),
+            released,
+        };
+        let script = format!("echo $$ > '{}'; exec sleep 30", marker.display());
+        crate::process_tree::ATTACH_FAULT.with(|fault| *fault.borrow_mut() = Some(marker.clone()));
+
+        let result = spawn_unregistered(&spec("sh", &["-c", &script]), Some(lease), Box::new(held), start_tree);
+
+        assert!(
+            crate::agents::provider_lease::record_forbids_start(&lease_path),
+            "the spawn mark was cleared although a provider was created"
+        );
+        assert!(matches!(result, Err(AcpError::Spawn(_))), "a created provider is a failed start");
+        tokio::time::timeout(LONG, releases.recv())
+            .await
+            .expect("the owner never ended the provider")
+            .expect("the held resource was dropped without a release");
+        let pid: libc::pid_t = std::fs::read_to_string(&marker)
+            .expect("the provider started and wrote its pid")
+            .trim()
+            .parse()
+            .expect("a numeric pid");
+        // Safety: signal 0 only asks whether the pid exists; it sends nothing.
+        let probe = unsafe { libc::kill(pid, 0) };
+        assert_eq!(
+            (probe, std::io::Error::last_os_error().raw_os_error()),
+            (-1, Some(libc::ESRCH)),
+            "the provider was reaped, so the pid no longer exists"
+        );
+    }
+
+    /// A program that cannot execute is the ordinary start failure: nothing ran,
+    /// so the mark is cleared and held resources are released at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_cannot_execute_clears_the_mark_and_releases_held_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lease_path = dir.path().join("lease");
+        let lease = crate::agents::provider_lease::acquire(&lease_path)
+            .expect("acquire")
+            .expect("unix lease");
+        let (released, mut releases) = mpsc::unbounded_channel();
+        let held = Release {
+            pid: Arc::new(AtomicU32::new(0)),
+            released,
+        };
+
+        let result = spawn_unregistered(
+            &spec("/nonexistent/slashit-no-such-program", &[]),
+            Some(lease),
+            Box::new(held),
+            start_tree,
+        );
+
+        assert!(matches!(result, Err(AcpError::NotSpawned(_))));
+        assert!(releases.try_recv().is_ok(), "the held resource was kept after a failed start");
+        assert!(
+            !crate::agents::provider_lease::record_forbids_start(&lease_path),
+            "the spawn mark was kept although no program ran"
+        );
+    }
+
     /// Starts `sleep 30` with piped stdio and reaps it outside the owner, so
     /// every wait the owner makes on it fails.
-    fn externally_reaped_child() -> Child {
+    fn externally_reaped_child() -> Leader {
         let mut command = Command::new("sh");
         command
             .args(["-c", "sleep 30"])

@@ -33128,7 +33128,8 @@ VERDICT: APPROVED"
             assert!(executor.unconfirmed_review_admissions.is_poisoned());
 
             // The hold is retried on the due pass, through the poisoned guard.
-            executor.poll_once_for_test().await;
+            // Same pass as `poll_once_for_test`, which is Unix-only.
+            executor.check_and_execute().await;
 
             let memory = executor.tasks.read().await[&id].clone();
             assert!(

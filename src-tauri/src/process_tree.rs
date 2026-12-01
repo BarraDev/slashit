@@ -18,11 +18,11 @@
 //!   running.
 
 use std::io;
-use std::process::ExitStatus;
+use std::process::{Child as StdChild, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::{Child, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
 /// Bound for [`Group::confirm`] after the reap. Not synchronization: it only
@@ -89,37 +89,167 @@ pub(crate) trait LeaderWait: Send {
 /// Spawns `command` as the leader of a tree and returns the child with the
 /// kernel that acts on its tree.
 ///
+/// Spawns `command` as the leader of a tree and returns the leader with the
+/// kernel that acts on its tree.
+///
+/// The operating system creation is done by the standard library, not by the
+/// tokio wrapper. Its `Err` proves that no process was executed, because the
+/// standard library reaps a child whose exec failed. Its `Ok` gives the leader
+/// before any later step can fail, so a failure after creation is ended through
+/// the leader instead of losing it.
+///
 /// On Windows the child starts suspended and is in its Job Object before it
 /// runs, so it cannot start a process outside the job. When assignment or
 /// resume fails, the leader is ended here and the error is returned, so the
 /// caller never runs a process it cannot end.
 // The Err variant owns a live child by design, so the owner is never lost on a failed start.
 #[allow(clippy::result_large_err)]
-pub(crate) fn start(command: &mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError> {
+pub(crate) fn start(command: &mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError> {
     #[cfg(unix)]
     {
         command.process_group(0);
-        let child = command.spawn().map_err(StartError::NotCreated)?;
-        Ok((child, Arc::new(SystemKernel)))
+        let child = command.as_std_mut().spawn().map_err(StartError::NotCreated)?;
+        let mut leader = Leader::new(child);
+        let kernel: Arc<dyn Kernel> = Arc::new(SystemKernel);
+        match leader.attach_pipes() {
+            Ok(()) => Ok((leader, kernel)),
+            Err(error) => Err(StartError::Created {
+                error,
+                child: leader,
+                kernel,
+            }),
+        }
     }
     #[cfg(windows)]
     windows::start(command)
 }
 
+/// The leader of one tree, owned from the moment the operating system created
+/// it. Dropping an unreaped leader ends it.
+///
+/// `start_kill` acts only while the leader is unreaped, because its id can be
+/// reused after the reap. The supervisor takes the child with [`Leader::take_child`]
+/// to reap it.
+pub(crate) struct Leader {
+    pid: u32,
+    child: Option<StdChild>,
+    pub(crate) stdin: Option<ChildStdin>,
+    pub(crate) stdout: Option<ChildStdout>,
+    pub(crate) stderr: Option<ChildStderr>,
+}
+
+impl Leader {
+    pub(crate) fn new(child: StdChild) -> Self {
+        Self {
+            pid: child.id(),
+            child: Some(child),
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    /// The leader's process id, known from creation on.
+    pub(crate) fn id(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
+    /// Converts the leader's pipes for the runtime. A failure leaves the leader
+    /// owned; the caller ends the tree through it.
+    pub(crate) fn attach_pipes(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(gate) = ATTACH_FAULT.with(|fault| fault.borrow_mut().take()) {
+            // The provider must have started before the failure is injected.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !gate.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(gate.exists(), "the provider never reached its start marker");
+            return Err(io::Error::other("injected pipe attachment failure after creation"));
+        }
+        let Some(child) = self.child.as_mut() else {
+            return Err(io::Error::other("the leader was already taken for its reap"));
+        };
+        if let Some(stdin) = child.stdin.take() {
+            self.stdin = Some(ChildStdin::from_std(stdin)?);
+        }
+        if let Some(stdout) = child.stdout.take() {
+            self.stdout = Some(ChildStdout::from_std(stdout)?);
+        }
+        if let Some(stderr) = child.stderr.take() {
+            self.stderr = Some(ChildStderr::from_std(stderr)?);
+        }
+        Ok(())
+    }
+
+    /// Ends the leader while it is unreaped. Once taken for its reap it is a
+    /// no-op: the supervisor then observes the tree instead of signalling it.
+    pub(crate) fn start_kill(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Moves the child out so the supervisor can reap it. After this, the leader
+    /// cannot signal it.
+    pub(crate) fn take_child(&mut self) -> Option<StdChild> {
+        self.child.take()
+    }
+
+    /// Observes the leader without reaping it, as the wait fixtures need.
+    #[cfg(all(test, unix))]
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Err(io::Error::other("the leader was already taken for its reap")),
+        }
+    }
+}
+
+impl Drop for Leader {
+    fn drop(&mut self) {
+        // Dropping an owner ends its leader, as kill-on-drop did for the tokio
+        // child. shortcut: an unreaped leader dropped here stays a zombie until
+        // this process exits, because a blocking reap is unsafe in drop; a reap
+        // on the supervisor path has no such limit.
+        self.start_kill();
+    }
+}
+
+/// Starts the reap of a leader on a blocking thread. Call it only after the
+/// leader has exited, which the supervisor observes first, so the wait returns
+/// at once.
+pub(crate) fn reap(mut child: StdChild) -> tokio::task::JoinHandle<io::Result<ExitStatus>> {
+    tokio::task::spawn_blocking(move || child.wait())
+}
+
+/// The status of a reap started by [`reap`]. It borrows the handle, so a poll
+/// that is cancelled leaves the reap in place for the next poll.
+pub(crate) async fn reaped(handle: &mut tokio::task::JoinHandle<io::Result<ExitStatus>>) -> io::Result<ExitStatus> {
+    handle.await.map_err(io::Error::other).and_then(|status| status)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the next pipe attachment waits until the path exists, then
+    /// fails. The wait proves the provider started before the failure.
+    pub(crate) static ATTACH_FAULT: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Why [`start`] did not return a running, owned child.
 ///
-/// `NotCreated` proves that no process exists. `Created` means a process exists
-/// that is not yet owned by a running supervisor (on Windows, a suspended leader
-/// whose assignment or resume failed). It carries that child and its kernel, so
-/// the caller can end the tree and confirm it. A `Created` failure never claims
-/// that nothing is running.
+/// `NotCreated` proves that no process was executed. `Created` means a process
+/// exists that is not yet owned by a running supervisor (a leader whose pipes
+/// could not be attached, or on Windows a suspended leader whose assignment or
+/// resume failed). It carries that leader and its kernel, so the caller can end
+/// the tree and confirm it. A `Created` failure never claims that nothing is
+/// running.
 pub(crate) enum StartError {
     NotCreated(io::Error),
-    /// Only the Windows start constructs this; other platforms never fail after creating a child.
-    #[cfg_attr(not(windows), allow(dead_code))]
     Created {
         error: io::Error,
-        child: Child,
+        child: Leader,
         kernel: Arc<dyn Kernel>,
     },
 }
@@ -329,9 +459,13 @@ impl Group {
 
     /// Ends the tree, reaps the leader, then confirms it empty.
     #[cfg(test)]
-    pub(crate) async fn terminate(&mut self, child: &mut Child) -> TreeEnd {
+    pub(crate) async fn terminate(&mut self, child: &mut Leader) -> TreeEnd {
         self.signal();
-        if let Err(error) = child.kill().await {
+        child.start_kill();
+        let Some(std_child) = child.take_child() else {
+            return TreeEnd::Unconfirmed("the leader was already taken for its reap".into());
+        };
+        if let Err(error) = reaped(&mut reap(std_child)).await {
             return TreeEnd::Unconfirmed(format!("the leader could not be reaped: {error}"));
         }
         self.reaped();
@@ -496,11 +630,11 @@ impl Drop for StopOnDrop {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Kernel, LeaderWait, StartError, WaitOutcome};
+    use super::{Kernel, Leader, LeaderWait, StartError, WaitOutcome};
     use std::io;
-    use std::os::windows::io::RawHandle;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
     use std::sync::Arc;
-    use tokio::process::{Child, Command};
+    use tokio::process::Command;
     use windows_sys::Win32::Foundation::{
         CloseHandle, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
@@ -691,40 +825,34 @@ mod windows {
     /// and reaping it is complete for that case; the job's observation after the
     /// reap then reads empty.
     #[allow(clippy::result_large_err)]
-    pub(super) fn start(command: &mut Command) -> Result<(Child, Arc<dyn Kernel>), StartError> {
+    pub(super) fn start(command: &mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError> {
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let job = Job::new().map_err(StartError::NotCreated)?;
-        let child = command.spawn().map_err(StartError::NotCreated)?;
-        let Some(leader) = child.raw_handle() else {
-            // The child exists but its handle is gone: it is already exiting
-            // and can be ended only through its job.
-            let kernel: Arc<dyn Kernel> = Arc::new(JobKernel { job, leader: None });
-            return Err(StartError::Created {
-                error: io::Error::other("the child exited before it was owned"),
-                child,
-                kernel,
-            });
-        };
+        // The standard library creates the suspended process. Its Err proves
+        // that no process was created; its Ok gives the handle and pid before
+        // any later step can fail.
+        let child = command.as_std_mut().spawn().map_err(StartError::NotCreated)?;
+        let leader = child.as_raw_handle();
+        let pid = child.id();
+        let mut leader_owner = Leader::new(child);
         // The leader's copy is taken before the assignment, so the leader can
         // be waited on even when the assignment or the resume fails.
         let leader_copy = duplicate(leader).ok().map(Arc::new);
+        // The pipes are attached after the resume, so a failure there leaves the
+        // process in its job, where the job kernel can end it.
         let outcome = job
             .assign(leader as HANDLE)
-            .and_then(|()| {
-                let pid = child
-                    .id()
-                    .ok_or_else(|| io::Error::other("the child exited before it was owned"))?;
-                resume_threads(pid)
-            });
+            .and_then(|()| resume_threads(pid))
+            .and_then(|()| leader_owner.attach_pipes());
         let kernel: Arc<dyn Kernel> = Arc::new(JobKernel {
             job,
             leader: leader_copy,
         });
         match outcome {
-            Ok(()) => Ok((child, kernel)),
+            Ok(()) => Ok((leader_owner, kernel)),
             Err(error) => Err(StartError::Created {
                 error,
-                child,
+                child: leader_owner,
                 kernel,
             }),
         }
@@ -819,7 +947,7 @@ mod windows {
 /// involved, so every process tree here is deterministic.
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::{leader_exited, start, Group};
+    use super::{leader_exited, reap, reaped, start, Group};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -968,7 +1096,9 @@ mod windows_tests {
             let _ = group.terminate(&mut child).await;
             return false;
         }
-        child.wait().await.expect("the leader's exit status");
+        reaped(&mut reap(child.take_child().expect("the leader is unreaped")))
+            .await
+            .expect("the leader's exit status");
         group.reaped();
         true
     }
@@ -1131,7 +1261,10 @@ mod windows_tests {
             "an unrelated process was ended"
         );
         // The leader was never reaped by the group; reap it now.
-        let _ = child.kill().await;
+        child.start_kill();
+        if let Some(std_child) = child.take_child() {
+            let _ = reaped(&mut reap(std_child)).await;
+        }
     }
 }
 
