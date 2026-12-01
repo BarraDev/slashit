@@ -7616,22 +7616,51 @@ enum GhCreateError {
 /// started from one that was started and failed. [`run_cmd`] cannot: its
 /// "Failed to run" covers the wait and the reading of the output too.
 async fn run_gh_pr_create(args: &[&str], cwd: &str) -> Result<String, GhCreateError> {
-    let child = crate::host_process::tokio_command(program("gh"))
-        .args(args)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| GhCreateError::NotSpawned(format!("Failed to run gh: {e}")))?;
-    let output = child.wait_with_output().await.map_err(|e| {
-        GhCreateError::Failed(format!("gh was started, but waiting for it failed: {e}"))
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    run_gh_pr_create_within(args, cwd, PR_CREATE_DEADLINE).await
+}
+
+/// The bound on one `gh pr create`. Provisional: GitHub may still apply the
+/// request after the bound, so an expired run is reconciled against GitHub,
+/// never taken as not sent.
+const PR_CREATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The most stdout one `gh pr create` may write. The answer is one URL.
+const PR_CREATE_OUTPUT_LIMIT: u64 = 64 * 1024;
+
+/// [`run_gh_pr_create`] with its bound. The run is supervised: its process tree
+/// is ended and confirmed on every exit, and an end that cannot be confirmed
+/// keeps its owner in the process registry until recovery ends it. Only a
+/// process that could not be started is [`GhCreateError::NotSpawned`]; every
+/// other outcome may have applied the request and is reconciled by the caller.
+async fn run_gh_pr_create_within(
+    args: &[&str],
+    cwd: &str,
+    deadline: std::time::Duration,
+) -> Result<String, GhCreateError> {
+    use crate::acp::v1::process::{run_bounded, BoundedError};
+    let mut command = crate::host_process::tokio_command(program("gh"));
+    command.args(args).current_dir(cwd);
+    let run = run_bounded(&mut command, deadline, PR_CREATE_OUTPUT_LIMIT, std::future::pending())
+        .await
+        .map_err(|error| match error {
+            BoundedError::NotStarted(e) => GhCreateError::NotSpawned(format!("Failed to run gh: {e}")),
+            BoundedError::TimedOut => GhCreateError::Failed(format!(
+                "gh did not answer within {deadline:?}, so its process was ended"
+            )),
+            BoundedError::OutputTooLarge(limit) => {
+                GhCreateError::Failed(format!("gh wrote more than {limit} bytes of output"))
+            }
+            BoundedError::Read(e) => GhCreateError::Failed(format!("reading gh's output failed: {e}")),
+            BoundedError::Cancelled => GhCreateError::Failed("gh was cancelled".into()),
+            BoundedError::Unconfirmed(reason) => GhCreateError::Failed(format!(
+                "gh was started, and its process could not be confirmed ended ({reason})"
+            )),
+        })?;
+    if !run.status.success() {
+        let stderr = String::from_utf8_lossy(&run.stderr);
         return Err(GhCreateError::Failed(format!("gh failed: {stderr}")));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&run.stdout).trim().to_string())
 }
 
 /// The messages with which GitHub refuses a `createPullRequest` request on
@@ -34505,6 +34534,33 @@ mod tests {
                         }
                     }
                 }
+            }
+
+            /// A `gh pr create` that outlives its deadline is ended before the run
+            /// returns, and its outcome is read as possibly applied: the failure is
+            /// not a refusal, so the record of the request stays for reconciliation.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_expired_pr_create_is_ended_and_its_outcome_stays_unknown() {
+                let _guard = PATH_LOCK.lock().await;
+                let _gh = ParkingGh::install(
+                    "https://github.com/testorg/testrepo/pull/611",
+                    "[]",
+                    r#"{"state":"OPEN"}"#,
+                    true,
+                );
+                let dir = tempfile::tempdir().expect("tempdir");
+                let error = run_gh_pr_create_within(
+                    &["pr", "create"],
+                    dir.path().to_str().unwrap(),
+                    std::time::Duration::from_millis(300),
+                )
+                .await
+                .expect_err("the parked gh does not answer within its deadline");
+                assert!(
+                    matches!(&error, GhCreateError::Failed(message) if message.contains("did not answer within 300ms")),
+                    "{error:?}"
+                );
+                assert_eq!(classify_pr_create_failure(&error), PrCreateFailure::Unknown);
             }
 
             /// While a PR-creation flow is between its push and its durable

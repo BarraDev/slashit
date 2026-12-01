@@ -366,6 +366,12 @@ pub fn run() {
                     // right after this, before a detached SIGKILL could run.
                     let terminals: Vec<_> = app_handle.state::<AppState>().pty.sessions.lock().await.drain().map(|(_, session)| session).collect();
                     pty::manager::end_sessions(terminals).await;
+                    // Auxiliary process trees that were not confirmed ended are ended
+                    // again here: their process groups outlive this process.
+                    let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
+                    if unended > 0 {
+                        eprintln!("SlashIt: {unended} auxiliary process tree(s) could not be confirmed ended at shutdown");
+                    }
                     *ownership_slot.lock().unwrap() = Some(ownership);
                     shutdown_complete.store(true, std::sync::atomic::Ordering::Release);
                     // An update restart waits for the same drain as a quit.
