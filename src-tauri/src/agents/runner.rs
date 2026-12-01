@@ -282,6 +282,11 @@ const RESULT_ERRORS_LIMIT: usize = 400;
 /// usually an API message, but it is model-written text in general.
 const RESULT_TEXT_LIMIT: usize = 300;
 
+/// Bytes of stderr kept from the start of a run, and again from its end. The
+/// middle of a longer stream is discarded: stderr is diagnostic text, and the
+/// head and tail are what the failure checks and the failure reason read.
+const STDERR_KEPT_BYTES: usize = 32 * 1024;
+
 /// The most characters of the last stderr line a failure reason quotes.
 const STDERR_LINE_LIMIT: usize = 400;
 
@@ -1672,13 +1677,39 @@ impl ClaudeRunner {
     /// Owns the pipe outright, like the stdout reader, so it keeps the pipe
     /// empty whether or not anyone has reached `wait()` yet.
     fn start_stderr_drain(
-        stderr: tokio::process::ChildStderr,
+        mut stderr: tokio::process::ChildStderr,
     ) -> tauri::async_runtime::JoinHandle<String> {
         tauri::async_runtime::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            let mut buf = String::new();
-            let _ = tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut buf).await;
-            buf
+            // Every byte is read, so the child never blocks on a full pipe.
+            // Only the first and last `STDERR_KEPT_BYTES` are retained.
+            let mut head = Vec::new();
+            let mut tail = std::collections::VecDeque::new();
+            let mut omitted = 0usize;
+            let mut chunk = [0u8; 8192];
+            loop {
+                let read = match tokio::io::AsyncReadExt::read(&mut stderr, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                for &byte in &chunk[..read] {
+                    if head.len() < STDERR_KEPT_BYTES {
+                        head.push(byte);
+                    } else {
+                        tail.push_back(byte);
+                        if tail.len() > STDERR_KEPT_BYTES {
+                            tail.pop_front();
+                            omitted += 1;
+                        }
+                    }
+                }
+            }
+            let mut text = String::from_utf8_lossy(&head).into_owned();
+            if omitted > 0 {
+                text.push_str(&format!("\n[... {omitted} bytes omitted ...]\n"));
+            }
+            let tail: Vec<u8> = tail.into();
+            text.push_str(&String::from_utf8_lossy(&tail));
+            text
         })
     }
 
@@ -3194,10 +3225,6 @@ mod tests {
     /// process has exited is waiting for an exit it is preventing.
     const STDERR_FLOOD: &str = "stderr_flood";
 
-    /// The `pad` in the `stderr_flood` fixture, plus its newline.
-    const STDERR_FLOOD_LINE: usize = 16 * 4 * 4 * 4 + 1;
-    const STDERR_FLOOD_LINES: usize = 2048;
-
     /// Announces itself and then stays alive until something ends it.
     ///
     /// `exec` on purpose: the process that waits is the same process the
@@ -3671,16 +3698,18 @@ mod tests {
             .expect_err("the fixture exits non-zero");
         assert_eq!(error, "Exit code 4 — the flood is over");
 
-        // All of it, not just the tail the error line quotes: a drain that
-        // stopped early would still let the child exit once it had room.
+        // The drain read the whole flood, so the last line is there, and the
+        // retained text is bounded rather than the 2 MiB the child wrote.
         let output = runner.get_output().await;
         let (_, stderr) = output
             .split_once("\n--- STDERR ---\n")
             .expect("stderr should be appended to the accumulated output");
-        assert_eq!(
-            stderr.len(),
-            STDERR_FLOOD_LINE * STDERR_FLOOD_LINES + "the flood is over\n".len(),
-            "every byte the fixture wrote to stderr should have been collected"
+        assert!(stderr.ends_with("the flood is over\n"), "the drain reached the end of stderr");
+        assert!(stderr.contains("bytes omitted ...]"), "the middle of the flood is omitted");
+        assert!(
+            stderr.len() <= 2 * STDERR_KEPT_BYTES + 64,
+            "retained stderr is bounded, got {} bytes",
+            stderr.len()
         );
     }
 

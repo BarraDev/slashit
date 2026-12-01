@@ -15,6 +15,7 @@ use crate::domain::AgentStatus;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use crate::queue::admission::LockRecovering;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -110,7 +111,7 @@ impl ConversationState {
     }
 
     pub(crate) fn project_lock(&self, project_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.project_locks.lock().unwrap();
+        let mut locks = self.project_locks.lock_recovering();
         locks
             .entry(project_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))

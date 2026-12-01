@@ -435,14 +435,24 @@ async fn collect_run(
     max_output: u64,
     deadline: tokio::time::Instant,
 ) -> Result<BoundedRun, BoundedError> {
+    // Both streams are polled together, but an over-cap stdout is returned at
+    // once. Waiting for stderr to close first would delay the overflow until
+    // the deadline when a descendant keeps stderr open.
     let streams = async move {
-        tokio::join!(
-            read_bounded(stdout, max_output),
-            read_head(stderr, max_output),
-        )
+        let stdout = read_bounded(stdout, max_output);
+        let stderr = read_head(stderr, max_output);
+        tokio::pin!(stdout, stderr);
+        let (mut out, mut err) = (None, None);
+        while out.is_none() || err.is_none() {
+            tokio::select! {
+                result = &mut stdout, if out.is_none() => out = Some(result?),
+                head = &mut stderr, if err.is_none() => err = Some(head),
+            }
+        }
+        Ok::<_, BoundedError>((out.unwrap_or_default(), err.unwrap_or_default()))
     };
     let (stdout, stderr) = match tokio::time::timeout_at(deadline, streams).await {
-        Ok((stdout, stderr)) => (stdout?, stderr),
+        Ok(streams) => streams?,
         Err(_) => return Err(BoundedError::TimedOut),
     };
     let mut exit = authority.exit_receiver();
@@ -1258,5 +1268,20 @@ mod run_bounded_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("background child {child} outlived the cancelled run");
+    }
+
+    /// Stdout over its cap is reported at once, even while a background
+    /// descendant holds stderr open. Waiting for stderr to close would report it
+    /// only at the 20-second deadline.
+    #[tokio::test]
+    async fn stdout_overflow_is_reported_before_stderr_closes() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("head -c 4096 /dev/zero; /bin/sleep 30");
+        let started = tokio::time::Instant::now();
+        let error = run_bounded(&mut command, Duration::from_secs(20), 1024, std::future::pending())
+            .await
+            .expect_err("stdout exceeds its cap");
+        assert!(matches!(error, BoundedError::OutputTooLarge(1024)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "overflow waited for the deadline");
     }
 }
