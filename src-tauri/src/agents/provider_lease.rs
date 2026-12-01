@@ -55,6 +55,10 @@
 
 mod record;
 pub use record::Attempt;
+#[cfg(all(test, unix))]
+pub(crate) mod crash_seam;
+#[cfg(all(test, unix))]
+mod crash_window;
 
 /// An exclusive lock on a Task's lease file, held by the caller until the
 /// provider has been spawned. `attempt` is the identity written before the spawn
@@ -309,6 +313,8 @@ mod imp {
         fd: libc::c_int,
         attempt: Attempt,
     ) -> io::Result<()> {
+        #[cfg(all(test, unix))]
+        crate::agents::provider_lease::crash_seam::child_stage(1);
         // Safety: `getpgid(0)` reads the calling process's group and has no other effect.
         let group = unsafe { libc::getpgid(0) };
         if group <= 0 {
@@ -321,9 +327,13 @@ mod imp {
         let mut bytes = [0u8; record::LEN];
         record::encode_into(&record, &mut bytes);
         write_all_at(fd, &bytes, 0)?;
+        #[cfg(all(test, unix))]
+        crate::agents::provider_lease::crash_seam::child_stage(2);
         loop {
             // Safety: `fdatasync` on a descriptor the child inherited has no other effect.
             if unsafe { libc::fdatasync(fd) } == 0 {
+                #[cfg(all(test, unix))]
+                crate::agents::provider_lease::crash_seam::child_stage(3);
                 return Ok(());
             }
             let error = io::Error::last_os_error();

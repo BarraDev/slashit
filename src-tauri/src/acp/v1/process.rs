@@ -185,6 +185,8 @@ pub(crate) fn launch_supervised(
         lease
             .mark_spawning()
             .map_err(LaunchFailure::LeaseNotMarked)?;
+        #[cfg(all(test, unix))]
+        crate::agents::provider_lease::crash_seam::parent_point("after_intent", None);
     }
     let (mut child, kernel, created_failure) = match launch(command) {
         Ok((child, kernel)) => (child, kernel, None),
@@ -233,6 +235,8 @@ pub(crate) fn launch_supervised(
         authority.request_kill();
         return Err(LaunchFailure::Created { message, authority });
     }
+    #[cfg(all(test, unix))]
+    crate::agents::provider_lease::crash_seam::parent_point("after_spawn", pid);
     if let Some(lease) = lease {
         // The child wrote its own group record before it executed. This reads it
         // back and compares it with the pid `spawn` returned, never with a pid
