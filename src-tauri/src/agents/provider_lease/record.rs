@@ -142,9 +142,6 @@ pub fn decode(bytes: &[u8]) -> Result<Record, &'static str> {
 /// Whether the bytes on disk are exactly the intent of `attempt`. Only this
 /// byte-for-byte match, read under the lease lock, may settle that attempt as
 /// never executed. Any other content, including a group record, stays protected.
-/// shortcut: no production caller yet; exact-attempt recovery settlement must
-/// use it before this allowance is removed.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_exact_intent(on_disk: &[u8], attempt: Attempt) -> bool {
     on_disk == encode(&Record::Intent(attempt)).as_bytes()
 }
