@@ -2049,7 +2049,9 @@ struct OwnerJoin(Arc<std::sync::Mutex<JoinState>>);
 enum JoinState {
     Pending(JoinHandle<()>),
     Joining,
-    Joined,
+    /// Finished and joined. `panicked` records whether the owner's future
+    /// panicked, read from its join result, so a recovery can see it later.
+    Joined { panicked: bool },
 }
 
 /// What a stop may do with an owner's join, decided under its own lock.
@@ -2078,7 +2080,7 @@ impl OwnerJoin {
         match &*self.lock() {
             JoinState::Pending(handle) => handle.is_finished(),
             JoinState::Joining => false,
-            JoinState::Joined => true,
+            JoinState::Joined { .. } => true,
         }
     }
 
@@ -2086,7 +2088,13 @@ impl OwnerJoin {
     /// handle that no stop has joined is not joined: its own cleanup may still
     /// be pending.
     fn is_joined(&self) -> bool {
-        matches!(&*self.lock(), JoinState::Joined)
+        matches!(&*self.lock(), JoinState::Joined { .. })
+    }
+
+    /// Whether the owner's future panicked, as its join observed it. Only a
+    /// joined owner knows this.
+    fn panicked(&self) -> bool {
+        matches!(&*self.lock(), JoinState::Joined { panicked: true })
     }
 
     /// Whether `other` names this same owner (the same map value), so a stop
@@ -2102,8 +2110,8 @@ impl OwnerJoin {
                 slot: self.clone(),
                 handle: Some(handle),
             }),
-            JoinState::Joined => {
-                *state = JoinState::Joined;
+            JoinState::Joined { panicked } => {
+                *state = JoinState::Joined { panicked };
                 JoinAccess::Finished
             }
             JoinState::Joining => {
@@ -2116,7 +2124,7 @@ impl OwnerJoin {
     /// Test support: the handle itself, for a test that joins it directly.
     #[cfg(test)]
     fn take_handle(&self) -> Option<JoinHandle<()>> {
-        match std::mem::replace(&mut *self.lock(), JoinState::Joined) {
+        match std::mem::replace(&mut *self.lock(), JoinState::Joined { panicked: false }) {
             JoinState::Pending(handle) => Some(handle),
             other => {
                 *self.lock() = other;
@@ -2140,12 +2148,14 @@ impl JoinWait {
     /// finished: its join error is not a reason to keep the entry.
     async fn finished_within(&mut self, bound: std::time::Duration) -> bool {
         let handle = self.handle.as_mut().expect("the handle is held until the wait ends");
-        if tokio::time::timeout(bound, handle).await.is_ok() {
-            self.handle = None;
-            *self.slot.lock() = JoinState::Joined;
-            true
-        } else {
-            false
+        match tokio::time::timeout(bound, handle).await {
+            Ok(joined) => {
+                self.handle = None;
+                let panicked = joined.is_err_and(|error| error.is_panic());
+                *self.slot.lock() = JoinState::Joined { panicked };
+                true
+            }
+            Err(_) => false,
         }
     }
 }
@@ -4171,9 +4181,7 @@ impl TaskExecutor {
         for owner in self.running_handles.read().await.values().filter(|r| r.handle.is_finished()) {
             settle_confirmed(&owner.termination);
         }
-        for owner in self.reviewing_handles.read().await.values().filter(|r| r.handle.is_finished()) {
-            settle_confirmed(&owner.termination);
-        }
+        let blocked = self.recover_panicked_reviews().await;
         // A finished handle alone does not release a Worker: a panic skips the
         // run's cleanup, and the tree may still be alive. An entry is pruned
         // only once it is finished and its termination is confirmed.
@@ -4184,7 +4192,7 @@ impl TaskExecutor {
         self.reviewing_handles
             .write()
             .await
-            .retain(|_, r| !(r.handle.is_finished() && r.is_cleaned()));
+            .retain(|task_id, r| blocked.contains(task_id) || !(r.handle.is_finished() && r.is_cleaned()));
 
         // Review-ready work is admitted *before* any new coding execution
         // this pass. Otherwise a queue that never empties keeps handing every
@@ -8462,6 +8470,10 @@ impl TaskExecutor {
         // never races a review that is still mid-flight.
         if let Some((join, _)) = reviewing {
             await_owner_exit(&join, "AI review", task_id).await?;
+            // Recorded before the owner is released: a failure keeps the owner.
+            if join.panicked() {
+                self.record_review_panic(task_id).await?;
+            }
             if !self.release_review_owner(task_id, &join).await {
                 self.retry_review_termination(task_id).await?;
                 if !self.release_review_owner(task_id, &join).await {
@@ -8496,6 +8508,61 @@ impl TaskExecutor {
 
     /// Releases the review entry that `join` belongs to, under the same rule as
     /// [`Self::release_worker_owner`].
+    /// Records that an AI review's future panicked, as the existing
+    /// RecoveryRequired outcome. The Task leaves AiReview, so no selector can
+    /// relaunch it, and the reason is durable across a restart. Only a Task that
+    /// is still in AiReview is changed. An error leaves it there, and the caller
+    /// keeps the owner registered, so no relaunch happens in this process.
+    async fn record_review_panic(&self, task_id: Uuid) -> Result<(), String> {
+        let still_review = self
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .is_some_and(|task| task.status == TaskStatus::AiReview);
+        if !still_review {
+            return Ok(());
+        }
+        Self::record_recovery_required(
+            &self.tasks,
+            &self.storage,
+            task_id,
+            None,
+            None,
+            "The AI review panicked before it finished, so SlashIt cannot confirm its outcome. The Task Checkout was preserved; inspect it before continuing.",
+        )
+        .await
+        .map_err(|error| format!("the panicked AI review could not be recorded, so the Task is held: {error}"))
+    }
+
+    /// Settles every finished review: its process tree, and the recovery of a
+    /// panicked one. Returns the Tasks whose panicked review is not yet recorded.
+    /// Their owners stay registered, so no selector relaunches them, and a later
+    /// pass retries the recording.
+    async fn recover_panicked_reviews(&self) -> std::collections::HashSet<Uuid> {
+        let finished: Vec<(Uuid, OwnerJoin, Arc<std::sync::Mutex<Termination>>)> = self
+            .reviewing_handles
+            .read()
+            .await
+            .iter()
+            .filter(|(_, r)| r.handle.is_finished())
+            .map(|(task_id, r)| (*task_id, r.handle.clone(), r.termination.clone()))
+            .collect();
+        let mut blocked = std::collections::HashSet::new();
+        for (task_id, join, termination) in finished {
+            if !join.is_joined() {
+                if let JoinAccess::Wait(mut wait) = join.begin_join() {
+                    let _ = wait.finished_within(std::time::Duration::ZERO).await;
+                }
+            }
+            settle_confirmed(&termination);
+            if join.is_joined() && join.panicked() && self.record_review_panic(task_id).await.is_err() {
+                blocked.insert(task_id);
+            }
+        }
+        blocked
+    }
+
     async fn release_review_owner(&self, task_id: Uuid, join: &OwnerJoin) -> bool {
         let mut handles = self.reviewing_handles.write().await;
         match handles.get(&task_id) {
@@ -21345,7 +21412,7 @@ mod tests {
         executor.tasks.write().await.insert(task_id, task);
         let owner = register_barrier_execution(&executor, task_id).await;
         let joined = executor.running_handles.read().await.get(&task_id).unwrap().handle.clone();
-        *joined.lock() = JoinState::Joined;
+        *joined.lock() = JoinState::Joined { panicked: false };
         owner.release.send(()).ok();
 
         assert!(!executor.is_task_running(task_id).await, "a joined owner is not live");
@@ -25303,7 +25370,6 @@ VERDICT: APPROVED"
             let working_dir = repo.path().to_str().unwrap().to_string();
             let (executor, task_id, owner, limit) =
                 panicked_review(false, &working_dir, &base_commit).await;
-            let panicked_review_id = executor.reviewing_handles.read().await.get(&task_id).map(|r| r.review_id);
             await_confirmed_report(&owner).await;
             assert!(!owner.lock().unwrap().cleaned, "nothing settles before a poll pass");
 
@@ -25317,18 +25383,119 @@ VERDICT: APPROVED"
                 .values()
                 .any(|r| Arc::ptr_eq(&r.termination, &owner));
             assert!(!still_held, "the settled owner is removed by the same pass");
-            // The same pass may relaunch the Task's review, which is the existing
-            // admission rule for a review-ready Task with no live owner. That
-            // relaunch takes exactly one permit; the settled owner's permit is back.
+            // The pass records the panicked review as needing recovery, so it
+            // is not relaunched: no owner and no permit remain for this Task.
             let relaunched = executor.reviewing_handles.read().await.get(&task_id).map(|r| r.review_id);
-            assert_ne!(relaunched, panicked_review_id, "the settled review is not the one holding capacity");
+            assert_eq!(relaunched, None, "the panicked review is not relaunched");
             drop(owner);
-            let reserved = usize::from(relaunched.is_some());
+            assert_eq!(free_permits(&executor), limit, "the settled permit returns exactly once");
+        }
+
+        /// A panicked review is recorded as needing recovery on the next pass.
+        /// It is not relaunched in that pass or later, and its capacity returns
+        /// once the finished owner is settled.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_panicked_review_is_recorded_for_recovery_and_never_relaunched() {
+            let _path_guard = PATH_LOCK.lock().await;
+            let _mock = MockClaude::install("review");
+            let (repo, base_commit) = git_repo_with_change();
+            let working_dir = repo.path().to_str().unwrap().to_string();
+            let (executor, task_id, owner, limit) =
+                panicked_review(false, &working_dir, &base_commit).await;
+            await_confirmed_report(&owner).await;
+
+            executor.poll_once_for_test().await;
+            executor.poll_once_for_test().await;
+
+            let task = executor.tasks.read().await.get(&task_id).cloned().expect("the task remains");
+            assert_eq!(task.status, crate::domain::TaskStatus::Error, "the panicked review needs recovery");
+            assert!(task.error_message.is_some(), "the recorded reason is durable on the Task");
+            assert!(
+                !executor.reviewing_handles.read().await.contains_key(&task_id),
+                "no owner remains, and no review was relaunched"
+            );
+            drop(owner);
+            assert_eq!(free_permits(&executor), limit, "the capacity returns exactly once");
+        }
+
+        /// Fail-closed: when the recovery cannot be written, the finished owner
+        /// stays registered, so no selector relaunches the review. A later pass
+        /// records it once the write succeeds.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_unrecordable_panicked_review_is_held_and_recorded_on_a_later_pass() {
+            let _path_guard = PATH_LOCK.lock().await;
+            let _mock = MockClaude::install("review");
+            let (repo, base_commit) = git_repo_with_change();
+            let working_dir = repo.path().to_str().unwrap().to_string();
+            let (executor, task_id, owner, limit) =
+                panicked_review(false, &working_dir, &base_commit).await;
+            await_confirmed_report(&owner).await;
+
+            let guard = Unwritable::on(&executor.storage.paths().config_dir().join("tasks"));
+            executor.poll_once_for_test().await;
+            assert!(
+                executor.reviewing_handles.read().await.contains_key(&task_id),
+                "the owner stays registered while the recovery is unrecorded"
+            );
+            drop(guard);
+
+            executor.poll_once_for_test().await;
+            let task = executor.tasks.read().await.get(&task_id).cloned().expect("the task remains");
+            assert_eq!(task.status, crate::domain::TaskStatus::Error, "the recovery is recorded on a later pass");
+            assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+            drop(owner);
+            assert_eq!(free_permits(&executor), limit, "the capacity returns exactly once");
+        }
+
+        /// A PR-helper lease that ends while its map is poisoned keeps its
+        /// capacity reserved. Releasing it would free capacity the helper's
+        /// unread owner may still hold. The reservation is not recoverable in
+        /// this process, so the regression pins the conservative choice.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_pr_helper_lease_ending_on_a_poisoned_map_keeps_its_capacity() {
+            let (executor, _temps) = test_executor();
+            let limit = free_permits(&executor);
+            let task_id = Uuid::new_v4();
+            let helper = executor
+                .try_begin_pr_helper(task_id, PrHelperPurpose::Editing)
+                .await
+                .expect("setup: the PR helper is admitted");
+            let poisoner = executor.pr_helper_handles.clone();
+            let _ = std::thread::spawn(move || {
+                let _held = poisoner.lock().unwrap();
+                panic!("poisons the PR-helper map");
+            })
+            .join();
+            assert!(executor.pr_helper_handles.is_poisoned());
+
+            drop(helper);
+
             assert_eq!(
                 free_permits(&executor),
-                limit - reserved,
-                "the settled permit returns exactly once; only a relaunch holds one"
+                limit - 1,
+                "the capacity stays reserved when the lease ends on a poisoned map"
             );
+        }
+
+        /// A Stop of a panicked review keeps its recovery record. The Stop must
+        /// not write the Task back to a status the recovery replaced.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn stopping_a_panicked_review_keeps_its_recovery_record() {
+            let _path_guard = PATH_LOCK.lock().await;
+            let _mock = MockClaude::install("review");
+            let (repo, base_commit) = git_repo_with_change();
+            let working_dir = repo.path().to_str().unwrap().to_string();
+            let (executor, task_id, owner, limit) =
+                panicked_review(false, &working_dir, &base_commit).await;
+            await_confirmed_report(&owner).await;
+
+            executor.stop_task(task_id).await.expect("the stop settles the finished review");
+
+            let task = executor.tasks.read().await.get(&task_id).cloned().expect("the task remains");
+            assert_eq!(task.status, crate::domain::TaskStatus::Error, "the stop keeps the recovery record");
+            assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+            drop(owner);
+            assert_eq!(free_permits(&executor), limit, "the capacity returns exactly once");
         }
 
         /// Production-path Reviewer regression, dropped-runner case. The same
@@ -30699,7 +30866,7 @@ VERDICT: APPROVED"
             let _agent = crate::test_helpers::FakeProgram::install("claude", "cat >/dev/null; sleep 60").await;
             let task_id = startable_task(&executor, &temps).await;
             let repo = temps[0].path().join("repository");
-            let residual = OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Joined)));
+            let residual = OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Joined { panicked: false })));
             let (cancel, _watch) = tokio::sync::watch::channel(false);
             executor.running_handles.write().await.insert(
                 task_id,
@@ -30769,7 +30936,7 @@ VERDICT: APPROVED"
             let _agent = crate::test_helpers::FakeProgram::install("claude", "cat >/dev/null; sleep 60").await;
             let task_id = startable_task(&executor, &temps).await;
             let repo = temps[0].path().join("repository");
-            let unconfirmed = OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Joined)));
+            let unconfirmed = OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Joined { panicked: false })));
             let termination = Arc::new(std::sync::Mutex::new(Termination {
                 runner: None,
                 process: None,
