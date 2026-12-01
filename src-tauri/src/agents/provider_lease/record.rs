@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Version 2 of the provider-lease record.
+//!
+//! One ASCII line, always [`LEN`] bytes, so a rewrite at offset zero never
+//! changes the length:
+//!
+//! ```text
+//! LEASE2 <state> <attempt:16 hex> <nonce:32 hex> <pid:10 digits> <check:16 hex>\n
+//! ```
+//!
+//! `state` is `I` for an intent (written by the parent before a spawn, with pid
+//! zero) or `G` for a group (written by the child after fork, with pid above
+//! zero). `check` is the first 8 bytes of SHA-256 over the first 70 bytes, in hex.
+//!
+//! Decoding is strict: the bytes must re-encode to exactly the same line. Any
+//! other content, a torn write, or a wrong length is an error, and the caller
+//! keeps the Task protected. The legacy reader also refuses this format, because
+//! its first field is not a pid and the record is not empty.
+
+// Only `is_v2` is used outside tests until the v2 launch path (the next change)
+// writes and judges records.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use sha2::{Digest, Sha256};
+
+/// Length of every encoded record, in bytes, including the newline.
+pub const LEN: usize = 87;
+/// Length of the checksummed prefix: everything before the checksum field.
+const BODY_LEN: usize = 70;
+const TAG: &str = "LEASE2";
+
+/// The identity of one launch attempt on a Task. `nonce` is random per attempt,
+/// so a record left by an earlier attempt with the same `id` never matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attempt {
+    pub id: u64,
+    pub nonce: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Record {
+    /// The parent's record before the spawn. No process group is known yet.
+    Intent(Attempt),
+    /// The child's record of its own process group, written after fork and
+    /// before exec. `pid` is that group's id.
+    Group { attempt: Attempt, pid: u32 },
+}
+
+/// Whether the bytes carry the v2 tag. This says nothing about validity.
+pub fn is_v2(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"LEASE2 ")
+}
+
+/// The one encoding of `record`. Decoding accepts only bytes that equal it.
+pub fn encode(record: &Record) -> String {
+    let (state, attempt, pid) = match *record {
+        Record::Intent(attempt) => ('I', attempt, 0),
+        Record::Group { attempt, pid } => ('G', attempt, pid),
+    };
+    let body = format!(
+        "{TAG} {state} {:016x} {:032x} {pid:010} ",
+        attempt.id, attempt.nonce
+    );
+    debug_assert_eq!(body.len(), BODY_LEN);
+    format!("{body}{}\n", checksum(body.as_bytes()))
+}
+
+/// Decodes a record. Any byte string that is not exactly the encoding of a
+/// valid record is an error, so a torn or edited record never becomes a
+/// different valid record.
+pub fn decode(bytes: &[u8]) -> Result<Record, &'static str> {
+    if bytes.len() != LEN || !bytes.is_ascii() {
+        return Err("the record is not an ASCII record of the v2 length");
+    }
+    // ASCII was checked above, so every byte index below is a character boundary.
+    let text = std::str::from_utf8(bytes).map_err(|_| "the record is not ASCII")?;
+    let attempt = Attempt {
+        id: u64::from_str_radix(&text[9..25], 16)
+            .map_err(|_| "the record's attempt is not a number")?,
+        nonce: u128::from_str_radix(&text[26..58], 16)
+            .map_err(|_| "the record's nonce is not a number")?,
+    };
+    let pid: u32 = text[59..69]
+        .parse()
+        .map_err(|_| "the record's pid is not a number")?;
+    let record = match &text[7..8] {
+        "I" => Record::Intent(attempt),
+        "G" if (1..=i32::MAX as u32).contains(&pid) => Record::Group { attempt, pid },
+        "G" => return Err("the record's group id is not a process id"),
+        _ => return Err("the record's state is unknown"),
+    };
+    // Re-encoding catches the checksum, the separators, the padding and the
+    // case of every field in one comparison.
+    if encode(&record).as_bytes() != bytes {
+        return Err("the record fails its integrity check or is not in canonical form");
+    }
+    Ok(record)
+}
+
+/// Whether the bytes on disk are exactly the intent of `attempt`. Only this
+/// byte-for-byte match, read under the lease lock, may settle that attempt as
+/// never executed. Any other content, including a group record, stays protected.
+pub fn is_exact_intent(on_disk: &[u8], attempt: Attempt) -> bool {
+    on_disk == encode(&Record::Intent(attempt)).as_bytes()
+}
+
+fn checksum(body: &[u8]) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::digest(body);
+    digest[..8].iter().fold(String::with_capacity(16), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: Attempt = Attempt {
+        id: 7,
+        nonce: 0x0123_4567_89ab_cdef_0011_2233_4455_6677,
+    };
+    const B: Attempt = Attempt {
+        id: 8,
+        nonce: 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_fffe,
+    };
+
+    fn group(attempt: Attempt, pid: u32) -> Record {
+        Record::Group { attempt, pid }
+    }
+
+    #[test]
+    fn every_record_has_one_fixed_width_canonical_form() {
+        for record in [
+            Record::Intent(A),
+            group(A, 4242),
+            group(B, i32::MAX as u32),
+        ] {
+            let text = encode(&record);
+            assert_eq!(text.len(), LEN);
+            assert!(text.ends_with('\n'));
+            assert_eq!(decode(text.as_bytes()), Ok(record));
+        }
+    }
+
+    #[test]
+    fn every_truncation_is_rejected() {
+        let full = encode(&group(A, 4242));
+        for length in 0..LEN {
+            assert!(decode(&full.as_bytes()[..length]).is_err(), "length {length}");
+        }
+    }
+
+    #[test]
+    fn every_single_byte_change_is_rejected() {
+        let original = encode(&Record::Intent(A)).into_bytes();
+        let replacements = *b"0Gg+ \n x";
+        for index in 0..LEN {
+            for replacement in replacements {
+                let mut changed = original.clone();
+                if changed[index] == replacement {
+                    continue;
+                }
+                changed[index] = replacement;
+                assert!(decode(&changed).is_err(), "byte {index} -> {replacement:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_torn_overwrite_is_never_a_valid_record() {
+        // An in-place rewrite that stops after `cut` bytes leaves the head of the
+        // new record over the tail of the old one.
+        // A torn write may leave the old record unchanged, when the bytes it did
+        // not reach already match. That is the old record, so it is allowed. A
+        // torn write must never decode to a different valid record.
+        let intent = encode(&Record::Intent(A)).into_bytes();
+        for new in [
+            encode(&group(A, 4242)).into_bytes(),
+            encode(&Record::Intent(B)).into_bytes(),
+        ] {
+            for cut in 1..LEN {
+                let mut torn = new.clone();
+                torn[cut..].copy_from_slice(&intent[cut..]);
+                if torn == intent {
+                    assert!(is_exact_intent(&torn, A), "cut {cut} unchanged, still A");
+                    continue;
+                }
+                if torn == new {
+                    // The bytes not yet written already matched: the write is complete.
+                    assert!(decode(&torn).is_ok(), "cut {cut} complete record");
+                    continue;
+                }
+                let decoded = decode(&torn);
+                assert!(decoded.is_err(), "cut {cut} decoded as {decoded:?}");
+                assert!(!is_exact_intent(&torn, A), "cut {cut} settles attempt A");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_exact_intent_of_the_attempt_matches() {
+        let intent = encode(&Record::Intent(A));
+        assert!(is_exact_intent(intent.as_bytes(), A));
+        assert!(!is_exact_intent(encode(&Record::Intent(B)).as_bytes(), A));
+        let other_nonce = Attempt { nonce: A.nonce ^ 1, ..A };
+        assert!(!is_exact_intent(encode(&Record::Intent(other_nonce)).as_bytes(), A));
+        assert!(!is_exact_intent(encode(&group(A, 4242)).as_bytes(), A));
+        assert!(!is_exact_intent(b"", A));
+        assert!(!is_exact_intent(b"spawning\n", A));
+    }
+
+    #[test]
+    fn malformed_records_are_rejected_without_panicking() {
+        let good = encode(&group(A, 4242));
+        let mut uppercase = good.clone();
+        // The nonce contains letters, so uppercasing it really changes the record.
+        uppercase.replace_range(26..58, &good[26..58].to_uppercase());
+        let mut signed_pid = encode(&group(A, 4242));
+        signed_pid.replace_range(59..69, "+000004242");
+        let zero_group = encode(&Record::Intent(A)).replacen(" I ", " G ", 1);
+        let oversized = format!(
+            "LEASE2 G {:016x} {:032x} {:010} {:016x}\n",
+            A.id, A.nonce, 2_147_483_648u64, 0
+        );
+        let mut non_ascii = good.clone().into_bytes();
+        non_ascii[20] = 0xc3;
+        for bytes in [
+            uppercase.into_bytes(),
+            signed_pid.into_bytes(),
+            zero_group.into_bytes(),
+            oversized.into_bytes(),
+            non_ascii,
+            good.as_bytes()[..LEN - 1].to_vec(),
+            [good.as_bytes(), b"\n"].concat(),
+            b"LEASE2 X ".to_vec(),
+        ] {
+            assert!(decode(&bytes).is_err(), "decoded {:?}", String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    #[test]
+    fn the_tag_identifies_v2_records_and_no_legacy_value() {
+        assert!(is_v2(encode(&Record::Intent(A)).as_bytes()));
+        assert!(!is_v2(b""));
+        assert!(!is_v2(b"spawning\n"));
+        assert!(!is_v2(b"4242\n"));
+    }
+}

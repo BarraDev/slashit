@@ -52,6 +52,9 @@
 //!   recorded its group can still be promoted. Its start is then refused, so
 //!   the guarantee holds, but it can briefly occupy a slot.
 
+#[cfg(unix)]
+mod record;
+
 /// An exclusive lock on a Task's lease file, held by the caller until the
 /// provider has been spawned.
 #[derive(Debug)]
@@ -273,6 +276,13 @@ mod imp {
         if recorded.trim().is_empty() {
             // Nothing was recorded: no provider was spawned.
             return Ok(());
+        }
+        if super::record::is_v2(recorded.as_bytes()) {
+            // A v2 record is never a pid. This reader cannot judge it, so it stays protected.
+            return Err(
+                "A provider launch record in a newer format was found in this Task Checkout. This build cannot judge it, so inspect the Task Checkout before any new attempt."
+                    .to_string(),
+            );
         }
         let Some(pid) = recorded.trim().parse::<i32>().ok() else {
             // A spawn mark, or a record that a failed write left partly written. A
@@ -774,6 +784,25 @@ exit 0
         let path = lease_path(&dir);
         std::fs::write(&path, b"12x\n").unwrap();
         assert!(matches!(settled(|| prove_absent(&path)).await, Err(reason) if reason.contains("may have started")));
+    }
+
+    /// The legacy reader cannot judge a v2 record, so both forms stay protected,
+    /// and it still reads an empty record as absence.
+    #[tokio::test]
+    async fn the_legacy_reader_refuses_every_v2_record() {
+        use super::record::{encode, Attempt, Record};
+        let attempt = Attempt { id: 1, nonce: 2 };
+        for record in [Record::Intent(attempt), Record::Group { attempt, pid: 4242 }] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = lease_path(&dir);
+            std::fs::write(&path, encode(&record)).unwrap();
+            assert!(matches!(prove_absent(&path), Err(reason) if reason.contains("newer format")));
+            assert!(record_forbids_start(&path));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = lease_path(&dir);
+        std::fs::write(&path, b"").unwrap();
+        assert!(prove_absent(&path).is_ok());
     }
 
     /// Linux only: the leader finds its descriptors through `/proc`.

@@ -175,9 +175,9 @@ pub(crate) fn launch_supervised(
             "the process supervisor needs a Tokio runtime",
         )));
     }
-    // If every owner is dropped without a clean shutdown, the child dies
-    // with its handle instead of outliving SlashIt.
-    command.kill_on_drop(true);
+    // The leader is spawned as a std child (`process_tree::start`), so tokio's
+    // `kill_on_drop` never applies here. Ending the tree is the supervisor's job:
+    // dropped owners request a kill and never leave it to the drop of a child.
     if let Some(lease) = lease {
         lease.inherit_into(command);
         // Before the spawn: a crash between the spawn and the group record
