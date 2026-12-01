@@ -213,10 +213,11 @@ pub(crate) fn launch_supervised(
     let stdio = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     // Supervision is established before registration. From here the child is
     // supervised, and `held` moves into the supervisor. Nothing between the
-    // child's creation and this point can panic: the runtime was checked above,
-    // and the registration callback cannot panic (see `register_process`). So
-    // a child is never registered without a supervisor, nor supervised without
-    // an owner that receives its authority.
+    // child's creation and the registration call can panic: the runtime was
+    // checked above. The callback is not assumed panic-free by its type. It
+    // must publish the authority even when it unwinds (the owner's registration
+    // drops the authority into its state), so a child is never supervised
+    // without an owner that holds its authority.
     tokio::spawn(supervise(
         child,
         pid,

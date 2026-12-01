@@ -1281,10 +1281,30 @@ impl Termination {
 /// The registration a start gives its process owner to. Called as soon as the
 /// child exists, on every path that creates one.
 fn register_process(termination: Arc<std::sync::Mutex<Termination>>) -> impl FnOnce(ProcessAuthority) + Send {
-    move |authority| {
-        // Cannot panic: the child exists and this is its only owner, so a
-        // poisoned lock must not leave it unregistered.
-        let mut state = termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    move |authority| drop(Registration { termination, authority: Some(authority) })
+}
+
+/// Publishes a process authority into its owner when dropped, so the
+/// authority cannot be dropped unpublished. A dropped authority closes its
+/// control channel and its supervisor ends the child, while the launch guard
+/// would see no process and release the tree. The owner must therefore
+/// receive the authority on every path, including a panic that unwinds through
+/// the registration. The guard's own unwinding drop runs before the launch's
+/// guard does, so the owner is already set when that guard looks at it.
+struct Registration {
+    termination: Arc<std::sync::Mutex<Termination>>,
+    authority: Option<ProcessAuthority>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let Some(authority) = self.authority.take() else {
+            return;
+        };
+        // Runs while a panic may be unwinding, so it must not panic. A poisoned
+        // lock is read anyway: a launch's child is registered only once, and
+        // its owner must not be lost to an earlier panic in another flow.
+        let mut state = self.termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.process.is_none() {
             state.process = Some(authority);
         } else {
@@ -1317,6 +1337,47 @@ mod registration_tests {
 
         let state = termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(state.process.is_some(), "the registered authority is stored");
+    }
+
+    /// A registration that unwinds after taking the authority still publishes
+    /// it. Without that, the authority closes its control channel, the
+    /// supervisor ends the child, and nothing in the owner can observe it.
+    #[tokio::test]
+    async fn a_registration_that_unwinds_still_publishes_the_authority() {
+        let termination = released_termination();
+        let (authority, _kills) = crate::process_tree::fake_authority(|_| true);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _registration = Registration {
+                termination: termination.clone(),
+                authority: Some(authority),
+            };
+            panic!("the registration unwinds after taking the authority");
+        }));
+        assert!(outcome.is_err());
+        let state = termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(state.process.is_some(), "the unwinding registration published the authority");
+    }
+
+    /// The launch guard must not release a tree whose registration unwound. It
+    /// sees the published process, so the capacity stays with the tree until
+    /// the supervisor's report settles it. The guard is declared first, so it
+    /// drops after the registration during unwinding, as in a real launch.
+    #[tokio::test]
+    async fn a_launch_whose_registration_unwinds_keeps_its_tree() {
+        let termination = Arc::new(std::sync::Mutex::new(Termination::default()));
+        let (authority, _kills) = crate::process_tree::fake_authority(|_| true);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = LaunchGuard::arm(termination.clone());
+            let _registration = Registration {
+                termination: termination.clone(),
+                authority: Some(authority),
+            };
+            panic!("the launch panics after its registration");
+        }));
+        assert!(outcome.is_err());
+        let state = termination.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!state.cleaned, "a launch with a published process is not released");
+        assert!(state.process.is_some());
     }
 }
 
@@ -1986,21 +2047,43 @@ impl ProjectRunLease {
 impl Drop for ProjectRunLease {
     fn drop(&mut self) {
         // Owners lock first, then termination, the same order everywhere. Runs
-        // during unwinding, so a poisoned map keeps the capacity with the lost
-        // entry instead of panicking or releasing it.
-        let Ok(mut owners) = self.owners.lock() else {
-            std::mem::forget(self.permit.take());
-            return;
-        };
+        // during unwinding, so it must not panic. On a poisoned map the entry is
+        // retained with its capacity, never removed: a release decided from a
+        // poisoned map is not trusted. Stop or shutdown settles it later.
+        let mut owners = self.owners.lock_owner_map();
+        let poisoned = self.owners.is_poisoned();
         let Some(owner) = owners.get_mut(&self.conversation_id).filter(|owner| owner.run_id == self.run_id) else {
             return;
         };
-        if owner.tree.is_released() {
+        if !poisoned && owner.tree.is_released() {
             owners.remove(&self.conversation_id);
         } else {
             owner.held = true;
             owner.permit = self.permit.take();
         }
+    }
+}
+
+/// Locks an owner map for the executor's admission and lifecycle reads. A map
+/// poisoned by an earlier panic is read through its guard, so the poller and
+/// the commands keep running and still count the owners it holds. Its entries
+/// are retained, never released, so a poisoned read refuses rather than
+/// admits. Each recovered read is reported, so a corrupted owner map is visible.
+trait LockOwnerMap<T> {
+    fn lock_owner_map(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockOwnerMap<T> for std::sync::Mutex<T> {
+    fn lock_owner_map(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| {
+            // `eprintln!` panics when stderr cannot be written, and this runs in
+            // drops that may be unwinding, so the write's result is ignored.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"[executor] an owner map was poisoned by an earlier panic; reading it as it stands\n",
+            );
+            poisoned.into_inner()
+        })
     }
 }
 
@@ -2282,17 +2365,13 @@ impl Drop for PrHelperLease {
         // held helper is not announced Stopped: it is Stopping until it ends.
         // The announcement is made under the same lock: a new owner registers
         // under that lock and announces `Running` only afterwards.
-        // Unwinding-safe: a poisoned map may be partly updated, so the entry is
-        // neither removed nor announced, and its capacity is kept with it.
-        let Ok(mut handles) = self.handles.lock() else {
-            std::mem::forget(self._permit.take());
-            if let Some(done_tx) = self.done_tx.take() {
-                let _ = done_tx.send(true);
-            }
-            return;
-        };
+        // Unwinding-safe: on a poisoned map the entry is retained with its
+        // capacity and not removed, so no release is decided from it (see
+        // `ProjectRunLease::drop`). A stop or shutdown settles it later.
+        let mut handles = self.handles.lock_owner_map();
+        let poisoned = self.handles.is_poisoned();
         if handles.get(&self.task_id).is_some_and(|owner| owner.run_id == self.run_id) {
-            if self.tree.is_released() {
+            if !poisoned && self.tree.is_released() {
                 handles.remove(&self.task_id);
                 if self.kind == PrOwnerKind::Helper {
                     self.events.agent_event(AgentEvent::RunState {
@@ -3548,7 +3627,7 @@ impl TaskExecutor {
     pub async fn running_task_count(&self) -> usize {
         self.running_handles.read().await.len()
             + self.reviewing_handles.read().await.len()
-            + self.pr_helper_handles.lock().unwrap().len()
+            + self.pr_helper_handles.lock_owner_map().len()
             + self.counted_project_run_count()
     }
 
@@ -3608,9 +3687,7 @@ impl TaskExecutor {
 
     fn cancel_project_runs(&self) {
         let senders = self
-            .project_runs
-            .lock()
-            .unwrap()
+            .project_runs.lock_owner_map()
             .values()
             .map(|owner| owner.cancel.clone())
             .collect::<Vec<_>>();
@@ -3635,7 +3712,7 @@ impl TaskExecutor {
         // rest from cancellation; the first failure is reported at the end.
         let mut task_ids = self.running_handles.read().await.keys().copied().collect::<Vec<_>>();
         task_ids.extend(self.reviewing_handles.read().await.keys().copied());
-        task_ids.extend(self.pr_helper_handles.lock().unwrap().keys().copied());
+        task_ids.extend(self.pr_helper_handles.lock_owner_map().keys().copied());
         // A tree whose termination is unconfirmed is retried here, and a shutdown
         // that cannot confirm it reports that instead of completing.
         task_ids.sort_unstable();
@@ -3721,7 +3798,7 @@ impl TaskExecutor {
         } else {
             None
         };
-        let mut owners = self.project_runs.lock().unwrap();
+        let mut owners = self.project_runs.lock_owner_map();
         if owners.contains_key(&conversation_id) {
             return Err("A Run is already active for this Conversation".into());
         }
@@ -3756,7 +3833,7 @@ impl TaskExecutor {
     /// by its own cancellation, so there is nothing to retry here.
     pub async fn recover_project_run(&self, conversation_id: Uuid) -> Result<(), String> {
         let (run_id, tree) = {
-            let owners = self.project_runs.lock().unwrap();
+            let owners = self.project_runs.lock_owner_map();
             match owners.get(&conversation_id) {
                 Some(owner) if owner.held => (owner.run_id, owner.tree.clone()),
                 _ => return Ok(()),
@@ -3765,7 +3842,7 @@ impl TaskExecutor {
         let killed = kill_held_tree(tree.termination(), false).await;
         if killed.is_ok() {
             let removed = {
-                let mut owners = self.project_runs.lock().unwrap();
+                let mut owners = self.project_runs.lock_owner_map();
                 let current = owners
                     .get(&conversation_id)
                     .is_some_and(|owner| owner.run_id == run_id && owner.tree.is_released());
@@ -3778,9 +3855,7 @@ impl TaskExecutor {
 
     /// Ids of Conversation Runs whose lease ended with an unconfirmed tree.
     fn held_project_runs(&self) -> Vec<Uuid> {
-        self.project_runs
-            .lock()
-            .unwrap()
+        self.project_runs.lock_owner_map()
             .iter()
             .filter(|(_, owner)| owner.held)
             .map(|(id, _)| *id)
@@ -3788,20 +3863,16 @@ impl TaskExecutor {
     }
 
     pub fn project_run_is_live(&self, conversation_id: Uuid) -> bool {
-        self.project_runs
-            .lock()
-            .unwrap()
+        self.project_runs.lock_owner_map()
             .contains_key(&conversation_id)
     }
 
     pub fn active_project_run_count(&self) -> usize {
-        self.project_runs.lock().unwrap().len()
+        self.project_runs.lock_owner_map().len()
     }
 
     pub(crate) fn counted_project_run_count(&self) -> usize {
-        self.project_runs
-            .lock()
-            .unwrap()
+        self.project_runs.lock_owner_map()
             .values()
             .filter(|owner| owner.counts_as_agent)
             .count()
@@ -3811,7 +3882,7 @@ impl TaskExecutor {
     /// left, so the signal is recorded without requiring one. Follow it with
     /// [`Self::recover_project_run`] to retry an unconfirmed tree.
     pub fn stop_project_run(&self, conversation_id: Uuid) -> Result<(), String> {
-        let owners = self.project_runs.lock().unwrap();
+        let owners = self.project_runs.lock_owner_map();
         let owner = owners.get(&conversation_id).ok_or("No live Run for this Conversation")?;
         owner.cancel.send_replace(true);
         Ok(())
@@ -3858,7 +3929,7 @@ impl TaskExecutor {
                 task_ids.insert(*task_id);
             }
         }
-        for (task_id, owner) in self.pr_helper_handles.lock().unwrap().iter() {
+        for (task_id, owner) in self.pr_helper_handles.lock_owner_map().iter() {
             if owner.kind == PrOwnerKind::Helper {
                 task_ids.insert(*task_id);
             }
@@ -4072,7 +4143,7 @@ impl TaskExecutor {
             // map holds a PR side-effect reservation, which is rewriting,
             // pushing or opening a pull request for this task's branch, and
             // counts for the same reason.
-            || self.pr_helper_handles.lock().unwrap().contains_key(&task_id)
+            || self.pr_helper_handles.lock_owner_map().contains_key(&task_id)
     }
 
     /// One poller pass, for tests that drive review admission from outside
@@ -8645,9 +8716,7 @@ impl TaskExecutor {
         let already_owned = self.running_handles.read().await.contains_key(&task_id)
             || self.reviewing_handles.read().await.contains_key(&task_id)
             || self
-                .pr_helper_handles
-                .lock()
-                .unwrap()
+                .pr_helper_handles.lock_owner_map()
                 .contains_key(&task_id);
         if already_owned {
             return Err(PrHelperRefusal::TaskAlreadyOwned);
@@ -8750,9 +8819,7 @@ impl TaskExecutor {
     ) -> Result<PrHelperLease, String> {
         let _process_admission = self.process_admission.enter()?;
         let in_progress = self
-            .pr_helper_handles
-            .lock()
-            .unwrap()
+            .pr_helper_handles.lock_owner_map()
             .get(&task_id)
             .is_some_and(|owner| owner.kind == PrOwnerKind::SideEffect);
         if in_progress {
@@ -8773,14 +8840,14 @@ impl TaskExecutor {
     /// registration is made under the task's lifecycle lease, so a caller
     /// that holds that lease gets a settled answer.
     pub fn pr_helper_owns(&self, task_id: Uuid) -> bool {
-        self.pr_helper_handles.lock().unwrap().contains_key(&task_id)
+        self.pr_helper_handles.lock_owner_map().contains_key(&task_id)
     }
 
     /// Names the pull request flow that owns `task_id`, for a refusal that
     /// must say what it waits for. A side-effect owner covers publication and
     /// pull request creation, both of which depend on the Task's link.
     pub fn pr_flow_holder(&self, task_id: Uuid) -> Option<&'static str> {
-        self.pr_helper_handles.lock().unwrap().get(&task_id).map(|owner| match owner.kind {
+        self.pr_helper_handles.lock_owner_map().get(&task_id).map(|owner| match owner.kind {
             PrOwnerKind::Helper => "A pull request helper run",
             PrOwnerKind::SideEffect => "A pull request publication or creation",
         })
@@ -8799,7 +8866,7 @@ impl TaskExecutor {
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let run_id = Uuid::new_v4();
         let tree = ProcessOwner::new();
-        let previous = self.pr_helper_handles.lock().unwrap().insert(
+        let previous = self.pr_helper_handles.lock_owner_map().insert(
             task_id,
             PrHelperOwner {
                 run_id,
@@ -8852,7 +8919,7 @@ impl TaskExecutor {
     /// changed, and the caller must refuse whatever it was about to do.
     async fn end_pr_helper_owner_under_lease(&self, task_id: Uuid) -> Result<bool, String> {
         let entry = {
-            let map = self.pr_helper_handles.lock().unwrap();
+            let map = self.pr_helper_handles.lock_owner_map();
             map.get(&task_id)
                 .map(|o| (o.cancel.clone(), o.done.clone(), o.kind))
         };
@@ -8886,7 +8953,7 @@ impl TaskExecutor {
     /// the reason, so the caller refuses whatever it was about to do.
     async fn retry_held_pr_owner(&self, task_id: Uuid) -> Result<(), String> {
         let (run_id, tree) = {
-            let map = self.pr_helper_handles.lock().unwrap();
+            let map = self.pr_helper_handles.lock_owner_map();
             match map.get(&task_id) {
                 Some(owner) if owner.held => (owner.run_id, owner.tree.clone()),
                 _ => return Ok(()),
@@ -8898,7 +8965,7 @@ impl TaskExecutor {
             )
         })?;
         let removed = {
-            let mut map = self.pr_helper_handles.lock().unwrap();
+            let mut map = self.pr_helper_handles.lock_owner_map();
             let current = map
                 .get(&task_id)
                 .is_some_and(|owner| owner.run_id == run_id && owner.tree.is_released());
@@ -9540,9 +9607,7 @@ impl TaskExecutor {
         // slip in between the other's check and its registration. Declining
         // leaves the task in `AiReview`, and the next pass retries it.
         if self
-            .pr_helper_handles
-            .lock()
-            .unwrap()
+            .pr_helper_handles.lock_owner_map()
             .contains_key(&task_id)
         {
             return;
@@ -10578,9 +10643,7 @@ impl TaskExecutor {
         let mut ids: Vec<Uuid> = self.running_handles.read().await.keys().copied().collect();
         ids.extend(self.reviewing_handles.read().await.keys().copied());
         ids.extend(
-            self.pr_helper_handles
-                .lock()
-                .unwrap()
+            self.pr_helper_handles.lock_owner_map()
                 .iter()
                 .filter_map(|(task_id, owner)| {
                     (owner.kind == PrOwnerKind::Helper).then_some(*task_id)
@@ -10671,9 +10734,7 @@ impl TaskExecutor {
         // live until the helper drops it, so the UI can show Stopping rather
         // than disappearing early. Side-effect reservations share the map but
         // are not provider runs and are intentionally excluded.
-        self.pr_helper_handles
-            .lock()
-            .unwrap()
+        self.pr_helper_handles.lock_owner_map()
             .get(&task_id)
             .and_then(|owner| {
                 (owner.kind == PrOwnerKind::Helper).then_some(if *owner.cancel.borrow() {
@@ -16886,9 +16947,7 @@ mod tests {
         let conversation = Uuid::new_v4();
         let stale = executor.begin_project_run(conversation, false).await.unwrap();
         executor
-            .project_runs
-            .lock()
-            .unwrap()
+            .project_runs.lock_owner_map()
             .get_mut(&conversation)
             .expect("the owner exists")
             .run_id = Uuid::new_v4();
@@ -17102,9 +17161,7 @@ mod tests {
         let stale_conversation = Uuid::new_v4();
         let stale = executor.begin_project_run(stale_conversation, true).await.unwrap();
         executor
-            .project_runs
-            .lock()
-            .unwrap()
+            .project_runs.lock_owner_map()
             .get_mut(&stale_conversation)
             .expect("the owner exists")
             .run_id = Uuid::new_v4();
@@ -32123,7 +32180,7 @@ VERDICT: APPROVED"
             assert_eq!(executor.running_task_count().await, 0, "no owner exists");
             assert!(executor.running_handles.read().await.is_empty());
             assert!(executor.reviewing_handles.read().await.is_empty());
-            assert!(executor.pr_helper_handles.lock().unwrap().is_empty());
+            assert!(executor.pr_helper_handles.lock_owner_map().is_empty());
             assert_eq!(executor.active_project_run_count(), 0);
             assert_eq!(
                 board_json(&executor).await,
@@ -32546,7 +32603,7 @@ VERDICT: APPROVED"
         }
 
         fn no_owner(executor: &TaskExecutor, id: Uuid) -> bool {
-            !executor.pr_helper_handles.lock().unwrap().contains_key(&id)
+            !executor.pr_helper_handles.lock_owner_map().contains_key(&id)
         }
 
         #[tokio::test]
