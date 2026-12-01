@@ -434,24 +434,28 @@ async fn run_bounded_with(
 ) -> Result<BoundedRun, BoundedError> {
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let deadline = tokio::time::Instant::now() + timeout;
-    let launched = match launch_supervised(command, None, Box::new(()), launch, |_| {}) {
+    // Registered at creation, so a run that is still in flight is reachable by
+    // recovery and by shutdown, not only after its future is dropped.
+    let launched = match launch_supervised(command, None, Box::new(()), launch, |authority| registry.register(authority.clone())) {
         Ok(launched) => launched,
         Err(LaunchFailure::NotCreated(error) | LaunchFailure::LeaseNotMarked(error)) => {
             return Err(BoundedError::NotStarted(error));
         }
         Err(LaunchFailure::Created { message, authority }) => {
-            let owner = RunOwner { authority: Some(authority), registry };
-            return Err(match owner.authority().end(CONFIRM_WAIT).await {
+            let owner = RunOwner { authority: Some(authority) };
+            let outcome = match owner.authority().end(CONFIRM_WAIT).await {
                 Ok(()) => BoundedError::Ended(message),
                 Err(reason) => BoundedError::Unconfirmed(reason),
-            });
+            };
+            registry.prune();
+            return Err(outcome);
         }
     };
     let Launched { stdin, stdout, stderr, authority, .. } = launched;
     // From here the owner is held by this future. Every exit of this function,
     // including the drop of the future by a cancelled or panicking caller, goes
-    // through `RunOwner::drop`, which keeps an unconfirmed tree reachable.
-    let owner = RunOwner { authority: Some(authority), registry };
+    // through `RunOwner::drop`, which requests the end of an unconfirmed tree.
+    let owner = RunOwner { authority: Some(authority) };
     // Closing stdin tells the run nothing more is coming.
     drop(stdin);
 
@@ -460,22 +464,24 @@ async fn run_bounded_with(
         () = cancelled => Err(BoundedError::Cancelled),
         collected = collect_run(stdout, stderr, owner.authority(), max_output, deadline) => collected,
     };
-    match finished {
+    let outcome = match finished {
         Ok(run) => Ok(run),
         Err(error) => Err(end_run(&owner, error).await),
-    }
+    };
+    registry.prune();
+    outcome
 }
 
 /// The authority of one bounded run. A run that ends with its tree confirmed
-/// drops it without retention. Any other exit, including the drop of the run's
-/// future by a cancelled or panicking caller, requests the end of the tree and
-/// keeps the authority in [`RETAINED`] until a confirmed end is observed.
-struct RunOwner<'a> {
+/// has no further effect. Any other exit, including the drop of the run's future
+/// by a cancelled or panicking caller, requests the end of the tree. The tree is
+/// already in the registry from its creation, so it stays reachable until a
+/// confirmed end is observed.
+struct RunOwner {
     authority: Option<ProcessAuthority>,
-    registry: &'a RunRegistry,
 }
 
-impl RunOwner<'_> {
+impl RunOwner {
     fn authority(&self) -> &ProcessAuthority {
         self.authority
             .as_ref()
@@ -483,26 +489,26 @@ impl RunOwner<'_> {
     }
 }
 
-impl Drop for RunOwner<'_> {
+impl Drop for RunOwner {
     fn drop(&mut self) {
-        let Some(authority) = self.authority.take() else {
-            return;
-        };
-        if is_confirmed(&authority) {
-            return;
+        // The registry holds this tree from its creation, so the drop only asks
+        // for the end. An unconfirmed tree stays reachable through the registry.
+        if let Some(authority) = self.authority.take() {
+            if !is_confirmed(&authority) {
+                authority.request_kill();
+            }
         }
-        authority.request_kill();
-        self.registry.retain(authority);
     }
 }
 
-/// Authorities of run trees that were not confirmed ended. A supervisor answers
-/// kill requests only while a sender for its control channel exists, so a
-/// registry is what keeps an unconfirmed tree reachable after its caller is gone.
-/// A tree leaves it once a confirmed end is observed; see [`RunRegistry::recover`].
+/// Authorities of every run tree that is not yet confirmed ended, from its
+/// creation. A supervisor answers kill requests only while a sender for its
+/// control channel exists, so a registry is what keeps a tree reachable after its
+/// caller is gone, and what lets shutdown reach a run that is still in flight. A
+/// tree leaves it once a confirmed end is observed; see [`RunRegistry::recover`].
 pub(crate) struct RunRegistry(StdMutex<Vec<ProcessAuthority>>);
 
-/// The registry of this process. Every run that ends unconfirmed is kept here.
+/// The registry of this process. Every bounded run tree is kept here until confirmed.
 static RETAINED: RunRegistry = RunRegistry::new();
 
 impl RunRegistry {
@@ -510,10 +516,16 @@ impl RunRegistry {
         Self(StdMutex::new(Vec::new()))
     }
 
-    fn retain(&self, authority: ProcessAuthority) {
+    fn register(&self, authority: ProcessAuthority) {
         let mut retained = lock(&self.0);
         retained.retain(|held| !is_confirmed(held));
         retained.push(authority);
+    }
+
+    /// Drops the confirmed trees. Called when a run finishes, so an ordinary run
+    /// leaves nothing behind.
+    fn prune(&self) {
+        lock(&self.0).retain(|held| !is_confirmed(held));
     }
 
     /// Requests the end of every retained tree that is not yet confirmed, waiting
@@ -601,7 +613,7 @@ async fn finished_report(exit: &mut watch::Receiver<ExitReport>) -> Result<ExitR
 
 /// Ends a run that failed before it finished, and reports the failure. When the
 /// end cannot be confirmed, that is the failure instead.
-async fn end_run(owner: &RunOwner<'_>, failure: BoundedError) -> BoundedError {
+async fn end_run(owner: &RunOwner, failure: BoundedError) -> BoundedError {
     match owner.authority().end(CONFIRM_WAIT).await {
         Ok(()) => failure,
         Err(reason) => BoundedError::Unconfirmed(reason),
@@ -642,6 +654,10 @@ async fn supervise(
                 // The reap follows the signal, so the group is ended before the
                 // leader's id can be released.
                 reaper = child.take_child().map(reap);
+                // The reap runs concurrently and may release the id at any moment.
+                // A control kill selected before the reap is observed must not signal
+                // the number, so the group counts as reaped from here.
+                group.reaped();
             }
             status = reaped_leader(&mut reaper), if leader_done => {
                 let status = match status {
@@ -657,7 +673,6 @@ async fn supervise(
                     }
                 };
                 // Reaped: the tree is signalled only where its kernel allows it.
-                group.reaped();
                 let end = group.confirm(CONFIRM_WAIT).await;
                 let confirmed = end == TreeEnd::Confirmed;
                 exit.send_replace(Some(Ok(Exit { status, group: end })));
@@ -1739,6 +1754,36 @@ mod run_bounded_tests {
             .expect("the run finishes with its tree confirmed");
         assert!(run.status.success());
         assert!(lock(&registry.0).is_empty(), "an ordinary run is not retained");
+    }
+
+    /// A run that is still in flight, with its future alive and never cancelled, is
+    /// reachable by recovery from the moment it is created. Shutdown relies on
+    /// this: before the change the owner was registered only when the future was
+    /// dropped, so an in-flight tree was invisible to it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_in_flight_run_is_reachable_by_recovery_before_its_future_ends() {
+        let registry = Arc::new(RunRegistry::new());
+        let task_registry = registry.clone();
+        let task = tokio::spawn(async move {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg("sleep 600");
+            run_bounded_with(&mut command, Duration::from_secs(600), 1024, std::future::pending(), &task_registry, start_tree).await
+        });
+
+        // The owner is registered inside the launch, before the run future waits.
+        for _ in 0..500 {
+            if !lock(&registry.0).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lock(&registry.0).len(), 1, "the in-flight run is registered");
+        assert_eq!(registry.recover(CONFIRM_WAIT).await, 0, "recovery ends the in-flight tree");
+
+        let run = task.await.expect("the run task completes").expect("an ended run reports its status");
+        assert!(!run.status.success(), "the run was ended, not completed: {:?}", run.status);
+        assert!(lock(&registry.0).is_empty(), "a confirmed in-flight run leaves the registry");
     }
 
     /// Stdout over its cap is reported at once, even while a background

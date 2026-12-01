@@ -9227,7 +9227,7 @@ async fn own_pr_url_for_branch(working_dir: &str, branch: &str) -> Result<Option
 fn own_existing_pr_url(stdout: &[u8], branch: &str) -> Result<Option<String>, String> {
     let json: serde_json::Value =
         serde_json::from_slice(stdout).map_err(|e| format!("Failed to parse gh output: {}", e))?;
-    let listed = json.as_array().map(Vec::as_slice).unwrap_or_default();
+    let listed = json.as_array().ok_or_else(|| "gh output is not a JSON list".to_string())?;
 
     Ok(own_branch_pr(listed, branch)?
         .and_then(|item| item.get("url"))
@@ -9242,7 +9242,7 @@ fn own_existing_pr_url(stdout: &[u8], branch: &str) -> Result<Option<String>, St
 fn delivery_pr_url(stdout: &[u8], branch: &str) -> Result<Option<String>, String> {
     let json: serde_json::Value =
         serde_json::from_slice(stdout).map_err(|e| format!("Failed to parse gh output: {}", e))?;
-    let listed = json.as_array().map(Vec::as_slice).unwrap_or_default();
+    let listed = json.as_array().ok_or_else(|| "gh output is not a JSON list".to_string())?;
 
     let Some(own) = own_branch_pr(listed, branch)? else {
         return Ok(None);
@@ -34813,6 +34813,10 @@ mod tests {
                 Ok(Some(url.to_string()))
             );
             assert_eq!(delivery_pr_url(b"[]", "task-branch"), Ok(None));
+            // A successful exit with a non-list answer is an error, never "no pull request".
+            let not_a_list = delivery_pr_url(br#"{"url":"x"}"#, "task-branch").expect_err("not a list");
+            assert!(not_a_list.contains("not a JSON list"), "{not_a_list}");
+            assert!(own_existing_pr_url(b"null", "task-branch").is_err());
 
             let other = delivery_pr_url(own("task-other").as_bytes(), "task-branch")
                 .expect_err("another head");
