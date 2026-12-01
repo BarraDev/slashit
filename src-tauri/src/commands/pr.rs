@@ -5942,6 +5942,10 @@ async fn discover_own_replies(
 /// unconditionally, whether or not a real lease is backing the receiver.
 async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
     loop {
+        // `changed` reports only sends this receiver has not seen yet.
+        if *rx.borrow() {
+            return;
+        }
         match rx.changed().await {
             Ok(_) => {
                 if *rx.borrow() {
@@ -7263,7 +7267,8 @@ async fn create_pr_reserved(
     if let Some(base) = base.base.as_deref() {
         create_args.extend(["--base", base]);
     }
-    let pr_url = match run_gh_pr_create(&create_args, &working_dir).await {
+    let cancelled = pr_operation_cancelled(&reservation);
+    let pr_url = match run_gh_pr_create(&create_args, &working_dir, cancelled).await {
         Ok(answer) => confirm_created_pr(&working_dir, &attempt, answer).await?,
         Err(error) => {
             reconcile_failed_pr_create(state, task_uuid, &working_dir, &attempt, error).await?
@@ -7612,11 +7617,31 @@ enum GhCreateError {
     Failed(String),
 }
 
+/// The cancellation of a PR side-effect reservation, for [`run_gh_pr_create`]:
+/// it resolves when a lifecycle transition ends the flow. Without a reservation
+/// nothing can cancel the flow, so it never resolves.
+fn pr_operation_cancelled(
+    reservation: &Option<crate::queue::PrHelperLease>,
+) -> impl std::future::Future<Output = ()> {
+    let cancel = reservation.as_ref().map(|r| r.cancel_receiver());
+    async move {
+        match cancel {
+            Some(mut cancel) => wait_for_cancel(&mut cancel).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// Runs `gh pr create` with `args`, telling a process that could not be
 /// started from one that was started and failed. [`run_cmd`] cannot: its
-/// "Failed to run" covers the wait and the reading of the output too.
-async fn run_gh_pr_create(args: &[&str], cwd: &str) -> Result<String, GhCreateError> {
-    run_gh_pr_create_within(args, cwd, PR_CREATE_DEADLINE).await
+/// "Failed to run" covers the wait and the reading of the output too. Resolving
+/// `cancelled` ends the run, see [`run_bounded`].
+async fn run_gh_pr_create(
+    args: &[&str],
+    cwd: &str,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<String, GhCreateError> {
+    run_gh_pr_create_within(args, cwd, PR_CREATE_DEADLINE, cancelled).await
 }
 
 /// The bound on one `gh pr create`. Provisional: GitHub may still apply the
@@ -7636,35 +7661,45 @@ async fn run_gh_pr_create_within(
     args: &[&str],
     cwd: &str,
     deadline: std::time::Duration,
+    cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<String, GhCreateError> {
-    use crate::acp::v1::process::{run_bounded, BoundedError};
+    use crate::acp::v1::process::run_bounded;
     let mut command = crate::host_process::tokio_command(program("gh"));
     command.args(args).current_dir(cwd);
-    let run = run_bounded(&mut command, deadline, PR_CREATE_OUTPUT_LIMIT, std::future::pending())
+    let run = run_bounded(&mut command, deadline, PR_CREATE_OUTPUT_LIMIT, cancelled)
         .await
-        .map_err(|error| match error {
-            BoundedError::NotStarted(e) => GhCreateError::NotSpawned(format!("Failed to run gh: {e}")),
-            // A created process may have applied the request, so it is never NotSpawned.
-            BoundedError::Ended(reason) => {
-                GhCreateError::Failed(format!("gh was started and ended before it ran ({reason})"))
-            }
-            BoundedError::TimedOut => GhCreateError::Failed(format!(
-                "gh did not answer within {deadline:?}, so its process was ended"
-            )),
-            BoundedError::OutputTooLarge(limit) => {
-                GhCreateError::Failed(format!("gh wrote more than {limit} bytes of output"))
-            }
-            BoundedError::Read(e) => GhCreateError::Failed(format!("reading gh's output failed: {e}")),
-            BoundedError::Cancelled => GhCreateError::Failed("gh was cancelled".into()),
-            BoundedError::Unconfirmed(reason) => GhCreateError::Failed(format!(
-                "gh was started, and its process could not be confirmed ended ({reason})"
-            )),
-        })?;
+        .map_err(|error| gh_create_run_error(error, deadline))?;
     if !run.status.success() {
         let stderr = String::from_utf8_lossy(&run.stderr);
         return Err(GhCreateError::Failed(format!("gh failed: {stderr}")));
     }
     Ok(String::from_utf8_lossy(&run.stdout).trim().to_string())
+}
+
+/// How a run that [`run_bounded`] did not finish maps to a `gh pr create`
+/// outcome. Only `NotStarted`, a process that was never created, is
+/// `NotSpawned`. `Ended`, `Cancelled` and `Unconfirmed` are all `Failed`, and
+/// classify as `Unknown`, so the record of the request stays.
+fn gh_create_run_error(error: crate::acp::v1::process::BoundedError, deadline: std::time::Duration) -> GhCreateError {
+    use crate::acp::v1::process::BoundedError;
+    match error {
+        BoundedError::NotStarted(e) => GhCreateError::NotSpawned(format!("Failed to run gh: {e}")),
+        // A created process may have applied the request, so it is never NotSpawned.
+        BoundedError::Ended(reason) => {
+            GhCreateError::Failed(format!("gh was started and ended before it ran ({reason})"))
+        }
+        BoundedError::TimedOut => GhCreateError::Failed(format!(
+            "gh did not answer within {deadline:?}, so its process was ended"
+        )),
+        BoundedError::OutputTooLarge(limit) => {
+            GhCreateError::Failed(format!("gh wrote more than {limit} bytes of output"))
+        }
+        BoundedError::Read(e) => GhCreateError::Failed(format!("reading gh's output failed: {e}")),
+        BoundedError::Cancelled => GhCreateError::Failed("gh was cancelled".into()),
+        BoundedError::Unconfirmed(reason) => GhCreateError::Failed(format!(
+            "gh was started, and its process could not be confirmed ended ({reason})"
+        )),
+    }
 }
 
 /// The messages with which GitHub refuses a `createPullRequest` request on
@@ -9281,9 +9316,6 @@ async fn find_existing_pr_for_branch(
     working_dir: &str,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    if branch.trim().is_empty() {
-        return Ok(None);
-    }
     let branch = checked_task_branch(branch)?;
 
     let output = list_existing_prs(working_dir, branch).await?;
@@ -34557,6 +34589,7 @@ mod tests {
                     &["pr", "create"],
                     dir.path().to_str().unwrap(),
                     std::time::Duration::from_millis(300),
+                    std::future::pending::<()>(),
                 )
                 .await
                 .expect_err("the parked gh does not answer within its deadline");
@@ -34656,13 +34689,11 @@ mod tests {
             }
 
             /// A lifecycle transition that arrives while a PR operation is
-            /// inside a `gh` call it cannot interrupt is bounded, and
-            /// refuses truthfully rather than waiting for the network. The
-            /// operation it asked to end stops at its next step boundary: the
-            /// PR it had already opened is reported, not linked, and asking
-            /// again rediscovers that same PR instead of opening a second.
+            /// inside a `gh` call ends that `gh` process rather than waiting
+            /// for the network. The cancelled operation links nothing, and the
+            /// Task is not left running.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_transition_during_a_pr_operation_is_bounded_and_the_retry_finds_the_same_pr()
+            async fn a_transition_during_a_pr_operation_ends_its_gh_and_links_nothing()
             {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
@@ -34688,9 +34719,11 @@ mod tests {
                 wait_until(|| gh.is_parked()).await;
 
                 // The same lease-then-end every status-changing front door
-                // performs.
+                // performs. The transition ends the parked gh: the operation is
+                // cancelled, its process is ended, and the transition does not
+                // wait for gh to answer.
                 let started = std::time::Instant::now();
-                let refused = {
+                let ended = {
                     let _lease = state.task_lifecycle_locks.acquire(task_id).await.expect(
                         "the PR operation does not hold the lifecycle lease while it waits on gh",
                     );
@@ -34699,26 +34732,22 @@ mod tests {
                     crate::lifecycle::end_active_ownership(running, task_id).await
                 };
                 let waited = started.elapsed();
-                let reason =
-                    refused.expect_err("an operation inside gh cannot be ended on the spot");
-                assert!(
-                    reason.contains("still finishing up"),
-                    "the refusal must be actionable: {reason}"
-                );
                 assert!(
                     waited < std::time::Duration::from_secs(13),
-                    "the transition must be bounded by the shutdown window, not by gh: {waited:?}"
+                    "the transition must be bounded by the shutdown window: {waited:?}"
                 );
+                if let Err(reason) = &ended {
+                    panic!("the transition ends the parked gh and succeeds: {reason}");
+                }
 
-                gh.release();
                 let first_err = tokio::time::timeout(std::time::Duration::from_secs(10), first)
                     .await
-                    .expect("the released operation must finish")
+                    .expect("the cancelled operation must finish")
                     .expect("the operation task must not panic")
-                    .expect_err("an operation asked to end does not go on to link its PR");
+                    .expect_err("a cancelled operation does not link its PR");
                 assert!(
-                    first_err.contains(pr_url),
-                    "the PR it had already opened must be named so it can be found again: {first_err}"
+                    first_err.contains("cancel") || first_err.contains("ended"),
+                    "the outcome names the cancellation: {first_err}"
                 );
                 {
                     let tasks = state.task.tasks.read().await;
@@ -34730,19 +34759,6 @@ mod tests {
                     !executor.is_task_running(task_id).await,
                     "the ended operation let go"
                 );
-
-                let retry = create_pr_inner(&state, &task_id.to_string())
-                    .await
-                    .expect("asking again rediscovers the PR and links it");
-                assert_eq!(retry, pr_url);
-                assert_eq!(
-                    gh.read_log().matches("pr\ncreate").count(),
-                    1,
-                    "the retry must find the existing PR, not open a second: {}",
-                    gh.read_log()
-                );
-                let tasks = state.task.tasks.read().await;
-                assert_eq!(tasks.get(&task_id).unwrap().status, TaskStatus::PrCreated);
             }
 
             /// The flow's own reservation is retired inside the link, under
@@ -36380,12 +36396,12 @@ esac"#
 
                 let not_started = test_programs::scope(
                     [("gh", missing)],
-                    run_gh_pr_create(&["pr", "create"], cwd),
+                    run_gh_pr_create(&["pr", "create"], cwd, std::future::pending::<()>()),
                 )
                 .await;
                 let failed = test_programs::scope(
                     [("gh", failing)],
-                    run_gh_pr_create(&["pr", "create"], cwd),
+                    run_gh_pr_create(&["pr", "create"], cwd, std::future::pending::<()>()),
                 )
                 .await;
 
