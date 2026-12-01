@@ -12,7 +12,7 @@ use crate::domain::{
     AgentExecution, AgentLogEntry, AgentStatus, BranchOrigin, LogLevel, QaSignoff, QaStatus, Task,
     TaskPhase, TaskStatus,
 };
-use crate::events::{EventSink, SharedEventSink};
+use crate::events::{diagnostic_line, EventSink, SharedEventSink};
 use crate::queue::QueueManager;
 use crate::queue::admission::{Admission, AdmissionPermit, LockRecovering};
 use crate::queue::prompt::{build_fix_prompt, build_review_prompt, build_run_prompt};
@@ -2562,7 +2562,7 @@ impl<T: EventSink + ?Sized> AgentEmit for T {
     fn agent_event(&self, event: AgentEvent) {
         match serde_json::to_value(&event) {
             Ok(value) => self.emit_json("agent-event", value),
-            Err(e) => eprintln!("[executor] dropping agent event: {e}"),
+            Err(e) => diagnostic_line(format_args!("[executor] dropping agent event: {e}")),
         }
     }
 }
@@ -9467,8 +9467,7 @@ impl TaskExecutor {
                 // The first retry runs on the next pass.
                 pending.retry_at = std::time::Instant::now();
                 self.unconfirmed_review_admissions
-                    .lock()
-                    .unwrap()
+                    .lock_recovering()
                     .insert(task_id, pending);
                 self.events.agent_event(AgentEvent::Log {
                     task_id: task_id.to_string(),
@@ -9493,8 +9492,7 @@ impl TaskExecutor {
     async fn review_admission_unconfirmed(&self, task_id: Uuid) -> bool {
         let Some(pending) = self
             .unconfirmed_review_admissions
-            .lock()
-            .unwrap()
+            .lock_recovering()
             .get(&task_id)
             .cloned()
         else {
@@ -9508,8 +9506,7 @@ impl TaskExecutor {
             .is_some_and(|t| admission_settlement_needed(t, &pending));
         if !needed {
             self.unconfirmed_review_admissions
-                .lock()
-                .unwrap()
+                .lock_recovering()
                 .remove(&task_id);
             return true;
         }
@@ -9545,8 +9542,7 @@ impl TaskExecutor {
             // Confirmed durable, or the Task no longer needs it: nothing held.
             Ok(_) => {
                 self.unconfirmed_review_admissions
-                    .lock()
-                    .unwrap()
+                    .lock_recovering()
                     .remove(&task_id);
             }
             // Published or not, the record is not confirmed. Memory follows
@@ -9557,8 +9553,7 @@ impl TaskExecutor {
             Err(_) => {
                 pending.after_failed_retry();
                 self.unconfirmed_review_admissions
-                    .lock()
-                    .unwrap()
+                    .lock_recovering()
                     .insert(task_id, pending);
             }
         }
@@ -25880,8 +25875,7 @@ VERDICT: APPROVED"
             // Held with no retry due: the review must still decline.
             executor
                 .unconfirmed_review_admissions
-                .lock()
-                .unwrap()
+                .lock_recovering()
                 .insert(
                     task_id,
                     UnsettledAdmission {
@@ -33107,10 +33101,56 @@ VERDICT: APPROVED"
             assert!(restarted.worker_recovery_refusal().is_some());
         }
 
+        /// The periodic pass reads a held admission through a poisoned map. The
+        /// poller must neither panic nor drop the hold: the next pass settles it
+        /// as recovery once storage accepts writes again.
+        #[tokio::test]
+        async fn poisoned_review_admission_map_does_not_panic_poller() {
+            let (executor, _temps) = test_executor();
+            let (id, project) = resolved(&executor).await;
+            let at = publish_marker(&executor, id).await;
+            let fault = slashit_durable_fs::fault::fail_every(
+                slashit_durable_fs::Stage::CreateTemp,
+                std::io::ErrorKind::Other,
+            );
+            executor
+                .settle_unconfirmed_review_admission(id, 1, at)
+                .await;
+            drop(fault);
+            assert!(held(&executor, id).is_some(), "setup: the Task is held");
+
+            let poisoner = executor.unconfirmed_review_admissions.clone();
+            let _ = std::thread::spawn(move || {
+                let _held = poisoner.lock().unwrap();
+                panic!("poisons the admission map");
+            })
+            .join();
+            assert!(executor.unconfirmed_review_admissions.is_poisoned());
+
+            // The hold is retried on the due pass, through the poisoned guard.
+            executor.poll_once_for_test().await;
+
+            let memory = executor.tasks.read().await[&id].clone();
+            assert!(
+                matches!(
+                    memory.worker_handoff.as_ref().unwrap().stage,
+                    WorkerHandoffStage::RecoveryRequired { .. }
+                ),
+                "the poller settles the hold: {:?}",
+                memory.worker_handoff.as_ref().unwrap().stage
+            );
+            assert!(held(&executor, id).is_none(), "a settled hold is released");
+            assert_memory_follows_file(&executor, project, id).await;
+            assert!(
+                executor.reviewing_handles.read().await.is_empty(),
+                "no reviewer started"
+            );
+        }
+
         /// Make a held admission's next retry due now, as if its backoff had
         /// passed.
         fn retry_due_now(executor: &TaskExecutor, id: Uuid) {
-            let mut held = executor.unconfirmed_review_admissions.lock().unwrap();
+            let mut held = executor.unconfirmed_review_admissions.lock_recovering();
             if let Some(held) = held.get_mut(&id) {
                 held.retry_at = std::time::Instant::now();
             }
@@ -33119,8 +33159,7 @@ VERDICT: APPROVED"
         fn held(executor: &TaskExecutor, id: Uuid) -> Option<UnsettledAdmission> {
             executor
                 .unconfirmed_review_admissions
-                .lock()
-                .unwrap()
+                .lock_recovering()
                 .get(&id)
                 .cloned()
         }

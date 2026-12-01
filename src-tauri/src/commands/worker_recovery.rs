@@ -3152,8 +3152,9 @@ mod tests {
         let fx = admitted_then_restarted().await;
         let executor = fx.state.executor.get().unwrap().clone();
 
-        // Repeated restart and reconciliation with no capacity: deterministic,
-        // and nothing is admitted a second time or launched.
+        // An admitted review whose attempt was interrupted is never run again
+        // automatically. The Task records recovery instead, and that holds on
+        // every restart, with or without capacity.
         let held = executor.hold_all_capacity_for_test();
         for _ in 0..3 {
             fx.state
@@ -3164,36 +3165,25 @@ mod tests {
                 .insert(fx.task_id, fx.on_disk());
             executor.poll_once_for_test().await;
             let task = fx.task().await;
-            assert_eq!(task.status, TaskStatus::AiReview);
-            assert!(task.worker_handoff_confirmed);
+            assert_eq!(task.status, TaskStatus::Error);
+            assert!(matches!(
+                task.worker_handoff.as_ref().map(|h| &h.stage),
+                Some(crate::domain::task::WorkerHandoffStage::RecoveryRequired { .. })
+            ));
             assert_eq!(started(&task), vec![1]);
-            assert_eq!(started(&fx.on_disk()), vec![1]);
             assert_eq!(completions(&task), 1);
         }
         assert!(!agent.invocations().contains("claude"));
 
-        // With capacity, exactly one review runs, to one outcome.
+        // Capacity does not change the outcome: the admitted review is not launched.
         drop(held);
         executor.poll_once_for_test().await;
         settle(&fx).await;
         executor.poll_once_for_test().await;
         settle(&fx).await;
         let task = fx.task().await;
-        let outcomes = task
-            .activity
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    ActivityKind::AiReviewFailed { .. }
-                        | ActivityKind::AiReviewSkipped { .. }
-                        | ActivityKind::AiReviewApproved { .. }
-                        | ActivityKind::AiReviewChangesRequested { .. }
-                )
-            })
-            .count();
-        assert_eq!(outcomes, 1, "one review, one outcome");
-        assert_eq!(completions(&task), 1);
+        assert_eq!(task.status, TaskStatus::Error);
+        assert!(!agent.invocations().contains("claude"), "an admitted review is never launched again");
         assert!(!task.is_ready_to_execute(), "no coding Worker is launched");
     }
 
