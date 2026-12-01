@@ -53,16 +53,53 @@ pub fn is_v2(bytes: &[u8]) -> bool {
 
 /// The one encoding of `record`. Decoding accepts only bytes that equal it.
 pub fn encode(record: &Record) -> String {
+    let mut bytes = [0u8; LEN];
+    encode_into(record, &mut bytes);
+    bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
+/// Writes the encoding of `record` into `out` without allocating. A child
+/// between fork and exec uses this, so it must not touch the heap.
+pub fn encode_into(record: &Record, out: &mut [u8; LEN]) {
     let (state, attempt, pid) = match *record {
-        Record::Intent(attempt) => ('I', attempt, 0),
-        Record::Group { attempt, pid } => ('G', attempt, pid),
+        Record::Intent(attempt) => (b'I', attempt, 0),
+        Record::Group { attempt, pid } => (b'G', attempt, pid),
     };
-    let body = format!(
-        "{TAG} {state} {:016x} {:032x} {pid:010} ",
-        attempt.id, attempt.nonce
-    );
-    debug_assert_eq!(body.len(), BODY_LEN);
-    format!("{body}{}\n", checksum(body.as_bytes()))
+    out[..TAG.len()].copy_from_slice(TAG.as_bytes());
+    out[6] = b' ';
+    out[7] = state;
+    out[8] = b' ';
+    put_hex(&mut out[9..25], u128::from(attempt.id));
+    out[25] = b' ';
+    put_hex(&mut out[26..58], attempt.nonce);
+    out[58] = b' ';
+    put_dec(&mut out[59..69], pid);
+    out[69] = b' ';
+    let digest = Sha256::digest(&out[..BODY_LEN]);
+    for (index, byte) in digest[..8].iter().enumerate() {
+        out[BODY_LEN + 2 * index] = HEX[usize::from(byte >> 4)];
+        out[BODY_LEN + 2 * index + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    out[LEN - 1] = b'\n';
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// Lowercase hex, zero-padded to the width of `out`, most significant digit first.
+fn put_hex(out: &mut [u8], value: u128) {
+    let width = out.len();
+    for (index, slot) in out.iter_mut().enumerate() {
+        let shift = 4 * (width - 1 - index);
+        *slot = HEX[((value >> shift) & 0x0f) as usize];
+    }
+}
+
+/// Decimal, zero-padded to the width of `out`.
+fn put_dec(out: &mut [u8], mut value: u32) {
+    for slot in out.iter_mut().rev() {
+        *slot = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
 }
 
 /// Decodes a record. Any byte string that is not exactly the encoding of a
@@ -104,18 +141,44 @@ pub fn is_exact_intent(on_disk: &[u8], attempt: Attempt) -> bool {
     on_disk == encode(&Record::Intent(attempt)).as_bytes()
 }
 
-fn checksum(body: &[u8]) -> String {
-    use std::fmt::Write;
-    let digest = Sha256::digest(body);
-    digest[..8].iter().fold(String::with_capacity(16), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The encoding as it was first written, with `format!`. Pins the byte
+    /// format, so the allocation-free encoder cannot change what is on disk.
+    fn reference_encode(record: &Record) -> String {
+        use std::fmt::Write;
+        let (state, attempt, pid) = match *record {
+            Record::Intent(attempt) => ('I', attempt, 0),
+            Record::Group { attempt, pid } => ('G', attempt, pid),
+        };
+        let body = format!("{TAG} {state} {:016x} {:032x} {pid:010} ", attempt.id, attempt.nonce);
+        let digest = Sha256::digest(body.as_bytes());
+        let check = digest[..8].iter().fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+        format!("{body}{check}\n")
+    }
+
+    #[test]
+    fn the_allocation_free_encoder_keeps_the_byte_format() {
+        for record in [
+            Record::Intent(Attempt { id: 0, nonce: 0 }),
+            Record::Intent(Attempt { id: u64::MAX, nonce: u128::MAX }),
+            Record::Group {
+                attempt: Attempt { id: 7, nonce: 0x0123_4567_89ab_cdef_0011_2233_4455_6677 },
+                pid: 4242,
+            },
+            Record::Group {
+                attempt: Attempt { id: 1, nonce: 2 },
+                pid: u32::MAX,
+            },
+        ] {
+            assert_eq!(encode(&record), reference_encode(&record), "{record:?}");
+        }
+    }
 
     const A: Attempt = Attempt {
         id: 7,

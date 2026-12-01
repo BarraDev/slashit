@@ -205,6 +205,70 @@ mod imp {
         }
     }
 
+    /// Records the calling child's own process group as a v2 group record, from
+    /// inside `pre_exec`. The child runs this between fork and exec, so it does
+    /// no allocation and takes no lock. The record is on the stack, the write is
+    /// positional (`pwrite`), so the file offset that parent and child share is
+    /// not used, and the data is synced before this returns. Any failure makes
+    /// the spawn fail, which keeps the provider from ever executing unrecorded.
+    ///
+    /// Only the calls in POSIX's async-signal-safe list are used: `getpgid`,
+    /// `pwrite` and `fdatasync`. Error values come from `errno` and are not
+    /// formatted here.
+    // Unused outside tests until the launch path installs it (the next change).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_own_group_in_child(
+        fd: libc::c_int,
+        attempt: super::record::Attempt,
+    ) -> io::Result<()> {
+        // Safety: `getpgid(0)` reads the calling process's group and has no other effect.
+        let group = unsafe { libc::getpgid(0) };
+        if group <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let record = super::record::Record::Group {
+            attempt,
+            pid: group as u32,
+        };
+        let mut bytes = [0u8; super::record::LEN];
+        super::record::encode_into(&record, &mut bytes);
+        write_all_at(fd, &bytes, 0)?;
+        loop {
+            // Safety: `fdatasync` on a descriptor this process inherited has no other effect.
+            if unsafe { libc::fdatasync(fd) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Writes all of `bytes` at `offset` with `pwrite`, retrying partial writes
+    /// and interrupted calls. A zero-byte write is an error, so the loop ends.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn write_all_at(fd: libc::c_int, mut bytes: &[u8], mut offset: libc::off_t) -> io::Result<()> {
+        while !bytes.is_empty() {
+            // Safety: `bytes` is valid for `bytes.len()` reads for the duration of the call.
+            let written = unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), offset) };
+            if written < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            let written = written as usize;
+            if written == 0 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            bytes = &bytes[written..];
+            offset += written as libc::off_t;
+        }
+        Ok(())
+    }
+
     /// Replaces the record in place and never truncates it first. A failed write
     /// can then leave the old mark or a partial pid, and neither reads as absence.
     fn write_record(file: &std::fs::File, contents: &str) -> io::Result<()> {
@@ -1004,5 +1068,83 @@ mod admission_on_every_platform {
     fn a_new_attempt_is_never_provable_on_this_platform() {
         let dir = tempfile::tempdir().unwrap();
         assert!(prove_absent(&dir.path().join("task.lock")).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod child_record_tests {
+    use super::imp::record_own_group_in_child;
+    use super::record::{self, Attempt, Record};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+
+    const ATTEMPT: Attempt = Attempt {
+        id: 9,
+        nonce: 0xfeed_face_0bad_f00d_0123_4567_89ab_cdef,
+    };
+
+    /// A lease file holding the parent's intent, opened read and write as a lease is.
+    fn intent_file(dir: &Path) -> (std::fs::File, std::path::PathBuf) {
+        let path = dir.join("task.lock");
+        std::fs::write(&path, record::encode(&Record::Intent(ATTEMPT))).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        (file, path)
+    }
+
+    /// A command that leaves `marker` behind if, and only if, it executes.
+    fn marking_command(marker: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("touch '{}'", marker.display()));
+        command.process_group(0);
+        command
+    }
+
+    #[test]
+    fn a_child_records_its_own_group_before_it_executes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, path) = intent_file(dir.path());
+        let marker = dir.path().join("executed");
+        let fd = file.as_raw_fd();
+        let mut command = marking_command(&marker);
+        // Safety: the hook calls only the functions `record_own_group_in_child` documents.
+        unsafe {
+            command.pre_exec(move || record_own_group_in_child(fd, ATTEMPT));
+        }
+        let mut child = command.spawn().expect("the record succeeds, so the spawn succeeds");
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        assert!(marker.exists(), "the provider executed");
+        let recorded = std::fs::read(&path).unwrap();
+        assert_eq!(
+            record::decode(&recorded),
+            Ok(Record::Group { attempt: ATTEMPT, pid }),
+            "the group recorded by the child is its own pid"
+        );
+    }
+
+    #[test]
+    fn a_failed_child_record_stops_the_provider_before_it_executes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_file, path) = intent_file(dir.path());
+        let marker = dir.path().join("executed");
+        let mut command = marking_command(&marker);
+        // A descriptor that is not open, so the record write fails.
+        unsafe {
+            command.pre_exec(move || record_own_group_in_child(-1, ATTEMPT));
+        }
+        assert!(command.spawn().is_err(), "a failed record fails the spawn");
+        assert!(!marker.exists(), "the provider never executed");
+        assert_eq!(
+            record::decode(&std::fs::read(&path).unwrap()),
+            Ok(Record::Intent(ATTEMPT)),
+            "the parent's intent is untouched"
+        );
     }
 }
