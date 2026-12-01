@@ -367,10 +367,23 @@ pub fn run() {
                     let terminals: Vec<_> = app_handle.state::<AppState>().pty.sessions.lock().await.drain().map(|(_, session)| session).collect();
                     pty::manager::end_sessions(terminals).await;
                     // Auxiliary process trees that were not confirmed ended are ended
-                    // again here: their process groups outlive this process.
-                    let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
-                    if unended > 0 {
-                        eprintln!("SlashIt: {unended} auxiliary process tree(s) could not be confirmed ended at shutdown");
+                    // again here, and the owners are kept until each is confirmed:
+                    // their process groups outlive this process, and the same
+                    // fail-closed rule as the executor drain applies (no timeout
+                    // into a release). Each attempt is bounded by CONFIRM_WAIT.
+                    let mut attempts = 0u32;
+                    loop {
+                        let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
+                        if unended == 0 {
+                            break;
+                        }
+                        attempts += 1;
+                        if attempts == 1 || attempts.is_multiple_of(30) {
+                            eprintln!(
+                                "SlashIt: {unended} auxiliary process tree(s) could not be confirmed ended; \
+                                 their owners are retained and the shutdown is NOT clean; retrying"
+                            );
+                        }
                     }
                     *ownership_slot.lock().unwrap() = Some(ownership);
                     shutdown_complete.store(true, std::sync::atomic::Ordering::Release);

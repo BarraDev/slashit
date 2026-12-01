@@ -559,6 +559,7 @@ async fn uncommitted_paths_with_program(program: &str, path: &str, limit: std::t
             String::from_utf8_lossy(&run.stderr).trim()
         )),
         Err(BoundedError::NotStarted(error)) => Err(format!("Failed to run git: {error}")),
+        Err(BoundedError::Ended(reason)) => Err(format!("git status was started and ended before it ran: {reason}")),
         Err(BoundedError::TimedOut) => Err(format!(
             "reading the checkout's status timed out after {} seconds",
             limit.as_secs()

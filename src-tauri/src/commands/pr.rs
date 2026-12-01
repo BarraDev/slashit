@@ -7644,6 +7644,10 @@ async fn run_gh_pr_create_within(
         .await
         .map_err(|error| match error {
             BoundedError::NotStarted(e) => GhCreateError::NotSpawned(format!("Failed to run gh: {e}")),
+            // A created process may have applied the request, so it is never NotSpawned.
+            BoundedError::Ended(reason) => {
+                GhCreateError::Failed(format!("gh was started and ended before it ran ({reason})"))
+            }
             BoundedError::TimedOut => GhCreateError::Failed(format!(
                 "gh did not answer within {deadline:?}, so its process was ended"
             )),

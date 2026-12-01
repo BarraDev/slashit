@@ -963,6 +963,10 @@ async fn run_bounded(program: &OsString, args: &[&str], timeout: Duration) -> Re
             PrFetchErrorKind::Failed,
             format!("GitHub CLI could not be started: {error}"),
         )),
+        Err(BoundedError::Ended(reason)) => Err(PrFetchError::new(
+            PrFetchErrorKind::Failed,
+            format!("GitHub CLI was started and ended before it ran: {reason}"),
+        )),
         Err(BoundedError::TimedOut) => Err(PrFetchError::new(
             PrFetchErrorKind::Timeout,
             format!("GitHub did not answer within {} seconds", timeout.as_secs()),

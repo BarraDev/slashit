@@ -139,6 +139,7 @@ async fn run_listing(
         .await
         .map_err(|error| match error {
             BoundedError::NotStarted(reason) => format!("OpenCode could not be started: {reason}"),
+            BoundedError::Ended(reason) => format!("OpenCode was started and ended before it ran: {reason}"),
             BoundedError::OutputTooLarge(limit) => format!("OpenCode listed more than {limit} bytes of models"),
             BoundedError::Read(reason) => format!("OpenCode output could not be read: {reason}"),
             BoundedError::TimedOut => "OpenCode did not list its models in time".to_string(),

@@ -353,6 +353,9 @@ mod spawn_boundary_tests {
 pub(crate) enum BoundedError {
     /// The program could not be created, so no process exists.
     NotStarted(std::io::Error),
+    /// A process was created, and its tree was confirmed ended before the run
+    /// began. The process may have executed, so this never means "not started".
+    Ended(String),
     /// Stdout passed the limit. Its tree was ended.
     OutputTooLarge(u64),
     /// A stream could not be read. Its tree was ended.
@@ -439,7 +442,7 @@ async fn run_bounded_with(
         Err(LaunchFailure::Created { message, authority }) => {
             let owner = RunOwner { authority: Some(authority), registry };
             return Err(match owner.authority().end(CONFIRM_WAIT).await {
-                Ok(()) => BoundedError::NotStarted(std::io::Error::other(message)),
+                Ok(()) => BoundedError::Ended(message),
                 Err(reason) => BoundedError::Unconfirmed(reason),
             });
         }
@@ -704,10 +707,10 @@ async fn reaped_leader(
 /// until it confirms the end, so this is reached only by a caller that dropped
 /// its handle, and it ends with the runtime.
 ///
-/// Unix: a failed signal before the reap is sticky, because a numeric group is
-/// never signalled after its leader is reaped. On Unix this owner therefore
-/// only keeps the report unconfirmed; a confirmed report needs a kernel that may
-/// signal after the reap (the Windows job kernel).
+/// Unix: a numeric group is never signalled after its leader is reaped, so a
+/// failed signal before the reap is not retried here. A later request observes
+/// the group instead, and an observed absence confirms the end. A group that is
+/// still present stays unconfirmed, and its owner keeps `held`.
 async fn retain_unconfirmed(
     mut control: mpsc::UnboundedReceiver<Control>,
     group: &mut Group,
@@ -1026,13 +1029,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_group_signal_is_reported_as_unconfirmed() {
+    async fn a_failed_group_signal_is_confirmed_only_by_an_observed_absence() {
+        // The default probe reports the group absent after the reap.
         let kernel = Scripted::new(vec![Step::Exited], Some("killpg: Operation not permitted (EPERM)"));
         let exit = reaped(kernel.clone(), &spec("sh", &["-c", "exit 0"])).await;
-        assert_eq!(kernel.kill_calls.load(SeqCst), 1);
+        assert_eq!(kernel.kill_calls.load(SeqCst), 1, "no signal after the reap");
+        assert_eq!(exit.group, TreeEnd::Confirmed);
+    }
+
+    #[tokio::test]
+    async fn a_failed_group_signal_with_a_present_group_stays_unconfirmed() {
+        let kernel = Scripted::with_probes(Vec::new(), Some("killpg: EPERM"), vec![Ok(true); 64]);
+        let mut group = Group::new(kernel.clone(), Some(4242));
+        group.signal();
+        group.reaped();
+        let end = group.confirm(Duration::from_millis(120)).await;
+        assert!(
+            matches!(&end, TreeEnd::Unconfirmed(r) if r.starts_with("killpg: EPERM; ") && r.contains("not signalled again")),
+            "{end:?}"
+        );
+        assert_eq!(kernel.kill_calls.load(SeqCst), 1, "the failed signal is not retried after the reap");
+    }
+
+    #[tokio::test]
+    async fn a_failed_group_probe_after_a_failed_signal_stays_unconfirmed() {
+        let kernel = Scripted::with_probes(Vec::new(), Some("killpg: EPERM"), vec![Err("probing the process group: EPERM")]);
+        let mut group = Group::new(kernel.clone(), Some(4242));
+        group.signal();
+        group.reaped();
         assert_eq!(
-            exit.group,
-            TreeEnd::Unconfirmed("killpg: Operation not permitted (EPERM)".to_string())
+            group.confirm(Duration::from_secs(5)).await,
+            TreeEnd::Unconfirmed("killpg: EPERM; probing the process group: EPERM".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_distrusted_group_is_not_confirmed_even_when_absent() {
+        let kernel = Scripted::new(Vec::new(), Some("killpg: EPERM"));
+        let mut group = Group::new(kernel, Some(4242));
+        group.signal();
+        group.distrust("waitid: EINVAL".to_string());
+        group.reaped();
+        assert_eq!(
+            group.confirm(Duration::from_millis(50)).await,
+            TreeEnd::Unconfirmed("killpg: EPERM".to_string())
         );
     }
 
@@ -1129,25 +1169,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unconfirmed_tree_is_ended_again_on_request_and_then_confirmed() {
-        // The first end fails, so the report is unconfirmed. The owner stays
-        // alive; a later request ends the tree again where its kernel allows.
+    async fn a_failed_first_signal_is_confirmed_by_observation_without_a_second_signal() {
+        // The first signal fails before the reap. The reaped group is then observed
+        // empty, so the report is confirmed and no further signal is sent.
         let kernel = Scripted::recovering_after_reap(vec![Step::Exited], "killpg: EPERM");
         let owned = owned_child(kernel.clone());
         let mut exit = owned.authority.exit_receiver();
-        next_report(&mut exit, unconfirmed).await;
-
-        owned.authority.request_kill();
         next_report(&mut exit, confirmed).await;
 
-        assert_eq!(kernel.kill_calls.load(SeqCst), 2);
+        assert_eq!(kernel.kill_calls.load(SeqCst), 1);
     }
 
     #[tokio::test]
     async fn an_unconfirmed_numeric_group_is_never_signalled_after_its_reap() {
-        // Negative control for the test above: a kernel that cannot name its tree
-        // after the reap is never signalled again, and the report stays unconfirmed.
-        let kernel = Scripted::new(vec![Step::Exited], Some("killpg: EPERM"));
+        // Negative control: the group cannot be observed after the reap, so it is
+        // never signalled again, and the report stays unconfirmed.
+        let kernel = Scripted::with_probes(
+            vec![Step::Exited],
+            Some("killpg: EPERM"),
+            vec![Err::<bool, &'static str>("probing the process group: EPERM"); 4],
+        );
         let Owned { authority, .. } = owned_child(kernel.clone());
         let mut exit = authority.exit_receiver();
         next_report(&mut exit, unconfirmed).await;
@@ -1510,6 +1551,73 @@ mod run_bounded_tests {
         assert!(matches!(error, BoundedError::NotStarted(_)), "{error:?}");
     }
 
+    /// The process was created, then its pipes failed. It may have run, so the
+    /// outcome is `Ended`, never `NotStarted`, and its tree is confirmed ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_created_run_whose_pipes_fail_is_ended_and_never_not_started() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let marker = dir.path().join("started");
+        crate::process_tree::ATTACH_FAULT.with(|fault| *fault.borrow_mut() = Some(marker.clone()));
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("echo started > '{}'; exec sleep 30", marker.display())]);
+        let registry = RunRegistry::new();
+
+        let error = run_bounded_with(
+            &mut command,
+            Duration::from_secs(5),
+            1024,
+            std::future::pending(),
+            &registry,
+            start_tree,
+        )
+        .await
+        .expect_err("the pipes failed after the process was created");
+
+        assert!(matches!(error, BoundedError::Ended(_)), "{error:?}");
+        assert!(marker.exists(), "the process was created before the failure");
+        assert!(lock(&registry.0).is_empty(), "a confirmed end is not retained");
+    }
+
+    /// Unix model: the first group signal fails before the reap, and the group
+    /// outlives the run's bound. The unconfirmed owner is retained, and only an
+    /// explicit recovery confirms the end, by observing the group empty. No
+    /// signal is sent after the reap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retained_unix_tree_is_confirmed_by_recovery_once_its_group_empties() {
+        use crate::process_tree::unix_signal_fault_tests::FirstSignalFails;
+        use std::sync::atomic::AtomicUsize;
+        let kernel = Arc::new(FirstSignalFails { signals: AtomicUsize::new(0) });
+        let launch_kernel = kernel.clone();
+        let registry = RunRegistry::new();
+        let mut command = Command::new("sh");
+        // The background sleep outlives the run's bound and then ends by itself.
+        command.args(["-c", "sleep 12 & exit 0"]);
+
+        let error = run_bounded_with(
+            &mut command,
+            Duration::from_millis(300),
+            1024,
+            std::future::pending(),
+            &registry,
+            move |command| {
+                crate::process_tree::start(command).map(|(child, _)| {
+                    let kernel: Arc<dyn crate::process_tree::Kernel> = launch_kernel;
+                    (child, kernel)
+                })
+            },
+        )
+        .await
+        .expect_err("the group outlives the run's bound");
+
+        assert!(matches!(error, BoundedError::Unconfirmed(_)), "{error:?}");
+        assert_eq!(lock(&registry.0).len(), 1, "the unconfirmed owner is retained");
+        assert_eq!(registry.recover(CONFIRM_WAIT).await, 0, "recovery confirms the emptied group");
+        assert!(lock(&registry.0).is_empty(), "a confirmed owner leaves the registry once");
+        assert_eq!(kernel.signals.load(std::sync::atomic::Ordering::SeqCst), 1, "no signal after the reap");
+    }
+
     /// Dropping the run's future is cancellation. Its background descendant, in
     /// the same group, must end as well, not only the leader.
     #[cfg(target_os = "linux")]
@@ -1585,14 +1693,15 @@ mod run_bounded_tests {
         }
     }
 
-    /// A run whose tree is not confirmed ended is retained with its owner, and
-    /// the explicit recovery ends it once the kernel can signal. Before recovery
-    /// the retained tree answers its kill, so nothing is parked without control.
+    /// A failed signal before the reap does not keep a run unconfirmed when its
+    /// group is observed empty afterwards. The run succeeds, and nothing is
+    /// retained. The second injected failure is never consumed, because no
+    /// further signal is sent after the reap.
     // The launch closure's return type is fixed by `launch_supervised`, whose
     // `StartError` is large; the lint is about that signature, not this test.
     #[allow(clippy::result_large_err)]
     #[tokio::test]
-    async fn an_unconfirmed_run_tree_is_retained_and_recovered_by_an_explicit_end() {
+    async fn a_failed_pre_reap_signal_does_not_block_a_confirmed_run() {
         let kernel = Arc::new(FlakyKill {
             failing: std::sync::atomic::AtomicUsize::new(2),
         });
@@ -1600,7 +1709,7 @@ mod run_bounded_tests {
         let registry = RunRegistry::new();
         let mut command = Command::new("/bin/sh");
         command.arg("-c").arg("exit 0");
-        let error = run_bounded_with(
+        let run = run_bounded_with(
             &mut command,
             Duration::from_secs(60),
             1024,
@@ -1612,11 +1721,10 @@ mod run_bounded_tests {
             },
         )
         .await
-        .expect_err("the injected kill failures leave the tree unconfirmed");
-        assert!(matches!(error, BoundedError::Unconfirmed(_)), "{error:?}");
-        assert_eq!(kernel.failing.load(std::sync::atomic::Ordering::SeqCst), 0, "both failures were consumed");
-        assert_eq!(registry.recover(Duration::from_secs(5)).await, 0, "recovery confirms the retained tree");
-        assert!(lock(&registry.0).is_empty(), "a confirmed tree leaves the registry");
+        .expect("the group is observed empty after the reap");
+        assert!(run.status.success());
+        assert_eq!(kernel.failing.load(std::sync::atomic::Ordering::SeqCst), 1, "one failure was consumed");
+        assert!(lock(&registry.0).is_empty(), "a confirmed tree is not retained");
     }
 
     /// A run that confirms its tree is never retained, so the registry holds

@@ -78,7 +78,7 @@ mod imp {
     use super::record::{self, Attempt, Record};
     use super::{ExactAttemptEvidence, ProviderLease};
     use std::io;
-    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::Path;
 
@@ -103,18 +103,15 @@ mod imp {
         options
     }
 
-    /// Opens the lease, creating it when absent. A newly created lease is synced
-    /// with its directory, so the name survives power loss. The directory sync
-    /// runs on every open, not only after a create: a create whose sync failed
-    /// leaves the file behind, and a later open must still make its name durable.
-    /// Process-crash durability needs no sync.
-    /// Prepares the lease directory, the only place a lease name is trusted to
-    /// resolve. The leaf is created owner-only, and an existing one must be a
-    /// real directory owned by this user, or the open fails closed. Only that leaf
-    /// is re-permissioned: a group- or other-accessible directory of this user
-    /// is made owner-only. Parents are left as the application created them.
-    fn prepare_directory(parent: &Path) -> io::Result<()> {
-        // A relative parent (such as the current directory) is never re-permissioned.
+    /// Prepares the lease directory and returns it as a descriptor. The leaf is
+    /// created owner-only. An existing leaf must be a real directory owned by this
+    /// user, or the open fails closed, and a group- or other-accessible one is made
+    /// owner-only. Parents are left as the application created them. The checks and
+    /// the chmod run on the descriptor, so a path swap after the open cannot
+    /// redirect them. The check and the open are still two steps, so the leaf's
+    /// identity is re-checked against the lease itself (`check_identity`).
+    fn open_trusted_directory(parent: &Path) -> io::Result<std::fs::File> {
+        // A relative parent (such as the current directory) is never trusted.
         if !parent.is_absolute() {
             return Err(io::Error::other(
                 "the provider lease directory must be an absolute path, so it cannot be trusted",
@@ -128,36 +125,73 @@ mod imp {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        // `symlink_metadata` does not follow a link, so a link here is refused
-        // rather than trusted as the directory it names.
-        let meta = std::fs::symlink_metadata(parent)?;
-        if !meta.file_type().is_dir() {
-            return Err(io::Error::other(
-                "the provider lease directory is not a plain directory, so it cannot be trusted",
-            ));
-        }
+        // O_NOFOLLOW refuses a symbolic link in the final component, and O_DIRECTORY
+        // refuses anything that is not a directory, so no separate type check is needed.
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        let meta = dir.metadata()?;
         // Safety: `geteuid` has no preconditions and cannot fail.
-        if meta.uid() != unsafe { libc::geteuid() } {
+        ensure_owned_by(meta.uid(), unsafe { libc::geteuid() })?;
+        if meta.mode() & 0o077 != 0 {
+            // Safety: `dir` is an open descriptor for the call's duration.
+            if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(dir)
+    }
+
+    /// Refuses a lease directory that another user owns. It is a separate function
+    /// so the refusal can be tested without a second account.
+    pub(super) fn ensure_owned_by(owner: u32, effective_user: u32) -> io::Result<()> {
+        if owner != effective_user {
             return Err(io::Error::other(
                 "the provider lease directory is owned by another user, so it cannot be trusted",
             ));
         }
-        if meta.mode() & 0o077 != 0 {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
         Ok(())
     }
 
+    /// Opens the lease, creating it when absent. A newly created lease is synced
+    /// with its directory, so the name survives power loss. The directory sync
+    /// runs on every open, not only after a create: a create whose sync failed
+    /// leaves the file behind, and a later open must still make its name durable.
+    /// Process-crash durability needs no sync.
     fn open_or_create(path: &Path) -> io::Result<std::fs::File> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        prepare_directory(parent)?;
-        let file = match lease_options().create_new(true).open(path) {
+        let dir = open_trusted_directory(parent)?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("the provider lease path has no file name"))?;
+        let file = match open_in(&dir, name, true) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => lease_options().open(path)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open_in(&dir, name, false)?,
             Err(error) => return Err(error),
         };
-        std::fs::File::open(parent)?.sync_all()?;
+        dir.sync_all()?;
         Ok(file)
+    }
+
+    /// `openat` relative to the trusted directory descriptor. The leaf is never a
+    /// symbolic link (`O_NOFOLLOW`), and a created lease is owner-only.
+    fn open_in(dir: &std::fs::File, name: &std::ffi::OsStr, create: bool) -> io::Result<std::fs::File> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::other("the provider lease name contains a NUL byte"))?;
+        let mut flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if create {
+            flags |= libc::O_CREAT | libc::O_EXCL;
+        }
+        // Safety: `dir` is an open descriptor and `name` is a NUL-terminated name.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::mode_t) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Safety: `fd` was just returned by the kernel and nothing else owns it.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
 
     /// Moves the descriptor above the standard streams, so a lease can never be
@@ -922,6 +956,17 @@ mod tests {
         let leases = dir.path().join("provider-leases");
         std::fs::write(&leases, b"not a directory").unwrap();
         assert!(acquire(&leases.join("task.lock")).is_err());
+    }
+
+    /// Injected evidence: a second account is not available here, so the owner is
+    /// a different number from the effective user. Multi-user execution is not tested.
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_directory_owned_by_another_user_is_refused() {
+        // Safety: `geteuid` has no preconditions and cannot fail.
+        let effective = unsafe { libc::geteuid() };
+        assert!(imp::ensure_owned_by(effective.wrapping_add(1), effective).is_err());
+        assert!(imp::ensure_owned_by(effective, effective).is_ok());
     }
 
     /// Waits until absence is proven. A killed descendant can hold the descriptor

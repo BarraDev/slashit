@@ -35,7 +35,9 @@ pub(crate) enum TreeEnd {
     /// The tree is observed empty after the leader was reaped: on Unix, no
     /// process remains in the leader's process group; on Windows, the Job
     /// Object reports no active process. Descendants that left the group or
-    /// job (for example by `setsid`, or breakaway) are not observed.
+    /// job (for example by `setsid`, or breakaway) are not observed. An earlier
+    /// failed signal does not prevent this result, but it is kept in the reason
+    /// whenever the tree stays unconfirmed.
     Confirmed,
     /// Members may remain, or emptiness could not be verified.
     Unconfirmed(String),
@@ -443,18 +445,29 @@ impl Group {
     }
 
     /// Confirms the tree empty after the leader has been reaped. Never signals.
+    ///
+    /// A failed earlier signal does not prevent confirmation: the group is then
+    /// observed like any other, and an observed absence confirms it. Lost
+    /// ownership does prevent it, because a later observation could then concern
+    /// a group that is not the one this owner started.
     pub(crate) async fn confirm(&mut self, bound: Duration) -> TreeEnd {
         // The first reason: a failed signal is recorded before any later
-        // ownership loss, and a distrusted tree is never signalled again.
-        if let Some(reason) = self.signal_failure.as_ref().or(self.failure.as_ref()) {
-            return TreeEnd::Unconfirmed(reason.clone());
+        // ownership loss, and a distrusted tree is never observed as ours.
+        if let Some(reason) = self.failure.as_ref() {
+            return TreeEnd::Unconfirmed(self.signal_failure.clone().unwrap_or_else(|| reason.clone()));
         }
         let Some(pid) = self.pid else {
             return TreeEnd::Unconfirmed("the child's process id is unknown".into());
         };
         let end = confirm_group_empty(self.kernel.as_ref(), pid, bound).await;
         self.observed_empty = end == TreeEnd::Confirmed;
-        end
+        match (end, self.signal_failure.as_ref()) {
+            // The failed signal stays in the reason, so the diagnostic is kept.
+            (TreeEnd::Unconfirmed(observation), Some(failed)) => {
+                TreeEnd::Unconfirmed(format!("{failed}; {observation}"))
+            }
+            (end, _) => end,
+        }
     }
 
     /// Ends the tree, reaps the leader, then confirms it empty.
@@ -1289,6 +1302,93 @@ mod unix_tests {
         let end = group.terminate(&mut child).await;
 
         assert_eq!(end, TreeEnd::Confirmed);
+    }
+}
+
+/// Real subprocesses with an injected first group signal failure. The signal is
+/// never delivered, so the group ends or survives on its own, and the test shows
+/// what the reap-then-observe path concludes from that.
+#[cfg(all(test, unix))]
+pub(crate) mod unix_signal_fault_tests {
+    use super::{leader_exited, reap, reaped, start, Group, Kernel, LeaderWait, SystemKernel, TreeEnd};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// The real Unix kernel, except that its first group signal fails.
+    pub(crate) struct FirstSignalFails {
+        pub(crate) signals: AtomicUsize,
+    }
+
+    impl Kernel for FirstSignalFails {
+        fn leader_waiter(self: Arc<Self>, pid: u32) -> Box<dyn LeaderWait> {
+            Arc::new(SystemKernel).leader_waiter(pid)
+        }
+
+        fn kill_group(&self, pid: u32) -> Result<(), String> {
+            if self.signals.fetch_add(1, SeqCst) == 0 {
+                return Err("injected signal failure (EPERM)".into());
+            }
+            SystemKernel.kill_group(pid)
+        }
+
+        fn group_present(&self, pid: u32) -> Result<bool, String> {
+            SystemKernel.group_present(pid)
+        }
+    }
+
+    /// Starts `sh -c` with `script` as a real owned tree, waits for its leader
+    /// to exit, makes the injected signal, then reaps the leader. Returns the
+    /// group (after the reap), the kernel's signal counter, and the leader's id.
+    async fn exit_and_reap(script: &str) -> (Group, Arc<FirstSignalFails>, u32) {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", script]);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut child, _) = start(&mut command).expect("spawn an owned tree");
+        let pid = child.id().expect("the leader id is known");
+        let kernel = Arc::new(FirstSignalFails { signals: AtomicUsize::new(0) });
+        let as_kernel: Arc<dyn Kernel> = kernel.clone();
+        leader_exited(as_kernel.clone(), Some(pid), Arc::new(AtomicUsize::new(0)))
+            .await
+            .expect("the leader exits");
+        let mut group = Group::new(as_kernel, Some(pid));
+        group.signal();
+        let status = reaped(&mut reap(child.take_child().expect("the leader is not yet reaped")))
+            .await
+            .expect("the leader is reaped");
+        assert!(status.success());
+        group.reaped();
+        (group, kernel, pid)
+    }
+
+    #[tokio::test]
+    async fn a_failed_signal_is_confirmed_once_the_real_group_empties_by_itself() {
+        // The leader exits at once; its background sleep stays in the group for
+        // about one second and then ends without any signal from us.
+        let (mut group, kernel, _) = exit_and_reap("sleep 1 & exit 0").await;
+
+        let end = group.confirm(Duration::from_secs(20)).await;
+
+        assert_eq!(end, TreeEnd::Confirmed);
+        assert_eq!(kernel.signals.load(SeqCst), 1, "no signal was sent after the reap");
+    }
+
+    #[tokio::test]
+    async fn a_failed_signal_with_a_surviving_real_group_stays_unconfirmed() {
+        let (mut group, kernel, pid) = exit_and_reap("sleep 600 & exit 0").await;
+
+        let end = group.confirm(Duration::from_millis(300)).await;
+
+        assert!(
+            matches!(&end, TreeEnd::Unconfirmed(r) if r.starts_with("injected signal failure") && r.contains("not signalled again")),
+            "{end:?}"
+        );
+        assert_eq!(kernel.signals.load(SeqCst), 1, "the surviving group was not signalled after the reap");
+        // Test cleanup. The leader is reaped, so this runs in the same test, before
+        // any other process can take the numeric id.
+        // Safety: the group was created by this test and its id is still ours.
+        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
     }
 }
 

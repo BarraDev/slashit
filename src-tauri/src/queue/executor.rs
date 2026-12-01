@@ -9280,6 +9280,9 @@ impl TaskExecutor {
             Ok(run) => format!("CodeRabbit warning: {}", String::from_utf8_lossy(&run.stderr)),
             Err(BoundedError::Cancelled) => String::new(),
             Err(BoundedError::NotStarted(reason)) => format!("CodeRabbit error: {reason}"),
+            Err(BoundedError::Ended(reason)) => {
+                format!("CodeRabbit error: it was started and ended before it ran: {reason}")
+            }
             Err(BoundedError::Read(reason)) => format!("CodeRabbit error: {reason}"),
             Err(BoundedError::OutputTooLarge(limit)) => {
                 format!("CodeRabbit error: stdout passed {limit} bytes")
