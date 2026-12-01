@@ -727,16 +727,15 @@ impl Drop for ReleaseProbe {
     }
 }
 
-/// Whether the process recorded in `lease` has been reaped. An unreadable
-/// record, or one that holds no pid, is not evidence that the child ended.
+/// Whether the process group recorded in `lease` has been reaped. The child
+/// writes its group as a v2 record before it executes. An unreadable record, or
+/// one that names no group, is not evidence that the child ended.
 #[cfg(unix)]
 fn leader_reaped(lease: &Path) -> bool {
-    let Some(pid) = std::fs::read_to_string(lease)
-        .ok()
-        .and_then(|recorded| recorded.trim().parse::<i32>().ok())
-    else {
+    let Some(pid) = crate::agents::provider_lease::recorded_group(lease) else {
         return false;
     };
+    let pid = pid as i32;
     // Safety: signal 0 only tests whether the process exists.
     let probed = unsafe { libc::kill(pid, 0) };
     probed == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)

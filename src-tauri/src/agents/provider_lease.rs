@@ -18,12 +18,13 @@
 //! lock is free and that group is empty. A missing lease file is never read as
 //! absence: see [`prove_absent_for_start`].
 //!
-//! The record has three states. Empty means no provider was spawned. A pid is
-//! the provider's group. The spawn mark is written before every spawn and
-//! replaced by the pid once the group is recorded. A spawn mark that survives
-//! means a spawn may have happened without its group being recorded (SlashIt
-//! died in between, or the record write failed), so it is never read as
-//! absence: the Task needs a person to inspect its checkout.
+//! The record is written in two steps, both under the lock. Before the spawn,
+//! the launch writes an intent naming its attempt. The child then writes its own
+//! group record before it executes, and the parent reads it back. Empty means no
+//! provider was spawned. An intent with the lock free means no child that could
+//! execute is alive, so it proves absence. A group record is absent only once
+//! its group is empty. A record that does not decode, and the legacy spawn mark,
+//! are never read as absence: the Task needs a person to inspect its checkout.
 //!
 //! Windows: no equivalent is implemented, and nothing here claims that a
 //! surviving provider can be ruled out. [`acquire`] returns no lease, so
@@ -97,19 +98,20 @@ mod imp {
     }
 
     /// Opens the lease, creating it when absent. A newly created lease is synced
-    /// with its directory, so the name survives power loss; an existing one is
-    /// opened as is. Process-crash durability needs neither step.
+    /// with its directory, so the name survives power loss. The directory sync
+    /// runs on every open, not only after a create: a create whose sync failed
+    /// leaves the file behind, and a later open must still make its name durable.
+    /// Process-crash durability needs no sync.
     fn open_or_create(path: &Path) -> io::Result<std::fs::File> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)?;
-        match lease_options().create_new(true).open(path) {
-            Ok(file) => {
-                std::fs::File::open(parent)?.sync_all()?;
-                Ok(file)
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => lease_options().open(path),
-            Err(error) => Err(error),
-        }
+        let file = match lease_options().create_new(true).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => lease_options().open(path)?,
+            Err(error) => return Err(error),
+        };
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(file)
     }
 
     /// Moves the descriptor above the standard streams, so a lease can never be
@@ -275,9 +277,8 @@ mod imp {
     ///
     /// Only these calls are made: `getpgid`, `pwrite` and `fdatasync`. No heap
     /// memory is allocated, and no lock is taken. The record is encoded into a
-    /// stack buffer. The SHA-256 digest is computed over that buffer with the
-    /// `sha2` crate's stack-only `digest` path, which also does not allocate.
-    /// Errors come from `errno` and are not formatted here.
+    /// stack buffer, and its FNV-1a check is pure integer arithmetic on that
+    /// buffer. Errors come from `errno` and are not formatted here.
     pub(crate) fn record_own_group_in_child(
         fd: libc::c_int,
         attempt: Attempt,
@@ -413,15 +414,32 @@ mod imp {
         judge_record(&read_record(&file)?, true)
     }
 
-    /// Whether the record already on disk forbids a start. Read-only and takes
-    /// no lock, so it cannot make a real launch's `acquire` fail. It is for
-    /// deciding whether to promote a queued Task, never for admitting a launch:
-    /// the start itself still proves absence under the lock.
+    /// Whether the record already on disk forbids a start. It is for deciding
+    /// whether to promote a queued Task, never for admitting a launch: the start
+    /// itself still proves absence under the lock. An intent is forbidding only
+    /// while a live launch holds the lock. With the lock free, no child that could
+    /// execute exists, so a crash between the intent and the spawn would otherwise
+    /// leave the Task queued for good. The lock is only probed, never waited for.
     pub fn record_forbids_start(path: &Path) -> bool {
-        match std::fs::read(path) {
-            Ok(recorded) => judge_record(&recorded, false).is_err(),
-            Err(_) => true,
+        let Ok(recorded) = std::fs::read(path) else {
+            return true;
+        };
+        if judge_record(&recorded, false).is_ok() {
+            return false;
         }
+        match record::decode(&recorded) {
+            Ok(Record::Intent(_)) => !lock_is_free(path),
+            _ => true,
+        }
+    }
+
+    /// Whether no descriptor holds the lease lock. Takes it without waiting and
+    /// drops it at once. A busy lock, or any failure to test it, is not free.
+    fn lock_is_free(path: &Path) -> bool {
+        let Ok(file) = lease_options().open(path) else {
+            return false;
+        };
+        flock(&file, libc::LOCK_EX | libc::LOCK_NB).is_ok()
     }
 
     /// Judges a record. `locked` says the caller holds the lease lock, which is
@@ -546,6 +564,44 @@ mod imp {
 }
 
 pub use imp::{acquire, prove_absent, record_forbids_start};
+
+/// The process group named by a v2 group record, for tests that check which
+/// group a launch recorded. Reads only.
+#[cfg(all(test, unix))]
+pub fn recorded_group(path: &std::path::Path) -> Option<u32> {
+    match record::decode(&std::fs::read(path).ok()?) {
+        Ok(record::Record::Group { pid, .. }) => Some(pid),
+        _ => None,
+    }
+}
+
+/// [`record_forbids_start`] read past the transient busy lock that a fork in
+/// another test thread can cause. Such a fork only refuses, so the answer
+/// settles once that fork execs. A lock that stays busy keeps forbidding.
+#[cfg(test)]
+fn forbids_start_once_settled(path: &std::path::Path) -> bool {
+    for _ in 0..500 {
+        if !record_forbids_start(path) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
+/// [`prove_absent`] read past the transient "still holds" from a fork in
+/// another test thread, which only refuses.
+#[cfg(test)]
+fn prove_absent_once_settled(path: &std::path::Path) -> Result<(), String> {
+    for _ in 0..500 {
+        match prove_absent(path) {
+            Err(reason) if reason.contains("still holds") => {}
+            other => return other,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    prove_absent(path)
+}
 #[cfg(all(test, unix))]
 pub(crate) use imp::test_record_failure;
 
@@ -979,7 +1035,10 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(&dir);
         std::fs::write(&path, encode(&Record::Intent(attempt))).unwrap();
-        assert!(record_forbids_start(&path), "a lock-free reader protects an intent");
+        assert!(
+            !forbids_start_once_settled(&path),
+            "a crashed intent with the lock free forbids nothing"
+        );
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(&dir);
         std::fs::write(&path, b"").unwrap();
@@ -1298,15 +1357,46 @@ mod v2_judgement_tests {
         lease.mark_spawning().unwrap();
         drop(lease);
         assert_eq!(std::fs::read(&path).unwrap(), record::encode(&Record::Intent(attempt())).into_bytes());
-        assert!(prove_absent(&path).is_ok(), "an intent with no group was never executed");
+        assert!(
+            prove_absent_once_settled(&path).is_ok(),
+            "an intent with no group was never executed"
+        );
     }
 
+    /// The old premise was that a lock-free reader cannot tell a crash from a live
+    /// launch. With the lock free, no child that could execute exists, so the
+    /// intent must not hold the Task in the queue forever. The locked launch
+    /// judgement still decides admission.
     #[test]
-    fn an_intent_is_protected_when_the_lock_is_not_held() {
+    fn an_intent_forbids_a_start_only_while_a_launch_holds_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("task.lock");
         std::fs::write(&path, record::encode(&Record::Intent(attempt()))).unwrap();
-        assert!(record_forbids_start(&path), "a lock-free reader must not admit a launch");
+        assert!(
+            !forbids_start_once_settled(&path),
+            "a crashed intent with the lock free must not block promotion"
+        );
+        // A live launch holds the lock through its lease, so take it that way.
+        // A held lock is a stable refusal, so this reading needs no settling.
+        let live = acquire(&path).unwrap().unwrap();
+        assert!(record_forbids_start(&path), "an intent under a live launch's lock forbids a start");
+        drop(live);
+        assert!(
+            !forbids_start_once_settled(&path),
+            "once the launch ends, the crashed intent no longer forbids"
+        );
+    }
+
+    #[test]
+    fn a_group_record_forbids_a_start_only_while_its_group_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut sleeper = running_group();
+        std::fs::write(&path, record::encode(&Record::Group { attempt: attempt(), pid: sleeper.id() })).unwrap();
+        assert!(record_forbids_start(&path), "a running group forbids a start");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        assert!(!record_forbids_start(&path), "a group that is gone does not forbid a start");
     }
 
     #[test]

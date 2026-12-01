@@ -1107,7 +1107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_created_start_keeps_the_spawn_mark_so_no_new_attempt_is_admitted() {
+    async fn a_created_start_proves_absence_only_after_its_recorded_group_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lease_path = dir.path().join("lease");
         let lease = crate::agents::provider_lease::acquire(&lease_path)
@@ -1126,12 +1126,24 @@ mod tests {
             .expect("the held resource was never released")
             .expect("the held resource was dropped without a report");
 
+        // The child recorded its own group before it executed. That record is the
+        // evidence, and it proves absence only because the reap has emptied the
+        // group. The group is checked first, so the record check cannot pass on
+        // a group that still runs.
+        let group = crate::agents::provider_lease::recorded_group(&lease_path)
+            .expect("the child recorded its group before it executed");
+        // Safety: signal 0 only tests whether the group has members.
+        let probed = unsafe { libc::killpg(group as libc::pid_t, 0) };
+        assert!(
+            probed == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+            "the recorded group still has members after the reap"
+        );
         // Read from the record, not by taking the lock: a concurrent test's fork
         // can briefly hold a copy of the descriptor, which would make a locked
-        // check flaky. The record is the durable evidence that must survive.
+        // check flaky.
         assert!(
-            crate::agents::provider_lease::record_forbids_start(&lease_path),
-            "the spawn mark was cleared although a process was created"
+            !crate::agents::provider_lease::record_forbids_start(&lease_path),
+            "an empty recorded group must prove absence"
         );
     }
 

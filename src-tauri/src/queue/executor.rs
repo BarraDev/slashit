@@ -6473,9 +6473,10 @@ impl TaskExecutor {
             ));
         }
         // Taken before the Started write, so that a Started record can never exist
-        // without the lease a provider would hold. A crash after the spawn mark is
-        // written leaves that mark, which a later attempt cannot prove absent: it
-        // needs a person to inspect the checkout. A refusal below drops it unused.
+        // without the lease a provider would hold. A crash after the intent is
+        // written is judged by the locked record: with the lock free no child ran,
+        // and a damaged record needs a person to inspect the checkout. A refusal
+        // below drops the lease unused.
         let mut lease = match crate::agents::provider_lease::acquire_proven(&self.provider_lease_path(task_id)) {
             Ok(lease) => lease,
             Err(error) => {
@@ -6820,9 +6821,9 @@ impl TaskExecutor {
                 )
                 .await;
                 let prompt = crate::queue::prompt::with_preexisting_edits(prompt, edits);
-                // The run number is recorded now, so the lease carries the identity
-                // of this launch. The Task's own run log names it, so recovery can
-                // compare the lease with what the Task recorded.
+                // The lease carries this launch's identity: the Task's run number,
+                // which the activity log has just recorded, and the Task's UUID as
+                // the nonce. Launches of one Task are told apart by the run number.
                 let run_number = run.load(std::sync::atomic::Ordering::Relaxed);
                 if let Some(lease) = lease.as_mut() {
                     lease.bind_attempt(crate::agents::provider_lease::Attempt {
@@ -30998,7 +30999,7 @@ VERDICT: APPROVED"
         /// evidence are each checked separately.
         #[cfg(unix)]
         #[tokio::test]
-        async fn a_stop_after_a_failed_lease_record_keeps_the_spawn_mark_and_ends_the_group() {
+        async fn a_stop_after_a_failed_lease_record_ends_the_group_and_keeps_its_record() {
             let recording = Arc::new(RecordingEventSink::new());
             let (executor, temps) = test_executor_with_events(recording.clone());
             let scratch = tempfile::tempdir().unwrap();
@@ -31042,13 +31043,16 @@ VERDICT: APPROVED"
                 .expect("the stop ends the run");
             assert!(executor.running_handles.read().await.is_empty(), "the run's handle is gone");
 
-            // Retained evidence: the spawn mark was never replaced by a pid, so the
-            // Task is not proven absent and no new run may treat it as clear.
-            let verdict = crate::agents::provider_lease::prove_absent(&executor.provider_lease_path(task_id));
+            // The injected failure is the parent's read of the child's record, so
+            // the record itself is intact: the child's group record survives the
+            // stop. Its group is empty now, so the record proves absence.
+            let lease_path = executor.provider_lease_path(task_id);
             assert!(
-                matches!(&verdict, Err(reason) if reason.contains("may have started")),
-                "the spawn mark is kept as recoverable evidence: {verdict:?}"
+                crate::agents::provider_lease::recorded_group(&lease_path).is_some(),
+                "the child's group record survives the stop"
             );
+            let verdict = crate::agents::provider_lease::prove_absent(&lease_path);
+            assert!(verdict.is_ok(), "an ended, empty recorded group proves absence: {verdict:?}");
 
             let states = announced_states(&recording, task_id);
             assert_eq!(states.last(), Some(&serde_json::json!("stopped")), "{states:?}");

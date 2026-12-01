@@ -19,18 +19,18 @@
 //! keeps the Task protected. The legacy reader also refuses this format, because
 //! its first field is not a pid and the record is not empty.
 
-// Only `is_v2` is used outside tests until the v2 launch path (the next change)
-// writes and judges records.
-#![cfg_attr(not(test), allow(dead_code))]
-
 /// Length of every encoded record, in bytes, including the newline.
 pub const LEN: usize = 87;
 /// Length of the checksummed prefix: everything before the checksum field.
 const BODY_LEN: usize = 70;
 const TAG: &str = "LEASE2";
 
-/// The identity of one launch attempt on a Task. `nonce` is random per attempt,
-/// so a record left by an earlier attempt with the same `id` never matches.
+/// The identity of one launch on a Task. `id` is the Task's run number, which
+/// increases with every run the Task's activity log records. `nonce` is not
+/// per-launch randomness: Worker launches use the Task's UUID, and launches with
+/// no Task run log use a random value. A record from an earlier launch never
+/// matches because its `id` differs, so the pair must not be read as a fresh
+/// random identity for every launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attempt {
     pub id: u64,
@@ -142,6 +142,9 @@ pub fn decode(bytes: &[u8]) -> Result<Record, &'static str> {
 /// Whether the bytes on disk are exactly the intent of `attempt`. Only this
 /// byte-for-byte match, read under the lease lock, may settle that attempt as
 /// never executed. Any other content, including a group record, stays protected.
+/// shortcut: no production caller yet; exact-attempt recovery settlement must
+/// use it before this allowance is removed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_exact_intent(on_disk: &[u8], attempt: Attempt) -> bool {
     on_disk == encode(&Record::Intent(attempt)).as_bytes()
 }

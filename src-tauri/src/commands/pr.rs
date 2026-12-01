@@ -1145,6 +1145,12 @@ pub async fn analyze_pr_comments(
     // authoritative for the run itself.
     crate::commands::project::refuse_if_project_removed(&state.project.projects, task.project_id)
         .await?;
+    // The helper's supervision is established before any read of the checkout
+    // or GitHub, so a refusal leaves no external effect behind. The lease is
+    // held until the helper finishes, and it is not a process.
+    let (_lease, cancel_rx) =
+        begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+    let tree = helper_process(&_lease);
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
     let pr_url = pr_url_for_task(&task)?;
     // Record the checkout state the triage helper is about to read: its
@@ -1205,9 +1211,6 @@ pub async fn analyze_pr_comments(
     }
 
     // Triage runs `ToolAccess::ReadOnly` (see `run_claude_pr_helper(.., false, ..)`).
-    let (_lease, cancel_rx) =
-        begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
-    let tree = helper_process(&_lease);
     // The snapshot the carry-forward and the final save use is read under the
     // helper lease. A Sync or Apply that recorded a reply or fix during the
     // fetch above is in it; the earlier clone would be written back over it.
@@ -1689,7 +1692,7 @@ pub async fn save_pr_review_instructions(
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     // Held across the read and the write, so no analysis, Apply or Sync
     // saves in between.
-    let (_lease, _) = begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+    let _lease = hold_task_for_instruction_save(&state, task_uuid).await?;
     let task = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
@@ -6198,26 +6201,36 @@ async fn begin_pr_helper(
             Ok((Some(PrHelperHold::executor(lease)), cancel_rx))
         }
         None => {
-            // Nothing can own the task without an executor, but unresolved
-            // Worker recovery evidence does not depend on one: a provider that
-            // can edit the checkout is still refused, under the same lifecycle
-            // lease the executor's own admission uses. The lease also refuses
-            // a removed Project, for both purposes. It is returned to the caller,
-            // so it stays held while the helper edits the checkout.
-            let lease = crate::commands::project::lease_active_task(state, task_id).await?;
-            if purpose == crate::queue::PrHelperPurpose::Editing {
-                if let Some(refusal) = state
-                    .task
-                    .tasks
-                    .read()
-                    .await
-                    .get(&task_id)
-                    .and_then(Task::worker_recovery_refusal)
-                {
-                    return Err(refusal);
-                }
-            }
-            Ok((Some(PrHelperHold::lifecycle(lease)), tokio::sync::watch::channel(false).1))
+            // A removed Project keeps its own refusal reason. The lease is only
+            // checked here and dropped at once.
+            crate::commands::project::lease_active_task(state, task_id).await?;
+            // Without an executor no process owner can supervise the helper, so no
+            // helper starts, and nothing before this point has changed the checkout
+            // or GitHub. The caller refuses before any external effect.
+            Err(
+                "SlashIt's task executor is not running yet, so a PR helper cannot be supervised. \
+                 Try again once SlashIt has finished starting."
+                    .to_string(),
+            )
+        }
+    }
+}
+
+/// Holds a Task while its review instructions are saved. The save starts no
+/// provider, so it needs no executor. With one, the usual helper admission
+/// applies. Without one, the Task's lifecycle lease alone serializes the save.
+async fn hold_task_for_instruction_save(
+    state: &crate::AppState,
+    task_id: Uuid,
+) -> Result<Box<dyn std::any::Any + Send>, String> {
+    match state.executor.get() {
+        Some(_) => {
+            let (hold, _) = begin_pr_helper(state, task_id, PrHelperPurpose::Inspection).await?;
+            Ok(Box::new(hold))
+        }
+        None => {
+            refuse_while_republish_pending(state, task_id).await?;
+            Ok(Box::new(crate::commands::project::lease_active_task(state, task_id).await?))
         }
     }
 }
@@ -6235,10 +6248,6 @@ impl PrHelperHold {
     fn executor(lease: crate::queue::PrHelperLease) -> Self {
         let tree = lease.process();
         Self { _guard: Box::new(lease), tree }
-    }
-
-    fn lifecycle(lease: crate::lifecycle::LifecycleLease) -> Self {
-        Self { _guard: Box::new(lease), tree: crate::queue::ProcessOwner::detached() }
     }
 }
 
@@ -23472,13 +23481,19 @@ mod tests {
                         TaskStatus::Done,
                     )
                     .await;
-                    assert!(begin_pr_helper(
+                    // No executor here, so no helper starts for any Task. The
+                    // refusal is the executor's, not the restack's.
+                    let refusal = begin_pr_helper(
                         &p.state,
                         other,
                         crate::queue::PrHelperPurpose::Editing
                     )
                     .await
-                    .is_ok());
+                    .err();
+                    assert!(
+                        refusal.as_deref().is_some_and(|e| e.contains("not running yet")),
+                        "{refusal:?}"
+                    );
                     assert!(reserve_task_for_pr_side_effect(&p.state, other)
                         .await
                         .is_ok());
@@ -23490,15 +23505,18 @@ mod tests {
                     ));
                     p.restack().await.unwrap();
                     assert_restacked(&p, "resumed after the guards refused").await;
+                    // No executor here, so a helper is refused for every Task. Once the
+                    // restack has resumed, the refusal is the executor's, not the restack's.
+                    let refusal = begin_pr_helper(
+                        &p.state,
+                        p.task_id,
+                        crate::queue::PrHelperPurpose::Editing
+                    )
+                    .await
+                    .err();
                     assert!(
-                        begin_pr_helper(
-                            &p.state,
-                            p.task_id,
-                            crate::queue::PrHelperPurpose::Editing
-                        )
-                        .await
-                        .is_ok(),
-                        "no longer pending"
+                        refusal.as_deref().is_some_and(|e| e.contains("not running yet")),
+                        "no longer pending: {refusal:?}"
                     );
                 }
 
@@ -37769,7 +37787,7 @@ mod recovery_admission_tests {
     /// long as it keeps the guard: another lifecycle operation waits until the guard
     /// is dropped, so no edit can run after the lease is released.
     #[tokio::test]
-    async fn an_editing_helper_without_an_executor_holds_the_task_lease_until_it_ends() {
+    async fn a_helper_without_an_executor_is_refused_and_holds_no_lease() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let paths = std::sync::Arc::new(crate::config::paths::AppPaths::with_roots(
             tmp.path().join("config"),
@@ -37784,29 +37802,28 @@ mod recovery_admission_tests {
         state.task.tasks.write().await.insert(id, task.clone());
         state.storage.save_project_tasks(project_id, &[task]).expect("seed");
 
-        let (hold, _cancel) = begin_pr_helper(&state, id, PrHelperPurpose::Editing)
-            .await
-            .expect("an editing helper is admitted for a plain Task");
-        let contended = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
-            crate::commands::project::lease_active_task(&state, id),
-        )
-        .await;
-        assert!(contended.is_err(), "the lease is held while the helper holds its guard");
-
-        drop(hold);
-        let released = tokio::time::timeout(
+        for purpose in [PrHelperPurpose::Editing, PrHelperPurpose::Inspection] {
+            let refusal = begin_pr_helper(&state, id, purpose)
+                .await
+                .err()
+                .expect("a helper is refused without an executor to supervise it");
+            assert!(refusal.contains("not running yet"), "{refusal}");
+        }
+        // No lease was taken, so a lifecycle operation is not blocked by the refusal.
+        let free = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             crate::commands::project::lease_active_task(&state, id),
         )
         .await;
-        assert!(released.is_ok_and(|lease| lease.is_ok()), "the lease is free once the helper ends");
+        assert!(free.is_ok_and(|lease| lease.is_ok()), "the refusal leaves the Task's lease free");
     }
 
-    /// Editing is refused with and without an executor; inspection is not.
+    /// With an executor, editing is refused for a recovery Task and inspection is
+    /// not. Without one, every helper is refused: see
+    /// `a_helper_without_an_executor_is_refused_and_holds_no_lease`.
     #[tokio::test]
     async fn only_an_editing_helper_is_refused_for_a_recovery_task() {
-        for with_executor in [true, false] {
+        for with_executor in [true] {
             let (_tmp, state, id) = recovery_state(with_executor).await;
             let refusal = begin_pr_helper(&state, id, PrHelperPurpose::Editing)
                 .await
