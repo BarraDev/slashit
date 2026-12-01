@@ -34697,7 +34697,7 @@ mod tests {
             {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+                let sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
                 let pr_url = "https://github.com/testorg/testrepo/pull/611";
                 let gh = ParkingGh::install(pr_url, "[]", r#"{"state":"OPEN"}"#, true);
 
@@ -34759,6 +34759,66 @@ mod tests {
                     !executor.is_task_running(task_id).await,
                     "the ended operation let go"
                 );
+                // The request was recorded before gh ran, and a cancelled run does
+                // not prove it was never applied, so the record stays.
+                let recorded = state.task.tasks.read().await.get(&task_id).unwrap().pr_create_unconfirmed.clone();
+                assert_eq!(
+                    recorded.map(|u| u.commit).as_deref(),
+                    Some(sha.as_str()),
+                    "a cancelled gh keeps the unconfirmed request"
+                );
+            }
+
+            /// A cancellation sent before the wait starts still ends it. `changed`
+            /// reports only sends this receiver has not seen, so the current value
+            /// is checked first.
+            #[tokio::test]
+            async fn a_cancellation_sent_before_the_wait_still_ends_it() {
+                let (tx, mut rx) = tokio::sync::watch::channel(false);
+                tx.send(true).expect("the receiver is alive");
+                rx.borrow_and_update();
+                tokio::time::timeout(std::time::Duration::from_secs(1), wait_for_cancel(&mut rx))
+                    .await
+                    .expect("the wait returns for a cancellation that was already sent");
+            }
+
+            /// Only a run that never started is `NotSpawned`. Every other outcome
+            /// may have reached GitHub, so it stays `Failed` and keeps the record.
+            #[test]
+            fn only_a_run_that_never_started_is_not_sent() {
+                use crate::acp::v1::process::BoundedError;
+                let deadline = std::time::Duration::from_secs(180);
+                assert!(matches!(
+                    gh_create_run_error(
+                        BoundedError::NotStarted(std::io::Error::other("missing")),
+                        deadline
+                    ),
+                    GhCreateError::NotSpawned(_)
+                ));
+                for error in [
+                    BoundedError::Ended("exited".into()),
+                    BoundedError::OutputTooLarge(9),
+                    BoundedError::Read("broken".into()),
+                    BoundedError::TimedOut,
+                    BoundedError::Cancelled,
+                    BoundedError::Unconfirmed("no confirmation".into()),
+                ] {
+                    assert!(matches!(gh_create_run_error(error, deadline), GhCreateError::Failed(_)));
+                }
+            }
+
+            /// An empty branch name authorizes no lookup: it is an error, and gh
+            /// is never asked for the branch's pull requests.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_empty_branch_lookup_is_an_error_and_asks_gh_nothing() {
+                let _guard = PATH_LOCK.lock().await;
+                let dir = tempfile::tempdir().expect("tempdir");
+                let gh = ParkingGh::install("https://github.com/x/y/pull/1", "[]", "{}", false);
+                let error = find_existing_pr_for_branch(dir.path().to_str().unwrap(), "  ")
+                    .await
+                    .expect_err("an empty branch names no pull request");
+                assert!(!error.is_empty());
+                assert!(!gh.read_log().contains("pr\nlist"), "{}", gh.read_log());
             }
 
             /// The flow's own reservation is retired inside the link, under
