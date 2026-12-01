@@ -57,7 +57,9 @@ mod record;
 pub use record::Attempt;
 #[cfg(all(test, unix))]
 pub(crate) mod crash_seam;
-#[cfg(all(test, unix))]
+// The harness reads the process tree through `/proc`, which only Linux has. The
+// pause seams it drives (`crash_seam`) stay Unix-only and inert without it.
+#[cfg(all(test, target_os = "linux"))]
 mod crash_window;
 
 /// An exclusive lock on a Task's lease file, held by the caller until the
@@ -76,7 +78,7 @@ mod imp {
     use super::record::{self, Attempt, Record};
     use super::{ExactAttemptEvidence, ProviderLease};
     use std::io;
-    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::Path;
 
@@ -106,9 +108,49 @@ mod imp {
     /// runs on every open, not only after a create: a create whose sync failed
     /// leaves the file behind, and a later open must still make its name durable.
     /// Process-crash durability needs no sync.
+    /// Prepares the lease directory, the only place a lease name is trusted to
+    /// resolve. The leaf is created owner-only, and an existing one must be a
+    /// real directory owned by this user, or the open fails closed. Only that leaf
+    /// is re-permissioned: a group- or other-accessible directory of this user
+    /// is made owner-only. Parents are left as the application created them.
+    fn prepare_directory(parent: &Path) -> io::Result<()> {
+        // A relative parent (such as the current directory) is never re-permissioned.
+        if !parent.is_absolute() {
+            return Err(io::Error::other(
+                "the provider lease directory must be an absolute path, so it cannot be trusted",
+            ));
+        }
+        if let Some(grandparent) = parent.parent() {
+            std::fs::create_dir_all(grandparent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        // `symlink_metadata` does not follow a link, so a link here is refused
+        // rather than trusted as the directory it names.
+        let meta = std::fs::symlink_metadata(parent)?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::other(
+                "the provider lease directory is not a plain directory, so it cannot be trusted",
+            ));
+        }
+        // Safety: `geteuid` has no preconditions and cannot fail.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::other(
+                "the provider lease directory is owned by another user, so it cannot be trusted",
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+
     fn open_or_create(path: &Path) -> io::Result<std::fs::File> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        prepare_directory(parent)?;
         let file = match lease_options().create_new(true).open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => lease_options().open(path)?,
@@ -828,6 +870,58 @@ mod tests {
 
     fn lease_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
         dir.path().join("task.lock")
+    }
+
+    fn directory_mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The lease directory is created owner-only, so no other local account can
+    /// list or replace the lease names in it.
+    #[test]
+    fn a_new_lease_directory_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        assert!(acquire(&leases.join("task.lock")).unwrap().is_some());
+        assert_eq!(directory_mode(&leases), 0o700);
+    }
+
+    /// An existing directory this user owns, with group or other access, is made
+    /// owner-only before a lease is opened in it.
+    #[test]
+    fn a_group_accessible_lease_directory_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        std::fs::create_dir(&leases).unwrap();
+        std::fs::set_permissions(&leases, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(acquire(&leases.join("task.lock")).unwrap().is_some());
+        assert_eq!(directory_mode(&leases), 0o700);
+    }
+
+    /// A symbolic link where the lease directory should be is refused, and the
+    /// directory it names is neither used nor changed.
+    #[test]
+    fn a_symlinked_lease_directory_is_refused_and_its_target_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        let before = directory_mode(&target);
+        let leases = dir.path().join("provider-leases");
+        std::os::unix::fs::symlink(&target, &leases).unwrap();
+        assert!(acquire(&leases.join("task.lock")).is_err());
+        assert!(!target.join("task.lock").exists(), "no lease is created through the link");
+        assert_eq!(directory_mode(&target), before, "the link's target is not re-permissioned");
+    }
+
+    /// A regular file where the lease directory should be fails closed.
+    #[test]
+    fn a_lease_directory_that_is_a_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        std::fs::write(&leases, b"not a directory").unwrap();
+        assert!(acquire(&leases.join("task.lock")).is_err());
     }
 
     /// Waits until absence is proven. A killed descendant can hold the descriptor

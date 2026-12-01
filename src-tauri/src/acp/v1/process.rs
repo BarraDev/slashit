@@ -1491,7 +1491,9 @@ mod tests {
 mod run_bounded_tests {
     use super::*;
 
-    /// Whether `pid` is alive and not a zombie, read from `/proc`.
+    /// Whether `pid` is alive and not a zombie, read from `/proc`. Linux only:
+    /// other Unix platforms have no `/proc`.
+    #[cfg(target_os = "linux")]
     fn process_is_running(pid: u32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => !stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
@@ -1510,6 +1512,7 @@ mod run_bounded_tests {
 
     /// Dropping the run's future is cancellation. Its background descendant, in
     /// the same group, must end as well, not only the leader.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cancelling_the_run_ends_its_background_descendant() {
         let dir = tempfile::tempdir().expect("scratch directory");
