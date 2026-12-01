@@ -288,6 +288,44 @@ mod spawn_boundary_tests {
         );
         assert!(matches!(result, Err(LaunchFailure::NotCreated(_))));
     }
+
+    struct Released(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Registration runs after supervision begins. If it panics, the owner
+    /// handles are dropped, which closes the control channel. The supervisor
+    /// treats that as its kill request, ends the child, and releases the held
+    /// resource only after its own confirmation. No other handle is needed.
+    #[tokio::test]
+    async fn a_registration_that_panics_leaves_the_supervisor_to_end_and_release_the_child() {
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held: Box<dyn Send> = Box::new(Released(released.clone()));
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            launch_supervised(
+                &mut command,
+                None,
+                held,
+                start_tree,
+                |_| panic!("the registration panicked"),
+            )
+        }));
+        assert!(outcome.is_err(), "the registration panic reaches the caller");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !released.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the supervisor never ended and released the child"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// Why [`run_bounded`] did not collect a finished run.
