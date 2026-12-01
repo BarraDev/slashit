@@ -8506,8 +8506,6 @@ impl TaskExecutor {
         }
     }
 
-    /// Releases the review entry that `join` belongs to, under the same rule as
-    /// [`Self::release_worker_owner`].
     /// Records that an AI review's future panicked, as the existing
     /// RecoveryRequired outcome. The Task leaves AiReview, so no selector can
     /// relaunch it, and the reason is durable across a restart. Only a Task that
@@ -8523,16 +8521,17 @@ impl TaskExecutor {
         if !still_review {
             return Ok(());
         }
-        Self::record_recovery_required(
-            &self.tasks,
-            &self.storage,
-            task_id,
-            None,
-            None,
-            "The AI review panicked before it finished, so SlashIt cannot confirm its outcome. The Task Checkout was preserved; inspect it before continuing.",
-        )
-        .await
-        .map_err(|error| format!("the panicked AI review could not be recorded, so the Task is held: {error}"))
+        const REASON: &str = "The AI review panicked before it finished, so SlashIt cannot confirm its outcome. The Task Checkout was preserved; inspect it before continuing.";
+        // The status is checked again under the write lock: a writer that moved
+        // the Task out of AiReview after the read above is not overwritten.
+        let amend = |staged: &mut HashMap<Uuid, Task>| {
+            if staged.get(&task_id).is_some_and(|task| task.status == TaskStatus::AiReview) {
+                Self::stage_recovery_required(staged, task_id, None, None, REASON);
+            }
+        };
+        crate::lifecycle::record_typed(&self.tasks, &self.storage, task_id, &amend)
+            .await
+            .map_err(|error| format!("the panicked AI review could not be recorded, so the Task is held: {error}"))
     }
 
     /// Settles every finished review: its process tree, and the recovery of a
@@ -8563,6 +8562,8 @@ impl TaskExecutor {
         blocked
     }
 
+    /// Releases the review entry that `join` belongs to, under the same rule as
+    /// [`Self::release_worker_owner`].
     async fn release_review_owner(&self, task_id: Uuid, join: &OwnerJoin) -> bool {
         let mut handles = self.reviewing_handles.write().await;
         match handles.get(&task_id) {
@@ -25475,6 +25476,34 @@ VERDICT: APPROVED"
                 limit - 1,
                 "the capacity stays reserved when the lease ends on a poisoned map"
             );
+        }
+
+        /// A Stop whose panicked review cannot be recorded refuses and keeps the
+        /// owner. A later Stop records the recovery and settles the owner.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_stop_that_cannot_record_a_panicked_review_keeps_the_owner() {
+            let _path_guard = PATH_LOCK.lock().await;
+            let _mock = MockClaude::install("review");
+            let (repo, base_commit) = git_repo_with_change();
+            let working_dir = repo.path().to_str().unwrap().to_string();
+            let (executor, task_id, owner, limit) =
+                panicked_review(false, &working_dir, &base_commit).await;
+            await_confirmed_report(&owner).await;
+
+            let guard = Unwritable::on(&executor.storage.paths().config_dir().join("tasks"));
+            assert!(
+                executor.stop_task(task_id).await.is_err(),
+                "the stop refuses while the recovery is unrecorded"
+            );
+            assert!(executor.reviewing_handles.read().await.contains_key(&task_id));
+            drop(guard);
+
+            executor.stop_task(task_id).await.expect("a later stop records the recovery and settles");
+            let task = executor.tasks.read().await.get(&task_id).cloned().expect("the task remains");
+            assert_eq!(task.status, crate::domain::TaskStatus::Error);
+            assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+            drop(owner);
+            assert_eq!(free_permits(&executor), limit, "the capacity returns exactly once");
         }
 
         /// A Stop of a panicked review keeps its recovery record. The Stop must
