@@ -20458,8 +20458,22 @@ mod tests {
             "the failed start does not record an admission update"
         );
         assert!(executor.running_handles.read().await.is_empty(), "no Worker was launched");
-        let available_lease = crate::agents::provider_lease::acquire_proven(&executor.provider_lease_path(task_id))
-            .expect("the refused start leaves the provider lease readable");
+        // A fork in another test thread can hold a copy of the lease descriptor
+        // until its exec. That refuses, never admits, so the read is retried past
+        // that one transient answer and any other answer is the test's answer.
+        let lease_path = executor.provider_lease_path(task_id);
+        let available_lease = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match crate::agents::provider_lease::acquire_proven(&lease_path) {
+                    Err(reason) if reason.contains("still holds") && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    other => break other,
+                }
+            }
+        }
+        .expect("the refused start leaves the provider lease readable");
         assert!(available_lease.is_some(), "the refused start releases the provider lease");
     }
 

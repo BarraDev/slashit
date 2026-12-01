@@ -74,20 +74,29 @@ pub struct ClaudeCliStatus {
     pub path: Option<String>,
 }
 
+/// A read-only status probe under the shared bounded runner. The process tree
+/// belongs to the future: it ends on the timeout, and when the caller stops
+/// waiting. A non-success result reads as absent.
+async fn bounded_probe(program: &str, args: &[&str]) -> Option<String> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    let run = crate::acp::v1::process::run_bounded(
+        &mut command,
+        std::time::Duration::from_secs(15),
+        64 * 1024,
+        std::future::pending::<()>(),
+    )
+    .await
+    .ok()?;
+    run.status
+        .success()
+        .then(|| String::from_utf8_lossy(&run.stdout).trim().to_string())
+}
+
 #[tauri::command]
 pub async fn check_claude_cli() -> Result<ClaudeCliStatus, String> {
     // Check if claude binary is found
-    let which_output = tokio::process::Command::new("which")
-        .arg("claude")
-        .output()
-        .await;
-
-    let path = match which_output {
-        Ok(o) if o.status.success() => {
-            Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-        }
-        _ => None,
-    };
+    let path = bounded_probe("which", &["claude"]).await;
 
     if path.is_none() {
         return Ok(ClaudeCliStatus {
@@ -98,17 +107,7 @@ pub async fn check_claude_cli() -> Result<ClaudeCliStatus, String> {
     }
 
     // Get version
-    let version_output = tokio::process::Command::new("claude")
-        .arg("--version")
-        .output()
-        .await;
-
-    let version = match version_output {
-        Ok(o) if o.status.success() => {
-            Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-        }
-        _ => None,
-    };
+    let version = bounded_probe("claude", &["--version"]).await;
 
     Ok(ClaudeCliStatus {
         installed: true,

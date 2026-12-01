@@ -70,7 +70,7 @@ pub struct ProviderLease {
 #[cfg(unix)]
 mod imp {
     use super::record::{self, Attempt, Record};
-    use super::ProviderLease;
+    use super::{ExactAttemptEvidence, ProviderLease};
     use std::io;
     use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -259,7 +259,23 @@ mod imp {
         /// recovery; the mismatch is not reachable through the child's own
         /// `getpgid`, so upgrade to a recorded-group settlement when one exists.
         pub fn mark_unverified(&self) -> io::Result<()> {
-            write_record(&self.file, "unverified\n")
+            // A transient write failure is retried a few times. If every attempt
+            // fails, the record still names the group that did not verify, so the
+            // caller must treat the Task as unresolved; see the launch path.
+            const ATTEMPTS: u32 = 3;
+            let mut last = io::Error::other("the unverified mark was never attempted");
+            for _ in 0..ATTEMPTS {
+                let written = if injected_mark_failure() {
+                    Err(io::Error::other("injected mark failure"))
+                } else {
+                    write_record(&self.file, "unverified\n")
+                };
+                match written {
+                    Ok(()) => return Ok(()),
+                    Err(error) => last = error,
+                }
+            }
+            Err(last)
         }
 
         /// Writes the legacy pid record. Test-only: the launch path does not write
@@ -319,25 +335,52 @@ mod imp {
 
     /// Writes all of `bytes` at `offset` with `pwrite`, retrying partial writes
     /// and interrupted calls. A zero-byte write is an error, so the loop ends.
-    fn write_all_at(fd: libc::c_int, mut bytes: &[u8], mut offset: libc::off_t) -> io::Result<()> {
-        while !bytes.is_empty() {
-            // Safety: `bytes` is valid for `bytes.len()` reads for the duration of the call.
-            let written = unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), offset) };
+    fn write_all_at(fd: libc::c_int, bytes: &[u8], offset: libc::off_t) -> io::Result<()> {
+        write_all_with(bytes, offset, |chunk, at| {
+            // Safety: `chunk` is valid for `chunk.len()` reads for the duration of the call.
+            let written = unsafe { libc::pwrite(fd, chunk.as_ptr().cast(), chunk.len(), at) };
             if written < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(written as usize)
+            }
+        })
+    }
+
+    /// The positional write loop, with the write injected. Retries an interrupted
+    /// write and continues after a short one; a write that makes no progress is
+    /// an error. Used by `write_all_at` in production, and driven by tests with
+    /// short and interrupted writes.
+    pub(super) fn write_all_with(
+        mut bytes: &[u8],
+        mut offset: libc::off_t,
+        mut write: impl FnMut(&[u8], libc::off_t) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match write(bytes, offset) {
+                Ok(0) => return Err(io::Error::from_raw_os_error(libc::EIO)),
+                Ok(written) => {
+                    bytes = &bytes[written..];
+                    offset += written as libc::off_t;
                 }
-                return Err(error);
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
-            let written = written as usize;
-            if written == 0 {
-                return Err(io::Error::from_raw_os_error(libc::EIO));
-            }
-            bytes = &bytes[written..];
-            offset += written as libc::off_t;
         }
         Ok(())
+    }
+
+    /// Whether this unverified-mark write is an injected failure. Always false
+    /// outside tests.
+    fn injected_mark_failure() -> bool {
+        #[cfg(test)]
+        {
+            test_record_failure::take_mark_failure()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     /// Replaces the record in place and never truncates it first. A failed write
@@ -345,6 +388,10 @@ mod imp {
     fn write_record(file: &std::fs::File, contents: &str) -> io::Result<()> {
         write_all_at(file.as_raw_fd(), contents.as_bytes(), 0)?;
         file.set_len(contents.len() as u64)?;
+        #[cfg(test)]
+        if test_record_failure::take_sync_failure() {
+            return Err(io::Error::other("injected sync failure"));
+        }
         file.sync_all()
     }
 
@@ -382,6 +429,43 @@ mod imp {
         /// fails on its own assertions rather than hanging.
         pub(crate) fn arm(ready: &Path) {
             ARMED.with(|armed| *armed.borrow_mut() = Some(ready.to_path_buf()));
+        }
+
+        thread_local! {
+            static MARK_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+
+        /// The next `count` unverified-mark writes on this thread fail.
+        pub(crate) fn fail_next_marks(count: u32) {
+            MARK_FAILURES.with(|pending| pending.set(count));
+        }
+
+        thread_local! {
+            static SYNC_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+
+        /// The next `count` record writes on this thread are published, then fail
+        /// their durability sync. The content is visible, but not confirmed.
+        pub(crate) fn fail_next_syncs(count: u32) {
+            SYNC_FAILURES.with(|pending| pending.set(count));
+        }
+
+        /// Consumes one injected sync failure, if any remains.
+        pub(super) fn take_sync_failure() -> bool {
+            SYNC_FAILURES.with(|pending| {
+                let left = pending.get();
+                pending.set(left.saturating_sub(1));
+                left > 0
+            })
+        }
+
+        /// Consumes one injected mark failure, if any remains.
+        pub(super) fn take_mark_failure() -> bool {
+            MARK_FAILURES.with(|pending| {
+                let left = pending.get();
+                pending.set(left.saturating_sub(1));
+                left > 0
+            })
         }
 
         /// Consumes the armed failure, waiting for its readiness file first.
@@ -422,6 +506,40 @@ mod imp {
         // Read through the descriptor that holds the lock, not through the path,
         // which could name a different file by now.
         judge_record(&read_record(&file)?, true)
+    }
+
+    /// Reads what the lease shows about one exact launch, under the lock. Only a
+    /// record that is exactly that launch's intent, with the lock free, shows the
+    /// launch never executed. Anything else, including a missing lease, a group
+    /// record and another launch's intent, is unproven. This is lease-level
+    /// evidence. It authorizes no new launch; the Task decides that.
+    pub fn exact_attempt_evidence(path: &Path, attempt: Attempt) -> ExactAttemptEvidence {
+        let file = match lease_options().open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return ExactAttemptEvidence::Unproven(
+                    "no provider lease exists for this Task".to_string(),
+                );
+            }
+            Err(error) => return ExactAttemptEvidence::Unproven(format!("the lease cannot be read: {error}")),
+        };
+        match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return ExactAttemptEvidence::Unproven("a provider still holds the lease".to_string());
+            }
+            Err(error) => return ExactAttemptEvidence::Unproven(format!("the lease cannot be checked: {error}")),
+        }
+        if let Err(error) = check_identity(&file, path) {
+            return ExactAttemptEvidence::Unproven(error.to_string());
+        }
+        match read_record(&file) {
+            Ok(recorded) if record::is_exact_intent(&recorded, attempt) => ExactAttemptEvidence::NeverExecuted,
+            Ok(_) => ExactAttemptEvidence::Unproven(
+                "the lease does not hold exactly this launch's intent".to_string(),
+            ),
+            Err(reason) => ExactAttemptEvidence::Unproven(reason),
+        }
     }
 
     /// Whether the record already on disk forbids a start. It is for deciding
@@ -528,7 +646,7 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::ProviderLease;
+    use super::{ExactAttemptEvidence, ProviderLease};
     use std::io;
     use std::path::Path;
 
@@ -568,6 +686,11 @@ mod imp {
         false
     }
 
+    /// No lease exists here, so no launch can be shown to have never executed.
+    pub fn exact_attempt_evidence(_path: &Path, _attempt: super::Attempt) -> super::ExactAttemptEvidence {
+        super::ExactAttemptEvidence::Unproven("this platform has no provider lease".to_string())
+    }
+
     /// Absence cannot be shown on this platform, so a new attempt is refused.
     pub fn prove_absent(_path: &Path) -> Result<(), String> {
         Err(
@@ -577,7 +700,18 @@ mod imp {
     }
 }
 
-pub use imp::{acquire, prove_absent, record_forbids_start};
+pub use imp::{acquire, exact_attempt_evidence, prove_absent, record_forbids_start};
+
+/// What the lease shows about one exact launch. Lease-level evidence only: it
+/// says whether that launch can have executed. It never authorizes a new launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExactAttemptEvidence {
+    /// The lease holds exactly this launch's intent and the lock is free, so no
+    /// provider of this launch executed.
+    NeverExecuted,
+    /// The lease does not prove that. The reason is for a person.
+    Unproven(String),
+}
 
 /// The process group named by a v2 group record, for tests that check which
 /// group a launch recorded. Reads only.
@@ -1476,6 +1610,161 @@ mod v2_judgement_tests {
             "an unverified record never proves absence"
         );
         assert!(record_forbids_start(&path), "and it forbids a start");
+    }
+
+    /// Exact-launch evidence, read past the transient busy lock a concurrent fork
+    /// can cause. A fork only refuses, so the answer settles once that fork execs.
+    fn exact_evidence_once_settled(path: &std::path::Path, attempt: Attempt) -> ExactAttemptEvidence {
+        for _ in 0..500 {
+            match exact_attempt_evidence(path, attempt) {
+                ExactAttemptEvidence::Unproven(reason) if reason.contains("still holds") => {}
+                other => return other,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        exact_attempt_evidence(path, attempt)
+    }
+
+    /// Exact settlement is only ever the exact intent of the exact launch with
+    /// the lock free. A newer or older run, a group record, a held lock and a
+    /// missing lease are all unproven, so a restart cannot settle another launch.
+    #[test]
+    fn exact_evidence_settles_only_the_exact_intent_with_the_lock_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let launch = attempt();
+        let newer = Attempt { id: launch.id + 1, nonce: launch.nonce };
+        assert!(
+            matches!(exact_attempt_evidence(&path, launch), ExactAttemptEvidence::Unproven(_)),
+            "a missing lease is unproven"
+        );
+        std::fs::write(&path, record::encode(&Record::Intent(launch))).unwrap();
+        assert_eq!(exact_evidence_once_settled(&path, launch), ExactAttemptEvidence::NeverExecuted);
+        let other_task = Attempt { id: launch.id, nonce: launch.nonce ^ 1 };
+        for (who, other) in [("a newer launch", newer), ("another Task's launch", other_task)] {
+            match exact_evidence_once_settled(&path, other) {
+                ExactAttemptEvidence::Unproven(reason) => {
+                    assert!(reason.contains("exactly this launch"), "{who}: {reason}");
+                }
+                evidence => panic!("{who} is not the recorded intent: {evidence:?}"),
+            }
+        }
+        std::fs::write(&path, record::encode(&Record::Group { attempt: launch, pid: 4242 })).unwrap();
+        assert!(
+            matches!(exact_evidence_once_settled(&path, launch), ExactAttemptEvidence::Unproven(_)),
+            "a group record is never never-executed"
+        );
+        std::fs::write(&path, record::encode(&Record::Intent(launch))).unwrap();
+        let live = acquire(&path).unwrap().unwrap();
+        assert!(
+            matches!(exact_attempt_evidence(&path, launch), ExactAttemptEvidence::Unproven(_)),
+            "a live launch holds the lock, so its intent is not evidence"
+        );
+        drop(live);
+    }
+
+    /// Short positional writes are continued from where they stopped, so the
+    /// record lands whole, one byte per call here.
+    #[test]
+    fn a_short_write_is_continued_until_the_whole_record_is_written() {
+        let encoded = record::encode(&Record::Intent(attempt()));
+        let mut sink = vec![0u8; encoded.len()];
+        imp::write_all_with(encoded.as_bytes(), 0, |chunk, at| {
+            let n = chunk.len().min(1);
+            sink[at as usize..at as usize + n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(sink, encoded.as_bytes());
+    }
+
+    /// An interrupted write is retried, and a write that makes no progress is an
+    /// error rather than a silent success. A fatal errno is returned unchanged.
+    #[test]
+    fn an_interrupted_write_is_retried_and_no_progress_or_a_fatal_error_is_reported() {
+        let mut interrupts = 3;
+        let mut calls = 0;
+        imp::write_all_with(b"abc", 0, |chunk, _| {
+            calls += 1;
+            if interrupts > 0 {
+                interrupts -= 1;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            Ok(chunk.len())
+        })
+        .unwrap();
+        assert_eq!(calls, 4, "three interrupted calls, then one full write");
+        let stalled = imp::write_all_with(b"abc", 0, |_, _| Ok(0));
+        assert_eq!(stalled.unwrap_err().raw_os_error(), Some(libc::EIO));
+        let full = imp::write_all_with(b"abc", 0, |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert_eq!(full.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+    }
+
+    /// An intent that is published but whose sync fails refuses the spawn. No
+    /// child is created, so the lock-free intent is correctly absence.
+    #[test]
+    fn a_failed_intent_sync_refuses_the_spawn_and_creates_no_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut lease = acquire(&path).unwrap().unwrap();
+        lease.bind_attempt(attempt());
+        imp::test_record_failure::fail_next_syncs(1);
+        assert!(lease.mark_spawning().is_err(), "an intent that is not durable refuses the spawn");
+        drop(lease);
+        // The intent was published before its sync failed, so the bytes are there.
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            record::encode(&Record::Intent(attempt())).into_bytes(),
+            "the intent is published but not confirmed"
+        );
+        assert!(
+            prove_absent_once_settled(&path).is_ok(),
+            "no child was created after the failed intent, so the lock-free intent is absence"
+        );
+    }
+
+    /// A lease that a second name also reaches is not the Task's only lease, so
+    /// the lock is not trusted and the launch is refused.
+    #[test]
+    fn a_lease_with_a_second_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::hard_link(&path, dir.path().join("alias.lock")).unwrap();
+        assert!(acquire(&path).is_err(), "two names for one lease are refused");
+        assert!(prove_absent(&path).is_err(), "and absence cannot be shown from it");
+    }
+
+    /// A transient write failure is retried, and the unverified mark still lands.
+    #[test]
+    fn an_unverified_mark_retried_past_transient_failures_lands_and_forbids_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut lease = acquire(&path).unwrap().unwrap();
+        lease.bind_attempt(attempt());
+        std::fs::write(&path, record::encode(&Record::Group { attempt: attempt(), pid: 4242 })).unwrap();
+        imp::test_record_failure::fail_next_marks(2);
+        lease.mark_unverified().expect("the third attempt lands");
+        drop(lease);
+        assert_eq!(std::fs::read(&path).unwrap(), b"unverified\n");
+        assert!(prove_absent_once_settled(&path).is_err(), "an unverified record never proves absence");
+    }
+
+    /// When every attempt fails, the error reaches the caller. The record is left
+    /// as it was, which is the residual the launch must report, not hide.
+    #[test]
+    fn an_unverified_mark_that_never_lands_is_an_error_and_leaves_the_record_for_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut lease = acquire(&path).unwrap().unwrap();
+        lease.bind_attempt(attempt());
+        let group = record::encode(&Record::Group { attempt: attempt(), pid: 4242 });
+        std::fs::write(&path, &group).unwrap();
+        imp::test_record_failure::fail_next_marks(3);
+        let error = lease.mark_unverified().expect_err("all three attempts fail");
+        assert!(error.to_string().contains("injected mark failure"), "{error}");
+        drop(lease);
+        assert_eq!(std::fs::read(&path).unwrap(), group.into_bytes(), "the record is unchanged");
     }
 
     #[test]

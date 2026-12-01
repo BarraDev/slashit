@@ -243,14 +243,22 @@ pub(crate) fn launch_supervised(
         };
         if let Err(message) = recorded {
             // The record does not name this launch's group, so once that group
-            // ends it must not prove absence. A failed write leaves the record
-            // as it was; the child is still ended below.
-            let _ = lease.mark_unverified();
+            // ends it must not prove absence. If the mark cannot be written, the
+            // record still names that group. The launch says so in its error,
+            // and the Task then needs a person; see the residual in the report.
+            let marked = lease.mark_unverified().err();
             // Ended by the supervisor. The lease stays held by the child until
             // it is reaped, because the child inherited it.
             authority.request_kill();
+            // The notice comes first: the error text is cut to a short excerpt, so a
+            // suffix would be lost on that path.
+            let unmarked = marked
+                .map(|error| format!("the Task needs inspection, its lease could not be marked unverified ({error}); "))
+                .unwrap_or_default();
             return Err(LaunchFailure::Created {
-                message: format!("the provider's lease could not be recorded, so it was ended: {message}"),
+                message: format!(
+                    "{unmarked}the provider's lease could not be recorded, so it was ended: {message}"
+                ),
                 authority,
             });
         }
@@ -1108,6 +1116,58 @@ mod tests {
         assert!(reaped, "the held resource was released while the child was still running");
         // The drop happens once: the channel closes after that one report.
         assert!(releases.recv().await.is_none(), "the held resource was released twice");
+    }
+
+    /// A verification failure whose unverified mark cannot be written. The launch
+    /// is ended, and its error leads with the inspection notice, so the notice
+    /// survives the error excerpt. The record still names the spawned group. That
+    /// group is the one ended, so absence is true only once it is empty.
+    #[tokio::test]
+    async fn a_failed_mark_after_a_failed_verification_is_reported_first_and_absence_waits_for_the_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lease_path = dir.path().join("lease");
+        let ready = dir.path().join("ready");
+        std::fs::write(&ready, b"").expect("ready file");
+        let lease = crate::agents::provider_lease::acquire(&lease_path)
+            .expect("acquire")
+            .expect("unix lease");
+        crate::agents::provider_lease::test_record_failure::arm(&ready);
+        crate::agents::provider_lease::test_record_failure::fail_next_marks(3);
+
+        let result = spawn_unregistered(&spec("sh", &["-c", "sleep 30"]), Some(lease), Box::new(()), start_tree);
+        let message = match result {
+            Err(AcpError::Spawn(message)) => message,
+            Err(other) => panic!("expected the launch to be ended, got {other}"),
+            Ok(_) => panic!("a launch whose record cannot be verified must not start"),
+        };
+        assert!(
+            message.starts_with("the Task needs inspection, its lease could not be marked unverified"),
+            "the notice leads the message: {message}"
+        );
+
+        let group = crate::agents::provider_lease::recorded_group(&lease_path)
+            .expect("the record still names the spawned group");
+        let deadline = tokio::time::Instant::now() + LONG;
+        loop {
+            // Safety: signal 0 only tests whether the group has members.
+            let probed = unsafe { libc::killpg(group as libc::pid_t, 0) };
+            if probed == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the spawned group was never ended");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The record names the group that ended, so absence now holds. A copy of
+        // the lease descriptor may still hold the lock briefly, which only refuses.
+        let verdict = loop {
+            match crate::agents::provider_lease::prove_absent(&lease_path) {
+                Err(reason) if reason.contains("still holds") && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                other => break other,
+            }
+        };
+        assert!(verdict.is_ok(), "the ended, recorded group proves absence: {verdict:?}");
     }
 
     #[tokio::test]
