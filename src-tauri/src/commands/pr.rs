@@ -34769,6 +34769,71 @@ mod tests {
                 );
             }
 
+            /// A caller that disappears while `gh pr create` is outstanding (its
+            /// task is aborted) leaves the request recorded. A retry refuses and
+            /// does not run `gh pr create` a second time.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_caller_that_disappears_during_gh_leaves_the_request_recorded() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+                let pr_url = "https://github.com/testorg/testrepo/pull/612";
+                let gh = ParkingGh::install(pr_url, "[]", r#"{"state":"OPEN"}"#, true);
+
+                let (state, _tmp) = build_test_state().await;
+                let _executor = attach_test_executor(&state);
+                let state = Arc::new(state);
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-branch"),
+                    TaskStatus::InProgress,
+                )
+                .await;
+
+                let first_state = state.clone();
+                let first = tokio::spawn(async move {
+                    create_pr_inner(&first_state, &task_id.to_string()).await
+                });
+                wait_until(|| gh.is_parked()).await;
+                first.abort();
+                let _ = first.await;
+
+                let recorded = state
+                    .task
+                    .tasks
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .unwrap()
+                    .pr_create_unconfirmed
+                    .clone();
+                assert_eq!(
+                    recorded.map(|u| u.commit).as_deref(),
+                    Some(sha.as_str()),
+                    "the request recorded before gh ran stays after its caller is gone"
+                );
+
+                let retry = create_pr_inner(&state, &task_id.to_string()).await;
+                // Assert the refusal's meaning (it names the branch and says the
+                // outcome is unknown), not its full wording.
+                let refused = retry
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.contains("task-branch") && e.contains("never learned whether it did"));
+                assert!(
+                    refused,
+                    "a retry must be refused as an unconfirmed request: {retry:?}"
+                );
+                assert_eq!(
+                    gh.read_log().matches("pr\ncreate").count(),
+                    1,
+                    "the retry must not reach gh pr create again: {}",
+                    gh.read_log()
+                );
+                gh.release();
+            }
+
             /// A cancellation sent before the wait starts still ends it. `changed`
             /// reports only sends this receiver has not seen, so the current value
             /// is checked first.
