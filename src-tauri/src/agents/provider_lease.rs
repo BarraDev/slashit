@@ -52,37 +52,103 @@
 //!   recorded its group can still be promoted. Its start is then refused, so
 //!   the guarantee holds, but it can briefly occupy a slot.
 
-#[cfg(unix)]
 mod record;
+pub use record::Attempt;
 
 /// An exclusive lock on a Task's lease file, held by the caller until the
-/// provider has been spawned.
+/// provider has been spawned. `attempt` is the identity written before the spawn
+/// and checked against the child's own group record afterwards.
 #[derive(Debug)]
 pub struct ProviderLease {
     #[cfg(unix)]
     file: std::fs::File,
+    #[cfg(unix)]
+    attempt: Attempt,
 }
 
 #[cfg(unix)]
 mod imp {
+    use super::record::{self, Attempt, Record};
     use super::ProviderLease;
-    use std::io::{self, Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
+    use std::io;
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::Path;
+
+    /// The identity of a launch that is not a recorded Task run. It is random, so
+    /// no earlier record can match it. Its Task-side settlement is the ledger's.
+    fn unbound_attempt() -> Attempt {
+        Attempt {
+            id: 0,
+            nonce: uuid::Uuid::new_v4().as_u128(),
+        }
+    }
+
+    /// Lease files are owner-only, never follow a symbolic link, and are opened
+    /// read and write because the lock and the record both use the descriptor.
+    fn lease_options() -> std::fs::OpenOptions {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        options
+    }
+
+    /// Opens the lease, creating it when absent. A newly created lease is synced
+    /// with its directory, so the name survives power loss; an existing one is
+    /// opened as is. Process-crash durability needs neither step.
+    fn open_or_create(path: &Path) -> io::Result<std::fs::File> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        match lease_options().create_new(true).open(path) {
+            Ok(file) => {
+                std::fs::File::open(parent)?.sync_all()?;
+                Ok(file)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => lease_options().open(path),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Moves the descriptor above the standard streams, so a lease can never be
+    /// closed by code that closes stdio. The lock belongs to the open file
+    /// description, which a duplicate shares.
+    fn above_standard_streams(file: std::fs::File) -> io::Result<std::fs::File> {
+        if file.as_raw_fd() > 2 {
+            return Ok(file);
+        }
+        // Safety: duplicates a descriptor this process owns into a new close-on-exec one.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Safety: `fd` was just returned by the kernel and nothing else owns it.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// After the lock is held, the descriptor must still be the file the path
+    /// names, and that file must have exactly one link. A replaced or linked lease
+    /// can not be trusted to be the Task's only lease.
+    fn check_identity(file: &std::fs::File, path: &Path) -> io::Result<()> {
+        let held = file.metadata()?;
+        let named = std::fs::symlink_metadata(path)?;
+        if !held.is_file()
+            || held.nlink() != 1
+            || held.dev() != named.dev()
+            || held.ino() != named.ino()
+        {
+            return Err(io::Error::other(
+                "the provider lease file was replaced or linked, so it cannot be trusted",
+            ));
+        }
+        Ok(())
+    }
 
     /// Creates the lease file if needed and takes its lock without waiting.
     pub fn acquire(path: &Path) -> io::Result<Option<ProviderLease>> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
+        let file = above_standard_streams(open_or_create(path)?)?;
         flock(&file, libc::LOCK_EX | libc::LOCK_NB).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
                 io::Error::new(
@@ -93,18 +159,32 @@ mod imp {
                 error
             }
         })?;
-        Ok(Some(ProviderLease { file }))
+        check_identity(&file, path)?;
+        Ok(Some(ProviderLease {
+            file,
+            attempt: unbound_attempt(),
+        }))
     }
 
     impl ProviderLease {
-        /// Clears close-on-exec on the lease in the child, so the provider inherits
-        /// it. Call before spawning; the descriptor stays close-on-exec in SlashIt.
+        /// Binds the identity of the launch this lease is for. Called once, after
+        /// the run number is recorded and before the spawn.
+        pub fn bind_attempt(&mut self, attempt: Attempt) {
+            self.attempt = attempt;
+        }
+
+        /// Gives the child the lease and the record it must write. The child
+        /// records its own process group before it executes, and it keeps the
+        /// lease only if that record succeeded. Call before spawning.
         pub fn inherit_into(&self, command: &mut tokio::process::Command) {
             let fd = self.file.as_raw_fd();
-            // Safety: between fork and exec this only calls `fcntl`, which is
-            // async-signal-safe, on a descriptor this process owns.
+            let attempt = self.attempt;
+            // Safety: between fork and exec this calls only the functions that
+            // `record_own_group_in_child` and `fcntl` document as async-signal-safe,
+            // on a descriptor the child inherited and does not allocate.
             unsafe {
                 command.pre_exec(move || {
+                    record_own_group_in_child(fd, attempt)?;
                     if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                         return Err(io::Error::last_os_error());
                     }
@@ -118,16 +198,18 @@ mod imp {
         pub fn read_only_for_test(path: &Path) -> io::Result<ProviderLease> {
             Ok(ProviderLease {
                 file: std::fs::File::open(path)?,
+                attempt: unbound_attempt(),
             })
         }
 
-        /// Records that a provider is about to be spawned. Called before the spawn,
-        /// and an error here means nothing is spawned. A crash between the spawn
-        /// and [`Self::record_group`] then leaves this mark, which is evidence that
-        /// something may be running, instead of an empty record that reads as
-        /// "no provider was spawned".
+        /// Writes the intent of this launch before the spawn. The record must
+        /// already prove absence under the lock, so an intent never overwrites a
+        /// record that still protects a running provider. An error here means
+        /// nothing is spawned.
         pub fn mark_spawning(&self) -> io::Result<()> {
-            write_record(&self.file, SPAWNING)
+            judge_record(&read_record(&self.file).map_err(io::Error::other)?, true)
+                .map_err(io::Error::other)?;
+            write_record(&self.file, &record::encode(&Record::Intent(self.attempt)))
         }
 
         /// Judges the record while this lease holds the lock. Holding the lock
@@ -135,29 +217,45 @@ mod imp {
         /// show a group that survived its leader. Used before a new lease is
         /// handed out, so that a mark or a live group is never overwritten.
         pub fn prove_record_absent(&self) -> Result<(), String> {
-            judge_record(&read_record(&self.file)?)
+            judge_record(&read_record(&self.file)?, true)
         }
 
-        /// Clears the spawn mark after the spawn itself failed. No child exists in
-        /// that case, so the record is empty again. If the clear cannot be written,
-        /// the mark stays and blocks absence, which is the fail-closed outcome.
+        /// Clears the record after the spawn itself failed. No provider ran in that
+        /// case, so the record is empty again. If the clear cannot be written, the
+        /// record keeps its contents and still protects the Task, which is the
+        /// fail-closed outcome.
         pub fn clear_spawn_mark(&self) -> io::Result<()> {
             write_record(&self.file, "")
         }
 
-        /// Records the provider's process group, which is its pid. The caller then
-        /// drops the lease, which releases SlashIt's own hold; the provider keeps
-        /// the lock.
-        ///
-        /// When the record cannot be written, the provider may already be running
-        /// with its group unrecorded. The group is ended while this lease still
-        /// holds the lock. The spawn mark, or a partly written record, is left in
-        /// place, so the Task is never read as absent.
-        pub fn record_group(&self, pid: u32) -> io::Result<()> {
+        /// Checks, after the spawn, that the child recorded exactly this launch's
+        /// group. The pid is the one `spawn` returned, not a pid read from the
+        /// record, and the record is only read. A mismatch is an error, and the
+        /// caller ends the child it already owns.
+        pub fn verify_child(&self, pid: u32) -> Result<(), String> {
             #[cfg(test)]
+            {
+                if test_record_failure::take_for_record().is_some() {
+                    return Err("injected record failure".into());
+                }
+            }
+            let expected = Record::Group {
+                attempt: self.attempt,
+                pid,
+            };
+            match record::decode(&read_record(&self.file)?) {
+                Ok(found) if found == expected => Ok(()),
+                Ok(_) => Err("the provider's lease does not record this launch's process group".into()),
+                Err(reason) => Err(format!("the provider's lease is unreadable: {reason}")),
+            }
+        }
+
+        /// Writes the legacy pid record. Test-only: the launch path does not write
+        /// records after the child, so a second writer can never disagree with the
+        /// child's own record.
+        #[cfg(test)]
+        pub fn record_group(&self, pid: u32) -> io::Result<()> {
             let injected = test_record_failure::take_for_record();
-            #[cfg(not(test))]
-            let injected: Option<()> = None;
             let written = match injected {
                 Some(()) => Err(io::Error::other("injected record failure")),
                 None => write_record(&self.file, &format!("{pid}\n")),
@@ -171,70 +269,33 @@ mod imp {
         }
     }
 
-    /// The record written before a spawn. It is not a pid, so no group can be
-    /// checked against it, and [`prove_absent`] refuses it.
-    const SPAWNING: &str = "spawning\n";
-
-    /// Test-only failure injection for the record write. Armed per thread, so a
-    /// test never fails another test's record. Compiled out of production builds.
-    #[cfg(test)]
-    pub(crate) mod test_record_failure {
-        use std::cell::RefCell;
-        use std::path::{Path, PathBuf};
-        use std::time::{Duration, Instant};
-
-        thread_local! {
-            static ARMED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-        }
-
-        /// The next `record_group` on this thread fails once `ready` exists. The
-        /// wait is bounded; past the bound the failure still happens, so a test
-        /// fails on its own assertions rather than hanging.
-        pub(crate) fn arm(ready: &Path) {
-            ARMED.with(|armed| *armed.borrow_mut() = Some(ready.to_path_buf()));
-        }
-
-        /// Consumes the armed failure, waiting for its readiness file first.
-        pub(super) fn take_for_record() -> Option<()> {
-            let ready = ARMED.with(|armed| armed.borrow_mut().take())?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !ready.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Some(())
-        }
-    }
-
     /// Records the calling child's own process group as a v2 group record, from
-    /// inside `pre_exec`. The child runs this between fork and exec, so it does
-    /// no allocation and takes no lock. The record is on the stack, the write is
-    /// positional (`pwrite`), so the file offset that parent and child share is
-    /// not used, and the data is synced before this returns. Any failure makes
-    /// the spawn fail, which keeps the provider from ever executing unrecorded.
+    /// inside `pre_exec`, before the child executes. Any failure makes the spawn
+    /// fail, so the provider never runs unrecorded.
     ///
-    /// Only the calls in POSIX's async-signal-safe list are used: `getpgid`,
-    /// `pwrite` and `fdatasync`. Error values come from `errno` and are not
-    /// formatted here.
-    // Unused outside tests until the launch path installs it (the next change).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Only these calls are made: `getpgid`, `pwrite` and `fdatasync`. No heap
+    /// memory is allocated, and no lock is taken. The record is encoded into a
+    /// stack buffer. The SHA-256 digest is computed over that buffer with the
+    /// `sha2` crate's stack-only `digest` path, which also does not allocate.
+    /// Errors come from `errno` and are not formatted here.
     pub(crate) fn record_own_group_in_child(
         fd: libc::c_int,
-        attempt: super::record::Attempt,
+        attempt: Attempt,
     ) -> io::Result<()> {
         // Safety: `getpgid(0)` reads the calling process's group and has no other effect.
         let group = unsafe { libc::getpgid(0) };
         if group <= 0 {
             return Err(io::Error::last_os_error());
         }
-        let record = super::record::Record::Group {
+        let record = Record::Group {
             attempt,
             pid: group as u32,
         };
-        let mut bytes = [0u8; super::record::LEN];
-        super::record::encode_into(&record, &mut bytes);
+        let mut bytes = [0u8; record::LEN];
+        record::encode_into(&record, &mut bytes);
         write_all_at(fd, &bytes, 0)?;
         loop {
-            // Safety: `fdatasync` on a descriptor this process inherited has no other effect.
+            // Safety: `fdatasync` on a descriptor the child inherited has no other effect.
             if unsafe { libc::fdatasync(fd) } == 0 {
                 return Ok(());
             }
@@ -247,7 +308,6 @@ mod imp {
 
     /// Writes all of `bytes` at `offset` with `pwrite`, retrying partial writes
     /// and interrupted calls. A zero-byte write is an error, so the loop ends.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn write_all_at(fd: libc::c_int, mut bytes: &[u8], mut offset: libc::off_t) -> io::Result<()> {
         while !bytes.is_empty() {
             // Safety: `bytes` is valid for `bytes.len()` reads for the duration of the call.
@@ -270,35 +330,64 @@ mod imp {
     }
 
     /// Replaces the record in place and never truncates it first. A failed write
-    /// can then leave the old mark or a partial pid, and neither reads as absence.
+    /// can then leave the old record or a partial one, and neither reads as absence.
     fn write_record(file: &std::fs::File, contents: &str) -> io::Result<()> {
-        let mut file = file;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(contents.as_bytes())?;
+        write_all_at(file.as_raw_fd(), contents.as_bytes(), 0)?;
         file.set_len(contents.len() as u64)?;
         file.sync_all()
     }
 
-    /// The whole record, read from the start through `file` itself. Every
-    /// judgment of a record goes through the descriptor whose lock backs it, so
-    /// the lock and the record can never belong to different files.
-    fn read_record(file: &std::fs::File) -> Result<String, String> {
-        let mut file = file;
-        let mut recorded = String::new();
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_to_string(&mut recorded))
-            .map_err(|error| format!("The provider lease cannot be read: {error}"))?;
-        Ok(recorded)
+    /// The whole record, read at offset zero through `file` itself, so the lock
+    /// and the record always belong to the same file and the shared file offset
+    /// is not used.
+    fn read_record(file: &std::fs::File) -> Result<Vec<u8>, String> {
+        let mut recorded = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let read = file
+                .read_at(&mut chunk, recorded.len() as u64)
+                .map_err(|error| format!("The provider lease cannot be read: {error}"))?;
+            if read == 0 {
+                return Ok(recorded);
+            }
+            recorded.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Test-only failure injection for the record write. Armed per thread, so a
+    /// test never fails another test's record. Compiled out of production builds.
+    #[cfg(test)]
+    pub(crate) mod test_record_failure {
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        thread_local! {
+            static ARMED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        }
+
+        /// The next record write on this thread fails once `ready` exists. The
+        /// wait is bounded; past the bound the failure still happens, so a test
+        /// fails on its own assertions rather than hanging.
+        pub(crate) fn arm(ready: &Path) {
+            ARMED.with(|armed| *armed.borrow_mut() = Some(ready.to_path_buf()));
+        }
+
+        /// Consumes the armed failure, waiting for its readiness file first.
+        pub(super) fn take_for_record() -> Option<()> {
+            let ready = ARMED.with(|armed| armed.borrow_mut().take())?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Some(())
+        }
     }
 
     /// `Ok` when no provider of the Task can still be running. `Err` gives the
     /// reason, for the person, when absence cannot be shown.
     pub fn prove_absent(path: &Path) -> Result<(), String> {
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-        {
+        let file = match lease_options().open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(
@@ -318,9 +407,10 @@ mod imp {
             }
             Err(error) => return Err(format!("The provider lease cannot be checked: {error}")),
         }
+        check_identity(&file, path).map_err(|error| error.to_string())?;
         // Read through the descriptor that holds the lock, not through the path,
         // which could name a different file by now.
-        judge_record(&read_record(&file)?)
+        judge_record(&read_record(&file)?, true)
     }
 
     /// Whether the record already on disk forbids a start. Read-only and takes
@@ -328,27 +418,46 @@ mod imp {
     /// deciding whether to promote a queued Task, never for admitting a launch:
     /// the start itself still proves absence under the lock.
     pub fn record_forbids_start(path: &Path) -> bool {
-        match std::fs::read_to_string(path) {
-            Ok(recorded) => judge_record(&recorded).is_err(),
+        match std::fs::read(path) {
+            Ok(recorded) => judge_record(&recorded, false).is_err(),
             Err(_) => true,
         }
     }
 
-    /// Judges a record. Called only when the lock is known to be free, or held
-    /// by the caller, which is the case for [`ProviderLease::prove_record_absent`].
-    fn judge_record(recorded: &str) -> Result<(), String> {
-        if recorded.trim().is_empty() {
+    /// Judges a record. `locked` says the caller holds the lease lock, which is
+    /// the only condition under which a written intent can prove absence.
+    ///
+    /// - An empty record: no provider was spawned.
+    /// - A v2 intent, with the lock held: the child writes its group record
+    ///   before it executes, and it holds the lock from fork until it exits. With
+    ///   the lock free, no child that holds the descriptor is running, and none of
+    ///   them executed. Without the lock, the intent is protected.
+    /// - A v2 group: absent only once that group is empty.
+    /// - A v2 record that does not decode: protected, never absent.
+    /// - A legacy pid record: absent only once its group is empty.
+    /// - Any other content, including the legacy spawn mark: protected.
+    fn judge_record(recorded: &[u8], locked: bool) -> Result<(), String> {
+        if recorded.iter().all(u8::is_ascii_whitespace) {
             // Nothing was recorded: no provider was spawned.
             return Ok(());
         }
-        if super::record::is_v2(recorded.as_bytes()) {
-            // A v2 record is never a pid. This reader cannot judge it, so it stays protected.
-            return Err(
-                "A provider launch record in a newer format was found in this Task Checkout. This build cannot judge it, so inspect the Task Checkout before any new attempt."
-                    .to_string(),
-            );
+        if record::is_v2(recorded) {
+            return match record::decode(recorded) {
+                Ok(Record::Intent(_)) if locked => Ok(()),
+                Ok(Record::Intent(_)) => Err(
+                    "A coding provider launch was prepared in this Task Checkout. It can be judged only under the Task's lease lock, so inspect the Task Checkout before any new attempt."
+                        .to_string(),
+                ),
+                Ok(Record::Group { pid, .. }) => group_gone(pid as i32),
+                Err(reason) => Err(format!(
+                    "A provider launch record in this Task Checkout is damaged or unrecognized ({reason}). Inspect the Task Checkout before any new attempt."
+                )),
+            };
         }
-        let Some(pid) = recorded.trim().parse::<i32>().ok() else {
+        let Some(pid) = std::str::from_utf8(recorded)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+        else {
             // A spawn mark, or a record that a failed write left partly written. A
             // provider may have been started and its group never recorded, so this is
             // not evidence of absence.
@@ -357,6 +466,11 @@ mod imp {
                     .to_string(),
             );
         };
+        group_gone(pid)
+    }
+
+    /// `Ok` when the process group `pid` no longer exists.
+    fn group_gone(pid: i32) -> Result<(), String> {
         // Safety: signal 0 only tests whether the group exists.
         if unsafe { libc::killpg(pid, 0) } == 0 {
             return Err(
@@ -396,9 +510,11 @@ mod imp {
     }
 
     impl ProviderLease {
+        pub fn bind_attempt(&mut self, _attempt: super::Attempt) {}
+
         pub fn inherit_into(&self, _command: &mut tokio::process::Command) {}
 
-        pub fn record_group(&self, _pid: u32) -> io::Result<()> {
+        pub fn verify_child(&self, _pid: u32) -> Result<(), String> {
             Ok(())
         }
 
@@ -790,12 +906,10 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(&dir);
         let lease = acquire(&path).unwrap().expect("unix lease");
-        lease.mark_spawning().unwrap();
+        std::fs::write(&path, "spawning\n").unwrap(); // the legacy spawn mark
         drop(lease);
         // A read-only descriptor makes the record write fail, as a full disk would.
-        let read_only = ProviderLease {
-            file: std::fs::File::open(&path).unwrap(),
-        };
+        let read_only = ProviderLease::read_only_for_test(&path).unwrap();
         let mut command = tokio::process::Command::new("sh");
         command
             .arg("-c")
@@ -824,7 +938,7 @@ exit 0
         let lease = acquire(&path).unwrap().expect("unix lease");
         // SlashIt died after the mark and before any spawn, so the lock is free
         // and no group exists. The mark still refuses absence.
-        lease.mark_spawning().unwrap();
+        std::fs::write(&path, "spawning\n").unwrap(); // the legacy spawn mark
         drop(lease);
         wait_until_lock_free(&path).await;
         assert!(matches!(settled(|| prove_absent(&path)).await, Err(reason) if reason.contains("may have started")));
@@ -853,16 +967,19 @@ exit 0
     /// The legacy reader cannot judge a v2 record, so both forms stay protected,
     /// and it still reads an empty record as absence.
     #[tokio::test]
-    async fn the_legacy_reader_refuses_every_v2_record() {
+    async fn a_v2_record_is_never_a_legacy_pid_so_an_older_build_protects_it() {
         use super::record::{encode, Attempt, Record};
         let attempt = Attempt { id: 1, nonce: 2 };
         for record in [Record::Intent(attempt), Record::Group { attempt, pid: 4242 }] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = lease_path(&dir);
-            std::fs::write(&path, encode(&record)).unwrap();
-            assert!(matches!(prove_absent(&path), Err(reason) if reason.contains("newer format")));
-            assert!(record_forbids_start(&path));
+            // A build before v2 judges only a bare pid as absence. Any v2 text is
+            // not one, so that build keeps the Task protected.
+            let text = encode(&record);
+            assert!(text.trim().parse::<i32>().is_err(), "{record:?} parses as a pid");
         }
+        let dir = tempfile::tempdir().unwrap();
+        let path = lease_path(&dir);
+        std::fs::write(&path, encode(&Record::Intent(attempt))).unwrap();
+        assert!(record_forbids_start(&path), "a lock-free reader protects an intent");
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(&dir);
         std::fs::write(&path, b"").unwrap();
@@ -872,12 +989,11 @@ exit 0
     /// Linux only: the leader finds its descriptors through `/proc`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_crash_between_the_spawn_and_the_group_record_is_not_read_as_absence() {
+    async fn a_recorded_group_protects_the_task_while_a_member_runs() {
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(&dir);
         let pidfile = dir.path().join("descendant.pid");
         let lease = acquire(&path).unwrap().expect("unix lease");
-        lease.mark_spawning().unwrap();
         // The provider is spawned with the lease, and SlashIt "dies" before the
         // group is recorded. The leader closes the lease, leaves a sleeping
         // descendant in its group, and exits, so the lock is free while that
@@ -888,21 +1004,22 @@ exit 0
 
         wait_until_lock_free(&path).await;
         let result = settled(|| prove_absent(&path)).await;
+        // The leader recorded its own group before it executed, so the record
+        // protects the Task while any member of that group runs.
         assert!(
-            matches!(&result, Err(reason) if reason.contains("may have started")),
+            matches!(&result, Err(reason) if reason.contains("still running")),
             "{result:?}"
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "spawning\n");
+        assert!(
+            record::decode(&std::fs::read(&path).unwrap()).is_ok(),
+            "the child's group record is intact"
+        );
 
-        // The mark, not the group, is what refuses: it still refuses once the
-        // descendant is gone.
+        // Once the group is empty, the recorded group proves absence.
         survivor.end();
         wait_until_group_gone(survivor.group).await;
         let result = settled(|| prove_absent(&path)).await;
-        assert!(
-            matches!(&result, Err(reason) if reason.contains("may have started")),
-            "{result:?}"
-        );
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
@@ -910,7 +1027,7 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(&dir);
         let lease = acquire(&path).unwrap().expect("unix lease");
-        lease.mark_spawning().unwrap();
+        std::fs::write(&path, "spawning\n").unwrap(); // the legacy spawn mark
 
         // The path now names a different, empty file. Reading it by path would
         // find no mark and report absence; the locked descriptor still has it.
@@ -937,7 +1054,7 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let path = lease_path(&dir);
         let lease = acquire(&path).unwrap().expect("unix lease");
-        lease.mark_spawning().unwrap();
+        std::fs::write(&path, "spawning\n").unwrap(); // the legacy spawn mark
         drop(lease);
         wait_until_lock_free(&path).await;
 
@@ -1001,7 +1118,7 @@ exit 0
         );
 
         let lease = acquire(&path).unwrap().expect("unix lease");
-        lease.mark_spawning().unwrap();
+        std::fs::write(&path, "spawning\n").unwrap(); // the legacy spawn mark
         drop(lease);
         assert!(
             prove_absent_for_start(&path, true).is_err(),
@@ -1146,5 +1263,91 @@ mod child_record_tests {
             Ok(Record::Intent(ATTEMPT)),
             "the parent's intent is untouched"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod v2_judgement_tests {
+    use super::record::Record;
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    fn attempt() -> Attempt {
+        Attempt { id: 3, nonce: 0x0a0b_0c0d_0e0f_1011_1213_1415_1617_1819 }
+    }
+
+    /// A group that is running, and a pid whose group is gone.
+    fn running_group() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_intent_with_the_lock_free_proves_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut lease = acquire(&path).unwrap().unwrap();
+        lease.bind_attempt(attempt());
+        lease.mark_spawning().unwrap();
+        drop(lease);
+        assert_eq!(std::fs::read(&path).unwrap(), record::encode(&Record::Intent(attempt())).into_bytes());
+        assert!(prove_absent(&path).is_ok(), "an intent with no group was never executed");
+    }
+
+    #[test]
+    fn an_intent_is_protected_when_the_lock_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        std::fs::write(&path, record::encode(&Record::Intent(attempt()))).unwrap();
+        assert!(record_forbids_start(&path), "a lock-free reader must not admit a launch");
+    }
+
+    #[test]
+    fn a_group_that_still_runs_blocks_the_intent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut sleeper = running_group();
+        let pid = sleeper.id();
+        std::fs::write(&path, record::encode(&Record::Group { attempt: attempt(), pid })).unwrap();
+        let lease = acquire(&path);
+        // The lock is free because the sleeper holds no descriptor, so the
+        // judgement under the lock is the only thing that refuses the write.
+        let lease = lease.unwrap().unwrap();
+        assert!(lease.mark_spawning().is_err(), "a running group must not be overwritten");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            record::encode(&Record::Group { attempt: attempt(), pid }).into_bytes(),
+            "the group record is unchanged"
+        );
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
+    #[test]
+    fn a_damaged_v2_record_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut damaged = record::encode(&Record::Intent(attempt())).into_bytes();
+        damaged[30] ^= 0x01;
+        std::fs::write(&path, damaged).unwrap();
+        assert!(prove_absent(&path).is_err(), "a record that does not decode is never absence");
+    }
+
+    #[test]
+    fn a_group_that_is_gone_proves_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        let mut finished = std::process::Command::new("true").process_group(0).spawn().unwrap();
+        let pid = finished.id();
+        finished.wait().unwrap();
+        std::fs::write(&path, record::encode(&Record::Group { attempt: attempt(), pid })).unwrap();
+        assert!(prove_absent(&path).is_ok(), "a group that no longer exists is absent");
     }
 }

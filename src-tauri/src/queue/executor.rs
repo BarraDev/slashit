@@ -6476,7 +6476,7 @@ impl TaskExecutor {
         // without the lease a provider would hold. A crash after the spawn mark is
         // written leaves that mark, which a later attempt cannot prove absent: it
         // needs a person to inspect the checkout. A refusal below drops it unused.
-        let lease = match crate::agents::provider_lease::acquire_proven(&self.provider_lease_path(task_id)) {
+        let mut lease = match crate::agents::provider_lease::acquire_proven(&self.provider_lease_path(task_id)) {
             Ok(lease) => lease,
             Err(error) => {
                 self.worktree_manager
@@ -6820,9 +6820,19 @@ impl TaskExecutor {
                 )
                 .await;
                 let prompt = crate::queue::prompt::with_preexisting_edits(prompt, edits);
+                // The run number is recorded now, so the lease carries the identity
+                // of this launch. The Task's own run log names it, so recovery can
+                // compare the lease with what the Task recorded.
+                let run_number = run.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(lease) = lease.as_mut() {
+                    lease.bind_attempt(crate::agents::provider_lease::Attempt {
+                        id: u64::from(run_number),
+                        nonce: task_id.as_u128(),
+                    });
+                }
                 Ok(RunStart {
                     working_dir: acquired.info.path,
-                    run: run.load(std::sync::atomic::Ordering::Relaxed),
+                    run: run_number,
                     lease,
                     prompt,
                     model,

@@ -234,8 +234,11 @@ pub(crate) fn launch_supervised(
         return Err(LaunchFailure::Created { message, authority });
     }
     if let Some(lease) = lease {
+        // The child wrote its own group record before it executed. This reads it
+        // back and compares it with the pid `spawn` returned, never with a pid
+        // taken from the record.
         let recorded = match pid {
-            Some(pid) => lease.record_group(pid).map_err(|error| error.to_string()),
+            Some(pid) => lease.verify_child(pid),
             None => Err("the provider exited before its process could be recorded".into()),
         };
         if let Err(message) = recorded {

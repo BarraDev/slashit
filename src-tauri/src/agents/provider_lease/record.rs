@@ -10,7 +10,9 @@
 //!
 //! `state` is `I` for an intent (written by the parent before a spawn, with pid
 //! zero) or `G` for a group (written by the child after fork, with pid above
-//! zero). `check` is the first 8 bytes of SHA-256 over the first 70 bytes, in hex.
+//! zero). `check` is FNV-1a 64 over the first 70 bytes, in hex. It detects
+//! accidental damage such as a torn write. It is not authentication, and it is
+//! pure integer arithmetic, so a child between fork and exec can compute it.
 //!
 //! Decoding is strict: the bytes must re-encode to exactly the same line. Any
 //! other content, a torn write, or a wrong length is an error, and the caller
@@ -20,8 +22,6 @@
 // Only `is_v2` is used outside tests until the v2 launch path (the next change)
 // writes and judges records.
 #![cfg_attr(not(test), allow(dead_code))]
-
-use sha2::{Digest, Sha256};
 
 /// Length of every encoded record, in bytes, including the newline.
 pub const LEN: usize = 87;
@@ -75,15 +75,20 @@ pub fn encode_into(record: &Record, out: &mut [u8; LEN]) {
     out[58] = b' ';
     put_dec(&mut out[59..69], pid);
     out[69] = b' ';
-    let digest = Sha256::digest(&out[..BODY_LEN]);
-    for (index, byte) in digest[..8].iter().enumerate() {
-        out[BODY_LEN + 2 * index] = HEX[usize::from(byte >> 4)];
-        out[BODY_LEN + 2 * index + 1] = HEX[usize::from(byte & 0x0f)];
-    }
+    let check = fnv1a64(&out[..BODY_LEN]);
+    put_hex(&mut out[BODY_LEN..LEN - 1], u128::from(check));
     out[LEN - 1] = b'\n';
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// FNV-1a over `bytes`. Every byte changes the result, so any single-byte edit of a
+/// record changes its check field.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
 
 /// Lowercase hex, zero-padded to the width of `out`, most significant digit first.
 fn put_hex(out: &mut [u8], value: u128) {
@@ -148,18 +153,12 @@ mod tests {
     /// The encoding as it was first written, with `format!`. Pins the byte
     /// format, so the allocation-free encoder cannot change what is on disk.
     fn reference_encode(record: &Record) -> String {
-        use std::fmt::Write;
         let (state, attempt, pid) = match *record {
             Record::Intent(attempt) => ('I', attempt, 0),
             Record::Group { attempt, pid } => ('G', attempt, pid),
         };
         let body = format!("{TAG} {state} {:016x} {:032x} {pid:010} ", attempt.id, attempt.nonce);
-        let digest = Sha256::digest(body.as_bytes());
-        let check = digest[..8].iter().fold(String::new(), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        });
-        format!("{body}{check}\n")
+        format!("{body}{:016x}\n", fnv1a64(body.as_bytes()))
     }
 
     #[test]
