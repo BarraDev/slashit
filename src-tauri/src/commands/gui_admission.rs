@@ -64,6 +64,32 @@ impl<'de, R: Runtime> CommandArg<'de, R> for GuiMutation {
     }
 }
 
+/// Proof for a command that only ends owners and starts nothing, such as Stop.
+/// Unlike [`GuiMutation`] it is still admitted while a shutdown preparation
+/// holds admission, so an operator can stop the work that blocks the shutdown.
+pub struct GuiSettlement {
+    _lease: Option<AdmissionLease>,
+}
+
+impl<'de, R: Runtime> CommandArg<'de, R> for GuiSettlement {
+    fn from_command(command: CommandItem<'de, R>) -> Result<Self, InvokeError> {
+        let executor = command
+            .message
+            .webview_ref()
+            .try_state::<crate::AppState>()
+            .and_then(|state| state.executor.get().cloned());
+        let lease = match executor {
+            Some(executor) => Some(
+                executor
+                    .admit_settlement()
+                    .map_err(|reason| InvokeError::from_anyhow(anyhow::anyhow!(reason)))?,
+            ),
+            None => None,
+        };
+        Ok(Self { _lease: lease })
+    }
+}
+
 /// Commands that only read. They are allowed to run, and to finish, while the
 /// instance drains, and nothing waits for them.
 #[cfg(test)]
@@ -216,6 +242,7 @@ mod tests {
             .iter()
             .filter(|(name, params)| {
                 !params.contains("_gui: GuiMutation")
+                    && !params.contains("_gui: GuiSettlement")
                     && !READ_ONLY.contains(&name.as_str())
                     && !LIFECYCLE.contains(&name.as_str())
             })

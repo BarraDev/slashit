@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use crate::commands::gui_admission::GuiMutation;
+use crate::commands::gui_admission::{GuiMutation, GuiSettlement};
 use crate::domain::AgentLogEntry;
 use uuid::Uuid;
 
@@ -17,7 +17,7 @@ pub async fn execute_task(
 
 #[tauri::command]
 pub async fn stop_task_execution(
-    _gui: GuiMutation,
+    _gui: GuiSettlement,
     state: tauri::State<'_, crate::AppState>,
     task_id: String,
 ) -> Result<(), String> {

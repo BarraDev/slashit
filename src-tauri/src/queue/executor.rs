@@ -2799,6 +2799,17 @@ pub struct AdmissionLease {
 }
 
 impl ProcessAdmission {
+    /// Admit a settlement that ends owners and starts nothing. A shutdown hold
+    /// does not refuse it. A committed fence still does.
+    fn enter_settlement(self: &Arc<Self>) -> Result<AdmissionLease, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed && !state.shutdown_holding {
+            return Err("this SlashIt instance is shutting down and no longer accepts new work".into());
+        }
+        state.starting += 1;
+        Ok(AdmissionLease { gate: Arc::clone(self) })
+    }
+
     fn enter(self: &Arc<Self>) -> Result<AdmissionLease, String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed {
@@ -2818,6 +2829,10 @@ impl ProcessAdmission {
             .unwrap_or_else(|p| p.into_inner())
             .quiesced_by
             .is_some()
+    }
+
+    fn is_shutdown_holding(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).shutdown_holding
     }
 
     /// Whether the shutdown fence is in place: closed with no quiesce holder.
@@ -2848,6 +2863,16 @@ impl ProcessAdmission {
         state.closed = true;
         state.quiesced_by = None;
         state.shutdown_holding = true;
+    }
+
+    /// Reopen admission after a refused shutdown attempt. A committed fence
+    /// (`close`) is never reopened, and nothing else closes admission here.
+    fn release_shutdown_hold(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutdown_holding {
+            state.closed = false;
+            state.shutdown_holding = false;
+        }
     }
 
     /// Close admission for `operation` and return how many starts are still
@@ -3675,6 +3700,13 @@ impl TaskExecutor {
         self.process_admission.enter()
     }
 
+    /// Admit a command that ends owners without starting any, such as Stop.
+    /// A shutdown hold admits it, so an operator can stop work that blocks the
+    /// shutdown. A committed fence still refuses it.
+    pub fn admit_settlement(&self) -> Result<AdmissionLease, String> {
+        self.process_admission.enter_settlement()
+    }
+
     /// Whether this process still accepts owner work.
     pub fn is_accepting_work(&self) -> bool {
         self.process_admission.is_open()
@@ -3746,26 +3778,42 @@ impl TaskExecutor {
         self.settle_owners(tokio::time::Instant::now() + PROJECT_RUN_DRAIN).await
     }
 
-    /// Stop new starts and settle every owner within `budget`, without making
-    /// the refusal permanent. `Ok` means nothing runs, no start can begin, and
-    /// no tree is retained, so the caller may commit to shutdown. `Err` keeps
-    /// admission refused and every unsettled owner registered. Each later call
-    /// retries, and nothing is released before its tree is confirmed.
-    pub async fn prepare_shutdown(&self, budget: std::time::Duration) -> Result<(), String> {
+    /// Stop new starts and settle every owner before `deadline`, without making
+    /// the refusal permanent. `Ok` keeps admission held, so nothing runs and no
+    /// start can begin, and the caller may commit to shutdown. `Err` reopens
+    /// admission for independent work. Every unsettled owner stays registered,
+    /// and each later call retries. Nothing is released before its tree is
+    /// confirmed.
+    pub async fn prepare_shutdown(&self, deadline: tokio::time::Instant) -> Result<(), String> {
         self.process_admission.hold_for_shutdown();
         self.cancel_project_runs();
-        let deadline = tokio::time::Instant::now() + budget;
-        match tokio::time::timeout_at(deadline, async {
+        let result = match tokio::time::timeout_at(deadline, async {
             self.process_admission.wait_until_no_starts().await;
             self.settle_owners(deadline).await
         })
         .await
         {
             Ok(result) => result,
-            Err(_) => Err(format!(
-                "the shutdown did not settle within {budget:?}; every owner that is still running stays held"
-            )),
+            Err(_) => Err("the shutdown did not settle within its budget; every owner that is still running stays held".into()),
+        };
+        if result.is_err() {
+            self.process_admission.release_shutdown_hold();
         }
+        result
+    }
+
+    /// Reopen admission when a caller refuses a shutdown that
+    /// [`Self::prepare_shutdown`] settled (for example, because an auxiliary
+    /// process tree could not be confirmed ended).
+    pub fn release_shutdown_hold(&self) {
+        self.process_admission.release_shutdown_hold();
+    }
+
+    /// Whether a shutdown preparation holds admission. IPC Quit passes the
+    /// closed-admission gate while it does, so a later quit can start an
+    /// attempt again.
+    pub fn is_shutdown_pending(&self) -> bool {
+        self.process_admission.is_shutdown_holding()
     }
 
     /// Reap every owner the executor knows about, concurrently, then wait for
@@ -32564,16 +32612,17 @@ VERDICT: APPROVED"
             let budget = std::time::Duration::from_secs(30);
             let started = tokio::time::Instant::now();
             let error = executor
-                .prepare_shutdown(budget)
+                .prepare_shutdown(tokio::time::Instant::now() + budget)
                 .await
                 .expect_err("an owner that ignores cancellation is not settled");
             assert!(started.elapsed() <= budget, "returned after {:?}", started.elapsed());
             assert!(error.contains("still stopping"), "{error}");
             assert_eq!(executor.running_task_count().await, 1, "the owner stays registered");
-            assert!(!executor.is_accepting_work(), "admission stays refused");
+            assert!(executor.is_accepting_work(), "a refused attempt reopens admission for independent work");
+            assert!(!executor.is_shutdown_pending(), "a refused attempt does not hold admission");
             assert!(!executor.is_shut_down(), "a refused attempt is not a committed shutdown");
 
-            executor.prepare_shutdown(budget).await.expect_err("the owner is still unsettled");
+            executor.prepare_shutdown(tokio::time::Instant::now() + budget).await.expect_err("the owner is still unsettled");
             assert_eq!(executor.running_task_count().await, 1, "a repeat never releases it");
         }
 
@@ -32592,7 +32641,7 @@ VERDICT: APPROVED"
 
             let started = tokio::time::Instant::now();
             executor
-                .prepare_shutdown(std::time::Duration::from_secs(60))
+                .prepare_shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(60))
                 .await
                 .expect_err("two owners that ignore cancellation are not settled");
             assert!(
@@ -32609,10 +32658,11 @@ VERDICT: APPROVED"
         async fn a_shutdown_hold_cannot_be_resumed_or_taken_by_a_client() {
             let (executor, _temps) = test_executor();
             executor
-                .prepare_shutdown(std::time::Duration::from_secs(30))
+                .prepare_shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(30))
                 .await
                 .expect("nothing is running");
             assert!(!executor.is_accepting_work());
+            assert!(executor.is_shutdown_pending(), "a settled attempt holds admission");
             assert_eq!(
                 executor.resume_admission("shutdown").unwrap_err(),
                 ResumeRefusal::Shutdown,
@@ -32620,9 +32670,26 @@ VERDICT: APPROVED"
             );
             assert!(executor.quiesce_admission("gui").is_err(), "a client cannot take a shutdown hold");
             executor
-                .prepare_shutdown(std::time::Duration::from_secs(30))
+                .prepare_shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(30))
                 .await
                 .expect("a repeated preparation settles again");
+        }
+
+        /// A held shutdown refuses new starts but admits a Stop, which ends
+        /// owners and starts nothing. A committed fence refuses both.
+        #[tokio::test(start_paused = true)]
+        async fn a_stop_is_admitted_during_a_shutdown_hold_and_not_after_the_fence() {
+            let (executor, _temps) = test_executor();
+            executor
+                .prepare_shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(30))
+                .await
+                .expect("nothing is running");
+            let stop = executor.admit_settlement().expect("a Stop is admitted while the shutdown is held");
+            assert!(executor.admit_external_start().is_err(), "a start is refused while the shutdown is held");
+            drop(stop);
+
+            executor.close_admission().await;
+            assert!(executor.admit_settlement().is_err(), "a committed fence refuses a Stop");
         }
 
         /// One owner that will not stop must not shield the others from being

@@ -373,18 +373,24 @@ pub fn run() {
                     // their process groups outlive this process, and the same
                     // fail-closed rule as the executor drain applies (no timeout
                     // into a release). Each attempt is bounded by CONFIRM_WAIT.
-                    let mut attempts = 0u32;
+                    // Trees are checked before the shutdown signal, so one that
+                    // appears during teardown is rare. It gets three bounded rounds.
+                    // Then this instance keeps its ownership and does not exit:
+                    // exiting would release a tree it has not confirmed ended.
+                    let mut rounds = 0u32;
                     loop {
                         let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
                         if unended == 0 {
                             break;
                         }
-                        attempts += 1;
-                        if attempts == 1 || attempts.is_multiple_of(30) {
+                        rounds += 1;
+                        if rounds == 3 {
                             eprintln!(
-                                "SlashIt: {unended} auxiliary process tree(s) could not be confirmed ended; \
-                                 their owners are retained and the shutdown is NOT clean; retrying"
+                                "SlashIt: {unended} auxiliary process tree(s) remain unconfirmed after three \
+                                 bounded attempts; this instance keeps their ownership and will not exit. \
+                                 End it manually if the trees are gone."
                             );
+                            std::future::pending::<()>().await;
                         }
                     }
                     *ownership_slot.lock().unwrap() = Some(ownership);
@@ -685,20 +691,32 @@ pub fn run() {
                         let shutdown_tx = shutdown_tx.clone();
                         let shutdown_attempt = shutdown_attempt.clone();
                         tauri::async_runtime::spawn(async move {
+                            // One deadline covers the executor settlement and the
+                            // auxiliary trees, which are retained outside the executor.
+                            let deadline = tokio::time::Instant::now() + crate::queue::SHUTDOWN_BUDGET;
                             let settled = match &executor {
-                                Some(executor) => match executor.prepare_shutdown(crate::queue::SHUTDOWN_BUDGET).await {
-                                    // Auxiliary trees (probes) are retained outside the
-                                    // executor, so their confirmation is checked here.
-                                    Ok(()) => match acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await {
-                                        0 => Ok(()),
-                                        unended => Err(format!(
+                                Some(executor) => match executor.prepare_shutdown(deadline).await {
+                                    Ok(()) => match tokio::time::timeout_at(
+                                        deadline,
+                                        acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT),
+                                    )
+                                    .await
+                                    {
+                                        Ok(0) => Ok(()),
+                                        Ok(unended) => Err(format!(
                                             "{unended} auxiliary process tree(s) could not be confirmed ended"
                                         )),
+                                        Err(_) => Err("the auxiliary process trees were not confirmed within the shutdown budget".into()),
                                     },
                                     Err(error) => Err(error),
                                 },
                                 None => Ok(()),
                             };
+                            if settled.is_err() {
+                                if let Some(executor) = &executor {
+                                    executor.release_shutdown_hold();
+                                }
+                            }
                             match settled {
                                 Ok(()) => {
                                     let _ = shutdown_tx.send(true);
