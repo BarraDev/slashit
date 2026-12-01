@@ -832,9 +832,6 @@ pub(crate) async fn repository_paths_by_project(state: &AppState) -> HashMap<uui
         .collect()
 }
 
-/// Bring one task up to date with the current model.
-///
-/// Returns whether anything changed, so only affected projects are rewritten.
 /// Lease evidence for a Started Worker's exact launch. Startup asks it only for
 /// an interrupted Worker, and it never authorizes a new launch.
 type LeaseEvidence<'a> = &'a dyn Fn(&Task) -> crate::agents::provider_lease::ExactAttemptEvidence;
@@ -884,6 +881,10 @@ fn migrate_task(task: &mut Task) -> bool {
     })
 }
 
+/// Bring one task up to date with the current model.
+///
+/// Returns whether anything changed, so only affected projects are rewritten.
+/// `lease` supplies the exact-launch evidence for an interrupted Started Worker.
 fn migrate_task_with(task: &mut Task, lease: LeaseEvidence<'_>) -> bool {
     let mut changed = false;
 
@@ -1853,7 +1854,22 @@ mod tests {
             lease.bind_attempt(Attempt { id: 4, nonce: task.id.as_u128() });
             lease.mark_spawning().unwrap();
         }
-        assert_eq!(exact_launch_evidence(&storage, &task), ExactAttemptEvidence::NeverExecuted);
+        // A fork in another test thread can hold the lease descriptor until its
+        // exec, which only refuses. Settle past that transient answer.
+        let settled = |task: &Task| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match exact_launch_evidence(&storage, task) {
+                    ExactAttemptEvidence::Unproven(reason)
+                        if reason.contains("still holds") && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    other => break other,
+                }
+            }
+        };
+        assert_eq!(settled(&task), ExactAttemptEvidence::NeverExecuted);
 
         set_run(&mut task, Some(5));
         assert!(
