@@ -169,7 +169,9 @@ pub fn run() {
     // desktop intercepts Tauri's exit request and lets the IPC owner release
     // that signal only after its drain completes.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_tx = Arc::new(shutdown_tx);
     let shutdown_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_attempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The exclusive endpoint claim, parked here after the drain and dropped
     // only at `RunEvent::Exit`, so no in-flight command can still be writing
@@ -675,7 +677,39 @@ pub fn run() {
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
                 if !shutdown_complete.load(std::sync::atomic::Ordering::Acquire) {
                     api.prevent_exit();
-                    let _ = shutdown_tx.send(true);
+                    // One attempt at a time. The shutdown signal is sent only after
+                    // the owners settle, so a refused attempt leaves the IPC server,
+                    // the poller and the window running; a later quit retries.
+                    if !shutdown_attempt.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let executor = app_handle.state::<AppState>().executor.get().cloned();
+                        let shutdown_tx = shutdown_tx.clone();
+                        let shutdown_attempt = shutdown_attempt.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let settled = match &executor {
+                                Some(executor) => match executor.prepare_shutdown(crate::queue::SHUTDOWN_BUDGET).await {
+                                    // Auxiliary trees (probes) are retained outside the
+                                    // executor, so their confirmation is checked here.
+                                    Ok(()) => match acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await {
+                                        0 => Ok(()),
+                                        unended => Err(format!(
+                                            "{unended} auxiliary process tree(s) could not be confirmed ended"
+                                        )),
+                                    },
+                                    Err(error) => Err(error),
+                                },
+                                None => Ok(()),
+                            };
+                            match settled {
+                                Ok(()) => {
+                                    let _ = shutdown_tx.send(true);
+                                }
+                                Err(error) => {
+                                    eprintln!("SlashIt: the shutdown is incomplete and the instance keeps running: {error}");
+                                    shutdown_attempt.store(false, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                        });
+                    }
                 }
             }
             if let tauri::RunEvent::WindowEvent {

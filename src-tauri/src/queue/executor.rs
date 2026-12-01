@@ -2514,6 +2514,11 @@ impl std::fmt::Display for PrHelperRefusal {
 /// answer: a timeout here is not a failed stop, it is nothing attempted yet.
 const AGENT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The overall bound of one shutdown preparation. It equals the drain given
+/// to Conversation Runs. Owners settle concurrently under it, so it does not
+/// grow with the number of owners. Each owner's own bounds apply inside it.
+pub const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long a task whose worktree could not be recorded waits before the
 /// poller starts it again; see [`TaskExecutor::refuse_while_unrecorded_backoff`].
 ///
@@ -2759,6 +2764,10 @@ struct ProcessAdmissionState {
     /// close and by `resume`, so a shutdown fence is never reopened and a
     /// quiesce is reopened only by the operation that took it.
     quiesced_by: Option<String>,
+    /// A shutdown preparation holds admission closed without a client-nameable
+    /// holder. Unlike `quiesced_by`, no `resume` matches it, and a failed
+    /// preparation leaves admission refused until a later attempt settles.
+    shutdown_holding: bool,
     starting: usize,
 }
 
@@ -2816,7 +2825,7 @@ impl ProcessAdmission {
     /// between two reads of separate fields.
     fn is_shut_down(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.closed && state.quiesced_by.is_none()
+        state.closed && state.quiesced_by.is_none() && !state.shutdown_holding
     }
 
     /// Refuse every later `enter` without waiting for the ones already in.
@@ -2824,6 +2833,21 @@ impl ProcessAdmission {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.closed = true;
         state.quiesced_by = None;
+        state.shutdown_holding = false;
+    }
+
+    /// Refuse new starts while a shutdown preparation runs or after one
+    /// failed. Unlike [`Self::close`], the caller has not yet committed to a
+    /// shutdown, so the poller and the IPC server stay alive.
+    fn hold_for_shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed && state.quiesced_by.is_none() && !state.shutdown_holding {
+            // Already the permanent fence: nothing to hold.
+            return;
+        }
+        state.closed = true;
+        state.quiesced_by = None;
+        state.shutdown_holding = true;
     }
 
     /// Close admission for `operation` and return how many starts are still
@@ -2862,6 +2886,12 @@ impl ProcessAdmission {
 
     async fn close_and_wait(&self) {
         self.close();
+        self.wait_until_no_starts().await;
+    }
+
+    /// Wait until no start is inside its admission sequence. Admission must
+    /// already be closed, or a new start could keep the count above zero.
+    async fn wait_until_no_starts(&self) {
         loop {
             let notified = self.drained.notified();
             if self.state.lock().unwrap_or_else(|p| p.into_inner()).starting == 0 {
@@ -3712,51 +3742,67 @@ impl TaskExecutor {
         self.process_admission.close();
         self.cancel_project_runs();
         self.process_admission.close_and_wait().await;
+        const PROJECT_RUN_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+        self.settle_owners(tokio::time::Instant::now() + PROJECT_RUN_DRAIN).await
+    }
 
+    /// Stop new starts and settle every owner within `budget`, without making
+    /// the refusal permanent. `Ok` means nothing runs, no start can begin, and
+    /// no tree is retained, so the caller may commit to shutdown. `Err` keeps
+    /// admission refused and every unsettled owner registered. Each later call
+    /// retries, and nothing is released before its tree is confirmed.
+    pub async fn prepare_shutdown(&self, budget: std::time::Duration) -> Result<(), String> {
+        self.process_admission.hold_for_shutdown();
+        self.cancel_project_runs();
+        let deadline = tokio::time::Instant::now() + budget;
+        match tokio::time::timeout_at(deadline, async {
+            self.process_admission.wait_until_no_starts().await;
+            self.settle_owners(deadline).await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "the shutdown did not settle within {budget:?}; every owner that is still running stays held"
+            )),
+        }
+    }
+
+    /// Reap every owner the executor knows about, concurrently, then wait for
+    /// Conversation Runs to drop their leases until `deadline`. Admission must
+    /// already be closed, so no start can register an owner after the snapshot.
+    async fn settle_owners(&self, deadline: tokio::time::Instant) -> Result<(), String> {
         // Starts admitted before the fence either registered their owners or
-        // returned before this snapshot is taken. Every owner is attempted
-        // even when one cannot be reaped, so a stuck one never shields the
-        // rest from cancellation; the first failure is reported at the end.
+        // returned before this snapshot is taken. Each owner is attempted even
+        // when another cannot be reaped, so a stuck one never shields the rest
+        // from cancellation. Settling them concurrently keeps the total wait at
+        // one owner's bound, not the sum of all of them.
         let mut task_ids = self.running_handles.read().await.keys().copied().collect::<Vec<_>>();
         task_ids.extend(self.reviewing_handles.read().await.keys().copied());
         task_ids.extend(self.pr_helper_handles.lock_recovering().keys().copied());
-        // A tree whose termination is unconfirmed is retried here, and a shutdown
-        // that cannot confirm it reports that instead of completing.
         task_ids.sort_unstable();
         task_ids.dedup();
-        let mut first_error = None;
-        for task_id in task_ids {
-            let ended = async {
-                let lease = self.lifecycle.acquire(task_id).await?;
-                self.end_task_owners_under_lease(task_id).await?;
-                self.end_pr_helper_owner_under_lease(task_id).await?;
-                self.retry_unconfirmed_termination(task_id).await?;
-                drop(lease);
-                Ok::<(), String>(())
-            }
-            .await;
-            if let Err(error) = ended {
-                first_error.get_or_insert(error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-
+        let settled = futures::future::join_all(task_ids.into_iter().map(|task_id| async move {
+            // A tree whose termination is unconfirmed is retried here, and a
+            // shutdown that cannot confirm it reports that instead of completing.
+            let lease = self.lifecycle.acquire(task_id).await?;
+            self.end_task_owners_under_lease(task_id).await?;
+            self.end_pr_helper_owner_under_lease(task_id).await?;
+            self.retry_unconfirmed_termination(task_id).await?;
+            drop(lease);
+            Ok::<(), String>(())
+        }))
+        .await;
         // A Conversation Run whose tree is unconfirmed gets one bounded retry.
         // Its owner stays held, and the drain below reports it, if it still is.
-        for conversation_id in self.held_project_runs() {
-            if let Err(error) = self.recover_project_run(conversation_id).await {
-                first_error.get_or_insert(error);
-            }
-        }
-        if let Some(error) = first_error {
+        let runs = futures::future::join_all(
+            self.held_project_runs().into_iter().map(|id| self.recover_project_run(id)),
+        )
+        .await;
+        if let Some(error) = settled.into_iter().chain(runs).find_map(Result::err) {
             return Err(error);
         }
 
-        // Then wait until each Conversation Run's lease drops.
-        const PROJECT_RUN_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
-        let deadline = tokio::time::Instant::now() + PROJECT_RUN_DRAIN;
         loop {
             let remaining = self.active_project_run_count();
             if remaining == 0 {
@@ -32501,6 +32547,82 @@ VERDICT: APPROVED"
                     "the owner is put back where it was found, never forgotten"
                 );
             }
+        }
+
+        /// A refused shutdown preparation returns within its budget, keeps the
+        /// owner registered, and keeps admission refused without committing to
+        /// shutdown, so a later attempt can run again.
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_shutdown_preparation_returns_within_its_budget_and_keeps_the_owner() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let mut task = create_test_task_full("stuck", Uuid::new_v4(), TaskStatus::InProgress, 0);
+            task.id = task_id;
+            executor.tasks.write().await.insert(task_id, task);
+            executor.register_unkillable_running_execution_for_test(task_id).await;
+
+            let budget = std::time::Duration::from_secs(30);
+            let started = tokio::time::Instant::now();
+            let error = executor
+                .prepare_shutdown(budget)
+                .await
+                .expect_err("an owner that ignores cancellation is not settled");
+            assert!(started.elapsed() <= budget, "returned after {:?}", started.elapsed());
+            assert!(error.contains("still stopping"), "{error}");
+            assert_eq!(executor.running_task_count().await, 1, "the owner stays registered");
+            assert!(!executor.is_accepting_work(), "admission stays refused");
+            assert!(!executor.is_shut_down(), "a refused attempt is not a committed shutdown");
+
+            executor.prepare_shutdown(budget).await.expect_err("the owner is still unsettled");
+            assert_eq!(executor.running_task_count().await, 1, "a repeat never releases it");
+        }
+
+        /// Owners settle concurrently, so two stuck owners cost one owner's bound
+        /// rather than the sum of both.
+        #[tokio::test(start_paused = true)]
+        async fn stuck_owners_are_settled_concurrently_within_one_owner_bound() {
+            let (executor, _temps) = test_executor();
+            for _ in 0..2 {
+                let task_id = Uuid::new_v4();
+                let mut task = create_test_task_full("stuck", Uuid::new_v4(), TaskStatus::InProgress, 0);
+                task.id = task_id;
+                executor.tasks.write().await.insert(task_id, task);
+                executor.register_unkillable_running_execution_for_test(task_id).await;
+            }
+
+            let started = tokio::time::Instant::now();
+            executor
+                .prepare_shutdown(std::time::Duration::from_secs(60))
+                .await
+                .expect_err("two owners that ignore cancellation are not settled");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "two owners took {:?}; they should settle concurrently",
+                started.elapsed()
+            );
+            assert_eq!(executor.running_task_count().await, 2);
+        }
+
+        /// A shutdown hold is not a quiesce: no IPC client can resume it or take
+        /// it over by naming an operation, and a settled preparation can repeat.
+        #[tokio::test(start_paused = true)]
+        async fn a_shutdown_hold_cannot_be_resumed_or_taken_by_a_client() {
+            let (executor, _temps) = test_executor();
+            executor
+                .prepare_shutdown(std::time::Duration::from_secs(30))
+                .await
+                .expect("nothing is running");
+            assert!(!executor.is_accepting_work());
+            assert_eq!(
+                executor.resume_admission("shutdown").unwrap_err(),
+                ResumeRefusal::Shutdown,
+                "a client cannot resume a shutdown hold by naming an operation"
+            );
+            assert!(executor.quiesce_admission("gui").is_err(), "a client cannot take a shutdown hold");
+            executor
+                .prepare_shutdown(std::time::Duration::from_secs(30))
+                .await
+                .expect("a repeated preparation settles again");
         }
 
         /// One owner that will not stop must not shield the others from being
