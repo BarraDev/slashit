@@ -236,6 +236,70 @@ fn judge(lease: &Path) -> Judgement {
     }
 }
 
+/// Processes in process group `group`, as `pid state ppid command` lines.
+fn group_members(group: u32) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut members = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[close + 2..].split_whitespace();
+        let state = fields.next().unwrap_or("?");
+        let _ppid = fields.next();
+        if fields.next().and_then(|pgrp| pgrp.parse::<u32>().ok()) == Some(group) {
+            let (ppid, _, cmdline) = proc_stat(pid).unwrap_or((0, '?', String::new()));
+            members.push(format!("pid {pid} state {state} ppid {ppid} command {cmdline:?}"));
+        }
+    }
+    members
+}
+
+/// Processes holding `lease` open, which is where a copied lock descriptor would show.
+fn lease_holders(lease: &Path) -> Vec<u32> {
+    let Ok(target) = std::fs::canonicalize(lease) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                fds.flatten()
+                    .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|link| link == target))
+            })
+        })
+        .collect()
+}
+
+/// Diagnostic only, run when absence is not confirmed after the child is gone. It
+/// records the recorded group, every member of that group, every holder of the
+/// lease, and `prove_absent` again after a short and a longer pause. It changes
+/// no assertion and no timeout. A transient reading and a persistent one point to
+/// different causes, which is why both are printed.
+fn report_unconfirmed_absence(lease: &Path, reason: &str) {
+    let group = recorded_group(lease);
+    eprintln!("crash_window: absence not confirmed: {reason}");
+    eprintln!("crash_window: recorded group {group:?}, members {:?}", group.map(group_members));
+    eprintln!("crash_window: lease holders {:?}", lease_holders(lease));
+    for pause in [Duration::from_millis(50), Duration::from_secs(2)] {
+        std::thread::sleep(pause);
+        eprintln!("crash_window: prove_absent after {pause:?}: {:?}", prove_absent(lease));
+        eprintln!("crash_window: members after {pause:?}: {:?}", group.map(group_members));
+    }
+}
+
 /// Whether a new launch would be admitted, that is, whether the lock is free.
 /// The lease it returns is dropped at once.
 fn admitted(lease: &Path) -> bool {
@@ -339,6 +403,9 @@ fn child_interruption(stage: u8) -> (Run, Judgement, Judgement, bool) {
 
     end_child(&mut run, child, "launcher_fixture", None);
     let dead = judge(&run.lease);
+    if let Err(reason) = &dead.absent {
+        report_unconfirmed_absence(&run.lease, reason);
+    }
     let admitted_after = admitted(&run.lease);
     let _ = launcher;
     (run, live, dead, admitted_after)
