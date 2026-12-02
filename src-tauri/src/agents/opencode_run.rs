@@ -177,7 +177,11 @@ fn major_version(report: &str) -> Option<u64> {
 /// below 2 is refused. A probe that fails, times out or prints no version
 /// leaves the launch to report its own error, so an unrelated failure is never
 /// reported as a version problem. The probe runs the same program with the
-/// same environment as the launch.
+/// same environment as the launch. A probe whose tree cannot be confirmed ended
+/// refuses this launch, and its tree stays retained for recovery.
+// shortcut: that refusal binds one launch attempt only; the next attempt probes
+// again while the old probe tree may still run, upgrade by keying the probe to
+// the checkout the way CodeRabbit is keyed.
 async fn check_opencode_version(
     program: &str,
     cwd: &std::path::Path,

@@ -434,12 +434,15 @@ impl Group {
     /// Records that the tree's ownership can no longer be verified, so it is
     /// never signalled again.
     pub(crate) fn distrust(&mut self, reason: String) {
-        if self.trusted {
-            // Printed now: the exit report is withheld until the leader exits.
-            eprintln!("{}", distrust_line(self.pid, &reason));
-        }
+        use std::io::Write as _;
+        let announce = self.trusted.then(|| distrust_line(self.pid, &reason));
+        // State first: a failed diagnostic write must never leave the tree trusted.
         self.trusted = false;
         self.failure.get_or_insert(reason);
+        if let Some(line) = announce {
+            // Printed now: the exit report is withheld until the leader exits.
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
     }
 
     /// Marks the leader reaped. From here on the tree is observed only, unless

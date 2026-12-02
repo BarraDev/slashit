@@ -351,7 +351,9 @@ mod spawn_boundary_tests {
 /// Why [`run_bounded`] did not collect a finished run.
 #[derive(Debug)]
 pub(crate) enum BoundedError {
-    /// The program could not be created, so no process exists.
+    /// The program could not be created, so no process exists. Also used when a
+    /// run is refused before its process is created, because an earlier tree on
+    /// the same resource is still retained unconfirmed.
     NotStarted(std::io::Error),
     /// A process was created, and its tree was confirmed ended before the run
     /// began. The process may have executed, so this never means "not started".
