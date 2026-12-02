@@ -7,7 +7,9 @@ use crate::domain::github_issue_link::{parse_issue_url, IssueAddress};
 use crate::domain::pr_reply_history::{
     self as reply_history, PrReplyRecord, ReplyKey, GITHUB_HOST,
 };
-use crate::domain::publication::{pr_observation_effect, PrObservationEffect, PushFailure};
+use crate::domain::publication::{
+    merged_delivery, pr_observation_effect, MergedDelivery, PrObservationEffect, PushFailure,
+};
 use crate::domain::task::{
     ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision,
     PrReviewItem, PrReviewPlan,
@@ -7569,7 +7571,8 @@ const PR_CREATE_REFUSALS: [&str; 8] = [
 ///
 /// A request is known to have opened nothing only in two cases. `gh` could not
 /// be started at all. Or GitHub answered it with a refusal, which `gh` reports
-/// as an `HTTP 4xx` (other than `408`) or as a GraphQL error carrying one of
+/// as an `HTTP 4xx` (other than `408`) on the pull request create endpoint, or
+/// as a GraphQL error carrying one of
 /// [`PR_CREATE_REFUSALS`]. Everything else may have come after the pull request
 /// was opened: a gateway or server error (`5xx`), a request timeout (`408`), a
 /// GraphQL error that is not a refusal, a connection dropped or timed out on
@@ -7590,7 +7593,11 @@ fn classify_pr_create_failure(error: &GhCreateError) -> PrCreateFailure {
         let digits: String = error[at + "HTTP ".len()..].chars().take(3).collect();
         match digits.parse::<u16>() {
             Ok(408) | Ok(500..=599) => return PrCreateFailure::Unknown,
-            Ok(400..=499) => client_error = true,
+            // Only the status of the create request itself counts: a 4xx on
+            // another request in the same output does not say what this one did.
+            Ok(400..=499) if error[at..].lines().next().is_some_and(|line| line.contains("/pulls)")) => {
+                client_error = true
+            }
             _ => {}
         }
     }
@@ -9366,6 +9373,8 @@ async fn link_pr_to_task_reserved(
         .and_then(|s| s.state.as_recorded().map(str::to_string));
     let observed_head = answer.as_ref().and_then(|s| s.head_oid.clone());
     let merged = matches!(remote_state.as_deref(), Some("MERGED"));
+    let merged_head = answer.as_ref().and_then(|status| status.head_oid.clone());
+    let merged_commit = answer.as_ref().and_then(|status| status.merge_commit.clone());
 
     let not_linked = || {
         PrLinkFailure::NotRecorded(
@@ -9418,6 +9427,32 @@ async fn link_pr_to_task_reserved(
             )));
         }
     }
+
+    // Rule D, decided under the lease before any owner is ended or anything is
+    // written. Unavailable records the link without a merged state; Held also
+    // records the merge and the reason; only Delivered completes the task.
+    let delivery = if merged {
+        state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_uuid)
+            .map(|task| merged_delivery(task, merged_head.as_deref(), merged_commit.as_deref()))
+    } else {
+        None
+    };
+    let completes = matches!(delivery, Some(MergedDelivery::Delivered));
+    let ends_owner = delivery.is_none() || completes;
+    let hold = match &delivery {
+        Some(MergedDelivery::Held { message }) => Some(message.clone()),
+        _ => None,
+    };
+    let remote_recorded = if matches!(delivery, Some(MergedDelivery::Unavailable { .. })) {
+        None
+    } else {
+        remote_state.clone()
+    };
 
     // Every PR side-effect caller of this function has already ended active
     // ownership and held the task reserved since before its own first
@@ -9476,7 +9511,7 @@ async fn link_pr_to_task_reserved(
                     true,
                 ) == PrObservationEffect::RecordsStateOnly
             });
-    if !pinned && !held {
+    if !pinned && ends_owner && !held {
         let running = state
             .executor
             .get()
@@ -9486,8 +9521,15 @@ async fn link_pr_to_task_reserved(
             .map_err(PrLinkFailure::NotRecorded)?;
     }
 
-    let remote = remote_state.clone();
+    let remote = remote_recorded.clone();
     let head = observed_head.clone();
+    let recorded_key = pr_key_for_url(pr_url);
+    let recorded_commit = if completes || hold.is_some() {
+        merged_commit.clone()
+    } else {
+        None
+    };
+    let held_note = hold.clone();
     // No freshness check here: the admission above is the decision, and a
     // later publication does not revoke it.
     let apply = move |staged: &mut std::collections::HashMap<Uuid, Task>| {
@@ -9508,6 +9550,12 @@ async fn link_pr_to_task_reserved(
             // The branch's pull request is now known, so a request to open
             // one that was left unconfirmed is settled in this same write.
             task.pr_create_unconfirmed = None;
+            if let (Some(commit), Some(key)) = (&recorded_commit, &recorded_key) {
+                crate::queue::TaskExecutor::record_merge_commit(task, key, commit);
+            }
+            if let Some(message) = &held_note {
+                task.error_message = Some(message.clone());
+            }
             // Withheld when merged: the status a merged PR implies is `Done`,
             // and that is the terminalization's to write, after the cleanup it
             // depends on has succeeded. Also withheld when a pending local
@@ -9531,7 +9579,7 @@ async fn link_pr_to_task_reserved(
             ))
         })?;
 
-    if !merged {
+    if !completes {
         return Ok(());
     }
 
@@ -9933,6 +9981,25 @@ pub async fn refresh_task_pr_state(
         ));
     }
 
+    // Rule D: a merge completes the task only when the approved commit is the
+    // head GitHub merged. Decided here, under the lease and before the owner
+    // is ended or anything is written. Unavailable writes nothing; Held
+    // records only the merge and the reason, and never ends an owner or runs
+    // the terminalization below.
+    let held_message = if remote_state == "MERGED" {
+        let verdict = state.task.tasks.read().await.get(&task_uuid).map(|task| {
+            merged_delivery(task, status.head_oid.as_deref(), status.merge_commit.as_deref())
+        });
+        match verdict {
+            None | Some(MergedDelivery::Delivered) => None,
+            Some(MergedDelivery::Unavailable { reason }) => return Err(reason),
+            Some(MergedDelivery::Held { message }) => Some(message),
+        }
+    } else {
+        None
+    };
+    let holding = held_message.is_some();
+
     // Same live hole `link_pr_to_task` had before this unit, and the same
     // fix: this is a second, independent place that can write
     // `TaskStatus::PrCreated` (see the `apply` closure below), reachable from
@@ -9976,7 +10043,7 @@ pub async fn refresh_task_pr_state(
                     true,
                 ) == PrObservationEffect::RecordsStateOnly
             });
-    if !pinned && !held {
+    if !pinned && !held && !holding {
         let running = state
             .executor
             .get()
@@ -9995,8 +10062,12 @@ pub async fn refresh_task_pr_state(
     let head = observed_head.clone();
     // No freshness check in the write: the admission above is the decision,
     // and a later publication does not revoke it.
+    let held_note = held_message.clone();
     let apply = move |staged: &mut std::collections::HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_uuid) {
+            if let Some(message) = &held_note {
+                task.error_message = Some(message.clone());
+            }
             let mut numbers = Vec::new();
             // A legacy Task linked only by `pr_url` gets the reference the
             // observation describes, written in this same durable write.
@@ -10075,6 +10146,12 @@ pub async fn refresh_task_pr_state(
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
     };
+
+    // Held: the merge and the reason are recorded, and the task stays where it
+    // is, with its owner, checkout and approval history untouched.
+    if holding {
+        return Ok(Some(updated));
+    }
 
     // A merged PR is the same terminal claim a card dragged onto Done makes, so
     // it goes through the same operation: the worktree is removed first, and
@@ -24608,9 +24685,257 @@ mod tests {
             }
 
             // ──────────────────────────────────────────────
-            // A published Task's correction (G1 and G2). Each `gh pr view`
-            // answer below supplies both the state and the full head, and that
-            // one answer decides the move.
+            // Rule D on the command side (`post-pr-corrections.md`): a merged
+            // answer completes a Task only when the head GitHub merged is the
+            // commit the Task approved. Each test forces one verdict with a fake
+            // `gh` answer and checks what was and was not written.
+            // ──────────────────────────────────────────────
+
+            const MERGED_PR: &str = "https://github.com/testorg/testrepo/pull/9";
+            const MERGE_TIP: &str = "2222222222222222222222222222222222222222";
+            const MERGE_OTHER: &str = "3333333333333333333333333333333333333333";
+            const MERGE_COMMIT: &str = "1111111111111111111111111111111111111111";
+
+            /// A merged `gh pr view` answer, with or without a head.
+            fn merged_answer(head: Option<&str>) -> String {
+                let head = head
+                    .map(|h| format!(r#","headRefOid":"{h}""#))
+                    .unwrap_or_default();
+                format!(r#"{{"state":"MERGED","mergeCommit":{{"oid":"{MERGE_COMMIT}"}}{head}}}"#)
+            }
+
+            /// Approve `tip` on the seeded Task, and link it to `MERGED_PR` with
+            /// its reference, as an open pull request of a PR Created Task.
+            async fn approve_linked(state: &crate::AppState, task_id: Uuid, tip: Option<&str>) {
+                let mut tasks = state.task.tasks.write().await;
+                let task = tasks.get_mut(&task_id).unwrap();
+                task.pr_url = Some(MERGED_PR.to_string());
+                task.external_refs.push(ExternalRef::GithubPr {
+                    url: MERGED_PR.to_string(),
+                    number: 9,
+                    repo: "testorg/testrepo".to_string(),
+                    state: None,
+                    merge_commit: None,
+                });
+                if let Some(tip) = tip {
+                    task.human_review.approve(Some(tip.to_string()), chrono::Utc::now());
+                }
+            }
+
+            fn recorded_merge(task: &Task) -> (Option<String>, Option<String>) {
+                task.external_refs
+                    .iter()
+                    .find_map(|r| match r {
+                        ExternalRef::GithubPr { state, merge_commit, .. } => {
+                            Some((state.clone(), merge_commit.clone()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or((None, None))
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_completes_a_merge_at_the_approved_commit() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let updated = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect("a delivered merge refreshes")
+                .expect("the task is returned");
+
+                assert_eq!(updated.status, TaskStatus::Done);
+                assert_eq!(
+                    recorded_merge(&updated),
+                    (Some("MERGED".to_string()), Some(MERGE_COMMIT.to_string())),
+                    "the merge and its commit are recorded"
+                );
+            }
+
+            /// The approved commit is not the head GitHub merged. The merge is
+            /// recorded with the reason; the owner is not ended, the status and
+            /// the approval are unchanged, and no completion runs.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_holds_a_merge_past_the_approved_commit() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let cleaned_up = executor
+                    .register_fake_running_execution_for_test(task_id)
+                    .await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let updated = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect("a held merge is recorded, not refused")
+                .expect("the task is returned");
+
+                assert!(!cleaned_up.load(std::sync::atomic::Ordering::SeqCst), "no owner is ended");
+                assert_eq!(updated.status, TaskStatus::PrCreated);
+                assert_eq!(
+                    recorded_merge(&updated),
+                    (Some("MERGED".to_string()), Some(MERGE_COMMIT.to_string())),
+                );
+                let message = updated.error_message.unwrap_or_default();
+                assert!(message.contains(MERGE_TIP) && message.contains(MERGE_OTHER), "{message}");
+                assert_eq!(updated.human_review.approved_tip(), Some(MERGE_TIP));
+            }
+
+            /// A premature merge: no approval is current, so the merge is held.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_holds_a_merge_with_no_current_approval() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+                approve_linked(&state, task_id, None).await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let updated = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect("a held merge is recorded, not refused")
+                .expect("the task is returned");
+
+                assert_eq!(updated.status, TaskStatus::PrCreated);
+                assert_eq!(recorded_merge(&updated).0.as_deref(), Some("MERGED"));
+                assert!(updated.error_message.unwrap_or_default().contains("no approval"));
+            }
+
+            /// A merged answer without a full head is unavailable: nothing is
+            /// recorded, the reference stays as it was, and the refresh says so.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_without_a_full_merged_head_changes_nothing() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(None));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let refusal = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect_err("unavailable evidence is reported");
+                assert!(refusal.contains("Refresh again"), "{refusal}");
+
+                let state = app.state::<crate::AppState>();
+                let tasks = state.task.tasks.read().await;
+                let task = tasks.get(&task_id).unwrap();
+                assert_eq!(task.status, TaskStatus::PrCreated);
+                assert_eq!(recorded_merge(task), (None, None));
+                assert_eq!(task.error_message, None);
+            }
+
+            /// Linking a pull request already merged at the approved commit
+            /// completes the Task, and records the merge commit.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn linking_a_pr_merged_at_the_approved_commit_completes_the_task() {
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                state.task.tasks.write().await.get_mut(&task_id).unwrap().external_refs.clear();
+
+                link_pr_to_task(&state, task_id, MERGED_PR)
+                    .await
+                    .expect("a delivered merge links");
+
+                let tasks = state.task.tasks.read().await;
+                let task = tasks.get(&task_id).unwrap();
+                assert_eq!(task.status, TaskStatus::Done);
+                assert_eq!(recorded_merge(task).1.as_deref(), Some(MERGE_COMMIT));
+            }
+
+            /// Linking a pull request merged at another head holds the Task: the
+            /// merge is recorded with the reason, and the status stays where it was.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn linking_a_pr_merged_at_another_head_holds_the_task() {
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                state.task.tasks.write().await.get_mut(&task_id).unwrap().external_refs.clear();
+
+                link_pr_to_task(&state, task_id, MERGED_PR)
+                    .await
+                    .expect("a held merge links and is recorded");
+
+                let tasks = state.task.tasks.read().await;
+                let task = tasks.get(&task_id).unwrap();
+                assert_eq!(task.status, TaskStatus::InProgress);
+                assert_eq!(recorded_merge(task).0.as_deref(), Some("MERGED"));
+                let message = task.error_message.clone().unwrap_or_default();
+                assert!(message.contains(MERGE_TIP) && message.contains(MERGE_OTHER), "{message}");
+            }
+
+            /// Without a full merged head, linking records only the link: no merged
+            /// state, no merge commit, and no completion.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn linking_a_merged_pr_without_a_full_head_records_only_the_link() {
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(None));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                state.task.tasks.write().await.get_mut(&task_id).unwrap().external_refs.clear();
+
+                link_pr_to_task(&state, task_id, MERGED_PR)
+                    .await
+                    .expect("the link is recorded");
+
+                let tasks = state.task.tasks.read().await;
+                let task = tasks.get(&task_id).unwrap();
+                assert_eq!(task.pr_url.as_deref(), Some(MERGED_PR));
+                assert_eq!(task.status, TaskStatus::InProgress);
+                assert_ne!(recorded_merge(task).0.as_deref(), Some("MERGED"), "no merged state");
+        assert_eq!(recorded_merge(task).1, None, "no merge commit");
+            }
+
+            // ──────────────────────────────────────────────
+            // A pending local integration pins a task to the column where its
+            // recovery panel lives (issue #192). Both `PrCreated` writers keep
+            // the pin: they record the pull request as the remote fact it is
+            // and leave the lifecycle status -- and so Needs You, Resume and
+            // Discard -- exactly where they were.
             // ──────────────────────────────────────────────
 
             const CORRECTION_PR: &str = "https://github.com/testorg/testrepo/pull/9";
@@ -26162,7 +26487,10 @@ mod tests {
             async fn link_pr_to_task_records_a_merged_pr_without_finishing_a_pinned_task() {
                 let _guard = PATH_LOCK.lock().await;
                 let url = "https://github.com/testorg/testrepo/pull/15";
-                let mock = MockGh::setup("unused", r#"{"state":"MERGED"}"#);
+                let mock = MockGh::setup(
+                    "unused",
+                    r#"{"state":"MERGED","headRefOid":"1111111111111111111111111111111111111111","mergeCommit":{"oid":"0123456789abcdef0123456789abcdef01234567"}}"#,
+                );
                 let _ = &mock;
 
                 let (state, _tmp) = build_test_state().await;
@@ -26498,7 +26826,7 @@ mod tests {
                 let commit = "0123456789abcdef0123456789abcdef01234567";
                 let mock = MockGh::setup(
                     "unused",
-                    &format!(r#"{{"state":"MERGED","mergeCommit":{{"oid":"{commit}"}}}}"#),
+                    &format!(r#"{{"state":"MERGED","headRefOid":"1111111111111111111111111111111111111111","mergeCommit":{{"oid":"{commit}"}}}}"#),
                 );
                 let _ = &mock;
 
@@ -26509,6 +26837,10 @@ mod tests {
                     let mut tasks = state.task.tasks.write().await;
                     let task = tasks.get_mut(&task_id).unwrap();
                     task.pr_url = Some("https://github.com/testorg/testrepo/pull/21".to_string());
+                    task.human_review.approve(
+                        Some("1111111111111111111111111111111111111111".to_string()),
+                        chrono::Utc::now(),
+                    );
                     task.external_refs
                         .push(crate::domain::task::ExternalRef::GithubPr {
                             url: "https://github.com/testorg/testrepo/pull/21".to_string(),
@@ -26560,7 +26892,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let mock = MockGh::setup(
                     "unused",
-                    r#"{"state":"MERGED","mergeCommit":{"oid":"0123456789abcdef0123456789abcdef01234567"}}"#,
+                    r#"{"state":"MERGED","headRefOid":"1111111111111111111111111111111111111111","mergeCommit":{"oid":"0123456789abcdef0123456789abcdef01234567"}}"#,
                 );
                 let _ = &mock;
 
@@ -34485,17 +34817,18 @@ mod tests {
             /// rather than the terminalization refusing because "something"
             /// -- the linking flow itself -- is attached.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_pr_operation_that_finds_its_pr_merged_finishes_the_task() {
+            async fn a_pr_operation_that_finds_its_pr_merged_is_held_without_an_approval() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+                let tip = git(&repo.checkout, &["rev-parse", "task-branch"]);
                 let pr_url = "https://github.com/testorg/testrepo/pull/612";
                 let gh = ParkingGh::install(
                     pr_url,
                     &format!(
                         r#"[{{"url":"{pr_url}","headRefName":"task-branch","isCrossRepository":false}}]"#
                     ),
-                    r#"{"state":"MERGED"}"#,
+                    &format!(r#"{{"state":"MERGED","headRefOid":"{tip}","mergeCommit":{{"oid":"0123456789abcdef0123456789abcdef01234567"}}}}"#),
                     false,
                 );
 
@@ -34521,13 +34854,14 @@ mod tests {
 
                 let tasks = state.task.tasks.read().await;
                 let task = tasks.get(&task_id).unwrap();
-                assert_eq!(
-                    task.status,
-                    TaskStatus::Done,
-                    "the merged PR must finish the task: {:?}",
+                // Rule D: nothing was approved, so the merge is held, not completed.
+                assert_eq!(task.status, TaskStatus::InProgress);
+                assert_eq!(task.pr_url.as_deref(), Some(pr_url));
+                assert!(
+                    task.error_message.as_deref().unwrap_or_default().contains("no approval"),
+                    "{:?}",
                     task.error_message
                 );
-                assert_eq!(task.pr_url.as_deref(), Some(pr_url));
                 drop(tasks);
                 assert!(!executor.is_task_running(task_id).await);
             }
@@ -35865,8 +36199,10 @@ esac"#
                         "gh failed: pull request create failed: GraphQL: No commits between main and x (createPullRequest)\n",
                         Rejected,
                     ),
-                    ("gh failed: HTTP 422: Validation Failed (https://api.github.com/x)", Rejected),
-                    ("gh failed: HTTP 403: Resource not accessible", Rejected),
+                    ("gh failed: HTTP 422: Validation Failed (https://api.github.com/repos/o/r/pulls)", Rejected),
+                    ("gh failed: HTTP 422: Validation Failed (https://api.github.com/x)", Unknown),
+                    ("gh failed: HTTP 403: Resource not accessible", Unknown),
+                    ("gh failed: HTTP 502: Bad Gateway (https://api.github.com/repos/o/r/pulls)\nHTTP 422: Validation Failed (https://api.github.com/repos/o/r/pulls)", Unknown),
                     ("gh failed: HTTP 408: Request Timeout", Unknown),
                     ("gh failed: HTTP 502: Bad Gateway (https://api.github.com/graphql)", Unknown),
                     ("gh failed: HTTP 504: Gateway Timeout", Unknown),
