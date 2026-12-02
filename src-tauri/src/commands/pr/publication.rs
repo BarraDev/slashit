@@ -50,12 +50,12 @@ use uuid::Uuid;
 use crate::commands::gui_admission::GuiMutation;
 use crate::commands::pr::{
     delivered_against_remote, delivery_candidates, own_pr_url_for_branch, pr_url_for_task,
-    push_reviewed_commit_gated, refuse_if_pr_operation_cancelled,
+    push_reviewed_commit_gated, refuse_if_pr_operation_cancelled, remote_branch_head_at_push_url,
     reserve_task_for_explicit_publication, resolve_repository_dir, run_cmd, task_branch_tip,
 };
 use crate::domain::publication::{
     classify_outcome, reconcile, replay, start_refusal, PrPublication, PublicationState, PullRequestObservation,
-    Replay, StartObservation,
+    PushFailure, Replay, StartObservation,
 };
 use crate::domain::task::FixEffect;
 use crate::domain::{Task, TaskStatus};
@@ -515,8 +515,8 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         // The read precedes the compare-and-set write below. The settled record does not
         // store that read; a remote move between the two is a residual limit (module docs).
         let working_dir = resolve_repository_dir(state, task_id).await?;
-        let remote = RemoteBranch::refresh(&working_dir, Some(branch)).await;
-        let head = remote_head_of(&remote)?;
+        // The same remote the approved push wrote, as the rest of the approved path reads it.
+        let head = remote_branch_head_at_push_url(&working_dir, branch).await?;
         if commit_on_remote(&working_dir, commit, &head).await != Some(true) {
             return Err(format!(
                 "The publication of {} to {} is not confirmed by the remote branch, so it was not \
@@ -525,6 +525,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
                 pr_url,
             ));
         }
+        let remote = RemoteBranch::refresh(&working_dir, Some(branch)).await;
         delivered = delivered_review_fixes(state, task_id, &working_dir, &remote).await;
     } else if let Ok(working_dir) = resolve_repository_dir(state, task_id).await {
         // A new record is written only after the remote holds the commit, so this read
@@ -561,6 +562,99 @@ pub(in crate::commands::pr) async fn record_approved_publication(
     write_publication_settling(state, task_id, existing.as_ref(), &record, &delivered)
         .await
         .map_err(record_write_failure)
+}
+
+/// The `Pending` record an approved commit is pushed under. It is written before
+/// any push to an existing pull request, so an
+/// interrupted push leaves an obligation the next request reconciles, never an
+/// unrecorded remote change. `Err` means the record did not land and nothing
+/// may be pushed. `remote_before` is the remote head read just before.
+pub(in crate::commands::pr) async fn begin_approved_push(
+    state: &crate::AppState,
+    task_id: Uuid,
+    branch: &str,
+    commit: &str,
+    pr_url: &str,
+    remote_before: Option<&str>,
+) -> Result<PrPublication, String> {
+    let existing = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .and_then(|t| t.pr_publication.clone());
+    if let Some(record) = existing.as_ref() {
+        // An unsettled publication of another commit keeps its outcome: this push waits.
+        let same = record.commit == commit
+            && record.branch == branch
+            && crate::pr_status::same_pr_url(&record.pr_url, pr_url);
+        if record.needs_reconciliation() && !same {
+            return Err(format!(
+                "An earlier publication of {} to {} is still unsettled, so the approved commit {} was \
+                 not pushed. Reconcile that publication first.",
+                short_commit(&record.commit),
+                record.pr_url,
+                short_commit(commit),
+            ));
+        }
+    }
+    let record = PrPublication::pending(
+        Uuid::new_v4(),
+        commit.to_string(),
+        branch.to_string(),
+        pr_url.to_string(),
+        remote_before.map(str::to_string),
+        chrono::Utc::now(),
+    );
+    write_publication(state, task_id, existing.as_ref(), &record)
+        .await
+        .map_err(|e| format!("{}. Nothing was pushed.", record_write_failure(e)))?;
+    Ok(record)
+}
+
+/// Settle the `Pending` record written by [`begin_approved_push`] from the
+/// remote branch read back after the push. The record takes the outcome
+/// `classify_outcome` gives it; `Err` carries the reason for anything but
+/// `Published`, and the caller then holds the pull request link. A failed
+/// write leaves the record `Pending`, which the next request reconciles.
+pub(in crate::commands::pr) async fn settle_approved_push(
+    state: &crate::AppState,
+    task_id: Uuid,
+    working_dir: &str,
+    pending: &PrPublication,
+    push: &Result<(), PushFailure>,
+) -> Result<(), String> {
+    // The read-back is taken from the remote the push wrote (the push URL), so the
+    // outcome is settled against the same remote the commit was sent to.
+    let remote_after = remote_branch_head_at_push_url(working_dir, &pending.branch).await;
+    let settled = classify_outcome(&pending.commit, pending.remote_before.as_deref(), &remote_after, push);
+    // Only a read-back that found the commit proves the review fixes it carries.
+    let delivered = if settled == (PublicationState::Published {}) {
+        let remote = RemoteBranch::refresh(working_dir, Some(pending.branch.as_str())).await;
+        delivered_review_fixes(state, task_id, working_dir, &remote).await
+    } else {
+        Vec::new()
+    };
+    let outcome = if push.is_ok() { "succeeded" } else { "failed" };
+    let finished = PrPublication { state: settled.clone(), updated_at: chrono::Utc::now(), ..pending.clone() };
+    write_publication_settling(state, task_id, Some(pending), &finished, &delivered).await.map_err(|e| match e {
+        RecordWriteError::NotPublished(_) => format!(
+            "The push {outcome}, but its outcome could not be recorded: {e}. The record still says pending, so \
+             the next request reads the remote again before it publishes."
+        ),
+        RecordWriteError::PublishedNotDurable(_) => format!(
+            "The push {outcome}, and its outcome is recorded, but the record could not be confirmed on disk: {e}. \
+             If the application restarts first, the next request reads the remote again before it publishes."
+        ),
+    })?;
+    match settled {
+        PublicationState::Published {} => Ok(()),
+        PublicationState::Refused { reason } | PublicationState::Unknown { reason } => Err(reason),
+        PublicationState::Pending {} => {
+            Err("the publication is still pending, so the approved commit is not confirmed on the remote".to_string())
+        }
+    }
 }
 
 /// Refuse while the task is queued, being worked on, in AI review, or while
