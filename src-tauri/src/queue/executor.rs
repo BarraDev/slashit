@@ -2442,6 +2442,10 @@ pub enum PrHelperRefusal {
     /// that can edit its checkout would change what a person has yet to
     /// inspect. Carries `Task::worker_recovery_refusal`'s own wording.
     WorkerRecovery(String),
+    /// A helper process that ran on the task's checkout is not confirmed ended.
+    /// An editing helper waits for it, as a Worker does, and is refused if it
+    /// stays unconfirmed. Carries the settlement's own wording.
+    RetainedCheckout(String),
 }
 
 /// What a PR helper may do to the Task Checkout it is admitted for.
@@ -2496,6 +2500,7 @@ impl std::fmt::Display for PrHelperRefusal {
                 f.write_str(crate::domain::project::PROJECT_REMOVED_REFUSAL)
             }
             Self::WorkerRecovery(refusal) => f.write_str(refusal),
+            Self::RetainedCheckout(message) => f.write_str(message),
         }
     }
 }
@@ -8900,6 +8905,14 @@ impl TaskExecutor {
             {
                 return Err(PrHelperRefusal::WorkerRecovery(refusal));
             }
+            // An editing helper shares the checkout with any helper tree still
+            // unconfirmed on it. It waits for that tree to end, as a Worker does.
+            if let Err(message) = self
+                .settle_retained_checkout(task_id, crate::process_tree::CONFIRM_WAIT)
+                .await
+            {
+                return Err(PrHelperRefusal::RetainedCheckout(message));
+            }
         }
         if self
             .tasks
@@ -10321,6 +10334,20 @@ impl TaskExecutor {
                 // The checkout's content before the fix agent runs. A fix is
                 // credited only with content it changed from this state.
                 let fix_before = crate::worktree::checkout_snapshot(&working_dir).await;
+                // A helper tree still unconfirmed on this checkout (a CodeRabbit
+                // run or a version probe) refuses the fix before any attempt is
+                // recorded, so the fix counts as not started. Not waited for: the
+                // review runs in its own future, and a wait would delay Stop.
+                let fix_launch = match fix_launch {
+                    Ok(_)
+                        if crate::acp::v1::process::retained_unresolved_on(
+                            &crate::worktree::checkout_resource_key(&working_dir),
+                        ) =>
+                    {
+                        Err("a helper process that ran on this checkout is not confirmed ended, so the fix agent was not started. Ask for Stop again to retry.".to_string())
+                    }
+                    other => other,
+                };
                 // Recorded durably before the fix agent can edit anything, and
                 // settled below on every path that follows. A launch refused
                 // before this point records nothing, because no agent ran.
@@ -24213,6 +24240,34 @@ VERDICT: APPROVED"
                 );
             }
 
+            /// A helper tree still unconfirmed on the checkout refuses the fix
+            /// before any attempt is recorded: the review runs, but no fix agent
+            /// is launched and the Task holds no fix residue. The tree is ended
+            /// at the end of the test, once its authority may confirm.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_review_fix_is_not_started_on_a_checkout_with_an_unconfirmed_helper_tree() {
+                use std::sync::atomic::Ordering::SeqCst;
+                let _path_guard = PATH_LOCK.lock().await;
+                let mock = MockReviewer::install_editing_fixer(true, "");
+                let (repo, base_commit) = git_repo_with_change();
+                let path = repo.path().to_str().unwrap().to_string();
+                let key = crate::worktree::checkout_resource_key(&path);
+                let confirm = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = confirm.clone();
+                let (authority, _kills) =
+                    crate::process_tree::fake_authority(move |_| flag.load(SeqCst));
+                crate::acp::v1::process::retain_for_test(&key, authority);
+
+                let task = attempt_review_task(&path, &base_commit, |_| {}).await;
+                assert!(!mock.review_args().is_empty(), "the stand-in reviewer ran");
+                assert!(mock.fix_args().is_empty(), "no fix agent was launched: {:?}", mock.fix_args());
+                assert!(task.review_fix_residue.is_none(), "no fix attempt was recorded");
+
+                confirm.store(true, SeqCst);
+                crate::acp::v1::process::recover_retained_on(&key, crate::process_tree::CONFIRM_WAIT).await;
+                assert!(!crate::acp::v1::process::retained_unresolved_on(&key), "the test releases its tree");
+            }
+
             const CHANGES_REQUESTED: &str =
                 "VERDICT: CHANGES_REQUESTED\n- ISSUE: [high] a.rs:1 - broken";
 
@@ -27937,6 +27992,49 @@ VERDICT: APPROVED"
             );
             assert!(!crate::acp::v1::process::retained_unresolved_on(&key), "the confirmed tree is released");
             assert_eq!(kills.load(SeqCst), 3, "one kill per attempt");
+        }
+
+        /// An editing PR helper waits for an unconfirmed helper tree on its
+        /// checkout, and is refused when the tree stays unconfirmed. The tree is
+        /// ended at the end of the test, once its authority may confirm.
+        #[tokio::test]
+        async fn an_editing_pr_helper_waits_for_an_unconfirmed_checkout_tree_and_is_refused() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let w = world(Class::Created).await;
+            let confirm = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = confirm.clone();
+            let (authority, _kills) = crate::process_tree::fake_authority(move |_| flag.load(SeqCst));
+            let (_dir, key) = retain_helper_tree_on_checkout(&w, authority).await;
+            match w.executor.try_begin_pr_helper(w.task_id, PrHelperPurpose::Editing).await {
+                Err(PrHelperRefusal::RetainedCheckout(message)) => {
+                    assert!(message.contains("not confirmed ended"), "{message}");
+                }
+                Err(other) => panic!("an editing helper is refused by the tree: {other}"),
+                Ok(_) => panic!("an editing helper is not admitted over an unconfirmed tree"),
+            }
+            confirm.store(true, SeqCst);
+            crate::acp::v1::process::recover_retained_on(&key, crate::process_tree::CONFIRM_WAIT).await;
+            assert!(!crate::acp::v1::process::retained_unresolved_on(&key), "the test releases its tree");
+        }
+
+        /// An inspection PR helper is admitted over an unconfirmed helper tree on
+        /// its checkout: only editing is gated by it. The tree is ended at the
+        /// end of the test, once its authority may confirm.
+        #[tokio::test]
+        async fn an_inspection_pr_helper_is_not_refused_by_an_unconfirmed_checkout_tree() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let w = world(Class::Created).await;
+            let confirm = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = confirm.clone();
+            let (authority, _kills) = crate::process_tree::fake_authority(move |_| flag.load(SeqCst));
+            let (_dir, key) = retain_helper_tree_on_checkout(&w, authority).await;
+            match w.executor.try_begin_pr_helper(w.task_id, PrHelperPurpose::Inspection).await {
+                Ok(lease) => drop(lease),
+                Err(refusal) => panic!("an inspection helper is admitted: {refusal}"),
+            }
+            confirm.store(true, SeqCst);
+            crate::acp::v1::process::recover_retained_on(&key, crate::process_tree::CONFIRM_WAIT).await;
+            assert!(!crate::acp::v1::process::retained_unresolved_on(&key), "the test releases its tree");
         }
 
         /// A Worker whose future ended before its cleanup confirmed the tree (a
