@@ -45,6 +45,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::commands::gui_admission::GuiMutation;
@@ -586,6 +587,10 @@ pub(in crate::commands::pr) async fn begin_approved_push(
         .await
         .get(&task_id)
         .and_then(|t| t.pr_publication.clone());
+    // An unsettled record for the same commit is the same request: it keeps its
+    // identity, start time and the reason of any earlier Unknown outcome. The
+    // remote head read just before this push is still taken fresh.
+    let mut carried: Option<(Uuid, DateTime<Utc>, Option<String>)> = None;
     if let Some(record) = existing.as_ref() {
         // An unsettled publication of another commit keeps its outcome: this push waits.
         let same = record.commit == commit
@@ -600,15 +605,27 @@ pub(in crate::commands::pr) async fn begin_approved_push(
                 short_commit(commit),
             ));
         }
+        if record.needs_reconciliation() {
+            let unknown_reason = match &record.state {
+                PublicationState::Unknown { reason } => Some(reason.clone()),
+                _ => record.settled_from_unknown.clone(),
+            };
+            carried = Some((record.request_id, record.requested_at, unknown_reason));
+        }
     }
-    let record = PrPublication::pending(
-        Uuid::new_v4(),
+    let now = chrono::Utc::now();
+    let (request_id, requested_at, settled_from_unknown) =
+        carried.unwrap_or((Uuid::new_v4(), now, None));
+    let mut record = PrPublication::pending(
+        request_id,
         commit.to_string(),
         branch.to_string(),
         pr_url.to_string(),
         remote_before.map(str::to_string),
-        chrono::Utc::now(),
+        now,
     );
+    record.requested_at = requested_at;
+    record.settled_from_unknown = settled_from_unknown;
     write_publication(state, task_id, existing.as_ref(), &record)
         .await
         .map_err(|e| format!("{}. Nothing was pushed.", record_write_failure(e)))?;
@@ -953,7 +970,8 @@ mod orchestration {
     //! only stand-in ([`super::test_seam`]); every Git effect is real.
 
     use super::{
-        inspect, record_approved_publication, remote_head_of, test_seam, write_publication_settling, DeliveredFix,
+        begin_approved_push, inspect, record_approved_publication, remote_head_of, test_seam,
+        write_publication_settling, DeliveredFix,
     };
     use crate::commands::gui_admission::GuiMutation;
     use crate::commands::task::{link_pr, remove_external_ref};
@@ -1711,6 +1729,31 @@ mod orchestration {
             .expect_err("an unsettled record for another commit is not overwritten");
         assert!(error.contains("still unsettled"), "{error}");
         assert_eq!(fx.record().await.unwrap().commit, c1);
+    }
+
+    /// A retry of the same commit is the same request: the unsettled record keeps
+    /// its identity, its start time and the reason of its Unknown outcome. The
+    /// remote head read for the new push is still the one taken just before it.
+    #[tokio::test]
+    async fn a_same_commit_retry_keeps_its_request_identity_and_unknown_reason() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let original = PrPublication {
+            state: PublicationState::Unknown { reason: "test".into() },
+            ..pending_record(&c1, &fx.base)
+        };
+        fx.leave_record(original.clone()).await;
+
+        let retried = begin_approved_push(&fx.state, fx.task_id, BRANCH, &c1, PR, Some(&fx.base))
+            .await
+            .expect("the same commit may be pushed again");
+
+        assert_eq!(retried.request_id, original.request_id, "the request keeps its identity");
+        assert_eq!(retried.requested_at, original.requested_at, "the request keeps its start time");
+        assert_eq!(retried.settled_from_unknown.as_deref(), Some("test"), "the Unknown reason survives");
+        assert_eq!(retried.state, PublicationState::Pending {}, "the new attempt is pending");
+        assert_eq!(retried.remote_before.as_deref(), Some(fx.base.as_str()), "the remote head is read fresh");
+        assert_eq!(fx.record().await.unwrap().request_id, original.request_id, "and it is on disk");
     }
 
     #[tokio::test]
