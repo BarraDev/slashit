@@ -76,7 +76,7 @@ pub struct ProviderLease {
 #[cfg(unix)]
 mod imp {
     use super::record::{self, Attempt, Record};
-    use super::{ExactAttemptEvidence, ProviderLease};
+    use super::{ExactAttemptEvidence, ProviderLease, NO_LEASE_REASON};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -91,16 +91,51 @@ mod imp {
         }
     }
 
-    /// Lease files are owner-only, never follow a symbolic link, and are opened
-    /// read and write because the lock and the record both use the descriptor.
-    fn lease_options() -> std::fs::OpenOptions {
-        let mut options = std::fs::OpenOptions::new();
-        options
+    /// The effective user. Every lease directory this process trusts must belong to it.
+    fn effective_user() -> u32 {
+        // Safety: `geteuid` has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// A relative lease directory (such as the current directory) is never trusted.
+    fn require_absolute(parent: &Path) -> io::Result<()> {
+        if parent.is_absolute() {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "the provider lease directory must be an absolute path, so it cannot be trusted",
+        ))
+    }
+
+    /// The file name of a lease, which is opened relative to its directory.
+    fn lease_name(path: &Path) -> io::Result<&std::ffi::OsStr> {
+        path.file_name()
+            .ok_or_else(|| io::Error::other("the provider lease path has no file name"))
+    }
+
+    /// Opens a lease directory and never creates it. `O_NOFOLLOW` refuses a symbolic
+    /// link in the final component, and `O_DIRECTORY` refuses anything that is not a
+    /// directory, so no separate type check is needed.
+    pub(super) fn open_directory(parent: &Path) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        options
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)
+    }
+
+    /// Checks an opened lease directory: its owner must be `effective_user`, and a
+    /// group- or other-accessible directory is made owner-only. The checks and the
+    /// chmod run on the descriptor, so a path swap cannot redirect them.
+    pub(super) fn trust_directory(dir: &std::fs::File, effective_user: u32) -> io::Result<()> {
+        let meta = dir.metadata()?;
+        ensure_owned_by(meta.uid(), effective_user)?;
+        if meta.mode() & 0o077 != 0 {
+            // Safety: `dir` is an open descriptor for the call's duration.
+            if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
     }
 
     /// Prepares the lease directory and returns it as a descriptor. The leaf is
@@ -111,12 +146,7 @@ mod imp {
     /// redirect them. The check and the open are still two steps, so the leaf's
     /// identity is re-checked against the lease itself (`check_identity`).
     fn open_trusted_directory(parent: &Path) -> io::Result<std::fs::File> {
-        // A relative parent (such as the current directory) is never trusted.
-        if !parent.is_absolute() {
-            return Err(io::Error::other(
-                "the provider lease directory must be an absolute path, so it cannot be trusted",
-            ));
-        }
+        require_absolute(parent)?;
         if let Some(grandparent) = parent.parent() {
             std::fs::create_dir_all(grandparent)?;
         }
@@ -125,22 +155,20 @@ mod imp {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        // O_NOFOLLOW refuses a symbolic link in the final component, and O_DIRECTORY
-        // refuses anything that is not a directory, so no separate type check is needed.
-        let dir = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent)?;
-        let meta = dir.metadata()?;
-        // Safety: `geteuid` has no preconditions and cannot fail.
-        ensure_owned_by(meta.uid(), unsafe { libc::geteuid() })?;
-        if meta.mode() & 0o077 != 0 {
-            // Safety: `dir` is an open descriptor for the call's duration.
-            if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        let dir = open_directory(parent)?;
+        trust_directory(&dir, effective_user())?;
         Ok(dir)
+    }
+
+    /// Opens an existing lease for a read or for its lock. The directory gets the
+    /// same checks as on creation, but nothing is created. A missing directory or
+    /// lease is `NotFound`, which a caller must never read as absence.
+    fn open_existing(path: &Path) -> io::Result<std::fs::File> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        require_absolute(parent)?;
+        let dir = open_directory(parent)?;
+        trust_directory(&dir, effective_user())?;
+        open_in(&dir, lease_name(path)?, false)
     }
 
     /// Refuses a lease directory that another user owns. It is a separate function
@@ -162,9 +190,7 @@ mod imp {
     fn open_or_create(path: &Path) -> io::Result<std::fs::File> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let dir = open_trusted_directory(parent)?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("the provider lease path has no file name"))?;
+        let name = lease_name(path)?;
         let file = match open_in(&dir, name, true) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open_in(&dir, name, false)?,
@@ -176,7 +202,7 @@ mod imp {
 
     /// `openat` relative to the trusted directory descriptor. The leaf is never a
     /// symbolic link (`O_NOFOLLOW`), and a created lease is owner-only.
-    fn open_in(dir: &std::fs::File, name: &std::ffi::OsStr, create: bool) -> io::Result<std::fs::File> {
+    pub(super) fn open_in(dir: &std::fs::File, name: &std::ffi::OsStr, create: bool) -> io::Result<std::fs::File> {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         let name = CString::new(name.as_bytes())
@@ -568,13 +594,10 @@ mod imp {
     /// `Ok` when no provider of the Task can still be running. `Err` gives the
     /// reason, for the person, when absence cannot be shown.
     pub fn prove_absent(path: &Path) -> Result<(), String> {
-        let file = match lease_options().open(path) {
+        let file = match open_existing(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(
-                    "No provider lease exists for this Task, so it cannot be shown that no provider is still running. It was started before this build, or was never started."
-                        .to_string(),
-                );
+                return Err(NO_LEASE_REASON.to_string());
             }
             Err(error) => return Err(format!("The provider lease cannot be read: {error}")),
         };
@@ -600,7 +623,7 @@ mod imp {
     /// record and another launch's intent, is unproven. This is lease-level
     /// evidence. It authorizes no new launch; the Task decides that.
     pub fn exact_attempt_evidence(path: &Path, attempt: Attempt) -> ExactAttemptEvidence {
-        let file = match lease_options().open(path) {
+        let file = match open_existing(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return ExactAttemptEvidence::Unproven(
@@ -635,25 +658,29 @@ mod imp {
     /// execute exists, so a crash between the intent and the spawn would otherwise
     /// leave the Task queued for good. The lock is only probed, never waited for.
     pub fn record_forbids_start(path: &Path) -> bool {
-        let Ok(recorded) = std::fs::read(path) else {
+        let Ok(file) = open_existing(path) else {
+            return true;
+        };
+        let Ok(recorded) = read_record(&file) else {
             return true;
         };
         if judge_record(&recorded, false).is_ok() {
             return false;
         }
         match record::decode(&recorded) {
-            Ok(Record::Intent(_)) => !lock_is_free(path),
+            Ok(Record::Intent(_)) => !lock_is_free(&file),
             _ => true,
         }
     }
 
     /// Whether no descriptor holds the lease lock. Takes it without waiting and
     /// drops it at once. A busy lock, or any failure to test it, is not free.
-    fn lock_is_free(path: &Path) -> bool {
-        let Ok(file) = lease_options().open(path) else {
-            return false;
-        };
-        flock(&file, libc::LOCK_EX | libc::LOCK_NB).is_ok()
+    fn lock_is_free(file: &std::fs::File) -> bool {
+        let free = flock(file, libc::LOCK_EX | libc::LOCK_NB).is_ok();
+        if free {
+            let _ = flock(file, libc::LOCK_UN);
+        }
+        free
     }
 
     /// Judges a record. `locked` says the caller holds the lease lock, which is
@@ -870,6 +897,10 @@ pub fn acquire_proven(path: &std::path::Path) -> Result<Option<ProviderLease>, S
 pub const UNLEASED_CHECKOUT_REFUSAL: &str =
     "This Task has a recorded checkout or run, but no provider lease exists for it, so SlashIt cannot show that no provider from an earlier run is still active.";
 
+/// The reason [`prove_absent`] gives when no lease file exists. Callers compare
+/// it to tell a missing lease from an unreadable one.
+const NO_LEASE_REASON: &str = "No provider lease exists for this Task, so it cannot be shown that no provider is still running. It was started before this build, or was never started.";
+
 /// [`prove_absent`] for a start that is not a new attempt. Where leases exist, a
 /// missing lease file is not evidence of absence. It is admitted only when
 /// `never_checked_out` says the Task's own record shows no checkout and no run
@@ -885,15 +916,15 @@ pub fn prove_absent_for_start(
     if !PLATFORM_HAS_LEASES {
         return Ok(());
     }
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    match prove_absent(path) {
+        Err(reason) if reason == NO_LEASE_REASON => {
             if missing_lease_admits(never_checked_out, PLATFORM_HAS_LEASES) {
                 Ok(())
             } else {
                 Err(UNLEASED_CHECKOUT_REFUSAL.to_string())
             }
         }
-        _ => prove_absent(path),
+        other => other,
     }
 }
 
@@ -967,6 +998,95 @@ mod tests {
         let effective = unsafe { libc::geteuid() };
         assert!(imp::ensure_owned_by(effective.wrapping_add(1), effective).is_err());
         assert!(imp::ensure_owned_by(effective, effective).is_ok());
+    }
+
+    /// A read runs the same owner check as creation. Injected: the directory is
+    /// owned by the effective user, and the check is given another number.
+    #[test]
+    fn a_read_refuses_a_lease_directory_owned_by_another_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        std::fs::create_dir(&leases).unwrap();
+        std::fs::set_permissions(&leases, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let opened = imp::open_directory(&leases).unwrap();
+        // Safety: `geteuid` has no preconditions and cannot fail.
+        let effective = unsafe { libc::geteuid() };
+        assert!(imp::trust_directory(&opened, effective.wrapping_add(1)).is_err());
+        assert_eq!(directory_mode(&leases), 0o770, "a refused directory is not re-permissioned");
+    }
+
+    /// A read of a group-accessible lease directory tightens it, as creation does.
+    /// The lease is absent, so the read still reports no proof of absence.
+    #[test]
+    fn a_group_writable_lease_directory_is_tightened_by_a_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        std::fs::create_dir(&leases).unwrap();
+        std::fs::set_permissions(&leases, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(prove_absent(&leases.join("task.lock")).is_err());
+        assert_eq!(directory_mode(&leases), 0o700);
+    }
+
+    /// A read never creates the lease directory. A missing directory is not
+    /// absence, so the read reports it and leaves nothing behind.
+    #[test]
+    fn a_read_never_creates_a_missing_lease_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        assert!(prove_absent(&leases.join("task.lock")).is_err());
+        assert!(!leases.exists());
+    }
+
+    /// A symbolic link where the lease directory should be is refused by a read,
+    /// even when its target holds an empty record and a free lock. The target is
+    /// not used to prove absence.
+    #[test]
+    fn a_symlinked_lease_directory_is_never_proven_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("task.lock"), b"").unwrap();
+        let leases = dir.path().join("provider-leases");
+        std::os::unix::fs::symlink(&target, &leases).unwrap();
+        let path = leases.join("task.lock");
+        assert!(prove_absent(&path).is_err());
+        assert!(record_forbids_start(&path));
+    }
+
+    /// A symbolic link as the lease file is never read as absence, even when its
+    /// target holds an empty record. A read does not follow the link.
+    #[test]
+    fn a_symlinked_lease_file_is_never_proven_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        std::fs::create_dir(&leases).unwrap();
+        let target = dir.path().join("empty");
+        std::fs::write(&target, b"").unwrap();
+        let path = leases.join("task.lock");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(prove_absent(&path).is_err());
+        assert!(record_forbids_start(&path), "the link's target must not decide a start");
+    }
+
+    /// A lease opened through the directory descriptor stays the file that was in
+    /// that directory. The directory is moved away and a different one takes its
+    /// name, and the open still returns the original lease.
+    #[test]
+    fn a_lease_opened_through_the_directory_descriptor_ignores_a_swapped_path() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("provider-leases");
+        std::fs::create_dir(&leases).unwrap();
+        std::fs::write(leases.join("task.lock"), b"").unwrap();
+        let original = std::fs::metadata(leases.join("task.lock")).unwrap().ino();
+        let pinned = imp::open_directory(&leases).unwrap();
+        std::fs::rename(&leases, dir.path().join("moved")).unwrap();
+        std::fs::create_dir(&leases).unwrap();
+        std::fs::write(leases.join("task.lock"), b"unverified\n").unwrap();
+        let opened = imp::open_in(&pinned, std::ffi::OsStr::new("task.lock"), false).unwrap();
+        assert_eq!(opened.metadata().unwrap().ino(), original);
     }
 
     /// Waits until absence is proven. A killed descendant can hold the descriptor

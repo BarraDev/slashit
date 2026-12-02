@@ -7641,7 +7641,15 @@ async fn run_gh_pr_create(
     cwd: &str,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<String, GhCreateError> {
-    run_gh_pr_create_within(args, cwd, PR_CREATE_DEADLINE, cancelled).await
+    run_gh_pr_create_within(
+        args,
+        cwd,
+        PR_CREATE_DEADLINE,
+        cancelled,
+        &crate::acp::v1::process::RETAINED,
+        crate::process_tree::start,
+    )
+    .await
 }
 
 /// The bound on one `gh pr create`. Provisional: GitHub may still apply the
@@ -7662,13 +7670,28 @@ async fn run_gh_pr_create_within(
     cwd: &str,
     deadline: std::time::Duration,
     cancelled: impl std::future::Future<Output = ()>,
+    registry: &crate::acp::v1::process::RunRegistry,
+    launch: impl FnOnce(
+        &mut tokio::process::Command,
+    ) -> Result<
+        (crate::process_tree::Leader, std::sync::Arc<dyn crate::process_tree::Kernel>),
+        crate::process_tree::StartError,
+    >,
 ) -> Result<String, GhCreateError> {
-    use crate::acp::v1::process::run_bounded;
     let mut command = crate::host_process::tokio_command(program("gh"));
     command.args(args).current_dir(cwd);
-    let run = run_bounded(&mut command, deadline, PR_CREATE_OUTPUT_LIMIT, cancelled)
-        .await
-        .map_err(|error| gh_create_run_error(error, deadline))?;
+    let run = crate::acp::v1::process::run_bounded_with(
+        &mut command,
+        deadline,
+        PR_CREATE_OUTPUT_LIMIT,
+        cancelled,
+        // Governed by the durable `UnconfirmedPrCreate` record, not by a checkout key.
+        None,
+        registry,
+        launch,
+    )
+    .await
+    .map_err(|error| gh_create_run_error(error, deadline))?;
     if !run.status.success() {
         let stderr = String::from_utf8_lossy(&run.stderr);
         return Err(GhCreateError::Failed(format!("gh failed: {stderr}")));
@@ -34482,6 +34505,10 @@ mod tests {
                 log: PathBuf,
                 parked: PathBuf,
                 release: PathBuf,
+                created: PathBuf,
+                park_list: PathBuf,
+                list_parked: PathBuf,
+                descendant: PathBuf,
                 saved_path: Option<String>,
             }
 
@@ -34499,6 +34526,9 @@ mod tests {
                     let parked = tmp.path().join("parked");
                     let release = tmp.path().join("release");
                     let created = tmp.path().join("created");
+                    let park_list = tmp.path().join("park_list");
+                    let list_parked = tmp.path().join("list_parked");
+                    let descendant = tmp.path().join("descendant");
                     let before = tmp.path().join("before.json");
                     let after = tmp.path().join("after.json");
                     let view = tmp.path().join("view.json");
@@ -34507,8 +34537,11 @@ mod tests {
                     std::fs::write(&view, view_json).unwrap();
 
                     let park = if park_create {
+                        // A background descendant that keeps the group alive after
+                        // its leader is ended; only a test that asks for it gets one.
                         format!(
-                            "touch {parked:?}; i=0; while [ ! -f {release:?} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done;",
+                            "if [ -f {descendant:?} ]; then sleep 20 & fi; touch {parked:?}; i=0; while [ ! -f {release:?} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done;",
+                            descendant = descendant,
                             parked = parked,
                             release = release,
                         )
@@ -34516,9 +34549,12 @@ mod tests {
                         String::new()
                     };
                     let script = format!(
-                        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'pr list'*) if [ -f {created:?} ]; then cat {after:?}; else cat {before:?}; fi ;;\n  *'pr create'*) {park} touch {created:?}; printf '%s' {pr_url:?} ;;\n  *'pr view'*) cat {view:?} ;;\n  *) printf '{{}}' ;;\nesac\n",
+                        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'pr list'*) if [ -f {park_list:?} ]; then touch {list_parked:?}; i=0; while [ ! -f {release:?} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done; fi; if [ -f {created:?} ]; then cat {after:?}; else cat {before:?}; fi ;;\n  *'pr create'*) {park} touch {created:?}; printf '%s' {pr_url:?} ;;\n  *'pr view'*) cat {view:?} ;;\n  *) printf '{{}}' ;;\nesac\n",
                         log = log,
                         created = created,
+                        park_list = park_list,
+                        list_parked = list_parked,
+                        release = release,
                         after = after,
                         before = before,
                         view = view,
@@ -34542,12 +34578,38 @@ mod tests {
                         log,
                         parked,
                         release,
+                        created,
+                        park_list,
+                        list_parked,
+                        descendant,
                         saved_path,
                     }
                 }
 
                 fn is_parked(&self) -> bool {
                     self.parked.exists()
+                }
+
+                /// Makes a parked `pr create` leave a background child in its group,
+                /// so ending the leader alone cannot confirm the tree ended.
+                fn keep_a_background_descendant(&self) {
+                    std::fs::write(&self.descendant, b"").expect("mark the descendant");
+                }
+
+                /// Makes every `pr list` wait for [`Self::release`], as a lookup
+                /// still outstanding while a lifecycle transition arrives.
+                fn park_list(&self) {
+                    std::fs::write(&self.park_list, b"").expect("mark the listing to park");
+                }
+
+                fn list_is_parked(&self) -> bool {
+                    self.list_parked.exists()
+                }
+
+                /// The pull request now exists on GitHub, as if `pr create` had
+                /// applied its request while its caller was gone.
+                fn remote_created(&self) {
+                    std::fs::write(&self.created, b"").expect("record the created pull request");
                 }
 
                 fn release(&self) {
@@ -34590,6 +34652,8 @@ mod tests {
                     dir.path().to_str().unwrap(),
                     std::time::Duration::from_millis(300),
                     std::future::pending::<()>(),
+                    &crate::acp::v1::process::RunRegistry::new(),
+                    crate::process_tree::start,
                 )
                 .await
                 .expect_err("the parked gh does not answer within its deadline");
@@ -34832,6 +34896,209 @@ mod tests {
                     gh.read_log()
                 );
                 gh.release();
+            }
+
+            /// `gh pr create` opened the pull request while its caller was gone.
+            /// The request stays recorded, and the next attempt finds the pull
+            /// request by lookup and delivers it, without a second create.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_pull_request_opened_while_its_caller_is_gone_is_found_by_the_next_attempt() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+                let pr_url = "https://github.com/testorg/testrepo/pull/613";
+                let gh = ParkingGh::install(pr_url, "[]", r#"{"state":"OPEN"}"#, true);
+
+                let (state, _tmp) = build_test_state().await;
+                let _executor = attach_test_executor(&state);
+                let state = Arc::new(state);
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-branch"),
+                    TaskStatus::InProgress,
+                )
+                .await;
+
+                let first_state = state.clone();
+                let first = tokio::spawn(async move {
+                    create_pr_inner(&first_state, &task_id.to_string()).await
+                });
+                wait_until(|| gh.is_parked()).await;
+                gh.remote_created();
+                first.abort();
+                let _ = first.await;
+
+                let url = create_pr_inner(&state, &task_id.to_string())
+                    .await
+                    .expect("the next attempt finds the pull request that was opened");
+                assert_eq!(url, pr_url);
+                assert_eq!(
+                    gh.read_log().matches("pr\ncreate").count(),
+                    1,
+                    "{}",
+                    gh.read_log()
+                );
+                {
+                    let tasks = state.task.tasks.read().await;
+                    let task = tasks.get(&task_id).unwrap();
+                    assert_eq!(task.status, TaskStatus::PrCreated);
+                    assert_eq!(task.pr_url.as_deref(), Some(pr_url));
+                    assert!(task.pr_create_unconfirmed.is_none(), "the lookup settles the record");
+                }
+                gh.release();
+            }
+
+            /// A `gh pr create` whose process cannot be confirmed ended is not
+            /// read as not sent. Its request stays recorded, and the
+            /// reconciliation that follows opens nothing and keeps the record.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_unconfirmed_gh_end_is_reconciled_as_unknown_and_keeps_the_record() {
+                use crate::process_tree::unix_signal_fault_tests::AllSignalsFail;
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+                let gh = ParkingGh::install(
+                    "https://github.com/testorg/testrepo/pull/614",
+                    "[]",
+                    r#"{"state":"OPEN"}"#,
+                    true,
+                );
+                gh.keep_a_background_descendant();
+
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-branch"),
+                    TaskStatus::InProgress,
+                )
+                .await;
+                let working_dir = repo.checkout.to_str().unwrap().to_string();
+                let attempt = crate::domain::task::UnconfirmedPrCreate {
+                    branch: "task-branch".to_string(),
+                    commit: sha.clone(),
+                    started_at: chrono::Utc::now(),
+                };
+                record_pr_create_started(&state, task_id, &attempt)
+                    .await
+                    .expect("the request is recorded before gh runs");
+
+                // Every signal to the gh tree fails, so its end is never confirmed.
+                let kernel = Arc::new(AllSignalsFail);
+                let launch_kernel = kernel.clone();
+                let error = run_gh_pr_create_within(
+                    &["pr", "create"],
+                    &working_dir,
+                    std::time::Duration::from_millis(300),
+                    std::future::pending::<()>(),
+                    &crate::acp::v1::process::RunRegistry::new(),
+                    move |command| {
+                        crate::process_tree::start(command).map(|(child, _)| {
+                            let kernel: Arc<dyn crate::process_tree::Kernel> = launch_kernel;
+                            (child, kernel)
+                        })
+                    },
+                )
+                .await
+                .expect_err("the parked gh outlives its bound");
+                assert!(
+                    matches!(&error, GhCreateError::Failed(message) if message.contains("could not be confirmed ended")),
+                    "{error:?}"
+                );
+                assert_eq!(classify_pr_create_failure(&error), PrCreateFailure::Unknown);
+
+                let refusal =
+                    reconcile_failed_pr_create(&state, task_id, &working_dir, &attempt, error)
+                        .await
+                        .expect_err("an unconfirmed end does not confirm the request");
+                assert!(refusal.contains("cannot tell whether a pull request"), "{refusal}");
+                assert_eq!(
+                    gh.read_log().matches("pr\ncreate").count(),
+                    1,
+                    "{}",
+                    gh.read_log()
+                );
+                let recorded = state
+                    .task
+                    .tasks
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .unwrap()
+                    .pr_create_unconfirmed
+                    .clone();
+                assert_eq!(
+                    recorded.map(|u| u.commit).as_deref(),
+                    Some(sha.as_str()),
+                    "the request stays recorded"
+                );
+                gh.release();
+            }
+
+            /// A cancellation that lands while the branch's pull request listing
+            /// is outstanding stops the operation before `gh pr create`. The
+            /// listing comes back empty, and that is not read as a go-ahead:
+            /// nothing is recorded, and no pull request is opened.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_cancellation_during_an_empty_pr_listing_opens_nothing() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+                let pr_url = "https://github.com/testorg/testrepo/pull/615";
+                let gh = ParkingGh::install(pr_url, "[]", r#"{"state":"OPEN"}"#, false);
+                gh.park_list();
+
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let state = Arc::new(state);
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-branch"),
+                    TaskStatus::InProgress,
+                )
+                .await;
+
+                let first_state = state.clone();
+                let first = tokio::spawn(async move {
+                    create_pr_inner(&first_state, &task_id.to_string()).await
+                });
+                wait_until(|| gh.list_is_parked()).await;
+
+                // The listing is released after the cancellation is sent, so the
+                // release runs on another worker while the transition waits.
+                let release_file = gh.release.clone();
+                let releaser = tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    std::fs::write(&release_file, b"").expect("release the parked listing");
+                });
+                // The same lease-then-end every status-changing front door performs.
+                {
+                    let _lease = state.task_lifecycle_locks.acquire(task_id).await.expect(
+                        "the PR operation does not hold the lifecycle lease while it waits on gh",
+                    );
+                    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
+                        Some(executor.as_ref());
+                    crate::lifecycle::end_active_ownership(running, task_id)
+                        .await
+                        .expect("the transition ends the operation");
+                }
+                releaser.await.expect("the releaser must not panic");
+                let error = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+                    .await
+                    .expect("the cancelled operation must finish")
+                    .expect("the operation task must not panic")
+                    .expect_err("a cancelled operation opens no pull request");
+                assert!(error.contains("stopped before"), "{error}");
+                assert!(!gh.read_log().contains("pr\ncreate"), "{}", gh.read_log());
+                {
+                    let tasks = state.task.tasks.read().await;
+                    let task = tasks.get(&task_id).unwrap();
+                    assert_eq!(task.status, TaskStatus::InProgress, "nothing was linked");
+                    assert!(task.pr_url.is_none(), "nothing was linked");
+                    assert!(task.pr_create_unconfirmed.is_none(), "nothing was recorded");
+                }
             }
 
             /// A cancellation sent before the wait starts still ends it. `changed`

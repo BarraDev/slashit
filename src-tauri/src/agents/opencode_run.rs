@@ -194,6 +194,11 @@ async fn check_opencode_version(
     // The probe's whole process group is ended on every path, not only its leader.
     let stdout = match crate::acp::v1::process::run_bounded(&mut command, VERSION_PROBE_TIMEOUT, VERSION_PROBE_MAX_OUTPUT, std::future::pending()).await {
         Ok(run) if run.status.success() => run.stdout,
+        // The probe's tree stays retained for recovery. Its start is refused,
+        // because a process that may still run must not share the start.
+        Err(crate::acp::v1::process::BoundedError::Unconfirmed(reason)) => {
+            return Err(format!("The OpenCode version probe could not be confirmed ended: {reason}"));
+        }
         _ => return Ok(()),
     };
     match major_version(&String::from_utf8_lossy(&stdout)) {

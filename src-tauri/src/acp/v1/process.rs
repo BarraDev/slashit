@@ -418,25 +418,48 @@ pub(crate) async fn run_bounded(
     max_output: u64,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_with(command, timeout, max_output, cancelled, &RETAINED, start_tree).await
+    run_bounded_with(command, timeout, max_output, cancelled, None, &RETAINED, start_tree).await
+}
+
+/// [`run_bounded`] for a run that acts on `resource`, such as a Task checkout. A
+/// run on the same resource is refused before any process exists while an
+/// earlier tree on it is retained unconfirmed. Other resources are not affected.
+pub(crate) async fn run_bounded_on(
+    resource: &str,
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_with(command, timeout, max_output, cancelled, Some(resource), &RETAINED, start_tree).await
 }
 
 /// [`run_bounded`] with the registry and the launch injected. Production passes
 /// [`RETAINED`] and `start_tree`; tests pass their own registry and a launch
 /// whose kernel injects faults.
-async fn run_bounded_with(
+pub(crate) async fn run_bounded_with(
     command: &mut Command,
     timeout: Duration,
     max_output: u64,
     cancelled: impl std::future::Future<Output = ()>,
+    resource: Option<&str>,
     registry: &RunRegistry,
     launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
 ) -> Result<BoundedRun, BoundedError> {
+    if let Some(resource) = resource.filter(|resource| registry.unresolved_for(resource)) {
+        // Refused before any process exists, so "not started" is accurate. The
+        // retained tree stays reachable for recovery.
+        return Err(BoundedError::NotStarted(std::io::Error::other(format!(
+            "an earlier process on {resource} is not confirmed ended; this run is refused until it is"
+        ))));
+    }
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let deadline = tokio::time::Instant::now() + timeout;
     // Registered at creation, so a run that is still in flight is reachable by
     // recovery and by shutdown, not only after its future is dropped.
-    let launched = match launch_supervised(command, None, Box::new(()), launch, |authority| registry.register(authority.clone())) {
+    let launched = match launch_supervised(command, None, Box::new(()), launch, |authority| {
+        registry.register(resource.map(str::to_owned), authority.clone())
+    }) {
         Ok(launched) => launched,
         Err(LaunchFailure::NotCreated(error) | LaunchFailure::LeaseNotMarked(error)) => {
             return Err(BoundedError::NotStarted(error));
@@ -506,26 +529,40 @@ impl Drop for RunOwner {
 /// control channel exists, so a registry is what keeps a tree reachable after its
 /// caller is gone, and what lets shutdown reach a run that is still in flight. A
 /// tree leaves it once a confirmed end is observed; see [`RunRegistry::recover`].
-pub(crate) struct RunRegistry(StdMutex<Vec<ProcessAuthority>>);
+pub(crate) struct RunRegistry(StdMutex<Vec<RetainedRun>>);
+
+/// A retained tree and the resource its run acts on, if it has one.
+struct RetainedRun {
+    resource: Option<String>,
+    authority: ProcessAuthority,
+}
 
 /// The registry of this process. Every bounded run tree is kept here until confirmed.
-static RETAINED: RunRegistry = RunRegistry::new();
+pub(crate) static RETAINED: RunRegistry = RunRegistry::new();
 
 impl RunRegistry {
     pub(crate) const fn new() -> Self {
         Self(StdMutex::new(Vec::new()))
     }
 
-    fn register(&self, authority: ProcessAuthority) {
+    fn register(&self, resource: Option<String>, authority: ProcessAuthority) {
         let mut retained = lock(&self.0);
-        retained.retain(|held| !is_confirmed(held));
-        retained.push(authority);
+        retained.retain(|held| !is_confirmed(&held.authority));
+        retained.push(RetainedRun { resource, authority });
+    }
+
+    /// Whether an unconfirmed tree of a run on `resource` is still retained.
+    /// Matches the resource exactly, never by executable name.
+    fn unresolved_for(&self, resource: &str) -> bool {
+        lock(&self.0)
+            .iter()
+            .any(|held| held.resource.as_deref() == Some(resource) && !is_confirmed(&held.authority))
     }
 
     /// Drops the confirmed trees. Called when a run finishes, so an ordinary run
     /// leaves nothing behind.
     fn prune(&self) {
-        lock(&self.0).retain(|held| !is_confirmed(held));
+        lock(&self.0).retain(|held| !is_confirmed(&held.authority));
     }
 
     /// Requests the end of every retained tree that is not yet confirmed, waiting
@@ -535,12 +572,12 @@ impl RunRegistry {
     pub(crate) async fn recover(&self, bound: Duration) -> usize {
         let pending: Vec<ProcessAuthority> = {
             let mut retained = lock(&self.0);
-            retained.retain(|held| !is_confirmed(held));
-            retained.clone()
+            retained.retain(|held| !is_confirmed(&held.authority));
+            retained.iter().map(|held| held.authority.clone()).collect()
         };
         // Concurrent, so one tree that cannot be confirmed does not delay the others.
         let outcomes = futures::future::join_all(pending.iter().map(|authority| authority.end(bound))).await;
-        lock(&self.0).retain(|held| !is_confirmed(held));
+        lock(&self.0).retain(|held| !is_confirmed(&held.authority));
         outcomes.iter().filter(|outcome| outcome.is_err()).count()
     }
 }
@@ -1028,6 +1065,47 @@ mod tests {
             assert_eq!(exit.group, TreeEnd::Unconfirmed(failure.to_string()));
             assert!(exit.status.success(), "the leader is still reaped: {failure}");
         }
+    }
+
+    /// Sends one message when the owner drops the resource it holds.
+    struct Released(mpsc::UnboundedSender<()>);
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_observation_reports_at_exit_and_keeps_the_owner_until_confirmed() {
+        // The distrust happens while the leader is alive. The report is still
+        // withheld until the leader exits, and `held` stays with the owner.
+        let kernel = Scripted::new(vec![Step::Failed("waitid: Invalid argument (EINVAL)")], None);
+        let (released_tx, mut released) = mpsc::unbounded_channel::<()>();
+        let launch: Arc<dyn Kernel> = kernel.clone();
+        let owned = spawn_unregistered(
+            &spec("sh", &["-c", "sleep 2; exit 0"]),
+            None,
+            Box::new(Released(released_tx)),
+            |command| {
+                let (child, _) = start_tree(command)?;
+                Ok((child, launch))
+            },
+        )
+        .expect("spawn");
+        let mut exit = owned.authority.exit_receiver();
+        assert!(exit.borrow().is_none(), "no report while the leader is alive");
+
+        next_report(&mut exit, unconfirmed).await;
+        assert_eq!(kernel.kill_calls.load(SeqCst), 0, "a distrusted tree is never signalled");
+        assert!(matches!(released.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // A kill request cannot confirm a distrusted tree, so `held` is still kept.
+        owned.authority.request_kill();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(kernel.kill_calls.load(SeqCst), 0);
+        assert!(unconfirmed(&exit.borrow()));
+        assert!(matches!(released.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test]
@@ -1583,6 +1661,7 @@ mod run_bounded_tests {
             Duration::from_secs(5),
             1024,
             std::future::pending(),
+            None,
             &registry,
             start_tree,
         )
@@ -1615,6 +1694,7 @@ mod run_bounded_tests {
             Duration::from_millis(300),
             1024,
             std::future::pending(),
+            None,
             &registry,
             move |command| {
                 crate::process_tree::start(command).map(|(child, _)| {
@@ -1631,6 +1711,86 @@ mod run_bounded_tests {
         assert_eq!(registry.recover(CONFIRM_WAIT).await, 0, "recovery confirms the emptied group");
         assert!(lock(&registry.0).is_empty(), "a confirmed owner leaves the registry once");
         assert_eq!(kernel.signals.load(std::sync::atomic::Ordering::SeqCst), 1, "no signal after the reap");
+    }
+
+    /// A run on a resource is refused, with no process created, while an earlier
+    /// unconfirmed tree on that resource is retained. Another resource is not
+    /// affected, and the refusal ends once recovery confirms the earlier tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_on_a_resource_is_refused_while_an_earlier_tree_on_it_is_unconfirmed() {
+        use crate::process_tree::unix_signal_fault_tests::FirstSignalFails;
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let registry = RunRegistry::new();
+        let kernel = Arc::new(FirstSignalFails { signals: AtomicUsize::new(0) });
+        let launch_kernel = kernel.clone();
+        let mut first = Command::new("sh");
+        first.args(["-c", "sleep 12 & exit 0"]);
+
+        let error = run_bounded_with(
+            &mut first,
+            Duration::from_millis(300),
+            1024,
+            std::future::pending(),
+            Some("checkout-a"),
+            &registry,
+            move |command| {
+                crate::process_tree::start(command).map(|(child, _)| {
+                    let kernel: Arc<dyn crate::process_tree::Kernel> = launch_kernel;
+                    (child, kernel)
+                })
+            },
+        )
+        .await
+        .expect_err("the group outlives the run's bound");
+        assert!(matches!(error, BoundedError::Unconfirmed(_)), "{error:?}");
+
+        let marker = dir.path().join("second-ran");
+        let mut second = Command::new("sh");
+        second.args(["-c", &format!("touch '{}'", marker.display())]);
+        let refused = run_bounded_with(
+            &mut second,
+            Duration::from_secs(5),
+            1024,
+            std::future::pending(),
+            Some("checkout-a"),
+            &registry,
+            start_tree,
+        )
+        .await
+        .expect_err("the earlier tree on this resource is unconfirmed");
+        assert!(matches!(refused, BoundedError::NotStarted(_)), "{refused:?}");
+        assert!(!marker.exists(), "a refused run creates no process");
+
+        let mut other = Command::new("sh");
+        other.args(["-c", "exit 0"]);
+        run_bounded_with(
+            &mut other,
+            Duration::from_secs(5),
+            1024,
+            std::future::pending(),
+            Some("checkout-b"),
+            &registry,
+            start_tree,
+        )
+        .await
+        .expect("another resource is not affected");
+
+        assert_eq!(registry.recover(CONFIRM_WAIT).await, 0, "recovery confirms the earlier tree");
+        let mut again = Command::new("sh");
+        again.args(["-c", "exit 0"]);
+        run_bounded_with(
+            &mut again,
+            Duration::from_secs(5),
+            1024,
+            std::future::pending(),
+            Some("checkout-a"),
+            &registry,
+            start_tree,
+        )
+        .await
+        .expect("the resource is free once its earlier tree is confirmed");
     }
 
     /// Dropping the run's future is cancellation. Its background descendant, in
@@ -1729,6 +1889,7 @@ mod run_bounded_tests {
             Duration::from_secs(60),
             1024,
             std::future::pending(),
+            None,
             &registry,
             move |command| {
                 let (leader, _) = start_tree(command)?;
@@ -1749,7 +1910,7 @@ mod run_bounded_tests {
         let registry = RunRegistry::new();
         let mut command = Command::new("/bin/sh");
         command.arg("-c").arg("exit 0");
-        let run = run_bounded_with(&mut command, Duration::from_secs(20), 1024, std::future::pending(), &registry, start_tree)
+        let run = run_bounded_with(&mut command, Duration::from_secs(20), 1024, std::future::pending(), None, &registry, start_tree)
             .await
             .expect("the run finishes with its tree confirmed");
         assert!(run.status.success());
@@ -1768,7 +1929,7 @@ mod run_bounded_tests {
         let task = tokio::spawn(async move {
             let mut command = Command::new("/bin/sh");
             command.arg("-c").arg("sleep 600");
-            run_bounded_with(&mut command, Duration::from_secs(600), 1024, std::future::pending(), &task_registry, start_tree).await
+            run_bounded_with(&mut command, Duration::from_secs(600), 1024, std::future::pending(), None, &task_registry, start_tree).await
         });
 
         // The owner is registered inside the launch, before the run future waits.
@@ -1799,5 +1960,77 @@ mod run_bounded_tests {
             .expect_err("stdout exceeds its cap");
         assert!(matches!(error, BoundedError::OutputTooLarge(1024)), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(10), "overflow waited for the deadline");
+    }
+}
+
+/// F5 measurement, not a correctness test. Times the launch seam on the runtime
+/// thread, normal and with a delayed spawn, and reports the longest gap a 1 ms
+/// ticker task sees while the launches run on the same thread.
+#[cfg(all(test, unix))]
+mod f5_launch_measurement {
+    use super::*;
+    use crate::agents::provider_lease::acquire;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    #[tokio::test]
+    #[ignore = "F5 measurement; run by name, never in CI"]
+    async fn f5_launch_overhead_measurement() {
+        const RUNS: u32 = 20;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (label, delay) in [("normal", Duration::ZERO), ("delayed_spawn_50ms", Duration::from_millis(50))] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let ticker = tokio::spawn(async move {
+                let mut last = Instant::now();
+                let mut worst = Duration::ZERO;
+                while !flag.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    worst = worst.max(last.elapsed());
+                    last = Instant::now();
+                }
+                worst
+            });
+            let mut launches = Vec::new();
+            for run in 0..RUNS {
+                let path = dir.path().join(format!("{label}-{run}.lock"));
+                let mut lease = acquire(&path).expect("acquire").expect("unix lease");
+                // The launch's spawn mark needs an attempt bound to the lease.
+                lease.bind_attempt(crate::agents::provider_lease::Attempt { id: run as u64 + 1, nonce: 0xF5 });
+                let mut command = Command::new("true");
+                // The supervised launch needs its pipes, as `run_bounded` sets them.
+                command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let started = Instant::now();
+                let launched = launch_supervised(
+                    &mut command,
+                    Some(&lease),
+                    Box::new(()),
+                    move |command| {
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        start_tree(command)
+                    },
+                    |_| {},
+                );
+                launches.push(started.elapsed());
+                let launched = match launched {
+                    Ok(launched) => launched,
+                    Err(LaunchFailure::NotCreated(error)) => panic!("the launch was not created: {error}"),
+                    Err(LaunchFailure::LeaseNotMarked(error)) => panic!("the lease was not marked: {error}"),
+                    Err(LaunchFailure::Created { message, .. }) => panic!("the launch was created and ended: {message}"),
+                };
+                drop(launched);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.store(true, Ordering::SeqCst);
+            let worst_gap = ticker.await.expect("ticker");
+            launches.sort();
+            eprintln!(
+                "F5 {label}: runs={RUNS} median_launch={:?} max_launch={:?} worst_ticker_gap={worst_gap:?}",
+                launches[launches.len() / 2],
+                launches[launches.len() - 1]
+            );
+        }
     }
 }

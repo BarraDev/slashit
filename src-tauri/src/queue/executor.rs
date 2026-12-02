@@ -9345,7 +9345,7 @@ impl TaskExecutor {
         working_dir: &str,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
     ) -> String {
-        use crate::acp::v1::process::{run_bounded, BoundedError};
+        use crate::acp::v1::process::{run_bounded_on, BoundedError};
         // Chosen bounds, not measured ones: a review that exceeds either is
         // abandoned with an error, and its tree is ended first.
         const CODERABBIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -9369,7 +9369,9 @@ impl TaskExecutor {
         let stopped = async {
             let _ = cancelled.changed().await;
         };
-        match run_bounded(&mut command, CODERABBIT_TIMEOUT, CODERABBIT_MAX_OUTPUT, stopped).await {
+        // Keyed by the checkout: a review that is still running on it, or whose
+        // tree is unconfirmed, refuses the next review of that same checkout.
+        match run_bounded_on(working_dir, &mut command, CODERABBIT_TIMEOUT, CODERABBIT_MAX_OUTPUT, stopped).await {
             Ok(run) if run.status.success() => String::from_utf8_lossy(&run.stdout).into_owned(),
             Ok(run) => format!("CodeRabbit warning: {}", String::from_utf8_lossy(&run.stderr)),
             Err(BoundedError::Cancelled) => String::new(),

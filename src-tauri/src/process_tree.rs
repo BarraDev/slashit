@@ -434,6 +434,10 @@ impl Group {
     /// Records that the tree's ownership can no longer be verified, so it is
     /// never signalled again.
     pub(crate) fn distrust(&mut self, reason: String) {
+        if self.trusted {
+            // Printed now: the exit report is withheld until the leader exits.
+            eprintln!("{}", distrust_line(self.pid, &reason));
+        }
         self.trusted = false;
         self.failure.get_or_insert(reason);
     }
@@ -494,6 +498,30 @@ impl Drop for Group {
         if !self.observed_empty {
             self.signal();
         }
+    }
+}
+
+/// The diagnostic line for a tree that is no longer trusted. It names the tree and
+/// the reason, and nothing from the child's output.
+fn distrust_line(pid: Option<u32>, reason: &str) -> String {
+    let tree = match pid {
+        Some(pid) => format!("the tree of pid {pid}"),
+        None => "a child without a process id".to_string(),
+    };
+    format!("[process-tree] {tree} is not trusted and will not be signalled: {reason}")
+}
+
+#[cfg(test)]
+mod distrust_line_tests {
+    use super::distrust_line;
+
+    #[test]
+    fn a_distrust_line_names_the_tree_and_the_reason() {
+        assert_eq!(
+            distrust_line(Some(4242), "waitid: Invalid argument (EINVAL)"),
+            "[process-tree] the tree of pid 4242 is not trusted and will not be signalled: waitid: Invalid argument (EINVAL)"
+        );
+        assert!(distrust_line(None, "the child's process id is unknown").contains("without a process id"));
     }
 }
 
@@ -1315,6 +1343,24 @@ pub(crate) mod unix_signal_fault_tests {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// The real Unix kernel, except that every group signal fails. The tree is
+    /// never ended by a signal, so its end cannot be confirmed.
+    pub(crate) struct AllSignalsFail;
+
+    impl Kernel for AllSignalsFail {
+        fn leader_waiter(self: Arc<Self>, pid: u32) -> Box<dyn LeaderWait> {
+            Arc::new(SystemKernel).leader_waiter(pid)
+        }
+
+        fn kill_group(&self, _pid: u32) -> Result<(), String> {
+            Err("injected signal failure (EPERM)".into())
+        }
+
+        fn group_present(&self, pid: u32) -> Result<bool, String> {
+            SystemKernel.group_present(pid)
+        }
+    }
 
     /// The real Unix kernel, except that its first group signal fails.
     pub(crate) struct FirstSignalFails {
