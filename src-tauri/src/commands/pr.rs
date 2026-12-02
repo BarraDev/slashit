@@ -6616,6 +6616,10 @@ async fn publish_approved_to_existing_pr(
         // Already on the remote (an earlier attempt pushed it): the outcome is
         // still recorded, so the link that follows finds the evidence it needs.
         RemoteBranchRelation::At | RemoteBranchRelation::Contains => {
+            // The remote carries the commit, so the pull request delivers it and only recording can fail.
+            if let Some(authorized) = exact {
+                authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
+            }
             return publication::record_approved_publication(state, task_id, branch, tip, pr_url).await;
         }
         RemoteBranchRelation::Missing | RemoteBranchRelation::Other => {}
@@ -6646,7 +6650,11 @@ async fn publish_approved_to_existing_pr(
     .map_err(explain_refused_publication)?;
     // The push landed at `tip`: record the outcome before the caller links the
     // pull request. A failed record holds the link, and the retry finds the
-    // remote At `tip` and records it then.
+    // remote At `tip` and records it then. A failed record still names the pull
+    // request, so the reach is set before the write.
+    if let Some(authorized) = exact {
+        authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
+    }
     publication::record_approved_publication(state, task_id, branch, tip, pr_url).await
 }
 
@@ -18130,6 +18138,54 @@ mod tests {
                         .approved_tip(),
                     Some(fix.as_str()),
                     "the approved commit is on disk"
+                );
+            }
+
+            /// The remote already carries the approved commit, but its record cannot
+            /// be written: the delivery still names the pull request, so the outcome
+            /// is unsettled with its URL rather than a failure that published nothing.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_commit_on_the_remote_whose_record_fails_keeps_the_pull_request_named() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                point_origin_at_github(&repo);
+                create_branch(&repo, "task-unrecorded");
+                publish(&repo, "task-unrecorded");
+                let fix = advance_branch(&repo, "task-unrecorded");
+                assert_eq!(publish(&repo, "task-unrecorded"), fix);
+                let _mock = MockGh::setup_answering(
+                    PR_URL,
+                    r#"{"state":"OPEN"}"#,
+                    &[existing_pr_answer("task-unrecorded", "")],
+                );
+
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-unrecorded"),
+                    TaskStatus::HumanReview,
+                )
+                .await;
+                approve_shown(&state, task_id, false)
+                    .await
+                    .expect("the approval is recorded");
+
+                let authorized = AuthorizedDelivery::new(fix.clone());
+                let _fault = slashit_durable_fs::fault::fail_at(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                );
+                let delivered =
+                    crate::commands::human_review::deliver(&state, task_id, Some(&authorized)).await;
+                assert!(matches!(delivered, PrDelivery::Failed { .. }));
+                assert_eq!(
+                    authorized.reach(),
+                    PublicationReach::PullRequest(PR_URL.to_string())
+                );
+                assert_eq!(
+                    repo.remote_has_branch("task-unrecorded").as_deref(),
+                    Some(fix.as_str())
                 );
             }
 
