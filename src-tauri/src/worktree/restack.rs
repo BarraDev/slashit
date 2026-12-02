@@ -72,19 +72,45 @@ struct Ran {
 /// `ls-remote`), which never read the registrations and may take long on the
 /// network. Each helper here runs one `git` and returns; none is called while
 /// another holds the lock.
+/// Stops a network query (`fetch` or `ls-remote`) that does not answer. A stopped
+/// query changes no Task or branch state, and the restack reports it as failed.
+/// shortcut: one bound for both queries, longer than the publication lookups
+/// because a fetch transfers objects; revisit if a slow but healthy remote is
+/// reported as stopped.
+const NETWORK_QUERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+const NETWORK_QUERY_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+
 async fn run_unless_fetch(
     dir: &Path,
     args: &[&str],
     envs: &[(&str, String)],
 ) -> std::io::Result<std::process::Output> {
     if matches!(args.first(), Some(&"fetch") | Some(&"ls-remote")) {
-        return crate::host_process::tokio_command("git")
+        let mut command = crate::host_process::tokio_command("git");
+        command
             .args(args)
             .envs(envs.iter().map(|(k, v)| (*k, v.as_str())))
-            .current_dir(dir)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await;
+            .current_dir(dir);
+        let run = crate::acp::v1::process::run_bounded(
+            &mut command,
+            NETWORK_QUERY_DEADLINE,
+            NETWORK_QUERY_OUTPUT_LIMIT,
+            std::future::pending(),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::acp::v1::process::BoundedError::TimedOut => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("git {} did not answer within {NETWORK_QUERY_DEADLINE:?}, so its process was stopped", args[0]),
+            ),
+            crate::acp::v1::process::BoundedError::NotStarted(e) => e,
+            other => std::io::Error::other(format!("git {} did not finish: {other:?}", args[0])),
+        })?;
+        return Ok(std::process::Output {
+            status: run.status,
+            stdout: run.stdout,
+            stderr: run.stderr,
+        });
     }
     super::registry_lock::run_git_with(
         "git".into(),

@@ -234,9 +234,10 @@ async fn run_query(cmd: &str, args: &[&str], cwd: &str) -> Result<String, String
 }
 
 /// Deadline for a git query that decides a publication or recovery outcome:
-/// `ls-remote`, the fetch that reads a remote tip, and the push-URL read. A
-/// network query that does not answer is stopped, and the caller keeps its
-/// uncertain outcome. shortcut: one value for every git query, not tuned per
+/// the `ls-remote` and `fetch` reads of a remote tip, run through the push URL
+/// where one is read. A network query that does not answer is stopped, and the
+/// caller keeps its uncertain outcome. Local reads, such as `remote get-url`,
+/// are not bounded here. shortcut: one value for every git query, not tuned per
 /// remote, revisit if a slow but healthy remote is reported as unreachable.
 const PUBLICATION_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
