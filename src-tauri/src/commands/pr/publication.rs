@@ -50,12 +50,12 @@ use uuid::Uuid;
 use crate::commands::gui_admission::GuiMutation;
 use crate::commands::pr::{
     delivered_against_remote, delivery_candidates, own_pr_url_for_branch, pr_url_for_task,
-    push_reviewed_commit_gated, refuse_if_pr_operation_cancelled,
+    push_reviewed_commit_gated, refuse_if_pr_operation_cancelled, remote_branch_head_at_push_url,
     reserve_task_for_explicit_publication, resolve_repository_dir, run_cmd, task_branch_tip,
 };
 use crate::domain::publication::{
     classify_outcome, reconcile, replay, start_refusal, PrPublication, PublicationState, PullRequestObservation,
-    Replay, StartObservation,
+    PushFailure, Replay, StartObservation,
 };
 use crate::domain::task::FixEffect;
 use crate::domain::{Task, TaskStatus};
@@ -262,6 +262,8 @@ async fn observe_pull_request(
     if let Some(fixed) = test_seam::fixed() {
         // The hook is synchronous, so its effects are in place before this returns.
         test_seam::run_hook();
+        // The hook may spawn the owner-ending future: yield so it runs before the push gate.
+        tokio::task::yield_now().await;
         test_seam::park().await;
         return Ok(fixed);
     }
@@ -485,7 +487,11 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         .await
         .get(&task_id)
         .and_then(|t| t.pr_publication.clone());
-    let same = |r: &PrPublication| r.commit == commit && r.branch == branch && r.pr_url == pr_url;
+    // The same pull request in another spelling is the same publication: a settled
+    // or pending record keeps its own spelling, and only the PR identity is compared.
+    let same = |r: &PrPublication| {
+        r.commit == commit && r.branch == branch && crate::pr_status::same_pr_url(&r.pr_url, pr_url)
+    };
     if let Some(record) = existing.as_ref() {
         if same(record) && record.state == (PublicationState::Published {}) {
             return Ok(());
@@ -501,6 +507,9 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         }
     }
     let settles_matching = existing.as_ref().is_some_and(|r| same(r) && r.needs_reconciliation());
+    // The remote read below also settles the review fixes it carries, as the explicit
+    // path does. A Published record is written with them in the same board write.
+    let mut delivered = Vec::new();
     if settles_matching {
         // Settling an unsettled record is a claim that the remote holds the commit.
         // The caller's read is not taken as proof here: the remote is read again,
@@ -508,7 +517,9 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         // The read precedes the compare-and-set write below. The settled record does not
         // store that read; a remote move between the two is a residual limit (module docs).
         let working_dir = resolve_repository_dir(state, task_id).await?;
-        if !remote_holds(&working_dir, branch, commit).await? {
+        // The same remote the approved push wrote, as the rest of the approved path reads it.
+        let head = remote_branch_head_at_push_url(&working_dir, branch).await?;
+        if commit_on_remote(&working_dir, commit, &head).await != Some(true) {
             return Err(format!(
                 "The publication of {} to {} is not confirmed by the remote branch, so it was not \
                  settled as published. It stays unsettled until GitHub confirms it.",
@@ -516,6 +527,13 @@ pub(in crate::commands::pr) async fn record_approved_publication(
                 pr_url,
             ));
         }
+        let remote = RemoteBranch::refresh(&working_dir, Some(branch)).await;
+        delivered = delivered_review_fixes(state, task_id, &working_dir, &remote).await;
+    } else if let Ok(working_dir) = resolve_repository_dir(state, task_id).await {
+        // A new record is written only after the remote holds the commit, so this read
+        // is the one that can prove the fixes it carries. A failed read clears nothing.
+        let remote = RemoteBranch::refresh(&working_dir, Some(branch)).await;
+        delivered = delivered_review_fixes(state, task_id, &working_dir, &remote).await;
     }
     let now = chrono::Utc::now();
     let record = match existing.as_ref() {
@@ -543,9 +561,102 @@ pub(in crate::commands::pr) async fn record_approved_publication(
             settled_from_unknown: None,
         },
     };
-    write_publication(state, task_id, existing.as_ref(), &record)
+    write_publication_settling(state, task_id, existing.as_ref(), &record, &delivered)
         .await
         .map_err(record_write_failure)
+}
+
+/// The `Pending` record an approved commit is pushed under. It is written before
+/// any push to an existing pull request, so an
+/// interrupted push leaves an obligation the next request reconciles, never an
+/// unrecorded remote change. `Err` means the record did not land and nothing
+/// may be pushed. `remote_before` is the remote head read just before.
+pub(in crate::commands::pr) async fn begin_approved_push(
+    state: &crate::AppState,
+    task_id: Uuid,
+    branch: &str,
+    commit: &str,
+    pr_url: &str,
+    remote_before: Option<&str>,
+) -> Result<PrPublication, String> {
+    let existing = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .and_then(|t| t.pr_publication.clone());
+    if let Some(record) = existing.as_ref() {
+        // An unsettled publication of another commit keeps its outcome: this push waits.
+        let same = record.commit == commit
+            && record.branch == branch
+            && crate::pr_status::same_pr_url(&record.pr_url, pr_url);
+        if record.needs_reconciliation() && !same {
+            return Err(format!(
+                "An earlier publication of {} to {} is still unsettled, so the approved commit {} was \
+                 not pushed. Reconcile that publication first.",
+                short_commit(&record.commit),
+                record.pr_url,
+                short_commit(commit),
+            ));
+        }
+    }
+    let record = PrPublication::pending(
+        Uuid::new_v4(),
+        commit.to_string(),
+        branch.to_string(),
+        pr_url.to_string(),
+        remote_before.map(str::to_string),
+        chrono::Utc::now(),
+    );
+    write_publication(state, task_id, existing.as_ref(), &record)
+        .await
+        .map_err(|e| format!("{}. Nothing was pushed.", record_write_failure(e)))?;
+    Ok(record)
+}
+
+/// Settle the `Pending` record written by [`begin_approved_push`] from the
+/// remote branch read back after the push. The record takes the outcome
+/// `classify_outcome` gives it; `Err` carries the reason for anything but
+/// `Published`, and the caller then holds the pull request link. A failed
+/// write leaves the record `Pending`, which the next request reconciles.
+pub(in crate::commands::pr) async fn settle_approved_push(
+    state: &crate::AppState,
+    task_id: Uuid,
+    working_dir: &str,
+    pending: &PrPublication,
+    push: &Result<(), PushFailure>,
+) -> Result<(), String> {
+    // The read-back is taken from the remote the push wrote (the push URL), so the
+    // outcome is settled against the same remote the commit was sent to.
+    let remote_after = remote_branch_head_at_push_url(working_dir, &pending.branch).await;
+    let settled = classify_outcome(&pending.commit, pending.remote_before.as_deref(), &remote_after, push);
+    // Only a read-back that found the commit proves the review fixes it carries.
+    let delivered = if settled == (PublicationState::Published {}) {
+        let remote = RemoteBranch::refresh(working_dir, Some(pending.branch.as_str())).await;
+        delivered_review_fixes(state, task_id, working_dir, &remote).await
+    } else {
+        Vec::new()
+    };
+    let outcome = if push.is_ok() { "succeeded" } else { "failed" };
+    let finished = PrPublication { state: settled.clone(), updated_at: chrono::Utc::now(), ..pending.clone() };
+    write_publication_settling(state, task_id, Some(pending), &finished, &delivered).await.map_err(|e| match e {
+        RecordWriteError::NotPublished(_) => format!(
+            "The push {outcome}, but its outcome could not be recorded: {e}. The record still says pending, so \
+             the next request reads the remote again before it publishes."
+        ),
+        RecordWriteError::PublishedNotDurable(_) => format!(
+            "The push {outcome}, and its outcome is recorded, but the record could not be confirmed on disk: {e}. \
+             If the application restarts first, the next request reads the remote again before it publishes."
+        ),
+    })?;
+    match settled {
+        PublicationState::Published {} => Ok(()),
+        PublicationState::Refused { reason } | PublicationState::Unknown { reason } => Err(reason),
+        PublicationState::Pending {} => {
+            Err("the publication is still pending, so the approved commit is not confirmed on the remote".to_string())
+        }
+    }
 }
 
 /// Refuse while the task is queued, being worked on, in AI review, or while
@@ -564,14 +675,6 @@ async fn refuse_while_running(state: &crate::AppState, task_id: Uuid) -> Result<
         }
     }
     Ok(())
-}
-
-/// Whether the remote branch, read now, holds `commit`. `Err` when the remote
-/// cannot be read, so an unreadable remote never confirms anything.
-async fn remote_holds(working_dir: &str, branch: &str, commit: &str) -> Result<bool, String> {
-    let remote = RemoteBranch::refresh(working_dir, Some(branch)).await;
-    let head = remote_head_of(&remote)?;
-    Ok(commit_on_remote(working_dir, commit, &head).await == Some(true))
 }
 
 /// Whether `commit` is on the remote: the remote head itself, or reachable from
@@ -665,7 +768,7 @@ async fn publish(
             // nothing about this Task's plan.
             let delivered = if updated.state == (PublicationState::Published {})
                 && record.branch == branch
-                && record.pr_url == pr_url
+                && crate::pr_status::same_pr_url(&record.pr_url, pr_url)
             {
                 delivered_review_fixes(state, task_id, &working_dir, &remote).await
             } else {
@@ -674,7 +777,10 @@ async fn publish(
             write_publication_settling(state, task_id, Some(&record), &updated, &delivered)
                 .await
                 .map_err(record_write_failure)?;
-            if updated.commit != commit || updated.branch != branch || updated.pr_url != pr_url {
+            if updated.commit != commit
+                || updated.branch != branch
+                || !crate::pr_status::same_pr_url(&updated.pr_url, pr_url)
+            {
                 // The stored record was for another commit, branch or pull request.
                 // Its outcome is now settled, but this request was not pushed, and
                 // reconciling must not start a push for it.
@@ -2150,6 +2256,59 @@ mod orchestration {
         // The one thing Sync's availability asks of the plan.
         assert!(item.fix_done && item.fix_commit.is_some() && !item.fix_uncommitted);
         assert_eq!(item.fix_effect, Some(effect));
+    }
+
+    #[tokio::test]
+    async fn an_equivalent_spelling_of_the_pull_request_settles_the_pending_record() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        // Same pull request, lowercase owner and a trailing slash.
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, "https://github.com/barradev/slashit/pull/9/")
+            .await
+            .expect("the same pull request in another spelling settles the record");
+
+        let settled = fx.record().await.expect("a record exists");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the original request is settled, not replaced");
+        assert_eq!(settled.pr_url, recorded.pr_url, "the record keeps the spelling it was made with");
+    }
+
+    #[tokio::test]
+    async fn an_approved_settlement_clears_the_fix_marker_the_remote_proves() {
+        let fx = fixture().await;
+        let (c1, effect) = fx.fix_committed("fixed.txt").await;
+        // The push of the fix landed, but the record was never settled.
+        fx.leave_record(pending_record(&c1, &fx.base)).await;
+        fx.seed_plan_with_unpublished_fix(&c1, effect).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+        assert!(fx.plan_item().await.fix_uncommitted, "precondition: the fix is not yet settled");
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the pending record is settled by the approved path");
+
+        assert_eq!(fx.record().await.expect("a record exists").state, PublicationState::Published {});
+        assert!(!fx.plan_item().await.fix_uncommitted, "the remote read proves the fix and clears its marker");
+        assert!(!fx.persisted_plan_item().fix_uncommitted, "the cleared marker is in the same board write");
+    }
+
+    #[tokio::test]
+    async fn an_approved_publication_recorded_for_a_remote_that_holds_the_fix_clears_its_marker() {
+        let fx = fixture().await;
+        let (c1, effect) = fx.fix_committed("fixed.txt").await;
+        fx.seed_plan_with_unpublished_fix(&c1, effect).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("a new record is written for the commit the remote holds");
+
+        assert_eq!(fx.record().await.expect("a record exists").state, PublicationState::Published {});
+        assert!(!fx.plan_item().await.fix_uncommitted, "the same read that proves the commit clears the marker");
     }
 
     #[tokio::test]

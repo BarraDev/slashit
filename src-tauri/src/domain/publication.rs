@@ -45,6 +45,9 @@ pub struct PrPublication {
     pub remote_before: Option<String>,
     pub state: PublicationState,
     pub requested_at: DateTime<Utc>,
+    /// When this record last changed on this machine. A `Published` record's
+    /// time is the local settlement time, the moment an earlier remote read
+    /// confirmed the commit. It is not the time the remote held the commit.
     pub updated_at: DateTime<Utc>,
     /// The reason of the `Unknown` outcome this record was settled from, kept
     /// after the remote confirmed the commit. Absent when it was never unknown.
@@ -309,7 +312,7 @@ pub fn replay(existing: Option<&PrPublication>, commit: &str, branch: &str, pr_u
         Some(record) if record.state == PublicationState::Published {}
             && record.commit == commit
             && record.branch == branch
-            && record.pr_url == pr_url =>
+            && crate::pr_status::same_pr_url(&record.pr_url, pr_url) =>
         {
             Replay::AlreadyPublished
         }

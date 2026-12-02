@@ -6527,14 +6527,33 @@ async fn run_git_in(working_dir: &str, prefix: &[String], args: &[&str]) -> Resu
     run_cmd("git", &all, working_dir).await
 }
 
+/// The head of `branch` on the remote a push writes (`origin`'s push URL), as
+/// `ls-remote` reports it. `None` when the branch is missing there. Used to
+/// settle an approved push from the same remote its commit was sent to.
+async fn remote_branch_head_at_push_url(
+    working_dir: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let mut prefix: Vec<String> = Vec::new();
+    if let Some(git_dir) = jj_git_dir_arg(working_dir).await? {
+        prefix.push(git_dir);
+    }
+    let url = run_git_in(working_dir, &prefix, &["remote", "get-url", "--push", "origin"]).await?;
+    let refspec = format!("refs/heads/{branch}");
+    let listed = run_git_in(working_dir, &prefix, &["ls-remote", "--heads", &url, &refspec]).await?;
+    Ok(listed.split_whitespace().next().map(str::to_string))
+}
+
 /// Compare the remote branch `branch` with `approved`, reading the same remote
 /// a push would write (`origin`'s push URL). When the remote tip is not known
-/// locally, it is fetched into `FETCH_HEAD`, which never moves a branch.
+/// locally, it is fetched into `FETCH_HEAD`, which never moves a branch. The
+/// remote tip read is returned with the relation (`None` when the branch is
+/// missing), so the publication record can name the head a push replaced.
 async fn remote_branch_relation(
     working_dir: &str,
     branch: &str,
     approved: &str,
-) -> Result<RemoteBranchRelation, String> {
+) -> Result<(RemoteBranchRelation, Option<String>), String> {
     let mut prefix: Vec<String> = Vec::new();
     if let Some(git_dir) = jj_git_dir_arg(working_dir).await? {
         prefix.push(git_dir);
@@ -6553,10 +6572,10 @@ async fn remote_branch_relation(
     )
     .await?;
     let Some(remote_tip) = listed.split_whitespace().next().map(str::to_string) else {
-        return Ok(RemoteBranchRelation::Missing);
+        return Ok((RemoteBranchRelation::Missing, None));
     };
     if remote_tip == approved {
-        return Ok(RemoteBranchRelation::At);
+        return Ok((RemoteBranchRelation::At, Some(remote_tip)));
     }
     run_git_in(
         working_dir,
@@ -6582,8 +6601,8 @@ async fn remote_branch_relation(
         .await
         .map_err(|e| format!("Failed to run git: {e}"))?;
     match status.code() {
-        Some(0) => Ok(RemoteBranchRelation::Contains),
-        Some(1) => Ok(RemoteBranchRelation::Other),
+        Some(0) => Ok((RemoteBranchRelation::Contains, Some(remote_tip))),
+        Some(1) => Ok((RemoteBranchRelation::Other, Some(remote_tip))),
         _ => Err("Git could not tell whether the approved commit is on the branch on GitHub, so nothing was pushed.".to_string()),
     }
 }
@@ -6601,6 +6620,9 @@ async fn remote_branch_relation(
 /// - The push is pinned to `tip` by object ID, and [`push_branch_pinned`]
 ///   refuses a branch that moved. A remote branch with commits this task does
 ///   not have is refused by git and reported with [`explain_refused_publication`].
+/// - The publication record is `Pending` before the push and settled from the
+///   remote after it. A record that cannot be written stops the push, and an
+///   interrupted push is reconciled by the next request, never forgotten.
 #[allow(clippy::too_many_arguments)]
 async fn publish_approved_to_existing_pr(
     state: &crate::AppState,
@@ -6614,7 +6636,8 @@ async fn publish_approved_to_existing_pr(
 ) -> Result<(), String> {
     refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
     refuse_unless_still_approved(state, task_id).await?;
-    match remote_branch_relation(working_dir, branch, tip).await? {
+    let (relation, remote_before) = remote_branch_relation(working_dir, branch, tip).await?;
+    match relation {
         // Already on the remote (an earlier attempt pushed it): the outcome is
         // still recorded, so the link that follows finds the evidence it needs.
         RemoteBranchRelation::At | RemoteBranchRelation::Contains => {
@@ -6638,9 +6661,21 @@ async fn publish_approved_to_existing_pr(
              pull request on GitHub."
         ));
     }
+    // The `Pending` record is durable before the push. If it cannot be
+    // written, nothing is pushed. From here on an unconfirmed push is settled
+    // from the remote, never forgotten.
+    let pending = publication::begin_approved_push(
+        state,
+        task_id,
+        branch,
+        tip,
+        pr_url,
+        remote_before.as_deref(),
+    )
+    .await?;
     // The reads above are waits too: the approval and the cancellation are read
     // again by the gate, just before git is spawned.
-    push_branch_pinned_gated(working_dir, branch, Some(tip), &|| {
+    let push = push_task_branch(working_dir, branch, Some(tip), None, &|| {
         refuse_unless_still_approved_now(state, task_id)?;
         refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
         if let Some(authorized) = exact {
@@ -6649,15 +6684,16 @@ async fn publish_approved_to_existing_pr(
         Ok(())
     })
     .await
-    .map_err(explain_refused_publication)?;
-    // The push landed at `tip`: record the outcome before the caller links the
-    // pull request. A failed record holds the link, and the retry finds the
-    // remote At `tip` and records it then. A failed record still names the pull
-    // request, so the reach is set before the write.
-    if let Some(authorized) = exact {
+    .map(|_| ());
+    // A push that may have landed names this pull request, so the reach is set
+    // before the outcome is recorded: a failed record still holds the link.
+    let may_have_landed = !matches!(push, Err(PushFailure::NotSent(_) | PushFailure::Rejected(_)));
+    if let (Some(authorized), true) = (exact, may_have_landed) {
         authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
     }
-    publication::record_approved_publication(state, task_id, branch, tip, pr_url).await
+    publication::settle_approved_push(state, task_id, working_dir, &pending, &push)
+        .await
+        .map_err(explain_refused_publication)
 }
 
 /// What a refused push to an existing pull request means to the person. A
@@ -7454,12 +7490,11 @@ async fn confirm_created_pr(
 ///   removed without asking GitHub;
 /// - one is found: the request did open it (or another did), and it is
 ///   confirmed as [`confirm_created_pr`] confirms a fresh one;
-/// - the listing was read, shows none, and GitHub had refused the request: the
-///   failure is a real one, and the record is removed;
-/// - none is found and the failure does not say that GitHub refused it: the
-///   outcome is unknown, because the listing may not show a pull request that
-///   was just opened. The record stays, on disk, and a retry opens nothing
-///   until the pull request is found;
+/// - none is found, whatever the failure said: the outcome is unknown, because
+///   the listing may not show a pull request that was just opened, and a
+///   refusal's wording is not proof that nothing was opened. The record stays,
+///   on disk, and a retry opens nothing until the pull request is found or a
+///   person confirms that none was opened;
 /// - GitHub cannot be asked: the outcome is unknown too, and the record stays,
 ///   even for a refusal, since a pull request may exist that the refusal did
 ///   not prevent.
@@ -7481,10 +7516,9 @@ async fn reconcile_failed_pr_create(
     }
     match find_existing_pr_for_branch(working_dir, &attempt.branch).await {
         Ok(Some(url)) => confirm_created_pr(working_dir, attempt, url).await,
-        Ok(None) if failure == PrCreateFailure::Rejected => {
-            let refused = friendly_pr_error(error);
-            Err(retract_pr_create_attempt(state, task_uuid, attempt, refused).await)
-        }
+        // An empty listing does not retract the record, even for a refusal: the
+        // refusal's wording is not proof that GitHub opened nothing, so the outcome
+        // stays unconfirmed until a person confirms it.
         Ok(None) => Err(format!(
             "SlashIt cannot tell whether a pull request for {} was opened: asking GitHub to open \
              it failed ({}), and GitHub's list shows none, which does not prove that none was \
@@ -7509,7 +7543,8 @@ async fn reconcile_failed_pr_create(
 enum PrCreateFailure {
     /// `gh` could not be started, so no request was sent.
     NotSent,
-    /// GitHub answered the request with a client error: it was refused.
+    /// GitHub's answer reads as a refusal. The text alone does not prove that no
+    /// pull request was opened, so this never retracts a record by itself.
     Rejected,
     /// Anything else: the request may have been applied.
     Unknown,
@@ -9744,12 +9779,21 @@ async fn pr_statuses_for_project(
         .await
         .values()
         .filter(|t| t.project_id == project_id)
-        .flat_map(|t| t.external_refs.iter())
-        .filter_map(|r| match r {
-            ExternalRef::GithubPr { repo, number, .. } => {
-                Some(crate::pr_status::PrKey::new(repo.clone(), *number))
-            }
-            _ => None,
+        .flat_map(|t| {
+            let mut keys: Vec<crate::pr_status::PrKey> = t
+                .external_refs
+                .iter()
+                .filter_map(|r| match r {
+                    ExternalRef::GithubPr { repo, number, .. } => {
+                        Some(crate::pr_status::PrKey::new(repo.clone(), *number))
+                    }
+                    _ => None,
+                })
+                .collect();
+            // A legacy Task linked only by `pr_url` has no reference yet, and its
+            // pull request is the same identity the reference would name.
+            keys.extend(t.pr_url.as_deref().and_then(crate::pr_status::PrKey::from_pr_url));
+            keys
         })
         .collect();
     statuses.entries_for(keys.iter())
@@ -9869,9 +9913,13 @@ fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str, head: Option<&str
         .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, pr_url)));
     let unrecorded_link = !has_reference
         && task.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, pr_url));
+    // A reference that names this pull request in another spelling is repaired to
+    // the Task's spelling, so it is a change even when the state is the same.
     let restates = unrecorded_link
         || task.external_refs.iter().any(|r| {
-            matches!(r, ExternalRef::GithubPr { url, state, .. } if same_pull_request(url, pr_url) && state.as_deref() != Some(remote))
+            matches!(r, ExternalRef::GithubPr { url, state, .. }
+                if same_pull_request(url, pr_url)
+                    && (state.as_deref() != Some(remote) || url.as_str() != pr_url))
         });
     moves || restates
 }
@@ -10094,14 +10142,21 @@ pub async fn refresh_task_pr_state(
                 task.error_message = Some(message.clone());
             }
             let mut numbers = Vec::new();
+            // The Task's spelling wins over the one this refresh was asked with: a relink
+            // to an equivalent spelling may have committed while GitHub was being read.
+            let spelling = task
+                .authoritative_pr_url()
+                .filter(|linked| same_pull_request(linked, &target))
+                .unwrap_or(target.as_str())
+                .to_string();
             // A legacy Task linked only by `pr_url` gets the reference the
             // observation describes, written in this same durable write.
             let has_reference = task
                 .external_refs
                 .iter()
-                .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, &target)));
+                .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, &spelling)));
             if !has_reference {
-                if let Some(mut created) = parse_pr_url_to_ref(&target) {
+                if let Some(mut created) = parse_pr_url_to_ref(&spelling) {
                     if let ExternalRef::GithubPr { state: s, merge_commit: recorded, .. } = &mut created {
                         *s = Some(refreshed.clone());
                         *recorded = merge_commit.clone();
@@ -10125,10 +10180,10 @@ pub async fn refresh_task_pr_state(
                     ..
                 } = r
                 {
-                    if same_pull_request(url, &target) {
+                    if same_pull_request(url, &spelling) {
                         // The reference takes the spelling the Task records, so
                         // `pr_url` and the reference agree after the refresh.
-                        *url = target.clone();
+                        *url = spelling.clone();
                         if !keeps_merged {
                             *s = Some(refreshed.clone());
                             numbers.push(*number);
@@ -12068,6 +12123,41 @@ mod tests {
         assert!(pr_statuses_for_project(&tasks, &statuses, Uuid::new_v4())
             .await
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_board_reads_a_legacy_tasks_pull_request_from_its_pr_url() {
+        let statuses = crate::test_helpers::no_github();
+        let mut legacy = with_pr(TaskStatus::PrCreated, Some("OPEN"));
+        legacy.external_refs.clear();
+        legacy.pr_url = Some("https://github.com/Org/Repo/pull/5/".to_string());
+        let project = legacy.project_id;
+        let status = crate::pr_status::PrStatus {
+            state: crate::pr_status::PrState::Open,
+            checks: crate::pr_status::ChecksState::Pending,
+            failing_checks: vec![],
+            failing_check_count: 0,
+            review_decision: None,
+            mergeable: None,
+            merge_commit: None,
+            head_oid: None,
+        };
+        statuses.remember(&crate::pr_status::PrKey::new("org/repo", 5), status.clone());
+        let tasks: Tasks = Arc::new(RwLock::new(HashMap::from([(legacy.id, legacy)])));
+
+        let entries = pr_statuses_for_project(&tasks, &statuses, project).await;
+        assert_eq!(entries.len(), 1, "the pull request named only by pr_url is read");
+        assert_eq!((entries[0].number, entries[0].status.clone()), (5, Some(status)));
+    }
+
+    #[test]
+    fn a_reference_in_another_spelling_of_the_same_pull_request_is_repaired_as_a_change() {
+        // Same state, but the reference spells the pull request differently from the Task.
+        let mut task = with_pr(TaskStatus::PrCreated, Some("OPEN"));
+        if let Some(ExternalRef::GithubPr { url, .. }) = task.external_refs.first_mut() {
+            *url = "https://github.com/O/R/pull/5/".to_string();
+        }
+        assert!(pr_refresh_changes(&task, "https://github.com/o/r/pull/5", "OPEN", None));
     }
 
     // ──────────────────────────────────────────────
@@ -17324,6 +17414,331 @@ mod tests {
                     None,
                     "nothing reached the remote"
                 );
+            }
+
+            /// Record `sha` as the Task's current approval, in memory only, so a
+            /// direct call to the approved push can run after a test blocks saves.
+            async fn approve_in_memory(state: &crate::AppState, task_id: Uuid, sha: &str) {
+                state
+                    .task
+                    .tasks
+                    .write()
+                    .await
+                    .get_mut(&task_id)
+                    .expect("the seeded task")
+                    .human_review
+                    .approve(Some(sha.to_string()), chrono::Utc::now());
+            }
+
+            async fn publication_of(state: &crate::AppState, task_id: Uuid) -> Option<crate::domain::publication::PrPublication> {
+                state.task.tasks.read().await.get(&task_id).and_then(|t| t.pr_publication.clone())
+            }
+
+            /// The approved commit's record is `Pending` before the push starts,
+            /// and `Published` once the remote is read back at it.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_approved_push_is_recorded_pending_before_the_push_and_published_after() {
+                use crate::domain::publication::PublicationState;
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                point_origin_at_github(&repo);
+                let sha = create_branch(&repo, "task-pending-first");
+                let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-pending-first"),
+                    TaskStatus::HumanReview,
+                )
+                .await;
+                approve_in_memory(&state, task_id, &sha).await;
+
+                let working_dir = repo.checkout.to_str().unwrap().to_string();
+                let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let slot = seen.clone();
+                let tasks = state.task.tasks.clone();
+                super::before_gate_hook::arm(&working_dir, move || {
+                    *slot.lock().unwrap() = tasks
+                        .try_read()
+                        .expect("no writer holds the task map at the gate")
+                        .get(&task_id)
+                        .and_then(|t| t.pr_publication.clone());
+                });
+
+                publish_approved_to_existing_pr(
+                    &state,
+                    task_id,
+                    &working_dir,
+                    "task-pending-first",
+                    &sha,
+                    PR_URL,
+                    &None,
+                    None,
+                )
+                .await
+                .expect("the approved commit is published");
+
+                let at_gate = seen
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("a publication record was written before the push");
+                assert_eq!(at_gate.state, PublicationState::Pending {});
+                assert_eq!(at_gate.commit, sha);
+                assert_eq!(
+                    repo.remote_has_branch("task-pending-first").as_deref(),
+                    Some(sha.as_str())
+                );
+                let settled = publication_of(&state, task_id).await.expect("the record is kept");
+                assert_eq!(settled.state, PublicationState::Published {});
+                assert_eq!(settled.commit, sha);
+            }
+
+            /// Failed persistence before the push: the record cannot be written,
+            /// so the approved commit is not pushed.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_approved_push_whose_pending_record_cannot_be_written_pushes_nothing() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                point_origin_at_github(&repo);
+                let sha = create_branch(&repo, "task-blocked-record");
+                let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-blocked-record"),
+                    TaskStatus::HumanReview,
+                )
+                .await;
+                approve_in_memory(&state, task_id, &sha).await;
+                std::fs::create_dir_all(state.storage.paths().config_dir())
+                    .expect("the config directory exists before the blocker replaces its tasks directory");
+                block_task_persistence(&state.storage);
+
+                let err = publish_approved_to_existing_pr(
+                    &state,
+                    task_id,
+                    repo.checkout.to_str().unwrap(),
+                    "task-blocked-record",
+                    &sha,
+                    PR_URL,
+                    &None,
+                    None,
+                )
+                .await
+                .expect_err("a record that cannot be written must stop the push");
+                assert!(err.contains("Nothing was pushed"), "{err}");
+                assert_eq!(
+                    repo.remote_has_branch("task-blocked-record"),
+                    None,
+                    "nothing reached the remote"
+                );
+            }
+
+            /// The push lands, but its settled record cannot be written. The record
+            /// stays `Pending`, the link is held, and the next request settles it
+            /// from the remote without pushing again.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_push_that_lands_before_its_settled_record_can_be_written_is_settled_by_the_next_request() {
+                use crate::domain::publication::PublicationState;
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                point_origin_at_github(&repo);
+                let sha = create_branch(&repo, "task-landed-unsettled");
+                let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-landed-unsettled"),
+                    TaskStatus::HumanReview,
+                )
+                .await;
+                approve_in_memory(&state, task_id, &sha).await;
+                std::fs::create_dir_all(state.storage.paths().config_dir())
+                    .expect("the config directory exists before saves are blocked");
+
+                // The gate runs after the Pending record is written and before the push:
+                // saves fail from there on, so only the settlement cannot be recorded.
+                let working_dir = repo.checkout.to_str().unwrap().to_string();
+                let tasks_dir = state.storage.paths().config_dir().join("tasks");
+                super::before_gate_hook::arm(&working_dir, move || {
+                    let _ = std::fs::remove_dir_all(&tasks_dir);
+                    std::fs::write(&tasks_dir, b"not a directory").expect("place persistence blocker");
+                });
+
+                let err = publish_approved_to_existing_pr(
+                    &state,
+                    task_id,
+                    &working_dir,
+                    "task-landed-unsettled",
+                    &sha,
+                    PR_URL,
+                    &None,
+                    None,
+                )
+                .await
+                .expect_err("the settlement cannot be recorded, so the link is held");
+                assert!(err.contains("could not be recorded"), "{err}");
+                assert_eq!(repo.remote_has_branch("task-landed-unsettled").as_deref(), Some(sha.as_str()));
+                let pending = publication_of(&state, task_id).await.expect("the record is kept");
+                assert_eq!(pending.state, PublicationState::Pending {});
+
+                let blocker = state.storage.paths().config_dir().join("tasks");
+                std::fs::remove_file(&blocker).expect("remove the persistence blocker");
+                publish_approved_to_existing_pr(
+                    &state,
+                    task_id,
+                    &working_dir,
+                    "task-landed-unsettled",
+                    &sha,
+                    PR_URL,
+                    &None,
+                    None,
+                )
+                .await
+                .expect("the next request settles the record from the remote");
+                let settled = publication_of(&state, task_id).await.expect("the record is kept");
+                assert_eq!(settled.state, PublicationState::Published {});
+                assert_eq!(settled.commit, sha);
+            }
+
+            /// An interrupted push: its `Pending` record survived, and the commit
+            /// is on the remote. The next request settles the record from the
+            /// remote without pushing again.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_interrupted_approved_push_is_settled_from_the_remote_on_the_next_request() {
+                use crate::domain::publication::PublicationState;
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                point_origin_at_github(&repo);
+                let sha = create_branch(&repo, "task-interrupted");
+                let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-interrupted"),
+                    TaskStatus::HumanReview,
+                )
+                .await;
+                approve_in_memory(&state, task_id, &sha).await;
+                // The first request wrote its record, and the push landed before it could settle.
+                publication::begin_approved_push(&state, task_id, "task-interrupted", &sha, PR_URL, None)
+                    .await
+                    .expect("the pending record is written");
+                git(&repo.checkout, &["push", "-q", "origin", "task-interrupted"]);
+
+                publish_approved_to_existing_pr(
+                    &state,
+                    task_id,
+                    repo.checkout.to_str().unwrap(),
+                    "task-interrupted",
+                    &sha,
+                    PR_URL,
+                    &None,
+                    None,
+                )
+                .await
+                .expect("the remote already holds the commit, so the record settles");
+                let settled = publication_of(&state, task_id).await.expect("the record is kept");
+                assert_eq!(settled.state, PublicationState::Published {});
+                assert_eq!(settled.commit, sha);
+            }
+
+            /// An unreadable remote before the push: nothing is recorded or pushed.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_approved_push_with_an_unreadable_remote_records_nothing_and_pushes_nothing() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                point_origin_at_github(&repo);
+                let sha = create_branch(&repo, "task-unreadable");
+                let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+                git(
+                    &repo.checkout,
+                    &["remote", "set-url", "--push", "origin", "/nonexistent/slashit-remote.git"],
+                );
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    repo.checkout.to_str().unwrap(),
+                    Some("task-unreadable"),
+                    TaskStatus::HumanReview,
+                )
+                .await;
+                approve_in_memory(&state, task_id, &sha).await;
+
+                publish_approved_to_existing_pr(
+                    &state,
+                    task_id,
+                    repo.checkout.to_str().unwrap(),
+                    "task-unreadable",
+                    &sha,
+                    PR_URL,
+                    &None,
+                    None,
+                )
+                .await
+                .expect_err("an unreadable remote must refuse the push");
+                assert!(publication_of(&state, task_id).await.is_none(), "no record was written");
+                assert_eq!(repo.remote_has_branch("task-unreadable"), None);
+            }
+
+            /// A remote branch with commits this Task does not have: the push is
+            /// refused by Git, the record settles as `Refused`, and the remote
+            /// keeps its commit.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_approved_push_refused_by_a_diverged_remote_settles_its_record_as_refused() {
+                use crate::domain::publication::PublicationState;
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                point_origin_at_github(&repo);
+                let checkout = repo.checkout.to_str().unwrap().to_string();
+                git(&repo.checkout, &["checkout", "-q", "-b", "task-diverged", "main"]);
+                std::fs::write(repo.checkout.join("local-change.txt"), "local\n").unwrap();
+                git(&repo.checkout, &["add", "-A"]);
+                git(&repo.checkout, &["commit", "-q", "-m", "local change"]);
+                let sha = git(&repo.checkout, &["rev-parse", "HEAD"]);
+                git(&repo.checkout, &["checkout", "-q", "main"]);
+                let remote_side = git(
+                    &repo.checkout,
+                    &["commit-tree", "main^{tree}", "-p", "main", "-m", "remote side"],
+                );
+                git(&repo.checkout, &["push", "-q", "origin", &format!("{remote_side}:refs/heads/task-diverged")]);
+                let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    &checkout,
+                    Some("task-diverged"),
+                    TaskStatus::HumanReview,
+                )
+                .await;
+                approve_in_memory(&state, task_id, &sha).await;
+
+                let err = publish_approved_to_existing_pr(
+                    &state,
+                    task_id,
+                    &checkout,
+                    "task-diverged",
+                    &sha,
+                    PR_URL,
+                    &None,
+                    None,
+                )
+                .await
+                .expect_err("a diverged remote must refuse the push");
+                assert!(err.contains("commits this task does not have"), "{err}");
+                assert_eq!(
+                    repo.remote_has_branch("task-diverged").as_deref(),
+                    Some(remote_side.as_str()),
+                    "the remote branch is left as it was"
+                );
+                let record = publication_of(&state, task_id).await.expect("the refusal is recorded");
+                assert!(matches!(record.state, PublicationState::Refused { .. }), "{:?}", record.state);
+                assert_eq!(record.commit, sha);
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -35319,12 +35734,12 @@ esac"#
                 assert_delivered(&state, task_id).await;
             }
 
-            /// GitHub refused to open the pull request, and says the branch has
-            /// none: a confirmed failure, with its reason, and the record of
-            /// the request is gone.
+            /// GitHub's answer reads as a refusal, and the branch's listing shows no
+            /// pull request. The text and the empty listing do not prove that nothing
+            /// was opened, so the request stays unconfirmed until a person confirms it.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_refused_creation_that_github_confirms_is_a_failure_and_leaves_no_record() {
-                let (_repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+            async fn a_refusal_with_an_empty_listing_stays_unconfirmed() {
+                let (_repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
                 gh.set("create_mode", "refused");
 
                 let error = create(&state, task_id, None)
@@ -35332,8 +35747,9 @@ esac"#
                     .expect_err("GitHub refused");
 
                 assert!(error.contains("No commits between"), "{error}");
+                assert!(error.contains("cannot tell whether a pull request"), "{error}");
                 assert_eq!(gh.creates(), 1, "{}", gh.fake.invocations());
-                assert_nothing_recorded(&state, task_id).await;
+                assert_unconfirmed(&state, task_id, &sha).await;
             }
 
             /// The answer to `gh pr create` was lost and GitHub cannot be asked
@@ -36173,12 +36589,11 @@ esac"#
                 assert_eq!(gh.creates(), 1, "{}", gh.fake.invocations());
             }
 
-            /// A request GitHub rejected with a client error opened nothing, and
-            /// that is known without asking the listing. It leaves no record and
-            /// does not stop a new attempt.
+            /// A client-error answer is a refusal's text, not proof that nothing was
+            /// opened. The record stays, and a second attempt opens nothing while it does.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_request_github_rejected_does_not_block_a_new_attempt() {
-                let (_repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+            async fn a_refusal_keeps_its_record_and_a_second_attempt_opens_nothing() {
+                let (_repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
                 gh.set("create_mode", "refused_http");
                 gh.set("list_hides_created", "");
 
@@ -36186,13 +36601,12 @@ esac"#
                     .await
                     .expect_err("GitHub rejected the request");
                 assert!(error.contains("Validation Failed"), "{error}");
-                assert_nothing_recorded(&state, task_id).await;
+                assert_unconfirmed(&state, task_id, &sha).await;
 
                 gh.set("create_mode", "ok");
                 gh.unset("list_hides_created");
-                assert_eq!(create(&state, task_id, None).await.as_deref(), Ok(PR_URL));
-                assert_eq!(gh.creates(), 2, "{}", gh.fake.invocations());
-                assert_delivered(&state, task_id).await;
+                assert!(create(&state, task_id, None).await.is_err(), "the unconfirmed request is not repeated");
+                assert_eq!(gh.creates(), 1, "{}", gh.fake.invocations());
             }
 
             /// A request whose pull request later showed a moved branch is found
