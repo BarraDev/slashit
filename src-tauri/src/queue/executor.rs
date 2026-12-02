@@ -11019,6 +11019,33 @@ mod tests {
         assert_eq!(recorded_merge_commits(&after), vec![Some(merged.to_string())]);
     }
 
+    /// A Task marked Done without a verified delivery is not told that its
+    /// merge failed to finish it: it is already Done, and the merge is held
+    /// only as evidence that no approved delivery was verified.
+    #[tokio::test]
+    async fn a_merge_of_a_task_already_done_is_not_reported_as_unfinished() {
+        let (executor, _temps) = test_executor();
+        let (id, _) = task_with_open_pr(&executor, None).await;
+        executor.tasks.write().await.get_mut(&id).unwrap().status = TaskStatus::Done;
+
+        executor
+            .complete_test_merge(
+                id,
+                &crate::pr_status::PrKey::new("owner/repo", 7),
+                "MERGED",
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
+            )
+            .await;
+
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(after.status, TaskStatus::Done);
+        let message = after.error_message.unwrap_or_default();
+        assert!(!message.contains("was not finished"), "{message}");
+        assert!(message.contains("already Done"), "{message}");
+        assert!(message.contains("no approval"), "{message}");
+    }
+
     const MERGED_AT: &str = "1111111111111111111111111111111111111111";
     const OTHER_TIP: &str = "3333333333333333333333333333333333333333";
 
