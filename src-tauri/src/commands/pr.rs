@@ -9986,12 +9986,37 @@ pub async fn refresh_task_pr_state(
     // is ended or anything is written. Unavailable writes nothing; Held
     // records only the merge and the reason, and never ends an owner or runs
     // the terminalization below.
+    // A merge already recorded on the reference is final, as in the poll
+    // (`apply_polled_pr_state`): an answer without a full head cannot finish
+    // or refuse it, and only its missing merge commit is written.
+    let recorded_commit = state.task.tasks.read().await.get(&task_uuid).and_then(|t| {
+        t.external_refs.iter().find_map(|r| match r {
+            ExternalRef::GithubPr { url, state: s, merge_commit, .. }
+                if same_pull_request(url, &pr_url)
+                    && s.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED")) =>
+            {
+                Some(merge_commit.as_deref().is_some_and(crate::worktree::restack::is_full_object_id))
+            }
+            _ => None,
+        })
+    });
+    let answered_commit = status
+        .merge_commit
+        .as_deref()
+        .is_some_and(crate::worktree::restack::is_full_object_id);
+    let mut backfill_only = false;
     let held_message = if remote_state == "MERGED" {
         let verdict = state.task.tasks.read().await.get(&task_uuid).map(|task| {
             merged_delivery(task, status.head_oid.as_deref(), status.merge_commit.as_deref())
         });
         match verdict {
             None | Some(MergedDelivery::Delivered) => None,
+            Some(MergedDelivery::Unavailable { .. })
+                if recorded_commit.is_some() && (answered_commit || recorded_commit == Some(true)) =>
+            {
+                backfill_only = true;
+                None
+            }
             Some(MergedDelivery::Unavailable { reason }) => return Err(reason),
             Some(MergedDelivery::Held { message }) => Some(message),
         }
@@ -10043,7 +10068,7 @@ pub async fn refresh_task_pr_state(
                     true,
                 ) == PrObservationEffect::RecordsStateOnly
             });
-    if !pinned && !held && !holding {
+    if !pinned && !held && !holding && !backfill_only {
         let running = state
             .executor
             .get()
@@ -10148,8 +10173,9 @@ pub async fn refresh_task_pr_state(
     };
 
     // Held: the merge and the reason are recorded, and the task stays where it
-    // is, with its owner, checkout and approval history untouched.
-    if holding {
+    // is, with its owner, checkout and approval history untouched. A backfill
+    // of an already recorded merge writes only its commit and finishes nothing.
+    if holding || backfill_only {
         return Ok(Some(updated));
     }
 
@@ -24857,6 +24883,42 @@ mod tests {
                 let task = tasks.get(&task_id).unwrap();
                 assert_eq!(task.status, TaskStatus::PrCreated);
                 assert_eq!(recorded_merge(task), (None, None));
+                assert_eq!(task.error_message, None);
+            }
+
+            /// A merge already recorded on the reference is final: a refresh whose
+            /// answer has no full head still writes its missing merge commit, as
+            /// the background poll does, and finishes nothing.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_refresh_without_a_full_head_backfills_a_recorded_merge_commit() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(None));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                {
+                    let mut tasks = state.task.tasks.write().await;
+                    let task = tasks.get_mut(&task_id).unwrap();
+                    for r in task.external_refs.iter_mut() {
+                        if let ExternalRef::GithubPr { state: s, .. } = r {
+                            *s = Some("MERGED".to_string());
+                        }
+                    }
+                }
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                    .await
+                    .expect("the recorded merge's commit is backfilled");
+
+                let state = app.state::<crate::AppState>();
+                let tasks = state.task.tasks.read().await;
+                let task = tasks.get(&task_id).unwrap();
+                assert_eq!(task.status, TaskStatus::PrCreated);
+                assert_eq!(recorded_merge(task), (Some("MERGED".to_string()), Some(MERGE_COMMIT.to_string())));
                 assert_eq!(task.error_message, None);
             }
 
