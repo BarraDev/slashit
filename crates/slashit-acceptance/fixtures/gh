@@ -106,7 +106,7 @@ case "$1 $2" in
             exit 1
         fi
         if [ -f "$dir/fail-create" ]; then
-            echo "fake gh: HTTP 422: Validation Failed: creating the pull request was scripted to fail" >&2
+            echo "fake gh: HTTP 422: Validation Failed (https://api.github.com/repos/testorg/testrepo/pulls): creating the pull request was scripted to fail" >&2
             exit 1
         fi
         if [ -z "$head" ]; then
