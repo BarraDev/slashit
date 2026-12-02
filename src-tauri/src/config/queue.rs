@@ -17,6 +17,8 @@ pub struct QueueConfig {
     pub parallel_task_limit: u32,
     pub auto_promote: bool,
     pub fifo_ordering: bool,
+    /// Off unless a person turns it on: a file that lacks the key reads as off,
+    /// and only an explicit `true` runs the CodeRabbit CLI.
     pub use_coderabbit: bool,
 }
 
@@ -26,7 +28,7 @@ impl Default for QueueConfig {
             parallel_task_limit: 3,
             auto_promote: true,
             fifo_ordering: true,
-            use_coderabbit: true,
+            use_coderabbit: false,
         }
     }
 }
@@ -54,5 +56,22 @@ impl QueueConfig {
             .parallel_task_limit
             .clamp(MIN_PARALLEL_TASK_LIMIT, MAX_PARALLEL_TASK_LIMIT);
         (self, warning)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QueueConfig;
+
+    /// CodeRabbit runs only when a person has said so: a new configuration and
+    /// a file written without the key both read as off, while an explicit
+    /// preference is kept as written.
+    #[test]
+    fn coderabbit_is_read_as_written_and_off_when_absent() {
+        let read = |file: &str| toml::from_str::<QueueConfig>(file).unwrap().use_coderabbit;
+        assert!(!QueueConfig::default().use_coderabbit);
+        assert!(!read("parallel_task_limit = 2\n"));
+        assert!(read("use_coderabbit = true\n"));
+        assert!(!read("use_coderabbit = false\n"));
     }
 }
