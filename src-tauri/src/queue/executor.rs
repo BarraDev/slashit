@@ -6638,14 +6638,20 @@ impl TaskExecutor {
                 // write, on the snapshot it would record: nothing is consumed and
                 // no run number is spent, so the next attempt is the same run.
                 // Its approval ends with the failure, as a stale approval's does.
-                if t.provider == CodingProvider::OpenCode {
-                    let model = t.configured_model();
-                    if let Some(message) = opencode_refusal(model) {
-                        t.fail_refused_launch(&message);
-                        *refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
-                        refused_launch.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return;
+                // Each provider decides whether its run can launch as asked. The
+                // match is exhaustive, so a new provider must decide here too.
+                let launch_refusal = match t.provider {
+                    CodingProvider::OpenCode => {
+                        let model = t.configured_model();
+                        opencode_refusal(model)
                     }
+                    CodingProvider::Claude => None,
+                };
+                if let Some(message) = launch_refusal {
+                    t.fail_refused_launch(&message);
+                    *refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(message);
+                    refused_launch.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
                 }
                 // Only a binding that matches this run authorizes its request.
                 // An unbound Task runs as an ordinary Task.
