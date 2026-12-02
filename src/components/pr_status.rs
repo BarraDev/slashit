@@ -495,7 +495,7 @@ pub fn card_tooltip(
 /// The pull request badge on a card.
 #[component]
 pub fn PrBadge(url: String, number: u32, repo: String, state: Option<String>) -> impl IntoView {
-    let key = PrKey { repo, number };
+    let key = PrKey::new(repo, number);
     let board = PrStatusBoard::get();
     let shown = Memo::new(move |_| board.and_then(|b| b.shown(&key)));
     let recorded = StoredValue::new(state);

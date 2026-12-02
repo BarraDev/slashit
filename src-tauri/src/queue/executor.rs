@@ -2252,11 +2252,13 @@ const START_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::fro
 async fn end_interrupted_start(
     start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, StartFailure>>>,
     runner: &mut Option<CodingRunner>,
+    failure: &mut Option<StartFailure>,
+    lease_path: &std::path::Path,
 ) -> Result<(), String> {
-    if runner.is_none() {
+    if runner.is_none() && failure.is_none() {
         match tokio::time::timeout(START_END_TIMEOUT, start).await {
-            // Nothing was started, or the start failed and released what it had.
-            Ok(Err(_)) => return Ok(()),
+            // Kept, not polled again: a resolved future cannot be awaited twice.
+            Ok(Err(error)) => *failure = Some(error),
             Ok(Ok(started)) => *runner = Some(started),
             Err(_) => {
                 return Err(format!(
@@ -2265,6 +2267,19 @@ async fn end_interrupted_start(
                 ));
             }
         }
+    }
+    if let Some(error) = failure.as_ref() {
+        // A refusal left no process. Any other failure may have spawned one, and its
+        // group is ended without being awaited, so the end is confirmed only by the
+        // lease record: the recorded group is gone and no provider holds the lease.
+        // shortcut: without leases (Windows) a failed start has no record to judge and
+        // keeps its earlier outcome, revisit with a job-object owner.
+        if error.refused_before_spawn || !crate::agents::provider_lease::PLATFORM_HAS_LEASES {
+            return Ok(());
+        }
+        return crate::agents::provider_lease::prove_absent(lease_path).map_err(|reason| {
+            format!("The provider start failed after it may have spawned, and its end is not confirmed: {reason}")
+        });
     }
     let Some(started) = runner.as_ref() else {
         return Ok(());
@@ -2308,6 +2323,11 @@ pub struct TaskExecutor {
     reviewing_handles: Arc<RwLock<HashMap<Uuid, ReviewOwner>>>,
     /// Tasks whose run is being ended right now; see [`StoppingMark`].
     ending_runs: Arc<std::sync::Mutex<HashMap<Uuid, Option<Uuid>>>>,
+    /// Tasks whose last attempt to end their owner did not confirm it: the
+    /// owner was signalled, then the stop timed out or was dropped. While a
+    /// task is here, nothing new starts for it, because the old owner may still
+    /// be running. A later end that succeeds removes it.
+    unconfirmed_stops: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     /// PR-helper Claude invocations (`commands::pr::run_claude_pr_helper`)
     /// currently claiming a task. See [`PrHelperOwner`]/[`PrHelperLease`] for
     /// why this is a blocking `std::sync::Mutex` rather than the `tokio::
@@ -2648,6 +2668,7 @@ impl TaskExecutor {
             announcements: Arc::new(tokio::sync::Mutex::new(())),
             reviewing_handles: Arc::new(RwLock::new(HashMap::new())),
             ending_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            unconfirmed_stops: Arc::default(),
             pr_helper_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unconfirmed_review_admissions: Arc::default(),
             project_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -4165,6 +4186,13 @@ impl TaskExecutor {
         if !self.pr_statuses.admit(observation).await {
             return Ok(());
         }
+        // A merge recorded by an earlier reading while this one waited for the
+        // lease is final, so this open or closed reading decides nothing.
+        if observation.state != crate::pr_status::PrState::Merged
+            && self.merge_on_record(task_id, &observation.key).await
+        {
+            return Ok(());
+        }
         // G2, decided on the Task before any owner is ended. Only a published
         // Human Review correction can move here: an open pull request at the
         // approved commit, with its publication recorded. Anything else
@@ -4351,6 +4379,11 @@ impl TaskExecutor {
             .get(&task_id)
             .is_some_and(|t| in_pr_lifecycle(t) && links_pull_request(t, key))
         {
+            return;
+        }
+        // A merge that an earlier reading recorded while this one waited for the
+        // lease is final: it is not finished again, whatever column the Task is in.
+        if self.merge_on_record(task_id, key).await {
             return;
         }
 
@@ -6284,6 +6317,17 @@ impl TaskExecutor {
                 }
             };
         }
+        // A Stop that did not confirm its owner ended is still in force: the old
+        // run may still be going, so nothing replaces it until a Stop confirms it.
+        if self.stop_unconfirmed(task_id) {
+            return match request {
+                StartRequest::Pending => Ok(false),
+                StartRequest::Direct | StartRequest::NewAttempt { .. } => Err(format!(
+                    "the last stop of task {task_id} did not confirm that its agent ended, so nothing new \
+                     starts for it. Stop the task again and wait for that stop to finish."
+                )),
+            };
+        }
 
         // The authorized decision, when this is a new attempt. Read under the
         // lease below, and used again for the Git checks before anything is written.
@@ -6731,6 +6775,9 @@ impl TaskExecutor {
             status: AgentStatus::Starting,
         });
 
+        // Judges a start that failed after a possible spawn: the spawned future cannot
+        // borrow `self`, so the record path is taken here.
+        let lease_path = self.provider_lease_path(task_id);
         let handle = tokio::spawn(async move {
             // Held for the whole life of this future, not just the
             // synchronous call that started it: capacity is returned when
@@ -6865,11 +6912,19 @@ impl TaskExecutor {
                     // dropping signals the group without reaping it. A stop that
                     // waits on this owner is refused, not answered as ended.
                     let mut interrupted_runner = None;
+                    let mut interrupted_failure = None;
                     let mut delay = START_END_TIMEOUT;
                     let mut attempts: u32 = 0;
                     let mut last_report: Option<std::time::Instant> = None;
                     loop {
-                        match end_interrupted_start(start.as_mut(), &mut interrupted_runner).await {
+                        match end_interrupted_start(
+                            start.as_mut(),
+                            &mut interrupted_runner,
+                            &mut interrupted_failure,
+                            &lease_path,
+                        )
+                        .await
+                        {
                             Ok(()) => break,
                             Err(message) => {
                                 attempts = attempts.saturating_add(1);
@@ -7338,6 +7393,31 @@ impl TaskExecutor {
         Self::settle_stopped_static(&self.tasks, &self.storage, task_id, from_status, tools).await
     }
 
+    /// Whether the last attempt to end `task_id`'s owner did not confirm it.
+    fn stop_unconfirmed(&self, task_id: Uuid) -> bool {
+        self.unconfirmed_stops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&task_id)
+    }
+
+    /// [`end_task_owners_signalled`](Self::end_task_owners_signalled), and the
+    /// unconfirmed mark it leaves: cleared only by an end that succeeded, so a
+    /// timed-out or dropped stop keeps the task without a replacement owner.
+    async fn end_task_owners_under_lease(
+        &self,
+        task_id: Uuid,
+    ) -> Result<Option<TaskStatus>, String> {
+        let ended = self.end_task_owners_signalled(task_id).await;
+        if ended.is_ok() {
+            self.unconfirmed_stops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&task_id);
+        }
+        ended
+    }
+
     /// End whatever execution or AI review/fix ownership currently exists for
     /// `task_id`, killing and reaping the underlying process before
     /// returning, and leave the task's persisted status untouched.
@@ -7360,7 +7440,7 @@ impl TaskExecutor {
     /// been put back exactly where it was found, and the caller must refuse
     /// whatever it was about to do rather than proceed as if ownership had
     /// ended.
-    async fn end_task_owners_under_lease(
+    async fn end_task_owners_signalled(
         &self,
         task_id: Uuid,
     ) -> Result<Option<TaskStatus>, String> {
@@ -7398,6 +7478,12 @@ impl TaskExecutor {
             // `InProgress`/`AiReview` entirely on its own.
             return Ok(None);
         }
+        // From the first signal on, the owner may still be running until a join
+        // succeeds, so the mark is set before anything is cancelled.
+        self.unconfirmed_stops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(task_id);
 
         if let Some((_, _, execution_id)) = &running {
             self.announce_stopping(task_id, *execution_id).await;
@@ -8277,6 +8363,11 @@ impl TaskExecutor {
         // live execution would leave two owners for one checkout. Checked under
         // the lease, which every registration holds until its insert.
         if self.is_task_running(task_id).await {
+            return;
+        }
+        // An unconfirmed Stop keeps its owner's replacement refused, even once the
+        // old owner has finished and no longer reads as running.
+        if self.stop_unconfirmed(task_id) {
             return;
         }
 
@@ -19945,6 +20036,40 @@ mod tests {
             Ok(Some(TaskStatus::AiReview))
         );
         assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+    }
+
+    /// A Stop whose owner did not end keeps the unconfirmed mark after the owner
+    /// finishes on its own. Only a later end that succeeds clears it. The
+    /// admission refusals that read the mark are not exercised here: reaching
+    /// them needs a checkout with a recorded commit.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_stop_keeps_its_mark_until_a_later_stop_confirms_the_end() {
+        let (executor, _temps) = test_executor();
+        let task = running_task(Uuid::new_v4());
+        let task_id = task.id;
+        executor.tasks.write().await.insert(task_id, task);
+        let owner = register_barrier_review(&executor, task_id).await;
+
+        let lease = executor.lifecycle.acquire(task_id).await.expect("the lease is free");
+        assert!(executor.end_task_owners_under_lease(task_id).await.is_err());
+        assert!(executor.stop_unconfirmed(task_id), "a timed-out stop is recorded");
+        drop(lease);
+        owner.release.send(()).expect("the review is still waiting for release");
+        for _ in 0..100 {
+            if !executor.is_task_running(task_id).await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!executor.is_task_running(task_id).await, "the old owner has finished");
+        assert!(executor.stop_unconfirmed(task_id), "the owner finishing does not confirm the stop");
+
+        let _lease = executor.lifecycle.acquire(task_id).await.expect("the lease is free");
+        assert_eq!(
+            executor.end_task_owners_under_lease(task_id).await,
+            Ok(Some(TaskStatus::AiReview))
+        );
+        assert!(!executor.stop_unconfirmed(task_id), "a confirmed stop clears the mark");
     }
 
     /// A cancelled stop can finish after the owner was joined but before it
@@ -32018,5 +32143,60 @@ VERDICT: APPROVED"
             !running,
             "dropping the review left its CLI (pid {pid}) running"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod interrupted_start_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// A start that has already resolved to `failure`, as a stopped start can.
+    async fn resolved(failure: StartFailure) -> Result<CodingRunner, StartFailure> {
+        Err(failure)
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_is_ended_without_reading_the_lease() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut start = Box::pin(resolved(StartFailure::refused("refused".into())));
+        let (mut runner, mut failure) = (None, None);
+        end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &temp.path().join("absent.lock"))
+            .await
+            .expect("a refusal spawned nothing, so nothing needs to be shown");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_with_no_group_recorded_is_ended() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let lease = temp.path().join("lease.lock");
+        std::fs::write(&lease, b"").unwrap();
+        let mut start = Box::pin(resolved(StartFailure::failed("spawn".into())));
+        let (mut runner, mut failure) = (None, None);
+        end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &lease)
+            .await
+            .expect("an empty record shows that no provider was spawned");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_whose_group_is_alive_is_not_confirmed_until_the_group_ends() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let lease = temp.path().join("lease.lock");
+        let mut child = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        std::fs::write(&lease, format!("{}\n", child.id())).unwrap();
+        let mut start = Box::pin(resolved(StartFailure::failed("spawn".into())));
+        let (mut runner, mut failure) = (None, None);
+
+        let error = end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &lease)
+            .await
+            .expect_err("a live recorded group is not an ended provider");
+        assert!(error.contains("not confirmed"), "{error}");
+        assert!(failure.is_some(), "the resolved failure is kept, not polled again");
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &lease)
+            .await
+            .expect("the reaped group is confirmed ended on the next attempt");
     }
 }
