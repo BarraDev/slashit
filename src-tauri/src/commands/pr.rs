@@ -7744,8 +7744,7 @@ fn gh_create_run_error(error: crate::acp::v1::process::BoundedError, deadline: s
 /// not one of these (a timeout, "We couldn't respond to your request in time",
 /// a resource limit, "Something went wrong") does not say that the request was
 /// not applied.
-const PR_CREATE_REFUSALS: [&str; 8] = [
-    "A pull request already exists",
+const PR_CREATE_REFUSALS: [&str; 7] = [
     "No commits between",
     "Head sha can't be blank",
     "Base sha can't be blank",
@@ -7776,6 +7775,13 @@ fn classify_pr_create_failure(error: &GhCreateError) -> PrCreateFailure {
         GhCreateError::NotSpawned(_) => return PrCreateFailure::NotSent,
         GhCreateError::Failed(error) => error.as_str(),
     };
+    // A duplicate refusal says a pull request for this head already exists. The
+    // listing may lag behind it, so it never retracts the record on its own:
+    // the record stays, and the retry adopts the pull request once it is listed.
+    // Checked before the status anchor, since the REST form matches that too.
+    if error.contains("already exists") {
+        return PrCreateFailure::Unknown;
+    }
     let mut client_error = false;
     for (at, _) in error.match_indices("HTTP ") {
         let digits: String = error[at + "HTTP ".len()..].chars().take(3).collect();
@@ -37066,7 +37072,8 @@ esac"#
                     ),
                     ("gh failed: GraphQL: Timeout on validation of query", Unknown),
                     ("gh failed: GraphQL: This query exceeded a resource limit", Unknown),
-                    ("gh failed: GraphQL: A pull request already exists for o:x. (createPullRequest)", Rejected),
+                    ("gh failed: GraphQL: A pull request already exists for o:x. (createPullRequest)", Unknown),
+                    ("gh failed: HTTP 422: Validation Failed (https://api.github.com/repos/o/r/pulls)\n{\"message\":\"Validation Failed\",\"errors\":[{\"message\":\"A pull request already exists for o:x.\"}]}", Unknown),
                     ("gh failed: GraphQL: Head sha can't be blank, Base sha can't be blank, No commits between main and x, Head ref must be a branch (createPullRequest)", Rejected),
                     ("gh failed: GraphQL: Base ref must be a branch (createPullRequest)", Rejected),
                     ("gh failed: GraphQL: Resource not accessible by integration (createPullRequest)", Rejected),
