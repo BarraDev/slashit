@@ -338,7 +338,8 @@ impl std::fmt::Display for TerminalizeRefusal {
             Self::HelperUnconfirmed(path) => write!(
                 f,
                 "a process that ran in the worktree at {path} is not confirmed ended, or is still \
-                 starting in it, so the Task Checkout was kept until its end is confirmed; retry then"
+                 starting in it, so the Task Checkout was kept until its end is confirmed; retry \
+                 then, and inspect the Task Checkout if it does not clear"
             ),
             Self::DeleteBlockedByIntegration => f.write_str(DELETE_BLOCKED_BY_INTEGRATION_REASON),
         }
