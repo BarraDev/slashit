@@ -5623,6 +5623,46 @@ impl TaskExecutor {
                 })
             }
 
+            // A helper, a launch or a provider group still holds the Task
+            // Checkout. The refusal is transient, so the merge is not latched
+            // and a later poll tries again. The reason is written to the card
+            // and logged when it first appears or changes. An unchanged reason
+            // is neither rewritten nor logged again on each poll.
+            Err(refusal @ crate::lifecycle::TerminalizeRefusal::HelperUnconfirmed(_)) => {
+                let reason = format!(
+                    "The pull request is merged, but the task was not finished: {refusal}"
+                );
+                let unchanged = self
+                    .tasks
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .and_then(|t| t.error_message.as_deref())
+                    == Some(reason.as_str());
+                if !unchanged {
+                    let text = reason.clone();
+                    let latch = move |staged: &mut HashMap<Uuid, Task>| {
+                        if let Some(t) = staged.get_mut(&task_id) {
+                            t.error_message = Some(text.clone());
+                        }
+                    };
+                    let message =
+                        match crate::lifecycle::record(&self.tasks, &self.storage, task_id, &latch)
+                            .await
+                        {
+                            Ok(()) => reason,
+                            Err(e) => format!(
+                                "{reason}. Recording that on the task failed as well, so this will be tried again: {e}"
+                            ),
+                        };
+                    self.events.agent_event(AgentEvent::Log {
+                        task_id: task_id.to_string(),
+                        level: LogLevel::Warn,
+                        message,
+                    })
+                }
+            }
+
             // Passing conditions, and a task that is gone. An agent owns the
             // task, or an interrupted cleanup is quarantined, or the lease was
             // taken between the two lines above. Nothing was asked, nothing was
@@ -5633,7 +5673,6 @@ impl TaskExecutor {
             // eligible again once the condition that is holding them clears.
             Err(crate::lifecycle::TerminalizeRefusal::ExecutionActive)
             | Err(crate::lifecycle::TerminalizeRefusal::WorkerRecoveryRequired)
-            | Err(crate::lifecycle::TerminalizeRefusal::HelperUnconfirmed(_))
             | Err(crate::lifecycle::TerminalizeRefusal::Quarantined(_))
             | Err(crate::lifecycle::TerminalizeRefusal::Busy(_))
             | Err(crate::lifecycle::TerminalizeRefusal::TaskNotFound) => {}
@@ -14939,6 +14978,66 @@ mod tests {
             polled_pull_requests(&tasks, &executor.pr_statuses).is_empty(),
             "latched: the poll is not asked about this pull request again"
         );
+    }
+
+    /// A merge that a helper's hold on the Task Checkout refuses is not latched:
+    /// the pull request stays open in the record so a later poll retries it. The
+    /// reason reaches the card and the activity log once, not on every poll.
+    #[tokio::test]
+    async fn a_merge_held_by_a_helper_is_retried_and_reported_once() {
+        let recording = Arc::new(crate::events::RecordingEventSink::new());
+        let (executor, _temps) = test_executor_with_events(recording.clone());
+        // A path that need not exist: the hold is keyed by the resolved path.
+        let path = "/nonexistent/slashit-task/held-checkout";
+        let (id, project_id) = task_with_open_pr(&executor, Some(path)).await;
+        approve_tip(&executor, id, APPROVED_HEAD).await;
+        let _helper = crate::acp::v1::process::reserve_resource(
+            &crate::worktree::checkout_resource_key(path),
+        )
+        .expect("a helper holds the checkout");
+
+        let key = crate::pr_status::PrKey::new("owner/repo", 7);
+        for _ in 0..2 {
+            executor
+                .complete_test_merge(id, &key, "MERGED", Some(APPROVED_HEAD), Some(MERGED_AT))
+                .await;
+        }
+
+        for (seen, task) in [
+            ("in memory", executor.tasks.read().await[&id].clone()),
+            ("on disk", on_disk_task(&executor, project_id, id)),
+        ] {
+            assert_eq!(
+                task.status,
+                TaskStatus::PrCreated,
+                "{seen}: the merge did not move the task"
+            );
+            assert_ne!(
+                recorded_pr_state(&task).as_deref(),
+                Some("MERGED"),
+                "{seen}: a transient refusal is not latched, so the merge is retried"
+            );
+            assert!(
+                task.error_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("not confirmed ended")),
+                "{seen}: the card says why: {:?}",
+                task.error_message
+            );
+        }
+        let logged = recording
+            .recorded()
+            .iter()
+            .filter(|(name, payload)| {
+                name == "agent-event"
+                    && payload.get("type").and_then(|v| v.as_str()) == Some("log")
+                    && payload
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m.contains("not confirmed ended"))
+            })
+            .count();
+        assert_eq!(logged, 1, "the same reason is logged once across polls");
     }
 
     #[tokio::test]
