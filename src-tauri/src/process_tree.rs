@@ -353,10 +353,10 @@ impl LeaderWait for UnixLeader {
 }
 
 /// Stand-in on platforms without a tree kernel. It can never confirm emptiness.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) struct SystemKernel;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Kernel for SystemKernel {
     fn leader_waiter(self: Arc<Self>, _pid: u32) -> Box<dyn LeaderWait> {
         Box::new(ExitedLeader)
@@ -372,10 +372,10 @@ impl Kernel for SystemKernel {
 }
 
 /// The waiter of the stand-in kernel, which never reports a live leader.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 struct ExitedLeader;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl LeaderWait for ExitedLeader {
     fn wait_slice(&mut self) -> WaitOutcome {
         WaitOutcome::Exited
@@ -1312,7 +1312,7 @@ mod windows_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod unix_tests {
     use super::{start, Group, TreeEnd};
     use std::time::Duration;

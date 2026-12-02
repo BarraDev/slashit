@@ -53,8 +53,20 @@
 //!   recorded its group can still be promoted. Its start is then refused, so
 //!   the guarantee holds, but it can briefly occupy a slot.
 
+#[cfg(unix)]
 mod record;
-pub use record::Attempt;
+
+/// The identity of one launch on a Task. `id` is the Task's run number, which
+/// increases with every run the Task's activity log records. `nonce` is not
+/// per-launch randomness: Worker launches use the Task's UUID, and launches with
+/// no Task run log use a random value. A record from an earlier launch never
+/// matches because its `id` differs, so the pair must not be read as a fresh
+/// random identity for every launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attempt {
+    pub id: u64,
+    pub nonce: u128,
+}
 #[cfg(all(test, unix))]
 pub(crate) mod crash_seam;
 // The harness reads the process tree through `/proc`, which only Linux has. The
@@ -75,8 +87,8 @@ pub struct ProviderLease {
 
 #[cfg(unix)]
 mod imp {
-    use super::record::{self, Attempt, Record};
-    use super::{ExactAttemptEvidence, ProviderLease, NO_LEASE_REASON};
+    use super::record::{self, Record};
+    use super::{Attempt, ExactAttemptEvidence, ProviderLease, NO_LEASE_REASON};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -759,7 +771,7 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    use super::{ExactAttemptEvidence, ProviderLease};
+    use super::ProviderLease;
     use std::io;
     use std::path::Path;
 
@@ -821,6 +833,7 @@ pub use imp::{acquire, exact_attempt_evidence, prove_absent, record_forbids_star
 pub enum ExactAttemptEvidence {
     /// The lease holds exactly this launch's intent and the lock is free, so no
     /// provider of this launch executed.
+    #[cfg(any(unix, test))]
     NeverExecuted,
     /// The lease does not prove that. The reason is for a person.
     Unproven(String),
@@ -839,7 +852,7 @@ pub fn recorded_group(path: &std::path::Path) -> Option<u32> {
 /// [`record_forbids_start`] read past the transient busy lock that a fork in
 /// another test thread can cause. Such a fork only refuses, so the answer
 /// settles once that fork execs. A lock that stays busy keeps forbidding.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn forbids_start_once_settled(path: &std::path::Path) -> bool {
     for _ in 0..500 {
         if !record_forbids_start(path) {
@@ -852,7 +865,7 @@ fn forbids_start_once_settled(path: &std::path::Path) -> bool {
 
 /// [`prove_absent`] read past the transient "still holds" from a fork in
 /// another test thread, which only refuses.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn prove_absent_once_settled(path: &std::path::Path) -> Result<(), String> {
     for _ in 0..500 {
         match prove_absent(path) {
@@ -1441,7 +1454,8 @@ exit 0
     /// and it still reads an empty record as absence.
     #[tokio::test]
     async fn a_v2_record_is_never_a_legacy_pid_so_an_older_build_protects_it() {
-        use super::record::{encode, Attempt, Record};
+        use super::record::{encode, Record};
+        use super::Attempt;
         let attempt = Attempt { id: 1, nonce: 2 };
         for record in [Record::Intent(attempt), Record::Group { attempt, pid: 4242 }] {
             // A build before v2 judges only a bare pid as absence. Any v2 text is
@@ -1667,7 +1681,8 @@ mod admission_on_every_platform {
 #[cfg(all(test, unix))]
 mod child_record_tests {
     use super::imp::record_own_group_in_child;
-    use super::record::{self, Attempt, Record};
+    use super::record::{self, Record};
+    use super::Attempt;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::path::Path;

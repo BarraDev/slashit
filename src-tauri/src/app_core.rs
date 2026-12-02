@@ -864,6 +864,7 @@ fn started_recovery_reason(
     unproven: &str,
 ) -> String {
     match evidence {
+        #[cfg(any(unix, test))]
         crate::agents::provider_lease::ExactAttemptEvidence::NeverExecuted => {
             "The Worker start was recorded, and its provider lease shows that no provider of that run executed. The Task Checkout was preserved. Nothing was relaunched: a new attempt needs your decision.".to_string()
         }
@@ -1820,6 +1821,7 @@ mod tests {
     /// The startup read names exactly the launch the executor recorded. The lease
     /// is written by the real launch steps, then read back through the Task's own
     /// identity. A different run, or no recorded run, is never the evidence.
+    #[cfg(unix)]
     #[test]
     fn the_startup_lease_read_names_exactly_the_recorded_launch() {
         use crate::agents::provider_lease::{acquire, Attempt, ExactAttemptEvidence};

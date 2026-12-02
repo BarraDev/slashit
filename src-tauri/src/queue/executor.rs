@@ -11610,6 +11610,7 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
 /// the run while its provider is starting. Keyed by Task, so parallel tests do
 /// not see each other's holds.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct StartHold {
     pub(crate) reached: Arc<tokio::sync::Notify>,
     pub(crate) release: Arc<tokio::sync::Notify>,
@@ -11622,12 +11623,12 @@ pub(crate) struct StartHold {
 static START_HOLDS: std::sync::Mutex<Vec<(Uuid, StartHold)>> = std::sync::Mutex::new(Vec::new());
 
 /// Arm a hold for the next provider start of `task_id`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn hold_provider_start(task_id: Uuid) -> StartHold {
     hold_provider_start_with(task_id, false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn hold_provider_start_with(task_id: Uuid, ignores_stop: bool) -> StartHold {
     let hold = StartHold {
         reached: Arc::new(tokio::sync::Notify::new()),
@@ -15292,11 +15293,14 @@ mod tests {
         id
     }
 
+    #[cfg(unix)]
     const CHECKOUT_SENTINEL_FILE: &str = "sentinel.txt";
+    #[cfg(unix)]
     const CHECKOUT_SENTINEL_TEXT: &str = "checkout sentinel: a refused transition must not touch it";
 
     /// Point `task_id` at a real temporary Task Checkout holding a sentinel
     /// file. The directory is returned so it lives as long as the test does.
+    #[cfg(unix)]
     async fn attach_sentinel_checkout(executor: &TaskExecutor, task_id: Uuid) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("checkout dir");
         std::fs::write(dir.path().join(CHECKOUT_SENTINEL_FILE), CHECKOUT_SENTINEL_TEXT)
@@ -15307,6 +15311,7 @@ mod tests {
     }
 
     /// The sentinel in `checkout` is still the text written at setup.
+    #[cfg(unix)]
     fn assert_sentinel_kept(checkout: &tempfile::TempDir, why: &str) {
         assert_eq!(
             std::fs::read_to_string(checkout.path().join(CHECKOUT_SENTINEL_FILE)).ok().as_deref(),
@@ -31156,13 +31161,18 @@ VERDICT: APPROVED"
     /// while the start is in progress ends it, and the run is recorded and
     /// announced in one order.
     mod provider_start {
+        #[cfg(unix)]
         use super::*;
+        #[cfg(unix)]
         use crate::events::RecordingEventSink;
 
+        #[cfg(unix)]
         const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+        #[cfg(unix)]
         const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
         /// A repository with one commit and a Task waiting to start in it.
+        #[cfg(unix)]
         async fn startable_task(
             executor: &Arc<TaskExecutor>,
             temps: &[tempfile::TempDir],
@@ -31197,6 +31207,7 @@ VERDICT: APPROVED"
         }
 
         /// The run states announced for `task_id`, in the order they were sent.
+        #[cfg(unix)]
         fn announced_states(recording: &RecordingEventSink, task_id: Uuid) -> Vec<serde_json::Value> {
             recording
                 .recorded()
@@ -31419,6 +31430,7 @@ VERDICT: APPROVED"
 
         /// Number of Git worktrees the repository lists. A refused start must not
         /// add one, so this is the Checkout boundary the admission tests read.
+        #[cfg(unix)]
         fn worktree_count(repo: &std::path::Path) -> usize {
             let output = std::process::Command::new("git")
                 .arg("-C")
@@ -31543,6 +31555,7 @@ VERDICT: APPROVED"
 
         /// Waits until the run announces a log line that names `attempt`. The
         /// test observes the failure itself, so it never sleeps for it.
+        #[cfg(unix)]
         async fn wait_for_announced_attempt(recording: &RecordingEventSink, task_id: Uuid, attempt: u32) {
             let needle = format!("attempt {attempt}.");
             tokio::time::timeout(LONG_WAIT, async {
