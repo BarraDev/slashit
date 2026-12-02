@@ -7488,12 +7488,11 @@ async fn confirm_created_pr(
 ///   removed without asking GitHub;
 /// - one is found: the request did open it (or another did), and it is
 ///   confirmed as [`confirm_created_pr`] confirms a fresh one;
-/// - the listing was read, shows none, and GitHub had refused the request: the
-///   failure is a real one, and the record is removed;
-/// - none is found and the failure does not say that GitHub refused it: the
-///   outcome is unknown, because the listing may not show a pull request that
-///   was just opened. The record stays, on disk, and a retry opens nothing
-///   until the pull request is found;
+/// - none is found, whatever the failure said: the outcome is unknown, because
+///   the listing may not show a pull request that was just opened, and a
+///   refusal's wording is not proof that nothing was opened. The record stays,
+///   on disk, and a retry opens nothing until the pull request is found or a
+///   person confirms that none was opened;
 /// - GitHub cannot be asked: the outcome is unknown too, and the record stays,
 ///   even for a refusal, since a pull request may exist that the refusal did
 ///   not prevent.
@@ -7515,10 +7514,9 @@ async fn reconcile_failed_pr_create(
     }
     match find_existing_pr_for_branch(working_dir, &attempt.branch).await {
         Ok(Some(url)) => confirm_created_pr(working_dir, attempt, url).await,
-        Ok(None) if failure == PrCreateFailure::Rejected => {
-            let refused = friendly_pr_error(error);
-            Err(retract_pr_create_attempt(state, task_uuid, attempt, refused).await)
-        }
+        // An empty listing does not retract the record, even for a refusal: the
+        // refusal's wording is not proof that GitHub opened nothing, so the outcome
+        // stays unconfirmed until a person confirms it.
         Ok(None) => Err(format!(
             "SlashIt cannot tell whether a pull request for {} was opened: asking GitHub to open \
              it failed ({}), and GitHub's list shows none, which does not prove that none was \
@@ -7543,7 +7541,8 @@ async fn reconcile_failed_pr_create(
 enum PrCreateFailure {
     /// `gh` could not be started, so no request was sent.
     NotSent,
-    /// GitHub answered the request with a client error: it was refused.
+    /// GitHub's answer reads as a refusal. The text alone does not prove that no
+    /// pull request was opened, so this never retracts a record by itself.
     Rejected,
     /// Anything else: the request may have been applied.
     Unknown,
@@ -35343,12 +35342,12 @@ esac"#
                 assert_delivered(&state, task_id).await;
             }
 
-            /// GitHub refused to open the pull request, and says the branch has
-            /// none: a confirmed failure, with its reason, and the record of
-            /// the request is gone.
+            /// GitHub's answer reads as a refusal, and the branch's listing shows no
+            /// pull request. The text and the empty listing do not prove that nothing
+            /// was opened, so the request stays unconfirmed until a person confirms it.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_refused_creation_that_github_confirms_is_a_failure_and_leaves_no_record() {
-                let (_repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+            async fn a_refusal_with_an_empty_listing_stays_unconfirmed() {
+                let (_repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
                 gh.set("create_mode", "refused");
 
                 let error = create(&state, task_id, None)
@@ -35356,8 +35355,9 @@ esac"#
                     .expect_err("GitHub refused");
 
                 assert!(error.contains("No commits between"), "{error}");
+                assert!(error.contains("cannot tell whether a pull request"), "{error}");
                 assert_eq!(gh.creates(), 1, "{}", gh.fake.invocations());
-                assert_nothing_recorded(&state, task_id).await;
+                assert_unconfirmed(&state, task_id, &sha).await;
             }
 
             /// The answer to `gh pr create` was lost and GitHub cannot be asked
@@ -36197,12 +36197,11 @@ esac"#
                 assert_eq!(gh.creates(), 1, "{}", gh.fake.invocations());
             }
 
-            /// A request GitHub rejected with a client error opened nothing, and
-            /// that is known without asking the listing. It leaves no record and
-            /// does not stop a new attempt.
+            /// A client-error answer is a refusal's text, not proof that nothing was
+            /// opened. The record stays, and a second attempt opens nothing while it does.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_request_github_rejected_does_not_block_a_new_attempt() {
-                let (_repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+            async fn a_refusal_keeps_its_record_and_a_second_attempt_opens_nothing() {
+                let (_repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
                 gh.set("create_mode", "refused_http");
                 gh.set("list_hides_created", "");
 
@@ -36210,13 +36209,12 @@ esac"#
                     .await
                     .expect_err("GitHub rejected the request");
                 assert!(error.contains("Validation Failed"), "{error}");
-                assert_nothing_recorded(&state, task_id).await;
+                assert_unconfirmed(&state, task_id, &sha).await;
 
                 gh.set("create_mode", "ok");
                 gh.unset("list_hides_created");
-                assert_eq!(create(&state, task_id, None).await.as_deref(), Ok(PR_URL));
-                assert_eq!(gh.creates(), 2, "{}", gh.fake.invocations());
-                assert_delivered(&state, task_id).await;
+                assert!(create(&state, task_id, None).await.is_err(), "the unconfirmed request is not repeated");
+                assert_eq!(gh.creates(), 1, "{}", gh.fake.invocations());
             }
 
             /// A request whose pull request later showed a moved branch is found
