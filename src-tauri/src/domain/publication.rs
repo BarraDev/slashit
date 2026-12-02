@@ -395,6 +395,42 @@ pub fn is_post_pr_correction(task: &Task, linked_before: bool) -> bool {
         )
 }
 
+/// Prefix of the `pr_error` a held post-PR correction records. A message with
+/// this prefix is owned by the delivery hold: it is replaced or cleared by it,
+/// and any other `pr_error` (a publication's own failure) is left alone.
+pub const DELIVERY_HOLD_PREFIX: &str = "The correction is not yet delivered: ";
+
+/// The `pr_error` a held correction records: the evidence it is missing, named
+/// by [`open_delivery`]. `None` when the Task is not a correction in Human
+/// Review, or when its delivery is verified. The caller establishes that the
+/// Task links `pr_url`.
+pub fn delivery_hold_error(task: &Task, pr_url: &str, state: &str, head: Option<&str>) -> Option<String> {
+    // A pending local integration pins the Task, and a pinned Task is never
+    // verified (see `open_delivery`'s caller), so it holds no delivery message.
+    if task.status != TaskStatus::HumanReview
+        || task.integration_unfinished_refusal().is_some()
+        || !is_post_pr_correction(task, true)
+    {
+        return None;
+    }
+    match open_delivery(task, pr_url, state, head) {
+        OpenDelivery::NotYetObserved(reason) => Some(format!("{DELIVERY_HOLD_PREFIX}{reason}.")),
+        OpenDelivery::Delivered => None,
+    }
+}
+
+/// Sets the hold's own `pr_error` to `desired`. Returns whether it changed. A
+/// `pr_error` that is not the hold's message is never replaced.
+pub fn sync_delivery_hold(task: &mut Task, desired: Option<String>) -> bool {
+    let current = task.human_review.pr_error.as_deref();
+    let owned = current.is_none_or(|e| e.starts_with(DELIVERY_HOLD_PREFIX));
+    if !owned || current == desired.as_deref() {
+        return false;
+    }
+    task.human_review.pr_error = desired;
+    true
+}
+
 /// Whether a Task's recorded `CLOSED` reference to `key` is still watched, so
 /// a reopening is observed. Only an active post-PR correction whose publication
 /// record names that same pull request qualifies; any other closed reference
@@ -873,6 +909,39 @@ mod tests {
                 "{why} must not be evidence"
             );
         }
+    }
+
+    #[test]
+    fn a_held_correction_names_its_missing_evidence_and_a_delivered_one_names_none() {
+        let held = approved_correction(TaskStatus::HumanReview, None);
+        let message = delivery_hold_error(&held, PR_URL, "OPEN", Some(APPROVED)).expect("no publication is held");
+        assert!(message.starts_with(DELIVERY_HOLD_PREFIX), "{message}");
+        assert!(message.contains("no publication record"), "{message}");
+
+        let delivered = approved_correction(TaskStatus::HumanReview, published());
+        assert_eq!(delivery_hold_error(&delivered, PR_URL, "OPEN", Some(APPROVED)), None);
+
+        let not_review = approved_correction(TaskStatus::PrCreated, None);
+        assert_eq!(delivery_hold_error(&not_review, PR_URL, "OPEN", Some(APPROVED)), None);
+    }
+
+    #[test]
+    fn the_hold_replaces_only_its_own_error_and_keeps_a_publication_failure() {
+        let mut task = approved_correction(TaskStatus::HumanReview, None);
+        task.human_review.pr_error = Some("GitHub refused the pull request.".to_string());
+        let desired = delivery_hold_error(&task, PR_URL, "OPEN", Some(APPROVED));
+        assert!(!sync_delivery_hold(&mut task, desired), "a publication failure is not replaced");
+        assert_eq!(task.human_review.pr_error.as_deref(), Some("GitHub refused the pull request."));
+
+        task.human_review.pr_error = None;
+        let desired = delivery_hold_error(&task, PR_URL, "OPEN", Some(APPROVED));
+        assert!(sync_delivery_hold(&mut task, desired), "the hold is written");
+        assert!(task.human_review.pr_error.as_deref().is_some_and(|e| e.starts_with(DELIVERY_HOLD_PREFIX)));
+
+        task.human_review.pr_error = delivery_hold_error(&task, PR_URL, "OPEN", Some(APPROVED));
+        task.pr_publication = approved_correction(TaskStatus::HumanReview, published()).pr_publication;
+        assert!(sync_delivery_hold(&mut task, None), "a verified delivery clears the hold");
+        assert_eq!(task.human_review.pr_error, None);
     }
 
     #[test]
