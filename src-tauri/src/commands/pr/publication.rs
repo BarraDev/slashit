@@ -262,6 +262,8 @@ async fn observe_pull_request(
     if let Some(fixed) = test_seam::fixed() {
         // The hook is synchronous, so its effects are in place before this returns.
         test_seam::run_hook();
+        // The hook may spawn the owner-ending future: yield so it runs before the push gate.
+        tokio::task::yield_now().await;
         test_seam::park().await;
         return Ok(fixed);
     }
