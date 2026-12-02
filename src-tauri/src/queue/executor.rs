@@ -5290,11 +5290,14 @@ impl TaskExecutor {
             }
             // A held correction names what is missing, so the board shows why it
             // stays in Human Review. Only the hold's own message is touched.
-            let desired = linked_pull_request_url(t, &key_owned).and_then(|url| {
-                crate::domain::publication::delivery_hold_error(t, &url, &state_owned, head_owned.as_deref())
-            });
-            if crate::domain::publication::sync_delivery_hold(t, desired) {
-                changed = true;
+            // Only an open answer can be held: a closed or merged one says so itself.
+            if state_owned == "OPEN" {
+                let desired = linked_pull_request_url(t, &key_owned).and_then(|url| {
+                    crate::domain::publication::delivery_hold_error(t, &url, &state_owned, head_owned.as_deref())
+                });
+                if crate::domain::publication::sync_delivery_hold(t, desired) {
+                    changed = true;
+                }
             }
             changed
         };

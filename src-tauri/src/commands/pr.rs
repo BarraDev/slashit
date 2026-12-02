@@ -10499,8 +10499,10 @@ pub async fn refresh_task_pr_state(
             }
             // A held correction names what is missing, in this same write. Only the
             // hold's own message is touched; the status and approval are not.
-            let desired = crate::domain::publication::delivery_hold_error(task, &spelling, &refreshed, head.as_deref());
-            crate::domain::publication::sync_delivery_hold(task, desired);
+            if refreshed == "OPEN" {
+                let desired = crate::domain::publication::delivery_hold_error(task, &spelling, &refreshed, head.as_deref());
+                crate::domain::publication::sync_delivery_hold(task, desired);
+            }
         }
     };
 
