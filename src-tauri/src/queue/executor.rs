@@ -2252,11 +2252,13 @@ const START_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::fro
 async fn end_interrupted_start(
     start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, StartFailure>>>,
     runner: &mut Option<CodingRunner>,
+    failure: &mut Option<StartFailure>,
+    lease_path: &std::path::Path,
 ) -> Result<(), String> {
-    if runner.is_none() {
+    if runner.is_none() && failure.is_none() {
         match tokio::time::timeout(START_END_TIMEOUT, start).await {
-            // Nothing was started, or the start failed and released what it had.
-            Ok(Err(_)) => return Ok(()),
+            // Kept, not polled again: a resolved future cannot be awaited twice.
+            Ok(Err(error)) => *failure = Some(error),
             Ok(Ok(started)) => *runner = Some(started),
             Err(_) => {
                 return Err(format!(
@@ -2265,6 +2267,19 @@ async fn end_interrupted_start(
                 ));
             }
         }
+    }
+    if let Some(error) = failure.as_ref() {
+        // A refusal left no process. Any other failure may have spawned one, and its
+        // group is ended without being awaited, so the end is confirmed only by the
+        // lease record: the recorded group is gone and no provider holds the lease.
+        // shortcut: without leases (Windows) a failed start has no record to judge and
+        // keeps its earlier outcome, revisit with a job-object owner.
+        if error.refused_before_spawn || !crate::agents::provider_lease::PLATFORM_HAS_LEASES {
+            return Ok(());
+        }
+        return crate::agents::provider_lease::prove_absent(lease_path).map_err(|reason| {
+            format!("The provider start failed after it may have spawned, and its end is not confirmed: {reason}")
+        });
     }
     let Some(started) = runner.as_ref() else {
         return Ok(());
@@ -6681,6 +6696,9 @@ impl TaskExecutor {
             status: AgentStatus::Starting,
         });
 
+        // Judges a start that failed after a possible spawn: the spawned future cannot
+        // borrow `self`, so the record path is taken here.
+        let lease_path = self.provider_lease_path(task_id);
         let handle = tokio::spawn(async move {
             // Held for the whole life of this future, not just the
             // synchronous call that started it: capacity is returned when
@@ -6815,11 +6833,19 @@ impl TaskExecutor {
                     // dropping signals the group without reaping it. A stop that
                     // waits on this owner is refused, not answered as ended.
                     let mut interrupted_runner = None;
+                    let mut interrupted_failure = None;
                     let mut delay = START_END_TIMEOUT;
                     let mut attempts: u32 = 0;
                     let mut last_report: Option<std::time::Instant> = None;
                     loop {
-                        match end_interrupted_start(start.as_mut(), &mut interrupted_runner).await {
+                        match end_interrupted_start(
+                            start.as_mut(),
+                            &mut interrupted_runner,
+                            &mut interrupted_failure,
+                            &lease_path,
+                        )
+                        .await
+                        {
                             Ok(()) => break,
                             Err(message) => {
                                 attempts = attempts.saturating_add(1);
@@ -31758,5 +31784,60 @@ VERDICT: APPROVED"
             !running,
             "dropping the review left its CLI (pid {pid}) running"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod interrupted_start_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// A start that has already resolved to `failure`, as a stopped start can.
+    async fn resolved(failure: StartFailure) -> Result<CodingRunner, StartFailure> {
+        Err(failure)
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_is_ended_without_reading_the_lease() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut start = Box::pin(resolved(StartFailure::refused("refused".into())));
+        let (mut runner, mut failure) = (None, None);
+        end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &temp.path().join("absent.lock"))
+            .await
+            .expect("a refusal spawned nothing, so nothing needs to be shown");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_with_no_group_recorded_is_ended() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let lease = temp.path().join("lease.lock");
+        std::fs::write(&lease, b"").unwrap();
+        let mut start = Box::pin(resolved(StartFailure::failed("spawn".into())));
+        let (mut runner, mut failure) = (None, None);
+        end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &lease)
+            .await
+            .expect("an empty record shows that no provider was spawned");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_whose_group_is_alive_is_not_confirmed_until_the_group_ends() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let lease = temp.path().join("lease.lock");
+        let mut child = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        std::fs::write(&lease, format!("{}\n", child.id())).unwrap();
+        let mut start = Box::pin(resolved(StartFailure::failed("spawn".into())));
+        let (mut runner, mut failure) = (None, None);
+
+        let error = end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &lease)
+            .await
+            .expect_err("a live recorded group is not an ended provider");
+        assert!(error.contains("not confirmed"), "{error}");
+        assert!(failure.is_some(), "the resolved failure is kept, not polled again");
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &lease)
+            .await
+            .expect("the reaped group is confirmed ended on the next attempt");
     }
 }
