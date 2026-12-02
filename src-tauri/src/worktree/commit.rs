@@ -708,6 +708,47 @@ mod tests {
         assert_eq!(git_ok(&repo, &["rev-parse", "main"]), git_ok(&checkout, &["rev-parse", "task"]));
     }
 
+    /// A commit dropped while its pre-commit hook is still running, then
+    /// retried. Dropping kills `git commit` but not the hook. The retry may be
+    /// refused (a lock), find nothing to commit, or commit once; it must never
+    /// add a second commit, and any commit it adds holds the checked content.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retry_after_an_interrupted_commit_adds_at_most_one_commit() {
+        let (_tmp, repo, checkout) = repo_with_task_checkout();
+        let dir = checkout.to_str().unwrap();
+        let started = repo.join("hook-started");
+        crate::test_helpers::write_executable(
+            &repo.join(".git/hooks/pre-commit"),
+            &format!("#!/bin/sh\ntouch '{}'\nsleep 20\n", started.display()),
+        );
+        std::fs::write(checkout.join("new.txt"), "new\n").unwrap();
+        let before = git_ok(&checkout, &["rev-parse", "task"]);
+
+        let interrupted = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            commit_checkout(dir, "task", "task: fix it"),
+        )
+        .await;
+        assert!(interrupted.is_err(), "the commit is still running when it is dropped");
+        assert!(started.exists(), "the drop happened inside the pre-commit hook");
+
+        let added = match commit_checkout(dir, "task", "task: fix it").await {
+            Err(error) => {
+                assert!(error.starts_with("git "), "a refusal is Git's own: {error}");
+                0
+            }
+            Ok(CheckoutCommit::NothingToCommit) => 0,
+            Ok(CheckoutCommit::Committed { commit }) => {
+                assert_eq!(git_ok(&checkout, &["show", "task:new.txt"]), "new");
+                assert_eq!(git_ok(&checkout, &["rev-parse", "task"]), commit);
+                1
+            }
+        };
+        let count = git_ok(&checkout, &["rev-list", "--count", &format!("{before}..task")]);
+        assert_eq!(count, added.to_string(), "the retry adds no commit beyond its own");
+    }
+
     /// A directory whose `.git` link is gone is not a checkout of its own;
     /// Git would find the repository around it and commit there.
     #[tokio::test]

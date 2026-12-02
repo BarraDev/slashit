@@ -11,7 +11,7 @@ use super::connection::{
     AcpError, AgentEvent, Connection, EventStream, ResolutionReason, SessionRef,
 };
 use super::frame::{self, FrameError, Message};
-use super::process::{self, read_line_bounded, Control, LineRead, SpawnSpec};
+use super::process::{self, read_line_bounded, LineRead, SpawnSpec};
 use super::types::{
     PermissionDecision, PermissionOutcome, SessionUpdate, StopReason, ToolCallStatus,
 };
@@ -637,16 +637,16 @@ async fn a_burst_of_kill_requests_starts_one_leader_wait() {
         request_timeout: LONG,
         permission_timeout: LONG,
     };
-    let owned = process::spawn(&spec, None, Box::new(())).expect("spawn");
+    let owned = process::spawn(&spec, None, Box::new(()), |_| {}).expect("spawn");
     for _ in 0..50 {
-        owned.control.send(Control::Kill).expect("the supervisor is running");
+        owned.authority.request_kill();
     }
-    let mut exit = owned.exit.clone();
+    let mut exit = owned.authority.exit_receiver();
     exit.wait_for(Option::is_some).await.expect("the supervisor reports");
     let report = exit.borrow().clone();
     let exit = report.expect("a report").expect("the child was reaped");
     assert_eq!(exit.status.signal(), Some(libc::SIGKILL), "{:?}", exit.status);
-    assert_eq!(exit.group, process::GroupEnd::Ended);
+    assert_eq!(exit.group, process::TreeEnd::Confirmed);
     assert_eq!(owned.leader_waits.load(Ordering::SeqCst), 1);
 }
 
@@ -727,16 +727,15 @@ impl Drop for ReleaseProbe {
     }
 }
 
-/// Whether the process recorded in `lease` has been reaped. An unreadable
-/// record, or one that holds no pid, is not evidence that the child ended.
+/// Whether the process group recorded in `lease` has been reaped. The child
+/// writes its group as a v2 record before it executes. An unreadable record, or
+/// one that names no group, is not evidence that the child ended.
 #[cfg(unix)]
 fn leader_reaped(lease: &Path) -> bool {
-    let Some(pid) = std::fs::read_to_string(lease)
-        .ok()
-        .and_then(|recorded| recorded.trim().parse::<i32>().ok())
-    else {
+    let Some(pid) = crate::agents::provider_lease::recorded_group(lease) else {
         return false;
     };
+    let pid = pid as i32;
     // Safety: signal 0 only tests whether the process exists.
     let probed = unsafe { libc::kill(pid, 0) };
     probed == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)

@@ -55,13 +55,27 @@ impl TauriEventSink {
     }
 }
 
+/// Writes one diagnostic line to stderr without panicking.
+///
+/// `eprintln!` panics when stderr cannot be written. Emit paths run inside
+/// unwinding drops, where that panic would abort the process.
+pub fn diagnostic_line(args: std::fmt::Arguments<'_>) {
+    write_diagnostic_line(&mut std::io::stderr().lock(), args);
+}
+
+/// The writer behind [`diagnostic_line`]. Separate so a failing writer can be
+/// tested without closing the process's stderr.
+fn write_diagnostic_line(out: &mut impl std::io::Write, args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(out, "{args}");
+}
+
 impl EventSink for TauriEventSink {
     fn emit_json(&self, event: &str, payload: serde_json::Value) {
         use tauri::Emitter;
         if let Err(e) = self.handle.emit(event, payload) {
             // A closed window is normal during shutdown; anything else is
             // worth seeing, and neither is worth failing the caller over.
-            eprintln!("[events] failed to emit `{event}`: {e}");
+            diagnostic_line(format_args!("[events] failed to emit `{event}`: {e}"));
         }
     }
 
@@ -189,6 +203,25 @@ pub fn null_sink() -> SharedEventSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stderr that cannot be written, as after the terminal closed.
+    struct BrokenStderr;
+
+    impl std::io::Write for BrokenStderr {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(32))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(32))
+        }
+    }
+
+    /// D5: a diagnostic emitted from an unwinding drop must not panic when
+    /// stderr is unwritable, because a second panic there aborts the process.
+    #[test]
+    fn a_diagnostic_line_on_unwritable_stderr_does_not_panic() {
+        write_diagnostic_line(&mut BrokenStderr, format_args!("[events] failed to emit"));
+    }
 
     #[test]
     fn the_null_sink_accepts_anything_and_reports_itself() {

@@ -428,11 +428,32 @@ pub async fn build_state_with_paths(
     let shared_branch_owner =
         worktree::tasks_sharing_a_recorded_branch(&loaded_tasks, &repo_for_project).await;
 
+    // Lease reads happen before the task write lock: they are file I/O, and only
+    // interrupted Started Workers need them.
+    let evidence_by_task: HashMap<uuid::Uuid, crate::agents::provider_lease::ExactAttemptEvidence> =
+        loaded_tasks
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task.worker_handoff.as_ref().map(|h| &h.stage),
+                    Some(domain::task::WorkerHandoffStage::Started {})
+                )
+            })
+            .map(|task| (task.id, exact_launch_evidence(&app_state.storage, task)))
+            .collect();
+
     let mut migrated_projects: HashSet<uuid::Uuid> = HashSet::new();
     {
         let mut tasks = app_state.task.tasks.write().await;
         for mut task in loaded_tasks {
-            if migrate_task(&mut task) {
+            let lease_evidence = |task: &Task| {
+                evidence_by_task.get(&task.id).cloned().unwrap_or_else(|| {
+                    crate::agents::provider_lease::ExactAttemptEvidence::Unproven(
+                        "no provider lease was read for this Task".to_string(),
+                    )
+                })
+            };
+            if migrate_task_with(&mut task, &lease_evidence) {
                 migrated_projects.insert(task.project_id);
             }
             tasks.insert(task.id, task);
@@ -811,10 +832,61 @@ pub(crate) async fn repository_paths_by_project(state: &AppState) -> HashMap<uui
         .collect()
 }
 
+/// Lease evidence for a Started Worker's exact launch. Startup asks it only for
+/// an interrupted Worker, and it never authorizes a new launch.
+type LeaseEvidence<'a> = &'a dyn Fn(&Task) -> crate::agents::provider_lease::ExactAttemptEvidence;
+
+/// The lease evidence for a Task's recorded Worker launch: the recorded run, and
+/// the Task's UUID as the nonce, the identity the executor binds at launch.
+fn exact_launch_evidence(
+    storage: &crate::config::Storage,
+    task: &Task,
+) -> crate::agents::provider_lease::ExactAttemptEvidence {
+    match task.worker_handoff.as_ref().and_then(|h| h.run) {
+        Some(run) => crate::agents::provider_lease::exact_attempt_evidence(
+            &crate::queue::executor::task_provider_lease_path(storage, task.id),
+            crate::agents::provider_lease::Attempt {
+                id: u64::from(run),
+                nonce: task.id.as_u128(),
+            },
+        ),
+        None => crate::agents::provider_lease::ExactAttemptEvidence::Unproven(
+            "the Worker's run is not recorded".to_string(),
+        ),
+    }
+}
+
+/// The recovery reason for a Started Worker. Exact evidence that no provider
+/// executed changes the reason only. The Task still waits for a person, so
+/// nothing is relaunched and nothing returns to the queue.
+fn started_recovery_reason(
+    evidence: crate::agents::provider_lease::ExactAttemptEvidence,
+    unproven: &str,
+) -> String {
+    match evidence {
+        #[cfg(any(unix, test))]
+        crate::agents::provider_lease::ExactAttemptEvidence::NeverExecuted => {
+            "The Worker start was recorded, and its provider lease shows that no provider of that run executed. The Task Checkout was preserved. Nothing was relaunched: a new attempt needs your decision.".to_string()
+        }
+        crate::agents::provider_lease::ExactAttemptEvidence::Unproven(_) => unproven.to_string(),
+    }
+}
+
+/// `migrate_task_with` for a caller with no lease to consult.
+#[cfg(test)]
+fn migrate_task(task: &mut Task) -> bool {
+    migrate_task_with(task, &|_| {
+        crate::agents::provider_lease::ExactAttemptEvidence::Unproven(
+            "no provider lease was consulted".to_string(),
+        )
+    })
+}
+
 /// Bring one task up to date with the current model.
 ///
 /// Returns whether anything changed, so only affected projects are rewritten.
-fn migrate_task(task: &mut Task) -> bool {
+/// `lease` supplies the exact-launch evidence for an interrupted Started Worker.
+fn migrate_task_with(task: &mut Task, lease: LeaseEvidence<'_>) -> bool {
     let mut changed = false;
 
     // A new-attempt decision is confirmed only by a durable write made in the
@@ -847,11 +919,11 @@ fn migrate_task(task: &mut Task) -> bool {
             Some(domain::task::WorkerHandoffStage::CommittedAwaitingReview { .. }) => {}
             Some(domain::task::WorkerHandoffStage::RecoveryRequired { .. }) => {}
             Some(domain::task::WorkerHandoffStage::Started {}) => {
-                mark_worker_recovery_required(
-                    task,
-                    run,
-                    "The Worker start was recorded, but its provider and Git outcome were not durably recorded. The Task Checkout was preserved; inspect it before any new attempt.",
+                let reason = started_recovery_reason(
+                    lease(task),
+                    "The Worker start was recorded, but SlashIt cannot confirm whether its provider process or Git commit survived, so a provider may still be running. The Task Checkout was preserved; inspect it before any new attempt.",
                 );
+                mark_worker_recovery_required(task, run, &reason);
                 changed = true;
             }
             Some(domain::task::WorkerHandoffStage::ResolvedToAiReview { .. }) => {}
@@ -859,7 +931,7 @@ fn migrate_task(task: &mut Task) -> bool {
                 mark_worker_recovery_required(
                     task,
                     run,
-                    "This older interrupted Worker has no exact per-run branch HEAD or commit evidence. Its changes cannot be attributed safely; inspect the preserved Task Checkout.",
+                    "This older interrupted Worker has no exact per-run branch HEAD or commit evidence, so a provider may still be running. Its changes cannot be attributed safely; inspect the preserved Task Checkout.",
                 );
                 changed = true;
             }
@@ -884,11 +956,11 @@ fn migrate_task(task: &mut Task) -> bool {
         )
     {
         let run = task.worker_handoff.as_ref().and_then(|handoff| handoff.run);
-        mark_worker_recovery_required(
-            task,
-            run,
+        let reason = started_recovery_reason(
+            lease(task),
             "The previous Worker ended before its provider and Git outcome were durably confirmed. Its Task Checkout was preserved for inspection.",
         );
+        mark_worker_recovery_required(task, run, &reason);
         changed = true;
     }
 
@@ -1658,7 +1730,7 @@ mod tests {
         // The missing per-run evidence is stated, not guessed from base_commit.
         assert_eq!(
             task.activity.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(),
-            [domain::task::ActivityKind::RecoveryRequired { run: None, reason: "This older interrupted Worker has no exact per-run branch HEAD or commit evidence. Its changes cannot be attributed safely; inspect the preserved Task Checkout.".into() }]
+            [domain::task::ActivityKind::RecoveryRequired { run: None, reason: "This older interrupted Worker has no exact per-run branch HEAD or commit evidence, so a provider may still be running. Its changes cannot be attributed safely; inspect the preserved Task Checkout.".into() }]
         );
         // A second pass finds nothing left to do and records nothing more.
         assert!(!migrate_task(&mut task));
@@ -1744,6 +1816,122 @@ mod tests {
             assert_eq!(handoff.review_mode, run_mode, "the run's own record decides");
             assert!(!handoff.review_mode_unproven, "an existing record is proven");
         }
+    }
+
+    /// The startup read names exactly the launch the executor recorded. The lease
+    /// is written by the real launch steps, then read back through the Task's own
+    /// identity. A different run, or no recorded run, is never the evidence.
+    #[cfg(unix)]
+    #[test]
+    fn the_startup_lease_read_names_exactly_the_recorded_launch() {
+        use crate::agents::provider_lease::{acquire, Attempt, ExactAttemptEvidence};
+        let tmp = TempDir::new().unwrap();
+        let storage = Storage::with_paths((*test_paths(&tmp)).clone());
+        let mut task = task_with(
+            domain::TaskStatus::InProgress,
+            domain::TaskPhase::Coding,
+            "default",
+        );
+        let set_run = |task: &mut Task, run: Option<u32>| {
+            task.worker_handoff = Some(domain::task::WorkerHandoff {
+                task_id: task.id,
+                project_id: task.project_id,
+                repository_id: None,
+                run,
+                branch: None,
+                start_head: None,
+                acceptance: None,
+                review_mode: domain::task::ReviewMode::Manual,
+                review_mode_unproven: false,
+                reviewer_model: None,
+                stage: domain::task::WorkerHandoffStage::Started {},
+            });
+        };
+        set_run(&mut task, Some(4));
+        let path = crate::queue::executor::task_provider_lease_path(&storage, task.id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            // The launch steps the executor runs for Worker run 4.
+            let mut lease = acquire(&path).unwrap().unwrap();
+            lease.bind_attempt(Attempt { id: 4, nonce: task.id.as_u128() });
+            lease.mark_spawning().unwrap();
+        }
+        // A fork in another test thread can hold the lease descriptor until its
+        // exec, which only refuses. Settle past that transient answer.
+        let settled = |task: &Task| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match exact_launch_evidence(&storage, task) {
+                    ExactAttemptEvidence::Unproven(reason)
+                        if reason.contains("still holds") && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    other => break other,
+                }
+            }
+        };
+        assert_eq!(settled(&task), ExactAttemptEvidence::NeverExecuted);
+
+        set_run(&mut task, Some(5));
+        assert!(
+            matches!(exact_launch_evidence(&storage, &task), ExactAttemptEvidence::Unproven(_)),
+            "a newer run is not the recorded intent"
+        );
+        set_run(&mut task, None);
+        assert!(
+            matches!(exact_launch_evidence(&storage, &task), ExactAttemptEvidence::Unproven(_)),
+            "a Started Worker with no recorded run is unproven"
+        );
+    }
+
+    /// A Started Worker whose exact launch the lease shows never executed keeps
+    /// its recovery hold and says so. It does not return to the queue, so
+    /// nothing relaunches without a person's decision. Unproven evidence keeps
+    /// the existing inspection reason.
+    #[test]
+    fn a_started_worker_with_exact_never_executed_evidence_keeps_its_hold_and_says_so() {
+        use crate::agents::provider_lease::ExactAttemptEvidence;
+        let started = || {
+            let mut task = task_with(
+                domain::TaskStatus::InProgress,
+                domain::TaskPhase::Coding,
+                "default",
+            );
+            task.worker_handoff = Some(domain::task::WorkerHandoff {
+                task_id: task.id,
+                project_id: task.project_id,
+                repository_id: None,
+                run: Some(4),
+                branch: None,
+                start_head: None,
+                acceptance: None,
+                review_mode: domain::task::ReviewMode::Manual,
+                review_mode_unproven: false,
+                reviewer_model: None,
+                stage: domain::task::WorkerHandoffStage::Started {},
+            });
+            task
+        };
+
+        let mut never = started();
+        assert!(migrate_task_with(&mut never, &|_| ExactAttemptEvidence::NeverExecuted));
+        assert_eq!(never.status, domain::TaskStatus::Error, "held, not queued");
+        assert!(matches!(
+            never.worker_handoff.as_ref().map(|h| &h.stage),
+            Some(domain::task::WorkerHandoffStage::RecoveryRequired { .. })
+        ));
+        let message = never.error_message.clone().unwrap_or_default();
+        assert!(message.contains("no provider of that run executed"), "{message}");
+        assert!(message.contains("needs your decision"), "{message}");
+
+        let mut unproven = started();
+        assert!(migrate_task_with(&mut unproven, &|_| {
+            ExactAttemptEvidence::Unproven("a provider still holds the lease".to_string())
+        }));
+        let message = unproven.error_message.clone().unwrap_or_default();
+        assert!(message.contains("inspect it before any new attempt"), "{message}");
+        assert!(!message.contains("no provider"), "{message}");
     }
 
     #[test]

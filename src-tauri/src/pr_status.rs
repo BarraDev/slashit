@@ -938,87 +938,52 @@ impl PrStatuses {
 }
 
 /// Run `program` with `args` and return its standard output, or stop it once
-/// `timeout` has passed.
-///
-/// The child leads its own process group, and a timeout kills the whole group
-/// before reaping the leader, so nothing it started is left behind.
+/// `timeout` has passed. The shared bounded run ends the GitHub CLI's whole
+/// process group on a timeout, an overflow or a failure, and confirms it empty.
 async fn run_bounded(program: &OsString, args: &[&str], timeout: Duration) -> Result<Vec<u8>, PrFetchError> {
-    use tokio::io::AsyncReadExt;
+    use crate::acp::v1::process::BoundedError;
+
+    // A pull request's JSON is small; a larger answer is refused, not read in full.
+    const GH_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
         // Never wait on a person: no prompts, no update check.
         .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = cmd.spawn().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            PrFetchError::new(
-                PrFetchErrorKind::NotInstalled,
-                "GitHub CLI (gh) is not installed or not on PATH",
-            )
-        } else {
-            PrFetchError::new(PrFetchErrorKind::Failed, format!("GitHub CLI could not be started: {e}"))
-        }
-    })?;
-    let pid = child.id();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let finished = tokio::time::timeout(timeout, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let read_out = async {
-            if let Some(pipe) = stdout_pipe.as_mut() {
-                let _ = pipe.read_to_end(&mut stdout).await;
-            }
-        };
-        let read_err = async {
-            if let Some(pipe) = stderr_pipe.as_mut() {
-                let _ = pipe.read_to_end(&mut stderr).await;
-            }
-        };
-        tokio::join!(read_out, read_err);
-        let status = child.wait().await;
-        (status, stdout, stderr)
-    })
-    .await;
-
-    match finished {
-        Ok((Ok(status), stdout, _)) if status.success() => Ok(stdout),
-        Ok((Ok(status), _, stderr)) => {
-            Err(PrFetchError::from_exit(status.code(), &String::from_utf8_lossy(&stderr)))
-        }
-        Ok((Err(e), _, _)) => Err(PrFetchError::new(
-            PrFetchErrorKind::Failed,
-            format!("GitHub CLI could not be waited for: {e}"),
+        .env("GH_NO_UPDATE_NOTIFIER", "1");
+    match crate::acp::v1::process::run_bounded(&mut cmd, timeout, GH_OUTPUT_LIMIT, std::future::pending()).await {
+        Ok(run) if run.status.success() => Ok(run.stdout),
+        Ok(run) => Err(PrFetchError::from_exit(run.status.code(), &String::from_utf8_lossy(&run.stderr))),
+        Err(BoundedError::NotStarted(error)) if error.kind() == std::io::ErrorKind::NotFound => Err(PrFetchError::new(
+            PrFetchErrorKind::NotInstalled,
+            "GitHub CLI (gh) is not installed or not on PATH",
         )),
-        Err(_) => {
-            // The leader has not been reaped (the wait above never
-            // completed), so its pid is still this group's id and cannot
-            // have been reused.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                // Safety: `pid` leads a process group this function created
-                // with `process_group(0)`, and it is not yet reaped.
-                unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = pid;
-            let _ = child.kill().await;
-            Err(PrFetchError::new(
-                PrFetchErrorKind::Timeout,
-                format!("GitHub did not answer within {} seconds", timeout.as_secs()),
-            ))
-        }
+        Err(BoundedError::NotStarted(error)) => Err(PrFetchError::new(
+            PrFetchErrorKind::Failed,
+            format!("GitHub CLI could not be started: {error}"),
+        )),
+        Err(BoundedError::Ended(reason)) => Err(PrFetchError::new(
+            PrFetchErrorKind::Failed,
+            format!("GitHub CLI was started and ended before it ran: {reason}"),
+        )),
+        Err(BoundedError::TimedOut) => Err(PrFetchError::new(
+            PrFetchErrorKind::Timeout,
+            format!("GitHub did not answer within {} seconds", timeout.as_secs()),
+        )),
+        Err(BoundedError::OutputTooLarge(limit)) => Err(PrFetchError::new(
+            PrFetchErrorKind::Failed,
+            format!("GitHub's answer passed {limit} bytes"),
+        )),
+        Err(BoundedError::Read(reason)) => Err(PrFetchError::new(
+            PrFetchErrorKind::Failed,
+            format!("GitHub's answer could not be read: {reason}"),
+        )),
+        Err(BoundedError::Cancelled) => Err(PrFetchError::new(PrFetchErrorKind::Failed, "GitHub CLI was stopped")),
+        Err(BoundedError::Unconfirmed(reason)) => Err(PrFetchError::new(
+            PrFetchErrorKind::Failed,
+            format!("GitHub CLI's processes could not be confirmed ended: {reason}"),
+        )),
     }
 }
 

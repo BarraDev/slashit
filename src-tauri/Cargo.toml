@@ -91,6 +91,15 @@ libc = "0.2"
 # `fs4`.
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+# Job Objects for the shared process tree (src/process_tree.rs).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [features]
 # ACCEPTANCE BUILDS ONLY. Never enable this for a release.
 #
