@@ -18,7 +18,7 @@
 //!   elicitation) are answered with "method not found".
 
 use super::frame::{self, FrameError, Message};
-use super::process::{self, Control, LineRead, SpawnSpec, StderrTail};
+use super::process::{self, LineRead, ProcessAuthority, SpawnSpec, StderrTail};
 use super::types::{
     self, AgentCapabilities, PermissionDecision, PermissionKind, PermissionOption,
     PermissionOutcome, SessionUpdate, StopReason, PROTOCOL_VERSION,
@@ -70,6 +70,13 @@ pub enum AcpError {
     FrameTooLarge,
     #[error("the agent process closed its output. Recent stderr: {stderr}")]
     ProcessExited { stderr: String },
+    /// No provider process was created: the spawn or the lease mark failed
+    /// before a child existed. Only this variant proves that no process exists.
+    #[error("the agent process was not started: {0}")]
+    NotSpawned(String),
+    /// The agent was reaped, but its process group may still be running.
+    #[error("the agent process exited, but its process group may still be running: {0}")]
+    TreeUnconfirmed(String),
     #[error("the connection is closed: {0}")]
     Closed(String),
     #[error("the agent sent an unexpected stop reason: {0}")]
@@ -184,8 +191,7 @@ struct State {
 
 struct Shared {
     outbound: mpsc::Sender<Option<Vec<u8>>>,
-    control: mpsc::UnboundedSender<Control>,
-    exit: watch::Receiver<process::ExitReport>,
+    authority: ProcessAuthority,
     events: mpsc::UnboundedSender<AgentEvent>,
     event_backlog: AtomicUsize,
     event_rx: StdMutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
@@ -204,7 +210,7 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let _ = self.shared.control.send(Control::Kill);
+        self.shared.authority.request_kill();
     }
 }
 
@@ -236,20 +242,32 @@ impl Connection {
     /// is dropped only after the child has been reaped, on a kill, a shutdown
     /// and a start that fails after the spawn alike. A run puts there the
     /// configuration directory the child was started with. See `process::spawn`.
+    #[cfg(test)]
     pub fn spawn_holding(
         spec: &SpawnSpec,
         lease: Option<crate::agents::provider_lease::ProviderLease>,
         held: Box<dyn Send>,
     ) -> Result<Self, AcpError> {
-        let owned = process::spawn(spec, lease, held)?;
+        Self::spawn_registered(spec, lease, held, |_| {})
+    }
+
+    /// [`Self::spawn_holding`], with `register` given the process's owner as
+    /// soon as the child exists. It is called on every path that creates a
+    /// child, including a failed start, so the caller can end the tree later.
+    pub(crate) fn spawn_registered(
+        spec: &SpawnSpec,
+        lease: Option<crate::agents::provider_lease::ProviderLease>,
+        held: Box<dyn Send>,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, AcpError> {
+        let owned = process::spawn(spec, lease, held, register)?;
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let (events, events_rx) = mpsc::unbounded_channel();
         process::spawn_writer(owned.stdin, outbound_rx);
         let stderr = process::spawn_stderr_capture(owned.stderr);
         let shared = Arc::new(Shared {
             outbound,
-            control: owned.control,
-            exit: owned.exit,
+            authority: owned.authority,
             events,
             event_backlog: AtomicUsize::new(0),
             event_rx: StdMutex::new(Some(events_rx)),
@@ -474,7 +492,7 @@ impl Connection {
     /// protocol shutdown. Clones of a connection keep it alive, so dropping the
     /// last one does not reach this on its own.
     pub fn force_kill(&self) {
-        let _ = self.shared().control.send(Control::Kill);
+        self.shared().authority.request_kill();
     }
 
     /// Closes stdin, waits up to `grace` for the agent to exit, kills it if
@@ -491,16 +509,15 @@ impl Connection {
         fail_pending(&shared, &closed);
         let _ = shared.outbound.try_send(None);
 
-        let mut exit = shared.exit.clone();
+        let mut exit = shared.authority.exit_receiver();
         if tokio::time::timeout(grace, wait_for_exit(&mut exit))
             .await
             .is_err()
         {
-            let _ = shared.control.send(Control::Kill);
+            shared.authority.request_kill();
         }
         match tokio::time::timeout(REAP_TIMEOUT, wait_for_exit(&mut exit)).await {
-            Ok(Ok(status)) => Ok(status),
-            Ok(Err(reason)) => Err(AcpError::Closed(reason)),
+            Ok(result) => result,
             Err(_) => Err(AcpError::ReapTimeout),
         }
     }
@@ -684,7 +701,7 @@ fn fail(shared: &Arc<Shared>, error: AcpError, kill: bool) {
     };
     fail_pending(shared, &error);
     if kill {
-        let _ = shared.control.send(Control::Kill);
+        shared.authority.request_kill();
     }
     let _ = shared.events.send(AgentEvent::Closed { reason });
 }
@@ -699,21 +716,22 @@ fn fail_pending(shared: &Arc<Shared>, error: &AcpError) {
     }
 }
 
+/// Waits for the supervisor's report. `Ok` means the child was reaped and its
+/// process group is known to be ended. A reaped leader whose group may still
+/// run is `TreeUnconfirmed`, never `Ok`: leader exit does not prove tree exit.
 async fn wait_for_exit(
     exit: &mut watch::Receiver<process::ExitReport>,
-) -> Result<ExitStatus, String> {
+) -> Result<ExitStatus, AcpError> {
     match exit.wait_for(Option::is_some).await {
         Ok(report) => match report.clone() {
-            Some(Ok(process::Exit { status, group: process::GroupEnd::Ended })) => Ok(status),
-            Some(Ok(process::Exit { status, group: process::GroupEnd::Unconfirmed(reason) })) => {
-                Err(format!(
-                    "the provider exited ({status:?}), but its process group may still be running: {reason}"
-                ))
+            Some(Ok(process::Exit { status, group: process::TreeEnd::Confirmed })) => Ok(status),
+            Some(Ok(process::Exit { status, group: process::TreeEnd::Unconfirmed(reason) })) => {
+                Err(AcpError::TreeUnconfirmed(format!("exit {status:?}: {reason}")))
             }
-            Some(Err(reason)) => Err(reason),
-            None => Err("the exit status is not available".to_string()),
+            Some(Err(reason)) => Err(AcpError::Closed(reason)),
+            None => Err(AcpError::Closed("the exit status is not available".to_string())),
         },
-        Err(_) => Err("the supervisor stopped without a status".to_string()),
+        Err(_) => Err(AcpError::Closed("the supervisor stopped without a status".to_string())),
     }
 }
 
@@ -917,11 +935,11 @@ mod tests {
         let (tx, mut rx) = watch::channel::<process::ExitReport>(None);
         tx.send(Some(Ok(process::Exit {
             status: ExitStatus::from_raw(0),
-            group: process::GroupEnd::Unconfirmed("killpg: Operation not permitted".into()),
+            group: process::TreeEnd::Unconfirmed("killpg: Operation not permitted".into()),
         })))
         .expect("the receiver is held");
         let error = wait_for_exit(&mut rx).await.expect_err("an unconfirmed group fails");
-        assert!(error.contains("killpg: Operation not permitted"), "{error}");
+        assert!(error.to_string().contains("killpg: Operation not permitted"), "{error}");
     }
 
     #[tokio::test]
@@ -929,7 +947,7 @@ mod tests {
         let (tx, mut rx) = watch::channel::<process::ExitReport>(None);
         tx.send(Some(Ok(process::Exit {
             status: ExitStatus::from_raw(0),
-            group: process::GroupEnd::Ended,
+            group: process::TreeEnd::Confirmed,
         })))
         .expect("the receiver is held");
         let status = wait_for_exit(&mut rx).await.expect("an ended group reports its status");

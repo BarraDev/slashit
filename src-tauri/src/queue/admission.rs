@@ -24,6 +24,29 @@
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
+/// Locks state that a panic may have poisoned. A poisoned lock is read through
+/// its guard, so the poller and the commands keep running. The state is only
+/// ever left at a point that says no more than before: entries are retained
+/// rather than released, and a termination is marked released last. Each
+/// recovered read is reported, so the poisoning stays visible.
+pub(crate) trait LockRecovering<T> {
+    fn lock_recovering(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockRecovering<T> for std::sync::Mutex<T> {
+    fn lock_recovering(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| {
+            // `eprintln!` panics when stderr cannot be written, and this runs in
+            // drops that may be unwinding, so the write's result is ignored.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"[executor] a lock was poisoned by an earlier panic; reading it as it stands\n",
+            );
+            poisoned.into_inner()
+        })
+    }
+}
+
 /// Shared internal state, split out from [`Admission`] only so
 /// [`AdmissionPermit`]'s `Drop` impl can reach it without also holding a
 /// second `Arc` to the semaphore.
@@ -93,7 +116,7 @@ impl Admission {
             let mut grow = new_limit - *total;
             *total = new_limit;
             let cancelled = {
-                let mut pending = self.inner.pending_shrink.lock().unwrap();
+                let mut pending = self.inner.pending_shrink.lock_recovering();
                 let cancel = grow.min(*pending);
                 *pending -= cancel;
                 cancel
@@ -116,7 +139,7 @@ impl Admission {
                 }
             }
             if shrink_by > 0 {
-                *self.inner.pending_shrink.lock().unwrap() += shrink_by;
+                *self.inner.pending_shrink.lock_recovering() += shrink_by;
             }
         }
     }
@@ -165,7 +188,7 @@ impl Drop for AdmissionPermit {
         // never slower (every single release checks in, deterministically:
         // this is a real blocking lock, not a `try_lock` that could silently
         // skip the decrement under contention -- see the field doc).
-        let mut pending = self.admission.pending_shrink.lock().unwrap();
+        let mut pending = self.admission.pending_shrink.lock_recovering();
         if *pending > 0 {
             *pending -= 1;
             permit.forget();

@@ -15,6 +15,7 @@ use crate::domain::AgentStatus;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use crate::queue::admission::LockRecovering;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -110,7 +111,7 @@ impl ConversationState {
     }
 
     pub(crate) fn project_lock(&self, project_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.project_locks.lock().unwrap();
+        let mut locks = self.project_locks.lock_recovering();
         locks
             .entry(project_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -885,22 +886,46 @@ async fn run_with_lease(
     lease: crate::queue::ProjectRunLease,
     config: ClaudeRunConfig,
 ) -> (Result<String, String>, crate::queue::ProjectRunLease) {
+    run_with_lease_started(lease, |register| ClaudeRunner::start_leased(config, None, register)).await
+}
+
+/// [`run_with_lease`] with the launch supplied, so a test can drive the Run's
+/// owner through a start that fails after its process exists. `start` must
+/// hand its process owner to the registration it is given.
+pub(crate) async fn run_with_lease_started<F, Fut>(
+    lease: crate::queue::ProjectRunLease,
+    start: F,
+) -> (Result<String, String>, crate::queue::ProjectRunLease)
+where
+    F: FnOnce(Box<dyn FnOnce(crate::process_tree::ProcessAuthority) + Send>) -> Fut,
+    Fut: std::future::Future<Output = Result<ClaudeRunner, crate::agents::runner::LaunchError>>,
+{
     let mut cancel_rx = lease.cancel_receiver();
     let result = async {
         if *cancel_rx.borrow() { return Err(RUN_STOPPED.into()); }
-        let runner = ClaudeRunner::start_leased(config, None).await?;
-        tokio::select! {
-            result = runner.wait() => {
-                result?;
-                let structured = runner.final_structured_output().await?;
-                crate::domain::conversation::unwrap_coordinator_output(&structured)
-            }
-            _ = cancel_rx.changed() => {
-                let _ = runner.kill().await;
-                let _ = runner.wait().await;
-                Err(RUN_STOPPED.into())
-            }
-        }
+        // Owned from here: the launch may create a process, and the lease keeps
+        // that owner if the Run ends before the tree is confirmed ended.
+        let tree = lease.process();
+        let mut launch = tree.begin_launch()?;
+        let started = start(tree.register()).await;
+        launch.settled();
+        let runner = started.map_err(|error| {
+            tree.launch_failed(&error);
+            error.to_string()
+        })?;
+        let outcome = tokio::select! {
+            result = runner.wait() => match result {
+                Ok(_) => match runner.final_structured_output().await {
+                    Ok(structured) => crate::domain::conversation::unwrap_coordinator_output(&structured),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            },
+            _ = cancel_rx.changed() => Err(RUN_STOPPED.into()),
+        };
+        // Only a confirmed kill releases the tree. Otherwise the lease keeps it.
+        tree.tree_ended(&runner.kill().await);
+        outcome
     }.await;
     (result, lease)
 }
@@ -917,11 +942,10 @@ pub async fn stop_project_conversation(
         .load_primary_conversation(project_id)
         .map_err(|e| e.to_string())?
         .ok_or("Conversation not found")?;
-    state
-        .executor
-        .get()
-        .ok_or("Task executor is not ready")?
-        .stop_project_run(conversation.id)
+    let executor = state.executor.get().ok_or("Task executor is not ready")?;
+    executor.stop_project_run(conversation.id)?;
+    // A Run whose tree was not confirmed ended is retried here, bounded.
+    executor.recover_project_run(conversation.id).await
 }
 
 /// The composer draft of a Project, if one was saved.

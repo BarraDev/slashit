@@ -582,6 +582,20 @@ pub struct WorkerResultAcceptance {
     pub decided_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// What a Task's own record shows about starting its AI review. Derived, never
+/// persisted: see [`Task::review_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStart {
+    /// Positively not started: the result has a completed run and no review
+    /// marker, so starting the review is the first external effect.
+    NotStarted,
+    /// A review marker exists for the current result, so an earlier attempt
+    /// may have reached an external effect. It is not run again.
+    Admitted,
+    /// Not provably either, for example a Task with no handoff record.
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkerHandoffStage {
@@ -763,22 +777,52 @@ impl Task {
     /// does not prove the checkout is still safe or that a reviewer ever
     /// started, so callers still verify the checkout once it exists.
     pub fn review_admitted_for_current_result(&self) -> bool {
+        self.review_anchor().is_some_and(|anchor| self.review_marker_at_or_after(anchor))
+    }
+
+    /// Whether an AI review of the current Worker result may start, from the
+    /// Task's own record alone. A review admitted for the result (its marker
+    /// is durable) that has not settled the Task is an attempt that was
+    /// interrupted, so it must not run again. Only a result with no marker
+    /// is positively not started. Anything else is not provably either, and
+    /// the caller must fail it closed.
+    pub fn review_start(&self) -> ReviewStart {
         let Some(handoff) = self.worker_handoff.as_ref() else {
-            return false;
+            return ReviewStart::Unknown;
         };
-        let Some(run) = handoff.run else {
-            return false;
+        let (Some(run), WorkerHandoffStage::ResolvedToAiReview { .. }) = (handoff.run, &handoff.stage) else {
+            return ReviewStart::Unknown;
         };
+        let run_completed = self
+            .activity
+            .iter()
+            .any(|entry| matches!(entry.kind, ActivityKind::RunCompleted { run: r } if r == run));
+        match self.review_anchor() {
+            Some(anchor) if self.review_marker_at_or_after(anchor) => ReviewStart::Admitted,
+            Some(_) if run_completed => ReviewStart::NotStarted,
+            _ => ReviewStart::Unknown,
+        }
+    }
+
+    /// The moment a review of the current Worker result is anchored to: the
+    /// run's completion, or a later acceptance of the result. A review marker
+    /// at or after it belongs to this result.
+    fn review_anchor(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let handoff = self.worker_handoff.as_ref()?;
+        let run = handoff.run?;
         let completed_at = self.activity.iter().find_map(|entry| {
             matches!(entry.kind, ActivityKind::RunCompleted { run: r } if r == run)
                 .then_some(entry.at)
         });
-        let anchor = match (completed_at, handoff.acceptance.as_ref()) {
-            (Some(done), Some(accepted)) => done.max(accepted.decided_at),
-            (Some(done), None) => done,
-            (None, Some(accepted)) => accepted.decided_at,
-            (None, None) => return false,
-        };
+        match (completed_at, handoff.acceptance.as_ref()) {
+            (Some(done), Some(accepted)) => Some(done.max(accepted.decided_at)),
+            (Some(done), None) => Some(done),
+            (None, Some(accepted)) => Some(accepted.decided_at),
+            (None, None) => None,
+        }
+    }
+
+    fn review_marker_at_or_after(&self, anchor: chrono::DateTime<chrono::Utc>) -> bool {
         self.activity.iter().any(|entry| {
             matches!(entry.kind, ActivityKind::AiReviewStarted { .. }) && entry.at >= anchor
         })

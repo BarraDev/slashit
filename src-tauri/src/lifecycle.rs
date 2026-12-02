@@ -289,6 +289,12 @@ pub enum TerminalizeRefusal {
     /// An AI Review fix left edits in the Task Checkout that no one has
     /// resolved. Removing the checkout would delete them.
     ReviewFixUnresolved,
+    /// A process that ran on this checkout is not confirmed ended, or is starting
+    /// on it: a helper (a CodeRabbit run or an OpenCode version probe), a launch
+    /// in progress, or a provider group an earlier run recorded and has not
+    /// proven gone. It may still use the directory, so the checkout is kept until
+    /// its end is confirmed.
+    HelperUnconfirmed(String),
     /// The task records an unfinished local integration, in whatever status it
     /// happens to be. Only a delete asks this: the record is durable evidence
     /// of a Git operation that may already have moved its target branch, and
@@ -328,6 +334,12 @@ impl std::fmt::Display for TerminalizeRefusal {
             ),
             Self::ReviewFixUnresolved => f.write_str(
                 "An AI Review fix left unresolved edits; the Task Checkout was kept for inspection",
+            ),
+            Self::HelperUnconfirmed(path) => write!(
+                f,
+                "a process that ran in the worktree at {path} is not confirmed ended, or is still \
+                 starting in it, so the Task Checkout was kept until its end is confirmed; retry \
+                 then, and inspect the Task Checkout if it does not clear"
             ),
             Self::DeleteBlockedByIntegration => f.write_str(DELETE_BLOCKED_BY_INTEGRATION_REASON),
         }
@@ -1603,6 +1615,18 @@ pub fn project_task_ids(tasks: &HashMap<Uuid, Task>, project_id: Uuid) -> Vec<Uu
         .collect()
 }
 
+/// Whether the Task's provider lease says a provider group may still run in its
+/// checkout. A Task that never ran a provider has no lease file, which proves
+/// nothing is running. Any other failure to read the lease is not proof either,
+/// so it counts as running.
+fn provider_may_still_run(storage: &crate::config::Storage, task_id: Uuid) -> bool {
+    let lease = crate::queue::task_provider_lease_path(storage, task_id);
+    match std::fs::symlink_metadata(&lease) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ => crate::agents::provider_lease::record_forbids_start(&lease),
+    }
+}
+
 /// [`terminalize`] for a caller that already holds the task's lease.
 ///
 /// Split out so an operation which must take the lease for its own reasons --
@@ -1703,6 +1727,24 @@ pub async fn terminalize_leased(
         )
         .await;
     };
+
+    // An unconfirmed helper tree on this checkout may still be running in it, and
+    // a launch on it may be creating one now. The reservation is taken under the
+    // lease, in the same lock take that checks for a retained tree, and held
+    // until this function returns. A launch admitted later is refused, and one
+    // admitted earlier is refused here, so removal never races a helper.
+    let checkout = crate::worktree::checkout_resource_key(&worktree_path);
+    let Ok(_checkout_reservation) = crate::acp::v1::process::reserve_resource(&checkout) else {
+        return Err(TerminalizeRefusal::HelperUnconfirmed(worktree_path));
+    };
+    // A provider of an earlier run may still be running in the checkout, and
+    // after a restart its lease record is the only evidence of that. The same
+    // record refuses a new start, so removal waits for it to prove the group
+    // gone. Nothing is signalled here: a group that is still alive is reported
+    // and kept, never ended on the strength of a stored id.
+    if provider_may_still_run(ctx.storage, task_id) {
+        return Err(TerminalizeRefusal::HelperUnconfirmed(worktree_path));
+    }
 
     let repo_path = resolve_repo_path(ctx.projects, ctx.repositories, project_id)
         .await
@@ -2479,6 +2521,131 @@ mod tests {
         let after = world.task(id).await;
         assert_eq!(after.status, TaskStatus::InProgress);
         assert!(!after.cleanup_in_flight);
+    }
+
+    /// A helper tree that may still run in the Task Checkout keeps the checkout
+    /// and the Task's record: removal is refused before anything is written, and
+    /// the refusal is not an ordinary failure of the removal itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unconfirmed_helper_on_the_checkout_keeps_it_and_the_record() {
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        let key = crate::worktree::checkout_resource_key(&wt);
+        // Unconfirmed until something asks it to end, so it stays retained.
+        let (authority, _kills) = crate::process_tree::fake_authority(|_| true);
+        crate::acp::v1::process::retain_for_test(&key, authority);
+
+        let refusal = terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect_err("a helper that may still run in the checkout keeps it");
+        assert!(matches!(refusal, TerminalizeRefusal::HelperUnconfirmed(_)), "{refusal:?}");
+        assert!(std::path::Path::new(&wt).exists(), "the checkout is kept");
+        let after = world.task(id).await;
+        assert_eq!(after.status, TaskStatus::InProgress);
+        assert!(!after.cleanup_in_flight, "nothing was stamped before the refusal");
+
+        // Once its end is confirmed the tree is released, and removal proceeds.
+        let bound = std::time::Duration::from_secs(5);
+        assert_eq!(crate::acp::v1::process::recover_retained_on(&key, bound).await, 0);
+        terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect("a confirmed end lets the removal proceed");
+    }
+
+    /// A launch on the checkout that has been admitted but has not yet
+    /// registered its tree holds the checkout: removal is refused while its
+    /// reservation lasts and proceeds once it ends. Removal takes the same
+    /// reservation under the lease, so a launch cannot be admitted between its
+    /// check and the deletion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_admitted_on_the_checkout_keeps_it_until_it_ends() {
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        let key = crate::worktree::checkout_resource_key(&wt);
+        let launch = crate::acp::v1::process::reserve_resource(&key).expect("the checkout is free");
+
+        let refusal = terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect_err("a launch in progress on the checkout keeps it");
+        assert!(matches!(refusal, TerminalizeRefusal::HelperUnconfirmed(_)), "{refusal:?}");
+        assert!(std::path::Path::new(&wt).exists(), "the checkout is kept");
+        assert!(!world.task(id).await.cleanup_in_flight, "nothing was stamped before the refusal");
+
+        drop(launch);
+        terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect("removal proceeds once the launch has ended");
+    }
+
+    /// A provider group that an earlier run recorded for the Task keeps the
+    /// checkout while the group is alive, with no restart in between. Removal
+    /// signals nothing, and it proceeds once the group has ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_provider_group_recorded_by_an_earlier_run_keeps_the_checkout_until_it_ends() {
+        use std::os::unix::process::CommandExt;
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        let lease_path = crate::queue::task_provider_lease_path(world.ctx().storage, id);
+        std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+        let mut provider = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let lease = crate::agents::provider_lease::acquire(&lease_path)
+            .unwrap()
+            .expect("the lease is free");
+        lease.record_group(provider.id()).unwrap();
+        drop(lease);
+
+        let refusal = terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect_err("a recorded provider group that is still alive keeps the checkout");
+        assert!(matches!(refusal, TerminalizeRefusal::HelperUnconfirmed(_)), "{refusal:?}");
+        assert!(std::path::Path::new(&wt).exists(), "the checkout is kept");
+        assert!(!world.task(id).await.cleanup_in_flight, "nothing was stamped before the refusal");
+
+        provider.kill().unwrap();
+        provider.wait().unwrap();
+        terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect("removal proceeds once the recorded group has ended");
     }
 
     // -----------------------------------------------------------------------
