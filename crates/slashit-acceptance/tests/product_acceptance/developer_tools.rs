@@ -67,8 +67,10 @@ async fn developer_coderabbit_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("developer-coderabbit").await?;
     let outcome = async {
-        // With CodeRabbit turned off the product never looks, and the marker
-        // would stay absent for the wrong reason.
+        // CodeRabbit is off by default, so the journey opts in explicitly. With
+        // it off the product never looks, and the marker would stay absent for
+        // the wrong reason.
+        ui::invoke(session.driver(), "update_queue_config", json!({ "useCoderabbit": true })).await?;
         let config = ui::invoke(session.driver(), "get_queue_config", json!({})).await?;
         if config.get("use_coderabbit") != Some(&json!(true)) {
             bail!("CodeRabbit is not enabled in the queue configuration: {config}");
