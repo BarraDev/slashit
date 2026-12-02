@@ -921,7 +921,7 @@ fn migrate_task_with(task: &mut Task, lease: LeaseEvidence<'_>) -> bool {
             Some(domain::task::WorkerHandoffStage::Started {}) => {
                 let reason = started_recovery_reason(
                     lease(task),
-                    "The Worker start was recorded, but its provider and Git outcome were not durably recorded. The Task Checkout was preserved; inspect it before any new attempt.",
+                    "The Worker start was recorded, but SlashIt cannot confirm whether its provider process or Git commit survived, so a provider may still be running. The Task Checkout was preserved; inspect it before any new attempt.",
                 );
                 mark_worker_recovery_required(task, run, &reason);
                 changed = true;
@@ -931,7 +931,7 @@ fn migrate_task_with(task: &mut Task, lease: LeaseEvidence<'_>) -> bool {
                 mark_worker_recovery_required(
                     task,
                     run,
-                    "This older interrupted Worker has no exact per-run branch HEAD or commit evidence. Its changes cannot be attributed safely; inspect the preserved Task Checkout.",
+                    "This older interrupted Worker has no exact per-run branch HEAD or commit evidence, so a provider may still be running. Its changes cannot be attributed safely; inspect the preserved Task Checkout.",
                 );
                 changed = true;
             }
@@ -1730,7 +1730,7 @@ mod tests {
         // The missing per-run evidence is stated, not guessed from base_commit.
         assert_eq!(
             task.activity.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(),
-            [domain::task::ActivityKind::RecoveryRequired { run: None, reason: "This older interrupted Worker has no exact per-run branch HEAD or commit evidence. Its changes cannot be attributed safely; inspect the preserved Task Checkout.".into() }]
+            [domain::task::ActivityKind::RecoveryRequired { run: None, reason: "This older interrupted Worker has no exact per-run branch HEAD or commit evidence, so a provider may still be running. Its changes cannot be attributed safely; inspect the preserved Task Checkout.".into() }]
         );
         // A second pass finds nothing left to do and records nothing more.
         assert!(!migrate_task(&mut task));
