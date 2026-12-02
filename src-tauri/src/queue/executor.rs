@@ -7817,48 +7817,51 @@ impl TaskExecutor {
             let hold_cancel = cancelled.clone();
             let start = async {
                 let mut launch = LaunchGuard::arm(termination.clone());
-                let started = if provider == CodingProvider::OpenCode {
-                    start_opencode_run(
-                        prompt,
-                        claude_cwd.clone(),
-                        task_model,
-                        workspace_context.clone(),
-                        lease,
-                        register_process(termination.clone()),
-                    )
-                    .await
-                } else {
-                    CodingRunner::start_claude(ClaudeRunConfig {
-                        prompt,
-                        working_dir: claude_cwd.clone(),
-                        // Auto: the provider's classifier reviews each tool call. It
-                        // never falls back to bypassing permissions; see
-                        // `ClaudeRunner::start_leased` and `claude_args`.
-                        tools: ToolAccess::Full {
-                            auto_approve: Vec::new(),
-                            permission_mode: Some("auto".to_string()),
-                            denied_tools: Vec::new(),
-                        },
-                        max_turns: Some(50),
-                        max_budget_usd: None,
-                        session_id: Some(Uuid::new_v4().to_string()),
-                        resume_session: None,
-                        model: task_model,
-                        system_prompt: None,
-                        append_system_prompt: Some(match workspace_context.as_deref() {
-                            Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&working_dir)),
-                            None => worker_scratch_rule(&working_dir),
-                        }),
-                        // A Worker needs no MCP servers, so personal connectors from
-                        // the user's Claude configuration stay out of the run.
-                        disable_mcp: true,
-                        additional_dirs: claude_add_dirs.clone(),
-                        // The user's hooks, plugins and settings, and the project's own
-                        // hooks, stay out of the run. The project's CLAUDE.md still loads.
-                        isolate_customizations: true,
-                        json_schema: None,
-                    }, lease, register_process(termination.clone()))
-                    .await
+                let started = match provider {
+                    CodingProvider::OpenCode => {
+                        start_opencode_run(
+                            prompt,
+                            claude_cwd.clone(),
+                            task_model,
+                            workspace_context.clone(),
+                            lease,
+                            register_process(termination.clone()),
+                        )
+                        .await
+                    }
+                    CodingProvider::Claude => {
+                        CodingRunner::start_claude(ClaudeRunConfig {
+                            prompt,
+                            working_dir: claude_cwd.clone(),
+                            // Auto: the provider's classifier reviews each tool call. It
+                            // never falls back to bypassing permissions; see
+                            // `ClaudeRunner::start_leased` and `claude_args`.
+                            tools: ToolAccess::Full {
+                                auto_approve: Vec::new(),
+                                permission_mode: Some("auto".to_string()),
+                                denied_tools: Vec::new(),
+                            },
+                            max_turns: Some(50),
+                            max_budget_usd: None,
+                            session_id: Some(Uuid::new_v4().to_string()),
+                            resume_session: None,
+                            model: task_model,
+                            system_prompt: None,
+                            append_system_prompt: Some(match workspace_context.as_deref() {
+                                Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&working_dir)),
+                                None => worker_scratch_rule(&working_dir),
+                            }),
+                            // A Worker needs no MCP servers, so personal connectors from
+                            // the user's Claude configuration stay out of the run.
+                            disable_mcp: true,
+                            additional_dirs: claude_add_dirs.clone(),
+                            // The user's hooks, plugins and settings, and the project's own
+                            // hooks, stay out of the run. The project's CLAUDE.md still loads.
+                            isolate_customizations: true,
+                            json_schema: None,
+                        }, lease, register_process(termination.clone()))
+                        .await
+                    }
                 };
                 #[cfg(test)]
                 await_provider_start_hold(task_id, hold_cancel).await;
