@@ -485,7 +485,11 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         .await
         .get(&task_id)
         .and_then(|t| t.pr_publication.clone());
-    let same = |r: &PrPublication| r.commit == commit && r.branch == branch && r.pr_url == pr_url;
+    // The same pull request in another spelling is the same publication: a settled
+    // or pending record keeps its own spelling, and only the PR identity is compared.
+    let same = |r: &PrPublication| {
+        r.commit == commit && r.branch == branch && crate::pr_status::same_pr_url(&r.pr_url, pr_url)
+    };
     if let Some(record) = existing.as_ref() {
         if same(record) && record.state == (PublicationState::Published {}) {
             return Ok(());
@@ -668,7 +672,7 @@ async fn publish(
             // nothing about this Task's plan.
             let delivered = if updated.state == (PublicationState::Published {})
                 && record.branch == branch
-                && record.pr_url == pr_url
+                && crate::pr_status::same_pr_url(&record.pr_url, pr_url)
             {
                 delivered_review_fixes(state, task_id, &working_dir, &remote).await
             } else {
@@ -677,7 +681,10 @@ async fn publish(
             write_publication_settling(state, task_id, Some(&record), &updated, &delivered)
                 .await
                 .map_err(record_write_failure)?;
-            if updated.commit != commit || updated.branch != branch || updated.pr_url != pr_url {
+            if updated.commit != commit
+                || updated.branch != branch
+                || !crate::pr_status::same_pr_url(&updated.pr_url, pr_url)
+            {
                 // The stored record was for another commit, branch or pull request.
                 // Its outcome is now settled, but this request was not pushed, and
                 // reconciling must not start a push for it.
@@ -2153,6 +2160,25 @@ mod orchestration {
         // The one thing Sync's availability asks of the plan.
         assert!(item.fix_done && item.fix_commit.is_some() && !item.fix_uncommitted);
         assert_eq!(item.fix_effect, Some(effect));
+    }
+
+    #[tokio::test]
+    async fn an_equivalent_spelling_of_the_pull_request_settles_the_pending_record() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        // Same pull request, lowercase owner and a trailing slash.
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, "https://github.com/barradev/slashit/pull/9/")
+            .await
+            .expect("the same pull request in another spelling settles the record");
+
+        let settled = fx.record().await.expect("a record exists");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the original request is settled, not replaced");
+        assert_eq!(settled.pr_url, recorded.pr_url, "the record keeps the spelling it was made with");
     }
 
     #[tokio::test]
