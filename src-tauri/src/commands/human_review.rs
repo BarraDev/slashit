@@ -238,17 +238,13 @@ pub(crate) fn published_head(entry: Option<&crate::pr_status::PrStatusEntry>, no
 /// is an error, which the panel reports as unverified.
 pub(crate) fn published_key(task: &Task) -> Option<Result<crate::pr_status::PrKey, String>> {
     let address = task.authoritative_pr_url()?;
-    let referenced = task.external_refs.iter().find_map(|r| match r {
-        crate::domain::ExternalRef::GithubPr { url, repo, number, .. } if url == address => {
-            Some(crate::pr_status::PrKey::new(repo.as_str(), *number))
-        }
-        _ => None,
-    });
-    let key = referenced.or_else(|| match crate::commands::pr::parse_pr_url_to_ref(address)? {
-        crate::domain::ExternalRef::GithubPr { repo, number, .. } => Some(crate::pr_status::PrKey::new(repo, number)),
-        _ => None,
-    });
-    Some(key.ok_or_else(|| "the pull request's address cannot be read as a GitHub pull request".to_string()))
+    // The same canonical identity a reference and the status cache use, so a
+    // spelling that differs in case or by a trailing slash is the same pull
+    // request.
+    Some(
+        crate::pr_status::PrKey::from_pr_url(address)
+            .ok_or_else(|| "the pull request's address cannot be read as a GitHub pull request".to_string()),
+    )
 }
 
 #[cfg(test)]
@@ -267,6 +263,7 @@ mod published_head_tests {
             fetched_at: Some(chrono::Utc::now()),
             attempted_at: chrono::Utc::now(),
             error,
+            generation: 0,
         }
     }
 

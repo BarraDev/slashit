@@ -673,6 +673,7 @@ pub async fn link_pr(
     // through, which a refresh decided before it held this lease (see
     // `refresh_task_pr_state`), so it is written under the same lease.
     let _lease = crate::commands::project::lease_active_task(&state, task_id).await?;
+    refuse_pr_link_change_while_flow_runs(&state, task_id)?;
     // This links whatever URL it is given. A task that holds a request to
     // open its pull request that was never answered is settled only by the
     // recovery that checks the pull request is this branch's own, in this
@@ -695,8 +696,19 @@ pub async fn link_pr(
     let amend = move |staged: &mut HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_id) {
             task.pr_url = Some(pr_url.clone());
-            // Also add to external_refs if not already there
-            if !task.external_refs.iter().any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if url == &pr_url)) {
+            // A reference to the same pull request under another spelling
+            // (case, trailing slash) takes this spelling, so `pr_url` and the
+            // reference agree; otherwise the reference is added.
+            let mut linked = false;
+            for r in task.external_refs.iter_mut() {
+                if let ExternalRef::GithubPr { url, .. } = r {
+                    if crate::commands::pr::same_pull_request(url, &pr_url) {
+                        *url = pr_url.clone();
+                        linked = true;
+                    }
+                }
+            }
+            if !linked {
                 // Parse: https://github.com/{owner}/{repo}/pull/{number}
                 let parts: Vec<&str> = pr_url.trim_end_matches('/').split('/').collect();
                 if let Some(pull_idx) = parts.iter().position(|&p| p == "pull") {
@@ -1206,6 +1218,22 @@ pub(crate) async fn add_external_ref_serialized(
     }
 }
 
+/// Refuses a change to a Task's pull request link while a pull request flow
+/// owns the Task. That flow reads the link before it writes its durable
+/// record and again when it settles, so a change made while it runs would
+/// leave a publication against a link the Task no longer has. Called with the
+/// lifecycle lease held: a flow registers its owner under the same lease, so
+/// the answer is settled.
+fn refuse_pr_link_change_while_flow_runs(state: &crate::AppState, task_id: Uuid) -> Result<(), String> {
+    match state.executor.get().and_then(|executor| executor.pr_flow_holder(task_id)) {
+        Some(flow) => Err(format!(
+            "{flow} is running for this Task and depends on its pull request link. Nothing was \
+             changed; try again when it finishes."
+        )),
+        None => Ok(()),
+    }
+}
+
 #[tauri::command]
 pub async fn remove_external_ref(
     _gui: GuiMutation,
@@ -1216,6 +1244,17 @@ pub async fn remove_external_ref(
 ) -> Result<Option<Task>, String> {
     let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     let _lease = crate::commands::project::lease_active_task(&state, task_id).await?;
+    let removes_pull_request = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .and_then(|task| task.external_refs.get(ref_index))
+        .is_some_and(|reference| reference.is_pr());
+    if removes_pull_request {
+        refuse_pr_link_change_while_flow_runs(&state, task_id)?;
+    }
     remove_external_ref_chosen_locked(&state.task.tasks, &state.storage, task_id, ref_index, &expected).await
 }
 
@@ -1249,8 +1288,12 @@ pub(crate) async fn remove_external_ref_chosen_locked(
     expected: &ExternalRef,
 ) -> Result<Option<Task>, String> {
     let same_link = |a: &ExternalRef, b: &ExternalRef| match (a, b) {
-        (ExternalRef::GithubPr { url: a, .. }, ExternalRef::GithubPr { url: b, .. })
-        | (ExternalRef::GithubIssue { url: a, .. }, ExternalRef::GithubIssue { url: b, .. }) => {
+        // Identical stored text names the same record even when it does not
+        // parse as a GitHub pull request; removal must be able to find it.
+        (ExternalRef::GithubPr { url: a, .. }, ExternalRef::GithubPr { url: b, .. }) => {
+            a == b || crate::commands::pr::same_pull_request(a, b)
+        }
+        (ExternalRef::GithubIssue { url: a, .. }, ExternalRef::GithubIssue { url: b, .. }) => {
             a == b
         }
         _ => a == b,
@@ -1274,7 +1317,11 @@ pub(crate) async fn remove_external_ref_chosen_locked(
             // on acting on it. A different `pr_url` is another link and
             // stays.
             if let ExternalRef::GithubPr { url, .. } = &removed {
-                if task.pr_url.as_deref() == Some(url.as_str()) {
+                if task
+                    .pr_url
+                    .as_deref()
+                    .is_some_and(|linked| linked == url || crate::commands::pr::same_pull_request(linked, url))
+                {
                     task.pr_url = None;
                 }
             }
@@ -2356,6 +2403,34 @@ mod lifecycle_ownership {
             .save_project_tasks(project_id, &[task])
             .expect("seed the board");
         task_id
+    }
+
+    /// A publication that owns the Task refuses a change to its pull request
+    /// link and names itself. Once it ends, the change is allowed again.
+    #[tokio::test]
+    async fn a_pr_link_change_is_refused_while_a_pull_request_flow_owns_the_task() {
+        let (_tmp, state) = test_state().await;
+        let executor = attach_test_executor(&state);
+        let task_id = seed(&state, TaskStatus::PrCreated).await;
+
+        let lease = crate::commands::project::lease_active_task(&state, task_id)
+            .await
+            .expect("the lifecycle lease");
+        let flow = executor
+            .begin_pr_side_effect_under_lease(task_id)
+            .await
+            .expect("the flow registers its owner");
+        let refusal = refuse_pr_link_change_while_flow_runs(&state, task_id)
+            .expect_err("refused while the flow owns the Task");
+        assert!(
+            refusal.starts_with("A pull request publication or creation is running"),
+            "{refusal}"
+        );
+
+        drop(flow);
+        refuse_pr_link_change_while_flow_runs(&state, task_id)
+            .expect("allowed once the flow has ended");
+        drop(lease);
     }
 
     /// Human Review to Done closes the task without merging it, so neither

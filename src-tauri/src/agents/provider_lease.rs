@@ -151,7 +151,14 @@ mod imp {
         /// holds the lock. The spawn mark, or a partly written record, is left in
         /// place, so the Task is never read as absent.
         pub fn record_group(&self, pid: u32) -> io::Result<()> {
-            let written = write_record(&self.file, &format!("{pid}\n"));
+            #[cfg(test)]
+            let injected = test_record_failure::take_for_record();
+            #[cfg(not(test))]
+            let injected: Option<()> = None;
+            let written = match injected {
+                Some(()) => Err(io::Error::other("injected record failure")),
+                None => write_record(&self.file, &format!("{pid}\n")),
+            };
             if written.is_err() {
                 // Safety: the group is the provider's own, made by `process_group(0)`
                 // at spawn, so its id is the pid. SIGKILL reaches every member.
@@ -164,6 +171,36 @@ mod imp {
     /// The record written before a spawn. It is not a pid, so no group can be
     /// checked against it, and [`prove_absent`] refuses it.
     const SPAWNING: &str = "spawning\n";
+
+    /// Test-only failure injection for the record write. Armed per thread, so a
+    /// test never fails another test's record. Compiled out of production builds.
+    #[cfg(test)]
+    pub(crate) mod test_record_failure {
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        thread_local! {
+            static ARMED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        }
+
+        /// The next `record_group` on this thread fails once `ready` exists. The
+        /// wait is bounded; past the bound the failure still happens, so a test
+        /// fails on its own assertions rather than hanging.
+        pub(crate) fn arm(ready: &Path) {
+            ARMED.with(|armed| *armed.borrow_mut() = Some(ready.to_path_buf()));
+        }
+
+        /// Consumes the armed failure, waiting for its readiness file first.
+        pub(super) fn take_for_record() -> Option<()> {
+            let ready = ARMED.with(|armed| armed.borrow_mut().take())?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Some(())
+        }
+    }
 
     /// Replaces the record in place and never truncates it first. A failed write
     /// can then leave the old mark or a partial pid, and neither reads as absence.
@@ -319,6 +356,8 @@ mod imp {
 }
 
 pub use imp::{acquire, prove_absent, record_forbids_start};
+#[cfg(all(test, unix))]
+pub(crate) use imp::test_record_failure;
 
 /// Whether this platform creates provider leases at all.
 pub const PLATFORM_HAS_LEASES: bool = cfg!(unix);
