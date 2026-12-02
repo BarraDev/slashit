@@ -104,12 +104,10 @@ The prompt never goes in argv. `claude_args` passes a bare `-p`, and
 `ClaudeRunner` writes the prompt to the child's stdin from a separate task
 started at spawn, then closes it; the CLI reads stdin to EOF before it starts.
 An argument is capped at 128 KiB on Linux and is readable by any local
-process. The appended system prompt (Workspace instructions) goes by owner-only
-`--append-system-prompt-file` (`AppendPromptFile`) in the runtime directory, or
-`~/.local/share/slashit/run` without `XDG_RUNTIME_DIR`, never `/tmp`. The
-`--settings` file of an isolated run goes to the same private directory, for the
-same reason: it holds pinned credentials and endpoints. Claude
-Code 2.1.330 accepts the flag; the oldest CLI that does is unknown.
+process. The appended system prompt and an isolated run's `--settings` file
+(pinned credentials) go by owner-only files in the runtime directory, or
+`~/.local/share/slashit/run` without `XDG_RUNTIME_DIR`, never `/tmp`. Claude
+Code 2.1.330 accepts `--append-system-prompt-file`; the oldest CLI that does is unknown.
 
 - The writer starts at spawn and runs alongside the stdout and stderr
   drains, so a large prompt cannot deadlock against a full output pipe. The
