@@ -552,7 +552,7 @@ struct RetainedRun {
 }
 
 /// A resource reserved for one launch. The reservation ends when the guard drops.
-struct Admission<'a> {
+pub(crate) struct Admission<'a> {
     registry: &'a RunRegistry,
     resource: Option<String>,
 }
@@ -663,6 +663,14 @@ pub(crate) async fn recover_retained(bound: Duration) -> usize {
 /// Whether an unconfirmed tree on `resource` is retained in the process registry.
 pub(crate) fn retained_unresolved_on(resource: &str) -> bool {
     RETAINED.unresolved_for(resource)
+}
+
+/// Reserves `resource` in the process registry for a caller that acts on it
+/// without launching a tree, such as a removal. Refused while an unconfirmed
+/// tree on it is retained or a launch on it is in progress. The reservation
+/// ends when the returned guard drops, so nothing can be admitted in between.
+pub(crate) fn reserve_resource(resource: &str) -> Result<Admission<'static>, ()> {
+    RETAINED.admit(Some(resource))
 }
 
 /// [`RunRegistry::recover_on`] for `resource` on the process registry.

@@ -290,8 +290,9 @@ pub enum TerminalizeRefusal {
     /// resolved. Removing the checkout would delete them.
     ReviewFixUnresolved,
     /// A helper process that ran on this checkout (a CodeRabbit run or an
-    /// OpenCode version probe) is not confirmed ended, so it may still use the
-    /// directory. Its end is retried by Stop; the checkout is kept until then.
+    /// OpenCode version probe) is not confirmed ended, or is starting on it, so
+    /// it may still use the directory. Its end is retried by Stop; the checkout
+    /// is kept until then.
     HelperUnconfirmed(String),
     /// The task records an unfinished local integration, in whatever status it
     /// happens to be. Only a delete asks this: the record is durable evidence
@@ -335,8 +336,8 @@ impl std::fmt::Display for TerminalizeRefusal {
             ),
             Self::HelperUnconfirmed(path) => write!(
                 f,
-                "a helper process that ran in the worktree at {path} is not confirmed ended, so \
-                 the Task Checkout was kept; ask for Stop again to retry"
+                "a helper process that ran in the worktree at {path} is not confirmed ended, or \
+                 is still starting in it, so the Task Checkout was kept; ask for Stop again to retry"
             ),
             Self::DeleteBlockedByIntegration => f.write_str(DELETE_BLOCKED_BY_INTEGRATION_REASON),
         }
@@ -1713,15 +1714,15 @@ pub async fn terminalize_leased(
         .await;
     };
 
-    // An unconfirmed helper tree on this checkout may still be running in it. A
-    // helper's start on the checkout is refused while its tree is retained, so
-    // a tree that is retained now is the one removal must not race. Decided
-    // under the lease, before anything is stamped or deleted.
-    if crate::acp::v1::process::retained_unresolved_on(&crate::worktree::checkout_resource_key(
-        &worktree_path,
-    )) {
+    // An unconfirmed helper tree on this checkout may still be running in it, and
+    // a launch on it may be creating one now. The reservation is taken under the
+    // lease, in the same lock take that checks for a retained tree, and held
+    // until this function returns. A launch admitted later is refused, and one
+    // admitted earlier is refused here, so removal never races a helper.
+    let checkout = crate::worktree::checkout_resource_key(&worktree_path);
+    let Ok(_checkout_reservation) = crate::acp::v1::process::reserve_resource(&checkout) else {
         return Err(TerminalizeRefusal::HelperUnconfirmed(worktree_path));
-    }
+    };
 
     let repo_path = resolve_repo_path(ctx.projects, ctx.repositories, project_id)
         .await
@@ -2539,6 +2540,43 @@ mod tests {
         )
         .await
         .expect("a confirmed end lets the removal proceed");
+    }
+
+    /// A launch on the checkout that has been admitted but has not yet
+    /// registered its tree holds the checkout: removal is refused while its
+    /// reservation lasts and proceeds once it ends. Removal takes the same
+    /// reservation under the lease, so a launch cannot be admitted between its
+    /// check and the deletion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_admitted_on_the_checkout_keeps_it_until_it_ends() {
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        let key = crate::worktree::checkout_resource_key(&wt);
+        let launch = crate::acp::v1::process::reserve_resource(&key).expect("the checkout is free");
+
+        let refusal = terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect_err("a launch in progress on the checkout keeps it");
+        assert!(matches!(refusal, TerminalizeRefusal::HelperUnconfirmed(_)), "{refusal:?}");
+        assert!(std::path::Path::new(&wt).exists(), "the checkout is kept");
+        assert!(!world.task(id).await.cleanup_in_flight, "nothing was stamped before the refusal");
+
+        drop(launch);
+        terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect("removal proceeds once the launch has ended");
     }
 
     // -----------------------------------------------------------------------
