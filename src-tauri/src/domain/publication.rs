@@ -493,11 +493,22 @@ pub fn merged_delivery(
                 .to_string(),
         };
     };
+    // A Task already Done was finished without a verified delivery (by hand,
+    // or before its pull request merged). The merge does not finish it again,
+    // so the message must not say it was left unfinished.
+    let already_done = task.status == TaskStatus::Done;
     let held = |why: String| MergedDelivery::Held {
-        message: format!(
-            "The pull request is merged, but the task was not finished: merged head {head}, \
-             merge commit {commit}: {why}."
-        ),
+        message: if already_done {
+            format!(
+                "The pull request is merged, but the task was already Done without a verified \
+                 delivery, so it stays Done: merged head {head}, merge commit {commit}: {why}."
+            )
+        } else {
+            format!(
+                "The pull request is merged, but the task was not finished: merged head {head}, \
+                 merge commit {commit}: {why}."
+            )
+        },
     };
     let approved = match task.human_review.current_decision() {
         Some(entry) if entry.decision == HumanReviewDecision::Approved => entry,
