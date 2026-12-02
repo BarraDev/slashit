@@ -9238,14 +9238,36 @@ async fn refuse_if_pushes_and_pull_requests_use_different_repositories(
     ))
 }
 
+/// The bound on one `gh pr list` lookup. A lookup past it is an error to its
+/// caller, never read as "no pull request".
+const PR_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most stdout one `gh pr list` lookup may write: a page of at most
+/// [`PR_LOOKUP_LIMIT`] pull requests.
+const PR_LOOKUP_OUTPUT_LIMIT: u64 = 1024 * 1024;
+
 /// Runs `gh pr list` for the pull requests whose head is `branch`, in any
-/// state, newest first, as [`own_existing_pr_url`] reads them.
+/// state, newest first, as [`own_existing_pr_url`] reads them, within
+/// [`PR_LOOKUP_DEADLINE`].
 async fn list_existing_prs(
     working_dir: &str,
     branch: &str,
-) -> Result<std::process::Output, String> {
+) -> Result<crate::acp::v1::process::BoundedRun, String> {
+    list_existing_prs_within(working_dir, branch, PR_LOOKUP_DEADLINE).await
+}
+
+/// [`list_existing_prs`] with its bound. A `gh` that does not answer in time
+/// is stopped with its process group and reported as an error.
+async fn list_existing_prs_within(
+    working_dir: &str,
+    branch: &str,
+    deadline: std::time::Duration,
+) -> Result<crate::acp::v1::process::BoundedRun, String> {
+    use crate::acp::v1::process::BoundedError;
+
     let limit = PR_LOOKUP_LIMIT.to_string();
-    tokio::process::Command::new("gh")
+    let mut command = tokio::process::Command::new("gh");
+    command
         .args([
             "pr",
             "list",
@@ -9258,10 +9280,21 @@ async fn list_existing_prs(
             "--json",
             "url,headRefName,isCrossRepository",
         ])
-        .current_dir(working_dir)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run gh: {}", e))
+        .current_dir(working_dir);
+    crate::acp::v1::process::run_bounded(
+        &mut command,
+        deadline,
+        PR_LOOKUP_OUTPUT_LIMIT,
+        std::future::pending(),
+    )
+    .await
+    .map_err(|error| match error {
+        BoundedError::TimedOut => {
+            format!("gh pr list did not answer within {deadline:?}, so its process was stopped")
+        }
+        BoundedError::NotStarted(e) => format!("Failed to run gh: {}", e),
+        other => format!("gh pr list did not finish: {other:?}"),
+    })
 }
 
 /// The URL of this repository's pull request whose head is `branch`, if one
@@ -35137,6 +35170,30 @@ mod tests {
                 ] {
                     assert!(matches!(gh_create_run_error(error, deadline), GhCreateError::Failed(_)));
                 }
+            }
+
+            /// A lookup that gh does not answer within its bound is an error,
+            /// returned well before the fake gh's own sleep ends, so it is never
+            /// read as "no pull request".
+            #[cfg(unix)]
+            #[tokio::test]
+            async fn a_pr_lookup_gh_does_not_answer_in_time_is_an_error() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let _gh = crate::test_helpers::FakeProgram::install("gh", "sleep 5").await;
+                let started = std::time::Instant::now();
+                let error = list_existing_prs_within(
+                    dir.path().to_str().unwrap(),
+                    "task-branch",
+                    std::time::Duration::from_millis(300),
+                )
+                .await
+                .expect_err("a lookup past its bound is an error");
+                assert!(error.contains("did not answer"), "{error}");
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(4),
+                    "the bound ended the lookup: {:?}",
+                    started.elapsed()
+                );
             }
 
             /// An empty branch name authorizes no lookup: it is an error, and gh
