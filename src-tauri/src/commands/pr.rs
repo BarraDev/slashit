@@ -7738,12 +7738,12 @@ fn gh_create_run_error(error: crate::acp::v1::process::BoundedError, deadline: s
 /// The messages with which GitHub refuses a `createPullRequest` request on
 /// its merits, as `gh` prints a GraphQL error: the request was validated or
 /// authorized and turned down, so it opened nothing. They are validation,
-/// permission and not-found answers (a pull request for the head and base
-/// already exists, the two refs share no commits or are not branches, a ref has
-/// no commit, the token cannot reach the repository). A GraphQL error that is
-/// not one of these (a timeout, "We couldn't respond to your request in time",
-/// a resource limit, "Something went wrong") does not say that the request was
-/// not applied.
+/// permission and not-found answers (the two refs share no commits or are not
+/// branches, a ref has no commit, the token cannot reach the repository). A
+/// duplicate is not in this list: see [`classify_pr_create_failure`]. A GraphQL
+/// error that is not one of these (a timeout, "We couldn't respond to your
+/// request in time", a resource limit, "Something went wrong") does not say
+/// that the request was not applied.
 const PR_CREATE_REFUSALS: [&str; 7] = [
     "No commits between",
     "Head sha can't be blank",
@@ -7779,7 +7779,7 @@ fn classify_pr_create_failure(error: &GhCreateError) -> PrCreateFailure {
     // listing may lag behind it, so it never retracts the record on its own:
     // the record stays, and the retry adopts the pull request once it is listed.
     // Checked before the status anchor, since the REST form matches that too.
-    if error.contains("already exists") {
+    if error.contains("pull request already exists") {
         return PrCreateFailure::Unknown;
     }
     let mut client_error = false;
