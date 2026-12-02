@@ -3171,11 +3171,13 @@ mod tests {
                 Some(crate::domain::task::WorkerHandoffStage::RecoveryRequired { .. })
             ));
             assert_eq!(started(&task), vec![1]);
+            assert_eq!(started(&fx.on_disk()), vec![1], "the durable start record is kept");
             assert_eq!(completions(&task), 1);
         }
         assert!(!agent.invocations().contains("claude"));
 
-        // Capacity does not change the outcome: the admitted review is not launched.
+        // Capacity does not change the outcome: the admitted review is not launched,
+        // and the interruption is recorded exactly once.
         drop(held);
         executor.poll_once_for_test().await;
         settle(&fx).await;
@@ -3183,6 +3185,13 @@ mod tests {
         settle(&fx).await;
         let task = fx.task().await;
         assert_eq!(task.status, TaskStatus::Error);
+        let recoveries = task
+            .activity
+            .iter()
+            .filter(|e| matches!(e.kind, ActivityKind::RecoveryRequired { .. }))
+            .count();
+        assert_eq!(recoveries, 1, "one interrupted attempt, one recovery outcome");
+        assert_eq!(started(&fx.on_disk()), vec![1], "still one durable start record");
         assert!(!agent.invocations().contains("claude"), "an admitted review is never launched again");
         assert!(!task.is_ready_to_execute(), "no coding Worker is launched");
     }
