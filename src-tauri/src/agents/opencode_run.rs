@@ -177,11 +177,9 @@ fn major_version(report: &str) -> Option<u64> {
 /// below 2 is refused. A probe that fails, times out or prints no version
 /// leaves the launch to report its own error, so an unrelated failure is never
 /// reported as a version problem. The probe runs the same program with the
-/// same environment as the launch. A probe whose tree cannot be confirmed ended
-/// refuses this launch, and its tree stays retained for recovery.
-// shortcut: that refusal binds one launch attempt only; the next attempt probes
-// again while the old probe tree may still run, upgrade by keying the probe to
-// the checkout the way CodeRabbit is keyed.
+/// same environment as the launch. A probe that cannot start, or whose tree
+/// cannot be confirmed ended, refuses this launch. The probe is keyed by its
+/// checkout, so a retained probe tree also refuses the next attempt.
 async fn check_opencode_version(
     program: &str,
     cwd: &std::path::Path,
@@ -196,14 +194,30 @@ async fn check_opencode_version(
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     // The probe's whole process group is ended on every path, not only its leader.
-    let stdout = match crate::acp::v1::process::run_bounded(&mut command, VERSION_PROBE_TIMEOUT, VERSION_PROBE_MAX_OUTPUT, std::future::pending()).await {
+    // Keyed by the checkout: a probe tree that is still retained refuses the
+    // next probe, so an unresolved probe cannot be bypassed by a retry.
+    let key = crate::worktree::checkout_resource_key(&cwd.to_string_lossy());
+    use crate::acp::v1::process::BoundedError;
+    let stdout = match crate::acp::v1::process::run_bounded_on(&key, &mut command, VERSION_PROBE_TIMEOUT, VERSION_PROBE_MAX_OUTPUT, std::future::pending()).await {
         Ok(run) if run.status.success() => run.stdout,
         // The probe's tree stays retained for recovery. Its start is refused,
         // because a process that may still run must not share the start.
-        Err(crate::acp::v1::process::BoundedError::Unconfirmed(reason)) => {
+        Err(BoundedError::Unconfirmed(reason)) => {
             return Err(format!("The OpenCode version probe could not be confirmed ended: {reason}"));
         }
-        _ => return Ok(()),
+        // A probe that did not start, including a refusal by an earlier tree on
+        // this checkout, fails the start rather than passing as success.
+        Err(BoundedError::NotStarted(reason)) => {
+            return Err(format!("The OpenCode version probe did not start: {reason}"));
+        }
+        Ok(_)
+        | Err(
+            BoundedError::Ended(_)
+            | BoundedError::OutputTooLarge(_)
+            | BoundedError::Read(_)
+            | BoundedError::TimedOut
+            | BoundedError::Cancelled,
+        ) => return Ok(()),
     };
     match major_version(&String::from_utf8_lossy(&stdout)) {
         Some(major) if major < 2 => Err(format!(
@@ -762,7 +776,10 @@ mod tests {
             .expect("target/debug directory");
         OpenCodeRunConfig {
             prompt: "make the change".into(),
-            working_dir: std::env::temp_dir(),
+            // Each run has its own checkout. The version probe is keyed by it, and
+            // runs in parallel on one shared directory would refuse each other.
+            // shortcut: this empty directory is left behind for the test process, upgrade by returning it to the test so it is removed on drop.
+            working_dir: tempfile::tempdir().expect("checkout directory").keep(),
             additional_dirs: Vec::new(),
             instructions: None,
             program: debug_dir
@@ -1006,6 +1023,21 @@ mod tests {
         };
         assert!(error.to_string().contains("version 1"), "{error}");
         assert!(error.to_string().contains("requires OpenCode V2"), "{error}");
+    }
+
+    /// A probe whose checkout still holds an unconfirmed tree must refuse the
+    /// launch. The stand-in reports V2, so only the refusal can make this an
+    /// error: a probe that ran would read the report as a pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_version_probe_is_not_read_as_success() {
+        let (_dir, program) = versioned_program("opencode v2.2.6");
+        let cwd = tempfile::tempdir().expect("checkout directory");
+        let key = crate::worktree::checkout_resource_key(cwd.path().to_str().unwrap());
+        crate::acp::v1::process::retain_for_test(&key, crate::process_tree::fake_authority(|_| false).0);
+        // Negative control: the `BoundedError::NotStarted` arm returns `Ok(())`.
+        let result = check_opencode_version(&program, cwd.path(), &[]).await;
+        assert!(result.is_err(), "a refused probe must refuse the start: {result:?}");
     }
 
     #[cfg(unix)]

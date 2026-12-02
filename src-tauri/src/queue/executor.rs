@@ -7312,6 +7312,22 @@ impl TaskExecutor {
                 }
             };
         }
+        // A helper process of an earlier run on this checkout (a review's CodeRabbit
+        // run or a version probe) that is not confirmed ended must end before a new
+        // run acts on the checkout. This is after the running check, so a live owner
+        // is refused there and never signalled. Nothing is recorded or launched before it.
+        let bound = match request {
+            StartRequest::Pending => std::time::Duration::ZERO,
+            StartRequest::Direct | StartRequest::NewAttempt { .. } => crate::process_tree::CONFIRM_WAIT,
+        };
+        if let Err(reason) = self.settle_retained_checkout(task_id, bound).await {
+            return match request {
+                StartRequest::Pending => Ok(false),
+                StartRequest::Direct | StartRequest::NewAttempt { .. } => Err(format!(
+                    "task {task_id} was not started: {reason} Nothing was recorded or launched."
+                )),
+            };
+        }
 
         // The authorized decision, when this is a new attempt. Read under the
         // lease below, and used again for the Git checks before anything is written.
@@ -8427,6 +8443,33 @@ impl TaskExecutor {
         self.unresolved_reason(task_id).await.is_some()
     }
 
+    /// The registry key of the Task's recorded checkout. `None` when the Task has
+    /// no recorded checkout. The same key is used by the CodeRabbit run and the
+    /// version probe, so all of them meet one entry.
+    async fn retained_checkout_key(&self, task_id: Uuid) -> Option<String> {
+        let tasks = self.tasks.read().await;
+        let path = tasks.get(&task_id)?.worktree_path.clone()?;
+        Some(crate::worktree::checkout_resource_key(&path))
+    }
+
+    /// Ends the retained helper trees on the Task's checkout, waiting at most
+    /// `bound`. `Ok(false)`: nothing is held. `Ok(true)`: held, and now confirmed
+    /// ended. `Err`: still unconfirmed. No permit is taken, and nothing is released
+    /// here: the registry drops a tree only when its supervisor confirmed the end.
+    async fn settle_retained_checkout(&self, task_id: Uuid, bound: std::time::Duration) -> Result<bool, String> {
+        let Some(key) = self.retained_checkout_key(task_id).await else {
+            return Ok(false);
+        };
+        if !crate::acp::v1::process::retained_unresolved_on(&key) {
+            return Ok(false);
+        }
+        crate::acp::v1::process::recover_retained_on(&key, bound).await;
+        if crate::acp::v1::process::retained_unresolved_on(&key) {
+            return Err("a helper process that ran on this checkout (an AI review's CodeRabbit run or an OpenCode version probe) is not confirmed ended. SlashIt asked it to end and could not confirm it. Ask for Stop again to retry.".to_string());
+        }
+        Ok(true)
+    }
+
     /// Retry the termination of an AI review whose tree was not confirmed ended,
     /// once and bounded. `Ok(false)` when nothing is held. On confirmation the
     /// entry is removed by identity, which releases it exactly once.
@@ -8458,12 +8501,16 @@ impl TaskExecutor {
     }
 
     /// Retry the termination of whichever owner of `task_id` holds an
-    /// unconfirmed tree: a Worker first, then an AI review.
+    /// unconfirmed tree: a Worker first, then an AI review, then a helper tree on
+    /// the Task's checkout.
     async fn retry_unconfirmed_termination(&self, task_id: Uuid) -> Result<bool, String> {
         if self.retry_worker_termination(task_id).await? {
             return Ok(true);
         }
-        self.retry_review_termination(task_id).await
+        if self.retry_review_termination(task_id).await? {
+            return Ok(true);
+        }
+        self.settle_retained_checkout(task_id, AGENT_SHUTDOWN_TIMEOUT).await
     }
 
     /// Test seam: whether the next termination retry is forced to fail.
@@ -9371,7 +9418,8 @@ impl TaskExecutor {
         };
         // Keyed by the checkout: a review that is still running on it, or whose
         // tree is unconfirmed, refuses the next review of that same checkout.
-        match run_bounded_on(working_dir, &mut command, CODERABBIT_TIMEOUT, CODERABBIT_MAX_OUTPUT, stopped).await {
+        let key = crate::worktree::checkout_resource_key(working_dir);
+        match run_bounded_on(&key, &mut command, CODERABBIT_TIMEOUT, CODERABBIT_MAX_OUTPUT, stopped).await {
             Ok(run) if run.status.success() => String::from_utf8_lossy(&run.stdout).into_owned(),
             Ok(run) => format!("CodeRabbit warning: {}", String::from_utf8_lossy(&run.stderr)),
             Err(BoundedError::Cancelled) => String::new(),
@@ -27734,6 +27782,153 @@ VERDICT: APPROVED"
             assert_eq!(w.executor.stop_task(w.task_id).await, Ok(()));
             assert!(!w.executor.task_unresolved(w.task_id).await);
             assert_eq!(w.executor.retry_unconfirmed_termination(w.task_id).await, Ok(false));
+        }
+
+        /// Records a Task checkout path and retains `authority` under that
+        /// checkout's key, as a helper tree that ran there would be. The
+        /// returned directory keeps the path's parent alive.
+        async fn retain_helper_tree_on_checkout(
+            w: &World,
+            authority: crate::process_tree::ProcessAuthority,
+        ) -> (tempfile::TempDir, String) {
+            let dir = tempfile::tempdir().expect("checkout directory");
+            let path = dir.path().join("checkout").to_string_lossy().into_owned();
+            w.executor.tasks.write().await.get_mut(&w.task_id).unwrap().worktree_path = Some(path.clone());
+            let key = crate::worktree::checkout_resource_key(&path);
+            crate::acp::v1::process::retain_for_test(&key, authority);
+            (dir, key)
+        }
+
+        /// The bytes of every `.toml` file under the test's config root, which
+        /// holds the Task boards.
+        fn board_bytes(w: &World) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+            let mut found = Vec::new();
+            let mut pending = vec![w.temps[0].path().to_path_buf()];
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(&dir).expect("readable config directory") {
+                    let path = entry.expect("directory entry").path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "toml") {
+                        let bytes = std::fs::read(&path).expect("readable config file");
+                        found.push((path, bytes));
+                    }
+                }
+            }
+            found.sort();
+            found
+        }
+
+        /// A live review holds the Task, so a conflicting Direct start is refused
+        /// by the running check before the retained-tree gate. The helper tree on
+        /// the checkout is never asked to end.
+        #[tokio::test]
+        async fn an_active_review_is_not_ended_by_a_conflicting_worker_start() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let w = world(Class::Created).await;
+            let (authority, kills) = crate::process_tree::fake_authority(|_| false);
+            let (_dir, key) = retain_helper_tree_on_checkout(&w, authority).await;
+            let _review = w.executor.register_fake_reviewing_owner_for_test(w.task_id).await;
+            // Negative control: `settle_retained_checkout` runs before the `is_task_running` check in `start_execution_under_lease`.
+            let lease = w.executor.lifecycle.acquire(w.task_id).await.unwrap();
+            let direct = w
+                .executor
+                .start_execution_under_lease(&lease, w.task_id, StartRequest::Direct, None)
+                .await;
+            drop(lease);
+            assert!(
+                direct.as_ref().is_err_and(|error| error.contains("already has an agent working on it")),
+                "a live review refuses the start: {direct:?}"
+            );
+            assert_eq!(kills.load(SeqCst), 0, "the checkout's helper tree was never asked to end");
+            assert!(crate::acp::v1::process::retained_unresolved_on(&key), "the helper tree is still retained");
+        }
+
+        /// A helper tree on the checkout that never confirms refuses a Worker
+        /// start. Nothing is recorded or launched, and the tree stays retained.
+        #[tokio::test]
+        async fn a_retained_helper_tree_blocks_a_worker_start() {
+            let w = world(Class::Created).await;
+            let agent = fake_agent().await;
+            let (authority, _kills) = crate::process_tree::fake_authority(|_| false);
+            let (_dir, key) = retain_helper_tree_on_checkout(&w, authority).await;
+            // Negative control: `start_execution_under_lease` does not call `settle_retained_checkout`.
+            let lease = w.executor.lifecycle.acquire(w.task_id).await.unwrap();
+            let direct = w
+                .executor
+                .start_execution_under_lease(&lease, w.task_id, StartRequest::Direct, None)
+                .await;
+            let pending = w
+                .executor
+                .start_execution_under_lease(&lease, w.task_id, StartRequest::Pending, None)
+                .await;
+            drop(lease);
+            assert!(
+                direct.as_ref().is_err_and(|error| {
+                    error.contains("not confirmed ended") && error.contains("Nothing was recorded or launched")
+                }),
+                "a Direct start is refused by the helper tree: {direct:?}"
+            );
+            assert_eq!(pending, Ok(false), "a Pending start declines quietly");
+            assert_eq!(agent.launches("claude"), 0, "no agent runs over the retained tree");
+            assert!(crate::acp::v1::process::retained_unresolved_on(&key), "the helper tree is still retained");
+        }
+
+        /// The authority confirms on its first kill, so the start's own recovery
+        /// releases the checkout. The start then goes past the gate without a
+        /// restart.
+        #[tokio::test]
+        async fn a_successful_recovery_lets_a_worker_start_without_a_restart() {
+            let w = world(Class::Created).await;
+            let _agent = fake_agent().await;
+            let (authority, _kills) = crate::process_tree::fake_authority(|attempt| attempt >= 1);
+            let (_dir, key) = retain_helper_tree_on_checkout(&w, authority).await;
+            // Negative control: replace the `recover_retained_on(&key, bound).await;` line in `settle_retained_checkout` with `let _ = bound;`.
+            let lease = w.executor.lifecycle.acquire(w.task_id).await.unwrap();
+            let direct = w
+                .executor
+                .start_execution_under_lease(&lease, w.task_id, StartRequest::Direct, None)
+                .await;
+            drop(lease);
+            assert!(
+                !direct.as_ref().is_err_and(|error| error.contains("not confirmed ended")),
+                "the gate lets the start through: {direct:?}"
+            );
+            assert!(!crate::acp::v1::process::retained_unresolved_on(&key), "the recovered tree is released");
+            w.end_run().await;
+        }
+
+        /// A failed recovery keeps the hold, and a failed retry changes no board
+        /// file. The authority fails on attempts 1 and 2 and confirms on attempt
+        /// 3: the Direct start is attempt 1, the first retry is 2, the second is 3.
+        #[tokio::test]
+        async fn a_failed_recovery_preserves_the_hold() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let w = world(Class::Created).await;
+            let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 3);
+            let (_dir, key) = retain_helper_tree_on_checkout(&w, authority).await;
+            let lease = w.executor.lifecycle.acquire(w.task_id).await.unwrap();
+            let direct = w
+                .executor
+                .start_execution_under_lease(&lease, w.task_id, StartRequest::Direct, None)
+                .await;
+            drop(lease);
+            assert!(direct.as_ref().is_err_and(|error| error.contains("not confirmed ended")), "{direct:?}");
+            let before = board_bytes(&w);
+            assert!(!before.is_empty(), "the board is on disk before the retries");
+            // Negative control: `settle_retained_checkout` returns `Ok(true)` while the tree is still unresolved.
+            assert!(
+                w.executor.retry_unconfirmed_termination(w.task_id).await.is_err(),
+                "attempt 2 is not confirmed"
+            );
+            assert_eq!(board_bytes(&w), before, "a failed retry changes no board file");
+            assert_eq!(
+                w.executor.retry_unconfirmed_termination(w.task_id).await,
+                Ok(true),
+                "attempt 3 confirms"
+            );
+            assert!(!crate::acp::v1::process::retained_unresolved_on(&key), "the confirmed tree is released");
+            assert_eq!(kills.load(SeqCst), 3, "one kill per attempt");
         }
 
         /// A Worker whose future ended before its cleanup confirmed the tree (a

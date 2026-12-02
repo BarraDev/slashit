@@ -6,7 +6,7 @@ Claude Code and OpenCode coding-run execution. The Agent Communication Protocol 
 
 - **mod.rs** - Declares the `coding_run`, `opencode_run`, `provider_lease`, `roles` and `runner` modules
 - **coding_run.rs** - `CodingRunner` and `CodingRunEvent`, the provider-neutral run boundary, over `runner.rs` (Claude) and `opencode_run.rs` (OpenCode over ACP)
-- **opencode_run.rs** - `OpenCodeRunner`: one `opencode acp` process per run under `OPENCODE_POLICY_CONTENT` (native V2 permissions: read, glob, grep, edit and shell; everything else denied). The shell runs as the host account and is not confined by `external_directory`. `skill` is refused by the deny rule. `opencode_worktree_remove` is allowed by `edit`: it refuses worktrees OpenCode did not register for the project, which excludes SlashIt Task Checkouts, but a registered worktree may still be removed, including with `force`. This is not an OS sandbox, `read` follows symlinks, Unix only. Read its module doc before changing the policy or the configuration directory's lifecycle. A run always names a `provider/model`: it selects it with `session/set_config_option` before the prompt and stops unless OpenCode reports that model as current. OpenCode's own default is never used. The configured executable must report OpenCode V2 through `--version`: a run first probes it (bounded, same program and environment as the launch) and refuses a report whose major version is below 2, while a probe that fails or prints no version is left to the launch's own error.
+- **opencode_run.rs** - `OpenCodeRunner`: one `opencode acp` process per run under `OPENCODE_POLICY_CONTENT` (native V2 permissions: read, glob, grep, edit and shell; everything else denied). The shell runs as the host account and is not confined by `external_directory`. `skill` is refused by the deny rule. `opencode_worktree_remove` is allowed by `edit`: it refuses worktrees OpenCode did not register for the project, which excludes SlashIt Task Checkouts, but a registered worktree may still be removed, including with `force`. This is not an OS sandbox, `read` follows symlinks, Unix only. Read its module doc before changing the policy or the configuration directory's lifecycle. A run always names a `provider/model`: it selects it with `session/set_config_option` before the prompt and stops unless OpenCode reports that model as current. OpenCode's own default is never used. The configured executable must report OpenCode V2 through `--version`: a run first probes it (bounded, same program and environment as the launch) and refuses a report whose major version is below 2. A probe that cannot start, or whose tree is not confirmed ended, refuses the start; a probe that runs but prints no version is left to the launch's own error. The probe is keyed by its checkout (`checkout_resource_key`), as the CodeRabbit run is, so a retained probe tree also refuses the next start on that checkout.
 - **roles.rs** - `roles::AgentRole`, `AgentSlot` and `AgentSlotStatus`
 - **runner.rs** - `ClaudeRunner`, which runs the Claude Code CLI and streams `CodingRunEvent`s
 
@@ -106,7 +106,9 @@ started at spawn, then closes it; the CLI reads stdin to EOF before it starts.
 An argument is capped at 128 KiB on Linux and is readable by any local
 process. The appended system prompt (Workspace instructions) goes by owner-only
 `--append-system-prompt-file` (`AppendPromptFile`) in the runtime directory, or
-`~/.local/share/slashit/run` without `XDG_RUNTIME_DIR`, never `/tmp`. Claude
+`~/.local/share/slashit/run` without `XDG_RUNTIME_DIR`, never `/tmp`. The
+`--settings` file of an isolated run goes to the same private directory, for the
+same reason: it holds pinned credentials and endpoints. Claude
 Code 2.1.330 accepts the flag; the oldest CLI that does is unknown.
 
 - The writer starts at spawn and runs alongside the stdout and stderr

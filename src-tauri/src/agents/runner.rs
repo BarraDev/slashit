@@ -711,19 +711,20 @@ const SETTINGS_FILE_FAILURE: &str =
 ///
 /// The argument list carries only the path. Any local user can read another
 /// process's argv through `/proc/<pid>/cmdline`, so the settings must not be
-/// there. On Windows the file lives in the user's temporary directory, whose
-/// default access control belongs to that user; no explicit DACL is set.
+/// there. The file lives in the private run directory ([`private_run_dir`]),
+/// not in the temporary directory and never in a user checkout.
 struct IsolatedSettingsFile(tempfile::TempPath);
 
 impl IsolatedSettingsFile {
     /// Writes the settings of an isolated run for `child_env`, `working_dir`
-    /// and `instruction_env` into a new file in the system temporary directory.
+    /// and `instruction_env` into a new file in the private run directory.
     fn create(
         child_env: &[(std::ffi::OsString, std::ffi::OsString)],
         working_dir: &std::path::Path,
         instruction_env: Option<(&str, &str)>,
     ) -> Result<Self, String> {
-        Self::create_in(&std::env::temp_dir(), child_env, working_dir, instruction_env)
+        let dir = private_run_dir().ok_or_else(|| SETTINGS_FILE_FAILURE.to_string())?;
+        Self::create_in(&dir, child_env, working_dir, instruction_env)
     }
 
     /// [`Self::create`] in `dir`. Fails closed: if the file cannot be created
@@ -787,6 +788,22 @@ fn prompt_file_dir_from(
     data_local_dir.map(|dir| dir.join("slashit").join("run"))
 }
 
+/// The owner-only directory for per-run files that hold credentials or
+/// instructions: the directory chosen by [`prompt_file_dir_from`], created with
+/// mode `0700`. `None` when no directory can be chosen or created.
+fn private_run_dir() -> Option<std::path::PathBuf> {
+    let dir = prompt_file_dir_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), dirs::data_local_dir())?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).ok()?;
+    Some(dir)
+}
+
 #[cfg(test)]
 mod prompt_file_location_tests {
     use super::prompt_file_dir_from;
@@ -809,21 +826,7 @@ impl AppendPromptFile {
     /// Writes `text` to a new owner-only file in the directory chosen by
     /// [`prompt_file_dir_from`].
     fn create(text: &str) -> Result<Self, String> {
-        let dir = prompt_file_dir_from(
-            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
-            dirs::data_local_dir(),
-        )
-        .ok_or_else(|| PROMPT_FILE_FAILURE.to_string())?;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&dir)
-            .map_err(|_| PROMPT_FILE_FAILURE.to_string())?;
+        let dir = private_run_dir().ok_or_else(|| PROMPT_FILE_FAILURE.to_string())?;
         Self::create_in(&dir, text)
     }
 
@@ -2833,6 +2836,16 @@ mod launch_policy_tests {
         assert_eq!(mode, 0o600);
         let name = file.path().file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with(SETTINGS_FILE_PREFIX) && name.ends_with(".json"), "{name}");
+    }
+
+    /// The settings file is never written into the Task Checkout it configures,
+    /// so it cannot be committed or read as part of the checkout's content.
+    #[test]
+    fn isolated_settings_file_is_never_created_in_the_task_checkout() {
+        let checkout = tempfile::TempDir::new().unwrap();
+        let file = IsolatedSettingsFile::create(&[], checkout.path(), None).unwrap();
+        assert!(!file.path().starts_with(checkout.path()), "{:?} is inside the checkout", file.path());
+        // Negative control: the file is created under `working_dir` instead of `private_run_dir()`.
     }
 
     #[test]

@@ -542,6 +542,13 @@ pub(crate) fn same_path(a: &str, b: &str) -> bool {
     canonical(a) == canonical(b)
 }
 
+/// The registry key of a Task Checkout: its path with every symlink resolved, as
+/// far as the filesystem says, so an alias and the path Git recorded compare equal.
+/// It still resolves when the directory is gone, unlike `same_path`.
+pub(crate) fn checkout_resource_key(path: &str) -> String {
+    resolved_path(Path::new(path)).to_string_lossy().into_owned()
+}
+
 #[cfg(all(test, unix))]
 mod same_path_tests {
     use super::same_path;
@@ -574,6 +581,29 @@ mod same_path_tests {
         let missing = missing.to_str().unwrap();
         assert!(!same_path(missing, resolved));
         assert!(same_path(missing, missing));
+    }
+
+    #[test]
+    fn checkout_resource_key_names_a_symlink_alias_and_a_missing_tail_the_same() {
+        use super::checkout_resource_key;
+        let root = tempfile::tempdir().expect("tempdir");
+        let real = root.path().join("real");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let alias = root.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        // `x` does not exist, so the key must resolve a missing tail the same way through either path.
+        let through_alias = alias.join("x");
+        let through_real = real.join("x");
+        let key = checkout_resource_key(through_real.to_str().unwrap());
+        // Negative control: `checkout_resource_key` returns its input string unchanged.
+        assert_eq!(checkout_resource_key(through_alias.to_str().unwrap()), key, "the alias and the real path share one key");
+        assert_ne!(
+            checkout_resource_key(other.join("x").to_str().unwrap()),
+            key,
+            "a different directory has a different key"
+        );
     }
 }
 

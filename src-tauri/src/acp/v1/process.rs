@@ -448,20 +448,24 @@ pub(crate) async fn run_bounded_with(
     registry: &RunRegistry,
     launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
 ) -> Result<BoundedRun, BoundedError> {
-    if let Some(resource) = resource.filter(|resource| registry.unresolved_for(resource)) {
-        // Refused before any process exists, so "not started" is accurate. The
-        // retained tree stays reachable for recovery.
-        return Err(BoundedError::NotStarted(std::io::Error::other(format!(
-            "an earlier process on {resource} is not confirmed ended; this run is refused until it is"
-        ))));
-    }
+    // Refused before any process exists, so "not started" is accurate. The
+    // reservation holds the resource until the tree is registered below, so the
+    // check and the registration cannot be interleaved by another launch.
+    let admission = registry.admit(resource).map_err(|()| {
+        BoundedError::NotStarted(std::io::Error::other(format!(
+            "an earlier process on {} is not confirmed ended, or is still starting; this run is refused until it is",
+            resource.unwrap_or_default()
+        )))
+    })?;
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let deadline = tokio::time::Instant::now() + timeout;
     // Registered at creation, so a run that is still in flight is reachable by
     // recovery and by shutdown, not only after its future is dropped.
-    let launched = match launch_supervised(command, None, Box::new(()), launch, |authority| {
+    let launched = launch_supervised(command, None, Box::new(()), launch, |authority| {
         registry.register(resource.map(str::to_owned), authority.clone())
-    }) {
+    });
+    drop(admission);
+    let launched = match launched {
         Ok(launched) => launched,
         Err(LaunchFailure::NotCreated(error) | LaunchFailure::LeaseNotMarked(error)) => {
             return Err(BoundedError::NotStarted(error));
@@ -531,7 +535,15 @@ impl Drop for RunOwner {
 /// control channel exists, so a registry is what keeps a tree reachable after its
 /// caller is gone, and what lets shutdown reach a run that is still in flight. A
 /// tree leaves it once a confirmed end is observed; see [`RunRegistry::recover`].
-pub(crate) struct RunRegistry(StdMutex<Vec<RetainedRun>>);
+pub(crate) struct RunRegistry(StdMutex<RegistryState>);
+
+/// The retained trees, and the resources a launch holds while it creates its tree.
+struct RegistryState {
+    retained: Vec<RetainedRun>,
+    /// A resource held from admission until its tree is registered, so two
+    /// launches on one resource cannot both pass the check.
+    reserved: Vec<String>,
+}
 
 /// A retained tree and the resource its run acts on, if it has one.
 struct RetainedRun {
@@ -539,24 +551,58 @@ struct RetainedRun {
     authority: ProcessAuthority,
 }
 
+/// A resource reserved for one launch. The reservation ends when the guard drops.
+struct Admission<'a> {
+    registry: &'a RunRegistry,
+    resource: Option<String>,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if let Some(resource) = self.resource.take() {
+            lock(&self.registry.0).reserved.retain(|reserved| *reserved != resource);
+        }
+    }
+}
+
 /// The registry of this process. Every bounded run tree is kept here until confirmed.
 pub(crate) static RETAINED: RunRegistry = RunRegistry::new();
 
 impl RunRegistry {
     pub(crate) const fn new() -> Self {
-        Self(StdMutex::new(Vec::new()))
+        Self(StdMutex::new(RegistryState { retained: Vec::new(), reserved: Vec::new() }))
     }
 
     fn register(&self, resource: Option<String>, authority: ProcessAuthority) {
-        let mut retained = lock(&self.0);
-        retained.retain(|held| !is_confirmed(&held.authority));
-        retained.push(RetainedRun { resource, authority });
+        let mut state = lock(&self.0);
+        state.retained.retain(|held| !is_confirmed(&held.authority));
+        state.retained.push(RetainedRun { resource, authority });
+    }
+
+    /// Checks `resource` and reserves it under one lock take. Refused while an
+    /// unconfirmed tree on it is retained, or another launch on it is in progress.
+    /// `None` never reserves.
+    fn admit(&self, resource: Option<&str>) -> Result<Admission<'_>, ()> {
+        let Some(resource) = resource else {
+            return Ok(Admission { registry: self, resource: None });
+        };
+        let mut state = lock(&self.0);
+        let retained = state
+            .retained
+            .iter()
+            .any(|held| held.resource.as_deref() == Some(resource) && !is_confirmed(&held.authority));
+        if retained || state.reserved.iter().any(|reserved| reserved == resource) {
+            return Err(());
+        }
+        state.reserved.push(resource.to_owned());
+        Ok(Admission { registry: self, resource: Some(resource.to_owned()) })
     }
 
     /// Whether an unconfirmed tree of a run on `resource` is still retained.
     /// Matches the resource exactly, never by executable name.
     fn unresolved_for(&self, resource: &str) -> bool {
         lock(&self.0)
+            .retained
             .iter()
             .any(|held| held.resource.as_deref() == Some(resource) && !is_confirmed(&held.authority))
     }
@@ -564,7 +610,12 @@ impl RunRegistry {
     /// Drops the confirmed trees. Called when a run finishes, so an ordinary run
     /// leaves nothing behind.
     fn prune(&self) {
-        lock(&self.0).retain(|held| !is_confirmed(&held.authority));
+        lock(&self.0).retained.retain(|held| !is_confirmed(&held.authority));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock(&self.0).retained.len()
     }
 
     /// Requests the end of every retained tree that is not yet confirmed, waiting
@@ -572,14 +623,26 @@ impl RunRegistry {
     /// retained. This is the explicit recovery path for callers that need the
     /// tree's resources released, and for shutdown.
     pub(crate) async fn recover(&self, bound: Duration) -> usize {
+        self.recover_on(None, bound).await
+    }
+
+    /// [`RunRegistry::recover`] for the trees on `resource`, or on every resource
+    /// when `None`. Only a tree whose supervisor confirmed its end leaves the
+    /// registry, and never by key.
+    pub(crate) async fn recover_on(&self, resource: Option<&str>, bound: Duration) -> usize {
         let pending: Vec<ProcessAuthority> = {
-            let mut retained = lock(&self.0);
-            retained.retain(|held| !is_confirmed(&held.authority));
-            retained.iter().map(|held| held.authority.clone()).collect()
+            let mut state = lock(&self.0);
+            state.retained.retain(|held| !is_confirmed(&held.authority));
+            state
+                .retained
+                .iter()
+                .filter(|held| resource.is_none_or(|resource| held.resource.as_deref() == Some(resource)))
+                .map(|held| held.authority.clone())
+                .collect()
         };
         // Concurrent, so one tree that cannot be confirmed does not delay the others.
         let outcomes = futures::future::join_all(pending.iter().map(|authority| authority.end(bound))).await;
-        lock(&self.0).retain(|held| !is_confirmed(&held.authority));
+        lock(&self.0).retained.retain(|held| !is_confirmed(&held.authority));
         outcomes.iter().filter(|outcome| outcome.is_err()).count()
     }
 }
@@ -595,6 +658,129 @@ fn is_confirmed(authority: &ProcessAuthority) -> bool {
 /// [`RunRegistry::recover`] on the process registry.
 pub(crate) async fn recover_retained(bound: Duration) -> usize {
     RETAINED.recover(bound).await
+}
+
+/// Whether an unconfirmed tree on `resource` is retained in the process registry.
+pub(crate) fn retained_unresolved_on(resource: &str) -> bool {
+    RETAINED.unresolved_for(resource)
+}
+
+/// [`RunRegistry::recover_on`] for `resource` on the process registry.
+pub(crate) async fn recover_retained_on(resource: &str, bound: Duration) -> usize {
+    RETAINED.recover_on(Some(resource), bound).await
+}
+
+/// Retains `authority` under `resource`, as a launch does, for tests of the gate.
+#[cfg(all(test, unix))]
+pub(crate) fn retain_for_test(resource: &str, authority: ProcessAuthority) {
+    RETAINED.register(Some(resource.to_owned()), authority);
+}
+
+/// Admission, targeted recovery and release in a [`RunRegistry`]. The owners are
+/// fakes, and these are not unix-only, so they run on every platform.
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use crate::process_tree::fake_authority;
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    #[tokio::test]
+    async fn a_retained_tree_on_a_resource_refuses_admission_and_leaves_others_alone() {
+        let registry = RunRegistry::new();
+        registry.register(Some("A".to_owned()), fake_authority(|_| false).0);
+        // Negative control: `admit` refuses every resource while any tree is retained, not only the tree's own resource.
+        assert!(registry.admit(Some("A")).is_err(), "the resource of the retained tree is refused");
+        assert!(registry.admit(Some("B")).is_ok(), "another resource is admitted");
+        assert!(registry.admit(None).is_ok(), "a run with no resource is never refused");
+    }
+
+    #[test]
+    fn two_admissions_on_one_resource_admit_exactly_one() {
+        let registry = RunRegistry::new();
+        // Negative control: `admit` stops recording its reservation, so a second admission passes while the first is held.
+        let first = registry.admit(Some("K")).unwrap();
+        assert!(registry.admit(Some("K")).is_err(), "a second admission waits for the first");
+        drop(first);
+        assert!(registry.admit(Some("K")).is_ok(), "the reservation ends with its guard");
+    }
+
+    #[tokio::test]
+    async fn recover_on_a_resource_never_removes_another_resource_tree() {
+        let registry = RunRegistry::new();
+        let (retained_a, kills_a) = fake_authority(|_| false);
+        registry.register(Some("A".to_owned()), retained_a);
+        registry.register(Some("B".to_owned()), fake_authority(|attempt| attempt >= 1).0);
+        // Negative control: `recover_on` ignores its resource filter and asks every retained tree to end.
+        assert_eq!(registry.recover_on(Some("B"), Duration::from_secs(5)).await, 0, "the confirmed B tree ends");
+        assert!(registry.unresolved_for("A"), "the A tree is still retained");
+        assert_eq!(registry.len(), 1, "only the confirmed B tree left the registry");
+        assert_eq!(kills_a.load(SeqCst), 0, "the A owner was never asked to end");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_recovery_keeps_the_tree_retained() {
+        let registry = RunRegistry::new();
+        registry.register(Some("K".to_owned()), fake_authority(|attempt| attempt >= 2).0);
+        // Negative control: `recover_on` removes the matching trees from the registry before it awaits their ends.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            registry.recover_on(Some("K"), Duration::from_secs(60)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the recovery was still waiting when it was cancelled");
+        assert!(registry.unresolved_for("K"), "a cancelled recovery keeps its tree retained");
+        assert_eq!(registry.len(), 1, "the tree was not removed by the cancelled call");
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_tree_is_released_once_and_never_by_key() {
+        let registry = RunRegistry::new();
+        let (first, first_kills) = fake_authority(|attempt| attempt == 1);
+        registry.register(Some("K".to_owned()), first);
+        // Two recoveries of one key run at once. Each takes its snapshot while the tree is still unconfirmed.
+        let (one, two) = tokio::join!(
+            registry.recover_on(Some("K"), Duration::from_secs(5)),
+            registry.recover_on(Some("K"), Duration::from_secs(5)),
+        );
+        assert_eq!((one, two), (0, 0), "both recoveries see the tree confirmed");
+        registry.register(Some("K".to_owned()), fake_authority(|_| false).0);
+        // Negative control: `recover_on` drops its snapshot's trees by resource key (the final `retain` matches the resource) instead of by confirmed end.
+        assert_eq!(
+            registry.recover_on(Some("K"), Duration::from_millis(50)).await,
+            1,
+            "the unconfirmed tree stays unconfirmed"
+        );
+        assert!(registry.unresolved_for("K"), "an unconfirmed tree under the same key stays retained");
+        assert_eq!(registry.len(), 1, "only the unconfirmed tree remains");
+        assert!(first_kills.load(SeqCst) <= 2, "the confirmed tree was asked to end at most twice");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_concurrent_runs_on_one_resource_admit_exactly_one_launch() {
+        let registry = RunRegistry::new();
+        let launches = AtomicUsize::new(0);
+        let mut command_a = Command::new("/bin/sh");
+        command_a.args(["-c", "sleep 1"]);
+        let mut command_b = Command::new("/bin/sh");
+        command_b.args(["-c", "sleep 1"]);
+        // Negative control: `admit` accepts a resource while an unconfirmed tree on it is retained (the `retained ||` check is removed).
+        let (first, second) = tokio::join!(
+            run_bounded_with(&mut command_a, Duration::from_secs(5), 1024, std::future::pending(), Some("K"), &registry, |command| {
+                launches.fetch_add(1, SeqCst);
+                start_tree(command)
+            }),
+            run_bounded_with(&mut command_b, Duration::from_secs(5), 1024, std::future::pending(), Some("K"), &registry, |command| {
+                launches.fetch_add(1, SeqCst);
+                start_tree(command)
+            }),
+        );
+        assert!(first.is_ok(), "the first run completes: {first:?}");
+        assert!(matches!(second, Err(BoundedError::NotStarted(_))), "the second run is refused before its launch: {second:?}");
+        assert_eq!(launches.load(SeqCst), 1, "exactly one launch");
+    }
 }
 
 /// The bounded collection in [`run_bounded`]: both streams to their end, then the
@@ -1672,7 +1858,7 @@ mod run_bounded_tests {
 
         assert!(matches!(error, BoundedError::Ended(_)), "{error:?}");
         assert!(marker.exists(), "the process was created before the failure");
-        assert!(lock(&registry.0).is_empty(), "a confirmed end is not retained");
+        assert!(lock(&registry.0).retained.is_empty(), "a confirmed end is not retained");
     }
 
     /// Unix model: the first group signal fails before the reap, and the group
@@ -1709,9 +1895,9 @@ mod run_bounded_tests {
         .expect_err("the group outlives the run's bound");
 
         assert!(matches!(error, BoundedError::Unconfirmed(_)), "{error:?}");
-        assert_eq!(lock(&registry.0).len(), 1, "the unconfirmed owner is retained");
+        assert_eq!(lock(&registry.0).retained.len(), 1, "the unconfirmed owner is retained");
         assert_eq!(registry.recover(CONFIRM_WAIT).await, 0, "recovery confirms the emptied group");
-        assert!(lock(&registry.0).is_empty(), "a confirmed owner leaves the registry once");
+        assert!(lock(&registry.0).retained.is_empty(), "a confirmed owner leaves the registry once");
         assert_eq!(kernel.signals.load(std::sync::atomic::Ordering::SeqCst), 1, "no signal after the reap");
     }
 
@@ -1902,7 +2088,7 @@ mod run_bounded_tests {
         .expect("the group is observed empty after the reap");
         assert!(run.status.success());
         assert_eq!(kernel.failing.load(std::sync::atomic::Ordering::SeqCst), 1, "one failure was consumed");
-        assert!(lock(&registry.0).is_empty(), "a confirmed tree is not retained");
+        assert!(lock(&registry.0).retained.is_empty(), "a confirmed tree is not retained");
     }
 
     /// A run that confirms its tree is never retained, so the registry holds
@@ -1916,7 +2102,7 @@ mod run_bounded_tests {
             .await
             .expect("the run finishes with its tree confirmed");
         assert!(run.status.success());
-        assert!(lock(&registry.0).is_empty(), "an ordinary run is not retained");
+        assert!(lock(&registry.0).retained.is_empty(), "an ordinary run is not retained");
     }
 
     /// A run that is still in flight, with its future alive and never cancelled, is
@@ -1936,17 +2122,17 @@ mod run_bounded_tests {
 
         // The owner is registered inside the launch, before the run future waits.
         for _ in 0..500 {
-            if !lock(&registry.0).is_empty() {
+            if !lock(&registry.0).retained.is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(lock(&registry.0).len(), 1, "the in-flight run is registered");
+        assert_eq!(lock(&registry.0).retained.len(), 1, "the in-flight run is registered");
         assert_eq!(registry.recover(CONFIRM_WAIT).await, 0, "recovery ends the in-flight tree");
 
         let run = task.await.expect("the run task completes").expect("an ended run reports its status");
         assert!(!run.status.success(), "the run was ended, not completed: {:?}", run.status);
-        assert!(lock(&registry.0).is_empty(), "a confirmed in-flight run leaves the registry");
+        assert!(lock(&registry.0).retained.is_empty(), "a confirmed in-flight run leaves the registry");
     }
 
     /// Stdout over its cap is reported at once, even while a background
@@ -2034,5 +2220,349 @@ mod f5_launch_measurement {
                 launches[launches.len() - 1]
             );
         }
+    }
+
+    /// The runtime a case drives its launches and its ticker on.
+    #[derive(Clone, Copy)]
+    enum F5Runtime {
+        Current,
+        Multi(usize),
+    }
+
+    /// One F5 case. Each round starts `tasks` launches together, with one
+    /// ticker running over the round. `tasks: 0` measures the ticker's idle floor.
+    #[derive(Clone, Copy)]
+    struct F5Case {
+        name: &'static str,
+        runtime: F5Runtime,
+        leased: bool,
+        tasks: usize,
+        delay: Duration,
+    }
+
+    /// Rounds per case, so each percentile has 200 gap samples.
+    const F5_RUNS: usize = 200;
+
+    /// One launch, timed on the thread that polls it. The timing includes the
+    /// lease acquire and spawn mark when leased, the injected delay, and the
+    /// spawn itself, which includes the child's pre-exec work.
+    async fn f5_launch(path: std::path::PathBuf, leased: bool, delay: Duration, attempt: u64) -> Duration {
+        let mut command = Command::new("true");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        let lease = if leased {
+            let mut lease = acquire(&path).expect("acquire").expect("unix lease");
+            lease.bind_attempt(crate::agents::provider_lease::Attempt {
+                id: attempt,
+                nonce: 0xF5,
+            });
+            Some(lease)
+        } else {
+            None
+        };
+        let launched = launch_supervised(
+            &mut command,
+            lease.as_ref(),
+            Box::new(()),
+            move |command| {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                start_tree(command)
+            },
+            |_| {},
+        );
+        let elapsed = started.elapsed();
+        match launched {
+            Ok(launched) => drop(launched),
+            Err(LaunchFailure::NotCreated(error)) => panic!("the launch was not created: {error}"),
+            Err(LaunchFailure::LeaseNotMarked(error)) => panic!("the lease was not marked: {error}"),
+            Err(LaunchFailure::Created { message, .. }) => panic!("the launch was created and ended: {message}"),
+        }
+        elapsed
+    }
+
+    /// Returns every launch latency and one worst ticker gap per round.
+    async fn f5_rounds(case: F5Case, dir: std::path::PathBuf) -> (Vec<Duration>, Vec<Duration>) {
+        let mut launches = Vec::new();
+        let mut gaps = Vec::new();
+        for run in 0..F5_RUNS {
+            let flag = Arc::new(AtomicBool::new(false));
+            let stop = flag.clone();
+            let ticker = tokio::spawn(async move {
+                let mut last = Instant::now();
+                let mut worst = Duration::ZERO;
+                while !stop.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    worst = worst.max(last.elapsed());
+                    last = Instant::now();
+                }
+                worst
+            });
+            let mut round = Vec::with_capacity(case.tasks);
+            for index in 0..case.tasks {
+                let path = dir.join(format!("run{run}-{index}.lock"));
+                let attempt = (run * case.tasks + index) as u64 + 1;
+                round.push(tokio::spawn(f5_launch(path, case.leased, case.delay, attempt)));
+            }
+            for handle in round {
+                launches.push(handle.await.expect("launch task"));
+            }
+            flag.store(true, Ordering::SeqCst);
+            gaps.push(ticker.await.expect("ticker"));
+            // Keeps rounds apart, so one round's supervisor work is not the next round's.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        (launches, gaps)
+    }
+
+    fn f5_ms(value: Duration) -> String {
+        format!("{:.3}ms", value.as_secs_f64() * 1e3)
+    }
+
+    /// Nearest-rank percentiles. Sorts the samples in place.
+    fn f5_summary(samples: &mut [Duration]) -> String {
+        if samples.is_empty() {
+            return "no samples".to_string();
+        }
+        samples.sort();
+        let len = samples.len();
+        let at = |percent: usize| samples[(len * percent).div_ceil(100).max(1) - 1];
+        format!(
+            "p50={} p95={} p99={} max={}",
+            f5_ms(at(50)),
+            f5_ms(at(95)),
+            f5_ms(at(99)),
+            f5_ms(at(100))
+        )
+    }
+
+    /// The filesystem type of `path`, as `stat -f -c %T` reports it.
+    fn f5_fs_type(path: &std::path::Path) -> String {
+        std::process::Command::new("stat")
+            .args(["-f", "-c", "%T"])
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    /// Runs one case and prints one `F5-MEASURE` line. The lease directory comes
+    /// from `tempfile`, so it follows TMPDIR; the line records both.
+    fn f5_measure_case(case: F5Case) {
+        let runtime = match case.runtime {
+            F5Runtime::Current => tokio::runtime::Builder::new_current_thread().enable_all().build(),
+            F5Runtime::Multi(workers) => tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build(),
+        }
+        .expect("runtime");
+        let runtime_label = match case.runtime {
+            F5Runtime::Current => "current_thread".to_string(),
+            F5Runtime::Multi(workers) => format!("multi_thread_{workers}"),
+        };
+        let tmpdir = std::env::var("TMPDIR").unwrap_or_else(|_| "unset".to_string());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs_type = f5_fs_type(dir.path());
+        let (mut launches, mut gaps) = runtime.block_on(f5_rounds(case, dir.path().to_path_buf()));
+        eprintln!(
+            "F5-MEASURE case={} runtime={} leased={} tasks={} delay_ms={} runs={} launch_samples={} gap_samples={} TMPDIR={} lease_dir={} fs_type={} launch[{}] worst_gap[{}]",
+            case.name,
+            runtime_label,
+            case.leased,
+            case.tasks,
+            case.delay.as_millis(),
+            F5_RUNS,
+            launches.len(),
+            gaps.len(),
+            tmpdir,
+            dir.path().display(),
+            fs_type,
+            f5_summary(&mut launches),
+            f5_summary(&mut gaps)
+        );
+    }
+
+    const F5_NONE: Duration = Duration::ZERO;
+    const F5_DELAY: Duration = Duration::from_millis(50);
+
+    /// Baseline: the same launch seam with no lease, so no acquire, mark or pre-exec sync.
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_no_lease_current_thread() {
+        f5_measure_case(F5Case {
+            name: "f5_no_lease_current_thread",
+            runtime: F5Runtime::Current,
+            leased: false,
+            tasks: 1,
+            delay: F5_NONE,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_no_lease_multi_thread_4() {
+        f5_measure_case(F5Case {
+            name: "f5_no_lease_multi_thread_4",
+            runtime: F5Runtime::Multi(4),
+            leased: false,
+            tasks: 1,
+            delay: F5_NONE,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_lease_current_thread() {
+        f5_measure_case(F5Case {
+            name: "f5_lease_current_thread",
+            runtime: F5Runtime::Current,
+            leased: true,
+            tasks: 1,
+            delay: F5_NONE,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_lease_multi_thread_2() {
+        f5_measure_case(F5Case {
+            name: "f5_lease_multi_thread_2",
+            runtime: F5Runtime::Multi(2),
+            leased: true,
+            tasks: 1,
+            delay: F5_NONE,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_lease_multi_thread_4() {
+        f5_measure_case(F5Case {
+            name: "f5_lease_multi_thread_4",
+            runtime: F5Runtime::Multi(4),
+            leased: true,
+            tasks: 1,
+            delay: F5_NONE,
+        });
+    }
+
+    /// Concurrent launches, four at once on one thread.
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_lease_current_thread_n4() {
+        f5_measure_case(F5Case {
+            name: "f5_lease_current_thread_n4",
+            runtime: F5Runtime::Current,
+            leased: true,
+            tasks: 4,
+            delay: F5_NONE,
+        });
+    }
+
+    /// Concurrent launches, four at once on four worker threads.
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_lease_multi_thread_4_n4() {
+        f5_measure_case(F5Case {
+            name: "f5_lease_multi_thread_4_n4",
+            runtime: F5Runtime::Multi(4),
+            leased: true,
+            tasks: 4,
+            delay: F5_NONE,
+        });
+    }
+
+    /// The same seam with the injected 50 ms spawn delay, which the launch closure sleeps on the polling thread.
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_delayed_no_lease_current_thread() {
+        f5_measure_case(F5Case {
+            name: "f5_delayed_no_lease_current_thread",
+            runtime: F5Runtime::Current,
+            leased: false,
+            tasks: 1,
+            delay: F5_DELAY,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_delayed_lease_current_thread() {
+        f5_measure_case(F5Case {
+            name: "f5_delayed_lease_current_thread",
+            runtime: F5Runtime::Current,
+            leased: true,
+            tasks: 1,
+            delay: F5_DELAY,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_delayed_lease_multi_thread_2() {
+        f5_measure_case(F5Case {
+            name: "f5_delayed_lease_multi_thread_2",
+            runtime: F5Runtime::Multi(2),
+            leased: true,
+            tasks: 1,
+            delay: F5_DELAY,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_delayed_lease_multi_thread_4() {
+        f5_measure_case(F5Case {
+            name: "f5_delayed_lease_multi_thread_4",
+            runtime: F5Runtime::Multi(4),
+            leased: true,
+            tasks: 1,
+            delay: F5_DELAY,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_delayed_lease_current_thread_n4() {
+        f5_measure_case(F5Case {
+            name: "f5_delayed_lease_current_thread_n4",
+            runtime: F5Runtime::Current,
+            leased: true,
+            tasks: 4,
+            delay: F5_DELAY,
+        });
+    }
+
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_delayed_lease_multi_thread_4_n4() {
+        f5_measure_case(F5Case {
+            name: "f5_delayed_lease_multi_thread_4_n4",
+            runtime: F5Runtime::Multi(4),
+            leased: true,
+            tasks: 4,
+            delay: F5_DELAY,
+        });
+    }
+
+    /// Ticker floor: no launches, so the worst gap is the 1 ms sleep loop's own
+    /// wake-up jitter. Read every other gap against this line.
+    #[test]
+    #[ignore = "F5 measurement; run by name with --exact, never in CI"]
+    fn f5_ticker_floor_current_thread() {
+        f5_measure_case(F5Case {
+            name: "f5_ticker_floor_current_thread",
+            runtime: F5Runtime::Current,
+            leased: false,
+            tasks: 0,
+            delay: F5_NONE,
+        });
     }
 }
