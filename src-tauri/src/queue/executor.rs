@@ -4183,6 +4183,13 @@ impl TaskExecutor {
         if !self.pr_statuses.admit(observation).await {
             return Ok(());
         }
+        // A merge recorded by an earlier reading while this one waited for the
+        // lease is final, so this open or closed reading decides nothing.
+        if observation.state != crate::pr_status::PrState::Merged
+            && self.merge_on_record(task_id, &observation.key).await
+        {
+            return Ok(());
+        }
         // G2, decided on the Task before any owner is ended. Only a published
         // Human Review correction can move here: an open pull request at the
         // approved commit, with its publication recorded. Anything else
@@ -4369,6 +4376,11 @@ impl TaskExecutor {
             .get(&task_id)
             .is_some_and(|t| in_pr_lifecycle(t) && links_pull_request(t, key))
         {
+            return;
+        }
+        // A merge that an earlier reading recorded while this one waited for the
+        // lease is final: it is not finished again, whatever column the Task is in.
+        if self.merge_on_record(task_id, key).await {
             return;
         }
 
