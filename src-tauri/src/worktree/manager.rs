@@ -1224,6 +1224,20 @@ impl WorktreeManager {
         branch: &str,
         base: ResolvedBase,
     ) -> Result<(WorktreeInfo, Option<ResolvedBase>), String> {
+        // A branch with no checkout was either left by an acquisition interrupted
+        // after it created the branch, or made by someone else. The two cannot be
+        // told apart, and the branch may hold work, so it is not taken over. The
+        // refusal says how to adopt it deliberately.
+        if Self::local_branch_exists(repo_path, branch).await? {
+            return Err(format!(
+                "branch {branch} already exists with no checkout of its own, so it was left as it \
+                 is: it may hold work. If it is the leftover of an interrupted start at {} ({}), \
+                 check it out with `git worktree add <directory> {branch}` and start the task \
+                 again. To discard it instead, delete it with `git branch -D {branch}`.",
+                base.commit,
+                base.describe(),
+            ));
+        }
         Self::create_branch_at(repo_path, branch, &base.commit).await?;
         let worktree_path = self.managed_path(repo_path, branch);
         let info = match self.git_worktree_add(repo_path, &worktree_path, branch).await {
@@ -7217,6 +7231,40 @@ branch refs/heads/some-other-branch
 
         assert!(err.contains("repository's own checkout"), "{err}");
         assert_eq!(registered_worktrees(repo_path), before, "nothing is changed");
+    }
+
+    /// An acquisition interrupted after it created its branch and before it
+    /// added the worktree leaves a branch with no checkout. The retry is refused
+    /// without changing anything, and the refusal says how to adopt the branch:
+    /// the advised `git worktree add` is then taken up by the next acquisition.
+    #[tokio::test]
+    async fn a_retry_refuses_an_interrupted_branch_and_the_advised_checkout_is_adopted() {
+        let tmp = create_temp_git_repo();
+        let repo_path = tmp.path().to_str().unwrap();
+        let base = run_git(repo_path, &["rev-parse", "HEAD"]);
+        WorktreeManager::create_branch_at(repo_path, "task-c0ffee11", &base)
+            .await
+            .expect("the interrupted acquisition's branch");
+        let refs_before = all_refs(repo_path);
+
+        let refused = test_manager().create_or_adopt(repo_path, "task-c0ffee11", None).await;
+
+        let message = refused.err().expect("a branch with no checkout is not taken over");
+        assert!(message.contains("git worktree add <directory> task-c0ffee11"), "{message}");
+        assert!(message.contains("already exists"), "{message}");
+        assert_eq!(all_refs(repo_path), refs_before, "nothing is moved or removed");
+
+        let dir = tmp.root().join("adopted-by-hand");
+        run_git(repo_path, &["worktree", "add", "-q", dir.to_str().unwrap(), "task-c0ffee11"]);
+        let (info, created_from) = test_manager()
+            .create_or_adopt(repo_path, "task-c0ffee11", None)
+            .await
+            .expect("the advised checkout is adopted");
+        assert_eq!(created_from, None, "adopted, not created");
+        assert_eq!(
+            std::fs::canonicalize(&info.path).unwrap(),
+            std::fs::canonicalize(&dir).unwrap()
+        );
     }
 
     /// The same worktree is adopted when a task that never recorded its
