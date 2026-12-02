@@ -233,6 +233,54 @@ async fn run_query(cmd: &str, args: &[&str], cwd: &str) -> Result<String, String
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Deadline for a git query that decides a publication or recovery outcome:
+/// `ls-remote`, the fetch that reads a remote tip, and the push-URL read. A
+/// network query that does not answer is stopped, and the caller keeps its
+/// uncertain outcome. shortcut: one value for every git query, not tuned per
+/// remote, revisit if a slow but healthy remote is reported as unreachable.
+const PUBLICATION_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs a read-only program under the supervised launch, stopped at `deadline`.
+/// The stdout and stderr shape matches the `Output` the callers already read.
+async fn run_query_within(
+    cmd: &str,
+    args: &[&str],
+    cwd: &str,
+    deadline: std::time::Duration,
+) -> Result<crate::acp::v1::process::BoundedRun, String> {
+    use crate::acp::v1::process::BoundedError;
+
+    let mut command = crate::host_process::tokio_command(program(cmd));
+    command.args(args).current_dir(cwd);
+    crate::acp::v1::process::run_bounded(
+        &mut command,
+        deadline,
+        PR_LOOKUP_OUTPUT_LIMIT,
+        std::future::pending(),
+    )
+    .await
+    .map_err(|error| match error {
+        BoundedError::TimedOut => {
+            format!("{cmd} did not answer within {deadline:?}, so its process was stopped")
+        }
+        BoundedError::NotStarted(e) => format!("Failed to run {cmd}: {e}"),
+        other => format!("{cmd} did not finish: {other:?}"),
+    })
+}
+
+/// [`run_cmd`] for a git query on the publication and recovery path, bounded by
+/// [`PUBLICATION_LOOKUP_DEADLINE`]. A query that does not answer in time is an
+/// error, so the caller records the outcome as uncertain, as it does for any
+/// other failed query.
+async fn run_query_text(cmd: &str, args: &[&str], cwd: &str) -> Result<String, String> {
+    let run = run_query_within(cmd, args, cwd, PUBLICATION_LOOKUP_DEADLINE).await?;
+    if !run.status.success() {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        return Err(format!("{} failed: {}", cmd, stderr));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).trim().to_string())
+}
+
 /// Like `run_cmd`, but keeps the output exactly. A path may begin or end with a
 /// space, and trimming would change it.
 async fn run_cmd_exact(cmd: &str, args: &[&str], cwd: &str) -> Result<String, String> {
@@ -882,8 +930,9 @@ pub async fn find_pr_candidates(
         .collect();
     let task_title_tokens = title_tokens(&task.title);
 
-    let output = tokio::process::Command::new("gh")
-        .args([
+    let output = run_query_within(
+        "gh",
+        &[
             "pr",
             "list",
             "--repo",
@@ -894,11 +943,11 @@ pub async fn find_pr_candidates(
             "200",
             "--json",
             "number,title,url,headRefName,state,closingIssuesReferences",
-        ])
-        .current_dir(&working_dir)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run gh: {}", e))?;
+        ],
+        &working_dir,
+        PR_LOOKUP_DEADLINE,
+    )
+    .await?;
 
     if !output.status.success() {
         return Err(format!(
@@ -6628,6 +6677,14 @@ async fn run_git_in(working_dir: &str, prefix: &[String], args: &[&str]) -> Resu
     run_cmd("git", &all, working_dir).await
 }
 
+/// [`run_git_in`] for a network query (`ls-remote`, `fetch`), bounded by
+/// [`PUBLICATION_LOOKUP_DEADLINE`].
+async fn run_git_query_in(working_dir: &str, prefix: &[String], args: &[&str]) -> Result<String, String> {
+    let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    all.extend_from_slice(args);
+    run_query_text("git", &all, working_dir).await
+}
+
 /// Compare the remote branch `branch` with `approved`, reading the same remote
 /// a push would write (`origin`'s push URL). When the remote tip is not known
 /// locally, it is fetched into `FETCH_HEAD`, which never moves a branch.
@@ -6647,7 +6704,7 @@ async fn remote_branch_relation(
     )
     .await?;
     let refspec = format!("refs/heads/{branch}");
-    let listed = run_git_in(
+    let listed = run_git_query_in(
         working_dir,
         &prefix,
         &["ls-remote", "--heads", &url, &refspec],
@@ -6659,7 +6716,7 @@ async fn remote_branch_relation(
     if remote_tip == approved {
         return Ok(RemoteBranchRelation::At);
     }
-    run_git_in(
+    run_git_query_in(
         working_dir,
         &prefix,
         &["fetch", "--no-tags", "--quiet", &url, &refspec],
@@ -9060,7 +9117,7 @@ async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<
     let refname = format!("refs/heads/{branch}");
     git_args.extend(["ls-remote", "--heads", "origin", &refname].map(String::from));
     let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
-    let listed = run_cmd("git", &git_args, working_dir)
+    let listed = run_query_text("git", &git_args, working_dir)
         .await
         .map_err(|e| format!("Could not ask the remote for branch {branch}: {e}"))?;
     Ok(listed.lines().find_map(|line| {
@@ -9089,7 +9146,7 @@ async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<St
     let refname = format!("refs/heads/{branch}");
     let mut ls_remote: Vec<&str> = git_dir.iter().map(String::as_str).collect();
     ls_remote.extend(["ls-remote", "--heads", "--", url.as_str(), refname.as_str()]);
-    let listed = run_cmd("git", &ls_remote, working_dir).await.map_err(|e| {
+    let listed = run_query_text("git", &ls_remote, working_dir).await.map_err(|e| {
         format!(
             "could not read {branch} back from the remote: {}",
             redact_urls_in(&e)
@@ -40416,5 +40473,39 @@ mod review_plan_provenance {
             .expect_err("a changed checkout is refused despite the override");
         assert!(err.contains("content is not what"), "{err}");
         assert_eq!(gh.launches("claude"), 0, "no fix agent runs");
+    }
+}
+
+#[cfg(test)]
+mod query_deadline_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A query that does not answer is stopped at its deadline and reported as
+    /// an error, so the publication path keeps its uncertain outcome.
+    #[tokio::test]
+    async fn a_query_that_does_not_answer_is_stopped_at_its_deadline() {
+        let started = Instant::now();
+        let error = run_query_within("sleep", &["30"], "/", Duration::from_millis(300))
+            .await
+            .expect_err("a sleep longer than its deadline is refused");
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "stopped at the deadline, not by the child: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_query_that_answers_keeps_its_trimmed_output_and_its_failure() {
+        let out = run_query_text("sh", &["-c", "printf ' ok '"], "/")
+            .await
+            .expect("an answering query succeeds");
+        assert_eq!(out, "ok");
+        let error = run_query_text("sh", &["-c", "echo nope >&2; exit 3"], "/")
+            .await
+            .expect_err("a failing query is an error");
+        assert!(error.contains("nope"), "{error}");
     }
 }
