@@ -32030,6 +32030,68 @@ VERDICT: APPROVED"
             );
         }
 
+        /// A Stop that does not finish its owner in time leaves the owner
+        /// registered and unconfirmed. The owner then finishes on its own. That is
+        /// not a confirmed end: the replacement start is refused through the real
+        /// start path, and no checkout is created, until the tree is confirmed.
+        #[cfg(target_os = "linux")]
+        #[tokio::test(start_paused = true)]
+        async fn a_timed_out_stop_keeps_a_replacement_refused_after_the_owner_finishes_alone() {
+            let recording = Arc::new(RecordingEventSink::new());
+            let (executor, temps) = test_executor_with_events(recording.clone());
+            let _agent = crate::test_helpers::FakeProgram::install("claude", "cat >/dev/null; sleep 60").await;
+            let task_id = startable_task(&executor, &temps).await;
+            let repo = temps[0].path().join("repository");
+
+            // An owner that ignores cancellation until it is released, so the stop
+            // cannot join it within its bound.
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let (finished_tx, finished) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let _ = released.await;
+                let _ = finished_tx.send(());
+            });
+            let termination = Arc::new(std::sync::Mutex::new(Termination {
+                cleaned: false,
+                unconfirmed: Some("the process tree was not confirmed ended".into()),
+                ..Default::default()
+            }));
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.running_handles.write().await.insert(
+                task_id,
+                RunningTask {
+                    handle: OwnerJoin(Arc::new(std::sync::Mutex::new(JoinState::Pending(handle)))),
+                    cancel,
+                    execution_id: None,
+                    termination: termination.clone(),
+                },
+            );
+
+            let stop = executor.stop_task(task_id).await;
+            assert!(stop.is_err(), "a Stop that did not join its owner is not a confirmed end: {stop:?}");
+
+            release.send(()).expect("the owner is waiting for its release");
+            finished.await.expect("the owner finished on its own");
+            assert!(
+                executor.is_task_running(task_id).await,
+                "a finished owner whose tree is not confirmed still owns the checkout"
+            );
+
+            let lease = executor.lifecycle.acquire(task_id).await.expect("the lease is free");
+            let direct = executor
+                .start_execution_under_lease(&lease, task_id, StartRequest::Direct, None)
+                .await;
+            drop(lease);
+            assert!(direct.is_err(), "a replacement start is refused while the tree is unconfirmed: {direct:?}");
+            assert_eq!(worktree_count(&repo), 1, "no replacement checkout was created");
+
+            // The tree is confirmed ended; only then may the owner be released.
+            termination.lock_recovering().cleaned = true;
+            termination.lock_recovering().unconfirmed = None;
+            executor.stop_task(task_id).await.expect("the confirmed owner ends");
+            assert!(!executor.is_task_running(task_id).await, "a confirmed end releases the owner");
+        }
+
         /// Waits until the run announces a log line that names `attempt`. The
         /// test observes the failure itself, so it never sleeps for it.
         #[cfg(unix)]
@@ -35535,5 +35597,26 @@ mod interrupted_start_tests {
             Ok(_) => panic!("an unconfirmed process is not an ended provider"),
         }
         assert!(settled.is_some(), "the resolved failure is kept, not polled again");
+    }
+
+    /// Positive case: the registered process supervisor has reported the tree
+    /// confirmed ended, so the failed start settles as ended and its owner is
+    /// released by the caller, not left held for recovery.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_start_whose_process_is_confirmed_ended_settles_as_ended() {
+        let (control, _requests) = tokio::sync::mpsc::unbounded_channel();
+        let (report, exit) = tokio::sync::watch::channel::<ExitReport>(None);
+        report.send_replace(Some(Ok(crate::process_tree::Exit {
+            status: std::os::unix::process::ExitStatusExt::from_raw(0),
+            group: crate::process_tree::TreeEnd::Confirmed,
+        })));
+        let termination = Arc::new(std::sync::Mutex::new(Termination {
+            process: Some(ProcessAuthority::new(control, exit)),
+            ..Default::default()
+        }));
+        let mut start = Box::pin(resolved(LaunchError::after_spawn("spawn")));
+        let mut settled = None;
+        let outcome = end_interrupted_start(start.as_mut(), &mut settled, &termination).await;
+        assert!(matches!(outcome, Ok(InterruptedStart::Ended)), "a confirmed tree is an ended start");
     }
 }
