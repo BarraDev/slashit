@@ -2323,6 +2323,11 @@ pub struct TaskExecutor {
     reviewing_handles: Arc<RwLock<HashMap<Uuid, ReviewOwner>>>,
     /// Tasks whose run is being ended right now; see [`StoppingMark`].
     ending_runs: Arc<std::sync::Mutex<HashMap<Uuid, Option<Uuid>>>>,
+    /// Tasks whose last attempt to end their owner did not confirm it: the
+    /// owner was signalled, then the stop timed out or was dropped. While a
+    /// task is here, nothing new starts for it, because the old owner may still
+    /// be running. A later end that succeeds removes it.
+    unconfirmed_stops: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     /// PR-helper Claude invocations (`commands::pr::run_claude_pr_helper`)
     /// currently claiming a task. See [`PrHelperOwner`]/[`PrHelperLease`] for
     /// why this is a blocking `std::sync::Mutex` rather than the `tokio::
@@ -2663,6 +2668,7 @@ impl TaskExecutor {
             announcements: Arc::new(tokio::sync::Mutex::new(())),
             reviewing_handles: Arc::new(RwLock::new(HashMap::new())),
             ending_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            unconfirmed_stops: Arc::default(),
             pr_helper_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unconfirmed_review_admissions: Arc::default(),
             project_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -6249,6 +6255,17 @@ impl TaskExecutor {
                 }
             };
         }
+        // A Stop that did not confirm its owner ended is still in force: the old
+        // run may still be going, so nothing replaces it until a Stop confirms it.
+        if self.stop_unconfirmed(task_id) {
+            return match request {
+                StartRequest::Pending => Ok(false),
+                StartRequest::Direct | StartRequest::NewAttempt { .. } => Err(format!(
+                    "the last stop of task {task_id} did not confirm that its agent ended, so nothing new \
+                     starts for it. Stop the task again and wait for that stop to finish."
+                )),
+            };
+        }
 
         // The authorized decision, when this is a new attempt. Read under the
         // lease below, and used again for the Git checks before anything is written.
@@ -7314,6 +7331,31 @@ impl TaskExecutor {
         Self::settle_stopped_static(&self.tasks, &self.storage, task_id, from_status, tools).await
     }
 
+    /// Whether the last attempt to end `task_id`'s owner did not confirm it.
+    fn stop_unconfirmed(&self, task_id: Uuid) -> bool {
+        self.unconfirmed_stops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&task_id)
+    }
+
+    /// [`end_task_owners_signalled`](Self::end_task_owners_signalled), and the
+    /// unconfirmed mark it leaves: cleared only by an end that succeeded, so a
+    /// timed-out or dropped stop keeps the task without a replacement owner.
+    async fn end_task_owners_under_lease(
+        &self,
+        task_id: Uuid,
+    ) -> Result<Option<TaskStatus>, String> {
+        let ended = self.end_task_owners_signalled(task_id).await;
+        if ended.is_ok() {
+            self.unconfirmed_stops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&task_id);
+        }
+        ended
+    }
+
     /// End whatever execution or AI review/fix ownership currently exists for
     /// `task_id`, killing and reaping the underlying process before
     /// returning, and leave the task's persisted status untouched.
@@ -7336,7 +7378,7 @@ impl TaskExecutor {
     /// been put back exactly where it was found, and the caller must refuse
     /// whatever it was about to do rather than proceed as if ownership had
     /// ended.
-    async fn end_task_owners_under_lease(
+    async fn end_task_owners_signalled(
         &self,
         task_id: Uuid,
     ) -> Result<Option<TaskStatus>, String> {
@@ -7374,6 +7416,12 @@ impl TaskExecutor {
             // `InProgress`/`AiReview` entirely on its own.
             return Ok(None);
         }
+        // From the first signal on, the owner may still be running until a join
+        // succeeds, so the mark is set before anything is cancelled.
+        self.unconfirmed_stops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(task_id);
 
         if let Some((_, _, execution_id)) = &running {
             self.announce_stopping(task_id, *execution_id).await;
@@ -8253,6 +8301,11 @@ impl TaskExecutor {
         // live execution would leave two owners for one checkout. Checked under
         // the lease, which every registration holds until its insert.
         if self.is_task_running(task_id).await {
+            return;
+        }
+        // An unconfirmed Stop keeps its owner's replacement refused, even once the
+        // old owner has finished and no longer reads as running.
+        if self.stop_unconfirmed(task_id) {
             return;
         }
 
@@ -19711,6 +19764,40 @@ mod tests {
             Ok(Some(TaskStatus::AiReview))
         );
         assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+    }
+
+    /// A Stop whose owner did not end keeps the unconfirmed mark after the owner
+    /// finishes on its own. Only a later end that succeeds clears it. The
+    /// admission refusals that read the mark are not exercised here: reaching
+    /// them needs a checkout with a recorded commit.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_stop_keeps_its_mark_until_a_later_stop_confirms_the_end() {
+        let (executor, _temps) = test_executor();
+        let task = running_task(Uuid::new_v4());
+        let task_id = task.id;
+        executor.tasks.write().await.insert(task_id, task);
+        let owner = register_barrier_review(&executor, task_id).await;
+
+        let lease = executor.lifecycle.acquire(task_id).await.expect("the lease is free");
+        assert!(executor.end_task_owners_under_lease(task_id).await.is_err());
+        assert!(executor.stop_unconfirmed(task_id), "a timed-out stop is recorded");
+        drop(lease);
+        owner.release.send(()).expect("the review is still waiting for release");
+        for _ in 0..100 {
+            if !executor.is_task_running(task_id).await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!executor.is_task_running(task_id).await, "the old owner has finished");
+        assert!(executor.stop_unconfirmed(task_id), "the owner finishing does not confirm the stop");
+
+        let _lease = executor.lifecycle.acquire(task_id).await.expect("the lease is free");
+        assert_eq!(
+            executor.end_task_owners_under_lease(task_id).await,
+            Ok(Some(TaskStatus::AiReview))
+        );
+        assert!(!executor.stop_unconfirmed(task_id), "a confirmed stop clears the mark");
     }
 
     /// A cancelled stop can finish after the owner was joined but before it
