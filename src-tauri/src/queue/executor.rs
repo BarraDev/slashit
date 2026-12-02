@@ -5583,6 +5583,7 @@ impl TaskExecutor {
             // eligible again once the condition that is holding them clears.
             Err(crate::lifecycle::TerminalizeRefusal::ExecutionActive)
             | Err(crate::lifecycle::TerminalizeRefusal::WorkerRecoveryRequired)
+            | Err(crate::lifecycle::TerminalizeRefusal::HelperUnconfirmed(_))
             | Err(crate::lifecycle::TerminalizeRefusal::Quarantined(_))
             | Err(crate::lifecycle::TerminalizeRefusal::Busy(_))
             | Err(crate::lifecycle::TerminalizeRefusal::TaskNotFound) => {}

@@ -289,6 +289,10 @@ pub enum TerminalizeRefusal {
     /// An AI Review fix left edits in the Task Checkout that no one has
     /// resolved. Removing the checkout would delete them.
     ReviewFixUnresolved,
+    /// A helper process that ran on this checkout (a CodeRabbit run or an
+    /// OpenCode version probe) is not confirmed ended, so it may still use the
+    /// directory. Its end is retried by Stop; the checkout is kept until then.
+    HelperUnconfirmed(String),
     /// The task records an unfinished local integration, in whatever status it
     /// happens to be. Only a delete asks this: the record is durable evidence
     /// of a Git operation that may already have moved its target branch, and
@@ -328,6 +332,11 @@ impl std::fmt::Display for TerminalizeRefusal {
             ),
             Self::ReviewFixUnresolved => f.write_str(
                 "An AI Review fix left unresolved edits; the Task Checkout was kept for inspection",
+            ),
+            Self::HelperUnconfirmed(path) => write!(
+                f,
+                "a helper process that ran in the worktree at {path} is not confirmed ended, so \
+                 the Task Checkout was kept; ask for Stop again to retry"
             ),
             Self::DeleteBlockedByIntegration => f.write_str(DELETE_BLOCKED_BY_INTEGRATION_REASON),
         }
@@ -1704,6 +1713,16 @@ pub async fn terminalize_leased(
         .await;
     };
 
+    // An unconfirmed helper tree on this checkout may still be running in it. A
+    // helper's start on the checkout is refused while its tree is retained, so
+    // a tree that is retained now is the one removal must not race. Decided
+    // under the lease, before anything is stamped or deleted.
+    if crate::acp::v1::process::retained_unresolved_on(&crate::worktree::checkout_resource_key(
+        &worktree_path,
+    )) {
+        return Err(TerminalizeRefusal::HelperUnconfirmed(worktree_path));
+    }
+
     let repo_path = resolve_repo_path(ctx.projects, ctx.repositories, project_id)
         .await
         .map_err(TerminalizeRefusal::RepositoryUnresolved)?;
@@ -2479,6 +2498,47 @@ mod tests {
         let after = world.task(id).await;
         assert_eq!(after.status, TaskStatus::InProgress);
         assert!(!after.cleanup_in_flight);
+    }
+
+    /// A helper tree that may still run in the Task Checkout keeps the checkout
+    /// and the Task's record: removal is refused before anything is written, and
+    /// the refusal is not an ordinary failure of the removal itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unconfirmed_helper_on_the_checkout_keeps_it_and_the_record() {
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        let key = crate::worktree::checkout_resource_key(&wt);
+        // Unconfirmed until something asks it to end, so it stays retained.
+        let (authority, _kills) = crate::process_tree::fake_authority(|_| true);
+        crate::acp::v1::process::retain_for_test(&key, authority);
+
+        let refusal = terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect_err("a helper that may still run in the checkout keeps it");
+        assert!(matches!(refusal, TerminalizeRefusal::HelperUnconfirmed(_)), "{refusal:?}");
+        assert!(std::path::Path::new(&wt).exists(), "the checkout is kept");
+        let after = world.task(id).await;
+        assert_eq!(after.status, TaskStatus::InProgress);
+        assert!(!after.cleanup_in_flight, "nothing was stamped before the refusal");
+
+        // Once its end is confirmed the tree is released, and removal proceeds.
+        let bound = std::time::Duration::from_secs(5);
+        assert_eq!(crate::acp::v1::process::recover_retained_on(&key, bound).await, 0);
+        terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await
+        .expect("a confirmed end lets the removal proceed");
     }
 
     // -----------------------------------------------------------------------
