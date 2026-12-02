@@ -9732,12 +9732,21 @@ async fn pr_statuses_for_project(
         .await
         .values()
         .filter(|t| t.project_id == project_id)
-        .flat_map(|t| t.external_refs.iter())
-        .filter_map(|r| match r {
-            ExternalRef::GithubPr { repo, number, .. } => {
-                Some(crate::pr_status::PrKey::new(repo.clone(), *number))
-            }
-            _ => None,
+        .flat_map(|t| {
+            let mut keys: Vec<crate::pr_status::PrKey> = t
+                .external_refs
+                .iter()
+                .filter_map(|r| match r {
+                    ExternalRef::GithubPr { repo, number, .. } => {
+                        Some(crate::pr_status::PrKey::new(repo.clone(), *number))
+                    }
+                    _ => None,
+                })
+                .collect();
+            // A legacy Task linked only by `pr_url` has no reference yet, and its
+            // pull request is the same identity the reference would name.
+            keys.extend(t.pr_url.as_deref().and_then(crate::pr_status::PrKey::from_pr_url));
+            keys
         })
         .collect();
     statuses.entries_for(keys.iter())
@@ -9857,9 +9866,13 @@ fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str, head: Option<&str
         .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, pr_url)));
     let unrecorded_link = !has_reference
         && task.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, pr_url));
+    // A reference that names this pull request in another spelling is repaired to
+    // the Task's spelling, so it is a change even when the state is the same.
     let restates = unrecorded_link
         || task.external_refs.iter().any(|r| {
-            matches!(r, ExternalRef::GithubPr { url, state, .. } if same_pull_request(url, pr_url) && state.as_deref() != Some(remote))
+            matches!(r, ExternalRef::GithubPr { url, state, .. }
+                if same_pull_request(url, pr_url)
+                    && (state.as_deref() != Some(remote) || url.as_str() != pr_url))
         });
     moves || restates
 }
@@ -10034,14 +10047,21 @@ pub async fn refresh_task_pr_state(
     let apply = move |staged: &mut std::collections::HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_uuid) {
             let mut numbers = Vec::new();
+            // The Task's spelling wins over the one this refresh was asked with: a relink
+            // to an equivalent spelling may have committed while GitHub was being read.
+            let spelling = task
+                .authoritative_pr_url()
+                .filter(|linked| same_pull_request(linked, &target))
+                .unwrap_or(target.as_str())
+                .to_string();
             // A legacy Task linked only by `pr_url` gets the reference the
             // observation describes, written in this same durable write.
             let has_reference = task
                 .external_refs
                 .iter()
-                .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, &target)));
+                .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, &spelling)));
             if !has_reference {
-                if let Some(mut created) = parse_pr_url_to_ref(&target) {
+                if let Some(mut created) = parse_pr_url_to_ref(&spelling) {
                     if let ExternalRef::GithubPr { state: s, merge_commit: recorded, .. } = &mut created {
                         *s = Some(refreshed.clone());
                         *recorded = merge_commit.clone();
@@ -10065,10 +10085,10 @@ pub async fn refresh_task_pr_state(
                     ..
                 } = r
                 {
-                    if same_pull_request(url, &target) {
+                    if same_pull_request(url, &spelling) {
                         // The reference takes the spelling the Task records, so
                         // `pr_url` and the reference agree after the refresh.
-                        *url = target.clone();
+                        *url = spelling.clone();
                         if !keeps_merged {
                             *s = Some(refreshed.clone());
                             numbers.push(*number);
@@ -12001,6 +12021,41 @@ mod tests {
         assert!(pr_statuses_for_project(&tasks, &statuses, Uuid::new_v4())
             .await
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_board_reads_a_legacy_tasks_pull_request_from_its_pr_url() {
+        let statuses = crate::test_helpers::no_github();
+        let mut legacy = with_pr(TaskStatus::PrCreated, Some("OPEN"));
+        legacy.external_refs.clear();
+        legacy.pr_url = Some("https://github.com/Org/Repo/pull/5/".to_string());
+        let project = legacy.project_id;
+        let status = crate::pr_status::PrStatus {
+            state: crate::pr_status::PrState::Open,
+            checks: crate::pr_status::ChecksState::Pending,
+            failing_checks: vec![],
+            failing_check_count: 0,
+            review_decision: None,
+            mergeable: None,
+            merge_commit: None,
+            head_oid: None,
+        };
+        statuses.remember(&crate::pr_status::PrKey::new("org/repo", 5), status.clone());
+        let tasks: Tasks = Arc::new(RwLock::new(HashMap::from([(legacy.id, legacy)])));
+
+        let entries = pr_statuses_for_project(&tasks, &statuses, project).await;
+        assert_eq!(entries.len(), 1, "the pull request named only by pr_url is read");
+        assert_eq!((entries[0].number, entries[0].status.clone()), (5, Some(status)));
+    }
+
+    #[test]
+    fn a_reference_in_another_spelling_of_the_same_pull_request_is_repaired_as_a_change() {
+        // Same state, but the reference spells the pull request differently from the Task.
+        let mut task = with_pr(TaskStatus::PrCreated, Some("OPEN"));
+        if let Some(ExternalRef::GithubPr { url, .. }) = task.external_refs.first_mut() {
+            *url = "https://github.com/O/R/pull/5/".to_string();
+        }
+        assert!(pr_refresh_changes(&task, "https://github.com/o/r/pull/5", "OPEN", None));
     }
 
     // ──────────────────────────────────────────────

@@ -77,9 +77,10 @@ impl PrKey {
     /// The pull request a GitHub pull request URL names, in any spelling of
     /// its case or with a trailing slash. `None` when it is not one.
     ///
-    /// The URL is read by position, `github.com/<owner>/<repository>/pull/<number>`
-    /// with nothing after the number. A repository named `pull` is therefore
-    /// read correctly, and a URL on another host is never read as GitHub's.
+    /// The URL is read by position, `github.com/<owner>/<repository>/pull/<number>`,
+    /// where the number is all digits and a path may follow it. A repository
+    /// named `pull` is therefore read correctly, and a URL on another host is
+    /// never read as GitHub's.
     pub fn from_pr_url(pr_url: &str) -> Option<Self> {
         let trimmed = pr_url.trim().trim_end_matches('/');
         let rest = trimmed
@@ -97,9 +98,6 @@ impl PrKey {
         }
         let number_text = parts.next()?;
         if number_text.is_empty() || !number_text.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        if parts.next().is_some() {
             return None;
         }
         let number: u32 = number_text.parse().ok()?;
@@ -1512,8 +1510,7 @@ mod tests {
         );
         // Another host with `github.com` in its path names no GitHub pull request.
         assert_eq!(PrKey::from_pr_url("https://example.com/github.com/owner/repo/pull/7"), None);
-        // Anything after the number is not the pull request's own URL.
-        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/7/files"), None);
+        // A query or fragment on the number is not a pull request number.
         assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/7?tab=files"), None);
     }
 
