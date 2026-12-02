@@ -17425,8 +17425,7 @@ mod tests {
                     None,
                 )
                 .await
-                .err()
-                .expect("a record that cannot be written must stop the push");
+                .expect_err("a record that cannot be written must stop the push");
                 assert!(err.contains("Nothing was pushed"), "{err}");
                 assert_eq!(
                     repo.remote_has_branch("task-blocked-record"),
@@ -17478,8 +17477,7 @@ mod tests {
                     None,
                 )
                 .await
-                .err()
-                .expect("the settlement cannot be recorded, so the link is held");
+                .expect_err("the settlement cannot be recorded, so the link is held");
                 assert!(err.contains("could not be recorded"), "{err}");
                 assert_eq!(repo.remote_has_branch("task-landed-unsettled").as_deref(), Some(sha.as_str()));
                 let pending = publication_of(&state, task_id).await.expect("the record is kept");
@@ -17580,8 +17578,7 @@ mod tests {
                     None,
                 )
                 .await
-                .err()
-                .expect("an unreadable remote must refuse the push");
+                .expect_err("an unreadable remote must refuse the push");
                 assert!(publication_of(&state, task_id).await.is_none(), "no record was written");
                 assert_eq!(repo.remote_has_branch("task-unreadable"), None);
             }
@@ -17629,8 +17626,7 @@ mod tests {
                     None,
                 )
                 .await
-                .err()
-                .expect("a diverged remote must refuse the push");
+                .expect_err("a diverged remote must refuse the push");
                 assert!(err.contains("commits this task does not have"), "{err}");
                 assert_eq!(
                     repo.remote_has_branch("task-diverged").as_deref(),
