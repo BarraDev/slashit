@@ -76,19 +76,34 @@ impl PrKey {
 
     /// The pull request a GitHub pull request URL names, in any spelling of
     /// its case or with a trailing slash. `None` when it is not one.
+    ///
+    /// The URL is read by position, `github.com/<owner>/<repository>/pull/<number>`
+    /// with nothing after the number. A repository named `pull` is therefore
+    /// read correctly, and a URL on another host is never read as GitHub's.
     pub fn from_pr_url(pr_url: &str) -> Option<Self> {
-        let parts: Vec<&str> = pr_url.trim().trim_end_matches('/').split('/').collect();
-        let pull_idx = parts.iter().position(|&p| p == "pull")?;
-        let gh_idx = parts.iter().position(|&p| p == "github.com")?;
-        if gh_idx + 2 >= pull_idx {
+        let trimmed = pr_url.trim().trim_end_matches('/');
+        let rest = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed);
+        let mut parts = rest.split('/');
+        if !parts.next()?.eq_ignore_ascii_case("github.com") {
             return None;
         }
-        let number_text = parts.get(pull_idx + 1)?;
+        let owner = parts.next().filter(|s| !s.is_empty())?;
+        let name = parts.next().filter(|s| !s.is_empty())?;
+        if !parts.next()?.eq_ignore_ascii_case("pull") {
+            return None;
+        }
+        let number_text = parts.next()?;
         if number_text.is_empty() || !number_text.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
+        if parts.next().is_some() {
+            return None;
+        }
         let number: u32 = number_text.parse().ok()?;
-        Some(Self::new(format!("{}/{}", parts[gh_idx + 1], parts[gh_idx + 2]), number))
+        Some(Self::new(format!("{owner}/{name}"), number))
     }
 
     /// Whether a reference naming `repo` (in any case) and `number` is this
@@ -1486,6 +1501,20 @@ mod tests {
             Err(PrFetchErrorKind::NotInstalled),
             "nothing was recorded, so the refresh asked rather than reporting a failure"
         );
+    }
+
+    #[test]
+    fn a_pull_request_url_is_read_by_position_on_github_only() {
+        // A repository named `pull` is still a repository.
+        assert_eq!(
+            PrKey::from_pr_url("https://github.com/owner/pull/pull/7"),
+            Some(PrKey::new("owner/pull", 7))
+        );
+        // Another host with `github.com` in its path names no GitHub pull request.
+        assert_eq!(PrKey::from_pr_url("https://example.com/github.com/owner/repo/pull/7"), None);
+        // Anything after the number is not the pull request's own URL.
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/7/files"), None);
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/7?tab=files"), None);
     }
 
     #[test]
