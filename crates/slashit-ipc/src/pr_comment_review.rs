@@ -19,7 +19,9 @@ pub struct PrCommentReview {
     /// the Task links none.
     pub task_pr_url: Option<String>,
     /// Whether the stored analysis still matches the pull request's head, as
-    /// observed when this answer was built. Never stored.
+    /// observed when this answer was built. Never stored. An answer from an
+    /// instance that predates this field decodes as `unknown`.
+    #[serde(default)]
     pub head_check: PrCommentReviewHeadCheck,
     /// The stored analysis. `None` when the Task has never been analyzed. Its
     /// `pr_url` is the pull request it read, which can differ from
@@ -28,7 +30,7 @@ pub struct PrCommentReview {
 }
 
 /// The analyzed head compared with the pull request head on the remote.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PrCommentReviewHeadCheck {
     pub state: PrCommentReviewHeadState,
     /// The head the remote reported. `None` unless the state is `current` or
@@ -38,7 +40,7 @@ pub struct PrCommentReviewHeadCheck {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PrCommentReviewHeadState {
     /// The remote head is the analyzed head.
@@ -50,6 +52,7 @@ pub enum PrCommentReviewHeadState {
     Unavailable,
     /// No analyzed head is stored: there is no plan, or it predates the
     /// recording of the head. The remote is not read.
+    #[default]
     Unknown,
 }
 
@@ -178,4 +181,20 @@ pub struct PrCommentReviewApply {
     pub push_error: Option<String>,
     pub replies_posted: u32,
     pub reply_errors: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An answer written before `head_check` existed must still decode, and
+    /// its missing check must read as unknown evidence, not as stale or current.
+    #[test]
+    fn an_answer_without_head_check_decodes_as_unknown() {
+        let json = r#"{"task_id":"t","task_title":"T","task_pr_url":null,"plan":null}"#;
+        let review: PrCommentReview = serde_json::from_str(json).expect("decode legacy answer");
+        assert_eq!(review.head_check.state, PrCommentReviewHeadState::Unknown);
+        assert_eq!(review.head_check.observed_head_oid, None);
+        assert_eq!(review.head_check.reason, None);
+    }
 }
