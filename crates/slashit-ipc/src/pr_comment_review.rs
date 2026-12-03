@@ -197,4 +197,14 @@ mod tests {
         assert_eq!(review.head_check.observed_head_oid, None);
         assert_eq!(review.head_check.reason, None);
     }
+
+    /// A present head check keeps its state through the wire format, so the
+    /// serde default never replaces an observed `stale` with `unknown`.
+    #[test]
+    fn a_present_head_check_keeps_its_state_on_the_wire() {
+        let json = r#"{"task_id":"t","task_title":"T","task_pr_url":null,"plan":null,"head_check":{"state":"stale","observed_head_oid":"bbbb","reason":null}}"#;
+        let review: PrCommentReview = serde_json::from_str(json).expect("decode answer");
+        assert_eq!(review.head_check.state, PrCommentReviewHeadState::Stale);
+        assert_eq!(review.head_check.observed_head_oid.as_deref(), Some("bbbb"));
+    }
 }
