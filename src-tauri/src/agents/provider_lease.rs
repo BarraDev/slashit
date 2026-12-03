@@ -623,6 +623,8 @@ mod imp {
             }
             Err(error) => return Err(format!("The provider lease cannot be checked: {error}")),
         }
+        let _release = ProbeLock(&file);
+        probe_copy_seam(&file);
         check_identity(&file, path).map_err(|error| error.to_string())?;
         // Read through the descriptor that holds the lock, not through the path,
         // which could name a different file by now.
@@ -651,6 +653,8 @@ mod imp {
             }
             Err(error) => return ExactAttemptEvidence::Unproven(format!("the lease cannot be checked: {error}")),
         }
+        let _release = ProbeLock(&file);
+        probe_copy_seam(&file);
         if let Err(error) = check_identity(&file, path) {
             return ExactAttemptEvidence::Unproven(error.to_string());
         }
@@ -754,6 +758,49 @@ mod imp {
             _ => Err("The earlier provider's process group cannot be checked.".to_string()),
         }
     }
+
+    /// Releases a read-only probe's lock when the probe ends. The lock belongs to
+    /// the open file description, and a copy of that description (a descriptor a
+    /// concurrent fork inherited before its exec) keeps the lock after this
+    /// descriptor closes. Closing alone therefore does not free the lock for the
+    /// next reader, so the probe unlocks explicitly. The launch lease is not
+    /// released this way: a child that inherited it keeps the lock by design.
+    struct ProbeLock<'a>(&'a std::fs::File);
+
+    impl Drop for ProbeLock<'_> {
+        fn drop(&mut self) {
+            let _ = flock(self.0, libc::LOCK_UN);
+        }
+    }
+
+    // Test seam: keeps a duplicate of a probe's descriptor, which shares its lock,
+    // as a fork copy does. Armed only by the regression test.
+    #[cfg(test)]
+    thread_local! {
+        static COPY_NEXT_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static PROBE_COPY: std::cell::RefCell<Option<std::fs::File>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn probe_copy_seam(file: &std::fs::File) {
+        if COPY_NEXT_PROBE.with(|armed| armed.replace(false)) {
+            let copy = file.try_clone().expect("duplicate the probe descriptor");
+            PROBE_COPY.with(|slot| *slot.borrow_mut() = Some(copy));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_probe_copy() {
+        COPY_NEXT_PROBE.with(|armed| armed.set(true));
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_probe_copy() -> Option<std::fs::File> {
+        PROBE_COPY.with(|slot| slot.borrow_mut().take())
+    }
+
+    #[cfg(not(test))]
+    fn probe_copy_seam(_file: &std::fs::File) {}
 
     fn flock(file: &std::fs::File, operation: libc::c_int) -> io::Result<()> {
         loop {
@@ -1793,6 +1840,66 @@ mod v2_judgement_tests {
             prove_absent_once_settled(&path).is_ok(),
             "an intent with no group was never executed"
         );
+    }
+
+    /// A finished probe must not keep the lock through a copy of its descriptor. A
+    /// fork that inherits the probe's descriptor shares its lock until it execs, so
+    /// closing the probe's own descriptor is not enough; the probe unlocks itself.
+    #[test]
+    fn a_finished_probe_does_not_keep_the_lock_through_a_copy_of_its_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        drop(acquire(&path).unwrap().unwrap());
+        super::imp::arm_probe_copy();
+        assert!(
+            prove_absent_once_settled(&path).is_ok(),
+            "an empty lease with the lock free is absent"
+        );
+        let copy = super::imp::take_probe_copy().expect("the probe kept a copy of its descriptor");
+        assert!(
+            acquire_once_free(&path),
+            "a copy of a finished probe's descriptor must not hold the lock"
+        );
+        drop(copy);
+    }
+
+    /// Acquires the lease within a bounded time. A busy lock from a fork in another
+    /// test thread clears once that fork execs; a copy this test keeps alive never
+    /// clears, so the regression still fails.
+    fn acquire_once_free(path: &std::path::Path) -> bool {
+        for _ in 0..200 {
+            if matches!(acquire(path), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// The exact-attempt probe releases its lock the same way, so a copy of its
+    /// descriptor cannot keep a later launch refused.
+    #[test]
+    fn an_exact_attempt_probe_does_not_keep_the_lock_through_a_copy_of_its_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.lock");
+        drop(acquire(&path).unwrap().unwrap());
+        super::imp::arm_probe_copy();
+        // Retried past a transient busy lock, which stops the probe before its copy.
+        let mut copy = None;
+        for _ in 0..200 {
+            let _ = exact_attempt_evidence(&path, attempt());
+            if let Some(taken) = super::imp::take_probe_copy() {
+                copy = Some(taken);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let copy = copy.expect("the probe kept a copy of its descriptor");
+        assert!(
+            acquire_once_free(&path),
+            "a copy of a finished probe's descriptor must not hold the lock"
+        );
+        drop(copy);
     }
 
     /// The old premise was that a lock-free reader cannot tell a crash from a live
