@@ -492,6 +492,7 @@ pub fn Kanban(
         auto_push: pr_review_auto_push,
         selected_replies: pr_review_selected_replies,
         generation: RwSignal::new(0_u64),
+        stage_refresh: RwSignal::new(0_u64),
     };
     let on_analyze_pr_comments = Callback::new({
         move |task: Task| {
@@ -1050,6 +1051,9 @@ struct PrReviewDialog {
     /// Advanced by every `open`. An asynchronous operation records the opening
     /// it started from, and may change the dialog only while that one is shown.
     generation: RwSignal<u64>,
+    /// Advanced when a change to the stored plan can alter a reply's stage
+    /// (for example a test attestation), so the stage summary is read again.
+    stage_refresh: RwSignal<u64>,
 }
 
 /// The opening an asynchronous PR-review operation started from: the dialog's
@@ -1225,6 +1229,17 @@ fn PrReviewModal(
         Some(p) if p.items.is_empty() => ReviewListShape::NoItems,
         Some(_) => ReviewListShape::Items,
     }));
+    // Each row finds its item by key. The key-to-position map is built once per
+    // plan change here, not once per row: a row then looks up its position.
+    let key_positions = Memo::new(move |_| plan.with(|p| {
+        p.as_ref().map_or_else(std::collections::HashMap::new, |p| {
+            review_item_keys(&p.items)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, key)| (key, idx))
+                .collect::<std::collections::HashMap<String, usize>>()
+        })
+    }));
     let visible_item_keys = Memo::new(move |_| plan.with(|p| p.as_ref().map(|p| {
         review_item_keys(&p.items).into_iter().zip(&p.items)
             .filter(|(_, it)| item_visible(it, p))
@@ -1253,6 +1268,7 @@ fn PrReviewModal(
     let reply_stages = RwSignal::new(String::new());
     Effect::new(move |_| {
         let _ = last_apply.get();
+        let _ = dialog.stage_refresh.get();
         let Some(opening) = dialog.opening() else {
             return;
         };
@@ -1850,7 +1866,7 @@ fn PrReviewModal(
                                             <For
                                                 each=move || visible_item_keys.get()
                                                 key=|key| key.clone()
-                                                children=move |key| render_review_item(key, task_id.clone(), plan, busy_memo, item_status, auto_push)
+                                                children=move |key| render_review_item(key, task_id.clone(), plan, key_positions, busy_memo, item_status, auto_push, dialog)
                                             />
                                         </div>
                                     }.into_any()
@@ -2138,13 +2154,17 @@ fn evidence_provenance(e: &FixTestEvidence) -> String {
 /// identity: its key is positional so the row is distinct, but a row with such a
 /// key takes no stateful action (see [`is_stateful_key`]).
 fn review_item_keys(items: &[PrReviewItem]) -> Vec<String> {
+    // One pass counts each comment id, so a comment named by two items is
+    // ambiguous and neither item gets a stable key.
+    let mut counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for id in items.iter().filter_map(|it| it.comment_id) {
+        *counts.entry(id).or_insert(0) += 1;
+    }
     items
         .iter()
         .enumerate()
         .map(|(idx, it)| match it.comment_id {
-            Some(id) if items.iter().filter(|other| other.comment_id == Some(id)).count() == 1 => {
-                format!("comment-{id}")
-            }
+            Some(id) if counts.get(&id) == Some(&1) => format!("comment-{id}"),
             Some(_) => format!("ambiguous-{idx}"),
             None => format!("unidentified-{idx}"),
         })
@@ -2183,6 +2203,7 @@ struct ReviewRow {
     key: StoredValue<String>,
     task_id: StoredValue<String>,
     plan: RwSignal<Option<PrReviewPlan>>,
+    dialog: PrReviewDialog,
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     auto_push: RwSignal<bool>,
@@ -2211,9 +2232,13 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
     let current = matches!(status, TestEvidenceStatus::Current(_));
     let text = test_evidence_text(status);
     let (command, attest_error, plan, busy) = (row.command, row.attest_error, row.plan, row.busy);
+    let dialog = row.dialog;
 
     let on_attest = move |_: leptos::ev::MouseEvent| {
         let Some(comment_id) = target else { return };
+        // The result belongs to the dialog opening that started it. A result that
+        // arrives after another opening is shown is dropped.
+        let Some(opening) = dialog.opening() else { return };
         let task_id = row.task_id.get_value();
         let text = command.get_untracked().trim().to_string();
         let tree = rendered_tree.clone();
@@ -2221,6 +2246,9 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
         spawn_local(async move {
             match attest_pr_review_fix_tests(task_id, comment_id, text, tree).await {
                 Ok(saved) => {
+                    if !dialog.shows(opening) {
+                        return;
+                    }
                     // Only this item's evidence is taken: the browser copy may
                     // hold edits that are not saved yet.
                     let evidence = saved
@@ -2236,10 +2264,16 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
                             it.fix_test_evidence = evidence;
                         }
                     });
+                    // The reply stage depends on this evidence, so the stage summary is read again.
+                    dialog.stage_refresh.update(|n| *n += 1);
                     command.set(String::new());
                     toast::success("Test attestation recorded for this fix".to_string());
                 }
-                Err(e) => attest_error.set(Some(e)),
+                Err(e) => {
+                    if dialog.shows(opening) {
+                        attest_error.set(Some(e));
+                    }
+                }
             }
         });
     };
@@ -2283,21 +2317,29 @@ fn render_review_item(
     key: String,
     task_id: String,
     plan: RwSignal<Option<PrReviewPlan>>,
+    key_positions: Memo<std::collections::HashMap<String, usize>>,
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     auto_push: RwSignal<bool>,
+    dialog: PrReviewDialog,
 ) -> impl IntoView {
     // A row keyed without a stable identity is read-only: it shows its record
     // and evidence, and offers no control that could reach another item.
     let stateful = is_stateful_key(&key);
     let key = StoredValue::new(key);
-    let record = Memo::new(move |_| plan.with(|p| {
-        p.as_ref().and_then(|p| review_item_at(&p.items, &key.get_value())).cloned()
-    }));
+    let record = Memo::new(move |_| {
+        let position = key_positions.with(|m| m.get(&key.get_value()).copied());
+        plan.with(|p| {
+            p.as_ref()
+                .and_then(|p| position.and_then(|i| p.items.get(i)))
+                .cloned()
+        })
+    });
     let row = ReviewRow {
         key,
         task_id: StoredValue::new(task_id),
         plan,
+        dialog,
         busy,
         item_status,
         auto_push,
@@ -3764,6 +3806,7 @@ mod tests {
             auto_push: RwSignal::new(PR_REVIEW_AUTO_PUSH_DEFAULT),
             selected_replies: RwSignal::new(Vec::new()),
             generation: RwSignal::new(0),
+            stage_refresh: RwSignal::new(0),
         })
     }
 

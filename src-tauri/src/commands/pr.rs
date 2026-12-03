@@ -2091,15 +2091,17 @@ fn delivery_view(plan: &PrReviewPlan) -> PrReviewPlan {
 }
 
 /// The delivery and publication state only Apply and Sync write: whether a
-/// fix is done and uncommitted, the commit and effect that prove it, whether a
-/// reply was posted, whether a PR-level POST may have landed, and the GitHub
-/// id of the reply. A copy's own decision, approval and note are not here.
+/// fix is done and uncommitted, the commit, effect and test evidence that
+/// prove it, whether a reply was posted, whether a PR-level POST may have
+/// landed, and the GitHub id of the reply. A copy's own decision, approval and
+/// note are not here.
 #[derive(PartialEq)]
 struct DeliveryRecord<'a> {
     fix_done: bool,
     fix_uncommitted: bool,
     fix_commit: Option<&'a str>,
     fix_effect: Option<&'a crate::domain::task::FixEffect>,
+    fix_test_evidence: Option<&'a crate::domain::pr_reply_stage::FixTestEvidence>,
     reply_posted: bool,
     reply_uncertain: bool,
     reply_comment_id: Option<u64>,
@@ -2111,6 +2113,7 @@ fn delivery_record(item: &PrReviewItem) -> DeliveryRecord<'_> {
         fix_uncommitted: item.fix_uncommitted,
         fix_commit: item.fix_commit.as_deref(),
         fix_effect: item.fix_effect.as_ref(),
+        fix_test_evidence: item.fix_test_evidence.as_ref(),
         reply_posted: item.reply_posted,
         reply_uncertain: item.reply_uncertain,
         reply_comment_id: item.reply_comment_id,
@@ -2358,6 +2361,23 @@ async fn check_plan_matches_worktree(
         ),
         Some(_) => Ok(()),
     }?;
+    refuse_unless_checkout_on_branch(working_dir, branch).await
+}
+
+/// [`refuse_unless_checkout_on_branch`] for a Task, refusing a Task with no
+/// branch recorded.
+async fn refuse_unless_checkout_on_branch_of(working_dir: &str, task: &Task) -> Result<(), String> {
+    let branch = task.branch_name.as_deref().ok_or_else(|| {
+        "The task has no branch recorded, so the fix agent was not started. Nothing was changed."
+            .to_string()
+    })?;
+    refuse_unless_checkout_on_branch(working_dir, branch).await
+}
+
+/// Refuses unless the checkout's `HEAD` names `branch` itself. Checked here and
+/// again just before a fix agent starts: a checkout moved to another branch at
+/// the same tip would still pass every other check.
+async fn refuse_unless_checkout_on_branch(working_dir: &str, branch: &str) -> Result<(), String> {
     // `HEAD` itself, not the branch's tip: a detached checkout answers "HEAD".
     let head = run_query(
         "git",
@@ -2977,14 +2997,19 @@ pub async fn address_pr_review_inner(
             let outcome = match launch {
                 Err(error) => Err(error),
                 Ok(()) => match crate::agents::provider_lease::acquire_proven(&provider_lease_path) {
-                    Ok(lease) => match ledger.begin_apply_item(task.id, apply_op, &working_dir).await.map(|()| apply_op) {
-                        Ok(attempt) => {
-                            residue_attempt = Some(attempt);
-                            apply_ran = true;
-                            head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
-                            run_claude_pr_helper(prompt, working_dir.clone(), true, cancel_rx.clone(), lease).await
-                        }
+                    // The checkout's branch is checked again once the lease is held: a
+                    // checkout switched since the preflight must not receive the agent's edits.
+                    Ok(lease) => match refuse_unless_checkout_on_branch_of(&working_dir, &task).await {
                         Err(error) => Err(error),
+                        Ok(()) => match ledger.begin_apply_item(task.id, apply_op, &working_dir).await.map(|()| apply_op) {
+                            Ok(attempt) => {
+                                residue_attempt = Some(attempt);
+                                apply_ran = true;
+                                head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
+                                run_claude_pr_helper(prompt, working_dir.clone(), true, cancel_rx.clone(), lease).await
+                            }
+                            Err(error) => Err(error),
+                        },
                     },
                     Err(error) => Err(format!(
                         "The Task's provider lease could not be taken; nothing was launched: {error}"
@@ -3193,7 +3218,7 @@ pub async fn address_pr_review_inner(
     // What `origin` holds now decides what is still owed a push: a commit a
     // force-push dropped is owed again, and one it already holds is not.
     if !options.dry_run && !cancelled {
-        settle_delivery(&working_dir, &task, &mut updated_plan).await;
+        settle_delivery(&working_dir, &task, &mut updated_plan, None).await;
     }
     let owed_a_commit: Vec<usize> = updated_plan
         .items
@@ -3614,7 +3639,7 @@ pub async fn address_pr_review_inner(
     // its exact text (see `sync_pr_review_replies_inner`). Disabled for a dry
     // run and when this flow was cancelled before its commit.
     if !options.dry_run && !cancelled {
-        let delivered = settle_delivery(&working_dir, &task, &mut updated_plan).await;
+        let delivered = settle_delivery(&working_dir, &task, &mut updated_plan, None).await;
         if let Some(why) = delivered.unavailable.as_ref() {
             if push_error.is_none() && delivered.owed_delivery > 0 {
                 push_error = Some(format!(
@@ -3758,9 +3783,15 @@ async fn settle_delivery(
     working_dir: &str,
     task: &Task,
     plan: &mut PrReviewPlan,
+    only: Option<usize>,
 ) -> SettledDelivery {
     let branch = task.branch_name.as_deref();
-    let candidates = delivery_candidates(plan);
+    // `only` limits the settlement to one item, so a per-reply check does not
+    // re-prove every fix of the plan before each POST.
+    let candidates: Vec<usize> = delivery_candidates(plan)
+        .into_iter()
+        .filter(|idx| only.is_none_or(|o| o == *idx))
+        .collect();
     let with_commit = candidates
         .iter()
         .filter(|&&idx| plan.items[idx].fix_commit.is_some())
@@ -3829,19 +3860,18 @@ async fn confirm_still_delivered(
     plan: &mut PrReviewPlan,
     idx: usize,
     label: &str,
-) -> (std::collections::HashSet<usize>, Result<(), String>) {
-    let read = read_pull_request_fixes(working_dir, task, plan).await;
+) -> Result<(), String> {
+    let read = read_pull_request_fixes(working_dir, task, plan, Some(idx)).await;
     if read.verified.contains(&idx) {
-        return (read.verified, Ok(()));
+        return Ok(());
     }
     let why = read.refusal.unwrap_or_else(|| {
         "the pull request's branch no longer holds this fix".to_string()
     });
-    let refusal = Err(format!(
+    Err(format!(
         "comment {label}: the fix could not be confirmed on the pull request's branch just \
          before posting, so nothing was posted: {why}"
-    ));
-    (read.verified, refusal)
+    ))
 }
 
 /// What one read of the pull request and its branch verifies.
@@ -3862,12 +3892,30 @@ async fn read_pull_request_fixes(
     working_dir: &str,
     task: &Task,
     plan: &mut PrReviewPlan,
+    only: Option<usize>,
 ) -> PullRequestRead {
-    // settle_delivery clears fix_uncommitted for each delivered fix. That clear
-    // is provenance, so it is kept only once GitHub's head is confirmed the tip.
-    let before: Vec<bool> = plan.items.iter().map(|item| item.fix_uncommitted).collect();
-    let settled = settle_delivery(working_dir, task, plan).await;
-    if settled.indices.is_empty() {
+    // settle_delivery removes a hopeless fix's commit, effect and test evidence.
+    // That removal discards the only record that could later prove the fix, so
+    // it is kept only once GitHub's head is confirmed to be the tip the read
+    // observed. Otherwise those three fields are restored. `fix_uncommitted` is
+    // not restored: it only withholds replies, so a change to it is safe either
+    // way, and it is not proof of delivery.
+    let before: Vec<(Option<String>, Option<_>, Option<_>)> = plan
+        .items
+        .iter()
+        .map(|item| {
+            (
+                item.fix_commit.clone(),
+                item.fix_effect.clone(),
+                item.fix_test_evidence.clone(),
+            )
+        })
+        .collect();
+    let settled = settle_delivery(working_dir, task, plan, only).await;
+    let cleared = plan.items.iter().zip(&before).any(|(item, was)| {
+        item.fix_commit != was.0 || item.fix_effect != was.1 || item.fix_test_evidence != was.2
+    });
+    if settled.indices.is_empty() && !cleared {
         return PullRequestRead {
             verified: settled.indices,
             refusal: settled.unavailable,
@@ -3883,8 +3931,12 @@ async fn read_pull_request_fixes(
             refusal: settled.unavailable,
         },
         Err(why) => {
-            for &idx in &settled.indices {
-                plan.items[idx].fix_uncommitted = before[idx];
+            if cleared {
+                for (item, was) in plan.items.iter_mut().zip(before) {
+                    item.fix_commit = was.0;
+                    item.fix_effect = was.1;
+                    item.fix_test_evidence = was.2;
+                }
             }
             PullRequestRead {
                 verified: Default::default(),
@@ -4200,7 +4252,7 @@ pub async fn get_pr_reply_stages(
     }
     plan.backfill_lifecycle_from_last_apply();
     let working_dir = sync_working_dir(&state, task_uuid).await?;
-    let verified = read_pull_request_fixes(&working_dir, &task, &mut plan)
+    let verified = read_pull_request_fixes(&working_dir, &task, &mut plan, None)
         .await
         .verified;
     Ok(fix_reply_stages(&plan, task.pr_publication.as_ref(), &verified))
@@ -4349,9 +4401,10 @@ where
 
     // The fixes this Sync may call delivered, from one read of the pull request
     // and its branch. Every later check in this request replaces this set.
-    let mut verified = read_pull_request_fixes(&working_dir, &task, &mut updated_plan)
-        .await
-        .verified;
+    let initial_read = read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
+    // Why the remote read held back the fixes it did not verify, if it did.
+    let head_refusal = initial_read.refusal;
+    let mut verified = initial_read.verified;
     // Fixes this Sync posted. Each was verified by the read that gated its POST,
     // and the stage report keeps that fact after a later read moves on.
     let mut verified_when_posted = std::collections::HashSet::new();
@@ -4370,14 +4423,24 @@ where
         // Sync, and Sync never resurrects a reply Apply withheld for the
         // same reason. A reply already posted is only maintained below: it
         // makes no new claim.
-        if !item.fix_done || (!item.reply_posted && !verified.contains(&orig_idx)) {
-            fix_pending += 1;
-            continue;
-        }
         let label = item
             .comment_id
             .map(|id| id.to_string())
             .unwrap_or_else(|| "<none>".to_string());
+        if !item.fix_done || (!item.reply_posted && !verified.contains(&orig_idx)) {
+            fix_pending += 1;
+            // A fix that is done but not posted is held back by the remote read
+            // as a whole; say why, once per approved fix.
+            if item.fix_done && !item.reply_posted {
+                if let Some(why) = &head_refusal {
+                    errors.push(format!(
+                        "comment {label}: nothing was posted, because the pull request's \
+                         branch could not be confirmed: {why}"
+                    ));
+                }
+            }
+            continue;
+        }
 
         // A posted reply whose public text is recorded is up to date. One posted
         // before public drafts were recorded has no text this plan can publish,
@@ -4428,6 +4491,69 @@ where
             ));
             continue;
         };
+        // A threaded reply may already be on the thread: an earlier POST can
+        // succeed with its response lost. Look before the evidence gate, so a
+        // reply that exists is adopted, and no second one is posted.
+        if let Some(original_id) = updated_plan.inline_reply_target(item.comment_id) {
+            // No adoption without a verified author: failing closed also refuses
+            // to post blind, which could duplicate a reply whose response was lost.
+            let own = match authenticated_login.as_deref() {
+                None => Err(UNKNOWN_REPLY_ACCOUNT.to_string()),
+                Some(expected) => discover_own_replies(&repo, &number, original_id, expected).await,
+            };
+            match own.map(|own| classify_existing_reply(&own, &body)) {
+                Ok(ExistingReply::Matched(found_id)) => {
+                    discovered += 1;
+                    let key = item.comment_id.and_then(|id| {
+                        reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
+                    });
+                    adopt_threaded_reply(
+                        &mut updated_plan,
+                        orig_idx,
+                        &mut records,
+                        key.as_ref(),
+                        found_id,
+                        body,
+                    );
+                    if let Err(e) = persist(updated_plan.clone(), records.clone()).await {
+                        errors.push(format!(
+                            "comment {label}: the reply was found on GitHub, but recording \
+                             it failed: {e}"
+                        ));
+                    }
+                    continue;
+                }
+                Ok(ExistingReply::Absent) => {}
+                // Held, not adopted, not rewritten, not posted again: a
+                // person decides what happens on GitHub.
+                Ok(ExistingReply::Differs(ids)) => {
+                    held_uncertain += 1;
+                    errors.push(format!(
+                        "comment {label}: this account already replied on the thread \
+                         (comment {}) with text other than the approved reply. Nothing \
+                         was posted or changed. Decide on GitHub whether that reply \
+                         stands.",
+                        join_ids(&ids)
+                    ));
+                    continue;
+                }
+                Ok(ExistingReply::Ambiguous(ids)) => {
+                    held_uncertain += 1;
+                    errors.push(format!(
+                        "comment {label}: {} replies by this account (comments {}) already \
+                         have the approved text, so the delivery cannot be told apart. \
+                         Nothing was posted or changed.",
+                        ids.len(),
+                        join_ids(&ids)
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("comment {} (discover): {}", label, e));
+                    continue;
+                }
+            }
+        }
         // The reply says the fix was made, and tested if it claims so. Both
         // the recorded evidence and the remote read that holds the fix must
         // stand for that claim; the read here is the one the gate above used.
@@ -4453,85 +4579,27 @@ where
             let target = updated_plan.inline_reply_target(item.comment_id);
             let pr_level = target.is_none();
             let posted = match target {
-                // A valid inline comment is answered only in its own thread.
-                // Look for a reply first: an earlier POST may have succeeded
-                // with its response lost, and a second one would duplicate it.
+                // A valid inline comment is answered only in its own thread. The
+                // thread was searched for an earlier reply above, before the
+                // evidence gate, so no reply is posted twice.
                 Some(original_id) => {
-                    // No adoption without a verified author: failing closed
-                    // also refuses to post blind, which could duplicate a
-                    // reply whose response was lost.
-                    let own = match authenticated_login.as_deref() {
-                        None => Err(UNKNOWN_REPLY_ACCOUNT.to_string()),
-                        Some(expected) => {
-                            discover_own_replies(&repo, &number, original_id, expected).await
-                        }
-                    };
-                    match own.map(|own| classify_existing_reply(&own, &body)) {
-                        Ok(ExistingReply::Matched(found_id)) => {
-                            discovered += 1;
-                            let key = item.comment_id.and_then(|id| {
-                                reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
-                            });
-                            adopt_threaded_reply(
-                                &mut updated_plan,
-                                orig_idx,
-                                &mut records,
-                                key.as_ref(),
-                                found_id,
-                                body,
-                            );
-                            if let Err(e) = persist(updated_plan.clone(), records.clone()).await {
-                                errors.push(format!(
-                                    "comment {label}: the reply was found on GitHub, but recording \
-                                     it failed: {e}"
-                                ));
-                            }
-                            continue;
-                        }
-                        Ok(ExistingReply::Absent) => {}
-                        // Held, not adopted, not rewritten, not posted again: a
-                        // person decides what happens on GitHub.
-                        Ok(ExistingReply::Differs(ids)) => {
-                            held_uncertain += 1;
-                            errors.push(format!(
-                                "comment {label}: this account already replied on the thread \
-                                 (comment {}) with text other than the approved reply. Nothing \
-                                 was posted or changed. Decide on GitHub whether that reply \
-                                 stands.",
-                                join_ids(&ids)
-                            ));
-                            continue;
-                        }
-                        Ok(ExistingReply::Ambiguous(ids)) => {
-                            held_uncertain += 1;
-                            errors.push(format!(
-                                "comment {label}: {} replies by this account (comments {}) already \
-                                 have the approved text, so the delivery cannot be told apart. \
-                                 Nothing was posted or changed.",
-                                ids.len(),
-                                join_ids(&ids)
-                            ));
-                            continue;
-                        }
-                        Err(e) => {
-                            errors.push(format!("comment {} (discover): {}", label, e));
-                            continue;
-                        }
-                    }
-                    let (fresh, confirmed) = confirm_still_delivered(
+                    // The remote read that verifies this fix is taken again for
+                    // this reply alone, just before its POST.
+                    if let Err(e) = confirm_still_delivered(
                         &working_dir,
                         &task,
                         &mut updated_plan,
                         orig_idx,
                         &label,
                     )
-                    .await;
-                    verified = fresh;
-                    if let Err(e) = confirmed {
+                    .await
+                    {
+                        verified.remove(&orig_idx);
                         fix_pending += 1;
                         errors.push(e);
                         continue;
                     }
+                    verified.insert(orig_idx);
                     // Recorded as uncertain before the POST, as a PR-level reply
                     // is: a POST whose response is lost has still posted. The
                     // next Sync looks on the thread before it posts again, and a
@@ -4592,20 +4660,21 @@ where
                     };
                     // Before the record below: a reply that is not sent must
                     // not be held as possibly posted.
-                    let (fresh, confirmed) = confirm_still_delivered(
+                    if let Err(e) = confirm_still_delivered(
                         &working_dir,
                         &task,
                         &mut updated_plan,
                         orig_idx,
                         &label,
                     )
-                    .await;
-                    verified = fresh;
-                    if let Err(e) = confirmed {
+                    .await
+                    {
+                        verified.remove(&orig_idx);
                         fix_pending += 1;
                         errors.push(e);
                         continue;
                     }
+                    verified.insert(orig_idx);
                     // Recorded as uncertain before the POST: if the process
                     // dies after the POST, the saved record still holds the
                     // reply. If the record cannot be saved, nothing is posted.
@@ -4988,7 +5057,14 @@ async fn save_attested_review_plan(
         }
     }
     outcome.map_err(|error| {
-        format!("The attestation was not saved for task {task_id}: {error:#}")
+        if published {
+            format!(
+                "The attestation is recorded for task {task_id}, but the save is not confirmed \
+                 durable: {error:#}"
+            )
+        } else {
+            format!("The attestation was not saved for task {task_id}: {error:#}")
+        }
     })
 }
 
@@ -15779,6 +15855,100 @@ mod tests {
         /// U3a: generic pull request creation, single and bulk, must not publish a
         /// Task that is in Human Review without a current human approval.
         #[cfg(unix)]
+        /// An attestation whose write did not publish leaves the Task's shared
+        /// plan as it was. One that published but is not confirmed durable is
+        /// kept in memory, because that is what the file now holds.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
+            let (state, _tmp) = build_test_state().await;
+            let task_id = seed_task(
+                &state,
+                "/nonexistent/attestation-repo",
+                Some("task-branch"),
+                TaskStatus::PrCreated,
+            )
+            .await;
+            let stored = PrReviewPlan {
+                analyzed_head_oid: None,
+                analyzed_worktree_oid: None,
+                analyzed_worktree_fingerprint: None,
+                analyzed_at: None,
+                human_edit_revision: 0,
+                generated_at: chrono::Utc::now(),
+                pr_url: "https://github.com/testorg/testrepo/pull/405".to_string(),
+                review_decision: None,
+                comments: Vec::new(),
+                items: Vec::new(),
+                raw_plan: String::new(),
+                last_apply: None,
+                fixed_content: Vec::new(),
+            };
+            state
+                .task
+                .tasks
+                .write()
+                .await
+                .get_mut(&task_id)
+                .unwrap()
+                .pr_review_plan = Some(stored.clone());
+            let mut attested = stored.clone();
+            attested.human_edit_revision = 7;
+
+            // The replacement itself fails: nothing is published.
+            let fault = slashit_durable_fs::fault::fail_at(
+                slashit_durable_fs::Stage::Replace,
+                std::io::ErrorKind::Other,
+            );
+            let refused = save_attested_review_plan(
+                &state.task.tasks,
+                &state.storage,
+                task_id,
+                attested.clone(),
+            )
+            .await;
+            drop(fault);
+            assert!(refused.is_err(), "the failed write is reported");
+            assert!(
+                !refused.unwrap_err().contains("is recorded"),
+                "an unpublished write is not reported as recorded"
+            );
+            assert_eq!(
+                state.task.tasks.read().await[&task_id].pr_review_plan.as_ref(),
+                Some(&stored),
+                "shared state keeps the previous plan"
+            );
+
+            // The new content is visible, but the directory sync that confirms it fails.
+            let fault = slashit_durable_fs::fault::fail_at(
+                slashit_durable_fs::Stage::SyncDirectory,
+                std::io::ErrorKind::Other,
+            );
+            let unconfirmed = save_attested_review_plan(
+                &state.task.tasks,
+                &state.storage,
+                task_id,
+                attested.clone(),
+            )
+            .await;
+            drop(fault);
+            let message = unconfirmed.expect_err("the unconfirmed write is reported");
+            assert!(message.contains("is recorded"), "{message}");
+            assert_eq!(
+                state.task.tasks.read().await[&task_id].pr_review_plan.as_ref(),
+                Some(&attested),
+                "shared state follows the visible file"
+            );
+            let project_id = state.task.tasks.read().await[&task_id].project_id;
+            let on_disk = state
+                .storage
+                .load_project_tasks(project_id)
+                .expect("the Task board loads")
+                .into_iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| t.pr_review_plan);
+            assert_eq!(on_disk, Some(attested), "the file holds the attested plan");
+        }
+
         mod human_review_gate {
             use super::*;
             use crate::commands::human_review::approve_shown;
@@ -25749,6 +25919,8 @@ mod tests {
                         "base",
                     ],
                 );
+                // The fix runs only while the checkout is on the task's branch.
+                git(workdir.path(), &["checkout", "-q", "-b", "task-branch"]);
                 let task_id = seed_task(
                     &state,
                     "/tmp/unused-repo-for-this-test",
@@ -26345,6 +26517,8 @@ mod tests {
                 // cancellation, so its checkout starts clean.
                 git(&repo.checkout, &["reset", "-q", "--hard"]);
                 git(&repo.checkout, &["clean", "-fdq"]);
+                // Fixes run only while the checkout is on the task's branch.
+                git(&repo.checkout, &["checkout", "-q", "task-branch"]);
                 let head_before = git(&repo.checkout, &["rev-parse", "HEAD"]);
                 let tools = FixThenBlockTools::install();
 
@@ -26495,9 +26669,12 @@ mod tests {
                     );
                     write_executable(&bin_dir.join("claude"), &claude);
                     let gh = bin_dir.join("gh");
+                    // `pr view` answers the head a test records in pr_head.json; without
+                    // one, it answers no head at all.
                     write_executable(
                         &gh,
-                        "#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                        &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else echo 4242; fi ;;\n  *) echo 4242 ;;\nesac\n"
+                            .replace("HEAD_FILE", &bin_dir.join("pr_head.json").display().to_string()),
                     );
                     let saved_path = std::env::var("PATH").ok();
                     let new_path = match &saved_path {
@@ -29572,7 +29749,7 @@ mod tests {
                 let before_fix = git(&repo.remote, &["rev-parse", "refs/heads/task-branch~1"]);
                 let remote = &repo.remote;
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in *{trigger:?}*) git --git-dir={remote:?} update-ref refs/heads/task-branch {before_fix} || exit 9 ;; esac\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login} ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in *{trigger:?}*) git --git-dir={remote:?} update-ref refs/heads/task-branch {before_fix} || exit 9 ;; esac\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir={remote:?} rev-parse refs/heads/task-branch)\" ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
                     login = SYNC_FIXTURE_LOGIN,
                 );
                 write_executable(&claude.gh, &script);
@@ -31338,6 +31515,31 @@ mod tests {
                 .await
             }
 
+            /// Commits on the remote branch that restores its parent's tree. The fix
+            /// commit stays on the branch, but its change is gone from the tip.
+            /// Returns the new tip.
+            fn revert_fix_on_remote(repo: &RepoFixture) -> String {
+                let before_tree = git(&repo.remote, &["rev-parse", "refs/heads/task-branch~1^{tree}"]);
+                let tip = git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]);
+                let revert = git(
+                    &repo.remote,
+                    &[
+                        "-c",
+                        "user.name=slashit-fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit-tree",
+                        before_tree.as_str(),
+                        "-p",
+                        tip.as_str(),
+                        "-m",
+                        "Revert the fix",
+                    ],
+                );
+                git(&repo.remote, &["update-ref", "refs/heads/task-branch", revert.as_str()]);
+                revert
+            }
+
             /// Re-analysis keeps the test evidence of a fix that the pull request's
             /// branch still holds, and Sync then posts the fix's reply once.
             #[tokio::test(flavor = "multi_thread")]
@@ -31382,18 +31584,20 @@ mod tests {
                 let log = tmp.path().join("gh.log");
                 sync_gh(&claude, &log, &worktree, "echo 777", "[]");
 
-                let mut relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
+                let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
                 assert!(
                     relisted.items[0].fix_test_evidence.is_some(),
                     "{:?}",
                     relisted.items[0]
                 );
-                // The change no longer exists in the branch: the effect cannot be found in it.
-                relisted.items[0]
-                    .fix_effect
-                    .as_mut()
-                    .expect("a fix effect")
-                    .after_tree = "0".repeat(40);
+                // The recorded effect is left as it was, and the pull request's head
+                // is the new tip, so the head check passes.
+                let revert = revert_fix_on_remote(&repo);
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{revert}\"}}"),
+                )
+                .unwrap();
 
                 let (synced, plan) = sync_plan(&task, &worktree, relisted).await.unwrap();
                 assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
@@ -31404,6 +31608,38 @@ mod tests {
                     plan.items[0]
                 );
                 assert!(plan.items[0].fix_uncommitted, "{:?}", plan.items[0]);
+            }
+
+            /// The branch loses the fix's change, but GitHub still reports the old
+            /// fix commit as the pull request head. That head is not the tip Sync
+            /// read, so the fix's provenance is not cleared, and nothing is posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_pull_request_head_other_than_the_branch_tip_keeps_the_fix_provenance() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install("");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
+                let commit = relisted.items[0].fix_commit.clone();
+                let fix_tip = git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]);
+                revert_fix_on_remote(&repo);
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{fix_tip}\"}}"),
+                )
+                .unwrap();
+
+                let (synced, plan) = sync_plan(&task, &worktree, relisted).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert_eq!(plan.items[0].fix_commit, commit, "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_effect.is_some(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_test_evidence.is_some(), "{:?}", plan.items[0]);
             }
 
             /// Sync cancelled between adopting a threaded reply and its persist
@@ -32380,7 +32616,13 @@ mod tests {
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
                 assert!(result.pushed && result.replies_posted == 0, "{result:?}");
                 assert_eq!(plan.items[0].fix_commit.as_deref(), Some(tip.as_str()));
-                assert_eq!(repo.remote_has_branch("task-branch"), Some(tip));
+                assert_eq!(repo.remote_has_branch("task-branch"), Some(tip.clone()));
+                // GitHub's head is the branch tip just pushed.
+                std::fs::write(
+                    _claude.gh.with_file_name("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{tip}\"}}"),
+                )
+                .unwrap();
                 assert!(!plan.items[0].reply_posted && !plan.items[0].fix_uncommitted);
 
                 // Sync offers the delivered fix's reply, and posts it once the
@@ -32714,6 +32956,13 @@ mod tests {
                 git(&worktree, &["add", "-A"]);
                 git(&worktree, &["commit", "-q", "--allow-empty", "-m", "c2"]);
                 git(&worktree, &["push", "-q", "origin", "task-branch"]);
+                // GitHub's head is the branch tip just pushed.
+                let pushed_tip = git(&worktree, &["rev-parse", "task-branch"]);
+                std::fs::write(
+                    _claude.gh.with_file_name("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{pushed_tip}\"}}"),
+                )
+                .unwrap();
 
                 // The plan comes back from the board file after a restart.
                 let mut plan = restarted(&plan);
@@ -37844,6 +38093,24 @@ mod review_plan_provenance {
         }
         assert_eq!(task.pr_review_plan.as_ref(), Some(&stored), "stored plan untouched");
         assert!(stored_plan_for_apply(task.pr_review_plan.as_ref(), &stored).is_ok());
+
+        // A test attestation recorded after the copy was loaded: the copy has none,
+        // and saving it would clear the attestation.
+        let mut attested = stored.clone();
+        attested.items[0].fix_test_evidence = Some(FixTestEvidence {
+            comment_id: 1,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test".to_string(),
+            exit_code: None,
+            tested_tree: "after".to_string(),
+            recorded_at: chrono::Utc::now(),
+            attested_by: Some("reviewer".to_string()),
+        });
+        assert!(
+            refuse_stale_delivery_records(&attested, &stored).is_err(),
+            "a copy without the attestation must be refused"
+        );
+        assert!(refuse_stale_delivery_records(&attested, &attested.clone()).is_ok());
     }
 
     /// A copy that marks an undone fix as done would make Apply skip the agent
