@@ -13868,11 +13868,6 @@ mod tests {
                 let tmp = tempfile::tempdir().expect("tempdir");
                 let remote = tmp.path().join("remote.git");
                 let checkout = tmp.path().join("checkout");
-                // The fake `gh` answers `pr view` with this remote's task branch, so
-                // a head read sees the pushed tip. Safety: serialized via PATH_LOCK.
-                unsafe {
-                    std::env::set_var("SLASHIT_FIXTURE_REMOTE", &remote);
-                }
                 git(
                     tmp.path(),
                     &["init", "-q", "--bare", remote.to_str().unwrap()],
@@ -26627,6 +26622,50 @@ mod tests {
                 wait_until(|| !pid_is_alive(blocked)).await;
             }
 
+            /// Two fixtures alive at once: each fake `gh` answers `pr view` from
+            /// its own remote. A shared remote variable would let the second
+            /// fixture's head reach the first fixture's shim.
+            #[cfg(unix)]
+            #[tokio::test]
+            async fn each_fixtures_fake_gh_reports_its_own_remote_head() {
+                fn push_task_tip(repo: &RepoFixture, message: &str) -> String {
+                    let run = |args: &[&str]| {
+                        let out = std::process::Command::new("git")
+                            .args(args)
+                            .current_dir(&repo.checkout)
+                            .output()
+                            .expect("run git");
+                        assert!(out.status.success(), "git {args:?} failed");
+                        String::from_utf8_lossy(&out.stdout).trim().to_string()
+                    };
+                    run(&["commit", "-q", "--allow-empty", "-m", message]);
+                    run(&["push", "-q", "origin", "HEAD:refs/heads/task-branch"]);
+                    run(&["rev-parse", "HEAD"])
+                }
+
+                let _guard = crate::test_helpers::PATH_LOCK.lock().await;
+                let repo_a = RepoFixture::new();
+                let repo_b = RepoFixture::new();
+                let head_a = push_task_tip(&repo_a, "task tip of fixture a");
+                let head_b = push_task_tip(&repo_b, "task tip of fixture b");
+                assert_ne!(head_a, head_b, "the two fixtures must differ to discriminate");
+
+                let claude_a = EditingClaude::install(&repo_a.remote, "");
+                let claude_b = EditingClaude::install(&repo_b.remote, "");
+                // Both shims run from the same directory, so the answer cannot come
+                // from the working directory either.
+                let pr_view = |claude: &EditingClaude| {
+                    let out = std::process::Command::new(&claude.gh)
+                        .args(["pr", "view", "405"])
+                        .current_dir(&repo_b.checkout)
+                        .output()
+                        .expect("run the fake gh");
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                };
+                assert!(pr_view(&claude_a).contains(&head_a), "fixture a's shim: {}", pr_view(&claude_a));
+                assert!(pr_view(&claude_b).contains(&head_b), "fixture b's shim: {}", pr_view(&claude_b));
+            }
+
             /// A fake `claude` on `PATH` that makes a fix: each run runs
             /// `before_fix` (shell), writes `review-fix-<n>.txt` into its
             /// working directory and succeeds. Beside it, a fake `gh` that
@@ -26639,16 +26678,18 @@ mod tests {
             }
 
             impl EditingClaude {
-                fn install(before_fix: &str) -> Self {
-                    Self::install_editing(before_fix, true)
+                /// `remote` is the bare remote of the fixture whose fake `gh` this
+                /// installs; each fixture binds its own, so none reads another's.
+                fn install(remote: &Path, before_fix: &str) -> Self {
+                    Self::install_editing(remote, before_fix, true)
                 }
 
                 /// A fix agent that reports success without changing a file.
-                fn install_changing_nothing() -> Self {
-                    Self::install_editing("", false)
+                fn install_changing_nothing(remote: &Path) -> Self {
+                    Self::install_editing(remote, "", false)
                 }
 
-                fn install_editing(before_fix: &str, edits: bool) -> Self {
+                fn install_editing(remote: &Path, before_fix: &str, edits: bool) -> Self {
                     let edit = if edits {
                         "printf 'fixed\\n' > \"review-fix-$n.txt\""
                     } else {
@@ -26678,8 +26719,9 @@ mod tests {
                     // a fix was pushed at.
                     write_executable(
                         &gh,
-                        &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else printf '{\"headRefOid\":\"%s\"}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\"; fi ;;\n  *) echo 4242 ;;\nesac\n"
-                            .replace("HEAD_FILE", &bin_dir.join("pr_head.json").display().to_string()),
+                        &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else printf '{\"headRefOid\":\"%s\"}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\"; fi ;;\n  *) echo 4242 ;;\nesac\n"
+                            .replace("HEAD_FILE", &bin_dir.join("pr_head.json").display().to_string())
+                            .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(remote)),
                     );
                     let saved_path = std::env::var("PATH").ok();
                     let new_path = match &saved_path {
@@ -26957,7 +26999,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
 
@@ -26997,7 +27039,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27039,7 +27081,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27087,7 +27129,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27121,7 +27163,7 @@ mod tests {
                 }
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, true);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
 
                 let result = apply_one_fix(&state, &repo, &worktree, PathBuf::from("jj")).await;
@@ -27163,7 +27205,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
 
@@ -27192,7 +27234,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote, 
                     "git checkout -q -b conflicting main && printf 'other\\n' > taskfile.txt \
                      && git add -A && git commit -q -m conflicting && git checkout -q task-branch \
                      && git rebase -q conflicting; git checkout -q --ours -- taskfile.txt \
@@ -27245,7 +27287,7 @@ mod tests {
                     let repo = RepoFixture::new();
                     let worktree = task_checkout_for_review(&repo, false);
                     let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                    let claude = EditingClaude::install(before_fix);
+                    let claude = EditingClaude::install(&repo.remote, before_fix);
                     let (state, tmp) = build_test_state().await;
                     let no_jj = tmp.path().join("no-such-jj");
 
@@ -27284,7 +27326,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let base_head = git(&worktree, &["rev-parse", "HEAD"]);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27367,7 +27409,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27397,7 +27439,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27431,7 +27473,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote, 
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -27463,7 +27505,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("printf 'applied\\n' > applied.txt");
+                let claude = EditingClaude::install(&repo.remote, "printf 'applied\\n' > applied.txt");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27511,7 +27553,7 @@ mod tests {
                 for (label, edit) in [("modified", "modify"), ("deleted", "delete")] {
                     let repo = RepoFixture::new();
                     let worktree = task_checkout_for_review(&repo, false);
-                    let claude = EditingClaude::install("");
+                    let claude = EditingClaude::install(&repo.remote, "");
                     let (state, tmp) = build_test_state().await;
                     let no_jj = tmp.path().join("no-such-jj");
                     let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27563,7 +27605,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27603,7 +27645,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27645,7 +27687,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27721,7 +27763,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote, 
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -27766,7 +27808,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27803,7 +27845,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27840,7 +27882,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 std::fs::write(worktree.join("leftover.txt"), "kept\n").unwrap();
@@ -27873,7 +27915,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install(
+                let _claude = EditingClaude::install(&repo.remote, 
                     "if [ \"$n\" -ge 2 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -27985,7 +28027,7 @@ mod tests {
                     let repo = RepoFixture::new();
                     let worktree = task_checkout_for_review(&repo, false);
                     let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                    let claude = EditingClaude::install(SECOND_RUN_FAILS_PART_WAY);
+                    let claude = EditingClaude::install(&repo.remote, SECOND_RUN_FAILS_PART_WAY);
                     let (state, tmp) = build_test_state().await;
                     let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28018,7 +28060,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install(SECOND_RUN_FAILS_PART_WAY);
+                let claude = EditingClaude::install(&repo.remote, SECOND_RUN_FAILS_PART_WAY);
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28056,7 +28098,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote, 
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > shared.txt; exit 1; fi; printf 'b\\n' >> shared.txt",
                     true,
                 );
@@ -28131,7 +28173,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28174,7 +28216,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote, 
                     "case \"$n\" in 1) printf 'b\\n' >> shared.txt ;; 2) printf 'partial\\n' > shared.txt; exit 1 ;; *) printf 'c\\n' >> shared.txt ;; esac",
                     true,
                 );
@@ -28246,7 +28288,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote, 
                     "case \"$n\" in 1) exit 1 ;; 2) printf 'b\\n' >> shared.txt ;; *) printf 'a\\n' >> shared.txt ;; esac",
                     true,
                 );
@@ -28287,7 +28329,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote, 
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > shared.txt; exit 1; fi; printf 'b\\n' >> shared.txt",
                     true,
                 );
@@ -28345,7 +28387,7 @@ mod tests {
                         "add files",
                     ],
                 );
-                let claude = EditingClaude::install_editing("rm -f old.txt; chmod +x run.sh", true);
+                let claude = EditingClaude::install_editing(&repo.remote, "rm -f old.txt; chmod +x run.sh", true);
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28383,7 +28425,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install(SECOND_RUN_FAILS_PART_WAY);
+                let claude = EditingClaude::install(&repo.remote, SECOND_RUN_FAILS_PART_WAY);
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28496,7 +28538,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
                 let pidfile = repo.checkout.parent().unwrap().join("blocked.pid");
-                let _claude = EditingClaude::install(&format!(
+                let _claude = EditingClaude::install(&repo.remote, &format!(
                     "if [ \"$n\" -eq 2 ]; then printf 'partial\\n' > partial.txt; \
                      printf '%s\\n' \"$$\" > {pidfile:?}; exec sleep 300; fi"
                 ));
@@ -28557,7 +28599,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28612,7 +28654,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28648,7 +28690,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28705,7 +28747,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install_changing_nothing();
+                let _claude = EditingClaude::install_changing_nothing(&repo.remote);
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 let (_root, ledger) = detached_ledger(&task);
@@ -28733,7 +28775,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28765,7 +28807,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28832,7 +28874,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28864,7 +28906,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28982,7 +29024,7 @@ mod tests {
                     let _guard = PATH_LOCK.lock().await;
                     let repo = RepoFixture::new();
                     let worktree = task_checkout_for_review(&repo, false);
-                    let claude = EditingClaude::install("");
+                    let claude = EditingClaude::install(&repo.remote, "");
                     let (state, tmp) = build_test_state().await;
                     let (task, mut plan) =
                         delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29017,7 +29059,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29046,7 +29088,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29073,7 +29115,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (mut task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29124,7 +29166,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29152,7 +29194,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (_task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29252,7 +29294,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29276,7 +29318,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29315,7 +29357,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29345,7 +29387,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29380,7 +29422,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29405,7 +29447,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29430,7 +29472,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29661,7 +29703,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29714,7 +29756,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29767,7 +29809,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29796,7 +29838,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29828,7 +29870,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29860,7 +29902,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29896,7 +29938,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -29944,7 +29986,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -30089,7 +30131,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let log = repo.checkout.parent().unwrap().join("apply-gh.log");
                 logging_default_gh(&claude, &log, &worktree);
                 let (state, tmp) = build_test_state().await;
@@ -30112,7 +30154,7 @@ mod tests {
             async fn sync_posts_the_exact_approved_text_once() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30154,7 +30196,7 @@ mod tests {
             async fn sync_refuses_changed_or_unapproved_text_and_posts_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30200,7 +30242,7 @@ mod tests {
             async fn sync_with_no_approval_posts_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30231,7 +30273,7 @@ mod tests {
             async fn an_ambiguous_threaded_post_is_adopted_not_repeated() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30255,8 +30297,9 @@ mod tests {
                 }]);
                 std::fs::write(&listing, reply.to_string()).unwrap();
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
                 let approved = vec![ApprovedPublicReply {
@@ -30290,7 +30333,7 @@ mod tests {
             async fn an_ambiguous_pr_level_post_is_held_until_the_duplicate_risk_is_accepted() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30304,8 +30347,9 @@ mod tests {
                 // The first PR-level POST fails after it may have landed; later ones succeed.
                 let attempted = log.with_extension("attempted");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
                 let body = outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply");
@@ -30380,7 +30424,7 @@ mod tests {
             async fn a_pr_level_reply_is_not_posted_when_its_record_cannot_be_saved() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30459,8 +30503,11 @@ mod tests {
             /// cannot pass it.
             #[tokio::test(flavor = "multi_thread")]
             async fn a_head_other_than_the_branch_tip_is_refused_and_saves_no_record() {
+                // Installing the fake `claude` and `gh` changes PATH, so the test
+                // holds the same lock as its siblings, taken before the install.
+                let _guard = crate::test_helpers::PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30516,7 +30563,7 @@ mod tests {
             async fn a_recorded_pr_level_reply_survives_a_stop_before_its_post() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30585,7 +30632,7 @@ mod tests {
             async fn an_ambiguous_pr_level_post_is_held_after_restart_from_the_record() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30599,8 +30646,9 @@ mod tests {
                 // The first PR-level POST fails after it may have landed.
                 let attempted = log.with_extension("attempted");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
                 let body = outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply");
@@ -30664,7 +30712,7 @@ mod tests {
             async fn a_posted_pr_level_reply_whose_outcome_was_not_saved_is_held_after_restart() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30722,7 +30770,7 @@ mod tests {
             async fn a_successful_pr_level_reply_is_recorded_before_and_after_its_post() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30779,7 +30827,7 @@ mod tests {
             async fn a_pr_level_approval_must_match_the_full_posted_text() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30826,7 +30874,7 @@ mod tests {
             async fn a_fix_without_a_public_reply_is_never_posted_as_its_reasoning() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/406#issuecomment-2";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30866,7 +30914,7 @@ mod tests {
             async fn sync_refuses_an_approved_fix_without_a_comment_id() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30901,7 +30949,7 @@ mod tests {
             async fn sync_refuses_an_approved_fix_whose_comment_number_is_repeated() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30940,7 +30988,7 @@ mod tests {
             async fn sync_replies_inline_once_to_a_unique_inline_comment() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30980,7 +31028,7 @@ mod tests {
             async fn sync_answers_a_unique_conversation_comment_at_pr_level_naming_it() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31078,7 +31126,7 @@ mod tests {
             async fn a_pr_level_reply_whose_record_fails_is_neither_posted_nor_held() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31140,7 +31188,7 @@ mod tests {
             async fn a_pr_level_record_whose_rollback_also_fails_holds_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31225,7 +31273,7 @@ mod tests {
             async fn a_posted_pr_level_reply_whose_outcome_is_not_saved_is_held_after_restart() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31302,7 +31350,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31339,7 +31387,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31384,7 +31432,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31468,7 +31516,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31506,7 +31554,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31565,7 +31613,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31657,7 +31705,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31685,7 +31733,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31726,7 +31774,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31761,7 +31809,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -31869,7 +31917,7 @@ mod tests {
             async fn sync_refuses_a_plan_for_another_pull_request_and_posts_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (mut task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -31904,7 +31952,7 @@ mod tests {
             async fn sync_accepts_the_same_pull_request_spelled_differently() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (mut task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -31980,7 +32028,7 @@ mod tests {
             async fn an_uncertain_reply_survives_an_edit_and_a_new_apply_until_accepted() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -32070,11 +32118,19 @@ mod tests {
             const PR_406: &str = "https://github.com/testorg/testrepo/pull/406";
 
             /// A fake `gh` whose PR-level comment call runs `pr_comment` (a shell
-            /// fragment) and whose list shows pull request `pr`.
-            fn replacement_gh(claude: &EditingClaude, log: &Path, pr: u32, pr_comment: &str) {
+            /// fragment) and whose list shows pull request `pr`. `remote` is the
+            /// fixture's own bare remote, which its `pr view` answers from.
+            fn replacement_gh(
+                claude: &EditingClaude,
+                remote: &Path,
+                log: &Path,
+                pr: u32,
+                pr_comment: &str,
+            ) {
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(remote));
                 write_executable(&claude.gh, &script);
             }
 
@@ -32152,12 +32208,13 @@ mod tests {
             async fn uncertain_pr_level_reply(
                 state: &crate::AppState,
                 claude: &EditingClaude,
+                remote: &Path,
                 task: &Task,
                 worktree: &Path,
                 log: &Path,
                 plan: PrReviewPlan,
             ) -> PrReviewPlan {
-                replacement_gh(claude, log, 405, "echo boom >&2; exit 1");
+                replacement_gh(claude, remote, log, 405, "echo boom >&2; exit 1");
                 let approved = approve_without_duplicate_risk(&plan);
                 let (failed, failed_plan) = sync_persisting(state, task, worktree, plan, &approved)
                     .await
@@ -32205,7 +32262,7 @@ mod tests {
             async fn publication_history_a_replaced_plan_keeps_an_uncertain_reply_held() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -32221,7 +32278,7 @@ mod tests {
                 )
                 .await;
                 let uncertain =
-                    uncertain_pr_level_reply(&state, &claude, &task, &worktree, &log, plan).await;
+                    uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
 
                 let gone =
                     reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
@@ -32249,7 +32306,7 @@ mod tests {
             async fn publication_history_a_relink_round_trip_keeps_the_hold() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -32265,7 +32322,7 @@ mod tests {
                 )
                 .await;
                 let uncertain =
-                    uncertain_pr_level_reply(&state, &claude, &task, &worktree, &log, plan).await;
+                    uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
 
                 let mut linked_406 = task.clone();
                 linked_406.pr_url = Some(PR_406.to_string());
@@ -32303,7 +32360,7 @@ mod tests {
             async fn publication_history_a_replaced_plan_does_not_repost_a_confirmed_reply() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -32318,7 +32375,7 @@ mod tests {
                     |_| {},
                 )
                 .await;
-                replacement_gh(&claude, &log, 405, "echo 4242");
+                replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
                 let approved = approve_without_duplicate_risk(&plan);
                 let (posted, posted_plan) =
                     sync_persisting(&state, &task, &worktree, plan, &approved)
@@ -32360,7 +32417,7 @@ mod tests {
             async fn publication_history_changed_reply_text_does_not_clear_the_hold() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -32376,7 +32433,7 @@ mod tests {
                 )
                 .await;
                 let uncertain =
-                    uncertain_pr_level_reply(&state, &claude, &task, &worktree, &log, plan).await;
+                    uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
 
                 let gone =
                     reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
@@ -32406,7 +32463,7 @@ mod tests {
             async fn publication_history_an_unsaved_outcome_survives_a_replaced_plan() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -32421,7 +32478,7 @@ mod tests {
                     |_| {},
                 )
                 .await;
-                replacement_gh(&claude, &log, 405, "echo 4242");
+                replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
                 let fault = slashit_durable_fs::fault::fail_after(
                     slashit_durable_fs::Stage::Replace,
                     std::io::ErrorKind::Other,
@@ -32468,7 +32525,7 @@ mod tests {
             async fn publication_history_a_legacy_uncertain_flag_survives_a_replaced_plan() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -32506,7 +32563,7 @@ mod tests {
                     vec![triaged_again(&legacy.items[0])],
                 )
                 .await;
-                replacement_gh(&claude, &log, 405, "echo 4242");
+                replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
                 let held =
                     sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
@@ -32520,7 +32577,7 @@ mod tests {
             async fn sync_does_not_claim_a_fix_that_delivery_does_not_confirm() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -32669,7 +32726,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 // The branch is already on origin, as it is for a task with a
@@ -32716,7 +32773,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -32750,7 +32807,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -32786,7 +32843,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 // The second run succeeds without editing anything.
-                let _claude = EditingClaude::install(
+                let _claude = EditingClaude::install(&repo.remote, 
                     "if [ \"$n\" -eq 2 ]; then printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"nothing to do\"}'; exit 0; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -32835,7 +32892,7 @@ mod tests {
                 git(&worktree, &["commit", "-q", "-m", "notes"]);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install(&format!(
+                let _claude = EditingClaude::install(&repo.remote, &format!(
                     "if [ \"$n\" -eq 1 ]; then {a_edit}; else {b_edit}; fi"
                 ));
                 let (state, tmp) = build_test_state().await;
@@ -33001,7 +33058,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
                 // Every second run changes nothing.
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote, 
                     "if [ \"$n\" -eq 2 ]; then printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"nothing to do\"}'; exit 0; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -33048,7 +33105,7 @@ mod tests {
                 git(&worktree, &["add", "-A"]);
                 git(&worktree, &["commit", "-q", "-m", "notes"]);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
-                let _claude = EditingClaude::install("sed -i 's/^one$/ONE/' notes.txt");
+                let _claude = EditingClaude::install(&repo.remote, "sed -i 's/^one$/ONE/' notes.txt");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33182,7 +33239,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33211,7 +33268,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33236,7 +33293,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 claude.set_pr_list_url("https://github.com/testorg/testrepo/pull/406");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
@@ -33264,7 +33321,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33302,7 +33359,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33333,7 +33390,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33380,7 +33437,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33405,7 +33462,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -33449,7 +33506,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33495,7 +33552,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33528,7 +33585,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33561,7 +33618,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -33609,7 +33666,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
-                let claude = EditingClaude::install_changing_nothing();
+                let claude = EditingClaude::install_changing_nothing(&repo.remote);
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 plan.items[0].fix_done = true;

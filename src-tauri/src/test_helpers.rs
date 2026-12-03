@@ -1413,3 +1413,10 @@ mod shadow_tests {
         assert_eq!(roots_in(tmp.path()), Vec::<String>::new());
     }
 }
+
+/// `path` as one POSIX shell word, for a fake command script that must name
+/// a fixture's own path: the script then needs no inherited variable.
+#[cfg(test)]
+pub(crate) fn shell_single_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
