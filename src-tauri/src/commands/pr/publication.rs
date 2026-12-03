@@ -1167,6 +1167,22 @@ mod orchestration {
             let _ = std::fs::remove_file(self.remote.join("hooks").join("post-receive"));
         }
 
+        /// Make the next push to the bare remote succeed, but its read-back fail:
+        /// a `post-receive` hook points the checkout's `origin` at a path that is
+        /// not a repository, after the ref has moved. Every push is logged to
+        /// `pushes.log` in the fixture directory.
+        #[cfg(unix)]
+        fn break_read_back_after_next_push(&self) {
+            let hook = self.remote.join("hooks").join("post-receive");
+            let script = format!(
+                "#!/bin/sh\nprintf 'push\\n' >> '{log}'\nunset GIT_DIR\ngit -C '{checkout}' remote set-url origin '{gone}'\n",
+                log = self._tmp.path().join("pushes.log").display(),
+                checkout = self.checkout.display(),
+                gone = self._tmp.path().join("gone.git").display(),
+            );
+            crate::test_helpers::write_executable(&hook, &script);
+        }
+
         /// Commit one more change on the task branch and return its ID.
         fn commit(&self, name: &str) -> String {
             git(&self.checkout, &["checkout", "-q", BRANCH]);
@@ -1665,6 +1681,54 @@ mod orchestration {
         assert_eq!(settled.request_id, recorded.request_id);
         assert_eq!(settled.remote_before, recorded.remote_before);
         assert_eq!(settled.requested_at, recorded.requested_at);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_push_that_landed_with_an_unreadable_read_back_stays_unknown_and_reconciles_without_a_second_push() {
+        let fx = fixture().await;
+        let (c1, effect) = fx.fix_committed("fixed.txt").await;
+        fx.seed_plan_with_unpublished_fix(&c1, effect.clone()).await;
+        test_seam::fix_observation(true, BRANCH, true);
+        let links_before = {
+            let task = fx.task().await;
+            (task.external_refs, task.pr_url)
+        };
+        fx.break_read_back_after_next_push();
+        let pushes = || std::fs::read_to_string(fx._tmp.path().join("pushes.log")).unwrap_or_default().lines().count();
+
+        let unknown = publish(&fx.state, fx.task_id, BRANCH, &c1, PR).await.unwrap();
+
+        // The push landed, but the read-back that would confirm it did not.
+        assert_eq!(fx.remote_head().as_deref(), Some(c1.as_str()), "the push itself landed");
+        assert!(
+            matches!(&unknown.state, PublicationState::Unknown { reason } if reason.contains("could not be read after the push")),
+            "{:?}",
+            unknown.state
+        );
+        // The unresolved record stays durable, with its request identity and provenance.
+        assert_eq!(fx.persisted_record(), Some(unknown.clone()), "the unknown record is on disk as well");
+        assert_eq!(unknown.commit, c1);
+        assert_eq!(unknown.remote_before.as_deref(), Some(fx.base.as_str()), "the remote head before is kept");
+        // An unverified delivery links nothing and clears no review-fix marker.
+        let after = fx.task().await;
+        assert_eq!((after.external_refs, after.pr_url), links_before, "no PR link is written");
+        assert!(fx.plan_item().await.fix_uncommitted, "the fix marker survives an unverified push");
+        assert!(fx.persisted_plan_item().fix_uncommitted, "and the marker is still on disk");
+        assert_eq!(pushes(), 1, "the push ran once");
+
+        // The read-back works again. A retry finds the remote already at the commit.
+        git(&fx.checkout, &["remote", "set-url", "origin", fx.remote.to_str().unwrap()]);
+        let settled = publish(&fx.state, fx.task_id, BRANCH, &c1, PR).await.unwrap();
+
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, unknown.request_id, "the same request is reconciled, not replaced");
+        assert_eq!(settled.requested_at, unknown.requested_at, "the request time is kept");
+        assert_eq!(settled.remote_before, unknown.remote_before, "the remote head before is kept");
+        assert_eq!(fx.persisted_record(), Some(settled.clone()), "the settled record is on disk");
+        assert!(!fx.plan_item().await.fix_uncommitted, "the remote read now proves the fix and clears its marker");
+        assert_eq!(pushes(), 1, "the remote already held the commit, so nothing was pushed again");
+        assert_eq!(fx.remote_head().as_deref(), Some(c1.as_str()));
     }
 
     #[tokio::test]
