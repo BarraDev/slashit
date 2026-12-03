@@ -64,8 +64,11 @@ impl<'de, R: Runtime> CommandArg<'de, R> for GuiMutation {
     }
 }
 
-/// Commands that only read. They are allowed to run, and to finish, while the
-/// instance drains, and nothing waits for them.
+/// Commands that read Task state and GitHub without changing either. A read may
+/// refresh a Task branch's local remote-tracking reference and fetch objects for
+/// it. No decision trusts that reference across runs, so it is a cache, not
+/// state. These commands are allowed to run, and to finish, while the instance
+/// drains, and nothing waits for them.
 #[cfg(test)]
 const READ_ONLY: &[&str] = &[
     "get_conversation_draft",
@@ -99,8 +102,9 @@ const READ_ONLY: &[&str] = &[
     "get_issue",
     "get_prs",
     "get_pr",
-    // Reads the reply stages from a copy of the plan. Its only side effect is an
-    // explicit fetch of the Task branch's remote-tracking ref, which persists nothing.
+    // Reads the reply stages from a copy of the plan and the remote branch. It
+    // persists no Task state and changes nothing on GitHub; its only local write is
+    // the Task branch's remote-tracking reference, a cache (see READ_ONLY above).
     "get_pr_reply_stages",
     "check_acli_available",
     "list_jira_projects",
