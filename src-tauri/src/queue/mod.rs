@@ -3,6 +3,7 @@ pub mod admission;
 pub mod start_guard;
 pub mod manager;
 pub mod executor;
+mod coderabbit;
 pub mod prompt;
 pub mod tool_activity;
 pub mod workflow;

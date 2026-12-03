@@ -302,7 +302,10 @@ fn full_task(project_id: Uuid) -> Task {
                 updated_at: None,
             },
         ],
-        items: vec![PrReviewItem {
+        // Two items: an execution and an attestation, since the two kinds of
+        // evidence carry different optional fields.
+        items: {
+            let first = PrReviewItem {
             comment_id: Some(1),
             summary: "summary".into(),
             decision: PrReviewDecision::Fix,
@@ -321,7 +324,31 @@ fn full_task(project_id: Uuid) -> Task {
             last_error: Some("error".into()),
             pr_reply_text: Some("reply".into()),
             reply_comment_id: Some(2),
-        }],
+            fix_test_evidence: Some(crate::domain::pr_reply_stage::FixTestEvidence {
+                comment_id: 1,
+                source: crate::domain::pr_reply_stage::TestEvidenceSource::Executed,
+                command: "cargo test".into(),
+                exit_code: Some(0),
+                tested_tree: commit('0'),
+                recorded_at: at(8),
+                attested_by: None,
+            }),
+            };
+            let second = PrReviewItem {
+                comment_id: Some(2),
+                fix_test_evidence: Some(crate::domain::pr_reply_stage::FixTestEvidence {
+                    comment_id: 2,
+                    source: crate::domain::pr_reply_stage::TestEvidenceSource::HumanAttested,
+                    command: "cargo test".into(),
+                    exit_code: None,
+                    tested_tree: commit('0'),
+                    recorded_at: at(8),
+                    attested_by: Some("reviewer".into()),
+                }),
+                ..first.clone()
+            };
+            vec![first, second]
+        },
         raw_plan: "raw".into(),
         last_apply: Some(PrReviewApplyResult {
             applied_at: at(9),

@@ -1120,6 +1120,7 @@ pub fn create_test_pr_review_setup() -> (Task, crate::domain::task::PrReviewPlan
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -1140,6 +1141,7 @@ pub fn create_test_pr_review_setup() -> (Task, crate::domain::task::PrReviewPlan
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -1428,4 +1430,11 @@ mod shadow_tests {
             .success());
         assert_eq!(roots_in(tmp.path()), Vec::<String>::new());
     }
+}
+
+/// `path` as one POSIX shell word, for a fake command script that must name
+/// a fixture's own path: the script then needs no inherited variable.
+#[cfg(test)]
+pub(crate) fn shell_single_quote(path: &std::path::Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }

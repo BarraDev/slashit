@@ -317,8 +317,9 @@ async fn handle_get_task(ctx: &IpcContext, task_id: String) -> IpcResponse {
 }
 
 /// One Task's PR Comment Review, read from a copy of the Task record taken
-/// under the board's read lock. The builder is a pure function of that copy:
-/// it reaches no analyzer, agent runner, approval writer or storage.
+/// under the board's read lock, which is released before the pull request's
+/// head is read from GitHub. That read and a pure builder see only the copy:
+/// they reach no analyzer, agent runner, approval writer or storage.
 async fn handle_get_pr_comment_review(ctx: &IpcContext, task_id: String) -> IpcResponse {
     let task_uuid = match Uuid::parse_str(&task_id) {
         Ok(id) => id,
@@ -327,7 +328,8 @@ async fn handle_get_pr_comment_review(ctx: &IpcContext, task_id: String) -> IpcR
     let Some(task) = ctx.tasks.read().await.get(&task_uuid).cloned() else {
         return IpcResponse::error(format!("Task {task_id} not found"));
     };
-    json_reply(Ok(crate::commands::pr::pr_comment_review(&task)))
+    let head_check = crate::commands::pr::check_head(&task).await;
+    json_reply(Ok(crate::commands::pr::pr_comment_review(&task, head_check)))
 }
 
 // --- Agent review and delivery -----------------------------------------------
@@ -1266,6 +1268,7 @@ async fn handle_create_task(
         Ok(id) => id,
         Err(_) => return IpcResponse::error(format!("Invalid project_id: {project_id}")),
     };
+    let explicit_review_mode = review_mode.is_some();
     let review_mode = match review_mode.as_deref() {
         None | Some("automatic") => crate::domain::task::ReviewMode::Automatic,
         Some("manual") => crate::domain::task::ReviewMode::Manual,
@@ -1275,6 +1278,12 @@ async fn handle_create_task(
             ))
         }
     };
+    // This command chooses no reviewer, so an explicit Automatic has none.
+    if explicit_review_mode {
+        if let Err(refusal) = crate::domain::task::check_automatic_has_reviewer(review_mode, None) {
+            return IpcResponse::error(refusal);
+        }
+    }
 
     // Verify project exists and get its name
     let project_name = {
@@ -1711,6 +1720,8 @@ async fn handle_set_task_review_mode(
             ))
         }
     };
+    // The reviewer is chosen on the Task in the desktop app, not here. The
+    // refusal is judged inside the write, against the Task's stored reviewer.
     match crate::commands::task::set_task_model_and_review_mode(
         &ctx.tasks,
         &ctx.projects,
@@ -3559,6 +3570,107 @@ mod task_configuration_writes {
 
         let shown = read_back(&ctx, task_id).await;
         assert_eq!(shown["review_mode"], "manual", "the slice 1 read verb confirms it");
+    }
+
+    /// An explicit Automatic is refused while the Task has no reviewer, and the
+    /// mode stays as it was. Once a reviewer is chosen, the same request applies.
+    #[tokio::test]
+    async fn set_review_mode_automatic_needs_a_reviewer() {
+        let (_tmp, ctx) = test_ctx().await;
+        let mut unreviewed = backlog_task(Uuid::new_v4(), "no reviewer");
+        unreviewed.review_mode = ReviewMode::Manual;
+        let (task_id, project_id) = seed(&ctx, unreviewed).await;
+        let request = |task_id: Uuid| IpcRequest::SetTaskReviewMode {
+            task_id: task_id.to_string(),
+            review_mode: "automatic".to_string(),
+        };
+
+        let answer = dispatch(request(task_id), &ctx, &peer()).await.response;
+        assert!(!answer.ok, "{answer:?}");
+        let message = answer.error.unwrap_or_default();
+        assert!(message.contains("AI Reviewer"), "{message}");
+        assert_eq!(persisted(&ctx, project_id, task_id).review_mode, ReviewMode::Manual);
+
+        let mut reviewed = backlog_task(Uuid::new_v4(), "reviewed");
+        reviewed.review_mode = ReviewMode::Manual;
+        reviewed.reviewer_model = Some("sonnet".to_string());
+        let (reviewed_id, reviewed_project) = seed(&ctx, reviewed).await;
+        let answer = dispatch(request(reviewed_id), &ctx, &peer()).await.response;
+        assert!(answer.ok, "{answer:?}");
+        assert_eq!(
+            persisted(&ctx, reviewed_project, reviewed_id).review_mode,
+            ReviewMode::Automatic
+        );
+    }
+
+    /// Removing the reviewer of an Automatic Task is stored, and the Task keeps
+    /// its Automatic mode: its runs then stop in Human Review with the skip reason.
+    #[tokio::test]
+    async fn removing_the_reviewer_of_an_automatic_task_is_stored() {
+        let project_id = Uuid::new_v4();
+        let mut task = backlog_task(project_id, "reviewed");
+        task.review_mode = ReviewMode::Automatic;
+        task.reviewer_model = Some("sonnet".to_string());
+        let task_id = task.id;
+        let (_tmp, app) = gui_app(project_id, vec![task]).await;
+        let mut params = new_params(task_id, None, None);
+        params.reviewer_model = Some(String::new());
+        crate::commands::task::update_task(GuiMutation::untracked(), app.state(), params)
+            .await
+            .expect("removing the reviewer is stored")
+            .expect("the task exists");
+        let stored = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+        assert_eq!(stored.reviewer_model, None);
+        assert_eq!(stored.review_mode, ReviewMode::Automatic);
+    }
+
+    /// A Manual Task with no reviewer cannot be switched to Automatic, and the
+    /// refused write changes nothing.
+    #[tokio::test]
+    async fn switching_a_task_without_a_reviewer_to_automatic_is_refused() {
+        let project_id = Uuid::new_v4();
+        let mut task = backlog_task(project_id, "unreviewed");
+        task.review_mode = ReviewMode::Manual;
+        let task_id = task.id;
+        let (_tmp, app) = gui_app(project_id, vec![task]).await;
+        let message = crate::commands::task::update_task(
+            GuiMutation::untracked(),
+            app.state(),
+            new_params(task_id, None, Some(ReviewMode::Automatic)),
+        )
+        .await
+        .expect_err("an Automatic Task needs a reviewer");
+        assert!(message.contains("AI Reviewer"), "{message}");
+        let stored = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+        assert_eq!(stored.review_mode, ReviewMode::Manual);
+        assert_eq!(stored.reviewer_model, None);
+    }
+
+    /// A Task stored before review modes and reviewers existed loads as
+    /// Automatic with no reviewer, and an unrelated edit still saves it.
+    #[tokio::test]
+    async fn a_legacy_task_without_review_fields_loads_and_an_unrelated_edit_saves_it() {
+        let project_id = Uuid::new_v4();
+        let task = backlog_task(project_id, "legacy");
+        let task_id = task.id;
+        let mut record = serde_json::to_value(&task).unwrap();
+        let object = record.as_object_mut().unwrap();
+        object.remove("review_mode");
+        object.remove("reviewer_model");
+        let legacy: crate::domain::Task = serde_json::from_value(record).unwrap();
+        assert_eq!(legacy.review_mode, ReviewMode::Automatic);
+        assert_eq!(legacy.reviewer_model, None);
+
+        let (_tmp, app) = gui_app(project_id, vec![legacy]).await;
+        let mut params = new_params(task_id, None, None);
+        params.title = Some("renamed".to_string());
+        crate::commands::task::update_task(GuiMutation::untracked(), app.state(), params)
+            .await
+            .expect("an unrelated edit saves a legacy Task")
+            .expect("the task exists");
+        let stored = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+        assert_eq!(stored.title, "renamed");
+        assert_eq!(stored.reviewer_model, None);
     }
 
     #[tokio::test]
@@ -6083,8 +6195,8 @@ mod evidence_bounds_and_redaction {
     }
 }
 
-/// `GetPrCommentReview` is a read: it answers from the Task record and
-/// reaches nothing that analyzes, runs an agent or records a decision.
+/// `GetPrCommentReview` is a read: it answers from the Task record and the
+/// pull request's head, and reaches nothing that analyzes, runs an agent or records a decision.
 #[cfg(all(test, unix))]
 mod pr_comment_review_read {
     use super::*;
@@ -6094,12 +6206,13 @@ mod pr_comment_review_read {
     use slashit_ipc::Endpoint;
     use std::sync::Arc;
 
-    /// The analyzer and the fix agents run `claude` (or `opencode`), and
-    /// publication runs `gh`; each is replaced by a fake that logs a launch.
+    /// The analyzer and the fix agents run `claude` (or `opencode`), and the
+    /// head check and publication run `gh`; each is replaced by a fake that
+    /// logs a launch and fails, so the head read here is a failed one.
     /// The context has no application state, so no approval writer is
     /// reachable, and no executor, so no run can start. The read must leave
     /// the Task, the files under the instance's roots, the event sink and the
-    /// executor exactly as they were, and launch none of the programs.
+    /// executor exactly as they were, and launch only `gh`, once.
     #[tokio::test]
     async fn the_read_calls_no_analyzer_agent_runner_or_approval_writer() {
         let fake = FakeProgram::install("claude", "exit 1").await;
@@ -6117,7 +6230,8 @@ mod pr_comment_review_read {
         let sink = Arc::new(crate::events::RecordingEventSink::new());
         ctx.events = sink.clone();
 
-        let (mut task, plan) = create_test_pr_review_setup();
+        let (mut task, mut plan) = create_test_pr_review_setup();
+        plan.analyzed_head_oid = Some("a".repeat(40));
         task.pr_review_plan = Some(plan);
         let task_id = task.id;
         ctx.tasks.write().await.insert(task_id, task.clone());
@@ -6138,15 +6252,20 @@ mod pr_comment_review_read {
         let view: slashit_ipc::PrCommentReview =
             serde_json::from_value(reply.data).expect("the answer is a PR Comment Review");
         assert_eq!(view.plan.expect("the plan is shown").findings.len(), 2);
+        assert_eq!(
+            view.head_check.state,
+            slashit_ipc::pr_comment_review::PrCommentReviewHeadState::Unavailable
+        );
 
         let after = serde_json::to_value(ctx.tasks.read().await.get(&task_id).unwrap()).unwrap();
         assert_eq!(after, serde_json::to_value(&task).unwrap(), "the Task is unchanged");
         assert_eq!(files_under(tmp.path()), files_before, "nothing was written");
         assert!(sink.recorded().is_empty(), "no event was emitted");
         assert!(ctx.executor.get().is_none(), "no executor was reached");
-        for program in ["claude", "opencode", "gh"] {
+        for program in ["claude", "opencode"] {
             assert_eq!(fake.launches(program), 0, "{program} was launched");
         }
+        assert_eq!(fake.launches("gh"), 1, "only the head read runs");
     }
 
     #[tokio::test]

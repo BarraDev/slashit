@@ -9529,26 +9529,31 @@ impl TaskExecutor {
     async fn run_cancellable_coderabbit(
         working_dir: &str,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> String {
+        timeout: std::time::Duration,
+    ) -> super::coderabbit::CodeRabbitOutcome {
+        use super::coderabbit::CodeRabbitOutcome;
         use crate::acp::v1::process::{run_bounded_on, BoundedError};
-        // Chosen bounds, not measured ones: a review that exceeds either is
-        // abandoned with an error, and its tree is ended first.
-        const CODERABBIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+        // Chosen bound, not a measured one. A review that exceeds it is
+        // abandoned as a failed review, and its tree is ended first.
         const CODERABBIT_MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 
         if *cancelled.borrow() {
-            return String::new();
+            return CodeRabbitOutcome::Cancelled;
         }
+        // Reviews the uncommitted changes in the Task Checkout, including
+        // untracked files. The committed-diff review before publication is a
+        // separate operation.
         let mut command = tokio::process::Command::new("coderabbit");
-        command.args([
-            "review",
-            "--prompt-only",
-            "--type",
-            "uncommitted",
-            "--cwd",
-            working_dir,
-            "--no-color",
-        ]);
+        command
+            .args([
+                "review",
+                "--agent",
+                "--uncommitted",
+                "--include-untracked",
+                "--dir",
+                working_dir,
+            ])
+            .current_dir(working_dir);
         // A stop or a dropped review ends the CLI's whole process group through
         // the shared run, which confirms the end before it returns.
         let stopped = async {
@@ -9557,25 +9562,41 @@ impl TaskExecutor {
         // Keyed by the checkout: a review that is still running on it, or whose
         // tree is unconfirmed, refuses the next review of that same checkout.
         let key = crate::worktree::checkout_resource_key(working_dir);
-        match run_bounded_on(&key, &mut command, CODERABBIT_TIMEOUT, CODERABBIT_MAX_OUTPUT, stopped).await {
-            Ok(run) if run.status.success() => String::from_utf8_lossy(&run.stdout).into_owned(),
-            Ok(run) => format!("CodeRabbit warning: {}", String::from_utf8_lossy(&run.stderr)),
-            Err(BoundedError::Cancelled) => String::new(),
-            Err(BoundedError::NotStarted(reason)) => format!("CodeRabbit error: {reason}"),
-            Err(BoundedError::Ended(reason)) => {
-                format!("CodeRabbit error: it was started and ended before it ran: {reason}")
+        match run_bounded_on(&key, &mut command, timeout, CODERABBIT_MAX_OUTPUT, stopped).await {
+            Ok(run) => {
+                let review = super::coderabbit::parse_agent_output(
+                    &String::from_utf8_lossy(&run.stdout),
+                    &String::from_utf8_lossy(&run.stderr),
+                    run.status.success(),
+                    run.status.code(),
+                );
+                let partial = review.findings_text();
+                match review.failure {
+                    None if partial.is_empty() => CodeRabbitOutcome::Clean,
+                    None => CodeRabbitOutcome::Findings(partial),
+                    // Findings read before the failure are kept, unconfirmed.
+                    Some(reason) => CodeRabbitOutcome::Failed {
+                        reason,
+                        partial: (!partial.is_empty()).then_some(partial),
+                    },
+                }
             }
-            Err(BoundedError::Read(reason)) => format!("CodeRabbit error: {reason}"),
+            Err(BoundedError::Cancelled) => CodeRabbitOutcome::Cancelled,
+            Err(BoundedError::NotStarted(reason)) => CodeRabbitOutcome::failed(reason.to_string()),
+            Err(BoundedError::Ended(reason)) => CodeRabbitOutcome::failed(format!(
+                "it was started and ended before it ran: {reason}"
+            )),
+            Err(BoundedError::Read(reason)) => CodeRabbitOutcome::failed(reason.to_string()),
             Err(BoundedError::OutputTooLarge(limit)) => {
-                format!("CodeRabbit error: stdout passed {limit} bytes")
+                CodeRabbitOutcome::failed(format!("stdout passed {limit} bytes"))
             }
-            Err(BoundedError::TimedOut) => format!(
-                "CodeRabbit error: it did not finish within {} minutes",
-                CODERABBIT_TIMEOUT.as_secs() / 60
-            ),
-            Err(BoundedError::Unconfirmed(reason)) => {
-                format!("CodeRabbit error: its process could not be confirmed ended: {reason}")
-            }
+            Err(BoundedError::TimedOut) => CodeRabbitOutcome::failed(format!(
+                "it did not finish within {} seconds",
+                timeout.as_secs()
+            )),
+            Err(BoundedError::Unconfirmed(reason)) => CodeRabbitOutcome::failed(format!(
+                "its process could not be confirmed ended: {reason}"
+            )),
         }
     }
 
@@ -10317,7 +10338,7 @@ impl TaskExecutor {
             let task_id_str_for_coderabbit = task_id_str.clone();
             let coderabbit_review = async move {
                 if !use_coderabbit {
-                    return String::new();
+                    return super::coderabbit::CodeRabbitOutcome::NotRequested;
                 }
                 match tokio::process::Command::new("which")
                     .arg("coderabbit")
@@ -10326,12 +10347,9 @@ impl TaskExecutor {
                 {
                     Ok(output) if output.status.success() => {}
                     _ => {
-                        events_for_coderabbit.agent_event(AgentEvent::Log {
-                            task_id: task_id_str_for_coderabbit.clone(),
-                            level: LogLevel::Warn,
-                            message: "CodeRabbit enabled but CLI not found. Install it or disable in Queue Settings.".to_string(),
-                        });
-                        return String::new();
+                        return super::coderabbit::CodeRabbitOutcome::failed(
+                            "the CodeRabbit CLI was not found; install it or disable CodeRabbit in Queue Settings",
+                        );
                     }
                 }
                 events_for_coderabbit.agent_event(AgentEvent::Log {
@@ -10342,6 +10360,7 @@ impl TaskExecutor {
                 Self::run_cancellable_coderabbit(
                     &working_dir_for_coderabbit,
                     &mut cancelled_for_coderabbit,
+                    super::coderabbit::REVIEW_TIMEOUT,
                 )
                 .await
             };
@@ -10406,12 +10425,30 @@ impl TaskExecutor {
                 }
             };
 
-            // Merge findings
-            let has_coderabbit_issues = !coderabbit_result.is_empty()
-                && !coderabbit_result.starts_with("CodeRabbit error:")
-                && !coderabbit_result.starts_with("CodeRabbit warning:");
+            // Merge findings. A CodeRabbit review that did not complete is
+            // logged, and its findings read so far are kept as unconfirmed.
+            // It never triggers a fix, and it does not block the Human Review.
+            if let super::coderabbit::CodeRabbitOutcome::Failed { reason, partial } = &coderabbit_result {
+                events.agent_event(AgentEvent::Log {
+                    task_id: task_id_str.clone(),
+                    level: LogLevel::Warn,
+                    message: format!(
+                        "CodeRabbit review did not complete, so its result is not counted: {reason}"
+                    ),
+                });
+                if let Some(partial) = partial {
+                    events.agent_event(AgentEvent::Log {
+                        task_id: task_id_str.clone(),
+                        level: LogLevel::Warn,
+                        message: format!(
+                            "Unconfirmed CodeRabbit findings from the incomplete review, not acted on:\n{partial}"
+                        ),
+                    });
+                }
+            }
+            let coderabbit_findings = coderabbit_result.actionable_findings();
 
-            if has_claude_issues || has_coderabbit_issues {
+            if has_claude_issues || coderabbit_findings.is_some() {
                 let verdict_at = chrono::Utc::now();
                 events.agent_event(AgentEvent::Log {
                     task_id: task_id_str.clone(),
@@ -10426,9 +10463,9 @@ impl TaskExecutor {
                     findings.push_str(&claude_answer);
                     findings.push('\n');
                 }
-                if has_coderabbit_issues {
+                if let Some(coderabbit_findings) = coderabbit_findings {
                     findings.push_str("### CodeRabbit Review\n");
-                    findings.push_str(&coderabbit_result);
+                    findings.push_str(coderabbit_findings);
                     findings.push('\n');
                 }
 
@@ -35587,6 +35624,7 @@ VERDICT: APPROVED"
         let mut review = Box::pin(TaskExecutor::run_cancellable_coderabbit(
             scratch.path().to_str().unwrap(),
             &mut cancelled,
+            crate::queue::coderabbit::REVIEW_TIMEOUT,
         ));
         let pid = tokio::select! {
             _ = &mut review => panic!("the review ended before its CLI was observed"),
@@ -35612,6 +35650,168 @@ VERDICT: APPROVED"
         );
     }
 
+    /// Runs the CodeRabbit runner on `dir` with a fake CLI whose body is `body`.
+    /// `SCRATCH` in the body is replaced by `dir`.
+    #[cfg(target_os = "linux")]
+    async fn run_fake_coderabbit(
+        dir: &std::path::Path,
+        body: &str,
+        timeout: std::time::Duration,
+    ) -> crate::queue::coderabbit::CodeRabbitOutcome {
+        let _fake = crate::test_helpers::FakeProgram::install(
+            "coderabbit",
+            &body.replace("SCRATCH", &dir.display().to_string()),
+        )
+        .await;
+        let (_cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            TaskExecutor::run_cancellable_coderabbit(
+                dir.to_str().unwrap(),
+                &mut cancelled,
+                timeout,
+            ),
+        )
+        .await
+        .expect("the review returned within its bound")
+    }
+
+    /// The CLI runs in agent mode over the uncommitted changes of its checkout,
+    /// with untracked files included, and its findings reach the fix agent.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_review_runs_agent_mode_on_its_checkout_and_returns_its_findings() {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = run_fake_coderabbit(
+            scratch.path(),
+            r#"printf '%s\n' "$@" > 'SCRATCH/args.txt'
+pwd -P > 'SCRATCH/cwd.txt'
+printf '%s\n' '{"type":"finding","fileName":"src/lib.rs","startLine":4,"endLine":4,"title":"Unwrap","comment":"Avoid unwrap here"}' '{"type":"complete","status":"review_completed","findings":1}'
+"#,
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+
+        let dir = scratch.path().display().to_string();
+        let args = std::fs::read_to_string(scratch.path().join("args.txt")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["review", "--agent", "--uncommitted", "--include-untracked", "--dir", dir.as_str()]
+        );
+        let cwd = std::fs::read_to_string(scratch.path().join("cwd.txt")).unwrap();
+        assert_eq!(
+            std::path::Path::new(cwd.trim()),
+            std::fs::canonicalize(scratch.path()).unwrap()
+        );
+        assert_eq!(
+            output,
+            crate::queue::coderabbit::CodeRabbitOutcome::Findings(
+                "- ISSUE: [CodeRabbit finding] src/lib.rs:4-4 - Unwrap\n  Avoid unwrap here\n"
+                    .to_string()
+            )
+        );
+    }
+
+    /// A completed review with no findings is a clean result: no issues, and no
+    /// error that would read as a failed review.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_completed_clean_review_returns_no_issues() {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = run_fake_coderabbit(
+            scratch.path(),
+            "printf '%s\\n' '{\"type\":\"complete\",\"status\":\"review_completed\",\"findings\":0}'\n",
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(output, crate::queue::coderabbit::CodeRabbitOutcome::Clean);
+    }
+
+    /// Output without a completion event is not a review. It is a failed review,
+    /// and the findings it did read are kept as unconfirmed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_incomplete_agent_review_is_a_failure_that_keeps_its_findings_unconfirmed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = run_fake_coderabbit(
+            scratch.path(),
+            "printf '%s\\n' '{\"type\":\"finding\",\"fileName\":\"a.rs\",\"startLine\":1,\"endLine\":1,\"comment\":\"x\"}'\n",
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        let crate::queue::coderabbit::CodeRabbitOutcome::Failed { reason, partial } = output
+        else {
+            panic!("an incomplete review must not be reported as a completed one");
+        };
+        assert!(
+            reason.starts_with("CodeRabbit's output could not be read"),
+            "{reason}"
+        );
+        assert_eq!(
+            partial.as_deref(),
+            Some("- ISSUE: [CodeRabbit finding] a.rs:1-1 - x\n  x\n")
+        );
+    }
+
+    /// A non-zero exit is a failed review, reported with the CLI's own error text.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_nonzero_exit_is_reported_with_the_clis_error_text() {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = run_fake_coderabbit(
+            scratch.path(),
+            "echo 'bad option' >&2\nexit 3\n",
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(
+            output,
+            crate::queue::coderabbit::CodeRabbitOutcome::failed(
+                "the CodeRabbit CLI exited with code 3: bad option"
+            )
+        );
+    }
+
+    /// Findings read before a non-zero exit are kept as unconfirmed, and the
+    /// failed review is not presented as completed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_nonzero_exit_keeps_the_findings_read_before_it_as_unconfirmed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = run_fake_coderabbit(
+            scratch.path(),
+            "printf '%s\\n' '{\"type\":\"finding\",\"fileName\":\"a.rs\",\"startLine\":1,\"endLine\":1,\"title\":\"Bug\",\"comment\":\"Fix\"}'\necho 'boom' >&2\nexit 2\n",
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(
+            output,
+            crate::queue::coderabbit::CodeRabbitOutcome::Failed {
+                reason: "the CodeRabbit CLI exited with code 2: boom".to_string(),
+                partial: Some("- ISSUE: [CodeRabbit finding] a.rs:1-1 - Bug\n  Fix\n".to_string()),
+            }
+        );
+    }
+
+    /// A review that runs past its bound is stopped and reported as a failure.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_review_past_its_timeout_is_stopped_and_reported() {
+        let scratch = tempfile::tempdir().unwrap();
+        let output = run_fake_coderabbit(
+            scratch.path(),
+            "exec sleep 60\n",
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            output,
+            crate::queue::coderabbit::CodeRabbitOutcome::failed(
+                "it did not finish within 1 seconds"
+            )
+        );
+    }
+
     /// A review whose output is larger than a pipe buffer must still finish. A
     /// CLI blocked writing cannot exit, so reading its output only after its exit
     /// would wait until the deadline.
@@ -35619,21 +35819,17 @@ VERDICT: APPROVED"
     #[tokio::test]
     async fn a_review_writing_more_than_a_pipe_buffer_returns_all_of_it() {
         let scratch = tempfile::tempdir().unwrap();
-        let _fake = crate::test_helpers::FakeProgram::install(
-            "coderabbit",
-            "head -c 262144 /dev/zero | tr '\\0' a",
+        let output = run_fake_coderabbit(
+            scratch.path(),
+            "printf '%s' '{\"type\":\"finding\",\"fileName\":\"big.rs\",\"startLine\":1,\"endLine\":1,\"comment\":\"'\nhead -c 262144 /dev/zero | tr '\\0' a\nprintf '%s\\n' '\"}' '{\"type\":\"complete\",\"status\":\"review_completed\",\"findings\":1}'\n",
+            std::time::Duration::from_secs(20),
         )
         .await;
-        let (_cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
-        let review = TaskExecutor::run_cancellable_coderabbit(
-            scratch.path().to_str().unwrap(),
-            &mut cancelled,
-        );
-        let output = tokio::time::timeout(std::time::Duration::from_secs(20), review)
-            .await
-            .expect("the review finished instead of waiting on a full pipe");
-        assert_eq!(output.len(), 262144);
-        assert!(output.bytes().all(|byte| byte == b'a'));
+        let crate::queue::coderabbit::CodeRabbitOutcome::Findings(text) = output else {
+            panic!("the review did not return its findings");
+        };
+        assert!(text.starts_with("- ISSUE: [CodeRabbit finding] big.rs:1-1 - "));
+        assert!(text.contains(&"a".repeat(262144)), "the whole comment was read");
     }
 
     /// Cancelling a review ends the CLI and the background child it started,
@@ -35658,6 +35854,7 @@ VERDICT: APPROVED"
         let mut review = Box::pin(TaskExecutor::run_cancellable_coderabbit(
             scratch.path().to_str().unwrap(),
             &mut cancelled,
+            crate::queue::coderabbit::REVIEW_TIMEOUT,
         ));
         let child = tokio::select! {
             _ = &mut review => panic!("the review ended before its descendant was observed"),
@@ -35668,7 +35865,11 @@ VERDICT: APPROVED"
         let output = tokio::time::timeout(std::time::Duration::from_secs(20), &mut review)
             .await
             .expect("the cancelled review returned");
-        assert!(output.is_empty(), "a cancelled review returns no output: {output:?}");
+        assert_eq!(
+            output,
+            crate::queue::coderabbit::CodeRabbitOutcome::Cancelled,
+            "a cancelled review is reported as cancelled, not as a result"
+        );
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut running = process_is_running(child);
