@@ -2648,6 +2648,149 @@ mod tests {
         .expect("removal proceeds once the recorded group has ended");
     }
 
+    /// DIAGNOSTIC, ignored: records what removal and the start-side judgement do
+    /// when a Task's lease file is missing while its provider group is alive and
+    /// holds the lease lock. It asserts only this fixture's own preconditions, never
+    /// a removal result. Run with `--ignored --nocapture --exact`.
+    #[cfg(unix)]
+    #[ignore = "diagnostic: records the actual behaviour of a missing lease with a live provider"]
+    #[tokio::test]
+    async fn diagnostic_missing_lease_with_live_provider() {
+        use crate::acp::v1::process::launch_supervised;
+        use crate::agents::provider_lease::{
+            acquire, acquire_proven, missing_lease_admits, prove_absent_for_start, recorded_group,
+            Attempt, PLATFORM_HAS_LEASES,
+        };
+
+        /// Whether `pid` exists and is not a zombie, read from /proc.
+        fn alive(pid: u32) -> bool {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            stat.rfind(')')
+                .and_then(|end| stat.get(end + 2..))
+                .and_then(|after| after.chars().next())
+                .is_some_and(|state| state != 'Z')
+        }
+
+        /// SIGKILLs the provider group on any exit path, but only while its
+        /// command line still reads `sleep 600`.
+        struct KillGroup(u32);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                let cmdline = std::fs::read(format!("/proc/{}/cmdline", self.0)).unwrap_or_default();
+                if cmdline.starts_with(b"sleep\0600") {
+                    // Safety: the group leader is the child this test launched with
+                    // process_group(0), and its identity was just checked.
+                    unsafe { libc::killpg(self.0 as libc::pid_t, libc::SIGKILL) };
+                }
+            }
+        }
+
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        let never_checked_out = world.task(id).await.never_checked_out();
+        let lease_path = crate::queue::task_provider_lease_path(&world.storage, id);
+        std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+
+        // The live provider takes the lease the way a run does: the child inherits
+        // the locked descriptor and records its own process group before it executes.
+        let mut lease = acquire(&lease_path).unwrap().expect("the lease is free");
+        lease.bind_attempt(Attempt { id: 1, nonce: 0x5107 });
+        let mut command = tokio::process::Command::new("sleep");
+        command
+            .arg("600")
+            .current_dir(&wt)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let launched = launch_supervised(
+            &mut command,
+            Some(&lease),
+            Box::new(()),
+            |command| crate::process_tree::start(command),
+            // The authority must outlive this function, or dropping it ends the child.
+            std::mem::forget,
+        );
+        let launched = match launched {
+            Ok(launched) => launched,
+            Err(_) => panic!("fixture: the live provider launch failed"),
+        };
+        drop(lease);
+        let pid = recorded_group(&lease_path).expect("fixture: the child recorded its own group");
+        let _kill = KillGroup(pid);
+
+        assert!(alive(pid), "fixture: the provider must be alive");
+        assert!(
+            matches!(acquire(&lease_path), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "fixture: the live provider must hold the lease lock"
+        );
+        eprintln!(
+            "MISSING-LEASE-OBSERVATION: fixture provider group pid={pid} alive=true, lock held by provider=true, never_checked_out={never_checked_out}"
+        );
+
+        // Scenario: the lease file is removed at its path; the provider is untouched.
+        std::fs::remove_file(&lease_path).expect("fixture: remove the lease file");
+        assert!(std::fs::symlink_metadata(&lease_path).is_err(), "fixture: the lease file is gone");
+        assert!(alive(pid), "fixture: the provider must still be alive once its lease file is gone");
+        eprintln!("MISSING-LEASE-OBSERVATION: lease file deleted at fixture path; provider pid={pid} alive=true");
+
+        // Removal, through the same entry a user Done takes.
+        let removal = terminalize(
+            world.ctx(),
+            id,
+            Origin::User,
+            TerminalizeRequest::new(TaskStatus::Done),
+        )
+        .await;
+        match &removal {
+            Ok(task) => eprintln!(
+                "MISSING-LEASE-OBSERVATION: removal terminalize(Origin::User, Done) result=Ok status={:?} worktree_path={:?} cleanup_in_flight={}",
+                task.status, task.worktree_path, task.cleanup_in_flight
+            ),
+            Err(refusal) => eprintln!(
+                "MISSING-LEASE-OBSERVATION: removal terminalize(Origin::User, Done) result=Err reason={refusal} ({refusal:?})"
+            ),
+        }
+        let checkout_exists = std::path::Path::new(&wt).exists();
+        let in_memory = world.task(id).await;
+        let persisted = world.persisted(id);
+        eprintln!(
+            "MISSING-LEASE-OBSERVATION: after removal checkout_dir_exists={checkout_exists} in_memory_status={:?} persisted_status={:?} persisted_worktree_path={:?}",
+            in_memory.status, persisted.status, persisted.worktree_path
+        );
+        eprintln!("MISSING-LEASE-OBSERVATION: after removal provider pid={pid} alive={}", alive(pid));
+
+        // Start side, judged on the same lease path.
+        let absent = prove_absent_for_start(&lease_path, never_checked_out);
+        eprintln!(
+            "MISSING-LEASE-OBSERVATION: start prove_absent_for_start(never_checked_out={never_checked_out}) = {absent:?}"
+        );
+        eprintln!(
+            "MISSING-LEASE-OBSERVATION: start missing_lease_admits(never_checked_out={never_checked_out}, PLATFORM_HAS_LEASES={PLATFORM_HAS_LEASES}) = {}",
+            missing_lease_admits(never_checked_out, PLATFORM_HAS_LEASES)
+        );
+        // This is the lease-level gate a NewAttempt launch relies on. It creates a
+        // fresh lease file at the path, so it runs last, while the provider is alive.
+        match acquire_proven(&lease_path) {
+            Ok(Some(_fresh)) => eprintln!(
+                "MISSING-LEASE-OBSERVATION: start acquire_proven = Ok(Some(lease)) with provider pid={pid} alive={}; a new lease file now exists at the path={}",
+                alive(pid),
+                lease_path.exists()
+            ),
+            Ok(None) => eprintln!("MISSING-LEASE-OBSERVATION: start acquire_proven = Ok(None)"),
+            Err(reason) => eprintln!("MISSING-LEASE-OBSERVATION: start acquire_proven = Err({reason})"),
+        }
+
+        // Cleanup: end the provider group through its supervisor, then confirm it is gone.
+        let ended = launched.authority.end(std::time::Duration::from_secs(10)).await;
+        eprintln!(
+            "MISSING-LEASE-OBSERVATION: cleanup provider end={ended:?}; pid={pid} alive={}",
+            alive(pid)
+        );
+    }
+
     // -----------------------------------------------------------------------
     // An unfinished restack of a published branch
     // -----------------------------------------------------------------------
