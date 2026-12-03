@@ -19,6 +19,7 @@
 
 use super::crash_seam::{arm_child_stage, publish_ready};
 use super::{acquire, exact_attempt_evidence, prove_absent, recorded_group, Attempt, ExactAttemptEvidence};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -315,6 +316,125 @@ fn refused(lease: &Path) -> bool {
     }
 }
 
+/// Ordered marks of one interruption, printed only when its admission is refused.
+/// Each mark records the elapsed time and the captured child's state then, which
+/// gives the order of spawn, exit, zombie and reap as the harness saw it.
+struct Timeline {
+    start: Instant,
+    marks: Vec<String>,
+}
+
+impl Timeline {
+    fn start() -> Self {
+        Self {
+            start: Instant::now(),
+            marks: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, label: &str, child: u32) {
+        let state = proc_stat(child).map_or_else(
+            || "gone".to_string(),
+            |(ppid, state, _)| format!("state {state} ppid {ppid}"),
+        );
+        self.marks
+            .push(format!("{:>10.3?} {label}: child {child} {state}", self.start.elapsed()));
+    }
+}
+
+/// What one acquire attempt on the lease returns, for the diagnostic. A successful
+/// attempt drops its lease at once, as `admitted` does.
+fn acquire_outcome(lease: &Path) -> String {
+    match acquire(lease) {
+        Ok(Some(_)) => "succeeded".to_string(),
+        Ok(None) => "returned no lease".to_string(),
+        Err(error) => format!("failed with {:?}: {error}", error.kind()),
+    }
+}
+
+/// One process holding a descriptor to the lease. A fork that has not yet exec'd
+/// shares its parent's command line, so `pre_exec_copy` is true for a process
+/// whose image is still the harness's and whose parent is the harness.
+fn describe_holder(pid: u32, lease: &Path, harness: u32, harness_image: Option<&str>) -> String {
+    let target = std::fs::canonicalize(lease).ok();
+    let fds: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).ok() == target)
+        .map(|fd| fd.file_name().to_string_lossy().into_owned())
+        .collect();
+    let (ppid, state, cmdline) = proc_stat(pid).unwrap_or((0, '?', String::new()));
+    let pgid = unsafe { libc::getpgid(pid as i32) };
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let pre_exec_copy = ppid == harness && harness_image == Some(cmdline.as_str());
+    format!(
+        "pid {pid} ppid {ppid} pgid {pgid} state {state} comm {:?} fds {fds:?} pre_exec_copy {pre_exec_copy} command {cmdline:?}",
+        comm.trim()
+    )
+}
+
+/// Diagnostic only, run when a launch is refused after the child is gone and its
+/// group judged empty. It records the acquire result and reason, the lease inode,
+/// the `/proc/locks` entries for that inode, and every process holding a
+/// descriptor to the lease, at once and after two pauses. A reading that clears
+/// points to a transient holder; one that persists points to a holder that stays.
+/// It changes no assertion and no timeout.
+fn report_refused_admission(lease: &Path, context: &str, timeline: &Timeline) {
+    let harness = std::process::id();
+    let harness_image = proc_stat(harness).map(|(_, _, cmdline)| cmdline);
+    eprintln!("crash_window: {context}: admission refused; harness pid {harness}");
+    for mark in &timeline.marks {
+        eprintln!("crash_window: {context}: timeline {mark}");
+    }
+    let inode = std::fs::metadata(lease).ok();
+    eprintln!(
+        "crash_window: {context}: lease (device, inode, links) {:?}",
+        inode.as_ref().map(|meta| (meta.dev(), meta.ino(), meta.nlink()))
+    );
+    eprintln!("crash_window: {context}: first acquire {}", acquire_outcome(lease));
+    // A holder can be gone within microseconds, so the scan runs continuously for a
+    // bounded window and records each holder and lock owner at its first and last
+    // sighting. It never calls `acquire`, so it adds no lock of its own.
+    let ino = inode.as_ref().map(|meta| meta.ino().to_string());
+    let started = Instant::now();
+    let mut holders: Vec<(u32, Duration, Duration, String)> = Vec::new();
+    let mut locks: Vec<(String, Duration, Duration)> = Vec::new();
+    while started.elapsed() < Duration::from_secs(2) {
+        let now = started.elapsed();
+        for pid in lease_holders(lease) {
+            match holders.iter_mut().find(|(seen, ..)| *seen == pid) {
+                Some(entry) => entry.2 = now,
+                None => {
+                    let text = describe_holder(pid, lease, harness, harness_image.as_deref());
+                    eprintln!("crash_window: {context}: {now:>10.3?} holder first seen {text}");
+                    holders.push((pid, now, now, text));
+                }
+            }
+        }
+        if let Some(ino) = &ino {
+            for line in std::fs::read_to_string("/proc/locks").unwrap_or_default().lines() {
+                let matches = line.split_whitespace().nth(5).and_then(|field| field.rsplit(':').next());
+                if matches != Some(ino.as_str()) {
+                    continue;
+                }
+                match locks.iter_mut().find(|(text, ..)| text == line) {
+                    Some(entry) => entry.2 = now,
+                    None => {
+                        eprintln!("crash_window: {context}: {now:>10.3?} /proc/locks first seen {line}");
+                        locks.push((line.to_string(), now, now));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    for (pid, first, last, text) in &holders {
+        eprintln!("crash_window: {context}: holder pid {pid} first {first:?} last {last:?}: {text}");
+    }
+    eprintln!("crash_window: {context}: final acquire {}", acquire_outcome(lease));
+}
+
 // ---- Parent interruptions -----------------------------------------------------
 
 /// Interrupted after the lease was acquired and before any intent was written.
@@ -352,14 +472,17 @@ fn crash_window_parent_after_intent_before_spawn() {
 /// launcher is killed, so the child is orphaned and still runs.
 #[test]
 fn crash_window_parent_after_spawn_before_verify() {
+    let mut timeline = Timeline::start();
     let mut run = start_launcher("after_spawn");
     let child: u32 = wait_for_ready(&run.ready).trim().parse().expect("child pid");
     assert!(child > 0, "the child exists after the spawn");
+    timeline.mark("child published by the launcher", child);
     let launcher = run.launcher.id();
     assert!(matches_identity(child, "sleep 600", Some(launcher)), "captured the expected child");
     run.owned.push((child, "sleep 600"));
 
     kill_launcher(&mut run);
+    timeline.mark("launcher killed and reaped", child);
     assert!(alive(child), "the orphaned child survives its parent");
 
     let live = judge(&run.lease);
@@ -372,10 +495,17 @@ fn crash_window_parent_after_spawn_before_verify() {
     assert!(refused(&run.lease), "the live child keeps the lease, so a new launch is refused");
 
     end_child(&mut run, child, "sleep 600", None);
+    timeline.mark("child killed and no longer alive", child);
     let dead = judge(&run.lease);
+    timeline.mark("absence judged", child);
     assert!(matches!(dead.evidence, ExactAttemptEvidence::Unproven(_)));
     dead.absent.expect("the group is empty once the child is killed");
-    assert!(admitted(&run.lease));
+    let admitted_now = admitted(&run.lease);
+    if !admitted_now {
+        timeline.mark("admission refused", child);
+        report_refused_admission(&run.lease, "parent_after_spawn_before_verify", &timeline);
+    }
+    assert!(admitted_now, "the lock is free once the child is gone and its group is empty");
 }
 
 // ---- Child interruptions ------------------------------------------------------
@@ -407,6 +537,9 @@ fn child_interruption(stage: u8) -> (Run, Judgement, Judgement, bool) {
         report_unconfirmed_absence(&run.lease, reason);
     }
     let admitted_after = admitted(&run.lease);
+    if !admitted_after {
+        report_refused_admission(&run.lease, &format!("child_stage_{stage}"), &Timeline::start());
+    }
     let _ = launcher;
     (run, live, dead, admitted_after)
 }
