@@ -3218,7 +3218,7 @@ pub async fn address_pr_review_inner(
     // What `origin` holds now decides what is still owed a push: a commit a
     // force-push dropped is owed again, and one it already holds is not.
     if !options.dry_run && !cancelled {
-        settle_delivery(&working_dir, &task, &mut updated_plan, None).await;
+        read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
     }
     let owed_a_commit: Vec<usize> = updated_plan
         .items
@@ -3639,8 +3639,8 @@ pub async fn address_pr_review_inner(
     // its exact text (see `sync_pr_review_replies_inner`). Disabled for a dry
     // run and when this flow was cancelled before its commit.
     if !options.dry_run && !cancelled {
-        let delivered = settle_delivery(&working_dir, &task, &mut updated_plan, None).await;
-        if let Some(why) = delivered.unavailable.as_ref() {
+        let delivered = read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
+        if let Some(why) = delivered.refusal.as_ref() {
             if push_error.is_none() && delivered.owed_delivery > 0 {
                 push_error = Some(format!(
                     "whether the fixes reached the pull request's branch could not be confirmed, \
@@ -3882,42 +3882,42 @@ struct PullRequestRead {
     verified: std::collections::HashSet<usize>,
     /// Why nothing more is verified, when the read could not establish it.
     refusal: Option<String>,
+    /// Approved fixes still owed delivery: not verified by this read and not
+    /// already replied to. The caller reports them as unconfirmed.
+    owed_delivery: u32,
 }
 
 /// One read of the pull request's identity and head, and of its remote branch.
 /// [`settle_delivery`] settles the branch part and the Task's fix records, as it
 /// always has. A fix is verified only when the pull request's own head, read
 /// from GitHub now, is the same tip, so a branch that moved on verifies nothing.
+///
+/// Provenance (`fix_commit`, `fix_effect`, `fix_test_evidence`, `fix_uncommitted`)
+/// is settled on a staged copy. The copy replaces the plan only once that head
+/// is confirmed; otherwise the plan keeps every field it had. This matters
+/// because `fix_uncommitted` decides what Apply still owes a push, so branch
+/// evidence alone must not change it.
 async fn read_pull_request_fixes(
     working_dir: &str,
     task: &Task,
     plan: &mut PrReviewPlan,
     only: Option<usize>,
 ) -> PullRequestRead {
-    // settle_delivery removes a hopeless fix's commit, effect and test evidence.
-    // That removal discards the only record that could later prove the fix, so
-    // it is kept only once GitHub's head is confirmed to be the tip the read
-    // observed. Otherwise those three fields are restored. `fix_uncommitted` is
-    // not restored: it only withholds replies, so a change to it is safe either
-    // way, and it is not proof of delivery.
-    let before: Vec<(Option<String>, Option<_>, Option<_>)> = plan
+    let mut staged = plan.clone();
+    let settled = settle_delivery(working_dir, task, &mut staged, only).await;
+    // Clearing proof (a commit, effect or test record removed) is the only
+    // change that needs the head. Setting `fix_uncommitted` only withholds, and
+    // with no delivery claimed and no remote tip, there is no head to compare.
+    let clears_proof = staged
         .items
         .iter()
-        .map(|item| {
-            (
-                item.fix_commit.clone(),
-                item.fix_effect.clone(),
-                item.fix_test_evidence.clone(),
-            )
-        })
-        .collect();
-    let settled = settle_delivery(working_dir, task, plan, only).await;
-    let cleared = plan.items.iter().zip(&before).any(|(item, was)| {
-        item.fix_commit != was.0 || item.fix_effect != was.1 || item.fix_test_evidence != was.2
-    });
-    if settled.indices.is_empty() && !cleared {
+        .zip(&plan.items)
+        .any(|(s, p)| s.fix_commit != p.fix_commit || s.fix_effect != p.fix_effect || s.fix_test_evidence != p.fix_test_evidence);
+    if settled.indices.is_empty() && (!clears_proof || settled.remote_tip.is_none()) {
+        *plan = staged;
         return PullRequestRead {
-            verified: settled.indices,
+            owed_delivery: settled.owed_delivery,
+            verified: Default::default(),
             refusal: settled.unavailable,
         };
     }
@@ -3926,23 +3926,22 @@ async fn read_pull_request_fixes(
         Err(e) => Err(e),
     };
     match head {
-        Ok(()) => PullRequestRead {
-            verified: settled.indices,
-            refusal: settled.unavailable,
-        },
-        Err(why) => {
-            if cleared {
-                for (item, was) in plan.items.iter_mut().zip(before) {
-                    item.fix_commit = was.0;
-                    item.fix_effect = was.1;
-                    item.fix_test_evidence = was.2;
-                }
-            }
+        Ok(()) => {
+            *plan = staged;
             PullRequestRead {
-                verified: Default::default(),
-                refusal: Some(why),
+                owed_delivery: settled.owed_delivery,
+                verified: settled.indices,
+                refusal: settled.unavailable,
             }
         }
+        Err(why) => PullRequestRead {
+            verified: Default::default(),
+            owed_delivery: delivery_candidates(plan)
+                .into_iter()
+                .filter(|&idx| only.is_none_or(|o| o == idx) && !plan.items[idx].reply_posted)
+                .count() as u32,
+            refusal: Some(why),
+        },
     }
 }
 
@@ -13869,6 +13868,11 @@ mod tests {
                 let tmp = tempfile::tempdir().expect("tempdir");
                 let remote = tmp.path().join("remote.git");
                 let checkout = tmp.path().join("checkout");
+                // The fake `gh` answers `pr view` with this remote's task branch, so
+                // a head read sees the pushed tip. Safety: serialized via PATH_LOCK.
+                unsafe {
+                    std::env::set_var("SLASHIT_FIXTURE_REMOTE", &remote);
+                }
                 git(
                     tmp.path(),
                     &["init", "-q", "--bare", remote.to_str().unwrap()],
@@ -26670,10 +26674,11 @@ mod tests {
                     write_executable(&bin_dir.join("claude"), &claude);
                     let gh = bin_dir.join("gh");
                     // `pr view` answers the head a test records in pr_head.json; without
-                    // one, it answers no head at all.
+                    // one, it answers the HEAD of the directory gh runs in, the commit
+                    // a fix was pushed at.
                     write_executable(
                         &gh,
-                        &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else echo 4242; fi ;;\n  *) echo 4242 ;;\nesac\n"
+                        &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else printf '{\"headRefOid\":\"%s\"}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\"; fi ;;\n  *) echo 4242 ;;\nesac\n"
                             .replace("HEAD_FILE", &bin_dir.join("pr_head.json").display().to_string()),
                     );
                     let saved_path = std::env::var("PATH").ok();
@@ -30030,6 +30035,14 @@ mod tests {
             ) -> (Task, PrReviewPlan, PathBuf, PathBuf) {
                 let worktree = task_checkout_for_review(repo, false);
                 let no_jj = repo.checkout.join("no-such-jj");
+                let log = repo.checkout.parent().unwrap().join("gh-calls.log");
+                // `pr view` answers the head the fix is pushed at, as the head check
+                // Apply and Sync make requires. Installed before the first Apply.
+                let script = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    worktree = worktree,
+                );
+                write_executable(&claude.gh, &script);
                 let (task, plan) = task_with_one_fix(state, repo, &worktree).await;
                 let (first, mut plan) = apply(&task, plan, &worktree, no_jj).await;
                 assert!(
@@ -30039,11 +30052,6 @@ mod tests {
                 plan.comments = comments;
                 edit(&mut plan);
                 attest_delivered_fixes(&mut plan);
-                let log = repo.checkout.parent().unwrap().join("gh-calls.log");
-                let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
-                );
-                write_executable(&claude.gh, &script);
                 (task, plan, worktree, log)
             }
 
@@ -30058,6 +30066,7 @@ mod tests {
                         !l.starts_with("pr list")
                             && !l.starts_with("api --paginate")
                             && !l.starts_with("api user")
+                            && !l.starts_with("pr view")
                     })
                     .map(str::to_string)
                     .collect()
@@ -30065,9 +30074,10 @@ mod tests {
 
             /// A fake `gh` that answers like the default one and logs every call,
             /// for a test that must see what Apply itself sends.
-            fn logging_default_gh(claude: &EditingClaude, log: &Path) {
+            fn logging_default_gh(claude: &EditingClaude, log: &Path, worktree: &Path) {
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    worktree = worktree,
                 );
                 write_executable(&claude.gh, &script);
             }
@@ -30081,7 +30091,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let claude = EditingClaude::install("");
                 let log = repo.checkout.parent().unwrap().join("apply-gh.log");
-                logging_default_gh(&claude, &log);
+                logging_default_gh(&claude, &log, &worktree);
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -30245,7 +30255,7 @@ mod tests {
                 }]);
                 std::fs::write(&listing, reply.to_string()).unwrap();
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
                 );
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
@@ -30294,7 +30304,7 @@ mod tests {
                 // The first PR-level POST fails after it may have landed; later ones succeed.
                 let attempted = log.with_extension("attempted");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
                 );
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
@@ -30393,19 +30403,25 @@ mod tests {
                 }];
                 let dir = worktree.to_str().unwrap().to_string();
 
+                // The save is attempted and fails. Naming the save failure (not
+                // only "nothing was posted") shows the refusal was not the head check.
+                let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let counter = attempts.clone();
                 let (result, plan, _) =
-                    sync_pr_review_replies_persisting(task, dir, plan, &approved, |_, _| async {
-                        Err::<(), String>("disk full".to_string())
+                    sync_pr_review_replies_persisting(task, dir, plan, &approved, move |_, _| {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async { Err::<(), String>("disk full".to_string()) }
                     })
                     .await
                     .unwrap();
 
+                assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the record was never saved");
                 assert_eq!(result.replied, 0, "{result:?}");
                 assert!(
                     result
                         .errors
                         .iter()
-                        .any(|e| e.contains("nothing was posted")),
+                        .any(|e| e.contains("could not record") && e.contains("disk full")),
                     "{result:?}"
                 );
                 assert_eq!(
@@ -30460,8 +30476,21 @@ mod tests {
                         .await
                     }
                 });
-                reached.notified().await;
-                interrupted.abort();
+                // Wait for the persistence point, but fail rather than hang if the
+                // sync finishes first (no record was ever saved) or never gets there.
+                let mut interrupted = interrupted;
+                let abort = interrupted.abort_handle();
+                tokio::select! {
+                    () = reached.notified() => {}
+                    done = &mut interrupted => {
+                        panic!("the sync finished before its record was saved: {:?}", done.map(|r| r.map(|_| ())));
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        abort.abort();
+                        panic!("the sync did not reach its record within 60 seconds");
+                    }
+                }
+                abort.abort();
                 assert!(interrupted.await.unwrap_err().is_cancelled());
                 assert_eq!(call_count(&log, "pr comment"), 0, "stopped before the POST");
 
@@ -30504,7 +30533,7 @@ mod tests {
                 // The first PR-level POST fails after it may have landed.
                 let attempted = log.with_extension("attempted");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
                 );
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
@@ -30782,6 +30811,8 @@ mod tests {
                 )
                 .await;
                 let before = serde_json::to_value(&plan).unwrap();
+                // Setup (the Apply that made the fix) logs its own calls; only the refusal is checked.
+                std::fs::remove_file(&log).ok();
                 let err = sync_pr_review_replies_inner(
                     task,
                     worktree.to_str().unwrap().to_string(),
@@ -30818,6 +30849,8 @@ mod tests {
                 )
                 .await;
                 let before = serde_json::to_value(&plan).unwrap();
+                // Setup (the Apply that made the fix) logs its own calls; only the refusal is checked.
+                std::fs::remove_file(&log).ok();
                 let err = sync_pr_review_replies_inner(
                     task,
                     worktree.to_str().unwrap().to_string(),
@@ -31963,7 +31996,7 @@ mod tests {
             /// fragment) and whose list shows pull request `pr`.
             fn replacement_gh(claude: &EditingClaude, log: &Path, pr: u32, pr_comment: &str) {
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=\"$SLASHIT_FIXTURE_REMOTE\" rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
                 );
                 write_executable(&claude.gh, &script);
             }
