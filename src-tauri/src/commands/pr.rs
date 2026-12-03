@@ -30432,6 +30432,83 @@ mod tests {
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
+            /// Waits until a sync reaches the point where its record is saved. It
+            /// panics, instead of hanging, when the sync finishes first (no record
+            /// was saved) or does not reach that point within 60 seconds. Every
+            /// failing path leaves no spawned task running.
+            async fn wait_for_persistence_point<T: Send + 'static, E: std::fmt::Debug + Send + 'static>(
+                interrupted: &mut tokio::task::JoinHandle<Result<T, E>>,
+                reached: &tokio::sync::Notify,
+            ) {
+                let abort = interrupted.abort_handle();
+                tokio::select! {
+                    () = reached.notified() => {}
+                    done = &mut *interrupted => {
+                        panic!("the sync finished before its record was saved: {:?}", done.map(|r| r.map(|_| ())));
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        abort.abort();
+                        panic!("the sync did not reach its record within 60 seconds");
+                    }
+                }
+            }
+
+            /// Negative control for the persistence wait: when GitHub's head is not
+            /// the branch tip, Sync reports that refusal and saves no record. The
+            /// test asserts the reported refusal, so an unrelated early return
+            /// cannot pass it.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_head_other_than_the_branch_tip_is_refused_and_saves_no_record() {
+                let repo = RepoFixture::new();
+                let claude = EditingClaude::install("");
+                let (state, _tmp) = build_test_state().await;
+                let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
+                let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
+                    &claude,
+                    &state,
+                    &repo,
+                    vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+                    |_| {},
+                )
+                .await;
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                std::fs::write(
+                    log.with_file_name("pr_head.json"),
+                    "{\"headRefOid\":\"0000000000000000000000000000000000000000\"}",
+                )
+                .unwrap();
+                let dir = worktree.to_str().unwrap().to_string();
+                let body = outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply");
+                let plain = vec![ApprovedPublicReply {
+                    comment_id: 1,
+                    body,
+                    accept_possible_duplicate: false,
+                }];
+                let stored: Stored = Default::default();
+                let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+                let mut interrupted = tokio::spawn({
+                    let (task, dir, plan, plain) =
+                        (task.clone(), dir.clone(), plan.clone(), plain.clone());
+                    let (stored, reached) = (stored.clone(), reached.clone());
+                    async move {
+                        sync_pr_review_replies_persisting(task, dir, plan, &plain, move |p, _| {
+                            save_then_stop(stored.clone(), reached.clone(), p)
+                        })
+                        .await
+                    }
+                });
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), &mut interrupted)
+                    .await
+                    .expect("the refused sync finishes within 60 seconds")
+                    .expect("the sync task does not panic");
+                let (result, _, _) = outcome.expect("the refusal is reported as a result");
+                assert!(
+                    result.errors.iter().any(|e| e.contains("pull request head is now")),
+                    "{result:?}"
+                );
+                assert!(stored.lock().unwrap().is_empty(), "a refused head saves no record");
+            }
+
             /// R3: a process that stops after the record and before the POST
             /// leaves a record that holds the reply. Restarting does not post it
             /// until the person accepts the duplicate risk.
@@ -30476,20 +30553,9 @@ mod tests {
                         .await
                     }
                 });
-                // Wait for the persistence point, but fail rather than hang if the
-                // sync finishes first (no record was ever saved) or never gets there.
                 let mut interrupted = interrupted;
                 let abort = interrupted.abort_handle();
-                tokio::select! {
-                    () = reached.notified() => {}
-                    done = &mut interrupted => {
-                        panic!("the sync finished before its record was saved: {:?}", done.map(|r| r.map(|_| ())));
-                    }
-                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
-                        abort.abort();
-                        panic!("the sync did not reach its record within 60 seconds");
-                    }
-                }
+                wait_for_persistence_point(&mut interrupted, &reached).await;
                 abort.abort();
                 assert!(interrupted.await.unwrap_err().is_cancelled());
                 assert_eq!(call_count(&log, "pr comment"), 0, "stopped before the POST");
@@ -31387,13 +31453,18 @@ mod tests {
                 );
             }
 
-            /// A fix whose tree moved after its evidence was recorded gets no
-            /// reply, and its stage and evidence status say so. The tree change
-            /// also removes the effect from the branch, so delivery refuses it too;
-            /// `stale_evidence_alone_refuses_a_reply_while_delivery_holds` isolates
-            /// the evidence gate.
+            /// A recorded effect whose after-tree is not a tree the repository
+            /// holds can never be shown on the branch. The pull request head is
+            /// the observed branch tip, so the remote read is confirmed, and the
+            /// effect is provably absent: the commit, effect and test evidence are
+            /// cleared, and nothing is posted. The evidence is then missing, not
+            /// stale, because no recorded evidence applies to the fix any longer.
+            /// A realistic loss of the change is covered by
+            /// `reanalysis_then_sync_voids_evidence_when_the_branch_lost_the_fix`,
+            /// and an evidence-only mismatch by
+            /// `stale_evidence_alone_refuses_a_reply_while_delivery_holds`.
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_tree_change_after_the_evidence_posts_nothing_and_is_reported_stale() {
+            async fn an_unshowable_recorded_effect_is_cleared_and_posts_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
@@ -31411,8 +31482,12 @@ mod tests {
                 assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
                 assert_eq!(synced.replied, 0, "{synced:?}");
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_commit.is_none(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_effect.is_none(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_test_evidence.is_none(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_uncommitted, "{:?}", plan.items[0]);
                 let stage = &synced.reply_stages[0];
-                assert_eq!(stage.evidence, EvidenceStatus::Stale, "{stage:?}");
+                assert_eq!(stage.evidence, EvidenceStatus::Missing, "{stage:?}");
                 assert_eq!(
                     stage.stage,
                     crate::domain::pr_reply_stage::ReplyStage::AppliedLocally,
@@ -31659,6 +31734,7 @@ mod tests {
                 sync_gh(&claude, &log, &worktree, "echo 777", "[]");
                 let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
                 let commit = relisted.items[0].fix_commit.clone();
+                let uncommitted = relisted.items[0].fix_uncommitted;
                 let fix_tip = git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]);
                 revert_fix_on_remote(&repo);
                 std::fs::write(
@@ -31671,6 +31747,7 @@ mod tests {
                 assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
                 assert_eq!(synced.replied, 0, "{synced:?}");
                 assert_eq!(plan.items[0].fix_commit, commit, "{:?}", plan.items[0]);
+                assert_eq!(plan.items[0].fix_uncommitted, uncommitted, "{:?}", plan.items[0]);
                 assert!(plan.items[0].fix_effect.is_some(), "{:?}", plan.items[0]);
                 assert!(plan.items[0].fix_test_evidence.is_some(), "{:?}", plan.items[0]);
             }

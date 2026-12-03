@@ -1098,6 +1098,18 @@ impl PrReviewDialog {
         true
     }
 
+    /// Shows the error of a failed attestation of `opening`, and reads the reply
+    /// stages again. A save that published but was not confirmed durable is in
+    /// place, so the stage summary must not keep the state from before it. Only
+    /// the same opening is changed.
+    fn attestation_failed(self, opening: ReviewOpening, attest_error: RwSignal<Option<String>>, error: String) {
+        if !self.shows(opening) {
+            return;
+        }
+        attest_error.set(Some(error));
+        self.stage_refresh.update(|n| *n += 1);
+    }
+
     /// Reports a refused or failed operation of `opening`. The error is shown;
     /// the plan is left as it is, so the Human's drafts (decision, approval,
     /// note, instruction) are not replaced by the stored plan.
@@ -2269,11 +2281,7 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
                     command.set(String::new());
                     toast::success("Test attestation recorded for this fix".to_string());
                 }
-                Err(e) => {
-                    if dialog.shows(opening) {
-                        attest_error.set(Some(e));
-                    }
-                }
+                Err(e) => dialog.attestation_failed(opening, attest_error, e),
             }
         });
     };
@@ -3808,6 +3816,29 @@ mod tests {
             generation: RwSignal::new(0),
             stage_refresh: RwSignal::new(0),
         })
+    }
+
+    /// A failed attestation shows its error and reads the reply stages again
+    /// when it is still the opening shown. This covers a save that published but
+    /// was not confirmed durable, which the backend reports as an error. A
+    /// failure of an earlier opening changes nothing.
+    #[test]
+    fn a_failed_attestation_refreshes_stages_only_for_the_opening_shown() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        dialog.open(task_with_plan_for_pr(1, 101));
+        let opening_a = dialog.opening().expect("A is shown");
+        let attest_error = owner.with(|| RwSignal::new(None::<String>));
+
+        dialog.attestation_failed(opening_a, attest_error, "not confirmed durable".to_string());
+        assert_eq!(attest_error.get_untracked().as_deref(), Some("not confirmed durable"));
+        assert_eq!(dialog.stage_refresh.get_untracked(), 1);
+
+        dialog.open(task_with_plan_for_pr(2, 202));
+        attest_error.set(None);
+        dialog.attestation_failed(opening_a, attest_error, "late failure".to_string());
+        assert_eq!(attest_error.get_untracked(), None, "A's failure must not reach B");
+        assert_eq!(dialog.stage_refresh.get_untracked(), 1, "B's stages are not refreshed by A");
     }
 
     /// A Task whose cached plan is for the pull request numbered `pr_number`.
