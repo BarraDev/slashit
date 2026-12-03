@@ -26513,6 +26513,120 @@ VERDICT: APPROVED"
             review_declines(&executor, &mock, task_id, "unconfirmed admission marker").await;
         }
 
+        /// A review whose Stop timed out keeps its owner registered and unconfirmed.
+        /// The owner then finishes on its own, which is not a confirmed end, so a
+        /// new review is refused by the real `spawn_review`: nothing registers, no
+        /// reviewer starts and no review record is written. Once the tree is
+        /// confirmed ended, the next pass joins the finished owner, releases it, and
+        /// admits the same review.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_timed_out_review_stop_refuses_review_admission_until_the_tree_is_confirmed() {
+            let _path_guard = PATH_LOCK.lock().await;
+            let mock = MockClaude::install("review");
+
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_worker_commit();
+            let task = reviewing_task(Uuid::new_v4(), repo.path().to_str().unwrap(), &base_commit);
+            let task_id = task.id;
+            insert_review_task(&executor, task).await;
+            let worktrees = || {
+                git_output(repo.path(), &["worktree", "list", "--porcelain"])
+                    .lines()
+                    .filter(|line| line.starts_with("worktree "))
+                    .count()
+            };
+            let worktrees_before = worktrees();
+
+            // A review that ignores cancellation until it is released, so the Stop
+            // cannot join it within its bound.
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let (finished_tx, finished) = tokio::sync::oneshot::channel::<()>();
+            let owner = OwnerJoin::new(tokio::spawn(async move {
+                let _ = released.await;
+                let _ = finished_tx.send(());
+            }));
+            let termination = Arc::new(std::sync::Mutex::new(Termination {
+                cleaned: false,
+                unconfirmed: Some("the process tree was not confirmed ended".into()),
+                ..Default::default()
+            }));
+            let (cancel, _watch) = tokio::sync::watch::channel(false);
+            executor.reviewing_handles.write().await.insert(
+                task_id,
+                ReviewOwner {
+                    handle: owner.clone(),
+                    cancel,
+                    review_id: Uuid::new_v4(),
+                    termination: termination.clone(),
+                },
+            );
+
+            let stop = executor.stop_task(task_id).await;
+            assert!(stop.is_err(), "a Stop that did not join its review is not a confirmed end: {stop:?}");
+
+            release.send(()).expect("the review is waiting for its release");
+            finished.await.expect("the review finished on its own");
+            assert_eq!(
+                executor.unresolved_reason(task_id).await.as_deref(),
+                Some("the process tree was not confirmed ended"),
+                "the unconfirmed tree is what holds the Task"
+            );
+
+            // Review admission is refused while the tree is unconfirmed.
+            executor.spawn_review_for_test(task_id).await;
+            assert!(
+                executor
+                    .reviewing_handles
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .is_some_and(|r| r.handle.is_same_owner(&owner)),
+                "the held owner stays registered and no new review replaced it"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(mock.blocked_pid().is_none(), "no reviewer was started while the tree is unconfirmed");
+            let task = executor.tasks.read().await.get(&task_id).unwrap().clone();
+            assert_eq!(task.status, TaskStatus::AiReview, "a refused review leaves the Task in AiReview");
+            assert!(
+                !task.activity.iter().any(|e| matches!(
+                    e.kind,
+                    ActivityKind::AiReviewStarted { .. } | ActivityKind::AiReviewSkipped { .. }
+                )),
+                "no review record was written"
+            );
+            assert_eq!(worktrees(), worktrees_before, "no review worktree was created");
+
+            // The tree is confirmed ended. The next pass joins the finished owner,
+            // releases it, and admits the same review.
+            {
+                let mut state = termination.lock_recovering();
+                state.cleaned = true;
+                state.unconfirmed = None;
+            }
+            executor.poll_once_for_test().await;
+            assert!(owner.is_joined(), "the pass joined the finished owner");
+            let pid = wait_for_pidfile(&mock).await;
+            assert!(pid_is_alive(pid), "the admitted reviewer is running");
+            assert!(
+                executor
+                    .reviewing_handles
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .is_some_and(|r| !r.handle.is_same_owner(&owner)),
+                "the admitted review registered its own owner"
+            );
+
+            tokio::time::timeout(
+                AGENT_SHUTDOWN_TIMEOUT + std::time::Duration::from_secs(5),
+                executor.stop_task(task_id),
+            )
+            .await
+            .expect("stop_task itself must bound the wait, not this outer timeout")
+            .expect("the admitted review stops");
+            assert!(!pid_is_alive(pid), "the admitted reviewer is gone once stopped");
+        }
+
         /// One owner per task, in both directions. `try_begin_pr_helper`
         /// already refuses a task under review; a review must equally not
         /// start while a PR helper -- or a PR side-effect operation -- owns
