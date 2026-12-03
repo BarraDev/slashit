@@ -233,6 +233,31 @@ impl MockEnv {
         )
     }
 
+    /// Runs a real check against the fix on disk and records its exit status as
+    /// Executed test evidence for `comment_id`, bound to the tree the fix produced.
+    fn executed_fix_test(
+        &self,
+        comment_id: u64,
+        file: &str,
+        effect: &slashit_ui_lib::domain::task::FixEffect,
+    ) -> slashit_ui_lib::domain::pr_reply_stage::FixTestEvidence {
+        let command = format!("grep -qx fixed {file}");
+        let status = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .current_dir(&self.working_dir)
+            .status()
+            .expect("the check command runs");
+        slashit_ui_lib::domain::pr_reply_stage::FixTestEvidence {
+            comment_id,
+            source: slashit_ui_lib::domain::pr_reply_stage::TestEvidenceSource::Executed,
+            command,
+            exit_code: status.code(),
+            tested_tree: effect.after_tree.clone(),
+            recorded_at: chrono::Utc::now(),
+            attested_by: None,
+        }
+    }
+
     /// `git <args>` in the working directory, its trimmed stdout.
     fn git_out(&self, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
@@ -1056,6 +1081,7 @@ async fn rerunning_apply_with_a_pending_reply_skips_claude_and_leaves_the_reply_
     // Its fix is carried by a commit `origin` holds.
     plan.items[0].fix_done = true;
     let (commit, effect) = env.deliver_fix("fix-a.txt");
+    plan.items[0].fix_test_evidence = Some(env.executed_fix_test(301, "fix-a.txt", &effect));
     plan.items[0].fix_commit = Some(commit);
     plan.items[0].fix_effect = Some(effect);
     plan.items[0].last_agent_summary = Some("prior round did the edit".to_string());
@@ -1112,6 +1138,7 @@ async fn sync_pr_review_replies_posts_only_deferred_replies_without_claude() {
     // should be replied to.
     plan.items[0].fix_done = true;
     let (commit, effect) = env.deliver_fix("fix-a.txt");
+    plan.items[0].fix_test_evidence = Some(env.executed_fix_test(301, "fix-a.txt", &effect));
     plan.items[0].fix_commit = Some(commit);
     plan.items[0].fix_effect = Some(effect);
     plan.items[0].reply_posted = false;
@@ -1148,6 +1175,41 @@ async fn sync_pr_review_replies_posts_only_deferred_replies_without_claude() {
     assert!(result.errors.is_empty());
     assert!(updated_plan.items[0].reply_posted, "deferred reply flipped to posted");
     assert!(updated_plan.items[1].reply_posted, "untouched item stays posted");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_posts_no_fix_reply_without_recorded_test_evidence() {
+    // Negative control for the evidence gate: the same delivered fix as the
+    // sync test above, but with no test evidence recorded.
+    let _guard = PATH_LOCK.lock().await;
+    let env = MockEnv::setup("not used");
+    let (task, mut plan) = create_test_two_fix_setup();
+
+    plan.items[0].fix_done = true;
+    let (commit, effect) = env.deliver_fix("fix-a.txt");
+    plan.items[0].fix_commit = Some(commit);
+    plan.items[0].fix_effect = Some(effect);
+    plan.items[0].reply_posted = false;
+    plan.items[0].pr_reply_text = Some("Fixed in the new commit.".to_string());
+
+    let (result, updated_plan) = sync_with_approvals(
+        task,
+        env.working_dir_str(),
+        plan,
+        &[approve(301, "Fixed in the new commit.")],
+    )
+    .await
+    .expect("sync succeeds");
+
+    assert_eq!(result.replied, 0, "{result:?}");
+    assert_eq!(result.fix_pending, 1, "{result:?}");
+    assert!(!updated_plan.items[0].reply_posted, "no reply without evidence");
+    assert!(
+        !env.read_gh_log().contains("pulls/42/comments/301/replies"),
+        "gh log:\n{}",
+        env.read_gh_log()
+    );
 }
 
 #[cfg(unix)]
