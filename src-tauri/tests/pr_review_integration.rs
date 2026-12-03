@@ -164,8 +164,9 @@ impl MockEnv {
         // the task branch, answers a full comment listing with an empty
         // array, and returns successful empty JSON for other calls.
         let gh_script = format!(
-            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'api user'*) printf '%s\\n' '{GH_LOGIN}' ;;\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/test-org/test-repo/pull/42\",\"isCrossRepository\":false}}]' ;;\n  *'pulls/42/comments?per_page=100'*) printf '%s\\n' '[]' ;;\n  *) printf '%s\\n' '{{}}' ;;\nesac\n",
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'api user'*) printf '%s\\n' '{GH_LOGIN}' ;;\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/test-org/test-repo/pull/42\",\"isCrossRepository\":false}}]' ;;\n  *'pulls/42/comments?per_page=100'*) printf '%s\\n' '[]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}\\n' \"$(git --git-dir={origin_q} rev-parse refs/heads/test-branch)\" ;;\n  *) printf '%s\\n' '{{}}' ;;\nesac\n",
             log = gh_log,
+            origin_q = format!("'{origin}'"),
         );
         write_executable(&bin_dir.join("gh"), &gh_script);
 
