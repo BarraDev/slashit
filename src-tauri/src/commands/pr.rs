@@ -1645,11 +1645,15 @@ pub async fn attest_pr_review_fix_tests(
     task_id: String,
     comment_id: u64,
     command: String,
+    tested_tree: String,
 ) -> Result<PrReviewPlan, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     let command = command.trim().to_string();
     if command.is_empty() {
         return Err("The attestation needs the command that was run. Nothing was changed.".into());
+    }
+    if tested_tree.trim().is_empty() {
+        return Err("The attestation needs the tree that was tested. Nothing was changed.".into());
     }
     let (_lease, _) = begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
     let task = {
@@ -1666,8 +1670,9 @@ pub async fn attest_pr_review_fix_tests(
         "The GitHub account could not be determined, so the attestation cannot name who made \
          it. Nothing was changed.",
     )?;
-    record_attestation(&mut saved, comment_id, &command, &attested_by, chrono::Utc::now())?;
-    save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
+    let tested_tree = tested_tree.trim();
+    record_attestation(&mut saved, comment_id, &command, tested_tree, &attested_by, chrono::Utc::now())?;
+    save_attested_review_plan(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
     Ok(saved)
 }
 
@@ -1680,6 +1685,7 @@ fn record_attestation(
     plan: &mut PrReviewPlan,
     comment_id: u64,
     command: &str,
+    tested_tree: &str,
     attested_by: &str,
     at: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), String> {
@@ -1711,12 +1717,20 @@ fn record_attestation(
                 .into(),
         );
     };
+    // The person attests the tree they tested. A fix that has since produced a
+    // different tree is not the one they tested, so the record is refused.
+    if effect.after_tree != tested_tree {
+        return Err(
+            "The tests were not run on the tree this fix produced, so the attestation does not apply. Nothing was changed."
+                .into(),
+        );
+    }
     item.fix_test_evidence = Some(FixTestEvidence {
         comment_id,
         source: TestEvidenceSource::HumanAttested,
         command: command.to_string(),
         exit_code: None,
-        tested_tree: effect.after_tree.clone(),
+        tested_tree: tested_tree.to_string(),
         recorded_at: at,
         attested_by: Some(attested_by.to_string()),
     });
@@ -3849,6 +3863,9 @@ async fn read_pull_request_fixes(
     task: &Task,
     plan: &mut PrReviewPlan,
 ) -> PullRequestRead {
+    // settle_delivery clears fix_uncommitted for each delivered fix. That clear
+    // is provenance, so it is kept only once GitHub's head is confirmed the tip.
+    let before: Vec<bool> = plan.items.iter().map(|item| item.fix_uncommitted).collect();
     let settled = settle_delivery(working_dir, task, plan).await;
     if settled.indices.is_empty() {
         return PullRequestRead {
@@ -3865,10 +3882,15 @@ async fn read_pull_request_fixes(
             verified: settled.indices,
             refusal: settled.unavailable,
         },
-        Err(why) => PullRequestRead {
-            verified: Default::default(),
-            refusal: Some(why),
-        },
+        Err(why) => {
+            for &idx in &settled.indices {
+                plan.items[idx].fix_uncommitted = before[idx];
+            }
+            PullRequestRead {
+                verified: Default::default(),
+                refusal: Some(why),
+            }
+        }
     }
 }
 
@@ -4924,6 +4946,50 @@ fn pr_log_label(pr_url: &str) -> String {
         Some(number) => format!("#{number}"),
         None => "<unrecognized pull request URL>".to_string(),
     }
+}
+
+/// Persists an attestation, and publishes it to shared memory only once its
+/// write is on disk. A write that published nothing leaves memory as it was, so a
+/// refused attestation never stands as the Task's state. A write that published
+/// but could not be confirmed durable is kept, and the error says so.
+async fn save_attested_review_plan(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    plan: PrReviewPlan,
+) -> Result<(), String> {
+    let mut tasks_w = tasks.write().await;
+    let Some(task) = tasks_w.get(&task_id) else {
+        return Err(format!("Task {task_id} no longer exists, so the attestation was not saved"));
+    };
+    let project_id = task.project_id;
+    let now = chrono::Utc::now();
+    let staged: Vec<Task> = tasks_w
+        .values()
+        .filter(|t| t.project_id == project_id)
+        .map(|t| {
+            let mut staged = t.clone();
+            if staged.id == task_id {
+                staged.pr_review_plan = Some(plan.clone());
+                staged.updated_at = now;
+            }
+            staged
+        })
+        .collect();
+    let outcome = storage.save_project_tasks(project_id, &staged);
+    let published = match &outcome {
+        Ok(()) => true,
+        Err(error) => crate::config::storage::board_write_published(error),
+    };
+    if published {
+        if let Some(t) = tasks_w.get_mut(&task_id) {
+            t.pr_review_plan = Some(plan);
+            t.updated_at = now;
+        }
+    }
+    outcome.map_err(|error| {
+        format!("The attestation was not saved for task {task_id}: {error:#}")
+    })
 }
 
 /// Persist `task_id`'s review plan, then publish it to shared memory.
@@ -28913,7 +28979,7 @@ mod tests {
                 plan.items[0].fix_test_evidence = None;
                 let at = chrono::Utc::now();
 
-                record_attestation(&mut plan, comment, "cargo test", "reviewer", at).unwrap();
+                record_attestation(&mut plan, comment, "cargo test", &tree, "reviewer", at).unwrap();
 
                 let evidence = plan.items[0].fix_test_evidence.clone().unwrap();
                 assert_eq!(evidence.tested_tree, tree);
@@ -28931,25 +28997,30 @@ mod tests {
                 // and the recorded attestation is left as it was.
                 let copy = plan.items[0].clone();
                 plan.items.push(copy);
-                let shared = record_attestation(&mut plan, comment, "cargo test", "other", at);
+                let shared = record_attestation(&mut plan, comment, "cargo test", &tree, "other", at);
                 assert!(shared.unwrap_err().contains("More than one review item"));
                 assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
                 plan.items.pop();
 
                 // Only a Fix takes an attestation.
                 plan.items[0].decision = PrReviewDecision::Skip;
-                assert!(record_attestation(&mut plan, comment, "cargo test", "other", at).is_err());
+                assert!(record_attestation(&mut plan, comment, "cargo test", &tree, "other", at).is_err());
                 plan.items[0].decision = PrReviewDecision::Fix;
 
                 // A made fix with no recorded effect has nothing to bind to.
                 let effect_before = plan.items[0].fix_effect.take();
-                assert!(record_attestation(&mut plan, comment, "cargo test", "other", at).is_err());
+                assert!(record_attestation(&mut plan, comment, "cargo test", &tree, "other", at).is_err());
                 plan.items[0].fix_effect = effect_before;
-                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence));
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
+
+                // A tree other than the one this fix produced is refused, and nothing changes.
+                let other = record_attestation(&mut plan, comment, "cargo test", "not-the-fix-tree", "reviewer", at);
+                assert!(other.unwrap_err().contains("not run on the tree"));
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
 
                 plan.items[0].fix_done = false;
-                assert!(record_attestation(&mut plan, comment, "cargo test", "reviewer", at).is_err());
-                assert!(record_attestation(&mut plan, 999_999, "cargo test", "reviewer", at).is_err());
+                assert!(record_attestation(&mut plan, comment, "cargo test", &tree, "reviewer", at).is_err());
+                assert!(record_attestation(&mut plan, 999_999, "cargo test", &tree, "reviewer", at).is_err());
                 assert_eq!(plan.items[0].fix_test_evidence.as_ref().map(|e| e.comment_id), Some(comment));
             }
 

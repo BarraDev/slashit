@@ -2204,6 +2204,9 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
         return view! { <span></span> }.into_any();
     }
     let target = if stateful { item.test_attestation_target() } else { None };
+    // The tree this row was rendered for: the attestation names it, so a fix
+    // that has since changed the tree cannot take the test run on the old one.
+    let rendered_tree = item.fix_effect.as_ref().map(|effect| effect.after_tree.clone()).unwrap_or_default();
     let status = item.test_evidence_status();
     let current = matches!(status, TestEvidenceStatus::Current(_));
     let text = test_evidence_text(status);
@@ -2213,9 +2216,10 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
         let Some(comment_id) = target else { return };
         let task_id = row.task_id.get_value();
         let text = command.get_untracked().trim().to_string();
+        let tree = rendered_tree.clone();
         attest_error.set(None);
         spawn_local(async move {
-            match attest_pr_review_fix_tests(task_id, comment_id, text).await {
+            match attest_pr_review_fix_tests(task_id, comment_id, text, tree).await {
                 Ok(saved) => {
                     // Only this item's evidence is taken: the browser copy may
                     // hold edits that are not saved yet.
