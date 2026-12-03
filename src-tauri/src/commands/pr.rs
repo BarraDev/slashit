@@ -3020,7 +3020,10 @@ pub(crate) async fn address_pr_review_owned(
             let mut head_before_run: Option<String> = None;
             let outcome = match launch {
                 Err(error) => Err(error),
-                Ok(()) => match crate::agents::provider_lease::acquire_proven(&provider_lease_path) {
+                Ok(()) => match crate::agents::provider_lease::acquire_proven_unless_unresolved(
+                    &provider_lease_path,
+                    task.unresolved_execution_evidence(),
+                ) {
                     Ok(lease) => match ledger.begin_apply_item(task.id, apply_op, &working_dir).await.map(|()| apply_op) {
                         Ok(attempt) => {
                             residue_attempt = Some(attempt);

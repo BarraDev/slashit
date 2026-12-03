@@ -1616,13 +1616,19 @@ pub fn project_task_ids(tasks: &HashMap<Uuid, Task>, project_id: Uuid) -> Vec<Uu
 }
 
 /// Whether the Task's provider lease says a provider group may still run in its
-/// checkout. A Task that never ran a provider has no lease file, which proves
-/// nothing is running. Any other failure to read the lease is not proof either,
-/// so it counts as running.
-fn provider_may_still_run(storage: &crate::config::Storage, task_id: Uuid) -> bool {
+/// checkout. A missing lease file is refused only on positive unresolved
+/// evidence in the Task's record (`unresolved`, see
+/// `Task::unresolved_execution_evidence`). Without that evidence a missing file
+/// keeps its previous meaning, so a legacy Task with no run history is not
+/// proven to have no provider: this path admits it as before. Any other failure
+/// to read the lease counts as running. Where leases do not exist (Windows) a
+/// missing file is the normal state, so it is not refused here.
+fn provider_may_still_run(storage: &crate::config::Storage, task_id: Uuid, unresolved: bool) -> bool {
     let lease = crate::queue::task_provider_lease_path(storage, task_id);
     match std::fs::symlink_metadata(&lease) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::agents::provider_lease::PLATFORM_HAS_LEASES && unresolved
+        }
         _ => crate::agents::provider_lease::record_forbids_start(&lease),
     }
 }
@@ -1742,7 +1748,13 @@ pub async fn terminalize_leased(
     // record refuses a new start, so removal waits for it to prove the group
     // gone. Nothing is signalled here: a group that is still alive is reported
     // and kept, never ended on the strength of a stored id.
-    if provider_may_still_run(ctx.storage, task_id) {
+    let unresolved = ctx
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .is_some_and(|task| task.unresolved_execution_evidence());
+    if provider_may_still_run(ctx.storage, task_id, unresolved) {
         return Err(TerminalizeRefusal::HelperUnconfirmed(worktree_path));
     }
 
@@ -5067,5 +5079,139 @@ mod tests {
         assert!(error.contains("not confirmed durable"), "{error}");
         assert_eq!(world.task(id).await.status, TaskStatus::Queue);
         assert_eq!(world.persisted(id).status, TaskStatus::Queue);
+    }
+
+    /// Gives the seeded Task the run records `kinds` in memory and on disk, as
+    /// the executor's own writes would have left them.
+    #[cfg(unix)]
+    async fn record_runs(world: &World, id: Uuid, kinds: Vec<crate::domain::task::ActivityKind>) {
+        let mut task = world.task(id).await;
+        for kind in kinds {
+            task.record_activity(kind);
+        }
+        world.tasks.write().await.insert(id, task);
+        let board: Vec<Task> = {
+            let tasks = world.tasks.read().await;
+            tasks.values().filter(|t| t.project_id == world.project_id).cloned().collect()
+        };
+        world.storage.save_project_tasks(world.project_id, &board).expect("record the runs");
+    }
+
+    /// A Task whose latest run never ended, and whose lease file is gone, keeps
+    /// its checkout: removal cannot show that the provider has stopped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_lease_with_an_unsettled_run_keeps_the_checkout() {
+        use crate::domain::task::ActivityKind;
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        record_runs(&world, id, vec![ActivityKind::RunStarted { run: 1, addressing_feedback: false }]).await;
+
+        let removal = terminalize(world.ctx(), id, Origin::User, TerminalizeRequest::new(TaskStatus::Done)).await;
+        assert!(matches!(removal, Err(TerminalizeRefusal::HelperUnconfirmed(_))), "removal must be refused");
+        assert!(std::path::Path::new(&wt).exists(), "the checkout must be preserved");
+        assert_eq!(world.task(id).await.status, TaskStatus::InProgress);
+        assert_eq!(world.persisted(id).status, TaskStatus::InProgress);
+    }
+
+    /// The same missing lease after the latest run's confirmed completion is the
+    /// settled case: removal proceeds as it does for any other Task.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_lease_after_a_completed_run_allows_the_removal() {
+        use crate::domain::task::ActivityKind;
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        record_runs(
+            &world,
+            id,
+            vec![
+                ActivityKind::RunStarted { run: 1, addressing_feedback: false },
+                ActivityKind::RunCompleted { run: 1 },
+            ],
+        )
+        .await;
+
+        let removal = terminalize(world.ctx(), id, Origin::User, TerminalizeRequest::new(TaskStatus::Done)).await;
+        assert!(removal.is_ok(), "removal after a confirmed completion must proceed");
+        assert!(!std::path::Path::new(&wt).exists(), "the checkout must be removed");
+    }
+
+    /// A live provider holds the Task's lease, its run has no recorded end, and
+    /// the lease file is then removed. Removal is refused, the checkout stays, and
+    /// the provider is left running: nothing shows that it has ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_lease_with_a_live_provider_keeps_the_checkout() {
+        use crate::acp::v1::process::launch_supervised;
+        use crate::agents::provider_lease::{acquire, recorded_group, Attempt};
+        use crate::domain::task::ActivityKind;
+
+        /// Whether `pid` exists and is not a zombie, read from /proc.
+        fn alive(pid: u32) -> bool {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            stat.rfind(')')
+                .and_then(|end| stat.get(end + 2..))
+                .and_then(|after| after.chars().next())
+                .is_some_and(|state| state != 'Z')
+        }
+
+        /// SIGKILLs the provider group on any exit path, while its command line
+        /// still reads `sleep 600`.
+        struct KillGroup(u32);
+        impl Drop for KillGroup {
+            fn drop(&mut self) {
+                let cmdline = std::fs::read(format!("/proc/{}/cmdline", self.0)).unwrap_or_default();
+                if cmdline.starts_with(b"sleep\0600") {
+                    // Safety: the group leader is the child this test launched with
+                    // process_group(0), and its identity was just checked.
+                    unsafe { libc::killpg(self.0 as libc::pid_t, libc::SIGKILL) };
+                }
+            }
+        }
+
+        let world = world(true);
+        let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
+        let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
+        record_runs(&world, id, vec![ActivityKind::RunStarted { run: 1, addressing_feedback: false }]).await;
+        let lease_path = crate::queue::task_provider_lease_path(&world.storage, id);
+        std::fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+
+        // The provider takes the lease the way a run does, inheriting its descriptor.
+        let mut lease = acquire(&lease_path).unwrap().expect("the lease is free");
+        lease.bind_attempt(Attempt { id: 1, nonce: 0x5107 });
+        let mut command = tokio::process::Command::new("sleep");
+        command
+            .arg("600")
+            .current_dir(&wt)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // Held to the end of the test: dropping it ends the child.
+        let _launched = match launch_supervised(
+            &mut command,
+            Some(&lease),
+            Box::new(()),
+            |command| crate::process_tree::start(command),
+            std::mem::forget,
+        ) {
+            Ok(launched) => launched,
+            Err(_) => panic!("fixture: the live provider launch failed"),
+        };
+        drop(lease);
+        let pid = recorded_group(&lease_path).expect("the child recorded its own group");
+        let _kill = KillGroup(pid);
+        assert!(alive(pid), "the provider is alive");
+
+        std::fs::remove_file(&lease_path).expect("the lease file is removed");
+        let removal = terminalize(world.ctx(), id, Origin::User, TerminalizeRequest::new(TaskStatus::Done)).await;
+        assert!(matches!(removal, Err(TerminalizeRefusal::HelperUnconfirmed(_))), "removal must be refused");
+        assert!(std::path::Path::new(&wt).exists(), "the checkout must be preserved");
+        assert!(alive(pid), "the provider must be left running, not reported ended");
+        assert_eq!(world.persisted(id).status, TaskStatus::InProgress);
     }
 }

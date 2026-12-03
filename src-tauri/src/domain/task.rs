@@ -849,6 +849,44 @@ impl Task {
                 .any(|entry| matches!(entry.kind, ActivityKind::RunStarted { .. }))
     }
 
+    /// Positive evidence, in the Task's own record, that a provider may still hold
+    /// the checkout: an unresolved review-fix residue, or the latest run without
+    /// its `RunCompleted`, or a recovery or review fix after that run. A
+    /// `RunCompleted` is written only after the process tree is confirmed ended.
+    /// A `RunFailed`, a recovery or a fix outcome does not settle a run, since
+    /// each can be recorded on an unconfirmed tree.
+    ///
+    /// A Task with no run history has no such evidence, and this answers `false`
+    /// for it. That is not proof that nothing ran: it is only the absence of a
+    /// record that something did. A missing lease is refused on this evidence
+    /// alone, and a Task without it keeps its previous admission.
+    pub fn unresolved_execution_evidence(&self) -> bool {
+        if self.review_fix_residue.is_some() {
+            return true;
+        }
+        let Some(start) = self
+            .activity
+            .iter()
+            .rposition(|entry| matches!(entry.kind, ActivityKind::RunStarted { .. }))
+        else {
+            return false;
+        };
+        let ActivityKind::RunStarted { run, .. } = self.activity[start].kind else {
+            return false;
+        };
+        let mut completed = false;
+        for entry in &self.activity[start + 1..] {
+            match entry.kind {
+                ActivityKind::RunCompleted { run: r } if r == run => completed = true,
+                ActivityKind::RecoveryRequired { .. } | ActivityKind::AiFixStarted { .. } => {
+                    return true
+                }
+                _ => {}
+            }
+        }
+        !completed
+    }
+
     /// Why SlashIt may not commit into or remove this Task Checkout, or `None`.
     pub fn review_fix_residue_refusal(&self) -> Option<String> {
         self.review_fix_residue.as_ref().map(|residue| {
@@ -2857,6 +2895,45 @@ mod tests {
     fn a_task_with_no_checkout_and_no_run_has_never_checked_out() {
         let task = startable_task();
         assert!(task.never_checked_out());
+    }
+
+    /// Positive unresolved evidence comes only from a run without its end, a
+    /// recovery or review fix after the latest run, or an unresolved residue. A
+    /// Task with no run history has none, and a completed run has none.
+    #[test]
+    fn unresolved_execution_evidence_is_only_positive_evidence() {
+        let started = |run| ActivityKind::RunStarted { run, addressing_feedback: false };
+        let mut unsettled = startable_task();
+        unsettled.record_activity(started(1));
+        assert!(unsettled.unresolved_execution_evidence());
+
+        let mut failed = startable_task();
+        failed.record_activity(started(1));
+        failed.record_activity(ActivityKind::RunFailed { run: Some(1), reason: "exit".into() });
+        assert!(failed.unresolved_execution_evidence(), "a failure may be recorded on an unconfirmed tree");
+
+        let mut recovered = startable_task();
+        recovered.record_activity(started(1));
+        recovered.record_activity(ActivityKind::RecoveryRequired { run: Some(1), reason: "restart".into() });
+        recovered.record_activity(ActivityKind::RunCompleted { run: 1 });
+        assert!(recovered.unresolved_execution_evidence(), "an accepted recovery was never confirmed");
+
+        let mut completed = startable_task();
+        completed.record_activity(started(1));
+        completed.record_activity(ActivityKind::RunCompleted { run: 1 });
+        assert!(!completed.unresolved_execution_evidence());
+
+        let mut fixed = startable_task();
+        fixed.record_activity(started(1));
+        fixed.record_activity(ActivityKind::RunCompleted { run: 1 });
+        fixed.record_activity(ActivityKind::AiFixStarted { review: 1 });
+        assert!(fixed.unresolved_execution_evidence(), "a review-fix run holds the checkout with no recorded end");
+
+        completed.record_activity(started(2));
+        assert!(completed.unresolved_execution_evidence(), "a later run that has not ended is unsettled");
+
+        let untouched = startable_task();
+        assert!(!untouched.unresolved_execution_evidence(), "no history is not evidence of execution");
     }
 
     /// Each of these is evidence of a run, or of a checkout that a run could

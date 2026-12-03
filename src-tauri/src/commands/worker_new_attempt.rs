@@ -1109,6 +1109,29 @@ mod tests {
         assert!(!task.new_attempt_confirmed, "the attempt must be confirmed again");
     }
 
+    /// A new attempt after an interrupted run whose lease file has gone is
+    /// refused. The missing lease does not show that the interrupted provider
+    /// ended, and the attempt must not create an empty lease that hides it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_attempt_does_not_replace_the_missing_lease_of_an_unsettled_run() {
+        let fx = fixture().await;
+        let agent = FakeProgram::install("claude", "cat >/dev/null; sleep 20").await;
+        let id = Uuid::new_v4();
+        record_decision(&fx.state, fx.request(id).await).await.unwrap();
+        let executor = fx.state.executor.get().unwrap().clone();
+        let lease = executor.provider_lease_path(fx.task_id);
+        std::fs::remove_file(&lease).expect("fixture: the interrupted run's lease is present");
+        let before = fx.repo_state();
+
+        let refusal = executor.start_new_attempt(fx.task_id, id).await.expect_err("the lease is missing");
+        assert!(refusal.contains("No provider lease exists"), "{refusal}");
+        assert!(std::fs::symlink_metadata(&lease).is_err(), "no lease may be created");
+        assert_eq!(agent.invocations(), "", "nothing launches");
+        assert_eq!(fx.repo_state(), before, "checkout and Git references are preserved");
+        assert_eq!(new_attempt_runs(&fx.task().await), 0, "no run is recorded");
+    }
+
     /// A confirmed decision starts exactly one run, consumes itself in the same
     /// record, and keeps the checkout's uncommitted work.
     #[tokio::test]

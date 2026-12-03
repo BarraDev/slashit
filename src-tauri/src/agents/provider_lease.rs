@@ -951,6 +951,28 @@ pub fn acquire_proven(path: &std::path::Path) -> Result<Option<ProviderLease>, S
     Ok(lease)
 }
 
+/// [`acquire_proven`], except that a missing lease file is not replaced by an
+/// empty one while the Task's record shows unresolved execution evidence
+/// (`Task::unresolved_execution_evidence`). Without that evidence the call is
+/// [`acquire_proven`] unchanged.
+pub fn acquire_proven_unless_unresolved(
+    path: &std::path::Path,
+    unresolved: bool,
+) -> Result<Option<ProviderLease>, String> {
+    let missing = matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if unresolved && PLATFORM_HAS_LEASES && missing {
+        return Err(UNRESOLVED_LEASE_REFUSAL.to_string());
+    }
+    acquire_proven(path)
+}
+
+/// Refusal for a launch whose lease file is missing while the Task's record
+/// shows an unresolved run or review fix.
+const UNRESOLVED_LEASE_REFUSAL: &str = "This Task has an unresolved provider run or review fix, and its provider lease file is missing, so SlashIt cannot show that no provider is still running. Nothing was launched; inspect the Task Checkout before any new attempt.";
+
 /// The refusal for a Task with a recorded checkout or run and no lease file.
 /// Nothing shows whether a provider from that run is still active, and a
 /// missing lease never shows it.

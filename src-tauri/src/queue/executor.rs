@@ -769,9 +769,13 @@ pub(crate) fn start_lease_admits(storage: &crate::config::Storage, task: &Task) 
 pub(crate) fn acquire_task_provider_lease(
     storage: &crate::config::Storage,
     task_id: Uuid,
+    unresolved: bool,
 ) -> Result<Option<crate::agents::provider_lease::ProviderLease>, String> {
-    crate::agents::provider_lease::acquire_proven(&task_provider_lease_path(storage, task_id))
-        .map_err(|error| {
+    crate::agents::provider_lease::acquire_proven_unless_unresolved(
+        &task_provider_lease_path(storage, task_id),
+        unresolved,
+    )
+    .map_err(|error| {
             format!("The Task's provider lease could not be taken; nothing was launched: {error}")
         })
 }
@@ -10465,6 +10469,13 @@ impl TaskExecutor {
                     }
                     other => other,
                 };
+                // Read before this attempt's own residue record is written below, so
+                // the attempt does not count as evidence against its own lease take.
+                let fix_unresolved = tasks
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .is_some_and(Task::unresolved_execution_evidence);
                 // Recorded durably before the fix agent can edit anything, and
                 // settled below on every path that follows. A launch refused
                 // before this point records nothing, because no agent ran.
@@ -10478,7 +10489,7 @@ impl TaskExecutor {
                 let fix_run = match fix_launch
                     .map_err(LaunchError::before_spawn)
                     .and_then(|launch| {
-                        acquire_task_provider_lease(&storage, task_id)
+                        acquire_task_provider_lease(&storage, task_id, fix_unresolved)
                             .map(|lease| (launch, lease))
                             .map_err(LaunchError::before_spawn)
                     })
