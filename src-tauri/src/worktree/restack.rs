@@ -1868,4 +1868,67 @@ mod tests {
         assert!(matches!(failure, RestackFailure::Restored(_)));
         fixture.assert_restored("completed");
     }
+
+    /// A fetch that outlives [`NETWORK_QUERY_DEADLINE`] is stopped and reported
+    /// as a failure, and the task branch is left alone. The fake `origin` is a
+    /// helper that moves `refs/remotes/origin/main` before it hangs, as an
+    /// interrupted fetch can: that ref moved to the task's tip, yet no commit
+    /// is taken from it and the branch, HEAD and backup do not move.
+    /// Time is paused and moved past the deadline by the test once the helper
+    /// has moved the ref, so the 600 s deadline costs no wall-clock time.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_stopped_at_its_deadline_fails_and_leaves_the_branch_alone() {
+        let fixture = Fixture::new(false);
+        let marker = fixture._tmp.path().join("tracking-ref-moved");
+        let script = fixture._tmp.path().join("interrupted-fetch.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ngit -C '{}' update-ref refs/remotes/origin/main {}\n: > '{}'\nexec sleep 3600\n",
+                fixture.worktree.display(),
+                fixture.old_tip,
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git_in(&fixture.worktree, &["config", "protocol.ext.allow", "always"]);
+        git_in(
+            &fixture.worktree,
+            &["remote", "set-url", "origin", &format!("ext::sh {}", script.display())],
+        );
+        let tracking_before = ref_in(&fixture.worktree, "refs/remotes/origin/main");
+        let (tip, head, backup) = (fixture.tip(), fixture.head(), fixture.backup_at());
+
+        let started = tokio::time::Instant::now();
+        let worktree = fixture.worktree.clone();
+        let fetch = tokio::spawn(async move { fetch_remote_branch(&worktree, "main").await });
+        // The child is waited for in a blocking task, which holds off the paused
+        // clock's own advance, so the test moves it past the deadline itself.
+        let signal = marker.clone();
+        tokio::task::spawn_blocking(move || {
+            let waited = std::time::Instant::now();
+            while !signal.exists() {
+                assert!(waited.elapsed() < std::time::Duration::from_secs(60), "the fake fetch never moved its ref");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+        .await
+        .expect("the fake fetch moved its ref");
+        tokio::time::advance(NETWORK_QUERY_DEADLINE + std::time::Duration::from_secs(1)).await;
+        let fetched = fetch.await.expect("the fetch task finished");
+
+        let error = fetched.expect_err("a fetch stopped at its deadline is a failure");
+        assert!(error.contains("did not answer within"), "{error}");
+        assert!(started.elapsed() >= NETWORK_QUERY_DEADLINE, "the stop came from the deadline");
+
+        // Observed: the interrupted fetch moved the remote-tracking ref before
+        // it was stopped. That is not a proof of no effect, so it is only
+        // reported; the restack never reads that ref after a stopped query.
+        assert_eq!(tracking_before.as_deref(), Some(fixture.onto.as_str()), "origin/main started at onto");
+        assert_eq!(ref_in(&fixture.worktree, "refs/remotes/origin/main"), Some(fixture.old_tip.clone()));
+        assert_eq!(fixture.tip(), tip, "the task branch did not move");
+        assert_eq!(fixture.head(), head, "HEAD did not move");
+        assert_eq!(fixture.backup_at(), backup, "the backup is unchanged");
+        assert!(!fixture.rebase_in_progress());
+    }
 }
