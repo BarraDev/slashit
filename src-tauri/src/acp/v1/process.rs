@@ -919,12 +919,12 @@ async fn supervise(
             command = control.recv(), if control_open => match command {
                 Some(Control::Kill) => {
                     group.signal();
-                    child.start_kill();
+                    group.note_leader_kill(child.start_kill());
                 }
                 None => {
                     control_open = false;
                     group.signal();
-                    child.start_kill();
+                    group.note_leader_kill(child.start_kill());
                 }
             },
         }
@@ -1338,6 +1338,29 @@ mod tests {
             "{end:?}"
         );
         assert_eq!(kernel.kill_calls.load(SeqCst), 1, "the failed signal is not retried after the reap");
+    }
+
+    /// A failed signal to the leader names an unconfirmed end. A leader that has
+    /// already ended (`ESRCH`) is not a failure and leaves the reason unchanged.
+    #[tokio::test]
+    async fn a_failed_leader_signal_names_an_unconfirmed_end_and_an_ended_leader_is_no_failure() {
+        let mut ended = Group::new(Scripted::with_probes(Vec::new(), None, vec![Ok(true); 64]), Some(4242));
+        ended.note_leader_kill(Err(std::io::Error::from_raw_os_error(libc::ESRCH)));
+        ended.reaped();
+        let end = ended.confirm(Duration::from_millis(120)).await;
+        assert!(
+            matches!(&end, TreeEnd::Unconfirmed(r) if !r.contains("the leader could not be signalled")),
+            "{end:?}"
+        );
+
+        let mut refused = Group::new(Scripted::with_probes(Vec::new(), None, vec![Ok(true); 64]), Some(4242));
+        refused.note_leader_kill(Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+        refused.reaped();
+        let end = refused.confirm(Duration::from_millis(120)).await;
+        assert!(
+            matches!(&end, TreeEnd::Unconfirmed(r) if r.starts_with("the leader could not be signalled: ")),
+            "{end:?}"
+        );
     }
 
     #[tokio::test]

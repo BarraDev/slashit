@@ -186,9 +186,10 @@ impl Leader {
 
     /// Ends the leader while it is unreaped. Once taken for its reap it is a
     /// no-op: the supervisor then observes the tree instead of signalling it.
-    pub(crate) fn start_kill(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
+    pub(crate) fn start_kill(&mut self) -> io::Result<()> {
+        match self.child.as_mut() {
+            Some(child) => child.kill(),
+            None => Ok(()),
         }
     }
 
@@ -213,8 +214,9 @@ impl Drop for Leader {
         // Dropping an owner ends its leader, as kill-on-drop did for the tokio
         // child. shortcut: an unreaped leader dropped here stays a zombie until
         // this process exits, because a blocking reap is unsafe in drop; a reap
-        // on the supervisor path has no such limit.
-        self.start_kill();
+        // on the supervisor path has no such limit. A failed kill cannot be
+        // reported from drop, so its result is discarded here only.
+        let _ = self.start_kill();
     }
 }
 
@@ -402,6 +404,9 @@ pub(crate) struct Group {
     /// Whether [`Group::confirm`] has observed the tree empty. Nothing is ended
     /// after that, not even on drop.
     observed_empty: bool,
+    /// The latest failed signal to the leader itself. It names the reason of an
+    /// unconfirmed end and never changes whether the tree is confirmed.
+    leader_kill_failure: Option<String>,
 }
 
 impl Group {
@@ -414,6 +419,7 @@ impl Group {
             failure: None,
             signal_failure: None,
             observed_empty: false,
+            leader_kill_failure: None,
         };
         if pid.is_none() {
             group.distrust("the child's process id is unknown".into());
@@ -451,13 +457,37 @@ impl Group {
         self.reaped = true;
     }
 
+    /// Records the result of a signal to the leader itself. A leader that has
+    /// already ended (`ESRCH`) is not a failure. Any other failure is kept as the
+    /// reason of an unconfirmed end; it does not change whether the tree is
+    /// confirmed, which still rests on the group observation.
+    pub(crate) fn note_leader_kill(&mut self, result: std::io::Result<()>) {
+        if let Err(error) = result {
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                self.leader_kill_failure = Some(format!("the leader could not be signalled: {error}"));
+            }
+        }
+    }
+
     /// Confirms the tree empty after the leader has been reaped. Never signals.
+    /// A failed leader signal only names the reason of an unconfirmed end.
+    pub(crate) async fn confirm(&mut self, bound: Duration) -> TreeEnd {
+        match self.confirm_tree(bound).await {
+            TreeEnd::Unconfirmed(reason) => match self.leader_kill_failure.as_ref() {
+                Some(leader) => TreeEnd::Unconfirmed(format!("{leader}; {reason}")),
+                None => TreeEnd::Unconfirmed(reason),
+            },
+            end => end,
+        }
+    }
+
+    /// The observation behind [`Group::confirm`].
     ///
     /// A failed earlier signal does not prevent confirmation: the group is then
     /// observed like any other, and an observed absence confirms it. Lost
     /// ownership does prevent it, because a later observation could then concern
     /// a group that is not the one this owner started.
-    pub(crate) async fn confirm(&mut self, bound: Duration) -> TreeEnd {
+    async fn confirm_tree(&mut self, bound: Duration) -> TreeEnd {
         // The first reason: a failed signal is recorded before any later
         // ownership loss, and a distrusted tree is never observed as ours.
         if let Some(reason) = self.failure.as_ref() {
@@ -481,7 +511,7 @@ impl Group {
     #[cfg(test)]
     pub(crate) async fn terminate(&mut self, child: &mut Leader) -> TreeEnd {
         self.signal();
-        child.start_kill();
+        self.note_leader_kill(child.start_kill());
         let Some(std_child) = child.take_child() else {
             return TreeEnd::Unconfirmed("the leader was already taken for its reap".into());
         };
