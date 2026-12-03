@@ -99,6 +99,9 @@ const READ_ONLY: &[&str] = &[
     "get_issue",
     "get_prs",
     "get_pr",
+    // Reads the reply stages from a copy of the plan. Its only side effect is an
+    // explicit fetch of the Task branch's remote-tracking ref, which persists nothing.
+    "get_pr_reply_stages",
     "check_acli_available",
     "list_jira_projects",
     "check_claude_cli",
