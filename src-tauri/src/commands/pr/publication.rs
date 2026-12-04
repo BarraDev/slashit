@@ -266,7 +266,9 @@ async fn observe_pull_request(
         return Ok(fixed);
     }
     let (open, head_branch) = pull_request_state(working_dir, pr_url).await?;
-    let own = own_pr_url_for_branch(working_dir, branch).await?.as_deref() == Some(pr_url);
+    let own = own_pr_url_for_branch(working_dir, branch)
+        .await?
+        .is_some_and(|own| crate::pr_status::same_pr_url(&own, pr_url));
     Ok((open, head_branch, own))
 }
 
@@ -451,7 +453,9 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         .await
         .get(&task_id)
         .and_then(|t| t.pr_publication.clone());
-    let same = |r: &PrPublication| r.commit == commit && r.branch == branch && r.pr_url == pr_url;
+    let same = |r: &PrPublication| {
+        r.commit == commit && r.branch == branch && crate::pr_status::same_pr_url(&r.pr_url, pr_url)
+    };
     if let Some(record) = existing.as_ref() {
         if same(record) && record.state == (PublicationState::Published {}) {
             return Ok(());
@@ -604,7 +608,7 @@ async fn publish(
         .branch_name
         .clone()
         .ok_or("This task has no branch recorded, so there is nothing to publish.")?;
-    if pr_url_for_task(&task)? != pr_url {
+    if !crate::pr_status::same_pr_url(&pr_url_for_task(&task)?, pr_url) {
         return Err(
             "The pull request you confirmed is not this task's pull request, so nothing was published."
                 .to_string(),
@@ -643,7 +647,7 @@ async fn publish(
             // nothing about this Task's plan.
             let delivered = if updated.state == (PublicationState::Published {})
                 && record.branch == branch
-                && record.pr_url == pr_url
+                && crate::pr_status::same_pr_url(&record.pr_url, pr_url)
             {
                 delivered_review_fixes(state, task_id, &working_dir, &remote).await
             } else {
@@ -652,7 +656,10 @@ async fn publish(
             write_publication_settling(state, task_id, Some(&record), &updated, &delivered)
                 .await
                 .map_err(record_write_failure)?;
-            if updated.commit != commit || updated.branch != branch || updated.pr_url != pr_url {
+            if updated.commit != commit
+                || updated.branch != branch
+                || !crate::pr_status::same_pr_url(&updated.pr_url, pr_url)
+            {
                 // The stored record was for another commit, branch or pull request.
                 // Its outcome is now settled, but this request was not pushed, and
                 // reconciling must not start a push for it.

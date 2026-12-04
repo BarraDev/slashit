@@ -308,7 +308,7 @@ pub fn replay(existing: Option<&PrPublication>, commit: &str, branch: &str, pr_u
         Some(record) if record.state == PublicationState::Published {}
             && record.commit == commit
             && record.branch == branch
-            && record.pr_url == pr_url =>
+            && crate::pr_status::same_pr_url(&record.pr_url, pr_url) =>
         {
             Replay::AlreadyPublished
         }
@@ -655,6 +655,11 @@ mod tests {
         assert_eq!(
             replay(Some(&published), NEW, BRANCH, "https://github.com/BarraDev/slashit/pull/10"),
             Replay::Start
+        );
+        // The same pull request spelled differently is the same request.
+        assert_eq!(
+            replay(Some(&published), NEW, BRANCH, "https://github.com/barradev/SLASHIT/pull/9/"),
+            Replay::AlreadyPublished
         );
     }
 
