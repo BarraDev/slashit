@@ -28274,7 +28274,9 @@ VERDICT: APPROVED"
 
     /// The provider start, through the real spawn path: a stop that arrives
     /// while the start is in progress ends it, and the run is recorded and
-    /// announced in one order.
+    /// announced in one order. Its fake provider is a shell script, and
+    /// `FakeProgram` exists only on unix, so the module is unix-only.
+    #[cfg(unix)]
     mod provider_start {
         use super::*;
         use crate::events::RecordingEventSink;
