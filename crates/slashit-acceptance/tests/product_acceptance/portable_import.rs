@@ -17,6 +17,7 @@
 //! records every run the agent serves. No timing is used to prove absence.
 
 use super::*;
+use slashit_acceptance::fake_gh::{self, FakeGh};
 
 /// Read by the debug build of `choose_import_file`. Keep the two in step.
 const IMPORT_CHOICE_VAR: &str = "SLASHIT_DEBUG_IMPORT_CHOICE_FILE";
@@ -281,6 +282,11 @@ async fn a_project_exports_then_imports_into_a_fresh_instance_as_an_inert_projec
     let agent = FakeAgent::install(target.state().path()).expect("install the fake agent");
     target.set_child_env("PATH", agent.path_value());
     target.set_child_env(fake_agent::MARKER_DIR_VAR, agent.marker_dir());
+    // The imported Task keeps its pull request link, so the background status
+    // poll would otherwise ask whatever `gh` is on PATH, and a real one can
+    // outlive the application it was started by.
+    let gh = FakeGh::install(target.state().path(), &agent).expect("install the fake gh");
+    target.set_child_env(fake_gh::DIR_VAR, gh.dir());
     let answer = target.state().path().join("import-dialog-answer.txt");
     target.set_child_env(IMPORT_CHOICE_VAR, &answer);
     std::fs::write(&answer, "").expect("create the dialog answer");
