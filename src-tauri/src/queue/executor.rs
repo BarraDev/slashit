@@ -2408,6 +2408,16 @@ impl TaskExecutor {
         let executor = Arc::clone(self);
         async move {
             let mut shutdown = shutdown;
+            // Shutdown must not wait for GitHub: when it starts, the status
+            // checks in flight are killed. The watcher ends with the same signal.
+            if let Some(rx) = shutdown.clone() {
+                let statuses = Arc::clone(&executor.pr_statuses);
+                tokio::spawn(async move {
+                    let mut rx = rx;
+                    let _ = rx.wait_for(|stop| *stop).await;
+                    statuses.stop();
+                });
+            }
             loop {
                 // A quiesced poller stays alive so that `resume_admission` leaves
                 // Queue promotion working. It starts nothing while closed.
