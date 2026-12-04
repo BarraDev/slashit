@@ -3615,6 +3615,7 @@ impl TaskExecutor {
                     task_id,
                     &key,
                     status.state,
+                    status.head_oid.as_deref(),
                     status.merge_commit.as_deref(),
                 ).await {
                     self.events.agent_event(AgentEvent::Log {
@@ -3656,6 +3657,9 @@ impl TaskExecutor {
     /// exception is a reference already recorded as merged: it is not finished
     /// again, and only its missing merge commit is written.
     ///
+    /// `head_oid` is the full head GitHub reported in the same answer, which a
+    /// merge is judged by (see [`crate::domain::publication::merged_delivery`]).
+    ///
     /// `merge_commit` is the commit GitHub reported for a merged pull request.
     /// It is recorded with the merge, and never on its own.
     pub(crate) async fn apply_polled_pr_state(
@@ -3663,6 +3667,7 @@ impl TaskExecutor {
         task_id: Uuid,
         key: &crate::pr_status::PrKey,
         state: crate::pr_status::PrState,
+        head_oid: Option<&str>,
         merge_commit: Option<&str>,
     ) -> Result<(), String> {
         use crate::pr_status::PrState;
@@ -3703,7 +3708,7 @@ impl TaskExecutor {
         };
         match state {
             PrState::Merged if lifecycle => {
-                self.complete_merged_task(task_id, key, recorded, merge_commit)
+                self.complete_merged_task(task_id, key, recorded, head_oid, merge_commit)
                     .await
             }
             PrState::Merged => {}
@@ -3942,6 +3947,7 @@ impl TaskExecutor {
         task_id: Uuid,
         key: &crate::pr_status::PrKey,
         state: &str,
+        head_oid: Option<&str>,
         merge_commit: Option<&str>,
     ) {
         // Declined, not failed. Nothing was asked and nothing is owed, so the
@@ -3968,6 +3974,49 @@ impl TaskExecutor {
             .is_some_and(|t| in_pr_lifecycle(t) && links_pull_request(t, key))
         {
             return;
+        }
+
+        // Rule D: a merge completes the Task only when the approved commit is
+        // the head GitHub merged. Judged here, under the lease, on the Task as
+        // it is now, before anything is written or any cleanup is considered.
+        let verdict = match self.tasks.read().await.get(&task_id) {
+            Some(t) => crate::domain::publication::merged_delivery(t, head_oid, merge_commit),
+            None => return,
+        };
+        match verdict {
+            crate::domain::publication::MergedDelivery::Delivered => {}
+            // Passing: nothing written, asked again by a later poll or refresh.
+            crate::domain::publication::MergedDelivery::Unavailable { .. } => return,
+            // Stable blocker: the merge and the reason are latched, so the poll
+            // stops asking. No owner is ended and no cleanup runs.
+            crate::domain::publication::MergedDelivery::Held { message } => {
+                let latched = message.clone();
+                let latch = move |staged: &mut HashMap<Uuid, Task>| {
+                    if let Some(t) = staged.get_mut(&task_id) {
+                        Self::record_pr_state(t, key, state);
+                        if let Some(commit) = merge_commit {
+                            Self::record_merge_commit(t, key, commit);
+                        }
+                        t.error_message = Some(latched.clone());
+                    }
+                };
+                if let Err(e) =
+                    crate::lifecycle::record(&self.tasks, &self.storage, task_id, &latch).await
+                {
+                    self.events.agent_event(AgentEvent::Log {
+                        task_id: task_id.to_string(),
+                        level: LogLevel::Warn,
+                        message: format!("{message} Recording that on the task failed as well, so this will be tried again: {e}"),
+                    });
+                    return;
+                }
+                self.events.agent_event(AgentEvent::Log {
+                    task_id: task_id.to_string(),
+                    level: LogLevel::Warn,
+                    message,
+                });
+                return;
+            }
         }
 
         let record_merge = move |staged: &mut HashMap<Uuid, Task>| {
@@ -10331,12 +10380,15 @@ mod tests {
         let (executor, _temps) = test_executor();
         let (id, _project_id) = task_with_open_pr(&executor, Some("/nonexistent/checkout")).await;
         let merged = "1111111111111111111111111111111111111111";
+        let head = "2222222222222222222222222222222222222222";
+        approve_tip(&executor, id, head).await;
 
         executor
             .complete_merged_task(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 "MERGED",
+                Some(head),
                 Some(merged),
             )
             .await;
@@ -10344,6 +10396,147 @@ mod tests {
         let after = executor.tasks.read().await.get(&id).cloned().expect("task");
         assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
         assert_eq!(recorded_merge_commits(&after), vec![Some(merged.to_string())]);
+    }
+
+    const MERGED_AT: &str = "1111111111111111111111111111111111111111";
+    const OTHER_TIP: &str = "3333333333333333333333333333333333333333";
+
+    /// Rule D, premature merge: no approval is current, so the merge is held.
+    /// The latch records MERGED and the commit with the reason, and nothing
+    /// else changes: the status stays, no completion runs.
+    #[tokio::test]
+    async fn a_premature_merge_is_held_without_finishing_the_task() {
+        let (executor, _temps) = test_executor();
+        let (id, _) = task_with_open_pr(&executor, None).await;
+        executor.tasks.write().await.get_mut(&id).unwrap().human_review.record_arrival();
+
+        executor
+            .complete_merged_task(
+                id,
+                &crate::pr_status::PrKey::new("owner/repo", 7),
+                "MERGED",
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
+            )
+            .await;
+
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(after.status, TaskStatus::PrCreated);
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+        assert_eq!(recorded_merge_commits(&after), vec![Some(MERGED_AT.to_string())]);
+        let message = after.error_message.unwrap_or_default();
+        assert!(message.contains(APPROVED_HEAD) && message.contains("no approval"), "{message}");
+    }
+
+    /// Rule D, stale approval: A is approved but GitHub merged H (a later
+    /// commit pushed outside SlashIt). Held, and the message names both.
+    #[tokio::test]
+    async fn a_merge_past_the_approved_commit_is_held_naming_both_commits() {
+        let (executor, _temps) = test_executor();
+        let (id, _) = task_with_open_pr(&executor, None).await;
+        approve_tip(&executor, id, OTHER_TIP).await;
+
+        executor
+            .complete_merged_task(
+                id,
+                &crate::pr_status::PrKey::new("owner/repo", 7),
+                "MERGED",
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
+            )
+            .await;
+
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(after.status, TaskStatus::PrCreated);
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+        let message = after.error_message.unwrap_or_default();
+        assert!(message.contains(OTHER_TIP) && message.contains(APPROVED_HEAD), "{message}");
+        assert_eq!(after.human_review.entries.len(), 1, "approval history is kept");
+    }
+
+    /// Rule D, approved but unpublished correction: B is approved in a new
+    /// arrival, the pull request still holds A, and A merges. Held.
+    #[tokio::test]
+    async fn a_merge_of_the_old_head_after_the_correction_was_approved_is_held() {
+        let (executor, _temps) = test_executor();
+        let (id, _) = task_with_open_pr(&executor, None).await;
+        {
+            let mut tasks = executor.tasks.write().await;
+            let review = &mut tasks.get_mut(&id).unwrap().human_review;
+            review.approve(Some(APPROVED_HEAD.to_string()), chrono::Utc::now());
+            review.record_arrival();
+        }
+        approve_tip(&executor, id, OTHER_TIP).await;
+
+        executor
+            .apply_polled_pr_state(
+                id,
+                &crate::pr_status::PrKey::new("owner/repo", 7),
+                crate::pr_status::PrState::Merged,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
+            )
+            .await
+            .expect("observation applies");
+
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(after.status, TaskStatus::PrCreated);
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+        let message = after.error_message.unwrap_or_default();
+        assert!(message.contains(OTHER_TIP), "names the approved correction: {message}");
+    }
+
+    /// Rule D, unavailable evidence: a merged answer with an abbreviated head
+    /// writes nothing and is asked again. The reference stays OPEN.
+    #[tokio::test]
+    async fn a_merge_answer_without_a_full_head_changes_nothing_and_is_asked_again() {
+        let (executor, _temps) = test_executor();
+        let (id, _) = task_with_open_pr(&executor, None).await;
+        approve_tip(&executor, id, APPROVED_HEAD).await;
+        let before = executor.tasks.read().await[&id].clone();
+
+        executor
+            .apply_polled_pr_state(
+                id,
+                &crate::pr_status::PrKey::new("owner/repo", 7),
+                crate::pr_status::PrState::Merged,
+                Some("a3a3a3a"),
+                Some(MERGED_AT),
+            )
+            .await
+            .expect("unavailable evidence is not an error");
+
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(recorded_pr_state(&after), None);
+        assert_eq!(recorded_merge_commits(&after), vec![None]);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.error_message, before.error_message);
+    }
+
+    /// Rule D, successful squash merge: the merge commit has no ancestry to the
+    /// approved commit, and the head GitHub merged is that commit. Completed,
+    /// the merge recorded, and the approval kept in history.
+    #[tokio::test]
+    async fn a_squash_merge_of_the_approved_commit_completes_the_task() {
+        let (executor, _temps) = test_executor();
+        let (id, _) = task_with_open_pr(&executor, None).await;
+        approve_tip(&executor, id, APPROVED_HEAD).await;
+
+        executor
+            .complete_merged_task(
+                id,
+                &crate::pr_status::PrKey::new("owner/repo", 7),
+                "MERGED",
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
+            )
+            .await;
+
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+        assert_eq!(recorded_merge_commits(&after), vec![Some(MERGED_AT.to_string())]);
+        assert_eq!(after.human_review.entries.len(), 1, "approval history is kept");
     }
 
     /// A merge recorded before its commit was kept gets the commit from a
@@ -10361,11 +10554,13 @@ mod tests {
         let status_before = executor.tasks.read().await[&id].status.clone();
         let merged = "1111111111111111111111111111111111111111";
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
             .apply_polled_pr_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
+                Some(APPROVED_HEAD),
                 Some(merged),
             )
             .await.expect("observation applies");
@@ -10395,6 +10590,7 @@ mod tests {
         let error = executor.apply_polled_pr_state(id,
             &crate::pr_status::PrKey::new("owner/repo", 7),
             crate::pr_status::PrState::Merged,
+            None,
             Some("1111111111111111111111111111111111111111"))
             .await.expect_err("failed persistence must reach the caller");
         assert!(error.contains("Could not record merge commit"), "{error}");
@@ -10413,7 +10609,7 @@ mod tests {
         let _fault = fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
         let error = executor.apply_polled_pr_state(id,
             &crate::pr_status::PrKey::new("owner/repo", 7),
-            crate::pr_status::PrState::Merged, Some(commit))
+            crate::pr_status::PrState::Merged, None, Some(commit))
             .await.expect_err("unconfirmed durability is not success");
         assert!(crate::config::says_in_place_but_unconfirmed(&error), "{error}");
         assert_eq!(recorded_merge_commits(&executor.tasks.read().await[&id]), vec![Some(commit.into())]);
@@ -10429,16 +10625,16 @@ mod tests {
         let commit = "1111111111111111111111111111111111111111";
         let lease = executor.lifecycle.try_acquire(id).await.unwrap();
         let error = executor.apply_polled_pr_state(id, &key,
-            crate::pr_status::PrState::Merged, Some(commit)).await.unwrap_err();
+            crate::pr_status::PrState::Merged, None, Some(commit)).await.unwrap_err();
         assert!(error.contains("busy"), "{error}");
         assert_eq!(recorded_merge_commits(&executor.tasks.read().await[&id]), vec![None]);
         drop(lease);
-        executor.apply_polled_pr_state(id, &key, crate::pr_status::PrState::Merged, Some(commit))
+        executor.apply_polled_pr_state(id, &key, crate::pr_status::PrState::Merged, None, Some(commit))
             .await.unwrap();
         let before = executor.tasks.read().await[&id].updated_at;
         let _lease = executor.lifecycle.try_acquire(id).await.unwrap();
         block_persistence(&temps[0]);
-        executor.apply_polled_pr_state(id, &key, crate::pr_status::PrState::Merged, None)
+        executor.apply_polled_pr_state(id, &key, crate::pr_status::PrState::Merged, None, None)
             .await.expect("valid evidence requires neither a lease nor a write");
         assert_eq!(executor.tasks.read().await[&id].updated_at, before);
     }
@@ -10451,12 +10647,13 @@ mod tests {
         let key = crate::pr_status::PrKey::new("owner/repo", 7);
         for commit in [None, Some("main")] {
             let error = executor.apply_polled_pr_state(id, &key,
-                crate::pr_status::PrState::Merged, commit).await.unwrap_err();
+                crate::pr_status::PrState::Merged, None, commit).await.unwrap_err();
             assert!(error.contains("no usable merge commit"), "{error}");
         }
         executor.tasks.write().await.get_mut(&id).unwrap().cleanup_in_flight = true;
         let error = executor.apply_polled_pr_state(id, &key,
             crate::pr_status::PrState::Merged,
+            None,
             Some("1111111111111111111111111111111111111111")).await.unwrap_err();
         assert!(error.contains("cleanup"), "{error}");
         assert_eq!(recorded_merge_commits(&executor.tasks.read().await[&id]), vec![None]);
@@ -10473,8 +10670,9 @@ mod tests {
         let (executor, _temps) = test_executor();
         let (id, project_id) = task_with_open_pr(&executor, Some("/nonexistent/checkout")).await;
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
-            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", None)
+            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", Some(APPROVED_HEAD), Some(MERGED_AT))
             .await;
 
         let after = executor.tasks.read().await.get(&id).cloned().expect("task");
@@ -10544,8 +10742,9 @@ mod tests {
                 .unwrap();
         }
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
-            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", None)
+            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", Some(APPROVED_HEAD), Some(MERGED_AT))
             .await;
 
         let after = executor.tasks.read().await.get(&id).cloned().expect("task");
@@ -10597,8 +10796,9 @@ mod tests {
             .await
             .expect("the lease must be free to take");
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
-            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", None)
+            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", Some(APPROVED_HEAD), Some(MERGED_AT))
             .await;
 
         let after = executor.tasks.read().await.get(&id).cloned().expect("task");
@@ -10659,6 +10859,22 @@ mod tests {
             .save_project_tasks(project_id, &[task, sibling])
             .expect("seed the board");
         (id, project_id)
+    }
+
+    /// The head a merged fixture was approved at, for tests that complete a merge.
+    const APPROVED_HEAD: &str = "2222222222222222222222222222222222222222";
+
+    /// Give the Task a current approval of `tip`: the commit a merge must have
+    /// delivered for [`crate::domain::publication::merged_delivery`] to complete it.
+    async fn approve_tip(executor: &TaskExecutor, task_id: Uuid, tip: &str) {
+        executor
+            .tasks
+            .write()
+            .await
+            .get_mut(&task_id)
+            .expect("task")
+            .human_review
+            .approve(Some(tip.to_string()), chrono::Utc::now());
     }
 
     fn on_disk_task(executor: &TaskExecutor, project_id: Uuid, task_id: Uuid) -> Task {
@@ -11609,8 +11825,9 @@ mod tests {
         )
         .await;
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
-            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", None)
+            .complete_merged_task(id, &crate::pr_status::PrKey::new("owner/repo", 7), "MERGED", Some(APPROVED_HEAD), Some(MERGED_AT))
             .await;
 
         let after = executor.tasks.read().await[&id].clone();
@@ -11631,12 +11848,15 @@ mod tests {
         )
         .await;
         let merged = "1111111111111111111111111111111111111111";
+        let head = "2222222222222222222222222222222222222222";
+        approve_tip(&executor, id, head).await;
 
         executor
             .apply_polled_pr_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
+                Some(head),
                 Some(merged),
             )
             .await.expect("observation applies");
@@ -11672,6 +11892,7 @@ mod tests {
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
+                None,
                 Some("1111111111111111111111111111111111111111"),
             )
             .await.expect("observation applies");
@@ -11719,12 +11940,14 @@ mod tests {
             .await
             .expect("fixture record persists");
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
             .apply_polled_pr_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
-                None,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -11809,12 +12032,14 @@ mod tests {
             .expect("fixture record persists");
         let before = executor.tasks.read().await[&id].clone();
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
             .apply_polled_pr_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
-                None,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -11923,7 +12148,7 @@ mod tests {
             crate::pr_status::PrState::Closed,
             crate::pr_status::PrState::Open,
         ] {
-            executor.apply_polled_pr_state(id, &key, answer, None).await.expect("observation applies");
+            executor.apply_polled_pr_state(id, &key, answer, None, None).await.expect("observation applies");
         }
 
         for (seen, task) in [
@@ -11969,12 +12194,14 @@ mod tests {
         )
         .await;
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
             .apply_polled_pr_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
-                None,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -12024,12 +12251,14 @@ mod tests {
             .expect("removal succeeds");
         let before = executor.tasks.read().await[&id].clone();
 
+        approve_tip(&executor, id, APPROVED_HEAD).await;
         executor
             .apply_polled_pr_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
-                None,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -12105,7 +12334,8 @@ mod tests {
         let (id, project_id) = task_with_open_pr(&executor, Some("/nonexistent/checkout")).await;
         let key = crate::pr_status::PrKey::new("owner/repo", 7);
 
-        executor.complete_merged_task(id, &key, "MERGED", None).await;
+        approve_tip(&executor, id, APPROVED_HEAD).await;
+        executor.complete_merged_task(id, &key, "MERGED", Some(APPROVED_HEAD), Some(MERGED_AT)).await;
         assert_eq!(
             recorded_pr_state(&executor.tasks.read().await[&id]).as_deref(),
             Some("MERGED")
@@ -12267,7 +12497,8 @@ mod tests {
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
                 crate::pr_status::PrState::Merged,
-                None,
+                Some("1111111111111111111111111111111111111111"),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -12781,7 +13012,7 @@ mod tests {
             .await;
 
             executor
-                .apply_polled_pr_state(id, &key, crate::pr_status::PrState::Closed, None)
+                .apply_polled_pr_state(id, &key, crate::pr_status::PrState::Closed, None, None)
                 .await.expect("observation applies");
 
             let after = executor.tasks.read().await[&id].clone();
@@ -12819,7 +13050,7 @@ mod tests {
             )
             .await;
 
-            executor.apply_polled_pr_state(id, &key, stale, None).await.expect("observation applies");
+            executor.apply_polled_pr_state(id, &key, stale, None, None).await.expect("observation applies");
 
             let after = executor.tasks.read().await[&id].clone();
             assert_eq!(
