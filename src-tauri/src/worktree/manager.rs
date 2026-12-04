@@ -8,6 +8,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Why a start refused its checkout or base. `message` is the reason a person
+/// reads. `missing_commit` is set when a commit a dependency's work is in is
+/// what the checkout or base lacks, so the executor can name the dependency
+/// from the record instead of parsing the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldStartRefusal {
+    pub missing_commit: Option<String>,
+    pub message: String,
+}
+
+impl HeldStartRefusal {
+    fn missing(commit: &str, message: String) -> Self {
+        Self { missing_commit: Some(commit.to_string()), message }
+    }
+}
+
+impl From<String> for HeldStartRefusal {
+    fn from(message: String) -> Self {
+        Self { missing_commit: None, message }
+    }
+}
+
 /// Creates, adopts and removes Task Checkouts: Git worktrees, created with
 /// `git` itself under SlashIt's own data directory.
 ///
@@ -1069,7 +1091,7 @@ impl WorktreeManager {
         project_base: Option<&ProjectBase>,
         sync: BaseSync,
         held: &[String],
-    ) -> Result<(WorktreeInfo, Option<ResolvedBase>), String> {
+    ) -> Result<(WorktreeInfo, Option<ResolvedBase>), HeldStartRefusal> {
         let branch = checked_task_branch(branch)?;
         if let Some(info) = self.adoptable_task_checkout(repo_path, branch).await? {
             Self::require_branch_holds(repo_path, branch, held).await?;
@@ -1077,13 +1099,13 @@ impl WorktreeManager {
         }
         let base = resolve_new_task_base(repo_path, project_base, sync).await?;
         Self::require_base_holds(repo_path, &base, held).await?;
-        self.create_at_base(repo_path, branch, base).await
+        self.create_at_base(repo_path, branch, base).await.map_err(HeldStartRefusal::from)
     }
 
     /// Refuse to adopt a checkout whose branch lacks any of `held`. The branch
     /// and the checkout are left exactly as they are: bringing the branch up to
     /// date is the person's decision.
-    async fn require_branch_holds(repo_path: &str, branch: &str, held: &[String]) -> Result<(), String> {
+    async fn require_branch_holds(repo_path: &str, branch: &str, held: &[String]) -> Result<(), HeldStartRefusal> {
         if held.is_empty() {
             return Ok(());
         }
@@ -1098,24 +1120,31 @@ impl WorktreeManager {
                 "the checkout of branch {branch} was not adopted, because the branch could not \
                  be read: {}. Nothing was changed.",
                 String::from_utf8_lossy(&tip.stderr).trim()
-            ));
+            )
+            .into());
         }
         let tip = String::from_utf8_lossy(&tip.stdout).trim().to_string();
         for commit in held {
             match Self::holds_commit(repo_path, commit, &tip).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    return Err(format!(
-                        "the checkout of branch {branch} was not adopted, because the branch does \
-                         not contain {commit}, work the Task's dependencies hold. Nothing was \
-                         changed. Bring the branch up to date with that work yourself, or move \
-                         the checkout aside, and start the Task again."
+                    return Err(HeldStartRefusal::missing(
+                        commit,
+                        format!(
+                            "the checkout of branch {branch} was not adopted, because the branch does \
+                             not contain {commit}, work the Task's dependencies hold. Nothing was \
+                             changed. Bring the branch up to date with that work yourself, or move \
+                             the checkout aside, and start the Task again."
+                        ),
                     ));
                 }
                 Err(e) => {
-                    return Err(format!(
-                        "the checkout of branch {branch} was not adopted, because it could not be \
-                         shown to contain {commit}: {e}. Nothing was changed."
+                    return Err(HeldStartRefusal::missing(
+                        commit,
+                        format!(
+                            "the checkout of branch {branch} was not adopted, because it could not be \
+                             shown to contain {commit}: {e}. Nothing was changed."
+                        ),
                     ));
                 }
             }
@@ -1136,25 +1165,31 @@ impl WorktreeManager {
     /// `held`. The check is against the base the branch is actually created at,
     /// so the new branch holds the work its Task's dependencies hold. Nothing is
     /// created when it refuses.
-    async fn require_base_holds(repo_path: &str, base: &ResolvedBase, held: &[String]) -> Result<(), String> {
+    async fn require_base_holds(repo_path: &str, base: &ResolvedBase, held: &[String]) -> Result<(), HeldStartRefusal> {
         for commit in held {
             match Self::holds_commit(repo_path, commit, &base.commit).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    return Err(format!(
-                        "the base {} ({}) does not contain {commit}, work the Task's dependencies \
-                         hold, so no branch was created. Nothing was changed. Fetch the \
-                         repository, or update the project's base branch, and start the Task \
-                         again.",
-                        base.commit,
-                        base.describe(),
+                    return Err(HeldStartRefusal::missing(
+                        commit,
+                        format!(
+                            "the base {} ({}) does not contain {commit}, work the Task's dependencies \
+                             hold, so no branch was created. Nothing was changed. Fetch the \
+                             repository, or update the project's base branch, and start the Task \
+                             again.",
+                            base.commit,
+                            base.describe(),
+                        ),
                     ));
                 }
                 Err(e) => {
-                    return Err(format!(
-                        "the base {} could not be shown to contain {commit}, so no branch was \
-                         created: {e}. Nothing was changed.",
-                        base.commit
+                    return Err(HeldStartRefusal::missing(
+                        commit,
+                        format!(
+                            "the base {} could not be shown to contain {commit}, so no branch was \
+                             created: {e}. Nothing was changed.",
+                            base.commit
+                        ),
                     ));
                 }
             }
@@ -7414,9 +7449,9 @@ branch refs/heads/some-other-branch
     // Taking back a checkout a task could not record
     // -------------------------------------------------------
 
-    /// A branch created from a base its caller validated starts at exactly
-    /// that commit, even though the default base has moved on since. The
-    /// check and the branch cannot disagree about the base.
+    /// A branch created starts at exactly the base it resolved and recorded,
+    /// even though an earlier resolution of the default base has since moved
+    /// on. The check and the branch cannot disagree about the base.
     #[tokio::test]
     async fn a_branch_created_from_a_validated_base_starts_at_that_commit() {
         let tmp = create_temp_git_repo();
@@ -7441,9 +7476,12 @@ branch refs/heads/some-other-branch
             .await
             .expect("create");
 
-        assert_eq!(run_git(repo_path, &["rev-parse", "refs/heads/task-0a1b2c3d"]), validated.commit);
-        assert_eq!(run_git(&info.path, &["rev-parse", "HEAD"]), validated.commit);
-        assert_eq!(base, Some(validated));
+        // The base is resolved once, at creation: the moved default base, the
+        // same commit the held-work check ran against, not the one before the move.
+        let base = base.expect("a new branch records its base");
+        assert_eq!(base.commit, moved);
+        assert_eq!(run_git(repo_path, &["rev-parse", "refs/heads/task-0a1b2c3d"]), base.commit);
+        assert_eq!(run_git(&info.path, &["rev-parse", "HEAD"]), base.commit);
     }
 
     /// A worktree already holding the task's branch is adopted only when that
@@ -7471,7 +7509,7 @@ branch refs/heads/some-other-branch
             Ok(_) => panic!("a checkout that lacks the validated base was adopted"),
         };
 
-        assert!(refused.contains("task-0a1b2c3d"), "{refused}");
+        assert!(refused.message.contains("task-0a1b2c3d"), "{}", refused.message);
         assert_eq!(run_git(repo_path, &["rev-parse", "refs/heads/task-0a1b2c3d"]), branch_before);
         assert!(Path::new(&leftover.path).exists(), "the existing checkout is left as it is");
     }
@@ -7531,7 +7569,7 @@ branch refs/heads/some-other-branch
             Ok(_) => panic!("a branch was created on a base lacking the held work"),
         };
 
-        assert!(refused.contains(&held_commit), "{refused}");
+        assert!(refused.message.contains(&held_commit), "{}", refused.message);
         assert_eq!(all_refs(repo_path), refs_before);
     }
 

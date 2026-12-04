@@ -17,7 +17,7 @@ use crate::queue::admission::{Admission, AdmissionPermit};
 use crate::queue::prompt::{build_fix_prompt, build_review_prompt, build_run_prompt};
 use crate::queue::start_guard::StartGuard;
 use crate::queue::tool_activity::RunTools;
-use crate::worktree::{CheckoutCommit, WorktreeInfo, WorktreeManager};
+use crate::worktree::{CheckoutCommit, HeldStartRefusal, WorktreeInfo, WorktreeManager};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -4590,7 +4590,8 @@ impl TaskExecutor {
                     .await
             } else {
                 let (project_base, sync) = self.project_base_of(task_id).await;
-                self.worktree_manager
+                match self
+                    .worktree_manager
                     .create_or_adopt_holding(
                         repo_path,
                         &branch_name,
@@ -4599,6 +4600,10 @@ impl TaskExecutor {
                         &held,
                     )
                     .await
+                {
+                    Ok(created) => Ok(created),
+                    Err(refusal) => Err(self.name_held_refusal(refusal, &dependency_ids).await),
+                }
             };
             match created {
                 Ok((info, Some(base))) => Ok(Acquired {
@@ -4801,6 +4806,42 @@ impl TaskExecutor {
             }
         }
         held
+    }
+
+    /// The reason for a start the worktree layer refused because a commit a
+    /// dependency's work is in is missing. The commit arrives as data; the
+    /// dependency that holds it is found here, from the record, so the reason
+    /// names the pull request or Task that is not in the checkout or base.
+    async fn name_held_refusal(&self, refusal: HeldStartRefusal, dependency_ids: &[Uuid]) -> String {
+        let Some(commit) = refusal.missing_commit else {
+            return refusal.message;
+        };
+        let tasks = self.tasks.read().await;
+        let owner = dependency_ids.iter().find_map(|dependency_id| {
+            let dependency = tasks.get(dependency_id)?;
+            let pull_request = dependency.external_refs.iter().find_map(|external| match external {
+                crate::domain::task::ExternalRef::GithubPr {
+                    number,
+                    merge_commit: Some(merge),
+                    ..
+                } if *merge == commit => Some(format!("the merged work of pull request #{number}")),
+                _ => None,
+            });
+            let integrated = dependency
+                .local_integration
+                .as_ref()
+                .is_some_and(|integration| integration.approved_tip == commit);
+            pull_request.or_else(|| {
+                integrated.then(|| format!("the approved work of Task {dependency_id}"))
+            })
+        });
+        match owner {
+            Some(what) => format!(
+                "{} The missing commit {commit} is {what}, a dependency of this Task.",
+                refusal.message
+            ),
+            None => refusal.message,
+        }
     }
 
     /// Whether every pull request recorded as merged on `dependency_id` carries

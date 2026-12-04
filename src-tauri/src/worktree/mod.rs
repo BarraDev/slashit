@@ -27,7 +27,7 @@ pub use commit::{
 pub use diff::{committed_task_diff, pending_task_diff, task_diff, TaskDiff, TaskDiffError};
 pub use manager::{
     carries_locked_registration_notice, locked_registration_notice, CheckoutRegistration,
-    CheckoutState, WorktreeInfo, WorktreeManager, WorktreeRecovery,
+    CheckoutState, HeldStartRefusal, WorktreeInfo, WorktreeManager, WorktreeRecovery,
 };
 pub use orphans::{owners_in_repository, OrphanScan, Owners};
 pub(crate) use manager::same_path;
