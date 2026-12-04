@@ -18,7 +18,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::process::{Child, Command};
 
 /// How long [`TreeOwner::stop`] waits for the leader to exit, and then for the
@@ -281,7 +281,7 @@ pub(crate) async fn wait_for_exit_without_reaping(pid: u32) {
 /// environments keeps the group, and this reports `false` rather than guessing.
 #[cfg(unix)]
 async fn group_gone_within(pid: u32, bound: Duration) -> bool {
-    let deadline = Instant::now() + bound;
+    let deadline = std::time::Instant::now() + bound;
     loop {
         // Safety: signal 0 delivers nothing; it only tests whether the group exists.
         let gone = unsafe { libc::killpg(pid as libc::pid_t, 0) } == -1
@@ -289,7 +289,7 @@ async fn group_gone_within(pid: u32, bound: Duration) -> bool {
         if gone {
             return true;
         }
-        if Instant::now() >= deadline {
+        if std::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
