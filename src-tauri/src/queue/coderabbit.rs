@@ -112,7 +112,9 @@ struct Complete {
 ///
 /// `--fresh` makes each review cover that whole range instead of resuming from
 /// the CLI's previous local checkpoint. `--use-credits` is deliberately absent:
-/// SlashIt never authorizes paid usage.
+/// SlashIt does not request paid usage credits. Whether the CLI incurs billing
+/// otherwise depends on the provider account and plan, which this code cannot
+/// see or control, so omitting the flag does not guarantee zero cost.
 fn review_args<'a>(working_dir: &'a str, base_commit: &'a str) -> [&'a str; 8] {
     [
         "review",
@@ -639,7 +641,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_past_its_timeout_is_killed_and_reported() {
-        let fixture = Fixture::install(&format!("echo '{FINDING}'\nexec sleep 300")).await;
+        let fixture = Fixture::install(&format!("printf '%s\\n' '{FINDING}'\nexec sleep 300")).await;
         let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
         let review = fixture
             .run_with(&mut cancelled, Duration::from_secs(2))

@@ -8107,18 +8107,11 @@ impl TaskExecutor {
                 if !use_coderabbit {
                     return CodeRabbitReview::default();
                 }
-                match tokio::process::Command::new("which")
-                    .arg("coderabbit")
-                    .output()
-                    .await
-                {
-                    Ok(output) if output.status.success() => {}
-                    _ => {
-                        return CodeRabbitReview::failed(
-                            "CodeRabbit is enabled but its CLI was not found. Install it or \
-                             disable it in Queue Settings",
-                        );
-                    }
+                if which::which("coderabbit").is_err() {
+                    return CodeRabbitReview::failed(
+                        "CodeRabbit is enabled but its CLI was not found. Install it or \
+                         disable it in Queue Settings",
+                    );
                 }
                 events_for_coderabbit.agent_event(AgentEvent::Log {
                     task_id: task_id_str_for_coderabbit.clone(),
@@ -8217,6 +8210,48 @@ impl TaskExecutor {
                     return;
                 }
             };
+
+            // An incomplete CodeRabbit run has not reviewed anything either. It
+            // cannot approve the change, and its partial findings must not start
+            // an automatic correction, so the Human decides from Human Review.
+            if let Some(reason) = coderabbit_result.failure.clone() {
+                let message = format!(
+                    "CodeRabbit review did not complete, so the change is not approved: {reason}"
+                );
+                events.agent_event(AgentEvent::Log {
+                    task_id: task_id_str.clone(),
+                    level: LogLevel::Error,
+                    message: message.clone(),
+                });
+                let mut issues_found = vec![message];
+                if has_claude_issues {
+                    issues_found.push(format!("### Claude Code Review\n{claude_answer}"));
+                }
+                let signoff = QaSignoff {
+                    status: QaStatus::Rejected,
+                    issues_found,
+                    timestamp: chrono::Utc::now(),
+                    session_id: Uuid::new_v4(),
+                };
+                let trail = std::iter::once(started.clone())
+                    .chain(coderabbit_failed)
+                    .chain([(
+                        chrono::Utc::now(),
+                        ActivityKind::AiReviewFailed { review, reason },
+                    )])
+                    .collect();
+                Self::transition_to_human_review(
+                    &tasks,
+                    &storage,
+                    &events,
+                    task_id,
+                    Some(signoff),
+                    trail,
+                )
+                .await;
+                reviewing_handles.write().await.remove(&task_id);
+                return;
+            }
 
             // Merge findings
             let coderabbit_findings = coderabbit_result.findings_text();
@@ -19463,7 +19498,7 @@ mod tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn a_failed_coderabbit_run_is_on_the_timeline_beside_the_verdict() {
+            async fn a_failed_coderabbit_run_is_on_the_timeline_and_blocks_approval() {
                 let _path_guard = PATH_LOCK.lock().await;
                 let mock = MockReviewer::install("Looks good.\nVERDICT: APPROVED", 0);
                 mock.coderabbit_runs("echo \"error: unknown option '--agent'\" >&2; exit 1");
@@ -19486,9 +19521,55 @@ mod tests {
                     "{:?}",
                     task.activity
                 );
-                // The reviewer's verdict stands, and the error text is not a finding.
-                assert_eq!(task.qa_signoff.expect("a signoff").status, QaStatus::Approved);
+                // An incomplete CodeRabbit run cannot approve, even when Claude
+                // approves, and its error text is not a finding.
+                assert_eq!(task.qa_signoff.expect("a signoff").status, QaStatus::Rejected);
+                assert!(
+                    task.activity.iter().any(|entry| matches!(
+                        entry.kind,
+                        ActivityKind::AiReviewFailed { .. }
+                    )),
+                    "{:?}",
+                    task.activity
+                );
+                assert!(
+                    !task.activity.iter().any(|entry| matches!(
+                        entry.kind,
+                        ActivityKind::AiReviewApproved { .. }
+                    )),
+                    "{:?}",
+                    task.activity
+                );
                 assert!(mock.fix_args().is_empty(), "{:?}", mock.fix_args());
+            }
+
+            /// Findings from a CodeRabbit run that then failed are kept on the
+            /// review but never start an automatic correction.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_failed_coderabbit_runs_partial_findings_do_not_start_a_fix() {
+                let _path_guard = PATH_LOCK.lock().await;
+                let mock = MockReviewer::install("Looks good.\nVERDICT: APPROVED", 0);
+                mock.coderabbit_runs(
+                    "cat <<'EVENTS'\n\
+                     {\"type\":\"finding\",\"severity\":\"major\",\"title\":\"Partial index\",\"fileName\":\"a.rs\",\"startLine\":1,\"endLine\":2,\"comment\":\"Cut short.\"}\n\
+                     EVENTS\n\
+                     echo \"error: stream closed\" >&2; exit 1",
+                );
+                let (repo, base_commit) = git_repo_with_change();
+                let task = settle_review_task_with(
+                    true,
+                    repo.path().to_str().unwrap(),
+                    &base_commit,
+                    |_| {},
+                )
+                .await;
+
+                assert!(mock.fix_args().is_empty(), "{:?}", mock.fix_args());
+                assert_eq!(task.qa_signoff.expect("a signoff").status, QaStatus::Rejected);
+                assert!(!task.activity.iter().any(|entry| matches!(
+                    entry.kind,
+                    ActivityKind::AiReviewChangesRequested { .. }
+                )));
             }
 
             #[tokio::test(flavor = "multi_thread")]
