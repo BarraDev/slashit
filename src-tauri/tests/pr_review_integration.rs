@@ -1203,7 +1203,12 @@ async fn sync_posts_no_fix_reply_without_recorded_test_evidence() {
     .expect("sync succeeds");
 
     assert_eq!(result.replied, 0, "{result:?}");
-    assert_eq!(result.fix_pending, 1, "{result:?}");
+    // Item 301 is refused for missing evidence; item 302 has no fix yet. Both are pending.
+    assert_eq!(result.fix_pending, 2, "{result:?}");
+    assert!(
+        result.errors.iter().any(|e| e.contains("no passing test evidence")),
+        "refusal must name the missing evidence: {result:?}"
+    );
     assert!(!updated_plan.items[0].reply_posted, "no reply without evidence");
     assert!(
         !env.read_gh_log().contains("pulls/42/comments/301/replies"),

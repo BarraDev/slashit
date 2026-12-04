@@ -1672,6 +1672,14 @@ impl ClaudeRunner {
                 .to_string());
         }
 
+        // `-p` with stream-json always ends its stream with a `result` event.
+        // A clean exit without one is a truncated stream, not a finished run.
+        if self.result_event.read().await.is_none() {
+            return Err("Claude exited without a result event, so the stream ended before its \
+                        final answer. The run is not treated as completed."
+                .to_string());
+        }
+
         Ok(true)
     }
 
@@ -3475,13 +3483,17 @@ mod tests {
         assert!(runner.get_output().await.contains(ANSWER));
     }
 
-    /// A clean exit with no `result` event has no authoritative answer, even
-    /// when assistant text was streamed.
+    /// A clean exit with no `result` event is a truncated stream, not a
+    /// completed run, even when assistant text was streamed. `wait` fails, so
+    /// every caller (Worker, reviewer, PR helpers) sees the run as failed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_run_without_a_result_event_has_no_authoritative_answer() {
+    async fn a_run_without_a_result_event_fails_even_on_a_clean_exit() {
         let fixture = Fixture::new("assistant_only");
         let runner = fixture.start().await;
-        assert_eq!(bounded("assistant only", &runner).await, Ok(true));
+        let error = bounded("assistant only", &runner)
+            .await
+            .expect_err("a stream that ends without its result event must fail the run");
+        assert!(error.contains("without a result event"), "{error}");
         assert!(runner.final_result_text().await.is_err());
     }
 

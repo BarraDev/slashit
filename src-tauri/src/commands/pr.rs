@@ -6816,6 +6816,12 @@ async fn run_claude_pr_helper(
         ));
     }
 
+    // A zero exit that `wait` still judged a failure (a stream that ended
+    // without its `result` event, or an error result) is not a finished helper.
+    if let Err(reason) = &wait_result {
+        return Err(format!("claude exited {} — {}{}", exit_label, reason, log_hint));
+    }
+
     let extracted = extract_text_from_stream_json(&stdout);
     if extracted.trim().is_empty() {
         let stderr_tail = stderr
@@ -16933,6 +16939,7 @@ mod tests {
                 serde_json::to_value(task).expect("a task serializes")
             }
 
+            #[cfg(unix)]
             #[tokio::test(flavor = "multi_thread")]
             async fn generic_pr_creation_refuses_an_unapproved_human_review_task_without_side_effects(
             ) {
@@ -16980,6 +16987,7 @@ mod tests {
                 );
             }
 
+            #[cfg(unix)]
             #[tokio::test(flavor = "multi_thread")]
             async fn bulk_creation_refuses_the_unreviewed_task_and_still_delivers_the_eligible_one()
             {
@@ -17034,6 +17042,7 @@ mod tests {
                 assert_eq!(mock.read_log().matches("pr\ncreate").count(), 1);
             }
 
+            #[cfg(unix)]
             #[tokio::test(flavor = "multi_thread")]
             async fn an_approved_human_review_task_still_delivers_through_the_generic_path() {
                 let _guard = PATH_LOCK.lock().await;
@@ -17070,6 +17079,7 @@ mod tests {
             /// pull request flow is ending it. The status read before that point
             /// was AiReview, so the check made after the owners are ended must
             /// refuse the request before anything is pushed.
+            #[cfg(unix)]
             #[tokio::test(flavor = "multi_thread")]
             async fn a_review_that_moves_the_task_to_human_review_while_ended_is_refused_before_any_push(
             ) {
@@ -17129,6 +17139,7 @@ mod tests {
             /// is always covered by an approval that is still current afterwards,
             /// and a refused request publishes nothing. This is an outcome check
             /// over several rounds, not a proof of one schedule.
+            #[cfg(unix)]
             #[tokio::test(flavor = "multi_thread")]
             async fn an_approval_racing_a_generic_request_never_delivers_without_one() {
                 let _guard = PATH_LOCK.lock().await;

@@ -1268,6 +1268,12 @@ struct Termination {
     /// happens only once the execution has settled, and it is dropped exactly
     /// once, with the last handle to this state.
     permit: Option<AdmissionPermit>,
+    /// Test seam: every kill of this tree's legs is reported unconfirmed.
+    #[cfg(test)]
+    force_unconfirmed: bool,
+    /// Test seam: how many launches reached their start on this tree.
+    #[cfg(test)]
+    launch_attempts: usize,
 }
 
 impl Termination {
@@ -1765,6 +1771,20 @@ fn settle_confirmed(termination: &Arc<std::sync::Mutex<Termination>>) {
         let released = state.release();
         drop(state);
         drop(released);
+    }
+}
+
+/// Test seam: a kill of a tree forced to be unconfirmed reports failure, while
+/// the process itself has been ended as usual.
+#[cfg(test)]
+fn injected_kill_failure(
+    termination: &std::sync::Mutex<Termination>,
+    killed: Result<(), String>,
+) -> Result<(), String> {
+    if termination.lock_recovering().force_unconfirmed {
+        Err("injected by a test: termination was not confirmed".to_string())
+    } else {
+        killed
     }
 }
 
@@ -9476,6 +9496,10 @@ impl TaskExecutor {
         // Ownership before effects: the launch may spawn a process, so the tree
         // is owned from here until a kill confirms it ended.
         termination.lock_recovering().cleaned = false;
+        #[cfg(test)]
+        {
+            termination.lock_recovering().launch_attempts += 1;
+        }
         // A start that ends without registering a process (dropped, or panicking,
         // before its child existed) releases the tree here. Otherwise it would
         // stay held with no handle to end it. See `LaunchGuard`.
@@ -9502,6 +9526,8 @@ impl TaskExecutor {
                 // answer is complete. Only the AI Reviewer reads it.
                 let final_answer = runner.final_result_text().await;
                 let killed = runner.kill().await;
+                #[cfg(test)]
+                let killed = injected_kill_failure(&termination, killed);
                 record_termination(&termination, &killed);
                 match killed {
                     Ok(()) => Ok(Some(AgentRun { success, failure, final_answer })),
@@ -9514,6 +9540,8 @@ impl TaskExecutor {
             }
             _ = cancelled.changed() => {
                 let killed = runner.kill().await;
+                #[cfg(test)]
+                let killed = injected_kill_failure(&termination, killed);
                 record_termination(&termination, &killed);
                 Ok(None)
             }
@@ -9528,6 +9556,7 @@ impl TaskExecutor {
     /// joined branch could make a stop hang forever.
     async fn run_cancellable_coderabbit(
         working_dir: &str,
+        base_commit: Option<&str>,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
         timeout: std::time::Duration,
     ) -> super::coderabbit::CodeRabbitOutcome {
@@ -9540,16 +9569,25 @@ impl TaskExecutor {
         if *cancelled.borrow() {
             return CodeRabbitOutcome::Cancelled;
         }
-        // Reviews the uncommitted changes in the Task Checkout, including
-        // untracked files. The committed-diff review before publication is a
-        // separate operation.
+        // Reviews only the committed changes since the Task's base commit. The
+        // Worker's commit is already recorded when this review runs, so an
+        // uncommitted-only review would see an empty change set and could report
+        // a clean result for unreviewed work. Untracked files are not part of
+        // the reviewed commit, so they are not added to the scope.
+        let Some(base_commit) = base_commit else {
+            return CodeRabbitOutcome::failed(
+                "the Task has no recorded base commit, so its committed changes cannot be reviewed",
+            );
+        };
         let mut command = tokio::process::Command::new("coderabbit");
         command
             .args([
                 "review",
                 "--agent",
-                "--uncommitted",
-                "--include-untracked",
+                "--fresh",
+                "--committed",
+                "--base-commit",
+                base_commit,
                 "--dir",
                 working_dir,
             ])
@@ -10141,6 +10179,10 @@ impl TaskExecutor {
         // legs share the tree they own, and its removals check the identity.
         let review_id = Uuid::new_v4();
         let termination = released_termination();
+        #[cfg(test)]
+        {
+            termination.lock_recovering().force_unconfirmed = self.injected_termination_failure();
+        }
         let termination_owner = termination.clone();
         let events = self.events.clone();
         let storage = self.storage.clone();
@@ -10334,6 +10376,7 @@ impl TaskExecutor {
             // B) CodeRabbit review (if available) — same cancellable shape.
             let mut cancelled_for_coderabbit = cancelled.clone();
             let working_dir_for_coderabbit = working_dir.clone();
+            let base_commit_for_coderabbit = base_commit.clone();
             let events_for_coderabbit = events.clone();
             let task_id_str_for_coderabbit = task_id_str.clone();
             let coderabbit_review = async move {
@@ -10359,6 +10402,7 @@ impl TaskExecutor {
                 });
                 Self::run_cancellable_coderabbit(
                     &working_dir_for_coderabbit,
+                    base_commit_for_coderabbit.as_deref(),
                     &mut cancelled_for_coderabbit,
                     super::coderabbit::REVIEW_TIMEOUT,
                 )
@@ -23698,6 +23742,24 @@ mod tests {
                     record
                 }
 
+                /// Installs a stand-in `coderabbit` next to the stand-in `claude`, so
+                /// `which coderabbit` finds it first. Its argv goes to the returned
+                /// file; `body` runs after it, with `SCRATCH` replaced by the mock's
+                /// directory.
+                fn install_coderabbit(&self, body: &str) -> std::path::PathBuf {
+                    let dir = self._tmp.path().to_path_buf();
+                    let args = dir.join("coderabbit.args");
+                    let script = format!(
+                        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {args:?}; done\n{body}\n",
+                        body = body.replace("SCRATCH", &dir.display().to_string()),
+                    );
+                    crate::test_helpers::write_executable(
+                        &dir.join("bin").join("coderabbit"),
+                        &script,
+                    );
+                    args
+                }
+
                 fn lines(file: &std::path::Path) -> Vec<String> {
                     std::fs::read_to_string(file)
                         .unwrap_or_default()
@@ -23715,6 +23777,459 @@ mod tests {
                             None => std::env::remove_var("PATH"),
                         }
                     }
+                }
+            }
+
+            /// The review legs through the real `spawn_review`: the optional
+            /// CodeRabbit leg, and the barrier that keeps an unresolved first leg
+            /// from launching another. The stand-in reviewer and stand-in CodeRabbit
+            /// decide what each leg returns; these tests assert what must follow.
+            mod review_legs {
+                use super::*;
+
+                /// The partial finding a stand-in CodeRabbit prints before it fails.
+                const PARTIAL_FINDING: &str = r#"printf '%s\n' '{"type":"finding","fileName":"src/lib.rs","startLine":4,"endLine":4,"title":"Unwrap","comment":"Avoid unwrap here"}'"#;
+
+                /// Registers one review of a committed Worker change, with CodeRabbit
+                /// on or off, and starts it. `unconfirmed` forces every kill of its
+                /// process trees to be reported unconfirmed.
+                ///
+                /// Leave CodeRabbit off unless a stand-in is installed: a real
+                /// `coderabbit` on this machine would otherwise run.
+                async fn start_review(
+                    events: Arc<crate::events::RecordingEventSink>,
+                    use_coderabbit: bool,
+                    unconfirmed: bool,
+                ) -> (Arc<TaskExecutor>, Uuid, tempfile::TempDir, Vec<tempfile::TempDir>) {
+                    let (executor, temps) = test_executor_with_events(events);
+                    executor
+                        .queue_manager
+                        .write()
+                        .await
+                        .set_config(crate::config::queue::QueueConfig {
+                            use_coderabbit,
+                            ..Default::default()
+                        })
+                        .await;
+                    executor
+                        .force_unconfirmed_termination
+                        .store(unconfirmed, std::sync::atomic::Ordering::SeqCst);
+                    let (repo, base_commit) = git_repo_with_worker_commit();
+                    let task = reviewing_task(
+                        Uuid::new_v4(),
+                        repo.path().to_str().unwrap(),
+                        &base_commit,
+                    );
+                    let task_id = insert_review_task(&executor, task).await;
+                    executor.spawn_review(task_id).await;
+                    (executor, task_id, repo, temps)
+                }
+
+                /// Waits until the review leaves the registry, then returns the Task.
+                async fn settled(executor: &TaskExecutor, task_id: Uuid) -> Task {
+                    for _ in 0..400 {
+                        if executor.reviewing_handles.read().await.is_empty() {
+                            return executor
+                                .tasks
+                                .read()
+                                .await
+                                .get(&task_id)
+                                .expect("the task still exists")
+                                .clone();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    panic!("the review never finished");
+                }
+
+                /// The messages of every log event recorded so far.
+                fn logs(events: &crate::events::RecordingEventSink) -> Vec<String> {
+                    events
+                        .recorded()
+                        .into_iter()
+                        .filter(|(name, payload)| {
+                            name == "agent-event"
+                                && payload.get("type").and_then(|v| v.as_str()) == Some("log")
+                        })
+                        .filter_map(|(_, payload)| {
+                            payload.get("message").and_then(|v| v.as_str()).map(str::to_string)
+                        })
+                        .collect()
+                }
+
+                /// Waits for the stand-in CodeRabbit to write its pid, then returns it.
+                async fn wait_for_pid(file: &std::path::Path) -> i32 {
+                    for _ in 0..400 {
+                        if let Some(pid) = std::fs::read_to_string(file)
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                        {
+                            return pid;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    panic!("the stand-in CodeRabbit never started");
+                }
+
+                /// A failed CodeRabbit review is logged as not counted, never as clean.
+                /// It does not block Human Review on the reviewer's own approval, and
+                /// the findings it read before failing start no fix.
+                #[cfg(target_os = "linux")]
+                #[tokio::test(flavor = "multi_thread")]
+                async fn a_failed_coderabbit_review_is_not_counted_and_does_not_block_human_review() {
+                    let _path_guard = PATH_LOCK.lock().await;
+                    let mock = MockReviewer::install("VERDICT: APPROVED", 0);
+                    let cr_args = mock.install_coderabbit(&format!(
+                        "{PARTIAL_FINDING}\necho 'boom' >&2\nexit 2\n"
+                    ));
+                    let events = Arc::new(crate::events::RecordingEventSink::new());
+                    let (executor, task_id, _repo, _temps) =
+                        start_review(events.clone(), true, false).await;
+                    let task = settled(&executor, task_id).await;
+
+                    let cr_args = lines_of(&cr_args);
+                    assert!(cr_args.contains(&"--committed".to_string()), "{cr_args:?}");
+                    assert_eq!(task.status, TaskStatus::HumanReview);
+                    assert_eq!(
+                        task.qa_signoff.as_ref().map(|s| s.status.clone()),
+                        Some(QaStatus::Approved),
+                        "the reviewer's own approval stands"
+                    );
+                    assert!(mock.fix_args().is_empty(), "no fix agent ran: {:?}", mock.fix_args());
+                    let logs = logs(&events);
+                    assert!(
+                        logs.iter().any(|m| m.contains(
+                            "CodeRabbit review did not complete, so its result is not counted"
+                        )),
+                        "{logs:?}"
+                    );
+                    assert!(
+                        logs.iter().any(|m| m.contains("Unconfirmed CodeRabbit findings") && m.contains("Unwrap")),
+                        "the partial finding is logged as unconfirmed: {logs:?}"
+                    );
+                }
+
+                /// Partial findings of an incomplete review never reach the fix agent.
+                /// The reviewer requests changes, so a fix runs, but only from the
+                /// reviewer's own answer.
+                #[cfg(target_os = "linux")]
+                #[tokio::test(flavor = "multi_thread")]
+                async fn partial_coderabbit_findings_never_reach_the_fix_agent() {
+                    let _path_guard = PATH_LOCK.lock().await;
+                    let mock = MockReviewer::install(
+                        "VERDICT: CHANGES_REQUESTED\n- ISSUE: [high] a.rs:1 - broken",
+                        0,
+                    );
+                    mock.install_coderabbit(&format!(
+                        "{PARTIAL_FINDING}\necho 'boom' >&2\nexit 2\n"
+                    ));
+                    let events = Arc::new(crate::events::RecordingEventSink::new());
+                    let (executor, task_id, _repo, _temps) =
+                        start_review(events, true, false).await;
+                    settled(&executor, task_id).await;
+
+                    assert!(!mock.fix_args().is_empty(), "the reviewer's issues start the fix");
+                    let prompt = mock.fix_prompt();
+                    assert!(prompt.contains("### Claude Code Review"), "{prompt}");
+                    assert!(!prompt.contains("### CodeRabbit Review"), "{prompt}");
+                    assert!(!prompt.contains("Unwrap"), "{prompt}");
+                }
+
+                /// A completed CodeRabbit review's findings reach the fix agent even
+                /// when the reviewer approves, and the review covers the committed range.
+                #[cfg(target_os = "linux")]
+                #[tokio::test(flavor = "multi_thread")]
+                async fn completed_coderabbit_findings_reach_the_fix_agent() {
+                    let _path_guard = PATH_LOCK.lock().await;
+                    let mock = MockReviewer::install("VERDICT: APPROVED", 0);
+                    let cr_args = mock.install_coderabbit(
+                        r#"printf '%s\n' '{"type":"finding","fileName":"src/lib.rs","startLine":4,"endLine":4,"title":"Unwrap","comment":"Avoid unwrap here"}' '{"type":"complete","status":"review_completed","findings":1}'"#,
+                    );
+                    let events = Arc::new(crate::events::RecordingEventSink::new());
+                    let (executor, task_id, _repo, _temps) =
+                        start_review(events, true, false).await;
+                    settled(&executor, task_id).await;
+
+                    let cr_args = lines_of(&cr_args);
+                    assert!(cr_args.contains(&"--committed".to_string()), "{cr_args:?}");
+                    assert!(cr_args.contains(&"--base-commit".to_string()), "{cr_args:?}");
+                    assert!(!mock.fix_args().is_empty(), "the CodeRabbit finding starts the fix");
+                    let prompt = mock.fix_prompt();
+                    assert!(prompt.contains("### CodeRabbit Review"), "{prompt}");
+                    assert!(prompt.contains("Unwrap"), "{prompt}");
+                }
+
+                /// A stop during the CodeRabbit leg ends its process, starts no fix,
+                /// and records no approval, even though the reviewer asked for changes.
+                #[cfg(target_os = "linux")]
+                #[tokio::test(flavor = "multi_thread")]
+                async fn a_stop_during_the_coderabbit_review_starts_no_fix_and_records_no_approval() {
+                    let _path_guard = PATH_LOCK.lock().await;
+                    let mock = MockReviewer::install(
+                        "VERDICT: CHANGES_REQUESTED\n- ISSUE: [high] a.rs:1 - broken",
+                        0,
+                    );
+                    mock.install_coderabbit("echo $$ > 'SCRATCH/coderabbit.pid'\nexec sleep 300\n");
+                    let events = Arc::new(crate::events::RecordingEventSink::new());
+                    let (executor, task_id, _repo, _temps) =
+                        start_review(events, true, false).await;
+                    let pid =
+                        wait_for_pid(&mock._tmp.path().join("coderabbit.pid")).await;
+                    assert!(pid_is_alive(pid), "setup: the stand-in CodeRabbit is running");
+
+                    let result = tokio::time::timeout(
+                        AGENT_SHUTDOWN_TIMEOUT + std::time::Duration::from_secs(5),
+                        executor.stop_task(task_id),
+                    )
+                    .await
+                    .expect("stop_task bounds its own wait");
+
+                    assert!(result.is_ok(), "{result:?}");
+                    assert!(!pid_is_alive(pid), "the CodeRabbit process ended with the stop");
+                    assert!(executor.reviewing_handles.read().await.is_empty());
+                    assert!(mock.fix_args().is_empty(), "no fix after a stop: {:?}", mock.fix_args());
+                    let task = executor.tasks.read().await.get(&task_id).cloned().unwrap();
+                    assert!(task.qa_signoff.is_none(), "no approval recorded: {:?}", task.qa_signoff);
+                    assert_ne!(task.status, TaskStatus::HumanReview);
+                }
+
+                fn lines_of(file: &std::path::Path) -> Vec<String> {
+                    MockReviewer::lines(file)
+                }
+
+                /// Waits until the review's future has finished. Returns the review
+                /// identity and termination of the owner if it is still registered:
+                /// an owner with an unconfirmed tree is kept, a released one is not.
+                async fn wait_until_finished(
+                    executor: &TaskExecutor,
+                    task_id: Uuid,
+                ) -> Option<(Uuid, Arc<std::sync::Mutex<Termination>>)> {
+                    for _ in 0..400 {
+                        let owner = executor
+                            .reviewing_handles
+                            .read()
+                            .await
+                            .get(&task_id)
+                            .map(|o| (o.review_id, o.termination.clone(), o.handle.is_finished()));
+                        match owner {
+                            None => return None,
+                            Some((review_id, termination, true)) => {
+                                return Some((review_id, termination));
+                            }
+                            Some(_) => {}
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    panic!("the review never finished");
+                }
+
+                /// The two-leg barrier. A first review leg whose process tree is not
+                /// confirmed ended keeps its owner, starts no fix and no second review,
+                /// records no approval, and leaves an unrelated Task free to finish.
+                /// Only a confirmed Stop releases the owner, once.
+                #[cfg(target_os = "linux")]
+                #[tokio::test(flavor = "multi_thread")]
+                async fn an_unconfirmed_first_review_leg_blocks_the_next_leg_and_keeps_its_owner() {
+                    let _path_guard = PATH_LOCK.lock().await;
+                    // The reviewer asks for changes, so a fix would start if its
+                    // unconfirmed leg were read as a verdict.
+                    let mock = MockReviewer::install(
+                        "VERDICT: CHANGES_REQUESTED\n- ISSUE: [high] a.rs:1 - broken",
+                        0,
+                    );
+                    let events = Arc::new(crate::events::RecordingEventSink::new());
+                    let (executor, task_id, _repo, _temps) =
+                        start_review(events.clone(), false, true).await;
+                    let (first_review, termination) = wait_until_finished(&executor, task_id)
+                        .await
+                        .expect("an unconfirmed first leg keeps its owner registered");
+
+                    {
+                        let state = termination.lock().unwrap();
+                        assert!(!state.cleaned, "an unconfirmed tree is not released");
+                        assert!(state.unconfirmed.is_some(), "the hold names its reason");
+                    }
+                    assert!(
+                        mock.fix_args().is_empty(),
+                        "no fix after an unconfirmed leg: {:?}",
+                        mock.fix_args()
+                    );
+                    let task = executor.tasks.read().await.get(&task_id).cloned().unwrap();
+                    assert_eq!(
+                        task.qa_signoff.as_ref().map(|s| s.status.clone()),
+                        Some(QaStatus::Rejected),
+                        "an unconfirmed leg is not recorded as an approval"
+                    );
+                    assert!(
+                        executor.task_unresolved(task_id).await,
+                        "the Task stays unresolved while its tree is held"
+                    );
+
+                    // A second review is refused: the owner is not replaced and no
+                    // second reviewer is launched.
+                    let reviewer_runs = mock.review_args();
+                    assert!(!reviewer_runs.is_empty(), "the first leg ran");
+                    executor.spawn_review(task_id).await;
+                    let registered = executor
+                        .reviewing_handles
+                        .read()
+                        .await
+                        .get(&task_id)
+                        .map(|o| o.review_id);
+                    assert_eq!(registered, Some(first_review), "the unresolved owner is kept");
+                    assert_eq!(mock.review_args(), reviewer_runs, "no second reviewer launched");
+                    assert!(mock.fix_args().is_empty(), "still no fix");
+
+                    // An unrelated Task finishes while the first owner is held.
+                    executor
+                        .force_unconfirmed_termination
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    let (other_repo, other_base) = git_repo_with_worker_commit();
+                    let other = reviewing_task(
+                        Uuid::new_v4(),
+                        other_repo.path().to_str().unwrap(),
+                        &other_base,
+                    );
+                    let other_id = insert_review_task(&executor, other).await;
+                    executor.spawn_review(other_id).await;
+                    for _ in 0..400 {
+                        if !executor.reviewing_handles.read().await.contains_key(&other_id) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    assert!(
+                        !executor.reviewing_handles.read().await.contains_key(&other_id),
+                        "the unrelated Task's review finished"
+                    );
+                    assert!(!executor.task_unresolved(other_id).await);
+                    assert!(executor.task_unresolved(task_id).await);
+
+                    // Confirmed recovery: a Stop that now confirms the tree releases
+                    // the owner, and a repeated Stop does not release it again.
+                    let stopped = tokio::time::timeout(
+                        AGENT_SHUTDOWN_TIMEOUT + std::time::Duration::from_secs(5),
+                        executor.stop_task(task_id),
+                    )
+                    .await
+                    .expect("stop_task bounds its own wait");
+                    assert!(stopped.is_ok(), "{stopped:?}");
+                    assert!(termination.lock().unwrap().cleaned, "the confirmed Stop releases it");
+                    assert!(!executor.task_unresolved(task_id).await);
+                    assert!(!executor.reviewing_handles.read().await.contains_key(&task_id));
+                    let again = executor.stop_task(task_id).await;
+                    assert!(again.is_ok(), "{again:?}");
+                    assert!(termination.lock().unwrap().cleaned);
+                }
+
+                /// A Stop that lands after both review legs have joined, and before
+                /// the fix agent launches, starts no fix, records no approval, and
+                /// leaves the reviewer's run as the owner's only run.
+                #[cfg(target_os = "linux")]
+                #[tokio::test(flavor = "multi_thread")]
+                async fn a_stop_after_the_review_legs_join_starts_no_fix() {
+                    let _path_guard = PATH_LOCK.lock().await;
+                    let gate_dir = tempfile::tempdir().expect("gate directory");
+                    let gate = gate_dir.path().join("released");
+                    // The reviewer asks for changes and holds its run until the test
+                    // releases it. The bound keeps a failed test from hanging on it.
+                    let hold = format!(
+                        "i=0; while [ ! -f '{}' ] && [ $i -lt 1000 ]; do sleep 0.01; i=$((i+1)); done\n",
+                        gate.display()
+                    );
+                    let mock = MockReviewer::build_with_review_hook(
+                        "VERDICT: CHANGES_REQUESTED\n- ISSUE: [high] a.rs:1 - broken",
+                        0,
+                        "Fixed everything.",
+                        0,
+                        "",
+                        false,
+                        ReviewStream::ResultOnly,
+                        &hold,
+                    );
+                    let events = Arc::new(crate::events::RecordingEventSink::new());
+                    let (executor, _temps) = test_executor_with_events(events.clone());
+                    let (repo, base_commit) = git_repo_with_worker_commit();
+                    let task = reviewing_task(Uuid::new_v4(), repo.path().to_str().unwrap(), &base_commit);
+                    let task_id = insert_review_task(&executor, task).await;
+                    executor.spawn_review(task_id).await;
+                    for _ in 0..400 {
+                        if !mock.review_args().is_empty() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    assert!(
+                        !mock.review_args().is_empty(),
+                        "the reviewer started; log: {:?}",
+                        logs(&events)
+                    );
+
+                    // Holding the Task board keeps the executor after the join: it logs
+                    // "Issues found" and then blocks reading the Task for the fix prompt,
+                    // which is the boundary under test.
+                    let board = executor.tasks.write().await;
+                    std::fs::write(&gate, "").expect("release the reviewer");
+                    let mut reached = false;
+                    for _ in 0..400 {
+                        if logs(&events).iter().any(|m| m.contains("Issues found")) {
+                            reached = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    assert!(reached, "the review legs joined and reached the fix boundary");
+                    let termination = executor
+                        .reviewing_handles
+                        .read()
+                        .await
+                        .get(&task_id)
+                        .expect("the review is still registered")
+                        .termination
+                        .clone();
+                    assert!(termination.lock().unwrap().cleaned, "the reviewer's confirmed tree was released");
+                    let launches_before_stop = termination.lock().unwrap().launch_attempts;
+                    // Any kill from here on is reported unconfirmed. A fix launched past
+                    // the Stop would then be retained, which the test detects.
+                    termination.lock().unwrap().force_unconfirmed = true;
+                    executor
+                        .reviewing_handles
+                        .read()
+                        .await
+                        .get(&task_id)
+                        .expect("the review is still registered")
+                        .cancel
+                        .send_replace(true);
+                    drop(board);
+
+                    // Had the entry guard been removed, the fix would launch from the
+                    // released board at once. Its invocation marker is therefore the
+                    // direct evidence, read before the review is allowed to settle: a
+                    // retained owner would otherwise make `settled` wait forever.
+                    // Poll for up to three seconds and return as soon as a launch is
+                    // counted, so a regression is reported without waiting out the window.
+                    for _ in 0..120 {
+                        if termination.lock().unwrap().launch_attempts > launches_before_stop {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    // The direct evidence: no launch reached its start on the owner's tree.
+                    assert_eq!(
+                        termination.lock().unwrap().launch_attempts,
+                        launches_before_stop,
+                        "a fix launch reached its start after the Stop"
+                    );
+                    assert!(
+                        mock.fix_args().is_empty(),
+                        "a Stop before the fix launch starts no fix agent: {:?}",
+                        mock.fix_args()
+                    );
+                    let task = settled(&executor, task_id).await;
+                    assert!(mock.fix_args().is_empty(), "the fix agent stays unlaunched: {:?}", mock.fix_args());
+                    assert!(task.qa_signoff.is_none(), "a Stop records no signoff: {:?}", task.qa_signoff);
+                    assert_ne!(task.status, TaskStatus::HumanReview);
+                    assert!(termination.lock().unwrap().cleaned, "the reviewer's confirmed tree is released");
                 }
             }
 
@@ -24280,7 +24795,7 @@ VERDICT: APPROVED"
                 let signoff = task.qa_signoff.clone().expect("a failed review records a signoff");
                 assert_eq!(signoff.status, QaStatus::Rejected, "{:?}", signoff.issues_found);
                 assert!(
-                    signoff.issues_found.iter().any(|i| i.contains("no authoritative answer")),
+                    signoff.issues_found.iter().any(|i| i.contains("without a result event")),
                     "{:?}",
                     signoff.issues_found
                 );
@@ -24510,6 +25025,11 @@ VERDICT: APPROVED"
                     git_output(path, &["status", "--porcelain"]),
                     "?? dirty.txt",
                     "the pre-existing edit stays uncommitted"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(path.join("dirty.txt")).unwrap(),
+                    "from before the review\n",
+                    "the pre-existing edit is not overwritten"
                 );
                 assert_eq!(git_output(path, &["rev-list", "--count", "HEAD"]), "2");
                 assert!(!git_output(path, &["log", "--format=", "--name-only"]).contains("dirty.txt"));
@@ -28352,26 +28872,57 @@ VERDICT: APPROVED"
         /// no successor starts. A later confirmed retry releases the owner once.
         #[tokio::test]
         async fn an_unconfirmed_termination_is_retained_and_released_once_confirmed() {
-            use std::sync::atomic::Ordering::SeqCst;
             let w = world(Class::Created).await;
             edit_description(&w, "prompt A").await;
             approve_input(&w, 1, None).await;
             let agent = fake_agent().await;
 
+            assert_unconfirmed_termination_is_retained_and_released(&w, &agent, "claude", "claude").await;
+            assert_eq!(agent.launches("claude"), 1, "no successor is launched over the tree");
+        }
+
+        /// The OpenCode Worker meets the same contract through the same executor
+        /// entry points. Its stand-in ACP process holds its prompt until stopped,
+        /// so the Stop reaches the Worker's cleanup path.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_unconfirmed_opencode_termination_is_retained_and_released_once_confirmed() {
+            let w = world(Class::Created).await;
+            make_opencode_world(&w).await;
+            edit_description(&w, "prompt A").await;
+            approve_input(&w, 1, None).await;
+            let agent = opencode_agent().await;
+
+            assert_unconfirmed_termination_is_retained_and_released(&w, &agent, "opencode", "acp").await;
+        }
+
+        /// The provider-neutral contract for an unconfirmed termination, driven
+        /// through the Task's Stop, start and retry entry points. `program` is the
+        /// stand-in the run launches. Its launch count is fixed after the start, so
+        /// a refused attempt or a retry that launches anything fails the contract.
+        async fn assert_unconfirmed_termination_is_retained_and_released(
+            w: &World,
+            agent: &crate::test_helpers::FakeProgram,
+            program: &str,
+            marker: &str,
+        ) {
+            use std::sync::atomic::Ordering::SeqCst;
             w.executor.force_unconfirmed_termination.store(true, SeqCst);
             assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
-            assert!(agent_invoked(&agent).await, "the run starts");
+            assert!(agent_invoked_as(agent, marker).await, "the {program} run starts");
+            let launched = agent.launches(program);
 
             let stop = w.executor.stop_task(w.task_id).await;
             assert!(
                 stop.as_ref().is_err_and(|error| error.contains("not confirmed")),
                 "an unconfirmed Stop is refused, not reported as stopped: {stop:?}"
             );
-            assert!(w.executor.task_unresolved(w.task_id).await);
+            assert!(w.executor.task_unresolved(w.task_id).await, "the owner is retained");
             let task = w.in_memory().await;
             assert_eq!(task.status, TaskStatus::Error, "held in Error, not settled to Backlog");
             assert!(task.worker_recovery_refusal().is_some(), "held for recovery");
 
+            // A conflicting start is refused while the owner is retained.
             assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(false));
             // The status gate also declines a Pending start, so the Direct request
             // is what exercises the retained-owner refusal itself.
@@ -28385,15 +28936,67 @@ VERDICT: APPROVED"
                 direct.as_ref().is_err_and(|error| error.contains("not confirmed")),
                 "a Direct start is refused by the retained owner: {direct:?}"
             );
-            assert_eq!(agent.launches("claude"), 1, "no successor is launched over the tree");
+            assert_eq!(agent.launches(program), launched, "no successor is launched over the tree");
 
+            // A retry that still cannot confirm acts on the same owner and releases nothing.
+            let retry = w.executor.retry_unconfirmed_termination(w.task_id).await;
+            assert!(
+                retry.as_ref().is_err_and(|error| error.contains("not confirmed")),
+                "an unconfirmed retry is refused: {retry:?}"
+            );
             assert!(w.executor.stop_task(w.task_id).await.is_err(), "still unconfirmed");
             assert!(w.executor.task_unresolved(w.task_id).await);
+            assert_eq!(agent.launches(program), launched);
 
+            // A confirmed retry releases the owner exactly once.
             w.executor.force_unconfirmed_termination.store(false, SeqCst);
             assert_eq!(w.executor.stop_task(w.task_id).await, Ok(()));
-            assert!(!w.executor.task_unresolved(w.task_id).await);
+            assert!(!w.executor.task_unresolved(w.task_id).await, "the confirmed Stop releases the owner");
             assert_eq!(w.executor.retry_unconfirmed_termination(w.task_id).await, Ok(false));
+        }
+
+        /// Makes the World's Task an OpenCode Task, persisted like the harness does.
+        #[cfg(target_os = "linux")]
+        async fn make_opencode_world(w: &World) {
+            let id = w.task_id;
+            crate::lifecycle::commit_task(&w.executor.tasks, &w.executor.storage, id, &move |staged: &mut HashMap<Uuid, Task>| {
+                let task = staged.get_mut(&id).unwrap();
+                task.provider = CodingProvider::OpenCode;
+                task.model = "ollama/llama3.2:3b".to_string();
+            })
+            .await
+            .unwrap();
+        }
+
+        /// A stand-in `opencode` whose ACP process holds its prompt until it is
+        /// stopped: `exec` makes the fixture the process the Worker ends.
+        #[cfg(target_os = "linux")]
+        async fn opencode_agent() -> crate::test_helpers::FakeProgram {
+            let fixture = std::env::current_exe()
+                .expect("test executable path")
+                .parent()
+                .and_then(std::path::Path::parent)
+                .expect("target/debug directory")
+                .join("acp_fixture_agent");
+            crate::test_helpers::FakeProgram::install(
+                "opencode",
+                &format!(
+                    "if [ \"$1\" = \"--version\" ]; then echo 2.0.32; exit 0; fi\nexec {fixture:?} hang-on-prompt\n"
+                ),
+            )
+            .await
+        }
+
+        /// Whether the stand-in has logged an invocation containing `marker` within
+        /// a few seconds. OpenCode's launch is `acp`; its version probe comes first.
+        async fn agent_invoked_as(agent: &crate::test_helpers::FakeProgram, marker: &str) -> bool {
+            for _ in 0..100 {
+                if agent.invocations().contains(marker) {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            false
         }
 
         /// Records a Task checkout path and retains `authority` under that
@@ -35623,6 +36226,7 @@ VERDICT: APPROVED"
         // Boxed so that `drop(review)` drops the future itself, not just a pin of it.
         let mut review = Box::pin(TaskExecutor::run_cancellable_coderabbit(
             scratch.path().to_str().unwrap(),
+            Some(TEST_BASE_COMMIT),
             &mut cancelled,
             crate::queue::coderabbit::REVIEW_TIMEOUT,
         ));
@@ -35650,7 +36254,41 @@ VERDICT: APPROVED"
         );
     }
 
-    /// Runs the CodeRabbit runner on `dir` with a fake CLI whose body is `body`.
+    /// A Task without a recorded base commit has no committed range to review.
+    /// The review fails before any CLI starts, so it can never report Clean. A
+    /// fake CLI records any start: without the guard, the fake would run and
+    /// leave its marker, so the marker's absence is the behavioral check.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_review_without_a_base_commit_fails_without_starting_the_cli() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let marker = dir.path().join("cli-started");
+        let _fake = crate::test_helpers::FakeProgram::install(
+            "coderabbit",
+            &format!("touch '{}'\nexit 0\n", marker.display()),
+        )
+        .await;
+        let (_cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
+        let outcome = TaskExecutor::run_cancellable_coderabbit(
+            dir.path().to_str().unwrap(),
+            None,
+            &mut cancelled,
+            crate::queue::coderabbit::REVIEW_TIMEOUT,
+        )
+        .await;
+        assert!(!marker.exists(), "the CLI was started without a base commit");
+        match outcome {
+            crate::queue::coderabbit::CodeRabbitOutcome::Failed { reason, .. } => {
+                assert!(reason.contains("base commit"), "{reason}");
+            }
+            other => panic!("expected a failed review, got {other:?}"),
+        }
+    }
+
+    /// The base commit every fake review is run against.
+    #[cfg(target_os = "linux")]
+    const TEST_BASE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     /// `SCRATCH` in the body is replaced by `dir`.
     #[cfg(target_os = "linux")]
     async fn run_fake_coderabbit(
@@ -35668,6 +36306,7 @@ VERDICT: APPROVED"
             std::time::Duration::from_secs(30),
             TaskExecutor::run_cancellable_coderabbit(
                 dir.to_str().unwrap(),
+                Some(TEST_BASE_COMMIT),
                 &mut cancelled,
                 timeout,
             ),
@@ -35676,8 +36315,9 @@ VERDICT: APPROVED"
         .expect("the review returned within its bound")
     }
 
-    /// The CLI runs in agent mode over the uncommitted changes of its checkout,
-    /// with untracked files included, and its findings reach the fix agent.
+    /// The CLI runs in agent mode over the committed changes since the base
+    /// commit (no untracked files, which `--committed` excludes), and its
+    /// findings reach the fix agent.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_review_runs_agent_mode_on_its_checkout_and_returns_its_findings() {
@@ -35696,7 +36336,16 @@ printf '%s\n' '{"type":"finding","fileName":"src/lib.rs","startLine":4,"endLine"
         let args = std::fs::read_to_string(scratch.path().join("args.txt")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            ["review", "--agent", "--uncommitted", "--include-untracked", "--dir", dir.as_str()]
+            [
+                "review",
+                "--agent",
+                "--fresh",
+                "--committed",
+                "--base-commit",
+                TEST_BASE_COMMIT,
+                "--dir",
+                dir.as_str(),
+            ]
         );
         let cwd = std::fs::read_to_string(scratch.path().join("cwd.txt")).unwrap();
         assert_eq!(
@@ -35853,6 +36502,7 @@ printf '%s\n' '{"type":"finding","fileName":"src/lib.rs","startLine":4,"endLine"
         let (cancel_tx, mut cancelled) = tokio::sync::watch::channel(false);
         let mut review = Box::pin(TaskExecutor::run_cancellable_coderabbit(
             scratch.path().to_str().unwrap(),
+            Some(TEST_BASE_COMMIT),
             &mut cancelled,
             crate::queue::coderabbit::REVIEW_TIMEOUT,
         ));

@@ -1,5 +1,5 @@
-//! Reads the CodeRabbit CLI's `--agent` output for a review of uncommitted
-//! changes, and decides whether that output is a completed review.
+//! Reads the CodeRabbit CLI's `--agent` output for a review of a Task's
+//! committed changes, and decides whether that output is a completed review.
 //!
 //! `--agent` prints one JSON object per line. The events read here are
 //! `finding` and `unverified_finding`, `complete`, `error` and

@@ -52,8 +52,9 @@ pub(crate) enum WaitOutcome {
     /// Only Unix waits can be interrupted.
     #[cfg_attr(not(unix), allow(dead_code))]
     Interrupted,
-    /// The wait's bounded slice ended with the leader still running. Nothing is
-    /// known; the caller repeats the wait until it is stopped.
+    /// The wait's bounded slice ended with the leader still running, or, on
+    /// Windows, the leader could not be opened or waited on for this slice. Nothing
+    /// is known either way; the caller repeats the wait until it is stopped.
     #[cfg_attr(not(windows), allow(dead_code))]
     TimedOut,
     /// The leader's state cannot be observed. Its tree must not be signalled.
@@ -463,7 +464,7 @@ impl Group {
     /// confirmed, which still rests on the group observation.
     pub(crate) fn note_leader_kill(&mut self, result: std::io::Result<()>) {
         if let Err(error) = result {
-            if error.raw_os_error() != Some(libc::ESRCH) {
+            if !leader_already_ended(&error) {
                 self.leader_kill_failure = Some(format!("the leader could not be signalled: {error}"));
             }
         }
@@ -531,6 +532,22 @@ impl Drop for Group {
         if !self.observed_empty {
             self.signal();
         }
+    }
+}
+
+/// Whether a failed signal to the leader only means the leader had already
+/// ended. Unix reports that as `ESRCH`. Elsewhere it is never assumed: the
+/// failure is kept as the reason of an unconfirmed end, and confirmation still
+/// rests on the group observation.
+fn leader_already_ended(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -707,7 +724,9 @@ mod windows {
     use super::{Kernel, Leader, LeaderWait, StartError, WaitOutcome};
     use std::io;
     use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::process::Child as StdChild;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::process::Command;
     use windows_sys::Win32::Foundation::{
         CloseHandle, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -719,7 +738,7 @@ mod windows {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenThread, ResumeThread, WaitForSingleObject,
+        GetCurrentProcess, OpenProcess, OpenThread, ResumeThread, WaitForSingleObject,
         CREATE_SUSPENDED, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -733,13 +752,54 @@ mod windows {
     /// leader that never exits cannot hold its thread past the owner's drop.
     const LEADER_WAIT_SLICE_MS: u32 = 100;
 
-    /// Stands in for a leader whose handle is not held. It reports failure, so the
-    /// tree is never read as observed exited through the leader alone.
-    struct LeaderUnavailable;
+    #[cfg(test)]
+    thread_local! {
+        /// Test seam: the next leader duplication fails.
+        pub(super) static DUPLICATE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Test seam: the end of a suspended leader whose duplication failed is
+        /// reported as failed.
+        pub(super) static END_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
-    impl LeaderWait for LeaderUnavailable {
+    /// Observes a leader whose duplicate could not be taken, by its process id.
+    /// The child stays owned and unreaped, so the id still names it: Windows does
+    /// not reissue a process id while a handle to its process object is open.
+    /// Each slice opens a waitable handle and closes it again.
+    ///
+    /// A failed open or wait is not reported. A reported failure would make the
+    /// supervisor reap a live suspended leader, and that reap never returns, which
+    /// would leave later kill requests with no child to end. The failure is retried
+    /// in the next slice instead, so the leader stays owned and killable.
+    struct LeaderByPid(u32);
+
+    impl LeaderWait for LeaderByPid {
         fn wait_slice(&mut self) -> WaitOutcome {
-            WaitOutcome::Failed("the leader's process handle is not held".into())
+            // Safety: OpenProcess takes no pointers; the handle is closed by `Handle`.
+            let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, self.0) };
+            if process.is_null() {
+                std::thread::sleep(Duration::from_millis(u64::from(LEADER_WAIT_SLICE_MS)));
+                return WaitOutcome::TimedOut;
+            }
+            let handle = Handle(process);
+            // Safety: `handle` is open and valid until it is dropped below.
+            match unsafe { WaitForSingleObject(handle.0, LEADER_WAIT_SLICE_MS) } {
+                WAIT_OBJECT_0 => WaitOutcome::Exited,
+                WAIT_TIMEOUT => WaitOutcome::TimedOut,
+                _ => {
+                    std::thread::sleep(Duration::from_millis(u64::from(LEADER_WAIT_SLICE_MS)));
+                    WaitOutcome::TimedOut
+                }
+            }
+        }
+    }
+
+    /// A leader that was ended and reaped before any resume. Its exit is already
+    /// observed, so the first slice reports it.
+    struct LeaderExited;
+
+    impl LeaderWait for LeaderExited {
+        fn wait_slice(&mut self) -> WaitOutcome {
+            WaitOutcome::Exited
         }
     }
 
@@ -852,20 +912,28 @@ mod windows {
         }
     }
 
-    /// The Windows tree kernel: the job, and a duplicate of the leader's process
-    /// handle so the leader can be waited on while the child is still owned.
+    /// How the leader of a job can be observed.
+    pub(super) enum LeaderState {
+        /// A duplicate of the leader's process handle, waitable while owned.
+        Duplicate(Arc<Handle>),
+        /// Ended and reaped before any resume: its exit is already observed.
+        ExitedBeforeResume,
+        /// Neither a duplicate nor an observed exit exists.
+        Unavailable,
+    }
+
+    /// The Windows tree kernel: the job, and how its leader is observed.
     pub(super) struct JobKernel {
         job: Job,
-        /// `None` when the leader's handle could not be duplicated or the child
-        /// had already exited; then the leader cannot be waited on.
-        leader: Option<Arc<Handle>>,
+        leader: LeaderState,
     }
 
     impl Kernel for JobKernel {
-        fn leader_waiter(self: Arc<Self>, _pid: u32) -> Box<dyn LeaderWait> {
+        fn leader_waiter(self: Arc<Self>, pid: u32) -> Box<dyn LeaderWait> {
             match &self.leader {
-                Some(leader) => Box::new(JobLeader(leader.clone())),
-                None => Box::new(LeaderUnavailable),
+                LeaderState::Duplicate(leader) => Box::new(JobLeader(leader.clone())),
+                LeaderState::ExitedBeforeResume => Box::new(LeaderExited),
+                LeaderState::Unavailable => Box::new(LeaderByPid(pid)),
             }
         }
 
@@ -892,12 +960,16 @@ mod windows {
 
     /// Starts `command` suspended, assigns it to a new job, and resumes it.
     ///
-    /// Nothing is waited for here: a failure after the suspended spawn returns
-    /// `StartError::Created` with the child and its job kernel, and the caller
-    /// ends the tree through `Group`. A failed assignment leaves the leader
-    /// outside the job, and a never-resumed leader has no descendants, so ending
-    /// and reaping it is complete for that case; the job's observation after the
-    /// reap then reads empty.
+    /// The leader's duplicate is taken before the assignment and the resume. If
+    /// it cannot be taken, the suspended leader is ended here, through its own
+    /// handle, and never resumed (see `end_before_resume`).
+    ///
+    /// Nothing else is waited for here: a failure after the suspended spawn
+    /// returns `StartError::Created` with the child and its job kernel, and the
+    /// caller ends the tree through `Group`. A failed assignment leaves the
+    /// leader outside the job, and a never-resumed leader has no descendants, so
+    /// ending and reaping it is complete for that case; the job's observation
+    /// after the reap then reads empty.
     #[allow(clippy::result_large_err)]
     pub(super) fn start(command: &mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError> {
         command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
@@ -908,10 +980,11 @@ mod windows {
         let child = command.as_std_mut().spawn().map_err(StartError::NotCreated)?;
         let leader = child.as_raw_handle();
         let pid = child.id();
+        let leader_copy = match duplicate(leader) {
+            Ok(copy) => copy,
+            Err(error) => return Err(end_before_resume(child, job, error)),
+        };
         let mut leader_owner = Leader::new(child);
-        // The leader's copy is taken before the assignment, so the leader can
-        // be waited on even when the assignment or the resume fails.
-        let leader_copy = duplicate(leader).ok().map(Arc::new);
         // The pipes are attached after the resume, so a failure there leaves the
         // process in its job, where the job kernel can end it.
         let outcome = job
@@ -920,7 +993,7 @@ mod windows {
             .and_then(|()| leader_owner.attach_pipes());
         let kernel: Arc<dyn Kernel> = Arc::new(JobKernel {
             job,
-            leader: leader_copy,
+            leader: LeaderState::Duplicate(Arc::new(leader_copy)),
         });
         match outcome {
             Ok(()) => Ok((leader_owner, kernel)),
@@ -932,9 +1005,52 @@ mod windows {
         }
     }
 
+    /// Ends a suspended leader whose duplicate could not be taken. It was never
+    /// assigned or resumed, so it has no descendants. The end goes through the
+    /// child's own handle, and the exit is observed before the leader is
+    /// returned.
+    ///
+    /// If this end fails, the leader is returned unended and unobserved through
+    /// its id (`LeaderState::Unavailable`). The owner keeps the child, so the
+    /// supervisor's kill requests retry the end, and the tree is confirmed only
+    /// once the leader's exit is observed and it is reaped. Native validation has
+    /// not exercised this branch.
+    fn end_before_resume(mut child: StdChild, job: Job, error: io::Error) -> StartError {
+        #[cfg(test)]
+        let ended = if END_FAULT.with(|fault| fault.replace(false)) {
+            false
+        } else {
+            child.kill().and_then(|()| child.wait()).is_ok()
+        };
+        #[cfg(not(test))]
+        let ended = child.kill().and_then(|()| child.wait()).is_ok();
+        let kernel: Arc<dyn Kernel> = Arc::new(JobKernel {
+            job,
+            leader: if ended {
+                LeaderState::ExitedBeforeResume
+            } else {
+                LeaderState::Unavailable
+            },
+        });
+        StartError::Created {
+            error: io::Error::new(
+                error.kind(),
+                format!(
+                    "the leader's process handle could not be duplicated, so the suspended process was ended before it ran: {error}"
+                ),
+            ),
+            child: Leader::new(child),
+            kernel,
+        }
+    }
+
     /// A second handle to the process behind `handle`, with the single right
     /// needed to wait on it.
     fn duplicate(handle: RawHandle) -> io::Result<Handle> {
+        #[cfg(test)]
+        if DUPLICATE_FAULT.with(|fault| fault.replace(false)) {
+            return Err(io::Error::other("injected duplication failure"));
+        }
         let mut copy: HANDLE = std::ptr::null_mut();
         // Safety: the current-process pseudo handle is always valid, and on
         // success `copy` receives a handle the returned value owns.
@@ -1021,7 +1137,7 @@ mod windows {
 /// involved, so every process tree here is deterministic.
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::{leader_exited, reap, reaped, start, Group};
+    use super::{leader_exited, reap, reaped, start, Group, StartError, TreeEnd};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -1133,6 +1249,66 @@ mod windows_tests {
             }
             panic!("the fixture never recorded {name}");
         }
+    }
+
+    /// A failed duplication of the leader's handle leaves the suspended leader
+    /// owned and already observed exited, so the leader wait resolves at once
+    /// instead of distrusting the tree. The end is then confirmed after the
+    /// reap, by the job, which never had a member.
+    #[tokio::test]
+    async fn a_failed_duplication_ends_the_suspended_leader_before_it_runs() {
+        let fixture = Fixture::new();
+        let mut command = fixture.command("sleep_with_descendant");
+        super::windows::DUPLICATE_FAULT.with(|fault| fault.set(true));
+        let Err(StartError::Created { error, child, kernel }) = start(&mut command) else {
+            panic!("a failed duplication must keep the created leader owned");
+        };
+        assert!(error.to_string().contains("could not be duplicated"), "{error}");
+
+        let observed = tokio::time::timeout(
+            Duration::from_secs(5),
+            leader_exited(kernel.clone(), child.id(), Arc::new(AtomicUsize::new(0))),
+        )
+        .await
+        .expect("the ended leader's exit is observed without waiting");
+        assert_eq!(observed, Ok(()), "an unobservable leader would distrust the tree");
+
+        let mut child = child;
+        let mut group = Group::new(kernel, child.id());
+        assert_eq!(group.terminate(&mut child).await, TreeEnd::Confirmed);
+    }
+
+    /// When the duplication and the end of a suspended leader both fail, the
+    /// leader stays owned and unreaped. Its id is observed without a reap: a live
+    /// suspended leader is never reported exited, a later kill still ends it, and
+    /// only that observed exit leads to confirmation.
+    #[tokio::test]
+    async fn a_suspended_leader_whose_end_also_fails_stays_owned_and_killable() {
+        let fixture = Fixture::new();
+        let mut command = fixture.command("sleep_with_descendant");
+        super::windows::DUPLICATE_FAULT.with(|fault| fault.set(true));
+        super::windows::END_FAULT.with(|fault| fault.set(true));
+        let Err(StartError::Created { error, child, kernel }) = start(&mut command) else {
+            panic!("a failed duplication must keep the created leader owned");
+        };
+        assert!(error.to_string().contains("could not be duplicated"), "{error}");
+        let mut child = child;
+        let pid = child.id();
+
+        let mut observed = Box::pin(leader_exited(kernel.clone(), pid, Arc::new(AtomicUsize::new(0))));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), observed.as_mut()).await.is_err(),
+            "a live suspended leader must not be reported exited"
+        );
+
+        child.start_kill().expect("the retried end of the suspended leader");
+        let exit = tokio::time::timeout(Duration::from_secs(5), observed)
+            .await
+            .expect("the killed leader's exit is observed");
+        assert_eq!(exit, Ok(()));
+
+        let mut group = Group::new(kernel, pid);
+        assert_eq!(group.terminate(&mut child).await, TreeEnd::Confirmed);
     }
 
     /// Runs the fixture the way `queue::coderabbit::run_review` does: its
