@@ -1123,10 +1123,6 @@ impl WorktreeManager {
         Ok(())
     }
 
-    /// Refuse to create a branch at `base` unless `base` holds every commit in
-    /// `held`. The check is against the base the branch is actually created at,
-    /// so the new branch holds the work its Task's dependencies hold. Nothing is
-    /// created when it refuses.
     /// Whether `commit` is in `tip`'s history. A commit the repository does not
     /// have is not in it, so it is reported as missing rather than as a Git error.
     async fn holds_commit(repo_path: &str, commit: &str, tip: &str) -> Result<bool, String> {
@@ -1136,6 +1132,10 @@ impl WorktreeManager {
         super::restack::is_ancestor(Path::new(repo_path), commit, tip).await
     }
 
+    /// Refuse to create a branch at `base` unless `base` holds every commit in
+    /// `held`. The check is against the base the branch is actually created at,
+    /// so the new branch holds the work its Task's dependencies hold. Nothing is
+    /// created when it refuses.
     async fn require_base_holds(repo_path: &str, base: &ResolvedBase, held: &[String]) -> Result<(), String> {
         for commit in held {
             match Self::holds_commit(repo_path, commit, &base.commit).await {
