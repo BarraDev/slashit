@@ -15172,7 +15172,7 @@ mod tests {
             &repo,
             task_id,
             &refs_before,
-            "does not contain that commit",
+            &format!("does not contain {merged}"),
         )
         .await;
     }
@@ -15509,7 +15509,7 @@ mod tests {
             &repo,
             task_id,
             &refs_before,
-            "does not contain that commit",
+            &format!("does not contain {merged}"),
         )
         .await;
     }
