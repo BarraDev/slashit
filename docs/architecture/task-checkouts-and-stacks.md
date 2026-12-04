@@ -113,13 +113,24 @@ record stores its parent and fork point (below).
   `MERGED` state, when the merge is observed by the background poll or by an
   explicit refresh of the Task's pull request. A merge recorded any other way,
   such as linking an existing pull request that is already merged, records no
-  commit. A start checks that the merge commit is an ancestor of the base it
-  resolves, and creates the new branch at that same resolved base commit.
-  Nothing is fetched during the start. A merged reference with no recorded
-  commit is refused, and Refresh on the dependency's Task card records the
-  commit. A refresh writes only that commit; it does not finish the Task again.
-  A base that does not contain the commit is refused, and the recovery is to
-  fetch the repository (or update the project's base branch) and start again.
+  commit. A start first requires that every merged reference records a full
+  merge commit; a merged reference with no recorded commit is refused, and
+  Refresh on the dependency's Task card records the commit. A refresh writes
+  only that commit; it does not finish the Task again. Whether the commit is
+  in the repository and in the base is then checked on the branch the start
+  adopts or creates: a new branch requires its resolved base to contain the
+  commit, and the refusal says to fetch the repository (or update the project's
+  base branch) and start again.
+
+  **Base resolution has three separate cases.** Read-only base resolution
+  (`worktree::default_base`) reads the base a new branch would start from and
+  never changes a ref. Adoption of an existing checkout resolves no base and
+  fetches nothing: it only checks that the adopted branch holds the required
+  commits. Creating a new checkout resolves its base with the project's
+  configured policy. Under the local policy it reads the local base branch. Under
+  the explicitly configured `FetchRemote` policy it fetches origin's default
+  branch first, and a fetch failure refuses the start without falling back to
+  the local base.
 
   A Task whose start adopts an existing checkout of its own branch (one created
   outside a start, or left by an unfinished one) adopts it only when that
@@ -277,8 +288,10 @@ or place a checkout or branch. `gh` is used for pull request operations:
   remote-tracking ref (`restack::fetch_remote_branch`) and verifies the landed
   commit is in it.
 
-Creating a checkout never fetches and never asks GitHub. A repository with no
-remote runs, commits and reviews Tasks normally. GitHub's native stack
+Adopting an existing checkout never fetches and never asks GitHub. Creating a
+new checkout fetches origin only under the explicitly configured `FetchRemote`
+policy, and only when the base is actually needed. A repository with no remote
+runs, commits and reviews Tasks normally. GitHub's native stack
 features are not used. If they are used later, they sit behind a capability
 check and add to this behavior; they are never the record of what is stacked on
 what, and no `gh` extension is required.

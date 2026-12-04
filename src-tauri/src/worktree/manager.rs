@@ -1058,33 +1058,7 @@ impl WorktreeManager {
         self.create_at_base(repo_path, branch, base).await
     }
 
-    /// [`Self::create_or_adopt`] for a new branch that must start at `base`,
-    /// a base the caller has already resolved and checked to hold the work
-    /// the new Task depends on. The branch is created at exactly that commit,
-    /// not at whatever the default base resolves to now, so the check and
-    /// the branch cannot disagree about the base.
-    ///
-    /// An existing checkout of the branch is adopted only if its branch
-    /// contains every commit in `held`, the commits the Task's dependencies'
-    /// work is known to be in. Git confirming that the checkout belongs to the
-    /// branch says nothing about the work it holds.
-    pub async fn create_or_adopt_from(
-        &self,
-        repo_path: &str,
-        branch: &str,
-        base: ResolvedBase,
-        held: &[String],
-    ) -> Result<(WorktreeInfo, Option<ResolvedBase>), String> {
-        let branch = checked_task_branch(branch)?;
-        if let Some(info) = self.adoptable_task_checkout(repo_path, branch).await? {
-            Self::require_branch_holds(repo_path, branch, held).await?;
-            return Ok((info, None));
-        }
-        Self::require_base_holds(repo_path, &base, held).await?;
-        self.create_at_base(repo_path, branch, base).await
-    }
-
-    /// [`Self::create_or_adopt_from`] for a Task with dependencies whose
+    /// [`Self::create_or_adopt`] for a Task with dependencies whose
     /// start has no resolved base of its own: the base is resolved only when a
     /// new branch has to be created, so adopting an existing checkout does not
     /// depend on it.
@@ -1128,7 +1102,7 @@ impl WorktreeManager {
         }
         let tip = String::from_utf8_lossy(&tip.stdout).trim().to_string();
         for commit in held {
-            match super::restack::is_ancestor(Path::new(repo_path), commit, &tip).await {
+            match Self::holds_commit(repo_path, commit, &tip).await {
                 Ok(true) => {}
                 Ok(false) => {
                     return Err(format!(
@@ -1153,9 +1127,18 @@ impl WorktreeManager {
     /// `held`. The check is against the base the branch is actually created at,
     /// so the new branch holds the work its Task's dependencies hold. Nothing is
     /// created when it refuses.
+    /// Whether `commit` is in `tip`'s history. A commit the repository does not
+    /// have is not in it, so it is reported as missing rather than as a Git error.
+    async fn holds_commit(repo_path: &str, commit: &str, tip: &str) -> Result<bool, String> {
+        if !super::restack::has_commit(Path::new(repo_path), commit).await? {
+            return Ok(false);
+        }
+        super::restack::is_ancestor(Path::new(repo_path), commit, tip).await
+    }
+
     async fn require_base_holds(repo_path: &str, base: &ResolvedBase, held: &[String]) -> Result<(), String> {
         for commit in held {
-            match super::restack::is_ancestor(Path::new(repo_path), commit, &base.commit).await {
+            match Self::holds_commit(repo_path, commit, &base.commit).await {
                 Ok(true) => {}
                 Ok(false) => {
                     return Err(format!(
@@ -7454,7 +7437,7 @@ branch refs/heads/some-other-branch
 
         let mgr = test_manager();
         let (info, base) = mgr
-            .create_or_adopt_from(repo_path, "task-0a1b2c3d", validated.clone(), &[])
+            .create_or_adopt_holding(repo_path, "task-0a1b2c3d", None, BaseSync::Local, &[])
             .await
             .expect("create");
 
@@ -7483,7 +7466,7 @@ branch refs/heads/some-other-branch
         assert_ne!(validated.commit, branch_before);
 
         let held = [validated.commit.clone()];
-        let refused = match mgr.create_or_adopt_from(repo_path, "task-0a1b2c3d", validated, &held).await {
+        let refused = match mgr.create_or_adopt_holding(repo_path, "task-0a1b2c3d", None, BaseSync::Local, &held).await {
             Err(refused) => refused,
             Ok(_) => panic!("a checkout that lacks the validated base was adopted"),
         };
@@ -7513,7 +7496,7 @@ branch refs/heads/some-other-branch
         assert_ne!(moved.commit, held_commit);
 
         let (adopted, base) = mgr
-            .create_or_adopt_from(repo_path, "task-0a1b2c3d", moved, std::slice::from_ref(&held_commit))
+            .create_or_adopt_holding(repo_path, "task-0a1b2c3d", None, BaseSync::Local, std::slice::from_ref(&held_commit))
             .await
             .expect("adopted");
 

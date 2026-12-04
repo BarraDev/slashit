@@ -65,7 +65,10 @@
 //! branch `D`, named by `refs/remotes/origin/HEAD` or JJ's `trunk()` exactly
 //! as in steps 1 and 2 (it may not have been fetched yet), is fetched
 //! explicitly into `refs/remotes/origin/<D>` and only that ref, and the task
-//! starts at exactly the commit that fetch brought. There is no step 3 or
+//! starts at the origin commit the ref names once that fetch has finished. That
+//! is a commit origin had, checked as it is read; it is not necessarily the one
+//! this fetch transferred, because another start of the same project may fetch
+//! the ref again meanwhile. There is no step 3 or
 //! fallback: no origin, no default branch it names, or a fetch that fails or
 //! times out refuses the task, saying so, and no other base is used. The
 //! guard for locally integrated work applies as in step 1. The fetch moves
@@ -164,7 +167,8 @@ pub async fn resolve_default_base(
 /// `project_base` starts from under its policy `sync`. For
 /// [`BaseSync::Local`] this is [`resolve_default_base`] and nothing is
 /// fetched; for [`BaseSync::FetchRemote`] origin's default branch is fetched
-/// first and the base is the commit that fetch brought, or the task is
+/// first and the base is the origin commit the ref names after that fetch, an
+/// eligible observed remote commit (not necessarily the one it transferred), or the task is
 /// refused (see the module documentation). Call it only when a new branch
 /// is about to be created at the answer.
 pub async fn resolve_new_task_base(
@@ -1191,7 +1195,7 @@ mod tests {
     }
 
     /// The latest remote base fetches origin's default branch and starts at
-    /// exactly the commit that fetch brought, not at the stale
+    /// the origin commit the fetch leaves in that ref, not at the stale
     /// remote-tracking ref, the local branch or the primary checkout. Only
     /// that one remote-tracking ref moves.
     #[tokio::test]
