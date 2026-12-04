@@ -32,16 +32,17 @@
 //!
 //! Residual limits. A settlement of an unsettled record reads the remote before
 //! its compare-and-set write, which is local. A remote move in between is not
-//! seen; the settled record then reports `Published` as of its `updated_at`.
-//! The remote read that justified it is not stored, and the next request reads
-//! the remote again. The pull request is read again after the record is written
-//! and before the push, but GitHub can still merge or close it in the moments
-//! between that read and the push, and the push then reaches the branch. A repeated request for a commit already recorded as published
-//! from the same branch to the same pull request is answered from the record,
-//! without reading the remote again. A record of another branch or pull request
-//! never answers it: a pending one is settled for its own operation first, and
-//! the request is then refused for the person to confirm again. A run that
-//! starts after the live-run check and before the reservation is not refused.
+//! seen. `updated_at` is the local settlement time, not the time of the remote
+//! read, and that read is not stored; the next request reads the remote again.
+//! The pull request is read again after the record is written and before the
+//! push, but GitHub can still merge or close it in the moments between that
+//! read and the push, and the push then reaches the branch. A repeated request
+//! for a commit already recorded as published from the same branch to the same
+//! pull request is answered from the record, without reading the remote again.
+//! A record of another branch or pull request never answers it: a pending one
+//! is settled for its own operation first, and the request is then refused for
+//! the person to confirm again. A run that starts after the live-run check and
+//! before the reservation is not refused.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -490,10 +491,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         Some(recorded) if settles_matching => PrPublication {
             state: PublicationState::Published {},
             updated_at: now,
-            settled_from_unknown: match &recorded.state {
-                PublicationState::Unknown { reason } => Some(reason.clone()),
-                _ => recorded.settled_from_unknown.clone(),
-            },
+            settled_from_unknown: settled_from_unknown_of(recorded),
             ..recorded.clone()
         },
         _ => PrPublication {
@@ -547,6 +545,16 @@ async fn commit_on_remote(working_dir: &str, commit: &str, head: &Option<String>
         None => Some(false),
         Some(h) if h == commit => Some(true),
         Some(h) => restack::is_ancestor(dir, commit, h).await.ok(),
+    }
+}
+
+/// The reason of the Unknown outcome that `record` carries, or the one an
+/// earlier settlement already kept. Every settlement that replaces the state
+/// uses it, so the reason survives the change of state.
+fn settled_from_unknown_of(record: &PrPublication) -> Option<String> {
+    match &record.state {
+        PublicationState::Unknown { reason } => Some(reason.clone()),
+        _ => record.settled_from_unknown.clone(),
     }
 }
 
@@ -623,7 +631,12 @@ async fn publish(
                         .to_string(),
                 );
             };
-            let updated = PrPublication { state: state_now, updated_at: chrono::Utc::now(), ..record.clone() };
+            let updated = PrPublication {
+                state: state_now,
+                updated_at: chrono::Utc::now(),
+                settled_from_unknown: settled_from_unknown_of(&record),
+                ..record.clone()
+            };
             // The remote was just read: when it holds the record's commit, it
             // also settles the review fixes it carries, but only for a record
             // of this branch and pull request: another branch's remote says
@@ -1343,6 +1356,34 @@ mod orchestration {
         assert_eq!(settled.request_id, recorded.request_id);
         assert_eq!(settled.remote_before, recorded.remote_before);
         assert_eq!(settled.requested_at, recorded.requested_at);
+    }
+
+    /// The explicit Publish settles an unsettled record of the same commit through
+    /// its reconcile path, which replaces the record's state. The Unknown reason
+    /// it replaces must survive, as it does on the approved path.
+    #[tokio::test]
+    async fn an_explicit_reconcile_keeps_the_unknown_reason_it_settles() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = PrPublication {
+            state: PublicationState::Unknown { reason: "the push outcome was not read back".into() },
+            ..pending_record(&c1, &fx.base)
+        };
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+        test_seam::fix_observation(true, BRANCH, true);
+
+        let settled = publish(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the explicit publish settles the matching unknown record");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(
+            settled.settled_from_unknown.as_deref(),
+            Some("the push outcome was not read back"),
+            "the Unknown reason survives the explicit reconcile"
+        );
+        assert_eq!(settled.request_id, recorded.request_id);
+        assert_eq!(fx.record().await.expect("a record exists"), settled);
     }
 
     #[tokio::test]
