@@ -216,24 +216,29 @@ async fn supervise(
     // otherwise never exit. Output written before a stop stays readable: the
     // run is only ended, not dropped, so the pipes are read to their end.
     let ended = {
-        let drain =
-            async { tokio::join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr)) };
+        let mut drain = pin!(async {
+            tokio::join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))
+        });
         // Once the leader has exited, whatever it left running is ended too.
         // That also closes the pipes a descendant would otherwise hold open.
         // The exit is awaited without reaping, so the tree is still owned.
-        let end_group = async {
+        let mut leader_exit = pin!(async {
             group.wait_for_leader_exit().await;
             group.signal();
-        };
-        let mut run = pin!(async { tokio::join!(drain, end_group) });
+        });
         let finished = tokio::select! {
             biased;
-            finished = &mut run => Ok(finished),
+            finished = async { tokio::join!(&mut drain, &mut leader_exit) } => Ok(finished),
             reason = stop => Err(reason),
         };
         if finished.is_err() {
+            // The tree is ended while the leader is still unreaped, and its
+            // exit is awaited before the reap. A wait on a reaped pid could
+            // name a later child that reuses the number.
+            group.signal();
+            let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut leader_exit).await;
+            let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut drain).await;
             group.stop(&mut child).await;
-            let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut run).await;
         }
         finished
     };
