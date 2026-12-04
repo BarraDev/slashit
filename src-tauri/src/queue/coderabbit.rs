@@ -11,7 +11,7 @@
 //!
 //! Written against CodeRabbit CLI 0.9.7.
 
-use crate::process_tree::TreeOwner;
+use crate::process_tree::{StopOutcome, TreeOwner};
 use serde::Deserialize;
 use std::future::Future;
 use std::pin::pin;
@@ -136,8 +136,17 @@ enum Stop {
     TimedOut,
 }
 
-/// How long output is still read after a stop ends the tree. Ending the tree
-/// closes its pipes, so this only bounds a descendant that escaped the tree.
+/// The reads of a run's stdout and stderr, each as its own result.
+type OutputReads = (std::io::Result<usize>, std::io::Result<usize>);
+
+/// How a run ended before its output was read: `Ok` with the reads when the
+/// leader exited (`None` when a pipe stayed open past the bound), or `Err`
+/// with why it was stopped and whether its tree was confirmed ended.
+type StopEnd = Result<Option<OutputReads>, (Stop, StopOutcome)>;
+
+/// How long output is still read once the leader has exited or been stopped.
+/// Ending the tree closes its pipes, so this only bounds a descendant that
+/// escaped the tree and still holds one open.
 const OUTPUT_AFTER_STOP: Duration = Duration::from_secs(5);
 
 /// Run the CodeRabbit CLI found on `PATH` and read its result.
@@ -163,8 +172,17 @@ pub(crate) async fn run_review(
         return CodeRabbitReview::failed("unit tests run only a fixture CodeRabbit CLI");
     }
     let stop = async {
+        let cancel = async {
+            // A dropped sender cannot cancel the run, so only the timeout can
+            // end it from then on. Returning at once would read as a cancel.
+            if cancelled.changed().await.is_ok() {
+                Stop::Cancelled
+            } else {
+                std::future::pending().await
+            }
+        };
         tokio::select! {
-            _ = cancelled.changed() => Stop::Cancelled,
+            reason = cancel => reason,
             _ = tokio::time::sleep(timeout) => Stop::TimedOut,
         }
     };
@@ -215,36 +233,60 @@ async fn supervise(
     // The pipes are drained while waiting: a CLI that fills one would
     // otherwise never exit. Output written before a stop stays readable: the
     // run is only ended, not dropped, so the pipes are read to their end.
-    let ended = {
+    // Each future is polled only until it completes, because a finished async
+    // block panics when it is polled again.
+    let ended: StopEnd = {
         let mut drain = pin!(async {
             tokio::join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))
         });
         // Once the leader has exited, whatever it left running is ended too.
         // That also closes the pipes a descendant would otherwise hold open.
         // The exit is awaited without reaping, so the tree is still owned.
-        let mut leader_exit = pin!(async {
-            group.wait_for_leader_exit().await;
-            group.signal();
-        });
-        let finished = tokio::select! {
-            biased;
-            finished = async { tokio::join!(&mut drain, &mut leader_exit) } => Ok(finished),
-            reason = stop => Err(reason),
+        let mut exit = pin!(group.wait_for_leader_exit());
+        let mut stop = pin!(stop);
+        let mut read = None;
+        let mut exited = false;
+        let stopped = loop {
+            if exited {
+                break None;
+            }
+            tokio::select! {
+                biased;
+                result = &mut drain, if read.is_none() => read = Some(result),
+                () = &mut exit => {
+                    exited = true;
+                    group.signal();
+                }
+                reason = &mut stop => break Some(reason),
+            }
         };
-        if finished.is_err() {
-            // The tree is ended while the leader is still unreaped, and its
-            // exit is awaited before the reap. A wait on a reaped pid could
-            // name a later child that reuses the number.
-            group.signal();
-            let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut leader_exit).await;
-            let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut drain).await;
-            group.stop(&mut child).await;
+        match stopped {
+            None => Ok(match read {
+                Some(result) => Some(result),
+                // A pipe still open after the leader exited is held by a
+                // descendant that escaped the tree. Waiting for it would last
+                // until the run's timeout, so the output is cut after a bound.
+                None => tokio::time::timeout(OUTPUT_AFTER_STOP, &mut drain)
+                    .await
+                    .ok(),
+            }),
+            Some(reason) => {
+                // The tree is ended while the leader is still unreaped, and its
+                // exit is awaited before the reap. A wait on a reaped pid could
+                // name a later child that reuses the number.
+                group.signal();
+                let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut exit).await;
+                if read.is_none() {
+                    let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut drain).await;
+                }
+                let outcome = group.stop(&mut child).await;
+                Err((reason, outcome))
+            }
         }
-        finished
     };
 
     match ended {
-        Ok(((out_read, err_read), ())) => {
+        Ok(read) => {
             let status = child.wait().await;
             group.reaped();
             let stdout = String::from_utf8_lossy(&stdout);
@@ -255,15 +297,35 @@ async fn supervise(
                     "the CodeRabbit CLI's exit status could not be read: {e}"
                 )),
             };
-            if let Err(e) = out_read.and(err_read) {
-                review.failure.get_or_insert_with(|| {
-                    format!("the CodeRabbit CLI's output could not be read: {e}")
-                });
+            match read {
+                Some((out_read, err_read)) => {
+                    if let Err(e) = out_read.and(err_read) {
+                        review.failure.get_or_insert_with(|| {
+                            format!("the CodeRabbit CLI's output could not be read: {e}")
+                        });
+                    }
+                }
+                None => {
+                    review.failure.get_or_insert_with(|| {
+                        format!(
+                            "the CodeRabbit CLI exited, but a process it started kept its \
+                             output open for {} seconds, so its output was not read to the end",
+                            OUTPUT_AFTER_STOP.as_secs()
+                        )
+                    });
+                }
             }
             review
         }
-        Err(Stop::Cancelled) => CodeRabbitReview::default(),
-        Err(Stop::TimedOut) => {
+        // An unconfirmed stop is never a completed stop: the tree may still run,
+        // so the run reports a failure whatever ended it. Nothing starts a
+        // replacement for it here.
+        Err((_, StopOutcome::Uncertain)) => CodeRabbitReview::failed(
+            "the CodeRabbit CLI's processes could not be confirmed stopped, so the review \
+             is not complete",
+        ),
+        Err((Stop::Cancelled, _)) => CodeRabbitReview::default(),
+        Err((Stop::TimedOut, _)) => {
             // Whatever it reported before stalling is still worth keeping.
             let stdout = String::from_utf8_lossy(&stdout);
             let stderr = String::from_utf8_lossy(&stderr);
@@ -878,6 +940,102 @@ mod tests {
 
         assert_eq!(review, CodeRabbitReview::default());
         assert!(!is_running(fixture.recorded("descendant").await));
+    }
+
+    /// Shell that starts a `sleep` in its own session, which leaves the run's
+    /// process group, so only the run's own cleanup can reach it. It keeps the
+    /// output pipe open and is recorded as `descendant`.
+    const WITH_ESCAPED_DESCENDANT: &str =
+        "setsid sleep 300 &\necho $! > \"$here/descendant\"\nexec sleep 300";
+
+    /// Ends a process a test left running, when the test ends.
+    struct Kill(u32);
+
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &self.0.to_string()])
+                .status();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_run_whose_escaped_descendant_holds_the_output_returns_in_bounded_time() {
+        let fixture = Fixture::install(WITH_ESCAPED_DESCENDANT).await;
+        let review = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_stopped_by(&fixture, async {
+                fixture.recorded("descendant").await;
+                Stop::TimedOut
+            }),
+        )
+        .await;
+        let _escaped = Kill(fixture.recorded("descendant").await);
+
+        let review = review.expect("the stopped run did not return within its bound");
+        assert!(failure(&review).contains("did not finish within 2 seconds"));
+        assert!(!is_running(fixture.pid().await));
+    }
+
+    /// The CLI completes its review and exits, but an escaped descendant keeps
+    /// the output pipe open. The run must not wait for the timeout to end.
+    #[tokio::test]
+    async fn a_completed_review_whose_escaped_descendant_holds_the_output_fails_within_a_bound() {
+        let fixture = Fixture::install(&format!(
+            "setsid sleep 300 &\necho $! > \"$here/descendant\"\n\
+             cat <<'EVENT'\n{DONE_NONE}\nEVENT\nexit 0"
+        ))
+        .await;
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let review = tokio::time::timeout(
+            Duration::from_secs(60),
+            fixture.run_with(&mut cancelled, Duration::from_secs(600)),
+        )
+        .await;
+        let _escaped = Kill(fixture.recorded("descendant").await);
+
+        let review = review.expect("an escaped descendant held the run open past its bound");
+        assert!(failure(&review).contains("kept its output open"));
+        assert!(review.findings.is_empty());
+    }
+
+    /// A stop that arrives once the leader has exited, while an escaped
+    /// descendant still holds the output pipe, ends the run. The exit is
+    /// observed through `/proc` before the stop fires.
+    #[tokio::test]
+    async fn a_stop_after_the_leader_exits_with_its_output_held_ends_the_run() {
+        let fixture =
+            Fixture::install("setsid sleep 300 &\necho $! > \"$here/descendant\"\nexit 0").await;
+        let review = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_stopped_by(&fixture, async {
+                let leader = fixture.recorded("pid").await;
+                while is_running(leader) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Stop::TimedOut
+            }),
+        )
+        .await;
+        let _escaped = Kill(fixture.recorded("descendant").await);
+
+        let review = review.expect("the stopped run did not return within its bound");
+        assert!(review.failure.is_some());
+    }
+
+    /// Dropping the cancel sender cannot cancel the run: the review is read as
+    /// it would be without it.
+    #[tokio::test]
+    async fn a_dropped_cancel_sender_does_not_end_the_review() {
+        let fixture = Fixture::printing(&[FINDING, DONE_ONE], "", 0).await;
+        let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        drop(cancel);
+        let review = fixture
+            .run_with(&mut cancelled, Duration::from_secs(30))
+            .await;
+
+        assert_eq!(review.failure, None);
+        assert_eq!(review.findings.len(), 1);
     }
 
     #[tokio::test]
