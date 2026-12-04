@@ -9724,26 +9724,7 @@ pub async fn refresh_pr_status(
     let keys: Vec<crate::pr_status::PrKey> = {
         let tasks = state.task.tasks.read().await;
         let task = tasks.get(&task_uuid).ok_or("Task not found")?;
-        task.external_refs
-            .iter()
-            .filter_map(|r| match r {
-                ExternalRef::GithubPr {
-                    repo,
-                    number,
-                    state,
-                    merge_commit,
-                    ..
-                } => {
-                    let key = crate::pr_status::PrKey::new(repo.clone(), *number);
-                    // A recorded closure is asked about only for an eligible
-                    // post-PR correction, so a reopening is seen by hand too.
-                    let closed_correction = state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"))
-                        && crate::domain::publication::reopen_watch_eligible(task, &key);
-                    (asked_on_refresh(state.as_deref(), merge_commit.as_deref()) || closed_correction).then_some(key)
-                }
-                _ => None,
-            })
-            .collect()
+        refresh_keys(task)
     };
     // Asked a few at a time, like the poll; applied in order afterwards, each
     // on its own answer, so a timeout on one never drops another's.
@@ -9767,6 +9748,36 @@ pub async fn refresh_pr_status(
         return Err(errors.join("\n"));
     }
     Ok(state.pr_statuses.entries_for(keys.iter()))
+}
+
+/// The pull requests an explicit refresh asks GitHub about for `task`: each
+/// GitHub reference the refresh is due for, and the task's own `pr_url` when no
+/// reference names that pull request, so a Task linked by `pr_url` alone is
+/// asked too. A reference that names it decides by its own state, so a recorded
+/// closure is not asked again here.
+fn refresh_keys(task: &Task) -> Vec<crate::pr_status::PrKey> {
+    let mut keys: Vec<crate::pr_status::PrKey> = Vec::new();
+    let mut referenced: Vec<crate::pr_status::PrKey> = Vec::new();
+    for r in &task.external_refs {
+        let ExternalRef::GithubPr { repo, number, state, merge_commit, .. } = r else {
+            continue;
+        };
+        let key = crate::pr_status::PrKey::new(repo.clone(), *number);
+        referenced.push(key.clone());
+        // A recorded closure is asked about only for an eligible post-PR
+        // correction, so a reopening is seen by hand too.
+        let closed_correction = state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"))
+            && crate::domain::publication::reopen_watch_eligible(task, &key);
+        if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) || closed_correction {
+            keys.push(key);
+        }
+    }
+    if let Some(Ok(own)) = crate::commands::human_review::published_key(task) {
+        if !referenced.contains(&own) {
+            keys.push(own);
+        }
+    }
+    keys
 }
 
 /// Whether an explicit refresh asks GitHub about a pull request reference in
@@ -11464,6 +11475,27 @@ mod tests {
         assert!(body.contains("Fixes #10"));
         assert!(body.contains("Fixes #20"));
         assert!(body.contains("Fixes #30"));
+    }
+
+    #[test]
+    fn an_explicit_refresh_asks_about_a_task_linked_only_by_its_pr_url() {
+        let mut task = create_test_task("Linked by URL");
+        task.pr_url = Some("https://github.com/Org/Repo/pull/50".to_string());
+        assert_eq!(
+            refresh_keys(&task),
+            vec![crate::pr_status::PrKey::new("org/repo", 50)],
+            "the recorded URL is asked, under its canonical key"
+        );
+
+        // A reference that names the same pull request decides by its own state.
+        task.external_refs = vec![ExternalRef::GithubPr {
+            url: "https://github.com/org/repo/pull/50".to_string(),
+            number: 50,
+            repo: "org/repo".to_string(),
+            state: Some("CLOSED".to_string()),
+            merge_commit: None,
+        }];
+        assert!(refresh_keys(&task).is_empty(), "a recorded closure is not asked again");
     }
 
     #[test]
