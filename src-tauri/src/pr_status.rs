@@ -77,18 +77,25 @@ impl PrKey {
     /// The pull request a GitHub pull request URL names, in any spelling of
     /// its case or with a trailing slash. `None` when it is not one.
     pub fn from_pr_url(pr_url: &str) -> Option<Self> {
-        let parts: Vec<&str> = pr_url.trim().trim_end_matches('/').split('/').collect();
-        let pull_idx = parts.iter().position(|&p| p == "pull")?;
-        let gh_idx = parts.iter().position(|&p| p == "github.com")?;
-        if gh_idx + 2 >= pull_idx {
+        let rest = pr_url.trim().trim_end_matches('/');
+        let rest = rest.strip_prefix("https://").or_else(|| rest.strip_prefix("http://")).unwrap_or(rest);
+        // The host is the first segment, so a github.com elsewhere in the path is not a host.
+        let (host, path) = rest.split_once('/')?;
+        if !host.eq_ignore_ascii_case("github.com") {
             return None;
         }
-        let number_text = parts.get(pull_idx + 1)?;
+        let parts: Vec<&str> = path.split('/').collect();
+        let [owner, name, "pull", number_text, ..] = parts.as_slice() else {
+            return None;
+        };
+        if owner.is_empty() || name.is_empty() {
+            return None;
+        }
         if number_text.is_empty() || !number_text.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
         let number: u32 = number_text.parse().ok()?;
-        Some(Self::new(format!("{}/{}", parts[gh_idx + 1], parts[gh_idx + 2]), number))
+        Some(Self::new(format!("{owner}/{name}"), number))
     }
 
     /// Whether a reference naming `repo` (in any case) and `number` is this
@@ -1497,6 +1504,22 @@ mod tests {
         assert!(!same_pr_url("https://github.com/owner/repo/pull/7", "https://github.com/owner/repo/pull/8"));
         assert!(!same_pr_url("https://github.com/owner/repo/pull/7", "https://github.com/owner/other/pull/7"));
         assert!(!same_pr_url("https://example.com/not-github", "https://example.com/not-github"));
+    }
+
+    #[test]
+    fn from_pr_url_accepts_only_a_github_host_with_the_pull_request_at_its_position() {
+        let key = Some(PrKey::new("owner/repo", 7));
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/7"), key);
+        assert_eq!(PrKey::from_pr_url("http://GitHub.com/Owner/Repo/pull/7/"), key);
+        assert_eq!(PrKey::from_pr_url("github.com/owner/repo/pull/7"), key);
+        // A repository named pull is the repository, and the keyword is the third segment.
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/pull/pull/7"), Some(PrKey::new("owner/pull", 7)));
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/"), None);
+        // Negative controls: another host with github.com in its path, and an empty owner or repository.
+        assert_eq!(PrKey::from_pr_url("https://example.com/github.com/owner/repo/pull/7"), None);
+        assert_eq!(PrKey::from_pr_url("https://github.com.evil.example/owner/repo/pull/7"), None);
+        assert_eq!(PrKey::from_pr_url("https://github.com//repo/pull/7"), None);
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/issues/7"), None);
     }
 
     #[test]
