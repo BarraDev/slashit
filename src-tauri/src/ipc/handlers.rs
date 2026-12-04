@@ -3105,6 +3105,7 @@ mod get_task {
             state: PublicationState::Published {},
             requested_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            settled_from_unknown: None,
         });
         let id = task.id;
         ctx.tasks.write().await.insert(id, task.clone());
