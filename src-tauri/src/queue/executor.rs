@@ -161,10 +161,6 @@ impl StartFailure {
     fn refused(message: String) -> Self {
         Self { message, refused_before_spawn: true, reaped: None }
     }
-
-    fn failed(message: String) -> Self {
-        Self { message, refused_before_spawn: false, reaped: None }
-    }
 }
 
 /// Starts an OpenCode Worker for a Task. Each input OpenCode cannot honor is
@@ -286,6 +282,18 @@ fn opencode_start_failure(failure: StartFailure) -> LaunchError {
         LaunchError::before_spawn(failure.message)
     } else {
         LaunchError::after_spawn(failure.message)
+    }
+}
+
+/// A Claude start failure keeps what [`LaunchError::spawned`] says. A failure
+/// after the spawn carries the report of its process's end, so the interrupted
+/// start waits for it rather than treating the failure as nothing spawned.
+fn claude_start_failure(error: LaunchError) -> StartFailure {
+    let (message, spawned, reaped) = error.into_parts();
+    StartFailure {
+        message,
+        refused_before_spawn: !spawned,
+        reaped,
     }
 }
 
@@ -6820,7 +6828,7 @@ impl TaskExecutor {
                         json_schema: None,
                     }, lease)
                     .await
-                    .map_err(|e| StartFailure::failed(e.to_string()))
+                    .map_err(claude_start_failure)
                 };
                 #[cfg(test)]
                 await_provider_start_hold(task_id, hold_cancel).await;
@@ -31935,6 +31943,39 @@ mod interrupted_start_tests {
         let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
         assert!(result.is_ok(), "a reaped process is ended: {result:?}");
         assert!(reaped.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_claude_failure_after_its_spawn_is_not_ended_until_reaped() {
+        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
+        // Keeps the sender alive, so the report never arrives.
+        let _keep = report;
+        let failure = Err(claude_start_failure(LaunchError::after_spawn_reaped("spawned", unreaped)));
+        let mut start = std::pin::pin!(ready(failure));
+        let (mut runner, mut reaped) = (None, None);
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
+        assert!(result.is_err(), "a Claude process that is not reaped must not be reported ended");
+        assert!(reaped.is_some(), "the report is kept for the next attempt");
+    }
+
+    #[tokio::test]
+    async fn a_claude_failure_after_its_spawn_is_ended_once_reaped() {
+        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
+        report.send(()).expect("the receiver is alive");
+        let failure = Err(claude_start_failure(LaunchError::after_spawn_reaped("spawned", unreaped)));
+        let mut start = std::pin::pin!(ready(failure));
+        let (mut runner, mut reaped) = (None, None);
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
+        assert!(result.is_ok(), "a reaped Claude process is ended: {result:?}");
+    }
+
+    #[test]
+    fn a_claude_failure_keeps_whether_its_process_existed() {
+        let before = claude_start_failure(LaunchError::before_spawn("refused"));
+        assert!(before.refused_before_spawn && before.reaped.is_none());
+        let (_keep, unreaped) = tokio::sync::oneshot::channel::<()>();
+        let after = claude_start_failure(LaunchError::after_spawn_reaped("spawned", unreaped));
+        assert!(!after.refused_before_spawn && after.reaped.is_some());
     }
 
     #[tokio::test]

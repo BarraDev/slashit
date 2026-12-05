@@ -310,6 +310,15 @@ fn end_unsupervised(mut child: Child, pid: Option<u32>, held: Box<dyn Send>, ker
     });
 }
 
+/// Ends a provider child that failed after its spawn, with the same group kill and
+/// reap as [`end_unsupervised`]. The receiver resolves once the leader has been
+/// reaped after its group was signalled, and never when that signal failed.
+pub(crate) fn end_spawned(child: Child, pid: Option<u32>) -> tokio::sync::oneshot::Receiver<()> {
+    let (held, reaped) = reap_signal(Box::new(()));
+    end_unsupervised(child, pid, held, &SystemKernel);
+    reaped
+}
+
 /// The supervisor's view of the child's process group. A group is signalled
 /// only while its id is known to belong to this process: before the leader
 /// has been reaped, and only if no earlier wait failed to observe the leader.
@@ -723,5 +732,60 @@ mod tests {
         group.signal();
         group.distrust("waitid: EINVAL".to_string());
         assert_eq!(group.end, GroupEnd::Unconfirmed("killpg: EPERM".to_string()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod end_spawned_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Processes of group `pgid` that have not exited, read from `/proc`. A zombie
+    /// has exited, so it does not count.
+    fn live_members(pgid: u32) -> usize {
+        std::fs::read_dir("/proc")
+            .expect("/proc is readable")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                    return false;
+                };
+                let Some((_, rest)) = stat.rsplit_once(')') else {
+                    return false;
+                };
+                let mut fields = rest.split_whitespace();
+                let state = fields.next();
+                let _ppid = fields.next();
+                let group = fields.next();
+                state != Some("Z") && group == Some(pgid.to_string().as_str())
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn ending_a_spawned_child_ends_every_process_in_its_group() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 60 & sleep 60"])
+            .process_group(0)
+            .spawn()
+            .expect("sh starts");
+        let pid = child.id().expect("the child has a pid");
+        let started = Instant::now();
+        while live_members(pid) < 2 && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(live_members(pid) >= 2, "the background sleep joined the group");
+
+        let reaped = end_spawned(child, Some(pid));
+        tokio::time::timeout(Duration::from_secs(10), reaped)
+            .await
+            .expect("the reap is reported in time")
+            .expect("the report is sent");
+
+        let started = Instant::now();
+        while live_members(pid) > 0 && started.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(live_members(pid), 0, "no process of the group survives its end");
     }
 }
