@@ -954,16 +954,6 @@ fn current_run_reviewer(task: &Task) -> Option<String> {
     }
 }
 
-/// Whether `task` sits where a delivered pull request lives, so that the
-/// poll may finish it when the pull request merges and record a failure when
-/// it closes.
-///
-/// A pull request can be linked to a task in any column: `link_pr` and
-/// external references attach one without moving the task, and a task whose
-/// pull request is open can be dragged back to In Progress, the Queue or the
-/// Backlog to be worked on again. The poll keeps asking about those too, so
-/// their cards stay current, but only these columns hand the answer to the
-/// task's lifecycle.
 /// The status checks one polling loop owns. Dropping it, on any exit of the
 /// loop, stops the checks and ends the watcher that stops them early, so no
 /// check outlives the loop that started it.
@@ -999,6 +989,16 @@ impl Drop for PollingChecks {
     }
 }
 
+/// Whether `task` sits where a delivered pull request lives, so that the
+/// poll may finish it when the pull request merges and record a failure when
+/// it closes.
+///
+/// A pull request can be linked to a task in any column: `link_pr` and
+/// external references attach one without moving the task, and a task whose
+/// pull request is open can be dragged back to In Progress, the Queue or the
+/// Backlog to be worked on again. The poll keeps asking about those too, so
+/// their cards stay current, but only these columns hand the answer to the
+/// task's lifecycle.
 fn in_pr_lifecycle(task: &Task) -> bool {
     matches!(
         task.status,
