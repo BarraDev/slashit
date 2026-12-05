@@ -1272,7 +1272,9 @@ fn release_retained_tree(
     attempt: &Arc<Attempt>,
 ) {
     let mut held = trees.lock().unwrap_or_else(|p| p.into_inner());
-    retained_trees::remove_from(&mut held, task_id, attempt);
+    if !retained_trees::remove_from(&mut held, task_id, attempt) {
+        return;
+    }
     events.agent_event(AgentEvent::RunState {
         task_id: task_id.to_string(),
         status: AgentStatus::Stopped,
@@ -1284,6 +1286,36 @@ fn release_retained_tree(
 #[cfg(test)]
 fn retain_unconfirmed_tree(trees: &RetainedTrees, task_id: Uuid, tree: UnconfirmedTree) {
     retained_trees::retain(trees, task_id, tree);
+}
+
+/// The longest a Stop waits for a check that holds an attempt. A check is bounded
+/// by its own waits, so this only bounds the lifecycle lease held meanwhile.
+const SETTLE_LOCK_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Test seam: a Stop for a task registered here pauses after it has listed the
+/// task's attempts and before it locks any of them.
+#[cfg(test)]
+pub(crate) static PAUSED_SETTLE: std::sync::Mutex<
+    Vec<(
+        Uuid,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn pause_settle(task_id: Uuid) {
+    let paused = {
+        let mut registered = PAUSED_SETTLE.lock().unwrap_or_else(|p| p.into_inner());
+        registered
+            .iter()
+            .position(|(id, _, _)| *id == task_id)
+            .map(|index| registered.swap_remove(index))
+    };
+    if let Some((_, entered, release)) = paused {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
 }
 
 /// The refusal for an operation that needs the task's checkout free of a tree a
@@ -6876,6 +6908,9 @@ impl TaskExecutor {
 
         // A tree an earlier review could not confirm stopped is checked first,
         // and it refuses the Stop while it is still unconfirmed.
+        let stop_requested = retained_trees::attempts(&self.unconfirmed_trees, task_id)
+            .iter()
+            .any(|attempt| attempt.stop_requested());
         let retained_released = self.settle_retained_under_lease(task_id, false).await?;
         let ended = self.end_task_owners_under_lease(task_id).await?;
         let helper_ended = self.end_pr_helper_owner_under_lease(task_id).await?;
@@ -6883,14 +6918,33 @@ impl TaskExecutor {
         // the review this Stop just ended may have stopped unconfirmed. Such a
         // Stop is not complete, so it refuses instead of settling the task.
         if self.retains_tree(task_id) {
+            // The Stop is refused, but it is the user's Stop: the task settles to
+            // Backlog once the tree is confirmed gone, by this Stop or the poll pass.
+            for attempt in retained_trees::attempts(&self.unconfirmed_trees, task_id) {
+                attempt.request_stop();
+            }
+            self.events.agent_event(AgentEvent::RunState {
+                task_id: task_id.to_string(),
+                status: AgentStatus::Stopping,
+            });
             return Err(format!(
                 "the processes of the AI review stopped for task {task_id} are not confirmed \
                  stopped; the Stop is not complete and can be asked for again shortly"
             ));
         }
         if retained_released && ended.is_none() && !helper_ended {
-            // Only the retained tree was stopped. Its review already recorded
-            // its outcome, so the task's status is left as that review set it.
+            // Only a retained tree was stopped. A refused Stop asked for the task
+            // to stop, so it settles now; otherwise the status is left as set.
+            if stop_requested {
+                Self::settle_stopped_static(
+                    &self.tasks,
+                    &self.storage,
+                    task_id,
+                    TaskStatus::AiReview,
+                    None,
+                )
+                .await?;
+            }
             return Ok(());
         }
 
@@ -7193,11 +7247,6 @@ impl TaskExecutor {
             );
         }
 
-        // A tree an earlier review could not confirm stopped still runs in the
-        // checkout, so a push or a branch rewrite must not start beside it.
-        if self.retains_tree(task_id) {
-            return Err(unconfirmed_tree_refusal(task_id));
-        }
         crate::lifecycle::ExecutionOwnership::end_ownership_under_lease(self.as_ref(), task_id)
             .await?;
 
@@ -9022,11 +9071,23 @@ impl TaskExecutor {
         include_live: bool,
     ) -> Result<bool, String> {
         let mut released = false;
-        for attempt in retained_trees::attempts(&self.unconfirmed_trees, task_id) {
+        let attempts = retained_trees::attempts(&self.unconfirmed_trees, task_id);
+        #[cfg(test)]
+        pause_settle(task_id).await;
+        for attempt in attempts {
             if attempt.is_live() && !include_live {
                 continue;
             }
-            let mut tree = attempt.tree.lock().await;
+            // A check that holds the attempt is bounded, so the wait is too: a
+            // Stop does not hold the lifecycle lease indefinitely.
+            let Ok(mut tree) =
+                tokio::time::timeout(SETTLE_LOCK_BOUND, attempt.tree.lock()).await
+            else {
+                return Err(format!(
+                    "a check of an earlier AI review's processes for task {task_id} is still \
+                     running; the Stop is not complete and can be asked for again shortly"
+                ));
+            };
             // A check that held this attempt while the Stop waited may have
             // released it already; a released attempt is not rechecked.
             if !retained_trees::holds(&self.unconfirmed_trees, task_id, &attempt) {
@@ -9072,13 +9133,35 @@ impl TaskExecutor {
             let Ok(mut guard) = attempt.tree.clone().try_lock_owned() else {
                 continue;
             };
+            // Taken after the lock: a Stop may have released this attempt between
+            // the listing above and the lock, and a released tree is not checked.
+            if !retained_trees::holds(&self.unconfirmed_trees, task_id, &attempt) {
+                continue;
+            }
             let trees = self.unconfirmed_trees.clone();
             let events = self.events.clone();
             let log = self.events.clone();
+            let tasks = self.tasks.clone();
+            let storage = self.storage.clone();
+            let lifecycle = self.lifecycle.clone();
             tokio::spawn(async move {
                 if guard.recheck().await == StopOutcome::Confirmed {
                     drop(guard);
+                    let requested = attempt.stop_requested();
                     release_retained_tree(&trees, &events, task_id, &attempt);
+                    if requested {
+                        // The refused Stop is completed here, under the task's lease.
+                        if let Ok(_lease) = lifecycle.acquire(task_id).await {
+                            let _ = Self::settle_stopped_static(
+                                &tasks,
+                                &storage,
+                                task_id,
+                                TaskStatus::AiReview,
+                                None,
+                            )
+                            .await;
+                        }
+                    }
                     return;
                 }
                 // Still unconfirmed: no review owns it any more, so a Stop may
@@ -9739,12 +9822,19 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
     /// the task's next run replaces them. [`Self::stop_task`] does not come
     /// through here: it records its run's calls with the stop.
     async fn end_ownership_under_lease(&self, task_id: Uuid) -> Result<(), String> {
-        // Ownership is not clear while a tree a review could not confirm stopped
-        // still runs; a status change must not proceed beside it.
-        if self.retains_tree(task_id) {
+        // An unconfirmed tree of an earlier review refuses the change before any
+        // owner is touched. A live review is ended by the next step, and the
+        // check after it then refuses if that review retained its own tree.
+        if retained_trees::attempts(&self.unconfirmed_trees, task_id)
+            .iter()
+            .any(|attempt| !attempt.is_live())
+        {
             return Err(unconfirmed_tree_refusal(task_id));
         }
         self.end_task_owners_under_lease(task_id).await?;
+        if self.retains_tree(task_id) {
+            return Err(unconfirmed_tree_refusal(task_id));
+        }
         // Under the lease no run of this task can start, and the one that
         // was running has ended, so the buffer can only be that run's.
         take_run_tools(&self.run_tools, task_id);
@@ -22081,12 +22171,18 @@ VERDICT: APPROVED"
                 .await
                 .expect("the next check confirms the tree, so the Stop completes");
             assert!(!executor.retains_tree(task_id));
+            assert_eq!(
+                executor.tasks.read().await.get(&task_id).unwrap().status,
+                TaskStatus::Backlog,
+                "the Stop the user made settles the task once its tree is confirmed"
+            );
         }
 
-        /// A Stop that waits on an attempt's lock skips it when a check that held
-        /// the lock released it meanwhile: the released attempt is not rechecked,
-        /// so the Stop completes. The injected uncertain check would refuse the
-        /// Stop if it ran, so completion proves the skip.
+        /// A Stop that has listed a task's attempts and waits on one of their locks
+        /// skips the attempt when a concurrent check released it meanwhile. The
+        /// pause seam orders the listing before the release, so the attempt is
+        /// certainly in the list. Without the skip the Stop would recheck it, and
+        /// the injected uncertain check would refuse the Stop.
         #[cfg(unix)]
         #[tokio::test]
         async fn a_stop_skips_an_attempt_a_concurrent_check_already_released() {
@@ -22097,24 +22193,29 @@ VERDICT: APPROVED"
             executor.tasks.write().await.insert(task_id, task);
             retain_unconfirmed_sleep(&executor, task_id, 1).await;
 
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            PAUSED_SETTLE
+                .lock()
+                .unwrap()
+                .push((task_id, entered_tx, release_rx));
+            let stop = tokio::spawn({
+                let executor = executor.clone();
+                async move { executor.stop_task(task_id).await }
+            });
+            entered_rx.await.expect("the Stop has listed the task's attempts");
+
             let attempt = executor.unconfirmed_trees.lock().unwrap()[&task_id][0].clone();
             let in_flight = attempt.tree.lock().await;
-            let mut stop = std::pin::pin!(executor.stop_task(task_id));
-            tokio::select! {
-                biased;
-                _ = &mut stop => panic!("the Stop completed while a check was in flight"),
-                () = std::future::ready(()) => {}
-            }
-            // The in-flight check confirms and releases the attempt.
-            release_retained_tree(
-                &executor.unconfirmed_trees,
-                &executor.events,
-                task_id,
-                &attempt,
-            );
+            // The concurrent check releases the attempt. The Stop can reach the
+            // attempt's lock only after `in_flight` is dropped below.
+            release_retained_tree(&executor.unconfirmed_trees, &executor.events, task_id, &attempt);
+            let _ = release_tx.send(());
             drop(in_flight);
 
-            stop.await.expect("the released attempt is skipped, so the Stop completes");
+            stop.await
+                .expect("the Stop task finishes")
+                .expect("the released attempt is skipped, so the Stop completes");
             assert!(!executor.retains_tree(task_id));
         }
 
@@ -22222,6 +22323,92 @@ VERDICT: APPROVED"
 
             assert!(locked_at_emit.load(std::sync::atomic::Ordering::SeqCst));
             assert!(!retained_trees::has_task(&trees, task_id));
+        }
+
+        /// A live review whose tree is retained when it is cancelled, as an
+        /// unconfirmed termination leaves it. The test has stopped its tree once,
+        /// so the next check confirms it.
+        #[cfg(unix)]
+        async fn live_review_retaining_on_cancel(executor: &Arc<TaskExecutor>, task_id: Uuid) {
+            let mut command = tokio::process::Command::new("sleep");
+            command.arg("300").kill_on_drop(true);
+            let (mut child, owner) =
+                crate::process_tree::TreeOwner::spawn(&mut command).expect("test setup: spawn");
+            owner.force_uncertain_outcomes(1);
+            assert_eq!(owner.stop(&mut child).await, StopOutcome::Uncertain);
+            let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+            let trees = executor.unconfirmed_trees.clone();
+            let handle = tokio::spawn(async move {
+                let _ = cancelled.changed().await;
+                retain_unconfirmed_tree(&trees, task_id, UnconfirmedTree { owner, child });
+            });
+            executor
+                .reviewing_handles
+                .write()
+                .await
+                .insert(task_id, ReviewOwner { handle, cancel });
+        }
+
+        /// A Stop refused for a retained tree settles the task once the poll
+        /// pass confirms the tree, so the review does not restart by itself.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_refused_stop_settles_the_task_when_the_poll_pass_confirms_the_tree() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task = reviewing_task(Uuid::new_v4(), repo.path().to_str().unwrap(), &base_commit);
+            let task_id = task.id;
+            executor.tasks.write().await.insert(task_id, task);
+            live_review_retaining_on_cancel(&executor, task_id).await;
+
+            assert!(executor.stop_task(task_id).await.is_err());
+            assert_eq!(
+                executor.tasks.read().await.get(&task_id).unwrap().status,
+                TaskStatus::AiReview
+            );
+
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while executor.retains_tree(task_id) {
+                    executor.spawn_retained_rechecks();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the poll pass must confirm the tree");
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while executor.tasks.read().await.get(&task_id).unwrap().status
+                    != TaskStatus::Backlog
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the refused Stop must settle the task to Backlog");
+        }
+
+        /// A status change that ends a live review which retains its tree is
+        /// refused after the review ends, and the task keeps its status.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_status_change_that_ends_a_retaining_review_is_refused() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task = reviewing_task(Uuid::new_v4(), repo.path().to_str().unwrap(), &base_commit);
+            let task_id = task.id;
+            executor.tasks.write().await.insert(task_id, task);
+            live_review_retaining_on_cancel(&executor, task_id).await;
+
+            let refused = crate::lifecycle::ExecutionOwnership::end_ownership_under_lease(
+                executor.as_ref(),
+                task_id,
+            )
+            .await;
+            assert!(refused.is_err_and(|e| e.contains("not confirmed stopped")));
+            assert!(executor.retains_tree(task_id));
+            assert_eq!(
+                executor.tasks.read().await.get(&task_id).unwrap().status,
+                TaskStatus::AiReview
+            );
         }
 
         /// Number of retained trees the executor holds for `task_id`.

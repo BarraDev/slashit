@@ -155,7 +155,10 @@ impl TreeOwner {
         }
         #[cfg(windows)]
         if self.unreaped.load(Ordering::SeqCst) {
-            return self.stop(child).await;
+            return match self.leader_handle {
+                Some(handle) => self.recheck_unreaped_leader_windows(child, handle).await,
+                None => self.stop(child).await,
+            };
         }
         let outcome = if self.tree_empty_within(TERMINATION_BOUND).await {
             StopOutcome::Confirmed
@@ -194,6 +197,28 @@ impl TreeOwner {
         let _ = child.wait().await;
         self.reaped();
         let outcome = if group_gone_within(pid, TERMINATION_BOUND).await {
+            StopOutcome::Confirmed
+        } else {
+            StopOutcome::Uncertain
+        };
+        self.forced_outcome(outcome)
+    }
+
+    /// Windows counterpart of the unix recheck of an unreaped leader: the job is
+    /// terminated again, and the leader's handle is polled without a blocking wait.
+    #[cfg(windows)]
+    async fn recheck_unreaped_leader_windows(&self, child: &mut Child, handle: usize) -> StopOutcome {
+        self.signal();
+        let deadline = std::time::Instant::now() + TERMINATION_BOUND;
+        while !windows::leader_exited(handle) {
+            if std::time::Instant::now() >= deadline {
+                return self.forced_outcome(StopOutcome::Uncertain);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = child.wait().await;
+        self.reaped();
+        let outcome = if self.tree_empty_within(TERMINATION_BOUND).await {
             StopOutcome::Confirmed
         } else {
             StopOutcome::Uncertain
@@ -446,7 +471,7 @@ mod windows {
     use std::io;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -461,6 +486,13 @@ mod windows {
         GetCurrentProcess, OpenThread, ResumeThread, TerminateProcess, WaitForSingleObject,
         INFINITE, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
     };
+
+    /// Whether the leader's process handle is signalled, without waiting. The
+    /// handle belongs to the unreaped child, which keeps it open until its reap.
+    pub(super) fn leader_exited(handle: usize) -> bool {
+        // Safety: the handle is the unreaped leader's, valid for this call.
+        unsafe { WaitForSingleObject(handle as HANDLE, 0) == WAIT_OBJECT_0 }
+    }
 
     /// `taskkill` and spawned children must not open a console window.
     pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;

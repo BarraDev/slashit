@@ -24,6 +24,9 @@ use uuid::Uuid;
 pub(crate) struct Attempt {
     live: AtomicBool,
     reported: AtomicBool,
+    /// Whether a Stop was refused because of this tree, so the task settles once
+    /// the tree is confirmed gone.
+    stop_requested: AtomicBool,
     pub(crate) tree: Arc<Mutex<UnconfirmedTree>>,
 }
 
@@ -32,6 +35,16 @@ impl Attempt {
     /// attempt is never waited on by a Stop: the Stop cancels and joins the review.
     pub(crate) fn is_live(&self) -> bool {
         self.live.load(Ordering::SeqCst)
+    }
+
+    /// Records that a Stop was refused because of this tree.
+    pub(crate) fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a Stop was refused because of this tree.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
     }
 
     /// Whether this is the first call, so an unconfirmed attempt is reported once.
@@ -71,6 +84,7 @@ pub(crate) fn register_live(
     let attempt = Arc::new(Attempt {
         live: AtomicBool::new(true),
         reported: AtomicBool::new(false),
+        stop_requested: AtomicBool::new(false),
         tree,
     });
     locked(trees)
@@ -86,6 +100,7 @@ pub(crate) fn retain(trees: &RetainedTrees, task_id: Uuid, tree: UnconfirmedTree
     let attempt = Arc::new(Attempt {
         live: AtomicBool::new(false),
         reported: AtomicBool::new(false),
+        stop_requested: AtomicBool::new(false),
         tree: Arc::new(Mutex::new(tree)),
     });
     locked(trees)
