@@ -550,11 +550,11 @@ pub struct PrStatuses {
     program: OsString,
     timeout: Duration,
     entries: std::sync::RwLock<HashMap<PrKey, PrStatusEntry>>,
-    /// One sender per pull request with an attempt running. It turns `true`
-    /// once the attempt has recorded its answer; dropping it (see
-    /// [`InFlight`]) wakes every caller that joined the attempt, and one still
-    /// `false` then means the attempt was cancelled.
-    in_flight: std::sync::Mutex<HashMap<PrKey, tokio::sync::watch::Sender<bool>>>,
+    /// One sender per pull request with an attempt running. It carries the
+    /// attempt's own answer once it has settled; dropping it (see
+    /// [`InFlight`]) wakes every caller that joined the attempt, and one that
+    /// finds no answer then means the attempt was cancelled.
+    in_flight: std::sync::Mutex<HashMap<PrKey, tokio::sync::watch::Sender<SettledAnswer>>>,
     /// Rate-limit streaks, kept beside the cache because a rate limit is
     /// about GitHub's quota, not about any reading.
     backoff: std::sync::Mutex<HashMap<PrKey, RateLimitBackoff>>,
@@ -569,6 +569,11 @@ pub struct PrStatuses {
     gates: std::sync::Mutex<HashMap<PrKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// What an attempt settled with, once it has: the answer its own caller got.
+/// Joined callers receive this, not whatever the cache holds by the time they
+/// resume, since a newer attempt may have replaced the entry by then.
+type SettledAnswer = Option<Result<PrObservation, PrFetchError>>;
+
 /// The claim on one pull request's attempt in flight. Dropping it ends the
 /// attempt for everyone waiting on it, including when the caller is cancelled.
 struct InFlight<'a> {
@@ -577,8 +582,8 @@ struct InFlight<'a> {
 }
 
 impl InFlight<'_> {
-    /// Tell the callers that joined this attempt that its answer is recorded.
-    fn settled(self) {
+    /// Hand the callers that joined this attempt the answer it settled with.
+    fn settled(self, answer: &Result<PrObservation, PrFetchError>) {
         if let Some(sender) = self
             .owner
             .in_flight
@@ -586,7 +591,7 @@ impl InFlight<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.key)
         {
-            sender.send_replace(true);
+            sender.send_replace(Some(answer.clone()));
         }
     }
 }
@@ -643,8 +648,12 @@ impl PrStatuses {
             let claim = match self.claim(key) {
                 Ok(claim) => claim,
                 Err(mut attempt) => {
-                    if attempt.wait_for(|settled| *settled).await.is_ok() {
-                        return self.answer(key);
+                    if let Ok(settled) = attempt.wait_for(|settled| settled.is_some()).await {
+                        // The attempt's own answer, not the cache's: a newer attempt may
+                        // have replaced the entry before this caller resumed.
+                        if let Some(answer) = (*settled).clone() {
+                            return answer;
+                        }
                     }
                     continue;
                 }
@@ -659,7 +668,7 @@ impl PrStatuses {
             let started = Utc::now();
             let result = self.fetch(key).await;
             let answer = self.settle(key, started, Utc::now(), result).await;
-            claim.settled();
+            claim.settled(&answer);
             return answer;
         }
     }
@@ -676,40 +685,17 @@ impl PrStatuses {
 
     /// Claim `key`'s request in flight, or get a receiver for the one already
     /// under way. Its `changed` resolves once that request has settled.
-    fn claim(&self, key: &PrKey) -> Result<InFlight<'_>, tokio::sync::watch::Receiver<bool>> {
+    fn claim(&self, key: &PrKey) -> Result<InFlight<'_>, tokio::sync::watch::Receiver<SettledAnswer>> {
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sender) = in_flight.get(key) {
             return Err(sender.subscribe());
         }
-        let (sender, _) = tokio::sync::watch::channel(false);
+        let (sender, _) = tokio::sync::watch::channel(None);
         in_flight.insert(key.clone(), sender);
         Ok(InFlight {
             owner: self,
             key: key.clone(),
         })
-    }
-
-    /// What the cache says about `key`'s latest attempt, as an answer to a
-    /// caller that did not make it.
-    fn answer(&self, key: &PrKey) -> Result<PrObservation, PrFetchError> {
-        match self.get(key) {
-            Some(PrStatusEntry {
-                error: Some(error), ..
-            }) => Err(error),
-            Some(PrStatusEntry {
-                status: Some(status),
-                generation,
-                ..
-            }) => Ok(PrObservation {
-                key: key.clone(),
-                generation,
-                status,
-            }),
-            _ => Err(PrFetchError::new(
-                PrFetchErrorKind::Failed,
-                "GitHub's answer for this pull request is not available yet",
-            )),
-        }
     }
 
     /// Whether the background poll should ask about `key` at `now`.
@@ -1461,19 +1447,42 @@ mod tests {
         let waiting = statuses.refresh(&key);
         let settle = async {
             let started = Utc::now();
-            statuses.record(
-                &key,
-                started,
-                started,
-                &Ok(status(PrState::Merged, ChecksState::Passing)),
-            );
-            claim.settled();
+            let settled = statuses
+                .settle(&key, started, started, Ok(status(PrState::Merged, ChecksState::Passing)))
+                .await;
+            claim.settled(&settled);
         };
         let (answer, ()) = tokio::join!(waiting, settle);
         assert_eq!(
             answer.map(|s| s.state),
             Ok(PrState::Merged),
             "answered from the attempt it joined, without asking gh"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_joined_refresh_gets_the_answer_of_the_attempt_it_joined_not_a_newer_one() {
+        let statuses = PrStatuses::with_program("unused", FETCH_TIMEOUT);
+        let key = PrKey::new("o/r", 5);
+        let Ok(claim) = statuses.claim(&key) else {
+            panic!("nothing in flight")
+        };
+        let waiting = statuses.refresh(&key);
+        let settle = async {
+            let started = Utc::now();
+            let joined = statuses
+                .settle(&key, started, started, Ok(status(PrState::Merged, ChecksState::Passing)))
+                .await;
+            // A newer attempt records a different state before the waiter resumes.
+            let later = started + chrono::Duration::seconds(1);
+            statuses.record(&key, later, later, &Ok(status(PrState::Closed, ChecksState::Passing)));
+            claim.settled(&joined);
+        };
+        let (answer, ()) = tokio::join!(waiting, settle);
+        assert_eq!(
+            answer.map(|s| s.state),
+            Ok(PrState::Merged),
+            "the waiter receives the attempt it joined, not the newer cache entry"
         );
     }
 
