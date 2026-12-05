@@ -16542,8 +16542,11 @@ mod tests {
         let reloaded = on_disk_before_restart;
         assert!(!reloaded.worker_handoff_confirmed);
         executor.tasks.write().await.insert(task_id, reloaded);
+        executor.mark_stop_pending_for_test(task_id);
         executor.reconcile_committed_worker_handoffs().await;
         executor.reconcile_committed_worker_handoffs().await;
+        // Reconciliation is a system transition: it must not clear a refused Stop.
+        assert!(executor.stop_pending_for_test(task_id), "a system transition keeps the Stop");
 
         let after = executor.tasks.read().await[&task_id].clone();
         assert_eq!(after.status, TaskStatus::AiReview);
@@ -19209,6 +19212,27 @@ mod tests {
                 held.push(permit);
             }
             held.len()
+        }
+
+        /// The promotion reached the file but its directory sync failed. The
+        /// caller then receives an error, never `Promoted`, so Run now does not
+        /// supersede a refused Stop on this path.
+        #[tokio::test]
+        async fn a_published_but_not_durable_promotion_is_an_error_and_keeps_a_refused_stop() {
+            let (executor, _temps) = test_executor();
+            limit_of(&executor, 2).await;
+            let task_id = seed(&executor, TaskStatus::Queue, "not durable").await;
+            executor.mark_stop_pending_for_test(task_id);
+
+            let fault = slashit_durable_fs::fault::fail_at(
+                slashit_durable_fs::Stage::SyncDirectory,
+                std::io::ErrorKind::Other,
+            );
+            let result = executor.promote_queued(PromotionChoice::Exact(task_id), |_, _| {}).await;
+            drop(fault);
+
+            assert!(result.is_err(), "an unconfirmed promotion is reported as an error");
+            assert!(executor.stop_pending_for_test(task_id), "the refused Stop stays");
         }
 
         #[tokio::test]
@@ -22668,7 +22692,7 @@ VERDICT: APPROVED"
                 refuse_a_review_stop(&executor, repo.path().to_str().unwrap(), &base_commit).await;
             executor.tasks.write().await.get_mut(&task_id).unwrap().status = TaskStatus::Queue;
 
-            let _ = crate::lifecycle::enqueue_current(
+            let verdict = crate::lifecycle::enqueue_current(
                 &executor.tasks,
                 &executor.storage,
                 &executor.projects,
@@ -22676,7 +22700,12 @@ VERDICT: APPROVED"
                 Some(executor.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
                 task_id,
             )
-            .await;
+            .await
+            .expect("the request is answered");
+            assert!(
+                matches!(verdict, crate::lifecycle::EnqueueVerdict::AlreadyQueued(_)),
+                "{verdict:?}"
+            );
             assert!(executor.stop_pending(task_id), "a request for Queue is not a move");
         }
 

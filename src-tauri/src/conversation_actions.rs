@@ -1928,11 +1928,19 @@ mod tests {
         let mut conversation = world.conversation();
         let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
 
+        // The approval is already durable here (step 1), so the armed fault must
+        // reach the move's own write, not the decision's.
+        conversation.project_actions[0].status = ProjectActionStatus::Approved;
         let scope = Scope { running: Some(&owner), ..world.scope() };
         let fault = fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
         assert!(decide(&scope, &mut conversation, id, Decision::Approve).await.is_err());
         drop(fault);
 
+        assert_eq!(
+            conversation.project_action(id).unwrap().status,
+            ProjectActionStatus::Approved,
+            "the failed move leaves the approval to retry"
+        );
         assert!(owner.0.lock().unwrap().is_empty(), "an unconfirmed move keeps the Stop");
     }
 

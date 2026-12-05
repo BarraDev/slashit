@@ -1760,6 +1760,25 @@ mod tests {
         assert!(executor.stop_pending_for_test(fx.task_id));
     }
 
+    /// The acceptance reached the file but its directory sync failed. It is
+    /// reported as unconfirmed and is not a person's accepted move, so the
+    /// refused Stop stays.
+    #[tokio::test]
+    async fn a_published_but_not_durable_acceptance_keeps_a_refused_stop() {
+        let fx = fixture().await;
+        let executor = fx.state.executor.get().unwrap().clone();
+        executor.mark_stop_pending_for_test(fx.task_id);
+        let _fault = fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
+
+        let outcome = accept_result(&fx.state, fx.request(Uuid::new_v4())).await;
+
+        assert!(
+            matches!(outcome, Ok(AcceptWorkerResultOutcome::DurabilityUnconfirmed { .. })),
+            "{outcome:?}"
+        );
+        assert!(executor.stop_pending_for_test(fx.task_id));
+    }
+
     #[tokio::test]
     async fn stale_expectations_are_refused_field_by_field() {
         let fx = fixture().await;

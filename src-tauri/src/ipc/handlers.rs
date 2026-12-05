@@ -2662,6 +2662,27 @@ mod lifecycle_ownership {
         task_id
     }
 
+    /// A person's `slashit move` is a lifecycle action: once its write is
+    /// accepted it clears a Stop that was refused earlier.
+    #[tokio::test]
+    async fn ipc_move_task_supersedes_a_refused_stop() {
+        let (_tmp, ctx) = test_ctx().await;
+        let executor = attach_test_executor_ipc(&ctx).await;
+        let task_id = seed(&ctx, TaskStatus::Queue).await;
+        executor.mark_stop_pending_for_test(task_id);
+
+        let answer = dispatch(
+            IpcRequest::MoveTask { task_id: task_id.to_string(), status: "backlog".to_string() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+
+        assert!(answer.ok, "{answer:?}");
+        assert!(!executor.stop_pending_for_test(task_id), "the move supersedes the Stop");
+    }
+
     #[tokio::test]
     async fn ipc_move_task_ends_a_running_execution_before_moving_the_task() {
         let (_tmp, ctx) = test_ctx().await;

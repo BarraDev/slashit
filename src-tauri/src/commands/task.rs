@@ -368,7 +368,8 @@ pub(crate) async fn set_task_status(
     };
 
     let committed = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend).await?;
-    if moves {
+    // `None` means no write happened, so nothing is superseded.
+    if moves && committed.is_some() {
         crate::lifecycle::supersede_pending_stop(executor_of(state), task_id);
     }
     Ok(committed)
@@ -1183,7 +1184,7 @@ pub async fn reorder_task(
     };
 
     let committed = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend).await?;
-    if status_changed {
+    if status_changed && committed.is_some() {
         crate::lifecycle::supersede_pending_stop(executor_of(&state), task_id);
     }
     Ok(committed)
