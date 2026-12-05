@@ -12,6 +12,7 @@ use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
 use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
+use crate::components::task_list::TaskList;
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
 use crate::components::task_live::{activity_from_event, changes_task_record, ActivityUpdate, LiveRuns};
 use crate::models::AgentEvent;
@@ -52,6 +53,11 @@ fn column_rank(status: &TaskStatus) -> usize {
 /// The name of a status's column, as the board titles it.
 pub(crate) fn column_title(status: &TaskStatus) -> &'static str {
     COLUMNS.iter().find(|c| c.status == *status).map_or("another column", |c| c.title)
+}
+
+/// A status's place from left to right on the board; the List keeps this order.
+pub(crate) fn column_order(status: &TaskStatus) -> usize {
+    COLUMNS.iter().position(|c| c.status == *status).unwrap_or(usize::MAX)
 }
 
 /// Per-item live status updated as `pr-review-progress` events arrive during
@@ -674,7 +680,16 @@ pub fn Kanban(
                     "flex-1 min-h-0 flex gap-4 overflow-x-auto pb-4 snap-x snap-mandatory"
                 }
             >
-                {COLUMNS.iter().map(|column| {
+                {move || (board_prefs.layout.get() == BoardLayout::List).then(|| view! {
+                    <TaskList
+                        tasks=tasks_signal
+                        on_task_click=on_task_click
+                        set_show_context_menu=set_show_context_menu
+                        set_context_menu_pos=set_context_menu_pos
+                        set_context_menu_task=set_context_menu_task
+                    />
+                })}
+                {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| COLUMNS.iter().map(|column| {
                     let status = column.status.clone();
                     let tasks = tasks_signal;
                     let drag_over = drag_over_column;
@@ -711,7 +726,7 @@ pub fn Kanban(
                             request_close=request_close
                         />
                     }
-                }).collect::<Vec<_>>()}
+                }).collect::<Vec<_>>())}
             </div>
 
             // Task drawer, keyed by task: switching tasks mounts a new one.
@@ -2823,7 +2838,7 @@ fn offers_pr_sync(task: &Task, pr_unavailable: bool) -> bool {
 /// coordinates are not a position: Chromium and Firefox report (0, 0) and
 /// WebKitGTK reports synthetic values. Such a menu opens at the button's
 /// bottom-left corner instead, as a pointer click on that corner would.
-fn menu_anchor(detail: i32, pointer: (i32, i32), button_left_bottom: (f64, f64)) -> (i32, i32) {
+pub(crate) fn menu_anchor(detail: i32, pointer: (i32, i32), button_left_bottom: (f64, f64)) -> (i32, i32) {
     if detail == 0 {
         (button_left_bottom.0 as i32, button_left_bottom.1 as i32)
     } else {
@@ -3476,6 +3491,24 @@ mod tests {
     use leptos::prelude::{GetUntracked, RwSignal, Set};
     use leptos::reactive::owner::Owner;
     use uuid::Uuid;
+
+    /// The List orders rows by board column, so a status sorts before every status
+    /// to its right and the board's eight statuses all have distinct places.
+    #[test]
+    fn the_list_orders_statuses_as_the_board_lays_out_its_columns() {
+        use super::column_order;
+        assert!(column_order(&TaskStatus::Backlog) < column_order(&TaskStatus::Queue));
+        assert!(column_order(&TaskStatus::HumanReview) < column_order(&TaskStatus::PrCreated));
+        assert!(column_order(&TaskStatus::PrCreated) < column_order(&TaskStatus::Done));
+        let places: std::collections::HashSet<usize> = [
+            TaskStatus::Backlog, TaskStatus::Error, TaskStatus::Queue, TaskStatus::InProgress,
+            TaskStatus::AiReview, TaskStatus::HumanReview, TaskStatus::PrCreated, TaskStatus::Done,
+        ]
+        .iter()
+        .map(column_order)
+        .collect();
+        assert_eq!(places.len(), 8);
+    }
 
     /// A keyboard activation of the card menu button reports no pointer
     /// position (Chromium and Firefox send (0, 0); WebKitGTK sends synthetic

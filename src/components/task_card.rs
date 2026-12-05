@@ -455,7 +455,7 @@ fn ExternalRefBadge(ext_ref: ExternalRef) -> impl IntoView {
 }
 
 #[component]
-fn CategoryBadge(category: TaskCategory) -> impl IntoView {
+pub(crate) fn CategoryBadge(category: TaskCategory) -> impl IntoView {
     let (label, color_class) = match category {
         TaskCategory::Feature => ("Feature", "bg-blue-500/10 text-blue-400"),
         TaskCategory::BugFix => ("Bug", "bg-red-500/10 text-red-400"),
@@ -476,7 +476,7 @@ fn CategoryBadge(category: TaskCategory) -> impl IntoView {
 }
 
 /// A priority's label, text colour and dot colour.
-fn priority_style(priority: &TaskPriority) -> (&'static str, &'static str, &'static str) {
+pub(crate) fn priority_style(priority: &TaskPriority) -> (&'static str, &'static str, &'static str) {
     match priority {
         TaskPriority::Urgent => ("Urgent", "text-red-400", "bg-red-500"),
         TaskPriority::High => ("High", "text-orange-400", "bg-orange-500"),
@@ -486,7 +486,7 @@ fn priority_style(priority: &TaskPriority) -> (&'static str, &'static str, &'sta
 }
 
 #[component]
-fn PriorityBadge(priority: TaskPriority) -> impl IntoView {
+pub(crate) fn PriorityBadge(priority: TaskPriority) -> impl IntoView {
     let (label, color_class, dot_color) = priority_style(&priority);
 
     view! {
@@ -499,7 +499,7 @@ fn PriorityBadge(priority: TaskPriority) -> impl IntoView {
 
 /// Compact progress bar for task cards - cleaner design
 #[component]
-fn CompactProgressBar(progress: u8) -> impl IntoView {
+pub(crate) fn CompactProgressBar(progress: u8) -> impl IntoView {
     let percentage = progress as f32;
     let is_complete = progress >= 100;
 
@@ -564,7 +564,7 @@ pub fn ProgressBar(progress: u8) -> impl IntoView {
 
 /// Compact phase indicator for task cards - cleaner design
 #[component]
-fn CompactPhaseIndicator(phase: TaskPhase) -> impl IntoView {
+pub(crate) fn CompactPhaseIndicator(phase: TaskPhase) -> impl IntoView {
     let (label, color_class, bg_class) = match phase {
         TaskPhase::Idle => ("Idle", "text-white/40", "bg-white/[0.04]"),
         TaskPhase::Planning => ("Planning", "text-yellow-400", "bg-yellow-500/10"),
