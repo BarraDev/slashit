@@ -850,6 +850,8 @@ async fn run_bounded(
         }
     })?;
     let pid = child.id();
+    // Armed until the call finishes: if it is cancelled first, the group goes.
+    let mut group = GroupGuard(pid);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
@@ -874,6 +876,7 @@ async fn run_bounded(
             (status, stdout, stderr)
         }) => Some(done),
     };
+    group.0 = None;
 
     match finished {
         None => {
@@ -903,6 +906,24 @@ fn stopped() -> PrFetchError {
         PrFetchErrorKind::Failed,
         "the application is shutting down, so the status check was stopped",
     )
+}
+
+/// Kills the process group that `pid` leads when dropped. `kill_on_drop`
+/// reaches only the leader, so a `gh` whose call is cancelled would otherwise
+/// leave what it started behind. Disarmed once the call finishes on its own.
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            // Safety: as in `kill_group`. While the guard is armed the call has
+            // not reaped its leader, so `pid` still names this group.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// Kill the process group that `pid` leads, then reap the leader. The leader
@@ -1612,6 +1633,7 @@ esac"#,
         /// the process the poll started is the one that blocks.
         const BLOCKING_GH: &str = r#"echo $$ > "$(dirname "$0")/pid"; exec sleep 600"#;
 
+        #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn stopping_ends_a_poll_in_flight_and_the_gh_it_started() {
             let dir = tempfile::tempdir().unwrap();
@@ -1654,6 +1676,7 @@ esac"#,
         /// Sends SIGKILL to the application while a poll's `gh` is running,
         /// then checks that the `gh` dies too. No cleanup runs in the killed
         /// process, so only the kernel's parent-death signal can reach it.
+        #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn a_gh_started_by_a_poll_dies_with_an_application_killed_mid_poll() {
             if let Some(dir) = std::env::var_os(DYING_CHILD) {
@@ -1687,6 +1710,28 @@ esac"#,
             assert_eq!(status.signal(), Some(libc::SIGKILL), "the child should die by SIGKILL: {status}");
             let pid = pid_of(dir.path()).expect("the gh process started before the kill");
             until("the gh process to die with its parent", || !alive(pid)).await;
+        }
+
+        /// Cancelling the call that started a `gh` ends the `gh` and what it
+        /// started. The stand-in's child stays in the group without leading it,
+        /// so only the group kill can reach it.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn cancelling_a_poll_ends_the_gh_group_it_started() {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = script(dir.path(), r#"sleep 600 & echo $! > "$(dirname "$0")/pid"; wait"#);
+            let statuses = std::sync::Arc::new(PrStatuses::with_program(gh, Duration::from_secs(600)));
+            let poll = tokio::spawn({
+                let statuses = std::sync::Arc::clone(&statuses);
+                async move { statuses.refresh(&PrKey::new("o/r", 1)).await }
+            });
+            until("the gh child to start", || pid_of(dir.path()).is_some()).await;
+            let child = pid_of(dir.path()).unwrap();
+            assert!(alive(child));
+
+            poll.abort();
+            assert!(poll.await.is_err_and(|e| e.is_cancelled()), "the poll was cancelled");
+            until("the gh child to end with its group", || !alive(child)).await;
         }
 
         #[tokio::test]
@@ -1790,6 +1835,7 @@ esac"#,
             );
         }
 
+        #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn a_hung_gh_is_stopped_with_everything_it_started() {
             let dir = tempfile::tempdir().unwrap();
