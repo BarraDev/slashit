@@ -973,7 +973,7 @@ impl PollingChecks {
             let statuses = Arc::clone(&statuses);
             tokio::spawn(async move {
                 let _ = rx.wait_for(|stop| *stop).await;
-                statuses.stop();
+                statuses.stop_polls();
             })
         });
         Self { statuses, watcher }
@@ -982,7 +982,7 @@ impl PollingChecks {
 
 impl Drop for PollingChecks {
     fn drop(&mut self) {
-        self.statuses.stop();
+        self.statuses.stop_polls();
         if let Some(watcher) = self.watcher.take() {
             watcher.abort();
         }
@@ -1088,7 +1088,16 @@ fn polled_pull_requests(
             }
             _ => None,
         });
-        for key in referenced.chain(pr_url_only_key(task)) {
+        // A Task linked by `pr_url` alone is asked until its answer is final, as a
+        // reference is: a merged or closed answer is kept in the cache, and no
+        // further request is spent on it.
+        let pr_url_only = pr_url_only_key(task).filter(|key| {
+            !statuses
+                .get(key)
+                .and_then(|e| e.status)
+                .is_some_and(|s| matches!(s.state, crate::pr_status::PrState::Merged | crate::pr_status::PrState::Closed))
+        });
+        for key in referenced.chain(pr_url_only) {
             let heard_merged = statuses
                 .get(&key)
                 .and_then(|e| e.status)
@@ -3642,7 +3651,7 @@ impl TaskExecutor {
     /// [`crate::pr_status::POLL_INTERVAL`], or after a rate-limit backoff),
     /// keep each answer in the shared cache, and act on the durable part.
     ///
-    /// A few are asked at a time ([`crate::pr_status::PrStatuses::refresh_each`]),
+    /// A few are asked at a time ([`crate::pr_status::PrStatuses::poll_each`]),
     /// each bounded by [`crate::pr_status::FETCH_TIMEOUT`], so one hung `gh`
     /// holds up this pass by at most that long and never stops the others
     /// from being asked. A failed answer is already recorded in the cache
@@ -3673,7 +3682,7 @@ impl TaskExecutor {
             }
             due
         };
-        let answers = self.pr_statuses.refresh_each(keys).await;
+        let answers = self.pr_statuses.poll_each(keys).await;
 
         for ((key, answer), task_ids) in answers.into_iter().zip(task_ids) {
             let Ok(status) = answer else { continue };
@@ -12566,6 +12575,14 @@ mod tests {
         let removed = std::collections::HashSet::from([project]);
         assert!(polled_pull_requests(&tasks, &removed, &statuses).is_empty(), "a removed Project is not asked");
 
+        // An address whose answer is already final is not asked again, as a reference's is.
+        let answered = PrStatuses::with_program("unused", Duration::from_secs(1));
+        answered.remember(&PrKey::new("o/r", 9), polled_status(crate::pr_status::PrState::Merged));
+        assert!(
+            polled_pull_requests(&tasks, &Default::default(), &answered).is_empty(),
+            "a pr_url-only Task whose address is merged in the cache is not asked again"
+        );
+
         // The same address as a reference recorded MERGED: that reference is
         // final, so the address is not asked about a second time either.
         legacy.external_refs.push(pr_ref("o/r", 9, Some("MERGED")));
@@ -12655,15 +12672,17 @@ mod tests {
             .expect("the loop ends without waiting for GitHub")
             .expect("the loop must not panic");
         assert!(!pid_running(pid), "the gh the loop started is still running");
-        assert!(
-            statuses.refresh(&crate::pr_status::PrKey::new("o/r", 1)).await.is_err(),
-            "a stopped loop starts no new check"
-        );
+        let answer = statuses
+            .poll_each(vec![crate::pr_status::PrKey::new("o/r", 1)])
+            .await
+            .remove(0)
+            .1;
+        assert!(answer.is_err(), "a stopped loop starts no new poll check");
     }
 
     /// The loop also ends when the executor's shutdown fence closes without any
-    /// signal on its channel. Its checks must stop with it, so a refresh made
-    /// afterwards starts no `gh`.
+    /// signal on its channel. Its poll checks must stop with it, so a poll pass
+    /// made afterwards starts no `gh`. Admitted refreshes are not stopped here.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_polling_loop_ended_by_the_shutdown_fence_stops_its_checks() {
@@ -12683,8 +12702,9 @@ mod tests {
             .expect("the loop must not panic");
         let _ = std::fs::remove_file(&started);
         let key = crate::pr_status::PrKey::new("o/r", 1);
-        assert!(statuses.refresh(&key).await.is_err(), "a refresh after the loop ended is refused");
-        assert!(!started.exists(), "a refresh after the loop ended started gh");
+        let answer = statuses.poll_each(vec![key]).await.remove(0).1;
+        assert!(answer.is_err(), "a poll pass after the loop ended is refused");
+        assert!(!started.exists(), "a poll pass after the loop ended started gh");
     }
 
     /// How many times the fake `gh` has been asked, counted from its log at `asks`.

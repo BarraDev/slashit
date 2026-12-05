@@ -481,9 +481,13 @@ pub struct PrStatuses {
     /// Rate-limit streaks, kept beside the cache because a rate limit is
     /// about GitHub's quota, not about any reading.
     backoff: std::sync::Mutex<HashMap<PrKey, RateLimitBackoff>>,
-    /// Set once the application starts shutting down. Each `gh` run watches
-    /// it: a run in flight is killed and a new one is never started.
-    stopping: tokio::sync::watch::Sender<bool>,
+    /// Set once the background poll stops. Each poll's `gh` run watches it: a
+    /// run in flight is killed and a new poll run is never started. Admitted
+    /// refreshes do not watch it, so an orderly shutdown lets them finish.
+    polls_stopping: tokio::sync::watch::Sender<bool>,
+    /// Never set. An admitted refresh watches it, so its `gh` runs to completion
+    /// or to its timeout, and is ended with the process if the process ends first.
+    admitted: tokio::sync::watch::Sender<bool>,
 }
 
 /// The claim on one pull request's attempt in flight. Dropping it ends the
@@ -532,15 +536,17 @@ impl PrStatuses {
             entries: std::sync::RwLock::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(HashMap::new()),
             backoff: std::sync::Mutex::new(HashMap::new()),
-            stopping: tokio::sync::watch::channel(false).0,
+            polls_stopping: tokio::sync::watch::channel(false).0,
+            admitted: tokio::sync::watch::channel(false).0,
         }
     }
 
-    /// Stop asking GitHub. Requests in flight are killed now, and no new one
-    /// starts, so shutdown never waits on a slow `gh`. Nothing is durable
-    /// yet, so a stopped request is recorded as a failure like any other.
-    pub fn stop(&self) {
-        self.stopping.send_replace(true);
+    /// Stop the background poll's GitHub requests. Requests the poll has in
+    /// flight are killed now, and it starts no new one, so shutdown never waits
+    /// on a slow poll. Admitted refreshes keep running, so an orderly shutdown
+    /// lets them finish. A stopped request is recorded as a failure like any other.
+    pub fn stop_polls(&self) {
+        self.polls_stopping.send_replace(true);
     }
 
     /// Ask GitHub for `key`'s status now and record the answer.
@@ -558,6 +564,15 @@ impl PrStatuses {
     /// request at once. If that attempt is cancelled before it records
     /// anything, the waiting call asks itself.
     pub async fn refresh(&self, key: &PrKey) -> Result<PrStatus, PrFetchError> {
+        self.refresh_within(key, self.admitted.subscribe()).await
+    }
+
+    /// [`Self::refresh`], with the `gh` runs it starts watching `stop`.
+    async fn refresh_within(
+        &self,
+        key: &PrKey,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PrStatus, PrFetchError> {
         loop {
             let now = Utc::now();
             if let Some(until) = self.held_until(key, now) {
@@ -580,7 +595,7 @@ impl PrStatuses {
                 return Err(PrFetchError::refresh_held(until - now));
             }
             let started = Utc::now();
-            let result = self.fetch(key).await;
+            let result = self.fetch(key, stop.clone()).await;
             let answer = self.settle(key, started, Utc::now(), result);
             claim.settled();
             return answer;
@@ -694,6 +709,16 @@ impl PrStatuses {
         .await
     }
 
+    /// [`Self::refresh_each`] for the background poll: its `gh` runs stop with
+    /// [`Self::stop_polls`] and not otherwise.
+    pub async fn poll_each(&self, keys: Vec<PrKey>) -> Vec<(PrKey, Result<PrStatus, PrFetchError>)> {
+        in_order_bounded(keys, CONCURRENCY, |key| async move {
+            let answer = self.refresh_within(&key, self.polls_stopping.subscribe()).await;
+            (key, answer)
+        })
+        .await
+    }
+
     /// The cached entry for `key`, without asking anyone.
     pub fn get(&self, key: &PrKey) -> Option<PrStatusEntry> {
         self.entries.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
@@ -796,10 +821,14 @@ impl PrStatuses {
         }
     }
 
-    async fn fetch(&self, key: &PrKey) -> Result<PrStatus, PrFetchError> {
+    async fn fetch(
+        &self,
+        key: &PrKey,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PrStatus, PrFetchError> {
         let number = key.number.to_string();
         let args = ["pr", "view", number.as_str(), "--repo", key.repo.as_str(), "--json", FIELDS];
-        let stdout = run_bounded(&self.program, &args, self.timeout, self.stopping.subscribe()).await?;
+        let stdout = run_bounded(&self.program, &args, self.timeout, stop).await?;
         let json: Value = serde_json::from_slice(&stdout).map_err(|e| {
             PrFetchError::new(PrFetchErrorKind::Failed, format!("GitHub's answer could not be read: {e}"))
         })?;
@@ -1635,14 +1664,14 @@ esac"#,
 
         #[cfg(target_os = "linux")]
         #[tokio::test]
-        async fn stopping_ends_a_poll_in_flight_and_the_gh_it_started() {
+        async fn stopping_the_polls_ends_a_poll_in_flight_and_the_gh_it_started() {
             let dir = tempfile::tempdir().unwrap();
             let gh = script(dir.path(), BLOCKING_GH);
             let statuses = std::sync::Arc::new(PrStatuses::with_program(gh, Duration::from_secs(600)));
             let key = PrKey::new("o/r", 1);
             let poll = tokio::spawn({
                 let statuses = std::sync::Arc::clone(&statuses);
-                async move { statuses.refresh(&key).await }
+                async move { statuses.poll_each(vec![key]).await.remove(0).1 }
             });
             until("the gh process to start", || pid_of(dir.path()).is_some()).await;
             let pid = pid_of(dir.path()).unwrap();
@@ -1650,7 +1679,7 @@ esac"#,
 
             // Shutdown starts with the poll still waiting on GitHub: it must
             // not have to wait for that answer.
-            statuses.stop();
+            statuses.stop_polls();
             let answer = tokio::time::timeout(Duration::from_secs(10), poll)
                 .await
                 .expect("the poll ends once stopped")
@@ -1664,9 +1693,23 @@ esac"#,
             let dir = tempfile::tempdir().unwrap();
             let gh = script(dir.path(), r#"touch "$(dirname "$0")/started""#);
             let statuses = PrStatuses::with_program(gh, Duration::from_secs(10));
-            statuses.stop();
-            assert!(statuses.refresh(&PrKey::new("o/r", 1)).await.is_err());
+            statuses.stop_polls();
+            let answer = statuses.poll_each(vec![PrKey::new("o/r", 1)]).await.remove(0).1;
+            assert!(answer.is_err());
             assert!(!dir.path().join("started").exists(), "a stopped poll started gh");
+        }
+
+        /// Stopping the polls must not refuse an admitted refresh (a publication
+        /// or merge read): it still asks GitHub during an orderly shutdown.
+        #[tokio::test]
+        async fn an_admitted_refresh_still_asks_github_after_the_polls_stop() {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = script(dir.path(), r#"touch "$(dirname "$0")/started"; echo '{"state":"OPEN"}'"#);
+            let statuses = PrStatuses::with_program(gh, Duration::from_secs(10));
+            statuses.stop_polls();
+            let answer = statuses.refresh(&PrKey::new("o/r", 1)).await;
+            assert!(answer.is_ok(), "an admitted refresh was refused: {answer:?}");
+            assert!(dir.path().join("started").exists(), "the admitted refresh asked GitHub");
         }
 
         /// Set in the child that the abrupt-death test starts. Its value is the
