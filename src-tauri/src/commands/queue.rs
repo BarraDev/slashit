@@ -292,7 +292,14 @@ pub async fn run_queued_task(
     }
 
     match executor.promote_queued(PromotionChoice::Exact(task_id), |_, _| {}).await? {
-        PromotionOutcome::Promoted(task) => Ok(Some(*task)),
+        PromotionOutcome::Promoted(task) => {
+            // "Run now" is a person's move out of Queue, so it supersedes a Stop.
+            crate::lifecycle::supersede_pending_stop(
+                Some(executor.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
+                task_id,
+            );
+            Ok(Some(*task))
+        }
         // Nothing was written. The task may have been deleted or moved in the
         // race before the write, so answer with where it stands; a task still
         // queued is refused with the reason its promotion was refused.

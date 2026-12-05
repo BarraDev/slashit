@@ -1380,6 +1380,9 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
         .await
         {
             Ok(task) => {
+                if current != Some(crate::domain::TaskStatus::Done) {
+                    supersede_stop(ctx, task_uuid);
+                }
                 let projects = ctx.projects.read().await;
                 let pname = projects
                     .get(&task.project_id)
@@ -1512,7 +1515,10 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
             .promote_queued(crate::queue::PromotionChoice::Exact(task_uuid), record_move)
             .await
         {
-            Ok(crate::queue::PromotionOutcome::Promoted(task)) => task_summary_reply(ctx, &task).await,
+            Ok(crate::queue::PromotionOutcome::Promoted(task)) => {
+                supersede_stop(ctx, task_uuid);
+                task_summary_reply(ctx, &task).await
+            }
             Ok(refused) => IpcResponse::error(
                 executor.queued_promotion_refusal(Some(task_uuid), &refused).await,
             ),
@@ -1539,10 +1545,24 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
     };
 
     match crate::lifecycle::commit_task(&ctx.tasks, &ctx.storage, task_uuid, &amend).await {
-        Ok(Some(task)) => task_summary_reply(ctx, &task).await,
+        Ok(Some(task)) => {
+            if old_status != new_status {
+                supersede_stop(ctx, task_uuid);
+            }
+            task_summary_reply(ctx, &task).await
+        }
         Ok(None) => IpcResponse::error(format!("Task {task_id} not found")),
         Err(e) => IpcResponse::error(e),
     }
+}
+
+/// Clears a pending Stop once a status move from the command line is durably
+/// written. The caller holds the Task's lease.
+fn supersede_stop(ctx: &IpcContext, task_id: Uuid) {
+    crate::lifecycle::supersede_pending_stop(
+        ctx.executor.get().map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
+        task_id,
+    );
 }
 
 /// The reply that carries a Task's summary, for a move that wrote the Task or

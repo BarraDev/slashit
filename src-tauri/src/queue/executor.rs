@@ -2125,6 +2125,11 @@ pub struct TaskExecutor {
     /// Tasks whose Stop was asked for and is not complete: an owner did not end
     /// within its bound, or a tree is unconfirmed. Admission refuses such a
     /// task, and the poll pass completes the Stop once nothing owns it.
+    ///
+    /// Only a person's explicit lifecycle action clears an entry early, through
+    /// [`ExecutionOwnership::supersede_pending_stop`], after its durable write.
+    /// Ending an owner does not, so PR link and refresh keep the Stop, and neither does a system
+    /// transition.
     stop_pending: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     /// PR-helper Claude invocations (`commands::pr::run_claude_pr_helper`)
     /// currently claiming a task. See [`PrHelperOwner`]/[`PrHelperLease`] for
@@ -3026,6 +3031,19 @@ impl TaskExecutor {
             // A tree a review could not confirm stopped may still run in the
             // checkout, so the checkout is still in use.
             || self.retains_tree(task_id)
+    }
+
+    /// Records a refused Stop for `task_id` as pending, for tests of the
+    /// lifecycle actions that may or may not clear it.
+    #[cfg(test)]
+    pub(crate) fn mark_stop_pending_for_test(&self, task_id: Uuid) {
+        self.mark_stop_pending(task_id);
+    }
+
+    /// Whether a Stop for `task_id` is still pending.
+    #[cfg(test)]
+    pub(crate) fn stop_pending_for_test(&self, task_id: Uuid) -> bool {
+        self.stop_pending(task_id)
     }
 
     /// One poller pass, for tests that drive review admission from outside
@@ -10056,6 +10074,10 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
         take_run_tools(&self.run_tools, task_id);
         self.end_pr_helper_owner_under_lease(task_id).await?;
         Ok(())
+    }
+
+    fn supersede_pending_stop(&self, task_id: Uuid) {
+        self.clear_stop_pending(task_id);
     }
 }
 
@@ -22532,6 +22554,184 @@ VERDICT: APPROVED"
             .await
             .expect("the pending Stop settles the task to Backlog");
             assert!(!executor.is_task_running(task_id).await);
+        }
+
+        /// Leaves a refused Stop pending for a review of `repo`: its owner does not
+        /// end within the bound, then does once released. The task stays in AI
+        /// Review with the Stop still to settle.
+        #[cfg(unix)]
+        async fn refuse_a_review_stop(
+            executor: &Arc<TaskExecutor>,
+            repo: &str,
+            base_commit: &str,
+        ) -> Uuid {
+            let task = reviewing_task(Uuid::new_v4(), repo, base_commit);
+            let task_id = task.id;
+            executor.tasks.write().await.insert(task_id, task);
+
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let owners = executor.reviewing_handles.clone();
+            let (cancel, _ignored) = tokio::sync::watch::channel(false);
+            let handle = tokio::spawn(async move {
+                let _ = released.await;
+                owners.write().await.remove(&task_id);
+            });
+            executor
+                .reviewing_handles
+                .write()
+                .await
+                .insert(task_id, ReviewOwner { handle, cancel });
+
+            assert!(executor.stop_task(task_id).await.is_err());
+            let _ = release.send(());
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while executor.reviewing_handles.read().await.contains_key(&task_id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the released review removes its entry");
+            assert!(executor.stop_pending(task_id), "the refused Stop is pending");
+            task_id
+        }
+
+        /// A person's move to Queue supersedes a refused Stop. A later write that
+        /// returns the task to AI Review is then not settled back to Backlog.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_human_move_to_queue_supersedes_a_refused_stop() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task_id =
+                refuse_a_review_stop(&executor, repo.path().to_str().unwrap(), &base_commit).await;
+
+            let verdict = crate::lifecycle::enqueue_current(
+                &executor.tasks,
+                &executor.storage,
+                &executor.projects,
+                &executor.lifecycle,
+                Some(executor.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
+                task_id,
+            )
+            .await
+            .expect("the person's move");
+            assert!(matches!(verdict, crate::lifecycle::EnqueueVerdict::Queued(_)), "{verdict:?}");
+            assert!(!executor.stop_pending(task_id), "the move supersedes the Stop");
+
+            executor.tasks.write().await.get_mut(&task_id).unwrap().status = TaskStatus::AiReview;
+            executor.settle_pending_stops().await;
+            assert_eq!(executor.tasks.read().await[&task_id].status.clone(), TaskStatus::AiReview);
+        }
+
+        /// A system transition does not supersede a refused Stop: the poll pass
+        /// settles the Stop as it would for any task it finds running.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_system_transition_does_not_supersede_a_refused_stop() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task_id =
+                refuse_a_review_stop(&executor, repo.path().to_str().unwrap(), &base_commit).await;
+
+            // A system write, not a person's move: no supersede is called.
+            executor.tasks.write().await.get_mut(&task_id).unwrap().status = TaskStatus::InProgress;
+            executor.settle_pending_stops().await;
+            assert_eq!(executor.tasks.read().await[&task_id].status.clone(), TaskStatus::Backlog);
+        }
+
+        /// Ending the owner for a change that does not move the task, as a pull
+        /// request link does, leaves a refused Stop in force.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn ending_an_owner_without_a_move_keeps_a_refused_stop() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task_id =
+                refuse_a_review_stop(&executor, repo.path().to_str().unwrap(), &base_commit).await;
+
+            crate::lifecycle::ExecutionOwnership::end_ownership_under_lease(executor.as_ref(), task_id)
+                .await
+                .expect("no owner is left to end");
+            assert!(executor.stop_pending(task_id));
+            executor.settle_pending_stops().await;
+            assert_eq!(executor.tasks.read().await[&task_id].status.clone(), TaskStatus::Backlog);
+        }
+
+        /// A request for the column the task already holds changes nothing, so it
+        /// does not clear a refused Stop.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_request_for_the_current_column_keeps_a_refused_stop() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task_id =
+                refuse_a_review_stop(&executor, repo.path().to_str().unwrap(), &base_commit).await;
+            executor.tasks.write().await.get_mut(&task_id).unwrap().status = TaskStatus::Queue;
+
+            let _ = crate::lifecycle::enqueue_current(
+                &executor.tasks,
+                &executor.storage,
+                &executor.projects,
+                &executor.lifecycle,
+                Some(executor.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
+                task_id,
+            )
+            .await;
+            assert!(executor.stop_pending(task_id), "a request for Queue is not a move");
+        }
+
+        /// A refused move does not clear a refused Stop, because nothing was
+        /// written for the person's request.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_refused_move_keeps_a_refused_stop() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task_id =
+                refuse_a_review_stop(&executor, repo.path().to_str().unwrap(), &base_commit).await;
+            executor.tasks.write().await.get_mut(&task_id).unwrap().status = TaskStatus::HumanReview;
+
+            let verdict = crate::lifecycle::enqueue_current_refusing_human_review(
+                &executor.tasks,
+                &executor.storage,
+                &executor.projects,
+                &executor.lifecycle,
+                Some(executor.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
+                task_id,
+                "refused by the test",
+            )
+            .await
+            .expect("the verdict");
+            assert!(matches!(verdict, crate::lifecycle::EnqueueVerdict::Blocked(_)), "{verdict:?}");
+            assert!(executor.stop_pending(task_id), "the refused move keeps the Stop");
+        }
+
+        /// A move whose durable write fails does not clear a refused Stop, and the
+        /// task keeps its status.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_failed_move_write_keeps_a_refused_stop() {
+            let (executor, _temps) = test_executor();
+            let (repo, base_commit) = git_repo_with_change();
+            let task_id =
+                refuse_a_review_stop(&executor, repo.path().to_str().unwrap(), &base_commit).await;
+            let fault = slashit_durable_fs::fault::fail_at(
+                slashit_durable_fs::Stage::WriteTemp,
+                std::io::ErrorKind::Other,
+            );
+            let result = crate::lifecycle::enqueue_current(
+                &executor.tasks,
+                &executor.storage,
+                &executor.projects,
+                &executor.lifecycle,
+                Some(executor.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
+                task_id,
+            )
+            .await;
+            drop(fault);
+            assert!(result.is_err(), "a failed write is reported");
+            assert!(executor.stop_pending(task_id), "the failed move keeps the Stop");
+            assert_eq!(executor.tasks.read().await[&task_id].status.clone(), TaskStatus::AiReview);
         }
 
         /// A Stop that has listed a task's attempts and waits on one of their locks

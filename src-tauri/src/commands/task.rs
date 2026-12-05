@@ -199,6 +199,11 @@ pub async fn update_task_status(
     set_task_status(&state, task_id, status, close_without_merge).await
 }
 
+/// The executor's ownership handle, where one exists yet.
+pub(crate) fn executor_of(state: &crate::AppState) -> Option<&dyn crate::lifecycle::ExecutionOwnership> {
+    state.executor.get().map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership)
+}
+
 /// The status move behind [`update_task_status`], for callers that hold the
 /// application state rather than a Tauri `State`.
 pub(crate) async fn set_task_status(
@@ -209,9 +214,11 @@ pub(crate) async fn set_task_status(
 ) -> Result<Option<Task>, String> {
     if matches!(status, TaskStatus::Done) {
         let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
-        if let Some(old_status) = state.task.tasks.read().await.get(&task_id).map(|t| t.status.clone()) {
-            refuse_unconfirmed_close(&old_status, close_without_merge)?;
+        let previous = state.task.tasks.read().await.get(&task_id).map(|t| t.status.clone());
+        if let Some(old_status) = &previous {
+            refuse_unconfirmed_close(old_status, close_without_merge)?;
         }
+        let moves = previous.is_some_and(|old| old != TaskStatus::Done);
         return match crate::lifecycle::terminalize_leased(
             terminalize_ctx(state),
             task_id,
@@ -220,7 +227,12 @@ pub(crate) async fn set_task_status(
         )
         .await
         {
-            Ok(task) => Ok(Some(task)),
+            Ok(task) => {
+                if moves {
+                    crate::lifecycle::supersede_pending_stop(executor_of(state), task_id);
+                }
+                Ok(Some(task))
+            }
             Err(crate::lifecycle::TerminalizeRefusal::TaskNotFound) => Ok(None),
             Err(refusal) => Err(refusal.to_string()),
         };
@@ -321,12 +333,16 @@ pub(crate) async fn set_task_status(
             .promote_queued(PromotionChoice::Exact(task_id), record_move)
             .await?
         {
-            PromotionOutcome::Promoted(task) => Ok(Some(*task)),
+            PromotionOutcome::Promoted(task) => {
+                crate::lifecycle::supersede_pending_stop(executor_of(state), task_id);
+                Ok(Some(*task))
+            }
             refused => Err(executor.queued_promotion_refusal(Some(task_id), &refused).await),
         };
     }
 
     let effect = classify_status_transition(&old_status, &status);
+    let moves = old_status != status;
     let amend = move |staged: &mut HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_id) {
             let from = task.status.clone();
@@ -351,7 +367,11 @@ pub(crate) async fn set_task_status(
         }
     };
 
-    crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend).await
+    let committed = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend).await?;
+    if moves {
+        crate::lifecycle::supersede_pending_stop(executor_of(state), task_id);
+    }
+    Ok(committed)
 }
 
 #[tauri::command]
@@ -1061,6 +1081,7 @@ pub async fn reorder_task(
 
     if effect == StatusTransitionEffect::CleanUpWorktree {
         refuse_unconfirmed_close(&old_status, close_without_merge)?;
+        let moves = old_status != target_status;
         let column = target_status.clone();
         let reposition = move |staged: &mut HashMap<Uuid, Task>| {
             renumber_column(staged, project_id, task_id, &column, new_position);
@@ -1079,7 +1100,12 @@ pub async fn reorder_task(
             // Read back rather than used directly, because the caller wants
             // the whole committed record and the position it landed at, which
             // is the one the board and the file now agree on.
-            Ok(_) => Ok(state.task.tasks.read().await.get(&task_id).cloned()),
+            Ok(_) => {
+                if moves {
+                    crate::lifecycle::supersede_pending_stop(executor_of(&state), task_id);
+                }
+                Ok(state.task.tasks.read().await.get(&task_id).cloned())
+            }
             Err(crate::lifecycle::TerminalizeRefusal::TaskNotFound) => Ok(None),
             Err(refusal) => Err(refusal.to_string()),
         };
@@ -1132,7 +1158,10 @@ pub async fn reorder_task(
             .promote_queued(PromotionChoice::Exact(task_id), place)
             .await?
         {
-            PromotionOutcome::Promoted(task) => Ok(Some(*task)),
+            PromotionOutcome::Promoted(task) => {
+                crate::lifecycle::supersede_pending_stop(executor_of(&state), task_id);
+                Ok(Some(*task))
+            }
             refused => Err(executor.queued_promotion_refusal(Some(task_id), &refused).await),
         };
     }
@@ -1153,7 +1182,11 @@ pub async fn reorder_task(
         renumber_column(staged, project_id, task_id, &target_status, new_position);
     };
 
-    crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend).await
+    let committed = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend).await?;
+    if status_changed {
+        crate::lifecycle::supersede_pending_stop(executor_of(&state), task_id);
+    }
+    Ok(committed)
 }
 
 #[tauri::command]
