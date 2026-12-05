@@ -52,6 +52,11 @@ pub(crate) struct TreeOwner {
     #[cfg(windows)]
     leader_handle: Option<usize>,
     unreaped: AtomicBool,
+    /// Test seam: how many of the next stop or recheck outcomes are reported
+    /// as [`StopOutcome::Uncertain`] whatever the real termination was. The
+    /// processes are still ended for real.
+    #[cfg(test)]
+    forced_uncertain: std::sync::atomic::AtomicUsize,
 }
 
 impl TreeOwner {
@@ -81,6 +86,8 @@ impl TreeOwner {
             #[cfg(windows)]
             leader_handle: child.raw_handle().map(|handle| handle as usize),
             unreaped: AtomicBool::new(true),
+            #[cfg(test)]
+            forced_uncertain: std::sync::atomic::AtomicUsize::new(0),
         };
         #[cfg(windows)]
         // The child is still suspended if this fails, and when the assignment
@@ -129,7 +136,109 @@ impl TreeOwner {
     /// may still hold members.
     pub(crate) async fn stop(&self, child: &mut Child) -> StopOutcome {
         self.signal();
-        self.stop_tree(child).await
+        let outcome = self.stop_tree(child).await;
+        self.forced_outcome(outcome)
+    }
+
+    /// Checks again whether the tree is gone, after an earlier stop was
+    /// unconfirmed. While the leader is unreaped the tree is signalled and
+    /// waited for again, as in [`Self::stop`]. Once the leader is reaped the
+    /// group is only observed, never signalled: after the reap the pid is no
+    /// longer proof that the group is still this tree's.
+    pub(crate) async fn recheck(&self, child: &mut Child) -> StopOutcome {
+        #[cfg(unix)]
+        if self.unreaped.load(Ordering::SeqCst) {
+            return match self.leader {
+                Some(pid) => self.recheck_unreaped_leader(child, pid).await,
+                None => self.stop(child).await,
+            };
+        }
+        #[cfg(windows)]
+        if self.unreaped.load(Ordering::SeqCst) {
+            return self.stop(child).await;
+        }
+        let outcome = if self.tree_empty_within(TERMINATION_BOUND).await {
+            StopOutcome::Confirmed
+        } else {
+            StopOutcome::Uncertain
+        };
+        self.forced_outcome(outcome)
+    }
+
+    /// Whether the group is observed empty after the leader was reaped on a
+    /// normal exit. The group was signalled before that reap, but a member may
+    /// still run; only an observed-empty group confirms a normal completion.
+    pub(crate) async fn confirm_after_reap(&self) -> StopOutcome {
+        let outcome = if self.tree_empty_within(TERMINATION_BOUND).await {
+            StopOutcome::Confirmed
+        } else {
+            StopOutcome::Uncertain
+        };
+        self.forced_outcome(outcome)
+    }
+
+    /// Signals the group again while the leader is unreaped, then waits for
+    /// the leader to exit by polling, so no blocking thread is parked for it.
+    /// A recheck runs on every poll pass until it confirms, so a parked wait
+    /// per pass would pile threads up for a leader that never exits.
+    #[cfg(unix)]
+    async fn recheck_unreaped_leader(&self, child: &mut Child, pid: u32) -> StopOutcome {
+        self.signal();
+        let deadline = std::time::Instant::now() + TERMINATION_BOUND;
+        while !leader_exited_without_reaping(pid) {
+            if std::time::Instant::now() >= deadline {
+                return self.forced_outcome(StopOutcome::Uncertain);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = child.wait().await;
+        self.reaped();
+        let outcome = if group_gone_within(pid, TERMINATION_BOUND).await {
+            StopOutcome::Confirmed
+        } else {
+            StopOutcome::Uncertain
+        };
+        self.forced_outcome(outcome)
+    }
+
+    #[cfg(unix)]
+    async fn tree_empty_within(&self, bound: Duration) -> bool {
+        match self.leader {
+            Some(pid) => group_gone_within(pid, bound).await,
+            None => true,
+        }
+    }
+
+    #[cfg(windows)]
+    async fn tree_empty_within(&self, bound: Duration) -> bool {
+        self.job.empty_within(bound).await
+    }
+
+    #[cfg(test)]
+    fn forced_outcome(&self, outcome: StopOutcome) -> StopOutcome {
+        use std::sync::atomic::Ordering::SeqCst;
+        let forced = self
+            .forced_uncertain
+            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if forced {
+            StopOutcome::Uncertain
+        } else {
+            outcome
+        }
+    }
+
+    #[cfg(not(test))]
+    fn forced_outcome(&self, outcome: StopOutcome) -> StopOutcome {
+        outcome
+    }
+
+    /// Makes the next `count` stop or recheck outcomes report
+    /// [`StopOutcome::Uncertain`]. The tree is still ended for real.
+    #[cfg(test)]
+    pub(crate) fn force_uncertain_outcomes(&self, count: usize) {
+        self.forced_uncertain
+            .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[cfg(unix)]
@@ -210,6 +319,22 @@ impl Drop for TreeOwner {
     }
 }
 
+/// A tree whose termination was not confirmed, kept together with its child so
+/// that it stays owned: its owner still ends it on drop, and [`Self::recheck`]
+/// checks it later. Holding the child keeps the leader unreaped, so its pid
+/// still names the group.
+pub(crate) struct UnconfirmedTree {
+    pub(crate) owner: TreeOwner,
+    pub(crate) child: Child,
+}
+
+impl UnconfirmedTree {
+    /// Checks again whether the tree is gone; see [`TreeOwner::recheck`].
+    pub(crate) async fn recheck(&mut self) -> StopOutcome {
+        self.owner.recheck(&mut self.child).await
+    }
+}
+
 /// Signal the whole group `pid` leads.
 ///
 /// Best-effort by design: the only failure is a group that has already gone,
@@ -271,6 +396,26 @@ pub(crate) async fn wait_for_exit_without_reaping(pid: u32) {
         }
     })
     .await;
+}
+
+/// Whether the leader `pid` has exited, without blocking and without reaping it.
+/// Like [`wait_for_exit_without_reaping`], the zombie stays, so the pid still
+/// names the group. A failure other than "not yet exited" counts as not exited,
+/// and the caller then keeps the tree owned.
+#[cfg(unix)]
+fn leader_exited_without_reaping(pid: u32) -> bool {
+    // Safety: `info` is a correctly sized out-parameter the kernel writes into.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // With WNOHANG and no state change the kernel leaves si_pid zero.
+    ret == 0 && unsafe { info.si_pid() } != 0
 }
 
 /// Whether the group `pid` leads has no member left, checked for up to `bound`.
@@ -899,6 +1044,26 @@ mod unix_tests {
 
         assert_eq!(outcome, StopOutcome::Confirmed);
         assert!(group_gone(pid));
+    }
+
+    /// The non-blocking probe reports a running leader as not exited, and an
+    /// exited leader as exited while it is still unreaped, so the pid still
+    /// names the group and the child can still be reaped afterwards.
+    #[tokio::test]
+    async fn the_leader_exit_probe_does_not_reap_and_reports_only_exit() {
+        let mut running = tree_command("exec sleep 300");
+        let (mut child, owner) = TreeOwner::spawn(&mut running).expect("test setup: spawn");
+        let pid = child.id().expect("test setup: pid");
+        assert!(!super::leader_exited_without_reaping(pid));
+        assert_eq!(owner.stop(&mut child).await, StopOutcome::Confirmed);
+
+        let mut exits = tree_command("exit 0");
+        let (mut child, owner) = TreeOwner::spawn(&mut exits).expect("test setup: spawn");
+        let pid = child.id().expect("test setup: pid");
+        super::wait_for_exit_without_reaping(pid).await;
+        assert!(super::leader_exited_without_reaping(pid));
+        assert!(child.wait().await.expect("the leader's exit status").success());
+        owner.reaped();
     }
 
     #[tokio::test]

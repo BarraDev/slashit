@@ -571,7 +571,8 @@ mod queue_settings {
                 parallel_task_limit: 3,
                 auto_promote: true,
                 fifo_ordering: true,
-                use_coderabbit: true,
+                // CodeRabbit is opt-in: a fresh installation does not run it.
+                use_coderabbit: false,
             }
         );
     }

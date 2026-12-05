@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 pub mod admission;
 mod coderabbit;
+mod retained_trees;
 pub mod start_guard;
 pub mod manager;
 pub mod executor;
