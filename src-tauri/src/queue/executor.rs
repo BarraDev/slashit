@@ -3687,6 +3687,10 @@ impl TaskExecutor {
         for ((key, answer), task_ids) in answers.into_iter().zip(task_ids) {
             let Ok(status) = answer else { continue };
             for task_id in task_ids {
+                // A stop that arrives mid-pass ends the pass: a stopped poll writes no state.
+                if self.pr_statuses.polls_stopped() {
+                    return;
+                }
                 if let Err(message) = self.apply_polled_pr_state(
                     task_id,
                     &key,

@@ -33,7 +33,9 @@ pub use unconfirmed::*;
 
 /// Parse a GitHub PR URL into an ExternalRef::GithubPr
 pub(crate) fn parse_pr_url_to_ref(pr_url: &str) -> Option<ExternalRef> {
-    let parts: Vec<&str> = pr_url.trim_end_matches('/').split('/').collect();
+    // A query string or fragment is not part of the address: `pull/42?x=1` is pull 42.
+    let path = pr_url.split(['?', '#']).next().unwrap_or(pr_url);
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
     let pull_idx = parts.iter().position(|&p| p == "pull")?;
     let gh_idx = parts.iter().position(|&p| p == "github.com")?;
     if gh_idx + 2 >= pull_idx {
@@ -11520,6 +11522,22 @@ mod tests {
         match result.unwrap() {
             ExternalRef::GithubPr { number, .. } => assert_eq!(number, 7),
             _ => panic!("Expected GithubPr"),
+        }
+    }
+
+    #[test]
+    fn parse_pr_url_ignores_a_query_string_and_a_fragment() {
+        for url in [
+            "https://github.com/org/repo/pull/42?x=1",
+            "https://github.com/org/repo/pull/42#discussion_r1",
+        ] {
+            match parse_pr_url_to_ref(url).expect(url) {
+                ExternalRef::GithubPr { number, repo, .. } => {
+                    assert_eq!(number, 42, "{url}");
+                    assert_eq!(repo, "org/repo", "{url}");
+                }
+                _ => panic!("Expected GithubPr for {url}"),
+            }
         }
     }
 

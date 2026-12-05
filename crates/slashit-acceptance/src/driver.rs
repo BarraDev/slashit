@@ -189,10 +189,14 @@ impl Session {
         let started = Instant::now();
         let mut last_error = None;
         loop {
-            match driver.query(By::Css(ROOT_ELEMENT)).nowait().exists().await {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(error) => last_error = Some(error.to_string()),
+            // Each query is cut at the mount deadline. Otherwise a query that
+            // hangs would run to the client's own, much longer, request timeout.
+            let remaining = MOUNT_TIMEOUT.saturating_sub(started.elapsed());
+            match tokio::time::timeout(remaining, driver.query(By::Css(ROOT_ELEMENT)).nowait().exists()).await {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => last_error = Some(error.to_string()),
+                Err(_) => break,
             }
             if started.elapsed() >= MOUNT_TIMEOUT {
                 break;

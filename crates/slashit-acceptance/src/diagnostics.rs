@@ -249,14 +249,22 @@ pub fn shown(reply: impl std::fmt::Display) -> String {
     const LIMIT: usize = 240;
     let mut out = String::new();
     let mut in_path = false;
+    // A path opened by a quote ends at that quote, so a space inside it is hidden too.
+    let mut closer: Option<char> = None;
     for ch in reply.to_string().chars() {
         if in_path {
-            if ch.is_whitespace() || "\"',)]}\\".contains(ch) {
+            let ends = match closer {
+                Some(quote) => ch == quote,
+                None => ch.is_whitespace() || "\"',)]}\\".contains(ch),
+            };
+            if ends {
                 in_path = false;
+                closer = None;
                 out.push(ch);
             }
         } else if ch == '/' {
             in_path = true;
+            closer = out.chars().last().filter(|c| *c == '"' || *c == '\'');
             out.push_str("<path>");
         } else {
             out.push(ch);
@@ -329,6 +337,10 @@ mod tests {
             "refused: <path> is busy"
         );
         assert_eq!(shown("in \"/tmp/x\""), "in \"<path>\"");
+        assert_eq!(
+            shown("refused: \"/tmp/fixture/Private Project\" now"),
+            "refused: \"<path>\" now"
+        );
         assert_eq!(shown("no paths here"), "no paths here");
         assert_eq!(
             shown("a".repeat(500)).len(),

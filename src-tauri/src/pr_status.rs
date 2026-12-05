@@ -549,6 +549,13 @@ impl PrStatuses {
         self.polls_stopping.send_replace(true);
     }
 
+    /// Whether the background poll has been stopped. A poll's answer that was
+    /// joined from an admitted refresh is still a poll answer, so the poll checks
+    /// this before it writes any Task state from it.
+    pub fn polls_stopped(&self) -> bool {
+        *self.polls_stopping.borrow()
+    }
+
     /// Ask GitHub for `key`'s status now and record the answer.
     ///
     /// A failure is recorded beside the last good status rather than in place
