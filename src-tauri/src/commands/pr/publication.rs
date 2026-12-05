@@ -1419,6 +1419,31 @@ mod orchestration {
     }
 
     #[tokio::test]
+    async fn a_pending_record_for_the_same_pull_request_spelled_differently_settles_without_a_new_request() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let spelled = "https://github.com/barradev/SLASHIT/pull/9/";
+        let recorded = PrPublication::pending(
+            Uuid::new_v4(),
+            c1.clone(),
+            BRANCH.to_string(),
+            spelled.to_string(),
+            Some(fx.base.clone()),
+            chrono::Utc::now(),
+        );
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the same pull request under another spelling settles the record");
+        let settled = fx.record().await.expect("a record exists");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "no new request is made");
+        assert_eq!(settled.pr_url, spelled, "the recorded spelling is kept");
+    }
+
+    #[tokio::test]
     async fn a_pending_record_reloaded_from_disk_settles_with_its_full_provenance() {
         let fx = fixture().await;
         let c1 = fx.commit("one");
