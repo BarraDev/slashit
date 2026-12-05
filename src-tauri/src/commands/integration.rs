@@ -750,7 +750,8 @@ pub(crate) async fn complete_and_integrate(
     if task.status == TaskStatus::HumanReview {
         if let Some(pending) = completion_pending(state, &task).await? {
             let target = pending.target_branch.unwrap_or_default();
-            return complete_after_integration(state, task_id, &target).await;
+            // Completes an integration recorded earlier: recovery, not a new decision.
+            return complete_after_integration(state, task_id, &target, false).await;
         }
     }
     integrate_locked(state, task_id, confirmed, Intent::WithCompletion).await
@@ -794,7 +795,9 @@ async fn integrate_locked(
         {
             return match intent {
                 Intent::AfterCompletion => Ok(p.task),
-                Intent::WithCompletion => complete_after_integration(state, task_id, &p.target).await,
+                Intent::WithCompletion => {
+                    complete_after_integration(state, task_id, &p.target, false).await
+                }
             };
         }
     }
@@ -886,7 +889,7 @@ async fn integrate_locked(
         let _ = git::unpin(repo, task_id).await;
         return Err("The task changed while the integration was being started, so nothing was changed.".to_string());
     }
-    apply(state, &p.repo_path, task_id, &plan, consented_checkout.as_deref()).await
+    apply(state, &p.repo_path, task_id, &plan, consented_checkout.as_deref(), true).await
 }
 
 /// Move the target (if it has to move), then record the result. `checkout`
@@ -897,6 +900,7 @@ async fn apply(
     task_id: Uuid,
     plan: &Plan,
     checkout: Option<&str>,
+    fresh: bool,
 ) -> Result<Task, String> {
     let repo = Path::new(repo_path);
     if plan.strategy != IntegrationStrategy::AlreadyContained {
@@ -906,7 +910,7 @@ async fn apply(
         return match git::observe(repo, plan).await? {
             // It moved anyway (another process, or a retry of this one that
             // got further than it reported): record what is true.
-            Observed::Applied => finish(state, repo, task_id, plan).await,
+            Observed::Applied => finish(state, repo, task_id, plan, false).await,
             Observed::Unmoved => Err(format!(
                 "{why} The integration is still recorded as pending: ask again to resume it, or \
                  discard it."
@@ -921,11 +925,20 @@ async fn apply(
             }
         };
     }
-    finish(state, repo, task_id, plan).await
+    finish(state, repo, task_id, plan, fresh).await
 }
 
 /// Record that the target holds the result, and release the pin.
-async fn finish(state: &crate::AppState, repo: &Path, task_id: Uuid, plan: &Plan) -> Result<Task, String> {
+/// `fresh` is true only when the call is the person's request that made this
+/// integration. Recovery of a recorded plan passes false, so it cannot clear a
+/// Stop recorded since that request.
+async fn finish(
+    state: &crate::AppState,
+    repo: &Path,
+    task_id: Uuid,
+    plan: &Plan,
+    fresh: bool,
+) -> Result<Task, String> {
     let now = chrono::Utc::now();
     let (target, strategy, commit, expected) =
         (plan.target_branch.clone(), plan.strategy, plan.result.clone(), plan.result.clone());
@@ -956,7 +969,7 @@ async fn finish(state: &crate::AppState, repo: &Path, task_id: Uuid, plan: &Plan
     let _ = git::unpin(repo, task_id).await;
     let completes = saved.local_integration.as_ref().is_some_and(|r| r.completes_task);
     if completes && saved.status == TaskStatus::HumanReview {
-        return complete_after_integration(state, task_id, &plan.target_branch).await;
+        return complete_after_integration(state, task_id, &plan.target_branch, fresh).await;
     }
     Ok(saved)
 }
@@ -968,7 +981,12 @@ async fn finish(state: &crate::AppState, repo: &Path, task_id: Uuid, plan: &Plan
 /// here. A checkout Git will not remove leaves the Task in Human Review with
 /// the reason, and that Task is returned; any other failure is reported
 /// saying the work is integrated, so that nothing reads as undone.
-async fn complete_after_integration(state: &crate::AppState, task_id: Uuid, target: &str) -> Result<Task, String> {
+async fn complete_after_integration(
+    state: &crate::AppState,
+    task_id: Uuid,
+    target: &str,
+    fresh: bool,
+) -> Result<Task, String> {
     let held = |why: String| {
         format!(
             "{target} holds the approved work and that is recorded, but the task was not completed: \
@@ -979,7 +997,12 @@ async fn complete_after_integration(state: &crate::AppState, task_id: Uuid, targ
     if let Err(why) = crate::commands::human_review::check_completable(state, &task) {
         return Err(held(why));
     }
-    match crate::commands::human_review::complete_leased(state, task_id).await {
+    let completed = if fresh {
+        crate::commands::human_review::complete_leased(state, task_id).await
+    } else {
+        crate::commands::human_review::complete_leased_unsuperseded(state, task_id).await
+    };
+    match completed {
         Ok(done) => Ok(done),
         Err(crate::lifecycle::TerminalizeRefusal::CleanupRefused { .. }) => current(state, task_id).await,
         Err(other) => Err(held(other.to_string())),
@@ -1026,7 +1049,7 @@ async fn resume_locked(state: &crate::AppState, task_id: Uuid) -> Result<Task, S
     let repo = Path::new(&repo_path);
     let plan = plan_of(&record);
     match git::observe(repo, &plan).await? {
-        Observed::Applied => finish(state, repo, task_id, &plan).await,
+        Observed::Applied => finish(state, repo, task_id, &plan, false).await,
         Observed::Moved | Observed::Missing => {
             clear_pending(state, repo, task_id, &plan).await?;
             Err(format!(
@@ -1060,7 +1083,7 @@ async fn resume_locked(state: &crate::AppState, task_id: Uuid) -> Result<Task, S
             if let Some(why) = git::not_behind_origin(repo, &p.target, p.local_is_base).await? {
                 return Err(why);
             }
-            apply(state, &repo_path, task_id, &plan, record.checkout_path.as_deref()).await
+            apply(state, &repo_path, task_id, &plan, record.checkout_path.as_deref(), false).await
         }
     }
 }
@@ -2721,6 +2744,20 @@ mod tests {
                 assert_eq!(finished.status, TaskStatus::Done, "moved={target_moved}: resuming completes it");
                 assert_eq!(finished.local_integration.unwrap().state, IntegrationState::Integrated);
             }
+        }
+
+        /// Recovery completes an integration recorded earlier. It is not a fresh
+        /// Human decision, so a Stop recorded since then stays in force.
+        #[tokio::test]
+        async fn resuming_a_completing_integration_keeps_a_newer_stop() {
+            let b = board(false, true).await;
+            let executor = crate::test_helpers::attach_test_executor(&b.state());
+            executor.mark_stop_pending_for_test(b.task_id);
+
+            let finished = resume(&b.state(), b.task_id).await.unwrap();
+
+            assert_eq!(finished.status, TaskStatus::Done);
+            assert!(executor.stop_pending_for_test(b.task_id), "recovery keeps the newer Stop");
         }
 
         #[tokio::test]

@@ -703,6 +703,19 @@ pub(crate) async fn complete_leased(
     state: &crate::AppState,
     task_id: Uuid,
 ) -> Result<Task, crate::lifecycle::TerminalizeRefusal> {
+    let done = complete_leased_unsuperseded(state, task_id).await?;
+    // "Complete locally" is a person's move to Done, made under the caller's lease.
+    crate::lifecycle::supersede_pending_stop(crate::commands::task::executor_of(state), task_id);
+    Ok(done)
+}
+
+/// [`complete_leased`] without the lifecycle supersede. Recovery of an older
+/// integration calls this: completing from a recorded plan is not a fresh
+/// Human decision, so a Stop recorded since then stays in force.
+pub(crate) async fn complete_leased_unsuperseded(
+    state: &crate::AppState,
+    task_id: Uuid,
+) -> Result<Task, crate::lifecycle::TerminalizeRefusal> {
     let record = |staged: &mut HashMap<Uuid, Task>| {
         if let Some(t) = staged.get_mut(&task_id) {
             t.overall_progress = 100;
@@ -712,13 +725,14 @@ pub(crate) async fn complete_leased(
     };
     let mut request = crate::lifecycle::TerminalizeRequest::new(TaskStatus::Done);
     request.on_success = Some(&record);
-    crate::lifecycle::terminalize_leased(
+    let done = crate::lifecycle::terminalize_leased(
         crate::commands::task::terminalize_ctx(state),
         task_id,
         crate::lifecycle::Origin::User,
         request,
     )
-    .await
+    .await?;
+    Ok(done)
 }
 
 async fn record_approval(
@@ -849,6 +863,7 @@ async fn request_changes(
                 .to_string(),
         );
     }
+    crate::lifecycle::supersede_pending_stop(running, task_id);
     Ok(task)
 }
 
