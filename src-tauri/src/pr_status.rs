@@ -567,6 +567,17 @@ pub struct PrStatuses {
     /// comparison, never across a network call and never while waiting for a
     /// Task lifecycle lease.
     gates: std::sync::Mutex<HashMap<PrKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// Set once the background poll stops. Each poll's `gh` run watches it: a
+    /// run in flight is killed and a new poll run is never started. Admitted
+    /// refreshes do not watch it, so an orderly shutdown lets them finish.
+    polls_stopping: tokio::sync::watch::Sender<bool>,
+    /// Never set. An admitted refresh watches it, so its `gh` runs to completion
+    /// or to its timeout, and is ended with the process if the process ends first.
+    admitted: tokio::sync::watch::Sender<bool>,
+    /// Signalled when a caller joins an attempt already in flight, so a test
+    /// can wait for the join itself rather than for a fixed time.
+    #[cfg(test)]
+    joined: tokio::sync::Notify,
 }
 
 /// What an attempt settled with, once it has: the answer its own caller got.
@@ -622,7 +633,26 @@ impl PrStatuses {
             backoff: std::sync::Mutex::new(HashMap::new()),
             readings: std::sync::atomic::AtomicU64::new(0),
             gates: std::sync::Mutex::new(HashMap::new()),
+            polls_stopping: tokio::sync::watch::channel(false).0,
+            admitted: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
+            joined: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Stop the background poll's GitHub requests. Requests the poll has in
+    /// flight are killed now, and it starts no new one, so shutdown never waits
+    /// on a slow poll. Admitted refreshes keep running, so an orderly shutdown
+    /// lets them finish. A stopped request is recorded as a failure like any other.
+    pub fn stop_polls(&self) {
+        self.polls_stopping.send_replace(true);
+    }
+
+    /// Whether the background poll has been stopped. A poll's answer that was
+    /// joined from an admitted refresh is still a poll answer, so the poll checks
+    /// this before it writes any Task state from it.
+    pub fn polls_stopped(&self) -> bool {
+        *self.polls_stopping.borrow()
     }
 
     /// Ask GitHub for `key`'s status now and record the answer.
@@ -638,8 +668,18 @@ impl PrStatuses {
     /// is under way waits for it to settle and answers with what it recorded,
     /// so a refresh and the background poll never both ask for the same pull
     /// request at once. If that attempt is cancelled before it records
-    /// anything, the waiting call asks itself.
+    /// anything, or it recorded only a stop of the background poll while this
+    /// call is still live, the waiting call asks itself.
     pub async fn refresh(&self, key: &PrKey) -> Result<PrObservation, PrFetchError> {
+        self.refresh_within(key, self.admitted.subscribe()).await
+    }
+
+    /// [`Self::refresh`], with the `gh` runs it starts watching `stop`.
+    async fn refresh_within(
+        &self,
+        key: &PrKey,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PrObservation, PrFetchError> {
         loop {
             let now = Utc::now();
             if let Some(until) = self.held_until(key, now) {
@@ -648,14 +688,30 @@ impl PrStatuses {
             let claim = match self.claim(key) {
                 Ok(claim) => claim,
                 Err(mut attempt) => {
-                    if let Ok(settled) = attempt.wait_for(|settled| settled.is_some()).await {
-                        // The attempt's own answer, not the cache's: a newer attempt may
-                        // have replaced the entry before this caller resumed.
-                        if let Some(answer) = (*settled).clone() {
-                            return answer;
+                    // Wait for the request under way, or for this caller's own
+                    // stop. A stop of this scope ends the wait with its error.
+                    let mut own_stop = stop.clone();
+                    tokio::select! {
+                        settled = attempt.wait_for(|settled| settled.is_some()) => {
+                            if let Ok(settled) = settled {
+                                // The attempt's own answer, not the cache's: a newer attempt may
+                                // have replaced the entry before this caller resumed.
+                                if let Some(answer) = (*settled).clone() {
+                                    // A poll's stop settled the request. A caller whose
+                                    // scope is still open asks again rather than inherit it.
+                                    let inherited_stop = matches!(
+                                        &answer,
+                                        Err(error) if error.message == STOPPED_MESSAGE
+                                    );
+                                    if !inherited_stop || *stop.borrow() {
+                                        return answer;
+                                    }
+                                }
+                            }
+                            continue;
                         }
+                        _ = own_stop.wait_for(|stopped| *stopped) => return Err(stopped()),
                     }
-                    continue;
                 }
             };
             // An attempt that settled between the check above and the claim
@@ -666,7 +722,7 @@ impl PrStatuses {
                 return Err(PrFetchError::refresh_held(until - now));
             }
             let started = Utc::now();
-            let result = self.fetch(key).await;
+            let result = self.fetch(key, stop.clone()).await;
             let answer = self.settle(key, started, Utc::now(), result).await;
             claim.settled(&answer);
             return answer;
@@ -688,7 +744,10 @@ impl PrStatuses {
     fn claim(&self, key: &PrKey) -> Result<InFlight<'_>, tokio::sync::watch::Receiver<SettledAnswer>> {
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sender) = in_flight.get(key) {
-            return Err(sender.subscribe());
+            let joined = sender.subscribe();
+            #[cfg(test)]
+            self.joined.notify_one();
+            return Err(joined);
         }
         let (sender, _) = tokio::sync::watch::channel(None);
         in_flight.insert(key.clone(), sender);
@@ -766,6 +825,16 @@ impl PrStatuses {
     pub async fn refresh_each(&self, keys: Vec<PrKey>) -> Vec<(PrKey, Result<PrObservation, PrFetchError>)> {
         in_order_bounded(keys, CONCURRENCY, |key| async move {
             let answer = self.refresh(&key).await;
+            (key, answer)
+        })
+        .await
+    }
+
+    /// [`Self::refresh_each`] for the background poll: its `gh` runs stop with
+    /// [`Self::stop_polls`] and not otherwise.
+    pub async fn poll_each(&self, keys: Vec<PrKey>) -> Vec<(PrKey, Result<PrObservation, PrFetchError>)> {
+        in_order_bounded(keys, CONCURRENCY, |key| async move {
+            let answer = self.refresh_within(&key, self.polls_stopping.subscribe()).await;
             (key, answer)
         })
         .await
@@ -919,10 +988,14 @@ impl PrStatuses {
         }
     }
 
-    async fn fetch(&self, key: &PrKey) -> Result<PrStatus, PrFetchError> {
+    async fn fetch(
+        &self,
+        key: &PrKey,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<PrStatus, PrFetchError> {
         let number = key.number.to_string();
         let args = ["pr", "view", number.as_str(), "--repo", key.repo.as_str(), "--json", FIELDS];
-        let stdout = run_bounded(&self.program, &args, self.timeout).await?;
+        let stdout = run_bounded(&self.program, &args, self.timeout, stop).await?;
         let json: Value = serde_json::from_slice(&stdout).map_err(|e| {
             PrFetchError::new(PrFetchErrorKind::Failed, format!("GitHub's answer could not be read: {e}"))
         })?;
@@ -931,13 +1004,23 @@ impl PrStatuses {
 }
 
 /// Run `program` with `args` and return its standard output, or stop it once
-/// `timeout` has passed.
+/// `timeout` has passed or `stop` is set.
 ///
-/// The child leads its own process group, and a timeout kills the whole group
-/// before reaping the leader, so nothing it started is left behind.
-async fn run_bounded(program: &OsString, args: &[&str], timeout: Duration) -> Result<Vec<u8>, PrFetchError> {
+/// The child leads its own process group, and a timeout or a stop kills the
+/// whole group before reaping the leader, so nothing it started is left
+/// behind. Linux also signals the child if this process dies without running
+/// any cleanup (see [`die_with_parent`]).
+async fn run_bounded(
+    program: &OsString,
+    args: &[&str],
+    timeout: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<Vec<u8>, PrFetchError> {
     use tokio::io::AsyncReadExt;
 
+    if *stop.borrow() {
+        return Err(stopped());
+    }
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -949,6 +1032,8 @@ async fn run_bounded(program: &OsString, args: &[&str], timeout: Duration) -> Re
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    die_with_parent(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -961,57 +1046,121 @@ async fn run_bounded(program: &OsString, args: &[&str], timeout: Duration) -> Re
         }
     })?;
     let pid = child.id();
+    // Armed until the call finishes: if it is cancelled first, the group goes.
+    let mut group = GroupGuard(pid);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
-    let finished = tokio::time::timeout(timeout, async {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let read_out = async {
-            if let Some(pipe) = stdout_pipe.as_mut() {
-                let _ = pipe.read_to_end(&mut stdout).await;
-            }
-        };
-        let read_err = async {
-            if let Some(pipe) = stderr_pipe.as_mut() {
-                let _ = pipe.read_to_end(&mut stderr).await;
-            }
-        };
-        tokio::join!(read_out, read_err);
-        let status = child.wait().await;
-        (status, stdout, stderr)
-    })
-    .await;
+    let finished = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => None,
+        done = tokio::time::timeout(timeout, async {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let read_out = async {
+                if let Some(pipe) = stdout_pipe.as_mut() {
+                    let _ = pipe.read_to_end(&mut stdout).await;
+                }
+            };
+            let read_err = async {
+                if let Some(pipe) = stderr_pipe.as_mut() {
+                    let _ = pipe.read_to_end(&mut stderr).await;
+                }
+            };
+            tokio::join!(read_out, read_err);
+            let status = child.wait().await;
+            (status, stdout, stderr)
+        }) => Some(done),
+    };
+    group.0 = None;
 
     match finished {
-        Ok((Ok(status), stdout, _)) if status.success() => Ok(stdout),
-        Ok((Ok(status), _, stderr)) => {
+        None => {
+            kill_group(pid, &mut child).await;
+            Err(stopped())
+        }
+        Some(Ok((Ok(status), stdout, _))) if status.success() => Ok(stdout),
+        Some(Ok((Ok(status), _, stderr))) => {
             Err(PrFetchError::from_exit(status.code(), &String::from_utf8_lossy(&stderr)))
         }
-        Ok((Err(e), _, _)) => Err(PrFetchError::new(
+        Some(Ok((Err(e), _, _))) => Err(PrFetchError::new(
             PrFetchErrorKind::Failed,
             format!("GitHub CLI could not be waited for: {e}"),
         )),
-        Err(_) => {
-            // The leader has not been reaped (the wait above never
-            // completed), so its pid is still this group's id and cannot
-            // have been reused.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                // Safety: `pid` leads a process group this function created
-                // with `process_group(0)`, and it is not yet reaped.
-                unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = pid;
-            let _ = child.kill().await;
+        Some(Err(_)) => {
+            kill_group(pid, &mut child).await;
             Err(PrFetchError::new(
                 PrFetchErrorKind::Timeout,
                 format!("GitHub did not answer within {} seconds", timeout.as_secs()),
             ))
         }
+    }
+}
+
+/// The message of the error a stopped check records. A waiter recognises it by
+/// this text, so a stop never reaches a caller whose own scope is still open.
+const STOPPED_MESSAGE: &str = "the application is shutting down, so the status check was stopped";
+
+fn stopped() -> PrFetchError {
+    PrFetchError::new(PrFetchErrorKind::Failed, STOPPED_MESSAGE)
+}
+
+/// Kills the process group that `pid` leads when dropped. `kill_on_drop`
+/// reaches only the leader, so a `gh` whose call is cancelled would otherwise
+/// leave what it started behind. Disarmed once the call finishes on its own.
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0 {
+            // Safety: as in `kill_group`. While the guard is armed the call has
+            // not reaped its leader, so `pid` still names this group.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Kill the process group that `pid` leads, then reap the leader. The leader
+/// has not been reaped yet, so its pid still names this group.
+async fn kill_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // Safety: `pid` leads a process group this function created with
+        // `process_group(0)`, and it is not yet reaped.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill().await;
+}
+
+/// Ask the kernel to SIGKILL the child when this process dies, however it
+/// dies. An orderly stop already kills the group; a process that is killed or
+/// aborts runs no cleanup, and without this its `gh` would outlive it, still
+/// carrying the application's environment. The signal follows the thread that
+/// forked the child, and the runtime's worker threads last as long as the
+/// process does.
+#[cfg(target_os = "linux")]
+fn die_with_parent(cmd: &mut tokio::process::Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // Safety: the closure runs between fork and exec, so it makes only
+    // async-signal-safe calls and allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The parent may have died before the request above took effect.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1790,6 +1939,180 @@ esac"#,
             assert_eq!(err.kind, PrFetchErrorKind::NotInstalled, "{err:?}");
         }
 
+        /// The pid the stand-in `gh` in `dir` wrote, once it has started.
+        fn pid_of(dir: &std::path::Path) -> Option<i32> {
+            std::fs::read_to_string(dir.join("pid")).ok()?.trim().parse().ok()
+        }
+
+        /// Waits until `holds` is true, failing the test after a long deadline.
+        async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !holds() {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// The stand-in writes its pid, then `exec`s a sleep that keeps it:
+        /// the process the poll started is the one that blocks.
+        const BLOCKING_GH: &str = r#"echo $$ > "$(dirname "$0")/pid"; exec sleep 600"#;
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn stopping_the_polls_ends_a_poll_in_flight_and_the_gh_it_started() {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = script(dir.path(), BLOCKING_GH);
+            let statuses = std::sync::Arc::new(PrStatuses::with_program(gh, Duration::from_secs(600)));
+            let key = PrKey::new("o/r", 1);
+            let poll = tokio::spawn({
+                let statuses = std::sync::Arc::clone(&statuses);
+                async move { statuses.poll_each(vec![key]).await.remove(0).1 }
+            });
+            until("the gh process to start", || pid_of(dir.path()).is_some()).await;
+            let pid = pid_of(dir.path()).unwrap();
+            assert!(alive(pid));
+
+            // Shutdown starts with the poll still waiting on GitHub: it must
+            // not have to wait for that answer.
+            statuses.stop_polls();
+            let answer = tokio::time::timeout(Duration::from_secs(10), poll)
+                .await
+                .expect("the poll ends once stopped")
+                .unwrap();
+            assert_eq!(answer.unwrap_err().kind, PrFetchErrorKind::Failed);
+            assert!(!alive(pid), "the gh of a stopped poll is still running");
+        }
+
+        #[tokio::test]
+        async fn a_poll_asked_after_stopping_starts_no_gh() {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = script(dir.path(), r#"touch "$(dirname "$0")/started""#);
+            let statuses = PrStatuses::with_program(gh, Duration::from_secs(10));
+            statuses.stop_polls();
+            let answer = statuses.poll_each(vec![PrKey::new("o/r", 1)]).await.remove(0).1;
+            assert!(answer.is_err());
+            assert!(!dir.path().join("started").exists(), "a stopped poll started gh");
+        }
+
+        /// Stopping the polls must not refuse an admitted refresh (a publication
+        /// or merge read): it still asks GitHub during an orderly shutdown.
+        #[tokio::test]
+        async fn an_admitted_refresh_still_asks_github_after_the_polls_stop() {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = script(dir.path(), r#"touch "$(dirname "$0")/started"; echo '{"state":"OPEN"}'"#);
+            let statuses = PrStatuses::with_program(gh, Duration::from_secs(10));
+            statuses.stop_polls();
+            let answer = statuses.refresh(&PrKey::new("o/r", 1)).await;
+            assert!(answer.is_ok(), "an admitted refresh was refused: {answer:?}");
+            assert!(dir.path().join("started").exists(), "the admitted refresh did not ask GitHub");
+        }
+
+        /// An admitted refresh that joined the poll's request in flight must not
+        /// inherit the poll's stop: once the poll stops, it asks GitHub itself.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_admitted_refresh_that_joined_a_poll_asks_github_itself_once_the_poll_stops() {
+            let dir = tempfile::tempdir().unwrap();
+            // The first call blocks until it is stopped; later calls answer.
+            let body = r#"if [ -e "$(dirname "$0")/asked" ]; then echo '{"state":"OPEN"}'; else touch "$(dirname "$0")/asked"; echo $$ > "$(dirname "$0")/pid"; exec sleep 600; fi"#;
+            let gh = script(dir.path(), body);
+            let statuses = std::sync::Arc::new(PrStatuses::with_program(gh, Duration::from_secs(600)));
+            let key = PrKey::new("o/r", 1);
+            let poll = tokio::spawn({
+                let statuses = std::sync::Arc::clone(&statuses);
+                let key = key.clone();
+                async move { statuses.poll_each(vec![key]).await.remove(0).1 }
+            });
+            until("the poll's gh to start", || dir.path().join("asked").exists()).await;
+            let admitted = tokio::spawn({
+                let statuses = std::sync::Arc::clone(&statuses);
+                let key = key.clone();
+                async move { statuses.refresh(&key).await }
+            });
+            // Stop only once the admitted refresh has joined the request the poll
+            // has under way: the join is signalled at the subscription itself.
+            tokio::time::timeout(Duration::from_secs(10), statuses.joined.notified())
+                .await
+                .expect("the admitted refresh joined the poll's request");
+
+            statuses.stop_polls();
+            let polled = tokio::time::timeout(Duration::from_secs(10), poll)
+                .await
+                .expect("the poll ends once stopped")
+                .unwrap();
+            assert!(polled.is_err(), "the stopped poll records its stop");
+            let answer = tokio::time::timeout(Duration::from_secs(10), admitted)
+                .await
+                .expect("the admitted refresh ends")
+                .unwrap();
+            assert!(answer.is_ok(), "the admitted refresh inherited the poll's stop: {answer:?}");
+        }
+
+        /// Set in the child that the abrupt-death test starts. Its value is the
+        /// directory holding the stand-in `gh`.
+        const DYING_CHILD: &str = "SLASHIT_TEST_POLL_DYING_CHILD";
+
+        /// Sends SIGKILL to the application while a poll's `gh` is running,
+        /// then checks that the `gh` dies too. No cleanup runs in the killed
+        /// process, so only the kernel's parent-death signal can reach it.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_gh_started_by_a_poll_dies_with_an_application_killed_mid_poll() {
+            if let Some(dir) = std::env::var_os(DYING_CHILD) {
+                let dir = std::path::PathBuf::from(dir);
+                let statuses = std::sync::Arc::new(PrStatuses::with_program(dir.join("gh"), Duration::from_secs(600)));
+                let _poll = tokio::spawn({
+                    let statuses = std::sync::Arc::clone(&statuses);
+                    async move { statuses.refresh(&PrKey::new("o/r", 1)).await }
+                });
+                until("the gh process to start", || pid_of(&dir).is_some()).await;
+                // SAFETY: raising SIGKILL on this process; it does not return.
+                unsafe {
+                    libc::raise(libc::SIGKILL);
+                }
+                unreachable!("SIGKILL ends this process");
+            }
+
+            use std::os::unix::process::ExitStatusExt;
+            let dir = tempfile::tempdir().unwrap();
+            script(dir.path(), BLOCKING_GH);
+            // Run only this test, in a child process that is then killed.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pr_status::tests::process::a_gh_started_by_a_poll_dies_with_an_application_killed_mid_poll",
+                    "--test-threads=1",
+                ])
+                .env(DYING_CHILD, dir.path())
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "the child should die by SIGKILL: {status}");
+            let pid = pid_of(dir.path()).expect("the gh process started before the kill");
+            until("the gh process to die with its parent", || !alive(pid)).await;
+        }
+
+        /// Cancelling the call that started a `gh` ends the `gh` and what it
+        /// started. The stand-in's child stays in the group without leading it,
+        /// so only the group kill can reach it.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn cancelling_a_poll_ends_the_gh_group_it_started() {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = script(dir.path(), r#"sleep 600 & echo $! > "$(dirname "$0")/pid"; wait"#);
+            let statuses = std::sync::Arc::new(PrStatuses::with_program(gh, Duration::from_secs(600)));
+            let poll = tokio::spawn({
+                let statuses = std::sync::Arc::clone(&statuses);
+                async move { statuses.refresh(&PrKey::new("o/r", 1)).await }
+            });
+            until("the gh child to start", || pid_of(dir.path()).is_some()).await;
+            let child = pid_of(dir.path()).unwrap();
+            assert!(alive(child));
+
+            poll.abort();
+            assert!(poll.await.is_err_and(|e| e.is_cancelled()), "the poll was cancelled");
+            until("the gh child to end with its group", || !alive(child)).await;
+        }
+
         #[tokio::test]
         async fn overlapping_refreshes_of_one_pull_request_ask_gh_once() {
             let dir = tempfile::tempdir().unwrap();
@@ -1891,6 +2214,7 @@ esac"#,
             );
         }
 
+        #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn a_hung_gh_is_stopped_with_everything_it_started() {
             let dir = tempfile::tempdir().unwrap();

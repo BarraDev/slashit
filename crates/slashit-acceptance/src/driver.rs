@@ -180,20 +180,38 @@ impl Session {
     ///
     /// A Tauri window appears long before WASM has mounted anything, so
     /// "the process is alive" is not readiness. This is.
+    ///
+    /// thirtyfour's own wait retries only a missing element; any other
+    /// WebDriver error ends it at once. A freshly restarted session answered
+    /// its first query with a transient status 500, so the query is retried
+    /// here until the same deadline. The deadline and the query are unchanged.
     async fn wait_until_mounted(driver: &WebDriver) -> Result<()> {
-        driver
-            .query(By::Css(ROOT_ELEMENT))
-            .wait(MOUNT_TIMEOUT, POLL)
-            .exists()
-            .await
-            .with_context(|| {
-                format!(
-                    "the Leptos application never mounted: {ROOT_ELEMENT} did not appear \
-                     within {}s",
-                    MOUNT_TIMEOUT.as_secs()
-                )
-            })?;
-        Ok(())
+        let started = Instant::now();
+        let mut last_error = None;
+        loop {
+            // Each query is cut at the mount deadline. Otherwise a query that
+            // hangs would run to the client's own, much longer, request timeout.
+            let remaining = MOUNT_TIMEOUT.saturating_sub(started.elapsed());
+            match tokio::time::timeout(remaining, driver.query(By::Css(ROOT_ELEMENT)).nowait().exists()).await {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => last_error = Some(error.to_string()),
+                Err(_) => {
+                    last_error = Some("the WebDriver query did not answer before the mount deadline".into());
+                    break;
+                }
+            }
+            if started.elapsed() >= MOUNT_TIMEOUT {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        bail!(
+            "the Leptos application never mounted: {ROOT_ELEMENT} did not appear within {:.1}s \
+             (last error: {})",
+            started.elapsed().as_secs_f64(),
+            last_error.as_deref().unwrap_or("none; the element was absent")
+        );
     }
 
     pub fn driver(&self) -> &WebDriver {
