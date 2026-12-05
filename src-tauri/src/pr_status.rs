@@ -488,6 +488,10 @@ pub struct PrStatuses {
     /// Never set. An admitted refresh watches it, so its `gh` runs to completion
     /// or to its timeout, and is ended with the process if the process ends first.
     admitted: tokio::sync::watch::Sender<bool>,
+    /// Signalled when a caller joins an attempt already in flight, so a test
+    /// can wait for the join itself rather than for a fixed time.
+    #[cfg(test)]
+    joined: tokio::sync::Notify,
 }
 
 /// The claim on one pull request's attempt in flight. Dropping it ends the
@@ -538,6 +542,8 @@ impl PrStatuses {
             backoff: std::sync::Mutex::new(HashMap::new()),
             polls_stopping: tokio::sync::watch::channel(false).0,
             admitted: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
+            joined: tokio::sync::Notify::new(),
         }
     }
 
@@ -642,7 +648,10 @@ impl PrStatuses {
     fn claim(&self, key: &PrKey) -> Result<InFlight<'_>, tokio::sync::watch::Receiver<bool>> {
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sender) = in_flight.get(key) {
-            return Err(sender.subscribe());
+            let joined = sender.subscribe();
+            #[cfg(test)]
+            self.joined.notify_one();
+            return Err(joined);
         }
         let (sender, _) = tokio::sync::watch::channel(false);
         in_flight.insert(key.clone(), sender);
@@ -1760,8 +1769,11 @@ esac"#,
                 let key = key.clone();
                 async move { statuses.refresh(&key).await }
             });
-            // Let the admitted refresh join the request the poll has under way.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Stop only once the admitted refresh has joined the request the poll
+            // has under way: the join is signalled at the subscription itself.
+            tokio::time::timeout(Duration::from_secs(10), statuses.joined.notified())
+                .await
+                .expect("the admitted refresh joined the poll's request");
 
             statuses.stop_polls();
             let polled = tokio::time::timeout(Duration::from_secs(10), poll)
