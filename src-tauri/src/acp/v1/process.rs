@@ -230,7 +230,7 @@ pub(super) fn spawn_with(
         if let Err(message) = recorded {
             // The group is ended here, while the lock is still held, so no
             // provider runs that a later attempt could not account for.
-            end_unsupervised(child, pid, held);
+            end_unsupervised(child, pid, held, kernel.as_ref());
             return Err(AcpError::Spawn(excerpt(&format!(
                 "the provider's lease could not be recorded, so it was ended: {message}"
             ))));
@@ -240,7 +240,7 @@ pub(super) fn spawn_with(
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
-        end_unsupervised(child, pid, held);
+        end_unsupervised(child, pid, held, kernel.as_ref());
         return Err(AcpError::Spawn("the provider's pipes were not captured".into()));
     };
 
@@ -268,17 +268,45 @@ pub(super) fn spawn_with(
     })
 }
 
-/// Ends a child that no supervisor owns, and drops `held` only once the child
-/// has been reaped. Used when a start fails after the spawn.
-fn end_unsupervised(mut child: Child, pid: Option<u32>, held: Box<dyn Send>) {
-    // The child is still unreaped here, so its group id is ours to signal.
-    if let Some(pid) = pid {
-        let _ = SystemKernel.kill_group(pid);
+/// Holds `inner` for a process and reports, once `inner` is released, that the
+/// process has been reaped. A guard that is never released never reports.
+pub(crate) fn reap_signal(
+    inner: Box<dyn Send>,
+) -> (Box<dyn Send>, tokio::sync::oneshot::Receiver<()>) {
+    struct ReapGuard {
+        inner: Option<Box<dyn Send>>,
+        reaped: Option<tokio::sync::oneshot::Sender<()>>,
     }
+    impl Drop for ReapGuard {
+        fn drop(&mut self) {
+            drop(self.inner.take());
+            if let Some(reaped) = self.reaped.take() {
+                let _ = reaped.send(());
+            }
+        }
+    }
+    let (reaped, report) = tokio::sync::oneshot::channel();
+    (Box::new(ReapGuard { inner: Some(inner), reaped: Some(reaped) }), report)
+}
+
+/// Ends a child that no supervisor owns. `held` is released only once the child
+/// has been reaped and its group kill succeeded. A group whose kill failed may
+/// still run, so `held` is kept for the life of the process instead: its end is
+/// never reported, and the directory it guards stays in place.
+fn end_unsupervised(mut child: Child, pid: Option<u32>, held: Box<dyn Send>, kernel: &dyn Kernel) {
+    // The child is still unreaped here, so its group id is ours to signal.
+    let group_ended = match pid {
+        Some(pid) => kernel.kill_group(pid).is_ok(),
+        None => true,
+    };
     let _ = child.start_kill();
     tokio::spawn(async move {
         let _ = child.wait().await;
-        drop(held);
+        if group_ended {
+            drop(held);
+        } else {
+            std::mem::forget(held);
+        }
     });
 }
 
@@ -591,6 +619,31 @@ mod tests {
             .expect("the supervisor is running")
             .clone();
         report.expect("a report").expect("the child was reaped")
+    }
+
+    #[tokio::test]
+    async fn a_group_whose_kill_fails_is_never_reported_ended() {
+        let kernel = Scripted::new(Vec::new(), Some("killpg refused"));
+        let child = Command::new("sleep").arg("30").spawn().expect("spawn");
+        let pid = child.id();
+        let (held, reaped) = reap_signal(Box::new(()));
+        end_unsupervised(child, pid, held, &*kernel);
+        let report = tokio::time::timeout(std::time::Duration::from_millis(500), reaped).await;
+        assert!(report.is_err(), "a group whose kill failed must not report its end");
+    }
+
+    #[tokio::test]
+    async fn a_killed_group_reports_its_end_once_its_child_is_reaped() {
+        let kernel = Scripted::new(Vec::new(), None);
+        let child = Command::new("sleep").arg("30").spawn().expect("spawn");
+        let pid = child.id();
+        let (held, reaped) = reap_signal(Box::new(()));
+        end_unsupervised(child, pid, held, &*kernel);
+        tokio::time::timeout(LONG, reaped)
+            .await
+            .expect("the end is reported in time")
+            .expect("the end is reported");
+        assert_eq!(kernel.kill_calls.load(SeqCst), 1);
     }
 
     #[tokio::test]

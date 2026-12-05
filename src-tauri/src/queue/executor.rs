@@ -152,15 +152,18 @@ fn workspace_context(root: &std::path::Path) -> WorkspaceContext {
 struct StartFailure {
     message: String,
     refused_before_spawn: bool,
+    /// Resolves once the process the start spawned has been reaped. Present only
+    /// for a failure after a spawn; see `OpenCodeStartError::reaped`.
+    reaped: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl StartFailure {
     fn refused(message: String) -> Self {
-        Self { message, refused_before_spawn: true }
+        Self { message, refused_before_spawn: true, reaped: None }
     }
 
     fn failed(message: String) -> Self {
-        Self { message, refused_before_spawn: false }
+        Self { message, refused_before_spawn: false, reaped: None }
     }
 }
 
@@ -269,7 +272,11 @@ async fn start_opencode_run(
         lease,
     )
     .await
-    .map_err(StartFailure::failed)
+    .map_err(|e| StartFailure {
+        message: e.message,
+        refused_before_spawn: false,
+        reaped: e.reaped,
+    })
 }
 
 /// A start failure that was not a refusal may have spawned a process, so it is
@@ -2249,14 +2256,49 @@ const START_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// bound. `runner` keeps a started run between attempts. `Ok` means the end is
 /// confirmed; `Err` means it is not yet, and the caller must keep `start` and
 /// `runner` alive and try again rather than drop them.
+/// Waits, bounded, for a reap report kept from an earlier attempt. The report is
+/// kept until it arrives, so a later attempt waits for the same process.
+async fn await_reap(reaped: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> Result<(), String> {
+    let Some(report) = reaped.as_mut() else {
+        return Ok(());
+    };
+    match tokio::time::timeout(START_REAP_TIMEOUT, report).await {
+        Ok(Ok(())) => {
+            *reaped = None;
+            Ok(())
+        }
+        Ok(Err(_)) => Err(
+            "The provider started and was stopped, but its process end was not reported.".to_string(),
+        ),
+        Err(_) => Err(format!(
+            "The provider started and was stopped, but its process was not confirmed reaped within {} seconds.",
+            START_REAP_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 async fn end_interrupted_start(
     start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, StartFailure>>>,
     runner: &mut Option<CodingRunner>,
+    reaped: &mut Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), String> {
+    if reaped.is_some() {
+        return await_reap(reaped).await;
+    }
     if runner.is_none() {
         match tokio::time::timeout(START_END_TIMEOUT, start).await {
-            // Nothing was started, or the start failed and released what it had.
-            Ok(Err(_)) => return Ok(()),
+            // A refused start never spawned a process.
+            Ok(Err(failure)) if failure.refused_before_spawn => return Ok(()),
+            // A failure after a spawn is ended only once its process is reaped.
+            Ok(Err(failure)) => {
+                if let Some(report) = failure.reaped {
+                    *reaped = Some(report);
+                    return await_reap(reaped).await;
+                }
+                // No report: nothing was spawned by this start. A Claude start
+                // failure has no report yet, so that residual is recorded, not fixed.
+                return Ok(());
+            }
             Ok(Ok(started)) => *runner = Some(started),
             Err(_) => {
                 return Err(format!(
@@ -6844,11 +6886,12 @@ impl TaskExecutor {
                     // dropping signals the group without reaping it. A stop that
                     // waits on this owner is refused, not answered as ended.
                     let mut interrupted_runner = None;
+                    let mut interrupted_reaped = None;
                     let mut delay = START_END_TIMEOUT;
                     let mut attempts: u32 = 0;
                     let mut last_report: Option<std::time::Instant> = None;
                     loop {
-                        match end_interrupted_start(start.as_mut(), &mut interrupted_runner).await {
+                        match end_interrupted_start(start.as_mut(), &mut interrupted_runner, &mut interrupted_reaped).await {
                             Ok(()) => break,
                             Err(message) => {
                                 attempts = attempts.saturating_add(1);
@@ -31853,5 +31896,53 @@ VERDICT: APPROVED"
             !running,
             "dropping the review left its CLI (pid {pid}) running"
         );
+    }
+}
+
+#[cfg(test)]
+mod interrupted_start_tests {
+    use super::*;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn a_failed_start_is_not_ended_while_its_process_is_unreaped() {
+        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
+        let failure = Err(StartFailure {
+            message: "spawned".into(),
+            refused_before_spawn: false,
+            reaped: Some(unreaped),
+        });
+        let mut start = std::pin::pin!(ready(failure));
+        let (mut runner, mut reaped) = (None, None);
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
+        // Keeps the sender alive, so the report never arrives.
+        let _keep = report;
+        assert!(result.is_err(), "an unreaped process must not be reported ended");
+        assert!(reaped.is_some(), "the report is kept for the next attempt");
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_is_ended_once_its_process_is_reaped() {
+        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
+        report.send(()).expect("the receiver is alive");
+        let failure = Err(StartFailure {
+            message: "spawned".into(),
+            refused_before_spawn: false,
+            reaped: Some(unreaped),
+        });
+        let mut start = std::pin::pin!(ready(failure));
+        let (mut runner, mut reaped) = (None, None);
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
+        assert!(result.is_ok(), "a reaped process is ended: {result:?}");
+        assert!(reaped.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_is_ended_without_a_report() {
+        let failure = Err::<CodingRunner, _>(StartFailure::refused("refused".into()));
+        let mut start = std::pin::pin!(ready(failure));
+        let (mut runner, mut reaped) = (None, None);
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
+        assert!(result.is_ok(), "a refused start spawned nothing: {result:?}");
     }
 }

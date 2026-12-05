@@ -72,8 +72,8 @@ impl CodingRunner {
     pub async fn start_opencode(
         config: OpenCodeRunConfig,
         lease: Option<ProviderLease>,
-    ) -> Result<Self, String> {
-        OpenCodeRunner::start(config, lease).await.map(Self::OpenCode)
+    ) -> Result<Self, crate::agents::opencode_run::OpenCodeStartError> {
+        OpenCodeRunner::start_reporting(config, lease).await.map(Self::OpenCode)
     }
 
     /// Subscribe to the run's events. See [`ClaudeRunner::subscribe`].
