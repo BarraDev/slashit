@@ -6616,6 +6616,11 @@ async fn publish_approved_to_existing_pr(
         // Already on the remote (an earlier attempt pushed it): the outcome is
         // still recorded, so the link that follows finds the evidence it needs.
         RemoteBranchRelation::At | RemoteBranchRelation::Contains => {
+            // The pull request carries the delivery from here on, so a failed
+            // evidence write is reported with its URL, not as an unpublished attempt.
+            if let Some(authorized) = exact {
+                authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
+            }
             return publication::record_approved_publication(state, task_id, branch, tip, pr_url).await;
         }
         RemoteBranchRelation::Missing | RemoteBranchRelation::Other => {}
@@ -6647,6 +6652,9 @@ async fn publish_approved_to_existing_pr(
     // The push landed at `tip`: record the outcome before the caller links the
     // pull request. A failed record holds the link, and the retry finds the
     // remote At `tip` and records it then.
+    if let Some(authorized) = exact {
+        authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
+    }
     publication::record_approved_publication(state, task_id, branch, tip, pr_url).await
 }
 
