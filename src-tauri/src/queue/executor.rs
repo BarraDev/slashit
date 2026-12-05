@@ -4154,6 +4154,11 @@ impl TaskExecutor {
         if self.task_project_removed(task_id).await {
             return Ok(());
         }
+        // A merge recorded after the dispatch check is final. Under the lease, an
+        // open or closed reading moves no Task and ends no owner.
+        if self.merge_on_record(task_id, key).await {
+            return Ok(());
+        }
         // The admission boundary, under the lease and before any owner is
         // ended or any Task is written. A reading a newer publication replaced
         // (same state and head or not) authorizes nothing and records nothing;
@@ -4348,6 +4353,12 @@ impl TaskExecutor {
             .get(&task_id)
             .is_some_and(|t| in_pr_lifecycle(t) && links_pull_request(t, key))
         {
+            return;
+        }
+        // An earlier observation that held the lease first may already have recorded
+        // this merge and stopped at a blocker. That merge is final: this pass repeats
+        // no terminalization. The next poll repairs any missing merge commit.
+        if self.merge_on_record(task_id, key).await {
             return;
         }
 
