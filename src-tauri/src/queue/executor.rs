@@ -9147,21 +9147,53 @@ impl TaskExecutor {
             tokio::spawn(async move {
                 if guard.recheck().await == StopOutcome::Confirmed {
                     drop(guard);
-                    let requested = attempt.stop_requested();
-                    release_retained_tree(&trees, &events, task_id, &attempt);
-                    if requested {
-                        // The refused Stop is completed here, under the task's lease.
-                        if let Ok(_lease) = lifecycle.acquire(task_id).await {
-                            let _ = Self::settle_stopped_static(
+                    // The attempt stays registered, so admission is still refused,
+                    // until the release below. The release, and the settle of a
+                    // requested Stop, happen under the task's lease: every admission
+                    // and status change takes it too, and a Stop holds it while it
+                    // refuses or completes.
+                    let note = |message: String| {
+                        log.agent_event(AgentEvent::Log {
+                            task_id: task_id.to_string(),
+                            level: LogLevel::Warn,
+                            message,
+                        });
+                    };
+                    let lease = match lifecycle.acquire(task_id).await {
+                        Ok(lease) => lease,
+                        Err(error) => {
+                            note(format!(
+                                "The processes of an earlier AI review are confirmed stopped, \
+                                 but the task's lease was not available ({error}); they are \
+                                 confirmed again on the next poll."
+                            ));
+                            return;
+                        }
+                    };
+                    if retained_trees::holds(&trees, task_id, &attempt) {
+                        if attempt.stop_requested() {
+                            // A refused Stop completes its settle before the tree
+                            // is released; a failed write keeps the tree registered.
+                            if let Err(error) = Self::settle_stopped_static(
                                 &tasks,
                                 &storage,
                                 task_id,
                                 TaskStatus::AiReview,
                                 None,
                             )
-                            .await;
+                            .await
+                            {
+                                note(format!(
+                                    "A refused Stop could not settle its task ({error}); it \
+                                     is retried on the next poll."
+                                ));
+                                drop(lease);
+                                return;
+                            }
                         }
+                        release_retained_tree(&trees, &events, task_id, &attempt);
                     }
+                    drop(lease);
                     return;
                 }
                 // Still unconfirmed: no review owns it any more, so a Stop may
@@ -22409,6 +22441,41 @@ VERDICT: APPROVED"
                 executor.tasks.read().await.get(&task_id).unwrap().status,
                 TaskStatus::AiReview
             );
+        }
+
+        /// The poll pass releases a confirmed tree only under the task's lifecycle
+        /// lease: while another operation holds the lease the tree stays registered,
+        /// so admission stays refused, and it is released once the lease is free.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_poll_pass_release_waits_for_the_task_lease() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            retain_unconfirmed_sleep(&executor, task_id, 0).await;
+
+            let lease = executor
+                .lifecycle
+                .acquire(task_id)
+                .await
+                .expect("the test takes the task's lease");
+            executor.spawn_retained_rechecks();
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+                assert!(
+                    executor.retains_tree(task_id),
+                    "a tree was released while another operation held the task's lease"
+                );
+            }
+            drop(lease);
+
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while executor.retains_tree(task_id) {
+                    executor.spawn_retained_rechecks();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the released lease lets the poll pass release the tree");
         }
 
         /// Number of retained trees the executor holds for `task_id`.
