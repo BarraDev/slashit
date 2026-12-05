@@ -261,8 +261,11 @@ async fn observe_pull_request(
 ) -> Result<(bool, String, bool), String> {
     #[cfg(test)]
     if let Some(fixed) = test_seam::fixed() {
-        // The hook is synchronous, so its effects are in place before this returns.
+        // The hook runs synchronously, so what it does synchronously is in place
+        // before this returns; work it spawned has not finished.
         test_seam::run_hook();
+        // Lets whatever a hook started run before the request resumes.
+        tokio::task::yield_now().await;
         return Ok(fixed);
     }
     let (open, head_branch) = pull_request_state(working_dir, pr_url).await?;
