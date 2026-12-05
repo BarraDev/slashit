@@ -562,7 +562,8 @@ impl PrStatuses {
     /// is under way waits for it to settle and answers with what it recorded,
     /// so a refresh and the background poll never both ask for the same pull
     /// request at once. If that attempt is cancelled before it records
-    /// anything, the waiting call asks itself.
+    /// anything, or it recorded only a stop of the background poll while this
+    /// call is still live, the waiting call asks itself.
     pub async fn refresh(&self, key: &PrKey) -> Result<PrStatus, PrFetchError> {
         self.refresh_within(key, self.admitted.subscribe()).await
     }
