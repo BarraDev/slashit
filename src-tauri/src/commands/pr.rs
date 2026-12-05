@@ -11543,7 +11543,7 @@ mod tests {
                 _ => panic!("Expected GithubPr for {url}"),
             }
             // The strict parser the head and review checks use must agree with the poll's.
-            assert!(parse_pr_url(url).is_ok(), "{url}");
+            assert_eq!(parse_pr_url(url), Ok(("org/repo".to_string(), "42".to_string())), "{url}");
         }
     }
 

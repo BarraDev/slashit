@@ -208,7 +208,7 @@ impl Session {
         }
         bail!(
             "the Leptos application never mounted: {ROOT_ELEMENT} did not appear within {:.1}s \
-             (last WebDriver error: {})",
+             (last error: {})",
             started.elapsed().as_secs_f64(),
             last_error.as_deref().unwrap_or("none; the element was absent")
         );
