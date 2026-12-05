@@ -1019,21 +1019,36 @@ fn links_pull_request(task: &Task, key: &crate::pr_status::PrKey) -> bool {
 fn linked_pull_requests(tasks: &HashMap<Uuid, Task>) -> Vec<crate::pr_status::PrKey> {
     tasks
         .values()
-        .flat_map(|t| t.external_refs.iter())
-        .filter_map(|r| match r {
-            ExternalRef::GithubPr { number, repo, .. } => {
-                Some(crate::pr_status::PrKey::new(repo.clone(), *number))
-            }
-            _ => None,
+        .flat_map(|t| {
+            let referenced = t.external_refs.iter().filter_map(|r| match r {
+                ExternalRef::GithubPr { number, repo, .. } => {
+                    Some(crate::pr_status::PrKey::new(repo.clone(), *number))
+                }
+                _ => None,
+            });
+            referenced.chain(pr_url_only_key(t))
         })
         .collect()
+}
+
+/// The pull request a Task linked by `pr_url` alone is asked about by: its
+/// address, when no GitHub reference names that same pull request. Such a
+/// Task has no reference to read a state from, so only the address can be
+/// asked. The same key the explicit refresh uses (`published_key`).
+pub(crate) fn pr_url_only_key(task: &Task) -> Option<crate::pr_status::PrKey> {
+    let key = crate::commands::human_review::published_key(task)?.ok()?;
+    let referenced = task.external_refs.iter().any(|r| {
+        matches!(r, ExternalRef::GithubPr { number, repo, .. } if *number == key.number && *repo == key.repo)
+    });
+    (!referenced).then_some(key)
 }
 
 /// The pull requests the background poll asks about, each with the tasks
 /// linked to it, in a stable order.
 ///
-/// Every GitHub pull request linked to a task is asked about, in whatever
-/// column the task is, unless:
+/// Every GitHub pull request linked to a task is asked about, by its reference
+/// or, for a task linked by `pr_url` alone, by its address ([`pr_url_only_key`]),
+/// in whatever column the task is, unless:
 ///
 /// - the task's interrupted cleanup is being reported on the task itself
 ///   (`cleanup_in_flight`): it cannot be finished automatically, so asking is
@@ -1059,29 +1074,26 @@ fn polled_pull_requests(
         .values()
         .filter(|t| !t.cleanup_in_flight && !removed_projects.contains(&t.project_id))
     {
-        for r in &task.external_refs {
-            let ExternalRef::GithubPr {
+        let referenced = task.external_refs.iter().filter_map(|r| match r {
+            ExternalRef::GithubPr {
                 number,
                 repo,
                 state,
                 ..
-            } = r
-            else {
-                continue;
-            };
-            if state.as_deref().is_some_and(|s| {
-                s.eq_ignore_ascii_case("MERGED") || s.eq_ignore_ascii_case("CLOSED")
-            }) {
-                continue;
+            } => {
+                let is_final = state.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("MERGED") || s.eq_ignore_ascii_case("CLOSED")
+                });
+                (!is_final).then(|| crate::pr_status::PrKey::new(repo.clone(), *number))
             }
-            let key = crate::pr_status::PrKey::new(repo.clone(), *number);
-            let heard_merged = || {
-                statuses
-                    .get(&key)
-                    .and_then(|e| e.status)
-                    .is_some_and(|s| s.state == crate::pr_status::PrState::Merged)
-            };
-            if !in_pr_lifecycle(task) && heard_merged() {
+            _ => None,
+        });
+        for key in referenced.chain(pr_url_only_key(task)) {
+            let heard_merged = statuses
+                .get(&key)
+                .and_then(|e| e.status)
+                .is_some_and(|s| s.state == crate::pr_status::PrState::Merged);
+            if !in_pr_lifecycle(task) && heard_merged {
                 continue;
             }
             let ids = polled.entry((key.repo, key.number)).or_default();
@@ -12501,6 +12513,66 @@ mod tests {
             polled_pull_requests(&tasks, &removed_projects, &statuses),
             vec![(PrKey::new("o/r", 2), vec![kept_id])],
             "a removed Project's pull request is not asked about; a live one still is"
+        );
+    }
+
+    /// The poll selects a Task, its Project is removed while the lookup is
+    /// out, and the MERGED answer arrives afterwards. Nothing is completed.
+    #[tokio::test]
+    async fn a_merge_answered_after_its_project_is_removed_completes_nothing() {
+        use crate::pr_status::{PrKey, PrState};
+        let recording = Arc::new(crate::events::RecordingEventSink::new());
+        let (executor, _temps) = test_executor_with_events(recording.clone());
+        let (id, project_id) = seed_with_pr(
+            &executor,
+            TaskStatus::PrCreated,
+            pr_ref("o/r", 7, Some("OPEN")),
+        )
+        .await;
+        let mut gone = test_project(project_id, crate::domain::ProjectScope::Standalone);
+        gone.removed_at = Some(chrono::Utc::now());
+        executor.projects.write().await.insert(project_id, gone);
+
+        executor
+            .apply_polled_pr_state(id, &PrKey::new("o/r", 7), PrState::Merged, Some("abc123"))
+            .await
+            .expect("a refused answer is not an error");
+        let task = executor.tasks.read().await[&id].clone();
+        assert!(matches!(task.status, TaskStatus::PrCreated), "a removed Project's Task is not finished");
+        assert!(
+            matches!(&task.external_refs[0], ExternalRef::GithubPr { state, .. } if state.as_deref() == Some("OPEN")),
+            "the pull request reference is not written from a removed Project"
+        );
+    }
+
+    /// A Task linked by `pr_url` alone has no reference, so the poll asked
+    /// about it never. It is asked by its address now, and still held back
+    /// when its Project is removed or its reference is recorded final.
+    #[test]
+    fn a_task_linked_only_by_its_pr_url_is_polled() {
+        use crate::pr_status::{PrKey, PrStatuses};
+        let statuses = PrStatuses::with_program("unused", Duration::from_secs(1));
+        let project = Uuid::new_v4();
+        let mut legacy = crate::test_helpers::create_test_task_full("t", project, TaskStatus::PrCreated, 0);
+        legacy.pr_url = Some("https://github.com/o/r/pull/9".to_string());
+        let legacy_id = legacy.id;
+        let mut tasks = HashMap::from([(legacy_id, legacy.clone())]);
+        assert_eq!(
+            polled_pull_requests(&tasks, &Default::default(), &statuses),
+            vec![(PrKey::new("o/r", 9), vec![legacy_id])],
+            "a pr_url-only Task is asked about by its address"
+        );
+        assert_eq!(linked_pull_requests(&tasks), vec![PrKey::new("o/r", 9)], "its backoff streak is kept");
+        let removed = std::collections::HashSet::from([project]);
+        assert!(polled_pull_requests(&tasks, &removed, &statuses).is_empty(), "a removed Project is not asked");
+
+        // The same address as a reference recorded MERGED: that reference is
+        // final, so the address is not asked about a second time either.
+        legacy.external_refs.push(pr_ref("o/r", 9, Some("MERGED")));
+        tasks.insert(legacy_id, legacy);
+        assert!(
+            polled_pull_requests(&tasks, &Default::default(), &statuses).is_empty(),
+            "a pull request recorded merged by a reference is not asked again through pr_url"
         );
     }
 

@@ -9614,20 +9614,21 @@ pub async fn refresh_pr_status(
     let keys: Vec<crate::pr_status::PrKey> = {
         let tasks = state.task.tasks.read().await;
         let task = tasks.get(&task_uuid).ok_or("Task not found")?;
-        task.external_refs
-            .iter()
-            .filter_map(|r| match r {
-                ExternalRef::GithubPr {
-                    repo,
-                    number,
-                    state,
-                    merge_commit,
-                    ..
-                } if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) => {
-                    Some(crate::pr_status::PrKey::new(repo.clone(), *number))
-                }
-                _ => None,
-            })
+        let referenced = task.external_refs.iter().filter_map(|r| match r {
+            ExternalRef::GithubPr {
+                repo,
+                number,
+                state,
+                merge_commit,
+                ..
+            } if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) => {
+                Some(crate::pr_status::PrKey::new(repo.clone(), *number))
+            }
+            _ => None,
+        });
+        // A Task linked by `pr_url` alone has no reference to ask through.
+        referenced
+            .chain(crate::queue::executor::pr_url_only_key(task))
             .collect()
     };
     // Asked a few at a time, like the poll; applied in order afterwards, each
