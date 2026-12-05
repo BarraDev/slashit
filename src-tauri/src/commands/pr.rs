@@ -11598,7 +11598,9 @@ mod tests {
                 !label.contains("fake-token") && !label.contains("fake-fragment"),
                 "{label}"
             );
-            assert_eq!(label, "<unrecognized pull request URL>");
+            // The query and fragment are dropped before parsing, so the label is
+            // the ordinary number-only form, with nothing from them.
+            assert_eq!(label, "#9");
         }
     }
 
