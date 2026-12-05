@@ -3687,7 +3687,8 @@ impl TaskExecutor {
         for ((key, answer), task_ids) in answers.into_iter().zip(task_ids) {
             let Ok(status) = answer else { continue };
             for task_id in task_ids {
-                // A stop that arrives mid-pass ends the pass: a stopped poll writes no state.
+                // A stop that arrives mid-pass ends the pass before the next Task is
+                // written. A write already under way for one Task is not interrupted.
                 if self.pr_statuses.polls_stopped() {
                     return;
                 }

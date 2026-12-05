@@ -196,7 +196,10 @@ impl Session {
                 Ok(Ok(true)) => return Ok(()),
                 Ok(Ok(false)) => {}
                 Ok(Err(error)) => last_error = Some(error.to_string()),
-                Err(_) => break,
+                Err(_) => {
+                    last_error = Some("the WebDriver query did not answer before the mount deadline".into());
+                    break;
+                }
             }
             if started.elapsed() >= MOUNT_TIMEOUT {
                 break;

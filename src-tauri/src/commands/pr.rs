@@ -33,9 +33,7 @@ pub use unconfirmed::*;
 
 /// Parse a GitHub PR URL into an ExternalRef::GithubPr
 pub(crate) fn parse_pr_url_to_ref(pr_url: &str) -> Option<ExternalRef> {
-    // A query string or fragment is not part of the address: `pull/42?x=1` is pull 42.
-    let path = pr_url.split(['?', '#']).next().unwrap_or(pr_url);
-    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    let parts: Vec<&str> = pr_url_address(pr_url).trim_end_matches('/').split('/').collect();
     let pull_idx = parts.iter().position(|&p| p == "pull")?;
     let gh_idx = parts.iter().position(|&p| p == "github.com")?;
     if gh_idx + 2 >= pull_idx {
@@ -52,8 +50,14 @@ pub(crate) fn parse_pr_url_to_ref(pr_url: &str) -> Option<ExternalRef> {
     })
 }
 
+/// The address part of a PR URL. A query string or fragment is not part of it,
+/// so `pull/42#issuecomment-1` addresses pull request 42.
+fn pr_url_address(pr_url: &str) -> &str {
+    pr_url.split(['?', '#']).next().unwrap_or(pr_url)
+}
+
 fn parse_pr_url(pr_url: &str) -> Result<(String, String), String> {
-    let parts: Vec<&str> = pr_url.trim_end_matches('/').split('/').collect();
+    let parts: Vec<&str> = pr_url_address(pr_url).trim_end_matches('/').split('/').collect();
     let pull_idx = parts
         .iter()
         .position(|&p| p == "pull")
@@ -11538,6 +11542,8 @@ mod tests {
                 }
                 _ => panic!("Expected GithubPr for {url}"),
             }
+            // The strict parser the head and review checks use must agree with the poll's.
+            assert!(parse_pr_url(url).is_ok(), "{url}");
         }
     }
 
