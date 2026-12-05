@@ -170,6 +170,13 @@ pub trait ExecutionOwnership: Send + Sync {
     /// [`supersede_pending_stop`], under the task's lease. Ending an owner, PR
     /// operations, system transitions, replays and refused operations never call it.
     fn supersede_pending_stop(&self, task_id: Uuid);
+
+    /// A count that rises whenever a refused Stop is recorded. A Coordinator
+    /// approval compares it before and after its write: a Stop recorded in
+    /// between is newer than the approval, so it is kept.
+    fn stop_marks(&self) -> u64 {
+        0
+    }
 }
 
 /// Clears a pending Stop once a person's explicit lifecycle action for `task_id`

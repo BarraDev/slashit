@@ -2131,6 +2131,8 @@ pub struct TaskExecutor {
     /// Ending an owner does not, so PR link and refresh keep the Stop, and neither does a system
     /// transition.
     stop_pending: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+    /// Counts refused Stops recorded in `stop_pending`; see `stop_marks`.
+    stop_marks: Arc<std::sync::atomic::AtomicU64>,
     /// PR-helper Claude invocations (`commands::pr::run_claude_pr_helper`)
     /// currently claiming a task. See [`PrHelperOwner`]/[`PrHelperLease`] for
     /// why this is a blocking `std::sync::Mutex` rather than the `tokio::
@@ -2472,6 +2474,7 @@ impl TaskExecutor {
             ending_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unconfirmed_trees: RetainedTrees::default(),
             stop_pending: Arc::default(),
+            stop_marks: Arc::default(),
             pr_helper_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unconfirmed_review_admissions: Arc::default(),
             project_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -7093,6 +7096,7 @@ impl TaskExecutor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(task_id);
+        self.stop_marks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a Stop for `task_id` was asked for and is not complete yet.
@@ -10078,6 +10082,10 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
 
     fn supersede_pending_stop(&self, task_id: Uuid) {
         self.clear_stop_pending(task_id);
+    }
+
+    fn stop_marks(&self) -> u64 {
+        self.stop_marks.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
