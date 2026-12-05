@@ -9832,9 +9832,12 @@ fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str, head: Option<&str
         .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, pr_url)));
     let unrecorded_link = !has_reference
         && task.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, pr_url));
+    // A reference spelled differently from the Task's `pr_url` is rewritten by the
+    // refresh, so a spelling mismatch is a change even when the state agrees.
     let restates = unrecorded_link
         || task.external_refs.iter().any(|r| {
-            matches!(r, ExternalRef::GithubPr { url, state, .. } if same_pull_request(url, pr_url) && state.as_deref() != Some(remote))
+            matches!(r, ExternalRef::GithubPr { url, state, .. }
+                if same_pull_request(url, pr_url) && (state.as_deref() != Some(remote) || url != pr_url))
         });
     moves || restates
 }
@@ -10015,8 +10018,11 @@ pub async fn refresh_task_pr_state(
                 .external_refs
                 .iter()
                 .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, &target)));
+            // The link was checked under this lease, so the Task's spelling now is
+            // the one to write. A relink in the read-to-lease gap changes it.
+            let spelling = task.authoritative_pr_url().map(str::to_string).unwrap_or_else(|| target.clone());
             if !has_reference {
-                if let Some(mut created) = parse_pr_url_to_ref(&target) {
+                if let Some(mut created) = parse_pr_url_to_ref(&spelling) {
                     if let ExternalRef::GithubPr { state: s, merge_commit: recorded, .. } = &mut created {
                         *s = Some(refreshed.clone());
                         *recorded = merge_commit.clone();
@@ -10043,7 +10049,7 @@ pub async fn refresh_task_pr_state(
                     if same_pull_request(url, &target) {
                         // The reference takes the spelling the Task records, so
                         // `pr_url` and the reference agree after the refresh.
-                        *url = target.clone();
+                        *url = spelling.clone();
                         if !keeps_merged {
                             *s = Some(refreshed.clone());
                             numbers.push(*number);
@@ -11504,6 +11510,36 @@ mod tests {
             merge_commit: None,
         }];
         assert!(refresh_keys(&task).is_empty(), "a recorded closure is not asked again");
+    }
+
+    #[test]
+    fn a_reference_spelled_differently_from_the_pr_url_is_a_change_even_when_the_state_agrees() {
+        let mut task = create_test_task("Spelling");
+        task.pr_url = Some("https://github.com/Org/Repo/pull/9/".to_string());
+        task.external_refs = vec![ExternalRef::GithubPr {
+            url: "https://github.com/org/repo/pull/9".to_string(),
+            number: 9,
+            repo: "org/repo".to_string(),
+            state: Some("OPEN".to_string()),
+            merge_commit: None,
+        }];
+        assert!(
+            pr_refresh_changes(&task, "https://github.com/Org/Repo/pull/9/", "OPEN", None),
+            "the reference is rewritten to the Task's spelling, so the refresh must write"
+        );
+
+        // Negative control: the same spelling and state is answered from the record.
+        task.external_refs[0] = ExternalRef::GithubPr {
+            url: "https://github.com/Org/Repo/pull/9/".to_string(),
+            number: 9,
+            repo: "org/repo".to_string(),
+            state: Some("OPEN".to_string()),
+            merge_commit: None,
+        };
+        assert!(
+            !pr_refresh_changes(&task, "https://github.com/Org/Repo/pull/9/", "OPEN", None),
+            "an unchanged spelling and state need no write"
+        );
     }
 
     #[test]
