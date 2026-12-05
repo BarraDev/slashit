@@ -581,10 +581,27 @@ impl PrStatuses {
             let claim = match self.claim(key) {
                 Ok(claim) => claim,
                 Err(mut attempt) => {
-                    if attempt.wait_for(|settled| *settled).await.is_ok() {
-                        return self.answer(key);
+                    // Wait for the request under way, or for this caller's own
+                    // stop. A stop of this scope ends the wait with its error.
+                    let mut own_stop = stop.clone();
+                    tokio::select! {
+                        settled = attempt.wait_for(|settled| *settled) => {
+                            if settled.is_ok() {
+                                let answer = self.answer(key);
+                                // A poll's stop settled the request. A caller whose
+                                // scope is still open asks again rather than inherit it.
+                                let inherited_stop = matches!(
+                                    &answer,
+                                    Err(error) if error.message == STOPPED_MESSAGE
+                                );
+                                if !inherited_stop || *stop.borrow() {
+                                    return answer;
+                                }
+                            }
+                            continue;
+                        }
+                        _ = own_stop.wait_for(|stopped| *stopped) => return Err(stopped()),
                     }
-                    continue;
                 }
             };
             // An attempt that settled between the check above and the claim
@@ -930,11 +947,12 @@ async fn run_bounded(
     }
 }
 
+/// The message of the error a stopped check records. A waiter recognises it by
+/// this text, so a stop never reaches a caller whose own scope is still open.
+const STOPPED_MESSAGE: &str = "the application is shutting down, so the status check was stopped";
+
 fn stopped() -> PrFetchError {
-    PrFetchError::new(
-        PrFetchErrorKind::Failed,
-        "the application is shutting down, so the status check was stopped",
-    )
+    PrFetchError::new(PrFetchErrorKind::Failed, STOPPED_MESSAGE)
 }
 
 /// Kills the process group that `pid` leads when dropped. `kill_on_drop`
@@ -1709,7 +1727,45 @@ esac"#,
             statuses.stop_polls();
             let answer = statuses.refresh(&PrKey::new("o/r", 1)).await;
             assert!(answer.is_ok(), "an admitted refresh was refused: {answer:?}");
-            assert!(dir.path().join("started").exists(), "the admitted refresh asked GitHub");
+            assert!(dir.path().join("started").exists(), "the admitted refresh did not ask GitHub");
+        }
+
+        /// An admitted refresh that joined the poll's request in flight must not
+        /// inherit the poll's stop: once the poll stops, it asks GitHub itself.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_admitted_refresh_that_joined_a_poll_asks_github_itself_once_the_poll_stops() {
+            let dir = tempfile::tempdir().unwrap();
+            // The first call blocks until it is stopped; later calls answer.
+            let body = r#"if [ -e "$(dirname "$0")/asked" ]; then echo '{"state":"OPEN"}'; else touch "$(dirname "$0")/asked"; echo $$ > "$(dirname "$0")/pid"; exec sleep 600; fi"#;
+            let gh = script(dir.path(), body);
+            let statuses = std::sync::Arc::new(PrStatuses::with_program(gh, Duration::from_secs(600)));
+            let key = PrKey::new("o/r", 1);
+            let poll = tokio::spawn({
+                let statuses = std::sync::Arc::clone(&statuses);
+                let key = key.clone();
+                async move { statuses.poll_each(vec![key]).await.remove(0).1 }
+            });
+            until("the poll's gh to start", || dir.path().join("asked").exists()).await;
+            let admitted = tokio::spawn({
+                let statuses = std::sync::Arc::clone(&statuses);
+                let key = key.clone();
+                async move { statuses.refresh(&key).await }
+            });
+            // Let the admitted refresh join the request the poll has under way.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            statuses.stop_polls();
+            let polled = tokio::time::timeout(Duration::from_secs(10), poll)
+                .await
+                .expect("the poll ends once stopped")
+                .unwrap();
+            assert!(polled.is_err(), "the stopped poll records its stop");
+            let answer = tokio::time::timeout(Duration::from_secs(10), admitted)
+                .await
+                .expect("the admitted refresh ends")
+                .unwrap();
+            assert!(answer.is_ok(), "the admitted refresh inherited the poll's stop: {answer:?}");
         }
 
         /// Set in the child that the abrupt-death test starts. Its value is the

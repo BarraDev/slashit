@@ -12576,12 +12576,14 @@ mod tests {
         assert!(polled_pull_requests(&tasks, &removed, &statuses).is_empty(), "a removed Project is not asked");
 
         // An address whose answer is already final is not asked again, as a reference's is.
-        let answered = PrStatuses::with_program("unused", Duration::from_secs(1));
-        answered.remember(&PrKey::new("o/r", 9), polled_status(crate::pr_status::PrState::Merged));
-        assert!(
-            polled_pull_requests(&tasks, &Default::default(), &answered).is_empty(),
-            "a pr_url-only Task whose address is merged in the cache is not asked again"
-        );
+        for final_state in [crate::pr_status::PrState::Merged, crate::pr_status::PrState::Closed] {
+            let answered = PrStatuses::with_program("unused", Duration::from_secs(1));
+            answered.remember(&PrKey::new("o/r", 9), polled_status(final_state));
+            assert!(
+                polled_pull_requests(&tasks, &Default::default(), &answered).is_empty(),
+                "a pr_url-only Task whose address is {final_state:?} in the cache is not asked again"
+            );
+        }
 
         // The same address as a reference recorded MERGED: that reference is
         // final, so the address is not asked about a second time either.
