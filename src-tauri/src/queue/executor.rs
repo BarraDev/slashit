@@ -2303,8 +2303,9 @@ async fn end_interrupted_start(
                     *reaped = Some(report);
                     return await_reap(reaped).await;
                 }
-                // No report: nothing was spawned by this start. A Claude start
-                // failure has no report yet, so that residual is recorded, not fixed.
+                // No report: nothing was spawned by this start. Every Claude failure
+                // after its spawn carries a report, so only an OpenCode failure before
+                // its spawn reaches this arm.
                 return Ok(());
             }
             Ok(Ok(started)) => *runner = Some(started),

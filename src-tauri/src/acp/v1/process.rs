@@ -735,7 +735,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod end_spawned_tests {
     use super::*;
     use std::time::{Duration, Instant};
