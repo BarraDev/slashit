@@ -474,6 +474,8 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         }
     }
     let settles_matching = existing.as_ref().is_some_and(|r| same(r) && r.needs_reconciliation());
+    // The review fixes that the same remote read confirms; cleared with the settlement.
+    let mut delivered = Vec::new();
     if settles_matching {
         // Settling an unsettled record is a claim that the remote holds the commit.
         // The caller's read is not taken as proof here: the remote is read again,
@@ -481,7 +483,9 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         // The read precedes the compare-and-set write below. The settled record does not
         // store that read; a remote move between the two is a residual limit (module docs).
         let working_dir = resolve_repository_dir(state, task_id).await?;
-        if !remote_holds(&working_dir, branch, commit).await? {
+        let remote = RemoteBranch::refresh(&working_dir, Some(branch)).await;
+        let head = remote_head_of(&remote)?;
+        if commit_on_remote(&working_dir, commit, &head).await != Some(true) {
             return Err(format!(
                 "The publication of {} to {} is not confirmed by the remote branch, so it was not \
                  settled as published. It stays unsettled until GitHub confirms it.",
@@ -489,6 +493,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
                 pr_url,
             ));
         }
+        delivered = delivered_review_fixes(state, task_id, &working_dir, &remote).await;
     }
     let now = chrono::Utc::now();
     let record = match existing.as_ref() {
@@ -513,7 +518,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
             settled_from_unknown: None,
         },
     };
-    write_publication(state, task_id, existing.as_ref(), &record)
+    write_publication_settling(state, task_id, existing.as_ref(), &record, &delivered)
         .await
         .map_err(record_write_failure)
 }
@@ -534,14 +539,6 @@ async fn refuse_while_running(state: &crate::AppState, task_id: Uuid) -> Result<
         }
     }
     Ok(())
-}
-
-/// Whether the remote branch, read now, holds `commit`. `Err` when the remote
-/// cannot be read, so an unreadable remote never confirms anything.
-async fn remote_holds(working_dir: &str, branch: &str, commit: &str) -> Result<bool, String> {
-    let remote = RemoteBranch::refresh(working_dir, Some(branch)).await;
-    let head = remote_head_of(&remote)?;
-    Ok(commit_on_remote(working_dir, commit, &head).await == Some(true))
 }
 
 /// Whether `commit` is on the remote: the remote head itself, or reachable from
