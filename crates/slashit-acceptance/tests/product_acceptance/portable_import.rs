@@ -237,6 +237,16 @@ async fn task_statuses(driver: &WebDriver, project_id: &str) -> Result<Vec<(Stri
 async fn a_project_exports_then_imports_into_a_fresh_instance_as_an_inert_project() {
     // The exporting instance owns the Project and its Task.
     let source = TestContext::new("portable_export").expect("harness setup");
+    // The exporting instance gets the same fakes as the importing one. Without
+    // them its PATH is the host's, so the application's `claude --version`
+    // readiness probe runs a real binary, and any `gh` it starts is real.
+    let source_agent =
+        FakeAgent::install(source.state().path()).expect("install the source's fake agent");
+    source.set_child_env("PATH", source_agent.path_value());
+    source.set_child_env(fake_agent::MARKER_DIR_VAR, source_agent.marker_dir());
+    let source_gh = FakeGh::install(source.state().path(), &source_agent)
+        .expect("install the source's fake gh");
+    source.set_child_env(fake_gh::DIR_VAR, source_gh.dir());
     let exported_file = source.state().path().join("portable-source.slashit-project.json");
     let file = exported_file.to_string_lossy().into_owned();
 
