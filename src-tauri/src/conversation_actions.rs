@@ -577,7 +577,10 @@ async fn move_task(
         return Ok(Execution::Refused("That move is not available to the Coordinator".into()));
     }
     let _lease = crate::commands::project::lease_active_task_in(scope.locks, scope.tasks, scope.projects, task_id).await?;
-    if live_run(scope.running, task_id).await {
+    // A Task already in Backlog is a replay, answered by the write below; only a
+    // Task that this move would change is refused for a live run.
+    let already_there = scope.tasks.read().await.get(&task_id).is_some_and(|t| t.status == *to);
+    if !already_there && live_run(scope.running, task_id).await {
         return Ok(Execution::Refused(LIVE_RUN_REFUSAL.into()));
     }
     let check = Mutex::new(MoveCheck::Missing);
@@ -666,7 +669,9 @@ async fn enqueue_task(
         return Ok(Execution::Refused("The Coordinator can only queue a Backlog Task".into()));
     }
     let _lease = crate::commands::project::lease_active_task_in(scope.locks, scope.tasks, scope.projects, task_id).await?;
-    if live_run(scope.running, task_id).await {
+    // A Task already in Queue is answered as already queued, below, not refused.
+    let already_queued = scope.tasks.read().await.get(&task_id).is_some_and(|t| t.status == TaskStatus::Queue);
+    if !already_queued && live_run(scope.running, task_id).await {
         return Ok(Execution::Refused(LIVE_RUN_REFUSAL.into()));
     }
     // Git is read only once the lease is held, so the observation is made for
@@ -2075,6 +2080,68 @@ mod tests {
             Some(crate::domain::conversation::ProjectActionOutcome::Refused { .. })
         ));
         assert!(owner.supersedes.lock().unwrap().is_empty());
+    }
+
+    /// A replay whose earlier write landed is answered as applied even while a
+    /// run is live. The live-run refusal is for a change, not for a replay.
+    #[tokio::test]
+    async fn a_replayed_move_is_answered_while_a_run_is_live() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Queued work").await;
+        place(&world, task.id, TaskStatus::Queue).await;
+        let owner = StopsDuringApproval { live: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
+        // The move's write landed, but its outcome was lost before the approval was recorded.
+        place(&world, task.id, TaskStatus::Backlog).await;
+        conversation.project_actions[0].status = ProjectActionStatus::Approved;
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Backlog);
+        assert!(matches!(
+            conversation.project_action(id).unwrap().outcome,
+            Some(crate::domain::conversation::ProjectActionOutcome::Applied { .. })
+        ));
+    }
+
+    /// Queueing a Backlog Task while a run is live is refused, and the refused
+    /// Stop stays.
+    #[tokio::test]
+    async fn a_queue_request_is_refused_while_a_run_is_live() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Build it").await;
+        let owner = StopsDuringApproval { live: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &enqueue_json(task.id)).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Backlog);
+        assert!(matches!(
+            conversation.project_action(id).unwrap().outcome,
+            Some(crate::domain::conversation::ProjectActionOutcome::Refused { .. })
+        ));
+        assert!(owner.supersedes.lock().unwrap().is_empty());
+    }
+
+    /// A Stop recorded between a fresh queue approval and its write is newer
+    /// than the approval, so the write does not clear it.
+    #[tokio::test]
+    async fn a_queue_approval_keeps_a_stop_recorded_before_its_write() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Build it").await;
+        let owner = StopsDuringApproval { rising: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &enqueue_json(task.id)).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Queue);
+        assert!(owner.supersedes.lock().unwrap().is_empty(), "the Stop after the approval stays");
     }
 
     #[tokio::test]
