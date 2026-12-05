@@ -1059,8 +1059,11 @@ mod tests {
     /// `echo`, so no sleep orders the two events.
     #[tokio::test]
     async fn output_written_before_a_timeout_is_kept() {
+        // printf, not echo: the fixture runs under /bin/sh, which is dash on CI,
+        // and dash's echo expands the `\n` escape inside FINDING into a real
+        // newline, which splits the JSON line and loses the finding.
         let fixture = Fixture::install(&format!(
-            "echo '{FINDING}'\necho done > \"$here/emitted\"\nexec sleep 300"
+            "printf '%s\\n' '{FINDING}'\necho done > \"$here/emitted\"\nexec sleep 300"
         ))
         .await;
         let review = tokio::time::timeout(
