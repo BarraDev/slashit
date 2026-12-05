@@ -11514,7 +11514,9 @@ mod tests {
 
     #[test]
     fn a_reference_spelled_differently_from_the_pr_url_is_a_change_even_when_the_state_agrees() {
+        // Already in PrCreated, so the observed OPEN state cannot be the reason for a write.
         let mut task = create_test_task("Spelling");
+        task.status = TaskStatus::PrCreated;
         task.pr_url = Some("https://github.com/Org/Repo/pull/9/".to_string());
         task.external_refs = vec![ExternalRef::GithubPr {
             url: "https://github.com/org/repo/pull/9".to_string(),
