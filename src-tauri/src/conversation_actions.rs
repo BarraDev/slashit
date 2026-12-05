@@ -669,12 +669,10 @@ async fn enqueue_task(
         return Ok(Execution::Refused("The Coordinator can only queue a Backlog Task".into()));
     }
     let _lease = crate::commands::project::lease_active_task_in(scope.locks, scope.tasks, scope.projects, task_id).await?;
-    // A replay is answered below, as before: a Task already in Queue, a Task
-    // this approval queued (still bound, or already run under it), are not refused.
+    // A replay is answered below, as before: a Task already in Queue, or a Task
+    // whose run this approval already started, is not refused for that run.
     let replay = scope.tasks.read().await.get(&task_id).is_some_and(|t| {
-        t.status == TaskStatus::Queue
-            || t.approved_execution.as_ref().is_some_and(|b| b.approval_id == approval.id)
-            || t.executed_approvals.iter().any(|e| e.approval_id == approval.id)
+        t.status == TaskStatus::Queue || t.executed_approvals.iter().any(|e| e.approval_id == approval.id)
     });
     if !replay && live_run(scope.running, task_id).await {
         return Ok(Execution::Refused(LIVE_RUN_REFUSAL.into()));
@@ -2145,8 +2143,22 @@ mod tests {
         decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
         assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Queue);
 
-        // The scheduler starts the run under this approval, and the retry arrives.
-        place(&world, task.id, TaskStatus::InProgress).await;
+        // The run start clears the binding and records the approval as executed,
+        // as the executor's start write does; then the retry arrives.
+        let task_id = task.id;
+        lifecycle::commit_task(&world.tasks, &world.storage, task_id, &move |staged: &mut HashMap<Uuid, Task>| {
+            let started = staged.get_mut(&task_id).unwrap();
+            started.status = TaskStatus::InProgress;
+            started.approved_execution = None;
+            started.executed_approvals.push(crate::domain::task::ExecutedApproval {
+                approval_id: id,
+                run: 1,
+                digest: String::new(),
+                checkout: None,
+            });
+        })
+        .await
+        .unwrap();
         let live = StopsDuringApproval { live: true, ..Default::default() };
         conversation.project_actions[0].status = ProjectActionStatus::Approved;
         let scope = Scope { running: Some(&live), ..world.scope() };
@@ -2154,8 +2166,9 @@ mod tests {
 
         let outcome = conversation.project_action(id).unwrap().outcome.clone();
         assert!(
-            !matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { reason }) if reason == LIVE_RUN_REFUSAL),
-            "{outcome:?}"
+            matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { .. }))
+                && !matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { reason }) if reason == LIVE_RUN_REFUSAL),
+            "the retry is answered as a replay, not as the live-run refusal: {outcome:?}"
         );
     }
 
