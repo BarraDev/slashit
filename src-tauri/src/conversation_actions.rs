@@ -669,9 +669,14 @@ async fn enqueue_task(
         return Ok(Execution::Refused("The Coordinator can only queue a Backlog Task".into()));
     }
     let _lease = crate::commands::project::lease_active_task_in(scope.locks, scope.tasks, scope.projects, task_id).await?;
-    // A Task already in Queue is answered as already queued, below, not refused.
-    let already_queued = scope.tasks.read().await.get(&task_id).is_some_and(|t| t.status == TaskStatus::Queue);
-    if !already_queued && live_run(scope.running, task_id).await {
+    // A replay is answered below, as before: a Task already in Queue, a Task
+    // this approval queued (still bound, or already run under it), are not refused.
+    let replay = scope.tasks.read().await.get(&task_id).is_some_and(|t| {
+        t.status == TaskStatus::Queue
+            || t.approved_execution.as_ref().is_some_and(|b| b.approval_id == approval.id)
+            || t.executed_approvals.iter().any(|e| e.approval_id == approval.id)
+    });
+    if !replay && live_run(scope.running, task_id).await {
         return Ok(Execution::Refused(LIVE_RUN_REFUSAL.into()));
     }
     // Git is read only once the lease is held, so the observation is made for
@@ -2041,11 +2046,11 @@ mod tests {
         assert!(owner.supersedes.lock().unwrap().is_empty(), "the newer Stop stays");
     }
 
-    /// A Stop recorded between a fresh approval and its write is newer than the
-    /// approval, so the write does not clear it. The second read of the Stop
+    /// A Stop recorded after a fresh approval took its baseline is newer than the
+    /// approval, so the supersede does not clear it. The second read of the Stop
     /// count stands for that Stop.
     #[tokio::test]
-    async fn a_stop_recorded_between_a_fresh_approval_and_its_write_is_kept() {
+    async fn a_stop_recorded_after_a_fresh_approval_baseline_is_kept() {
         let world = World::new();
         let task = world.seed_task(world.project_id, "Queued work").await;
         place(&world, task.id, TaskStatus::Queue).await;
@@ -2127,10 +2132,37 @@ mod tests {
         assert!(owner.supersedes.lock().unwrap().is_empty());
     }
 
-    /// A Stop recorded between a fresh queue approval and its write is newer
-    /// than the approval, so the write does not clear it.
+    /// A retry of a queue approval whose run has started keeps the answer a
+    /// replay gets, not the live-run refusal, which is for a change to the Task.
     #[tokio::test]
-    async fn a_queue_approval_keeps_a_stop_recorded_before_its_write() {
+    async fn a_retried_queue_approval_is_not_refused_for_its_own_live_run() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Build it").await;
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &enqueue_json(task.id)).await.unwrap();
+        let idle = StopsDuringApproval::default();
+        let scope = Scope { running: Some(&idle), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Queue);
+
+        // The scheduler starts the run under this approval, and the retry arrives.
+        place(&world, task.id, TaskStatus::InProgress).await;
+        let live = StopsDuringApproval { live: true, ..Default::default() };
+        conversation.project_actions[0].status = ProjectActionStatus::Approved;
+        let scope = Scope { running: Some(&live), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        let outcome = conversation.project_action(id).unwrap().outcome.clone();
+        assert!(
+            !matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { reason }) if reason == LIVE_RUN_REFUSAL),
+            "{outcome:?}"
+        );
+    }
+
+    /// A Stop recorded after a fresh queue approval took its baseline is newer
+    /// than the approval, so the supersede does not clear it.
+    #[tokio::test]
+    async fn a_queue_approval_keeps_a_stop_recorded_after_its_baseline() {
         let world = World::new();
         let task = world.seed_task(world.project_id, "Build it").await;
         let owner = StopsDuringApproval { rising: true, ..Default::default() };
