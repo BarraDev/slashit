@@ -2130,8 +2130,9 @@ mod tests {
         assert!(owner.supersedes.lock().unwrap().is_empty());
     }
 
-    /// A retry of a queue approval whose run has started keeps the answer a
-    /// replay gets, not the live-run refusal, which is for a change to the Task.
+    /// A retry of a queue approval whose run has started is refused as a Task
+    /// that has left Backlog, which is what the queue reports for it. It is not
+    /// the live-run refusal, which is for a change to a Task that is still there.
     #[tokio::test]
     async fn a_retried_queue_approval_is_not_refused_for_its_own_live_run() {
         let world = World::new();
@@ -2168,7 +2169,7 @@ mod tests {
         assert!(
             matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { .. }))
                 && !matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { reason }) if reason == LIVE_RUN_REFUSAL),
-            "the retry is answered as a replay, not as the live-run refusal: {outcome:?}"
+            "the retry is refused as a Task that left Backlog, not as the live-run refusal: {outcome:?}"
         );
     }
 
