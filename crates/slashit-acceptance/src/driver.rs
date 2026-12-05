@@ -180,20 +180,31 @@ impl Session {
     ///
     /// A Tauri window appears long before WASM has mounted anything, so
     /// "the process is alive" is not readiness. This is.
+    ///
+    /// thirtyfour's own wait retries only a missing element; any other
+    /// WebDriver error ends it at once. A freshly restarted session answered
+    /// its first query with a transient status 500, so the query is retried
+    /// here until the same deadline. The deadline and the query are unchanged.
     async fn wait_until_mounted(driver: &WebDriver) -> Result<()> {
-        driver
-            .query(By::Css(ROOT_ELEMENT))
-            .wait(MOUNT_TIMEOUT, POLL)
-            .exists()
-            .await
-            .with_context(|| {
-                format!(
-                    "the Leptos application never mounted: {ROOT_ELEMENT} did not appear \
-                     within {}s",
-                    MOUNT_TIMEOUT.as_secs()
-                )
-            })?;
-        Ok(())
+        let started = Instant::now();
+        let mut last_error = None;
+        loop {
+            match driver.query(By::Css(ROOT_ELEMENT)).nowait().exists().await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => last_error = Some(error.to_string()),
+            }
+            if started.elapsed() >= MOUNT_TIMEOUT {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        bail!(
+            "the Leptos application never mounted: {ROOT_ELEMENT} did not appear within {:.1}s \
+             (last WebDriver error: {})",
+            started.elapsed().as_secs_f64(),
+            last_error.as_deref().unwrap_or("none; the element was absent")
+        );
     }
 
     pub fn driver(&self) -> &WebDriver {
