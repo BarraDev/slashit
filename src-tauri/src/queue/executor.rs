@@ -2308,6 +2308,10 @@ pub struct TaskExecutor {
     reviewing_handles: Arc<RwLock<HashMap<Uuid, ReviewOwner>>>,
     /// Tasks whose run is being ended right now; see [`StoppingMark`].
     ending_runs: Arc<std::sync::Mutex<HashMap<Uuid, Option<Uuid>>>>,
+    /// Tasks whose Stop was asked for and is not complete because an owner did not
+    /// end within its bound. Admission refuses such a task until its Stop settles,
+    /// and the poll pass settles it once nothing owns the task.
+    stop_pending: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
     /// PR-helper Claude invocations (`commands::pr::run_claude_pr_helper`)
     /// currently claiming a task. See [`PrHelperOwner`]/[`PrHelperLease`] for
     /// why this is a blocking `std::sync::Mutex` rather than the `tokio::
@@ -2648,6 +2652,7 @@ impl TaskExecutor {
             announcements: Arc::new(tokio::sync::Mutex::new(())),
             reviewing_handles: Arc::new(RwLock::new(HashMap::new())),
             ending_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            stop_pending: Arc::default(),
             pr_helper_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unconfirmed_review_admissions: Arc::default(),
             project_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -3314,6 +3319,9 @@ impl TaskExecutor {
             .write()
             .await
             .retain(|_, r| !r.handle.is_finished());
+        // A Stop an owner outlived completes here once that owner has gone, before
+        // any review or execution is admitted for its task.
+        self.settle_pending_stops().await;
 
         // Review-ready work is admitted *before* any new coding execution
         // this pass. Otherwise a queue that never empties keeps handing every
@@ -6237,6 +6245,16 @@ impl TaskExecutor {
                 }
             };
         }
+        // A Stop that is not complete keeps the task from starting again until it settles,
+        // so a run the user stopped is not replaced.
+        if self.stop_pending(task_id) {
+            return match request {
+                StartRequest::Pending => Ok(false),
+                StartRequest::Direct | StartRequest::NewAttempt { .. } => Err(format!(
+                    "task {task_id} has a Stop that is not complete yet; it can be asked again shortly"
+                )),
+            };
+        }
         if self.task_project_removed(task_id).await {
             return match request {
                 StartRequest::Pending => Ok(false),
@@ -7270,8 +7288,26 @@ impl TaskExecutor {
         // [`AGENT_SHUTDOWN_TIMEOUT`].
         let _lease = self.lifecycle.acquire(task_id).await?;
 
-        let ended = self.end_task_owners_under_lease(task_id).await?;
-        let helper_ended = self.end_pr_helper_owner_under_lease(task_id).await?;
+        // A Stop an earlier attempt left pending settles from the status the Task has
+        // now, once nothing owns it; see `from_status` below.
+        let pending_before = self.stop_pending(task_id);
+        // An owner that does not end within its bound refuses this Stop, and the
+        // intent is kept: the owner stays registered and cancelled, and admission
+        // refuses the task until a later attempt or the poll pass settles it.
+        let ended = match self.end_task_owners_under_lease(task_id).await {
+            Ok(ended) => ended,
+            Err(refusal) => {
+                self.mark_stop_pending(task_id);
+                return Err(refusal);
+            }
+        };
+        let helper_ended = match self.end_pr_helper_owner_under_lease(task_id).await {
+            Ok(ended) => ended,
+            Err(refusal) => {
+                self.mark_stop_pending(task_id);
+                return Err(refusal);
+            }
+        };
 
         // `ended` names which map actually held (and joined) a live owner,
         // which is the status the caller provably found the task in a moment
@@ -7294,9 +7330,93 @@ impl TaskExecutor {
         } else {
             None
         };
-        let from_status = ended.or(helper_status).unwrap_or(TaskStatus::InProgress);
+        let from_status = match ended.or(helper_status) {
+            Some(status) => status,
+            // Nothing is owned now. A pending Stop settles the status the Task has now,
+            // so a review that ended on its own is settled, not left in review.
+            None if pending_before => match self.tasks.read().await.get(&task_id).map(|t| t.status.clone()) {
+                Some(status @ (TaskStatus::AiReview | TaskStatus::InProgress)) => status,
+                _ => {
+                    self.clear_stop_pending(task_id);
+                    return Ok(());
+                }
+            },
+            None => TaskStatus::InProgress,
+        };
         let tools = take_run_tools(&self.run_tools, task_id);
-        Self::settle_stopped_static(&self.tasks, &self.storage, task_id, from_status, tools).await
+        Self::settle_stopped_static(&self.tasks, &self.storage, task_id, from_status, tools).await?;
+        let still_in_run = self
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .is_some_and(|t| matches!(t.status, TaskStatus::AiReview | TaskStatus::InProgress));
+        if pending_before && still_in_run {
+            return Err(format!(
+                "The Stop for task {task_id} did not complete: the task is still working or in AI review, so it stays pending and can be asked again."
+            ));
+        }
+        self.clear_stop_pending(task_id);
+        Ok(())
+    }
+
+    /// Records that a Stop was asked for and is not complete. See `stop_pending`.
+    fn mark_stop_pending(&self, task_id: Uuid) {
+        self.stop_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(task_id);
+    }
+
+    /// Whether a Stop for `task_id` was asked for and is not complete yet.
+    fn stop_pending(&self, task_id: Uuid) -> bool {
+        self.stop_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&task_id)
+    }
+
+    /// Clears the pending mark once its Stop has completed.
+    fn clear_stop_pending(&self, task_id: Uuid) {
+        self.stop_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&task_id);
+    }
+
+    /// Completes Stops that are pending once nothing owns their task. Runs on every
+    /// poll pass under the task's lease; a task whose lease is busy is tried on the
+    /// next pass. The Task settles from the status it has now, as a retried Stop does.
+    async fn settle_pending_stops(&self) {
+        let pending: Vec<Uuid> = self
+            .stop_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        for task_id in pending {
+            let Some(_lease) = self.lifecycle.try_acquire(task_id).await else {
+                continue;
+            };
+            if self.is_task_running(task_id).await {
+                continue;
+            }
+            let status = self.tasks.read().await.get(&task_id).map(|t| t.status.clone());
+            match status {
+                Some(status @ (TaskStatus::AiReview | TaskStatus::InProgress)) => {
+                    let tools = take_run_tools(&self.run_tools, task_id);
+                    if Self::settle_stopped_static(&self.tasks, &self.storage, task_id, status, tools)
+                        .await
+                        .is_ok()
+                    {
+                        self.clear_stop_pending(task_id);
+                    }
+                }
+                // Nothing left to settle: the Task already has its outcome.
+                _ => self.clear_stop_pending(task_id),
+            }
+        }
     }
 
     /// End whatever execution or AI review/fix ownership currently exists for
@@ -8228,6 +8348,11 @@ impl TaskExecutor {
         // live execution would leave two owners for one checkout. Checked under
         // the lease, which every registration holds until its insert.
         if self.is_task_running(task_id).await {
+            return;
+        }
+        // A Stop that is not complete keeps the task from starting a review again
+        // until it settles, so a review the user stopped is not replaced.
+        if self.stop_pending(task_id) {
             return;
         }
 
@@ -19791,6 +19916,39 @@ mod tests {
             tasks.get(&task_id).expect("the task survives").status,
             TaskStatus::InProgress,
             "nothing was confirmed ended, so nothing about the task may change"
+        );
+    }
+
+    /// A Stop whose owner outlives its bound is refused, and the refusal keeps the
+    /// Stop pending. While the owner runs, a poll pass settles nothing. Once the owner
+    /// has ended, the poll pass settles the Task to Backlog, as the user asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_stop_stays_pending_until_its_owner_ends_then_the_poll_pass_settles_it() {
+        let (executor, _temps) = test_executor();
+        let task = running_task(Uuid::new_v4());
+        let task_id = task.id;
+        executor.tasks.write().await.insert(task_id, task);
+        let owner = register_barrier_execution(&executor, task_id).await;
+
+        assert!(executor.stop_task(task_id).await.is_err(), "a live owner refuses the Stop");
+        assert!(executor.stop_pending(task_id), "the refused Stop keeps its intent");
+        assert_eq!(
+            executor.tasks.read().await.get(&task_id).expect("the task survives").status,
+            TaskStatus::InProgress
+        );
+
+        executor.settle_pending_stops().await;
+        assert!(executor.stop_pending(task_id), "nothing settles while the owner runs");
+
+        // The owner ends and removes its own entry, as a run does.
+        owner.release.send(()).expect("the owner is still waiting for release");
+        executor.running_handles.write().await.remove(&task_id);
+        executor.settle_pending_stops().await;
+        assert!(!executor.stop_pending(task_id), "the Stop completed");
+        assert_eq!(
+            executor.tasks.read().await.get(&task_id).expect("the task survives").status,
+            TaskStatus::Backlog,
+            "the poll pass settles the Stop the user asked for"
         );
     }
 
