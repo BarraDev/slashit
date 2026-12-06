@@ -56,14 +56,14 @@ test.describe('Sidebar Navigation', () => {
   });
 
   test('should navigate to Kanban when clicking Kanban button', async ({ page }) => {
-    const kanbanNav = page.locator('button:has-text("Kanban")');
+    const kanbanNav = page.locator('button:has-text("Tasks")');
     
     if (await kanbanNav.count() > 0) {
       await kanbanNav.first().click();
       await page.waitForTimeout(500);
       
       // Should show Kanban content
-      const kanbanContent = page.locator('h1:has-text("Kanban"), *:has-text("Kanban Board")');
+      const kanbanContent = page.locator('h1:has-text("Tasks")');
       if (await kanbanContent.count() > 0) {
         await expect(kanbanContent.first()).toBeVisible();
       }

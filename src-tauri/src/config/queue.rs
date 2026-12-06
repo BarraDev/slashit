@@ -26,7 +26,7 @@ impl Default for QueueConfig {
             parallel_task_limit: 3,
             auto_promote: true,
             fifo_ordering: true,
-            use_coderabbit: true,
+            use_coderabbit: false,
         }
     }
 }
@@ -54,5 +54,23 @@ impl QueueConfig {
             .parallel_task_limit
             .clamp(MIN_PARALLEL_TASK_LIMIT, MAX_PARALLEL_TASK_LIMIT);
         (self, warning)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QueueConfig;
+
+    #[test]
+    fn coderabbit_is_off_by_default() {
+        assert!(!QueueConfig::default().use_coderabbit);
+    }
+
+    #[test]
+    fn a_missing_coderabbit_setting_loads_as_off_and_an_explicit_true_is_kept() {
+        let missing: QueueConfig = toml::from_str("parallel_task_limit = 2").unwrap();
+        assert!(!missing.use_coderabbit);
+        let explicit: QueueConfig = toml::from_str("use_coderabbit = true").unwrap();
+        assert!(explicit.use_coderabbit);
     }
 }

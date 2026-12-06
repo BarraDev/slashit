@@ -11,6 +11,8 @@ use crate::models::task::{
 use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast, TaskContextMenu, DiffModal};
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
+use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
+use crate::components::task_list::TaskList;
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
 use crate::components::task_live::{activity_from_event, changes_task_record, ActivityUpdate, LiveRuns};
 use crate::models::AgentEvent;
@@ -52,6 +54,11 @@ fn column_rank(status: &TaskStatus) -> usize {
 /// The name of a status's column, as the board titles it.
 pub(crate) fn column_title(status: &TaskStatus) -> &'static str {
     COLUMNS.iter().find(|c| c.status == *status).map_or("another column", |c| c.title)
+}
+
+/// A status's place from left to right on the board; the List keeps this order.
+pub(crate) fn column_order(status: &TaskStatus) -> usize {
+    COLUMNS.iter().position(|c| c.status == *status).unwrap_or(usize::MAX)
 }
 
 /// Per-item live status updated as `pr-review-progress` events arrive during
@@ -328,6 +335,10 @@ pub fn Kanban(
     // The task whose drawer is open, if any.
     let drawer_task = RwSignal::new(None::<Uuid>);
 
+    // Board or List, Detailed or Compact cards: kept across reloads.
+    let board_prefs = BoardPrefs::load();
+    provide_context(board_prefs);
+
     // A Task the Issues page asked to open. Only the board of its Project takes it.
     if let Some(OpenTaskRequest(request)) = use_context::<OpenTaskRequest>() {
         let board_project = project_id.clone();
@@ -602,8 +613,10 @@ pub fn Kanban(
             <div class="flex items-center justify-between mb-6 flex-shrink-0">
                 <div class="flex items-center gap-4">
                     <div>
-                        <h1 class="text-2xl font-bold text-white/90">"Kanban Board"</h1>
-                        <p class="text-sm text-white/40 mt-0.5">"Drag and drop tasks to change status"</p>
+                        <h1 class="text-2xl font-bold text-white/90" style="text-align: left">"Tasks"</h1>
+                        {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| view! {
+                            <p class="text-sm text-white/40 mt-0.5">"Drag and drop tasks to change status"</p>
+                        })}
                     </div>
                     <div class="flex items-center gap-3 ml-4">
                         // One button for the board's lifetime, so keyboard focus
@@ -643,6 +656,8 @@ pub fn Kanban(
                         }}
                     </div>
                 </div>
+                <div class="flex items-center gap-3">
+                <BoardPrefsToggle prefs=board_prefs />
                 <button
                     data-testid="new-task-button"
                     on:click=on_create_click
@@ -653,11 +668,31 @@ pub fn Kanban(
                     </svg>
                     "New Task"
                 </button>
+                </div>
             </div>
 
-            // Kanban columns
-            <div class="flex gap-4 overflow-x-auto pb-4 snap-x snap-mandatory">
-                {COLUMNS.iter().map(|column| {
+            // Kanban columns. On the board they fill the height left below the
+            // header and each scrolls on its own; as a list they stack and the
+            // list scrolls.
+            <div
+                data-testid="kanban-columns"
+                data-layout=move || if board_prefs.layout.get() == BoardLayout::List { "list" } else { "board" }
+                class=move || if board_prefs.layout.get() == BoardLayout::List {
+                    "flex-1 min-h-0 flex flex-col gap-4 overflow-y-auto pb-4"
+                } else {
+                    "flex-1 min-h-0 flex gap-4 overflow-x-auto pb-4 snap-x snap-mandatory"
+                }
+            >
+                {move || (board_prefs.layout.get() == BoardLayout::List).then(|| view! {
+                    <TaskList
+                        tasks=tasks_signal
+                        on_task_click=on_task_click
+                        set_show_context_menu=set_show_context_menu
+                        set_context_menu_pos=set_context_menu_pos
+                        set_context_menu_task=set_context_menu_task
+                    />
+                })}
+                {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| COLUMNS.iter().map(|column| {
                     let status = column.status.clone();
                     let tasks = tasks_signal;
                     let drag_over = drag_over_column;
@@ -694,7 +729,7 @@ pub fn Kanban(
                             request_close=request_close
                         />
                     }
-                }).collect::<Vec<_>>()}
+                }).collect::<Vec<_>>())}
             </div>
 
             // Task drawer, keyed by task: switching tasks mounts a new one.
@@ -2618,6 +2653,10 @@ fn KanbanColumn(
     let status_for_class = status.clone();
     let status_for_testid = format!("{:?}", status).to_lowercase();
     let column_bg = column_clone.bg_class;
+    let list_layout = {
+        let prefs = use_context::<BoardPrefs>();
+        move || prefs.is_some_and(|p| p.layout.get() == BoardLayout::List)
+    };
     let empty_icon = column_clone.empty_icon;
     let empty_msg = column_clone.empty_message;
 
@@ -2626,8 +2665,13 @@ fn KanbanColumn(
             data-testid=format!("column-{}", status_for_testid)
             class=move || {
                 let is_drag_over = drag_over_column.get() == Some(status_for_class.clone());
+                let size = if list_layout() {
+                    "w-full flex-shrink-0"
+                } else {
+                    "min-w-[240px] w-[240px] h-full min-h-0 flex-shrink-0 snap-start"
+                };
                 format!(
-                    "min-w-[240px] w-[240px] flex-shrink-0 snap-start rounded-xl border-2 transition-all duration-300 flex flex-col max-h-[calc(100vh-180px)] {} {}",
+                    "{size} rounded-xl border-2 transition-all duration-300 flex flex-col {} {}",
                     if is_drag_over {
                         format!("border-white/30 {} scale-[1.01] shadow-xl", column_bg)
                     } else {
@@ -2692,7 +2736,7 @@ fn KanbanColumn(
             </div>
 
             // Column content - compact spacing
-            <div class="p-2 flex-1 overflow-y-auto">
+            <div class=move || if list_layout() { "p-2" } else { "p-2 flex-1 min-h-0 overflow-y-auto" }>
                 <div class="space-y-1">
                     {move || {
                         if column_is_empty.get() {
@@ -2844,11 +2888,23 @@ fn offers_pr_sync(task: &Task, pr_unavailable: bool) -> bool {
 /// coordinates are not a position: Chromium and Firefox report (0, 0) and
 /// WebKitGTK reports synthetic values. Such a menu opens at the button's
 /// bottom-left corner instead, as a pointer click on that corner would.
-fn menu_anchor(detail: i32, pointer: (i32, i32), button_left_bottom: (f64, f64)) -> (i32, i32) {
+pub(crate) fn menu_anchor(detail: i32, pointer: (i32, i32), button_left_bottom: (f64, f64)) -> (i32, i32) {
     if detail == 0 {
         (button_left_bottom.0 as i32, button_left_bottom.1 as i32)
     } else {
         pointer
+    }
+}
+
+/// The card menu button's classes. A compact card is one line high, and the
+/// action tabs below it start 4px above its bottom edge (`-mt-1`), so the
+/// compact button is smaller and sits higher to end above the tabs. Above
+/// them it would take clicks meant for the rightmost tab.
+fn card_menu_class(compact: bool) -> &'static str {
+    if compact {
+        "absolute top-1.5 right-2 p-1 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
+    } else {
+        "absolute top-2 right-2 p-1.5 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
     }
 }
 
@@ -2897,6 +2953,10 @@ fn KanbanTaskCard(
         .map(|live| Signal::derive(move || live.0.with(|m| m.get(&task_uuid).cloned())));
     let live_run = use_context::<LiveRunsContext>()
         .map(|live| Signal::derive(move || live.0.with(|r| r.status(&task_uuid))));
+    let compact = {
+        let prefs = use_context::<BoardPrefs>();
+        Signal::derive(move || prefs.is_some_and(|p| p.density.get() == CardDensity::Compact))
+    };
 
     // Check if this task is selected
     let is_selected = move || selected_tasks.get().contains(&task_uuid);
@@ -3174,7 +3234,7 @@ fn KanbanTaskCard(
                 // 3-dot menu button (appears on hover)
                 <button
                     data-testid="task-card-menu"
-                    class="absolute top-2 right-2 p-1.5 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
+                    class=move || card_menu_class(compact.get())
                     on:click=on_menu_button_click
                     title="Task options"
                     aria-label="Task options"
@@ -3183,7 +3243,8 @@ fn KanbanTaskCard(
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z" />
                     </svg>
                 </button>
-                <TaskCard task=task.clone() activity=live_activity run=live_run />
+                <TaskCard task=task.clone() activity=live_activity run=live_run compact=compact />
+
                 </div>
                 // Action tabs below the card. They share the draggable element, so
                 // hover and drag styling move with the card; the drag ghost excludes them.
@@ -3495,6 +3556,24 @@ mod tests {
     use leptos::reactive::owner::Owner;
     use uuid::Uuid;
 
+    /// The List orders rows by board column, so a status sorts before every status
+    /// to its right and the board's eight statuses all have distinct places.
+    #[test]
+    fn the_list_orders_statuses_as_the_board_lays_out_its_columns() {
+        use super::column_order;
+        assert!(column_order(&TaskStatus::Backlog) < column_order(&TaskStatus::Queue));
+        assert!(column_order(&TaskStatus::HumanReview) < column_order(&TaskStatus::PrCreated));
+        assert!(column_order(&TaskStatus::PrCreated) < column_order(&TaskStatus::Done));
+        let places: std::collections::HashSet<usize> = [
+            TaskStatus::Backlog, TaskStatus::Error, TaskStatus::Queue, TaskStatus::InProgress,
+            TaskStatus::AiReview, TaskStatus::HumanReview, TaskStatus::PrCreated, TaskStatus::Done,
+        ]
+        .iter()
+        .map(column_order)
+        .collect();
+        assert_eq!(places.len(), 8);
+    }
+
     #[test]
     fn comment_copy_text_keeps_identity_and_original_body() {
         let comment = PrReviewComment {
@@ -3525,6 +3604,18 @@ mod tests {
         assert_eq!(super::menu_anchor(0, (430, 215), button), (612, 88));
         // A mouse click keeps the pointer placement.
         assert_eq!(super::menu_anchor(1, (640, 301), button), (640, 301));
+    }
+
+    /// The compact card menu ends inside the card, clear of the action tabs.
+    /// Rendered in Chromium on a 38px compact card: `top-2 p-1.5` gave a 30px
+    /// button ending at the card's bottom edge, inside the tabs; `top-1.5 p-1`
+    /// gives a 26px button ending above them. The detailed menu is unchanged.
+    #[test]
+    fn the_compact_card_menu_ends_above_the_action_tabs() {
+        let compact: Vec<&str> = super::card_menu_class(true).split_whitespace().collect();
+        assert!(compact.contains(&"top-1.5") && compact.contains(&"p-1"));
+        assert!(!compact.contains(&"top-2") && !compact.contains(&"p-1.5"));
+        assert!(super::card_menu_class(false).starts_with("absolute top-2 right-2 p-1.5 "));
     }
 
     /// The dialog's state, created the way the board creates it.
