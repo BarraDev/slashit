@@ -24654,6 +24654,64 @@ mod tests {
                 assert_eq!(updated.human_review.approved_tip(), Some(MERGE_TIP));
             }
 
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refreshing_a_republished_held_merge_keeps_the_same_verdict() {
+                use tauri::Manager;
+
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-republished-held"), TaskStatus::PrCreated)
+                        .await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let first = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect("the first merge observation is recorded")
+                .expect("the task is returned");
+                let hold = first.merged_delivery_hold.clone().expect("Held is durable");
+                assert_eq!(first.status, TaskStatus::PrCreated);
+
+                {
+                    let state = app.state::<crate::AppState>();
+                    let mut tasks = state.task.tasks.write().await;
+                    let task = tasks.get_mut(&task_id).unwrap();
+                    task.human_review.record_arrival();
+                    task.human_review
+                        .approve(Some(MERGE_OTHER.to_string()), chrono::Utc::now());
+                    let mut publication = crate::domain::publication::PrPublication::pending(
+                        Uuid::new_v4(),
+                        MERGE_OTHER.to_string(),
+                        "task-branch".to_string(),
+                        MERGED_PR.to_string(),
+                        None,
+                        chrono::Utc::now(),
+                    );
+                    publication.state = crate::domain::publication::PublicationState::Published {};
+                    task.pr_publication = Some(publication);
+                    task.error_message = Some("a later republish changed the display text".into());
+                }
+
+                let second = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect("reconciliation of the same merge succeeds")
+                .expect("the task is returned");
+                assert_eq!(second.status, TaskStatus::PrCreated);
+                assert_eq!(second.merged_delivery_hold, Some(hold));
+                assert!(second.error_message.unwrap_or_default().contains("merged head"));
+            }
+
             /// A premature merge: no approval is current, so the merge is held.
             #[tokio::test(flavor = "multi_thread")]
             async fn refresh_task_pr_state_holds_a_merge_with_no_current_approval() {
@@ -24738,32 +24796,40 @@ mod tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
-            async fn project_removal_during_owner_cleanup_prevents_merged_task_recording() {
-                use tauri::Manager;
-
+            async fn link_path_approval_lapse_during_owner_cleanup_records_a_hold() {
                 let _guard = PATH_LOCK.lock().await;
                 let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
                 let (state, _tmp) = build_test_state().await;
                 let executor = attach_test_executor(&state);
-                let task_id =
-                    seed_task(&state, "/tmp", Some("task-project-removal"), TaskStatus::PrCreated)
-                        .await;
-                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
-                let before = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+                let task_id = seed_task(
+                    &state,
+                    "/tmp",
+                    Some("task-link-approval-lapse"),
+                    TaskStatus::InProgress,
+                )
+                .await;
+                state
+                    .task
+                    .tasks
+                    .write()
+                    .await
+                    .get_mut(&task_id)
+                    .unwrap()
+                    .human_review
+                    .approve(Some(MERGE_TIP.to_string()), chrono::Utc::now());
                 let owner = executor
                     .register_gated_running_execution_for_test(task_id)
                     .await;
-                let app = tauri::test::mock_app();
-                app.manage(state);
 
-                let mut refresh = Box::pin(refresh_task_pr_state(
-                    GuiMutation::untracked(),
-                    app.state(),
-                    task_id.to_string(),
+                let mut linking = Box::pin(link_pr_to_task_reserved(
+                    &state,
+                    task_id,
+                    MERGED_PR,
+                    None,
                 ));
                 tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     tokio::select! {
-                        result = &mut refresh => panic!("refresh returned before owner cleanup was released: {result:?}"),
+                        result = &mut linking => panic!("link returned before owner cleanup was released: {result:?}"),
                         _ = async {
                             while !owner.cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
                                 tokio::task::yield_now().await;
@@ -24772,7 +24838,54 @@ mod tests {
                     }
                 })
                 .await
-                .expect("refresh reaches owner cleanup before the gate is released");
+                .expect("link reaches owner cleanup before the gate is released");
+
+                state
+                    .task
+                    .tasks
+                    .write()
+                    .await
+                    .get_mut(&task_id)
+                    .unwrap()
+                    .human_review
+                    .record_arrival();
+                owner.release.send(true).expect("release owner cleanup");
+
+                linking
+                    .await
+                    .expect("the merge link is recorded after approval lapses");
+                let tasks = state.task.tasks.read().await;
+                let task = tasks.get(&task_id).unwrap();
+                assert_eq!(task.status, TaskStatus::InProgress);
+                assert_eq!(task.pr_url.as_deref(), Some(MERGED_PR));
+                assert_eq!(task.merged_delivery_hold.as_ref().map(|hold| hold.head_oid.as_str()), Some(MERGE_TIP));
+                assert!(task.error_message.as_deref().unwrap_or_default().contains("no approval"));
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn project_removal_after_held_merge_prevents_reconciliation_write() {
+                use tauri::Manager;
+
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-project-removal"), TaskStatus::PrCreated)
+                        .await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let held = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect("a mismatched merged head is recorded as Held")
+                .expect("the task is returned");
+                let before = held.clone();
+                assert!(held.merged_delivery_hold.is_some());
 
                 {
                     let state = app.state::<crate::AppState>();
@@ -24781,16 +24894,72 @@ mod tests {
                         project.removed_at = Some(chrono::Utc::now());
                     }
                 }
-                owner.release.send(true).expect("release owner cleanup");
 
-                let refusal = refresh.await.expect_err(
-                    "the post-cleanup Project check refuses a write after removal",
+                let refusal = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect_err("a removed Project refuses Held reconciliation");
+                assert!(
+                    refusal.ends_with(crate::domain::project::PROJECT_REMOVED_REFUSAL),
+                    "{refusal}"
                 );
-                assert_eq!(refusal, crate::domain::project::PROJECT_REMOVED_REFUSAL);
                 let state = app.state::<crate::AppState>();
                 let tasks = state.task.tasks.read().await;
                 let after = tasks.get(&task_id).unwrap();
-                assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(before).unwrap());
+                assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(&before).unwrap());
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn project_removal_during_merged_read_prevents_held_recording() {
+                use tauri::Manager;
+
+                let _guard = PATH_LOCK.lock().await;
+                let gh = GatedGh::install(&merged_answer(Some(MERGE_OTHER)));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-project-removal-race"), TaskStatus::PrCreated)
+                        .await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let before = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let refresh = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                );
+                let remove_project = async {
+                    gh.asked().await;
+                    let state = app.state::<crate::AppState>();
+                    let project_id = state.task.tasks.read().await[&task_id].project_id;
+                    let removed = crate::commands::project::remove_project_gated(&state, project_id)
+                        .await;
+                    let during = state.task.tasks.read().await[&task_id].clone();
+                    gh.answer();
+                    removed.expect("normal Project removal completes while GitHub is paused");
+                    during
+                };
+                let (refusal, during) = tokio::join!(refresh, remove_project);
+                let refusal = refusal.expect_err(
+                    "the merged GitHub answer is refused after Project removal",
+                );
+                assert!(
+                    refusal.contains(crate::domain::project::PROJECT_REMOVED_REFUSAL),
+                    "{refusal}"
+                );
+                assert_eq!(
+                    serde_json::to_value(&during).unwrap(),
+                    serde_json::to_value(&before).unwrap(),
+                    "Project removal and the paused read do not alter the Task"
+                );
+                let state = app.state::<crate::AppState>();
+                let tasks = state.task.tasks.read().await;
+                let after = tasks.get(&task_id).unwrap();
+                assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(&before).unwrap());
             }
 
             /// A merged answer without a full head is unavailable: nothing is
