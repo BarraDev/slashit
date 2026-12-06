@@ -188,9 +188,19 @@ pub(super) async fn fetch_origin_branch(repo: &Path, branch: &str) -> Result<Str
 /// How many times [`fetch_origin_branch`] runs a fetch that lost a ref lock.
 const FETCH_ATTEMPTS: u32 = 3;
 
-/// The arguments of the one fetch [`fetch_origin_branch`] runs.
-fn fetch_args(refspec: &str) -> [&str; 7] {
-    ["fetch", "--no-tags", "--no-prune", "--refmap=", "--quiet", "origin", refspec]
+/// The arguments of the one fetch [`fetch_origin_branch`] runs. Submodules are
+/// not fetched: an unreachable one would refuse the Task although the base was fetched.
+fn fetch_args(refspec: &str) -> [&str; 8] {
+    [
+        "fetch",
+        "--no-tags",
+        "--no-prune",
+        "--no-recurse-submodules",
+        "--refmap=",
+        "--quiet",
+        "origin",
+        refspec,
+    ]
 }
 
 /// One `git fetch` of `refspec`: `Ok(Err(stderr))` when git ran and failed.
