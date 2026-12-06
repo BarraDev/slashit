@@ -16253,6 +16253,98 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_existing_checkout_holding_multiple_dependencies_is_adopted_before_fetch() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, first_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-adopt03").await;
+        let project_id = executor.tasks.read().await[&task_id].project_id;
+        let mut second = create_test_task_full("second", project_id, TaskStatus::Done, 0);
+        second.branch_name = Some("task-second03".to_string());
+        let second_id = second.id;
+        executor.tasks.write().await.insert(second_id, second);
+
+        commit_unmerged_work(&repo, "task-adopt03", "first.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-adopt03"]);
+        integrate_dependency_locally(&executor, &repo, first_id, "task-adopt03").await;
+        commit_unmerged_work(&repo, "task-second03", "second.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-second03"]);
+        integrate_dependency_locally(&executor, &repo, second_id, "task-second03").await;
+        publish_default_base(&repo);
+        set_recorded_dependencies(&executor, task_id, vec![first_id, second_id]).await;
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("an existing checkout containing both dependency commits");
+        let branch_before = git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+
+        let (_, acquired) = executor.acquire_task_worktree(task_id, repo.to_str().unwrap()).await;
+
+        let Acquired { info, what_happened, base_commit, .. } =
+            acquired.expect("adoption must not resolve or fetch the configured base");
+        assert_eq!(what_happened, "Adopted worktree");
+        assert_eq!(base_commit, None);
+        assert_eq!(
+            std::fs::canonicalize(&info.path).unwrap(),
+            std::fs::canonicalize(&leftover.path).unwrap()
+        );
+        assert!(std::path::Path::new(&info.path).join("first.txt").exists());
+        assert!(std::path::Path::new(&info.path).join("second.txt").exists());
+        assert_eq!(git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]), branch_before);
+    }
+
+    #[tokio::test]
+    async fn an_existing_checkout_missing_one_of_multiple_dependencies_is_refused_unchanged() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, first_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-adopt04").await;
+        let project_id = executor.tasks.read().await[&task_id].project_id;
+        let mut second = create_test_task_full("second", project_id, TaskStatus::Done, 0);
+        second.branch_name = Some("task-second04".to_string());
+        let second_id = second.id;
+        executor.tasks.write().await.insert(second_id, second);
+
+        commit_unmerged_work(&repo, "task-adopt04", "first.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-adopt04"]);
+        integrate_dependency_locally(&executor, &repo, first_id, "task-adopt04").await;
+        publish_default_base(&repo);
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("a checkout that predates the second dependency");
+        let checkout = std::path::PathBuf::from(&leftover.path);
+        let branch_before = git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+        commit_unmerged_work(&repo, "task-second04", "second.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-second04"]);
+        integrate_dependency_locally(&executor, &repo, second_id, "task-second04").await;
+        set_recorded_dependencies(&executor, task_id, vec![first_id, second_id]).await;
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+        let refs_before = refs_of(&repo);
+        let worktrees_before = worktree_count(&repo);
+
+        let (_, acquired) = executor.acquire_task_worktree(task_id, repo.to_str().unwrap()).await;
+
+        let refusal = match acquired {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("a checkout missing a dependency commit was adopted"),
+        };
+        assert!(refusal.contains("does not contain"), "{refusal}");
+        assert_eq!(refs_of(&repo), refs_before);
+        assert_eq!(worktree_count(&repo), worktrees_before);
+        assert_eq!(git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]), branch_before);
+        assert!(checkout.join("first.txt").exists());
+        assert!(!checkout.join("second.txt").exists());
+    }
+
     /// A new checkout under the latest-remote-base policy needs the base, so
     /// it fetches it. When origin cannot be fetched the start is refused, and
     /// it does not fall back to a local base or create a branch.
