@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::components::diff_viewer::DiffViewer;
 use crate::components::task_dependency::DependencyList;
-use crate::components::task_issue_links::TaskIssueLinks;
+use crate::components::task_issue_links::{draft_is_unsaved, TaskIssueLinks};
 use crate::components::new_work_pause::NewWorkPauseNotice;
 use crate::components::pr_status::PullRequestSection;
 use crate::components::task_activity::TaskActivity;
@@ -37,6 +37,128 @@ const VISIBLE_OUTPUT: usize = 200;
 enum Tab {
     Output,
     Changes,
+}
+
+/// One step through the Human Review column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewStep {
+    Previous,
+    Next,
+}
+
+/// What a step through the Human Review column does from the open Task.
+#[derive(Debug, PartialEq, Eq)]
+enum StepOutcome {
+    /// Open this Task in the drawer.
+    Open(Uuid),
+    /// A Task lies that way, but the drawer holds text that moving would lose.
+    Unsaved,
+    /// No Task lies that way: the edge of the column, or the open Task is not in it.
+    Unavailable,
+}
+
+/// The Human Review column in the order the board shows it.
+fn review_column(tasks: &[Task]) -> Vec<Uuid> {
+    let mut column: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::HumanReview)
+        .collect();
+    column.sort_by_key(|t| t.position);
+    column.into_iter().map(|t| t.id).collect()
+}
+
+/// The Task one step from `current` in the Human Review column, if any.
+fn review_neighbour(tasks: &[Task], current: Uuid, step: ReviewStep) -> Option<Uuid> {
+    let column = review_column(tasks);
+    let at = column.iter().position(|id| *id == current)?;
+    match step {
+        ReviewStep::Previous => at.checked_sub(1).map(|i| column[i]),
+        ReviewStep::Next => column.get(at + 1).copied(),
+    }
+}
+
+/// Whether the drawer holds unsent text that a step to another Task would
+/// discard: the Request Changes draft or the GitHub issue address being typed.
+fn drawer_holds_unsaved_text(review_draft: bool, issue_address: &str) -> bool {
+    review_draft || draft_is_unsaved(issue_address)
+}
+
+fn review_step(tasks: &[Task], current: Uuid, step: ReviewStep, unsaved: bool) -> StepOutcome {
+    match review_neighbour(tasks, current, step) {
+        None => StepOutcome::Unavailable,
+        Some(_) if unsaved => StepOutcome::Unsaved,
+        Some(id) => StepOutcome::Open(id),
+    }
+}
+
+/// Previous and next Human Review Tasks, reached without closing the drawer.
+/// Shown only while the open Task is in that column.
+#[component]
+fn ReviewStepper(
+    task_id: Uuid,
+    tasks: ReadSignal<Vec<Task>>,
+    on_open: Callback<Uuid>,
+    /// Whether the drawer holds text (an unsent Request Changes draft or a
+    /// GitHub issue address) that moving to another Task would discard.
+    unsaved: Signal<bool>,
+) -> impl IntoView {
+    let in_column = Memo::new(move |_| tasks.with(|all| review_column(all).contains(&task_id)));
+    let position = Memo::new(move |_| {
+        tasks.with(|all| {
+            let column = review_column(all);
+            column.iter().position(|id| *id == task_id).map(|at| (at + 1, column.len()))
+        })
+    });
+    let blocked = RwSignal::new(false);
+    let step = move |step: ReviewStep| {
+        let outcome = tasks.with_untracked(|all| review_step(all, task_id, step, unsaved.get_untracked()));
+        match outcome {
+            StepOutcome::Open(id) => {
+                blocked.set(false);
+                on_open.run(id);
+            }
+            StepOutcome::Unsaved => blocked.set(true),
+            StepOutcome::Unavailable => {}
+        }
+    };
+    let can_step = move |step: ReviewStep| tasks.with(|all| review_neighbour(all, task_id, step).is_some());
+
+    view! {
+        <Show when=move || in_column.get()>
+            <div data-testid="task-drawer-review-stepper" class="px-5 pt-3 space-y-2">
+                <div class="flex items-center gap-2 text-xs text-white/60">
+                    <button
+                        data-testid="task-drawer-review-previous"
+                        class="px-2 py-1 rounded-md hover:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent"
+                        aria-label="Previous Human Review task"
+                        title="Previous Human Review task"
+                        disabled=move || !can_step(ReviewStep::Previous)
+                        on:click=move |_| step(ReviewStep::Previous)
+                    >
+                        "← Previous"
+                    </button>
+                    <span data-testid="task-drawer-review-position" class="flex-1 text-center tabular-nums">
+                        {move || position.get().map(|(at, total)| format!("{at} of {total} in Human Review"))}
+                    </span>
+                    <button
+                        data-testid="task-drawer-review-next"
+                        class="px-2 py-1 rounded-md hover:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent"
+                        aria-label="Next Human Review task"
+                        title="Next Human Review task"
+                        disabled=move || !can_step(ReviewStep::Next)
+                        on:click=move |_| step(ReviewStep::Next)
+                    >
+                        "Next →"
+                    </button>
+                </div>
+                <Show when=move || blocked.get() && unsaved.get()>
+                    <p data-testid="task-drawer-review-unsaved" role="alert" class="text-xs text-amber-200">
+                        "Text here is not sent yet (a Request Changes draft or a GitHub issue address). Send it or clear it to move to another Task; nothing was discarded."
+                    </p>
+                </Show>
+            </div>
+        </Show>
+    }
 }
 
 #[component]
@@ -314,7 +436,6 @@ pub fn TaskDrawer(
                     Ok(review) => review,
                     Err(e) => {
                         if current() {
-                            viewed_tip.try_set(None);
                             changes.try_set(Some(Err(e)));
                         }
                         return;
@@ -340,28 +461,37 @@ pub fn TaskDrawer(
                 },
             };
             if current() {
-                viewed_tip.try_set(loaded.as_ref().ok().and_then(|v| v.review.as_ref().map(|r| r.tip.clone())));
                 changes.try_set(Some(loaded));
             }
         });
     };
-    // Drops the picture. While the Changes tab is open it is read again and the
-    // old tip stays the guard until the new picture arrives, so the panel keeps
-    // refusing a commit the person has not seen. With another tab open nothing
-    // is on screen, so there is nothing to guard.
+    // A commit counts as seen only once its diff is on the open Changes tab.
+    Effect::new(move |_| {
+        let on_screen = tab.get() == Tab::Changes;
+        let seen = changes.with(|c| {
+            let loaded = c.as_ref().and_then(|c| c.as_ref().ok());
+            let tip = loaded.and_then(|v| v.review.as_ref().map(|r| r.tip.as_str()));
+            seen_tip(viewed_tip.get_untracked(), on_screen, tip)
+        });
+        if viewed_tip.with_untracked(|v| *v != seen) {
+            viewed_tip.set(seen);
+        }
+    });
+    // Drops the picture, and with it what was seen. While the Changes tab is open
+    // it is read again.
     let invalidate_changes = move || {
+        viewed_tip.set(None);
         changes.set(None);
         if tab.get_untracked() == Tab::Changes {
             load_changes();
         } else {
             generation.update_value(|n| *n += 1);
-            viewed_tip.set(None);
         }
     };
     // The decision panel found the tab out of date. Open the Changes tab on the
-    // branch's current commit. The old commit stays the guard until it loads, so
-    // nothing can be approved on a picture the person has not seen.
+    // branch's current commit. Nothing can be approved until it is on screen.
     let reload_changes = Callback::new(move |()| {
+        viewed_tip.set(None);
         changes.set(None);
         tab.set(Tab::Changes);
         load_changes();
@@ -416,6 +546,15 @@ pub fn TaskDrawer(
 
     let close = move |_| on_close.run(());
 
+    // Unsent text a step to another Task would discard: the Human Review
+    // draft and the GitHub issue address being typed. A step is blocked while
+    // either holds text.
+    let review_unsaved = RwSignal::new(false);
+    let issue_address = RwSignal::new(String::new());
+    let unsaved = Signal::derive(move || {
+        issue_address.with(|address| drawer_holds_unsaved_text(review_unsaved.get(), address))
+    });
+
     // Focus the drawer when it opens, so Escape closes it without a click.
     let drawer_ref = NodeRef::<leptos::html::Aside>::new();
     Effect::new(move |_| {
@@ -451,6 +590,8 @@ pub fn TaskDrawer(
                         <DrawerHeader task=t.clone() badge=badge on_close=on_close />
                     }.into_any(),
                 }}
+
+                <ReviewStepper task_id=task_id tasks=tasks on_open=on_open unsaved=unsaved />
 
                 <div class="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
                     // Where the task is and what it is doing.
@@ -602,7 +743,7 @@ pub fn TaskDrawer(
 
                     // The GitHub Issues this task links. Kept mounted while the task exists, so a typed address survives a poll.
                     <Show when=move || task.with(|t| t.is_some())>
-                        <TaskIssueLinks task_id=task_id task=task apply_task=apply_task />
+                        <TaskIssueLinks task_id=task_id task=task apply_task=apply_task address=issue_address />
                     </Show>
 
                     // The decision on these changes, and what became of it.
@@ -613,8 +754,11 @@ pub fn TaskDrawer(
                                 || t.completed_locally()
                         }))
                     }>
-                        <HumanReviewPanel task_id=task_id task=task apply_task=apply_task viewed_tip=viewed_tip on_stale=reload_changes />
+                        <HumanReviewPanel task_id=task_id task=task apply_task=apply_task viewed_tip=viewed_tip on_stale=reload_changes unsaved=review_unsaved />
                     </Show>
+
+                    // What an external agent asked a person to decide.
+                    <crate::components::agent_requests::AgentRequestsPanel task_id=task_id apply_task=apply_task viewed_tip=viewed_tip />
 
                     // A request to open the pull request that was never answered, and
                     // what the person did about it.
@@ -793,22 +937,36 @@ fn TaskSummary(task: Task) -> impl IntoView {
 /// read from the run's own record, because the Task's configured mode can be
 /// edited after the run started and then applies only to the next run. When
 /// the record names a skipped or failed review, its reason is said as well.
+/// The closing sentence comes from the same recorded approval the Human Review
+/// panel reads, so it never denies an approval the Task holds.
 fn no_ai_review_note(task: &Task) -> String {
     let handoff = task.worker_handoff.as_ref();
     let unconfirmed = handoff.is_some_and(|handoff| handoff.review_mode_unproven);
     let manual = handoff.is_some_and(|handoff| {
         handoff.review_mode == crate::models::task::ReviewMode::Manual
     });
-    if unconfirmed {
-        "No AI Review ran for these changes. Their review mode could not be confirmed, so AI Review was withheld. Nothing has been approved by AI.".to_string()
+    let body = if unconfirmed {
+        "No AI Review ran for these changes. Their review mode could not be confirmed, so AI Review was withheld.".to_string()
     } else if manual {
-        "No AI Review ran: Manual review mode is selected. Inspect the changes yourself; nothing has been approved.".to_string()
+        "No AI Review ran: Manual review mode is selected. Inspect the changes yourself.".to_string()
     } else if let Some(summary) =
         crate::components::task_review::no_verdict_summary(None, &task.activity)
     {
-        format!("{summary} Nothing has been approved by AI.")
+        summary
     } else {
-        "No AI Review ran for these changes. Nothing has been approved by AI.".to_string()
+        "No AI Review ran for these changes.".to_string()
+    };
+    format!("{body} {}", approval_sentence(task))
+}
+
+/// Who approved the changes, as the Human Review record says. A recorded Human
+/// approval is named whether or not it still covers the branch: the panel
+/// says that, and this line must not deny the approval.
+fn approval_sentence(task: &Task) -> &'static str {
+    if task.human_review.is_approved() {
+        "A person approved these changes. Human Review shows whether that approval still covers the branch."
+    } else {
+        "Nothing has been approved by AI."
     }
 }
 
@@ -879,6 +1037,18 @@ struct ChangesView {
     diff: String,
     stat: String,
     review: Option<ReviewChanges>,
+}
+
+/// The commit a person has been shown, given the one seen before, whether the
+/// Changes tab is open, and the commit of the diff that is loaded. A diff that
+/// is still loading, failed, or arrived behind another tab shows nothing.
+fn seen_tip(previous: Option<String>, on_screen: bool, loaded: Option<&str>) -> Option<String> {
+    let loaded = loaded?;
+    if on_screen {
+        Some(loaded.to_string())
+    } else {
+        previous.filter(|seen| seen == loaded)
+    }
 }
 
 /// Names the commit the diff below is, and lists edits the checkout holds that
@@ -963,12 +1133,93 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_is_seen_only_once_its_diff_is_on_the_changes_tab() {
+        let seen = || Some("abc".to_string());
+        // Loading or failed: nothing, whatever was seen before.
+        assert_eq!(seen_tip(seen(), true, None), None);
+        // Loaded behind another tab: not seen until the tab is opened.
+        assert_eq!(seen_tip(None, false, Some("abc")), None);
+        assert_eq!(seen_tip(seen(), false, Some("def")), None);
+        assert_eq!(seen_tip(None, true, Some("abc")), seen());
+        // Switching away afterwards does not unsee it.
+        assert_eq!(seen_tip(seen(), false, Some("abc")), seen());
+    }
+
+    #[test]
     fn retry_promises_continuation_only_when_there_is_a_checkout_to_continue_in() {
         assert!(retry_note(&failed_task(Some("/tmp/wt/task-1")))
             .contains("continues from the work already done"));
         let note = retry_note(&failed_task(None));
         assert!(!note.contains("continues"), "{note}");
         assert!(note.contains("Retry puts the task back in the queue."));
+    }
+
+    fn in_column(status: TaskStatus, position: i32) -> Task {
+        let mut task = failed_task(None);
+        task.status = status;
+        task.position = position;
+        task
+    }
+
+    #[test]
+    fn steps_follow_the_board_order_of_the_human_review_column_only() {
+        // Positions are out of insertion order, and an AI Review Task sits
+        // between two Human Review Tasks; neither may appear in the walk.
+        let third = in_column(TaskStatus::HumanReview, 2);
+        let other = in_column(TaskStatus::AiReview, 1);
+        let first = in_column(TaskStatus::HumanReview, 0);
+        let second = in_column(TaskStatus::HumanReview, 1);
+        let tasks = vec![third.clone(), other, first.clone(), second.clone()];
+
+        assert_eq!(review_column(&tasks), vec![first.id, second.id, third.id]);
+        assert_eq!(review_neighbour(&tasks, second.id, ReviewStep::Previous), Some(first.id));
+        assert_eq!(review_neighbour(&tasks, second.id, ReviewStep::Next), Some(third.id));
+        assert_eq!(review_step(&tasks, second.id, ReviewStep::Next, false), StepOutcome::Open(third.id));
+    }
+
+    #[test]
+    fn the_first_and_last_task_have_no_step_past_the_edge() {
+        let first = in_column(TaskStatus::HumanReview, 0);
+        let last = in_column(TaskStatus::HumanReview, 1);
+        let tasks = vec![first.clone(), last.clone()];
+
+        assert_eq!(review_step(&tasks, first.id, ReviewStep::Previous, false), StepOutcome::Unavailable);
+        assert_eq!(review_step(&tasks, last.id, ReviewStep::Next, false), StepOutcome::Unavailable);
+    }
+
+    #[test]
+    fn a_task_alone_in_its_column_or_no_longer_in_it_has_nowhere_to_step() {
+        let alone = in_column(TaskStatus::HumanReview, 0);
+        let left = in_column(TaskStatus::InProgress, 0);
+        let gone = failed_task(None).id;
+        let tasks = vec![alone.clone(), left.clone()];
+
+        for step in [ReviewStep::Previous, ReviewStep::Next] {
+            assert_eq!(review_step(&tasks, alone.id, step, false), StepOutcome::Unavailable);
+            assert_eq!(review_step(&tasks, left.id, step, false), StepOutcome::Unavailable);
+            assert_eq!(review_step(&tasks, gone, step, false), StepOutcome::Unavailable);
+        }
+        assert_eq!(review_step(&[], gone, ReviewStep::Next, false), StepOutcome::Unavailable);
+    }
+
+    #[test]
+    fn an_unsent_draft_blocks_a_step_that_would_leave_it_but_not_a_step_with_no_target() {
+        let first = in_column(TaskStatus::HumanReview, 0);
+        let second = in_column(TaskStatus::HumanReview, 1);
+        let tasks = vec![first.clone(), second.clone()];
+
+        assert_eq!(review_step(&tasks, first.id, ReviewStep::Next, true), StepOutcome::Unsaved);
+        assert_eq!(review_step(&tasks, second.id, ReviewStep::Previous, true), StepOutcome::Unsaved);
+        // The edge stays unavailable even with a draft: nothing is offered to move to.
+        assert_eq!(review_step(&tasks, first.id, ReviewStep::Previous, true), StepOutcome::Unavailable);
+    }
+
+    #[test]
+    fn either_unsent_draft_holds_the_drawer() {
+        assert!(!drawer_holds_unsaved_text(false, ""));
+        assert!(!drawer_holds_unsaved_text(false, "  "));
+        assert!(drawer_holds_unsaved_text(true, ""));
+        assert!(drawer_holds_unsaved_text(false, "o/r"));
     }
 
     /// A Human Review Task whose run record says `run_mode`, configured as
@@ -1009,6 +1260,41 @@ mod tests {
         assert!(note.contains("could not be confirmed"), "{note}");
         assert!(!note.contains("Manual"), "{note}");
         assert!(!note.contains("selected"), "{note}");
+    }
+
+    /// An approval of the current arrival, as the record holds it.
+    fn approval_entry(task: &Task) -> crate::models::task::HumanReviewEntry {
+        use crate::models::task::{HumanReviewDecision, HumanReviewEntry};
+        HumanReviewEntry {
+            sequence: 1,
+            arrival: task.human_review.arrivals,
+            decision: HumanReviewDecision::Approved,
+            feedback: None,
+            approved_tip: Some("a".repeat(40)),
+            decided_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_recorded_human_approval_is_not_denied_by_the_ai_note() {
+        use crate::models::task::ReviewMode;
+        let mut task = human_review_task(ReviewMode::Manual, ReviewMode::Manual, false);
+        task.human_review.entries.push(approval_entry(&task));
+        let note = no_ai_review_note(&task);
+        assert!(note.contains("A person approved these changes"), "{note}");
+        assert!(!note.contains("Nothing has been approved"), "{note}");
+        assert!(!note.contains("nothing has been approved"), "{note}");
+    }
+
+    #[test]
+    fn a_stale_human_approval_is_still_named_as_one() {
+        use crate::models::task::ReviewMode;
+        let mut task = human_review_task(ReviewMode::Automatic, ReviewMode::Automatic, false);
+        task.human_review.entries.push(approval_entry(&task));
+        // The branch may have moved past the approved commit: the note still names
+        // the approval and leaves the question of coverage to Human Review.
+        let note = no_ai_review_note(&task);
+        assert!(note.contains("still covers the branch"), "{note}");
     }
 
     #[test]

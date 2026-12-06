@@ -256,9 +256,13 @@ pub fn assert_no_visible_survivors(config_home: &Path) -> Result<()> {
     }
 
     if !survivors.is_empty() {
+        // Names and pids only: the config home is a path under the state
+        // root, and this message is kept as a CI artifact.
         bail!(
-            "processes are still running against the run's config home {}: {}",
-            config_home.display(),
+            "processes started by this run are still alive after its application closed: {}. \
+             Each carries the run's config home in its environment, so the code that started \
+             it did not end it. Find the spawn site of the named command; a child outside the \
+             application's process group, such as the PR status check's gh, must be killed on shutdown",
             survivors.join(", ")
         );
     }
