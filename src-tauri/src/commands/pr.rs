@@ -7,7 +7,7 @@ use crate::domain::github_issue_link::{parse_issue_url, IssueAddress};
 use crate::domain::pr_reply_history::{
     self as reply_history, PrReplyRecord, ReplyKey, GITHUB_HOST,
 };
-use crate::domain::publication::{merged_delivery, MergedDelivery, PushFailure};
+use crate::domain::publication::{merged_delivery, MergedDelivery, MergedDeliveryHold, PushFailure};
 use crate::domain::task::{
     ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision,
     PrReviewItem, PrReviewPlan,
@@ -9364,6 +9364,10 @@ async fn link_pr_to_task_reserved(
     let _lease = acquired.map_err(PrLinkFailure::NotRecorded)?;
     drop(reservation);
 
+    crate::commands::project::refuse_if_task_project_removed(state, task_uuid)
+        .await
+        .map_err(PrLinkFailure::NotRecorded)?;
+
     // Nothing to record on, and nothing owed: a task that is gone is not a
     // failure to report a PR against.
     if !state.task.tasks.read().await.contains_key(&task_uuid) {
@@ -9384,9 +9388,9 @@ async fn link_pr_to_task_reserved(
     } else {
         None
     };
-    let completes = matches!(delivery, Some(MergedDelivery::Delivered));
+    let mut completes = matches!(delivery, Some(MergedDelivery::Delivered));
     let ends_owner = delivery.is_none() || completes;
-    let hold = match &delivery {
+    let mut hold = match &delivery {
         Some(MergedDelivery::Held { message }) => Some(message.clone()),
         _ => None,
     };
@@ -9438,6 +9442,29 @@ async fn link_pr_to_task_reserved(
             .map_err(PrLinkFailure::NotRecorded)?;
     }
 
+    // Ending an owner can take time and may settle the approval record. Recheck
+    // Rule D under the lease after that wait, before publishing or terminalizing.
+    if merged && completes {
+        let verdict = state.task.tasks.read().await.get(&task_uuid).map(|task| {
+            merged_delivery(task, merged_head.as_deref(), merged_commit.as_deref())
+        });
+        match verdict {
+            Some(MergedDelivery::Delivered) => {}
+            Some(MergedDelivery::Held { message }) => {
+                completes = false;
+                hold = Some(message);
+            }
+            Some(MergedDelivery::Unavailable { reason }) => {
+                return Err(PrLinkFailure::NotRecorded(reason));
+            }
+            None => return Ok(()),
+        }
+    }
+
+    crate::commands::project::refuse_if_task_project_removed(state, task_uuid)
+        .await
+        .map_err(PrLinkFailure::NotRecorded)?;
+
     let remote = remote_recorded.clone();
     let recorded_key = pr_key_for_url(pr_url);
     let recorded_commit = if completes || hold.is_some() {
@@ -9446,6 +9473,15 @@ async fn link_pr_to_task_reserved(
         None
     };
     let held_note = hold.clone();
+    let linked_pr_url = pr_url.to_string();
+    let held_record = hold.as_ref().and_then(|message| {
+        Some(MergedDeliveryHold {
+            pr_url: linked_pr_url.clone(),
+            head_oid: merged_head.clone()?,
+            merge_commit: merged_commit.clone()?,
+            message: message.clone(),
+        })
+    });
     let apply = move |staged: &mut std::collections::HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_uuid) {
             apply_pr_link(task, pr_url, remote.as_deref());
@@ -9457,6 +9493,16 @@ async fn link_pr_to_task_reserved(
             }
             if let Some(message) = &held_note {
                 task.error_message = Some(message.clone());
+            }
+            if let Some(record) = &held_record {
+                task.merged_delivery_hold = Some(record.clone());
+            } else if remote.as_deref() != Some("MERGED")
+                && task.merged_delivery_hold.as_ref().is_some_and(|record| record.pr_url == linked_pr_url)
+            {
+                let message = task.merged_delivery_hold.take().map(|record| record.message);
+                if task.error_message.as_deref() == message.as_deref() {
+                    task.error_message = None;
+                }
             }
             // Withheld when merged: the status a merged PR implies is `Done`,
             // and that is the terminalization's to write, after the cleanup it
@@ -9743,6 +9789,17 @@ fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str) -> bool {
     moves || restates
 }
 
+fn pr_state_record_error(error: crate::lifecycle::RecordWriteError) -> String {
+    match error {
+        crate::lifecycle::RecordWriteError::NotPublished(message) => {
+            format!("The pull request state was not recorded: {message}")
+        }
+        crate::lifecycle::RecordWriteError::PublishedNotDurable(message) => format!(
+            "The pull request state was published in memory, but its durability is unconfirmed: {message}. Check the Task before retrying."
+        ),
+    }
+}
+
 #[tauri::command]
 pub async fn refresh_task_pr_state(
     _gui: GuiMutation,
@@ -9790,6 +9847,8 @@ pub async fn refresh_task_pr_state(
         .await
         .map_err(|e| format!("recording the pull request state failed: {e}"))?;
 
+    crate::commands::project::refuse_if_task_project_removed(&state, task_uuid).await?;
+
     // The answer is about the pull request chosen before the lease was held.
     // If the task has been unlinked from it, or delivered through another
     // pull request, since, the answer authorizes nothing: no write, no owner
@@ -9823,7 +9882,7 @@ pub async fn refresh_task_pr_state(
     // is ended or anything is written. Unavailable writes nothing; Held
     // records only the merge and the reason, and never ends an owner or runs
     // the terminalization below.
-    let held_message = if remote_state == "MERGED" {
+    let mut held_message = if remote_state == "MERGED" {
         let verdict = state.task.tasks.read().await.get(&task_uuid).map(|task| {
             merged_delivery(task, status.head_oid.as_deref(), status.merge_commit.as_deref())
         });
@@ -9835,7 +9894,7 @@ pub async fn refresh_task_pr_state(
     } else {
         None
     };
-    let holding = held_message.is_some();
+    let mut holding = held_message.is_some();
 
     // Same live hole `link_pr_to_task` had before this unit, and the same
     // fix: this is a second, independent place that can write
@@ -9868,6 +9927,25 @@ pub async fn refresh_task_pr_state(
             .map_err(|e| format!("recording the pull request state failed: {e}"))?;
     }
 
+    // The owner-stop await may settle or invalidate approval state. Never use
+    // the pre-stop Delivered result to finish a Task after that change.
+    if remote_state == "MERGED" && !holding && !pinned {
+        let verdict = state.task.tasks.read().await.get(&task_uuid).map(|task| {
+            merged_delivery(task, status.head_oid.as_deref(), status.merge_commit.as_deref())
+        });
+        match verdict {
+            Some(MergedDelivery::Delivered) => {}
+            Some(MergedDelivery::Held { message }) => {
+                holding = true;
+                held_message = Some(message);
+            }
+            Some(MergedDelivery::Unavailable { reason }) => return Err(reason),
+            None => return Ok(None),
+        }
+    }
+
+    crate::commands::project::refuse_if_task_project_removed(&state, task_uuid).await?;
+
     let refreshed = remote_state.clone();
     let target = pr_url.clone();
     // Only a merged answer carries a merge commit. It is recorded with the
@@ -9875,10 +9953,28 @@ pub async fn refresh_task_pr_state(
     // the commit was kept gets its evidence.
     let merge_commit = status.merge_commit.clone();
     let held_note = held_message.clone();
+    let held_record = held_message.as_ref().and_then(|message| {
+        Some(MergedDeliveryHold {
+            pr_url: target.clone(),
+            head_oid: status.head_oid.clone()?,
+            merge_commit: merge_commit.clone()?,
+            message: message.clone(),
+        })
+    });
     let apply = move |staged: &mut std::collections::HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_uuid) {
             if let Some(message) = &held_note {
                 task.error_message = Some(message.clone());
+            }
+            if let Some(record) = &held_record {
+                task.merged_delivery_hold = Some(record.clone());
+            } else if refreshed != "MERGED"
+                && task.merged_delivery_hold.as_ref().is_some_and(|record| record.pr_url == target)
+            {
+                let message = task.merged_delivery_hold.take().map(|record| record.message);
+                if task.error_message.as_deref() == message.as_deref() {
+                    task.error_message = None;
+                }
             }
             let mut numbers = Vec::new();
             for r in task.external_refs.iter_mut() {
@@ -9920,9 +10016,9 @@ pub async fn refresh_task_pr_state(
         }
     };
 
-    crate::lifecycle::record(&state.task.tasks, &state.storage, task_uuid, &apply)
+    crate::lifecycle::record_typed(&state.task.tasks, &state.storage, task_uuid, &apply)
         .await
-        .map_err(|e| format!("recording the pull request state failed: {e}"))?;
+        .map_err(pr_state_record_error)?;
 
     let updated = {
         let tasks = state.task.tasks.read().await;
@@ -10823,6 +10919,18 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    #[test]
+    fn held_merge_write_error_distinguishes_unpublished_from_unconfirmed_durability() {
+        let unpublished = pr_state_record_error(crate::lifecycle::RecordWriteError::NotPublished("disk write failed".into()));
+        assert!(unpublished.contains("was not recorded"));
+        assert!(!unpublished.contains("Check the Task before retrying"));
+
+        let published = pr_state_record_error(crate::lifecycle::RecordWriteError::PublishedNotDurable("directory sync failed".into()));
+        assert!(published.contains("was published in memory"));
+        assert!(published.contains("durability is unconfirmed"));
+        assert!(published.contains("Check the Task before retrying"));
+    }
 
     /// The refusal that keeps an editing agent out of the user's own checkout.
     ///
@@ -24571,6 +24679,118 @@ mod tests {
                 assert_eq!(updated.status, TaskStatus::PrCreated);
                 assert_eq!(recorded_merge(&updated).0.as_deref(), Some("MERGED"));
                 assert!(updated.error_message.unwrap_or_default().contains("no approval"));
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn approval_lapse_during_owner_cleanup_records_a_stable_hold() {
+                use tauri::Manager;
+
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-approval-lapse"), TaskStatus::PrCreated)
+                        .await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let owner = executor
+                    .register_gated_running_execution_for_test(task_id)
+                    .await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let mut refresh = Box::pin(refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                ));
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    tokio::select! {
+                        result = &mut refresh => panic!("refresh returned before owner cleanup was released: {result:?}"),
+                        _ = async {
+                            while !owner.cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                                tokio::task::yield_now().await;
+                            }
+                        } => {}
+                    }
+                })
+                .await
+                .expect("refresh reaches owner cleanup before the gate is released");
+
+                {
+                    let state = app.state::<crate::AppState>();
+                    let mut tasks = state.task.tasks.write().await;
+                    tasks
+                        .get_mut(&task_id)
+                        .unwrap()
+                        .human_review
+                        .record_arrival();
+                }
+                owner.release.send(true).expect("release owner cleanup");
+
+                let updated = refresh
+                    .await
+                    .expect("a lapse after classification records a hold")
+                    .expect("the refreshed task is returned");
+                assert_eq!(updated.status, TaskStatus::PrCreated);
+                assert_eq!(updated.merged_delivery_hold.as_ref().map(|hold| hold.head_oid.as_str()), Some(MERGE_TIP));
+                assert!(updated.error_message.unwrap_or_default().contains("no approval"));
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn project_removal_during_owner_cleanup_prevents_merged_task_recording() {
+                use tauri::Manager;
+
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-project-removal"), TaskStatus::PrCreated)
+                        .await;
+                approve_linked(&state, task_id, Some(MERGE_TIP)).await;
+                let before = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+                let owner = executor
+                    .register_gated_running_execution_for_test(task_id)
+                    .await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let mut refresh = Box::pin(refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                ));
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    tokio::select! {
+                        result = &mut refresh => panic!("refresh returned before owner cleanup was released: {result:?}"),
+                        _ = async {
+                            while !owner.cancel_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                                tokio::task::yield_now().await;
+                            }
+                        } => {}
+                    }
+                })
+                .await
+                .expect("refresh reaches owner cleanup before the gate is released");
+
+                {
+                    let state = app.state::<crate::AppState>();
+                    let mut projects = state.project.projects.write().await;
+                    for project in projects.values_mut() {
+                        project.removed_at = Some(chrono::Utc::now());
+                    }
+                }
+                owner.release.send(true).expect("release owner cleanup");
+
+                let refusal = refresh.await.expect_err(
+                    "the post-cleanup Project check refuses a write after removal",
+                );
+                assert_eq!(refusal, crate::domain::project::PROJECT_REMOVED_REFUSAL);
+                let state = app.state::<crate::AppState>();
+                let tasks = state.task.tasks.read().await;
+                let after = tasks.get(&task_id).unwrap();
+                assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(before).unwrap());
             }
 
             /// A merged answer without a full head is unavailable: nothing is

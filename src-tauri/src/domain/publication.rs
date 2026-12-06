@@ -48,6 +48,16 @@ pub struct PrPublication {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Durable Rule D hold bound to one observed merged PR and exact merge result.
+/// The message is presentation only; classification uses the identity fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergedDeliveryHold {
+    pub pr_url: String,
+    pub head_oid: String,
+    pub merge_commit: String,
+    pub message: String,
+}
+
 /// Where a publication stands. Only `Published` says the remote holds the
 /// commit, and only because SlashIt read the remote branch back afterwards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +367,15 @@ pub fn merged_delivery(
              merge commit {commit}: {why}."
         ),
     };
+    if let (Some(pr_url), Some(previous)) =
+        (task.authoritative_pr_url(), task.merged_delivery_hold.as_ref())
+    {
+        if previous.pr_url == pr_url && previous.head_oid == head && previous.merge_commit == commit {
+            return MergedDelivery::Held {
+                message: previous.message.clone(),
+            };
+        }
+    }
     let approved = match task.human_review.current_decision() {
         Some(entry) if entry.decision == HumanReviewDecision::Approved => entry,
         _ => {
@@ -629,6 +648,37 @@ mod tests {
         );
         task.human_review.approve(tip.map(str::to_string), Utc::now());
         task
+    }
+
+    #[test]
+    fn an_approval_change_does_not_clear_a_stable_held_merge() {
+        let mut task = task_approved_at(Some(APPROVED));
+        task.pr_url = Some(PR.to_string());
+        let reason = format!(
+            "The pull request is merged, but the task was not finished: merged head {APPROVED}, merge commit {SQUASH}: approval was not current."
+        );
+        task.merged_delivery_hold = Some(MergedDeliveryHold {
+            pr_url: PR.to_string(),
+            head_oid: APPROVED.to_string(),
+            merge_commit: SQUASH.to_string(),
+            message: reason.clone(),
+        });
+        task.human_review.record_arrival();
+        task.human_review.approve(Some(APPROVED.to_string()), Utc::now());
+        task.error_message = Some("presentation text may change independently".to_string());
+        task.pr_publication = Some(published(APPROVED));
+
+        assert_eq!(
+            merged_delivery(&task, Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { message: reason }
+        );
+
+        task.error_message = None;
+        assert_eq!(
+            merged_delivery(&task, Some(APPROVED), Some("4444444444444444444444444444444444444444")),
+            MergedDelivery::Delivered,
+            "a different merge result is evaluated on its own evidence"
+        );
     }
 
     fn published(commit: &str) -> PrPublication {

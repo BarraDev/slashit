@@ -295,6 +295,11 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_publication: Option<super::publication::PrPublication>,
 
+    /// Stable Rule D verdict for one exact merged PR result. Human-readable
+    /// `error_message` is never used as its classification source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_delivery_hold: Option<super::publication::MergedDeliveryHold>,
+
     /// The latest integration of this task's approved work into a local
     /// branch, finished or still pending. `None` for a task never
     /// integrated by SlashIt, which is what every earlier record loads as.
@@ -1100,6 +1105,7 @@ impl Task {
             pending_republish: None,
             pr_create_unconfirmed: None,
             pr_publication: None,
+            merged_delivery_hold: None,
             pr_reply_records: Vec::new(),
             local_integration: None,
             cleanup_in_flight: false,
