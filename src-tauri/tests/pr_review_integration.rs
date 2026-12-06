@@ -164,8 +164,9 @@ impl MockEnv {
         // the task branch, answers a full comment listing with an empty
         // array, and returns successful empty JSON for other calls.
         let gh_script = format!(
-            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'api user'*) printf '%s\\n' '{GH_LOGIN}' ;;\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/test-org/test-repo/pull/42\",\"isCrossRepository\":false}}]' ;;\n  *'pulls/42/comments?per_page=100'*) printf '%s\\n' '[]' ;;\n  *) printf '%s\\n' '{{}}' ;;\nesac\n",
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'api user'*) printf '%s\\n' '{GH_LOGIN}' ;;\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/test-org/test-repo/pull/42\",\"isCrossRepository\":false}}]' ;;\n  *'pulls/42/comments?per_page=100'*) printf '%s\\n' '[]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}\\n' \"$(git --git-dir={origin_q} rev-parse refs/heads/test-branch)\" ;;\n  *) printf '%s\\n' '{{}}' ;;\nesac\n",
             log = gh_log,
+            origin_q = format!("'{origin}'"),
         );
         write_executable(&bin_dir.join("gh"), &gh_script);
 
@@ -230,6 +231,31 @@ impl MockEnv {
             self.git_out(&["rev-parse", "HEAD"]),
             slashit_ui_lib::domain::task::FixEffect { before_tree, after_tree },
         )
+    }
+
+    /// Runs a real check against the fix on disk and records its exit status as
+    /// Executed test evidence for `comment_id`, bound to the tree the fix produced.
+    fn executed_fix_test(
+        &self,
+        comment_id: u64,
+        file: &str,
+        effect: &slashit_ui_lib::domain::task::FixEffect,
+    ) -> slashit_ui_lib::domain::pr_reply_stage::FixTestEvidence {
+        let command = format!("grep -qx fixed {file}");
+        let status = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .current_dir(&self.working_dir)
+            .status()
+            .expect("the check command runs");
+        slashit_ui_lib::domain::pr_reply_stage::FixTestEvidence {
+            comment_id,
+            source: slashit_ui_lib::domain::pr_reply_stage::TestEvidenceSource::Executed,
+            command,
+            exit_code: status.code(),
+            tested_tree: effect.after_tree.clone(),
+            recorded_at: chrono::Utc::now(),
+            attested_by: None,
+        }
     }
 
     /// `git <args>` in the working directory, its trimmed stdout.
@@ -580,6 +606,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -600,6 +627,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -620,6 +648,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -878,6 +907,7 @@ fn create_test_two_fix_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -898,6 +928,7 @@ fn create_test_two_fix_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -1050,6 +1081,7 @@ async fn rerunning_apply_with_a_pending_reply_skips_claude_and_leaves_the_reply_
     // Its fix is carried by a commit `origin` holds.
     plan.items[0].fix_done = true;
     let (commit, effect) = env.deliver_fix("fix-a.txt");
+    plan.items[0].fix_test_evidence = Some(env.executed_fix_test(301, "fix-a.txt", &effect));
     plan.items[0].fix_commit = Some(commit);
     plan.items[0].fix_effect = Some(effect);
     plan.items[0].last_agent_summary = Some("prior round did the edit".to_string());
@@ -1106,6 +1138,7 @@ async fn sync_pr_review_replies_posts_only_deferred_replies_without_claude() {
     // should be replied to.
     plan.items[0].fix_done = true;
     let (commit, effect) = env.deliver_fix("fix-a.txt");
+    plan.items[0].fix_test_evidence = Some(env.executed_fix_test(301, "fix-a.txt", &effect));
     plan.items[0].fix_commit = Some(commit);
     plan.items[0].fix_effect = Some(effect);
     plan.items[0].reply_posted = false;
@@ -1142,6 +1175,46 @@ async fn sync_pr_review_replies_posts_only_deferred_replies_without_claude() {
     assert!(result.errors.is_empty());
     assert!(updated_plan.items[0].reply_posted, "deferred reply flipped to posted");
     assert!(updated_plan.items[1].reply_posted, "untouched item stays posted");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_posts_no_fix_reply_without_recorded_test_evidence() {
+    // Negative control for the evidence gate: the same delivered fix as the
+    // sync test above, but with no test evidence recorded.
+    let _guard = PATH_LOCK.lock().await;
+    let env = MockEnv::setup("not used");
+    let (task, mut plan) = create_test_two_fix_setup();
+
+    plan.items[0].fix_done = true;
+    let (commit, effect) = env.deliver_fix("fix-a.txt");
+    plan.items[0].fix_commit = Some(commit);
+    plan.items[0].fix_effect = Some(effect);
+    plan.items[0].reply_posted = false;
+    plan.items[0].pr_reply_text = Some("Fixed in the new commit.".to_string());
+
+    let (result, updated_plan) = sync_with_approvals(
+        task,
+        env.working_dir_str(),
+        plan,
+        &[approve(301, "Fixed in the new commit.")],
+    )
+    .await
+    .expect("sync succeeds");
+
+    assert_eq!(result.replied, 0, "{result:?}");
+    // Item 301 is refused for missing evidence; item 302 has no fix yet. Both are pending.
+    assert_eq!(result.fix_pending, 2, "{result:?}");
+    assert!(
+        result.errors.iter().any(|e| e.contains("no passing test evidence")),
+        "refusal must name the missing evidence: {result:?}"
+    );
+    assert!(!updated_plan.items[0].reply_posted, "no reply without evidence");
+    assert!(
+        !env.read_gh_log().contains("pulls/42/comments/301/replies"),
+        "gh log:\n{}",
+        env.read_gh_log()
+    );
 }
 
 #[cfg(unix)]
@@ -1225,7 +1298,12 @@ async fn sync_pr_review_replies_adopts_no_reply_written_by_a_different_account()
     assert_eq!(result.unmatched, 1, "the item's own reply stays unaccounted for");
     assert_eq!(result.replied, 0);
     assert_eq!(env.gh_invocations(), 0, "no POST and no PATCH reached GitHub");
-    assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+    assert!(
+        matches!(result.errors.as_slice(), [e] if e.starts_with("comment 301")
+            && e.contains("no reply by the posting account")),
+        "the unmatched item says why: {:?}",
+        result.errors
+    );
     assert_eq!(updated_plan.items[0].reply_comment_id, None, "adoption was refused, nothing recorded");
     assert!(updated_plan.items[0].pr_reply_text.is_none(), "no body claims a rewrite that never happened");
 }

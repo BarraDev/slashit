@@ -1895,6 +1895,12 @@ pub struct PrReviewItem {
     /// change satisfies the review comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_effect: Option<FixEffect>,
+    /// The test evidence recorded for this item's fix, bound to its comment
+    /// and to the tree the fix produced. A fix-related reply is posted only
+    /// while this applies (see [`crate::domain::pr_reply_stage`]). Written
+    /// only by a Human attestation or a recorded execution, never by an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_test_evidence: Option<crate::domain::pr_reply_stage::FixTestEvidence>,
     /// True once a reply (inline or fallback PR comment) was posted on GitHub
     /// for this item. Decoupled from `fix_done` so a successful fix with a
     /// failed reply leaves the item visibly pending in the "Sync replies" path.

@@ -4,6 +4,10 @@ use crate::commands::gui_admission::GuiMutation;
 use crate::commands::task::Tasks;
 use crate::config::Storage;
 use crate::domain::github_issue_link::{parse_issue_url, IssueAddress};
+use crate::domain::pr_reply_stage::{
+    applicable_evidence, derive_stage, evidence_status, reply_claim_allowed, EvidenceStatus,
+    FixTestEvidence, TestEvidenceSource, TestedState,
+};
 use crate::domain::pr_reply_history::{
     self as reply_history, PrReplyRecord, ReplyKey, GITHUB_HOST,
 };
@@ -1598,6 +1602,11 @@ fn carry_forward_reanalysis_lifecycle(
         if prev_item.fix_done && item.fix_effect.is_none() {
             item.fix_effect = prev_item.fix_effect.clone();
         }
+        // Evidence names the comment and the tree it tested, so it is kept
+        // with the fix it describes and stops applying if either changes.
+        if prev_item.fix_done && item.fix_test_evidence.is_none() {
+            item.fix_test_evidence = prev_item.fix_test_evidence.clone();
+        }
         if prev_item.reply_posted {
             item.reply_posted = true;
         }
@@ -1693,6 +1702,137 @@ pub async fn save_pr_review_instructions(
     let saved = with_saved_instructions(stored, &plan)?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
     Ok(saved)
+}
+
+/// Records a Human attestation that the tests passed for one fix. The person
+/// names the command they ran. The record is bound to the item's comment and
+/// to the tree its fix produced, and names the GitHub account that attested,
+/// which is the provenance it keeps. A reply may say the fix was tested only
+/// while this record applies (see [`reply_claim_allowed`]).
+#[tauri::command]
+pub async fn attest_pr_review_fix_tests(
+    _gui: GuiMutation,
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    comment_id: u64,
+    command: String,
+    tested_tree: String,
+    expected_pr_url: String,
+) -> Result<PrReviewPlan, String> {
+    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return Err("The attestation needs the command that was run. Nothing was changed.".into());
+    }
+    if tested_tree.trim().is_empty() {
+        return Err("The attestation needs the tree that was tested. Nothing was changed.".into());
+    }
+    let (_lease, _) = begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+    let task = {
+        let tasks = state.task.tasks.read().await;
+        tasks.get(&task_uuid).cloned().ok_or("Task not found")?
+    };
+    crate::commands::project::refuse_if_project_removed(&state.project.projects, task.project_id)
+        .await?;
+    let mut saved = task
+        .pr_review_plan
+        .clone()
+        .ok_or("This Task has no stored review plan. Nothing was changed.")?;
+    refuse_stale_attestation_pr(&expected_pr_url, &saved.pr_url, &pr_url_for_task(&task)?)?;
+    let attested_by = gh_authenticated_login().await.ok_or(
+        "The GitHub account could not be determined, so the attestation cannot name who made \
+         it. Nothing was changed.",
+    )?;
+    let tested_tree = tested_tree.trim();
+    record_attestation(
+        &mut saved,
+        comment_id,
+        &command,
+        tested_tree,
+        &attested_by,
+        chrono::Utc::now(),
+    )?;
+    save_attested_review_plan(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
+    Ok(saved)
+}
+
+/// Refuses an attestation submitted from a different displayed PR or after
+/// the Task was relinked while the dialog was open.
+fn refuse_stale_attestation_pr(
+    expected_pr_url: &str,
+    plan_pr_url: &str,
+    task_pr_url: &str,
+) -> Result<(), String> {
+    refuse_other_pull_request(plan_pr_url, task_pr_url)?;
+    if same_pull_request(expected_pr_url, plan_pr_url) {
+        return Ok(());
+    }
+    Err(format!(
+        "This attestation was started for pull request {} but the stored plan is for pull request {}. Nothing was changed. Reopen the review for the linked pull request.",
+        pr_identity_label(expected_pr_url),
+        pr_identity_label(plan_pr_url),
+    ))
+}
+
+/// Sets the Human attestation on the fix of the item `comment_id`. Only a Fix
+/// that is made, with a recorded effect, can be attested, and the record binds
+/// to the tree that fix produced, so a later change to the fix voids it. A
+/// comment shared by more than one item names no single fix, so it is refused.
+/// Pure: the caller supplies the account and the time, and persists the plan.
+fn record_attestation(
+    plan: &mut PrReviewPlan,
+    comment_id: u64,
+    command: &str,
+    tested_tree: &str,
+    attested_by: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let positions: Vec<usize> = plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.comment_id == Some(comment_id))
+        .map(|(position, _)| position)
+        .collect();
+    let position = match positions.as_slice() {
+        [] => return Err("No review item has this comment. Nothing was changed.".into()),
+        [position] => *position,
+        _ => {
+            return Err(
+                "More than one review item has this comment, so the attestation cannot name one \
+                 fix. Nothing was changed."
+                    .into(),
+            )
+        }
+    };
+    let item = &mut plan.items[position];
+    if !matches!(item.decision, PrReviewDecision::Fix) {
+        return Err("This review item is not a Fix, so there is no fix to attest. Nothing was changed.".into());
+    }
+    let (true, Some(effect)) = (item.fix_done, item.fix_effect.as_ref()) else {
+        return Err(
+            "This review item has no fix made, so there is nothing to attest. Nothing was changed."
+                .into(),
+        );
+    };
+    // The person attests the tree they tested. A fix that has since produced a
+    // different tree is not the one they tested, so the record is refused.
+    if effect.after_tree != tested_tree {
+        return Err(
+            "The tests were not run on the tree this fix produced, so the attestation does not apply. Nothing was changed."
+                .into(),
+        );
+    }
+    item.fix_test_evidence = Some(FixTestEvidence {
+        comment_id,
+        source: TestEvidenceSource::HumanAttested,
+        command: command.to_string(),
+        exit_code: None,
+        tested_tree: tested_tree.to_string(),
+        recorded_at: at,
+        attested_by: Some(attested_by.to_string()),
+    });
+    Ok(())
 }
 
 /// The stored plan with only the sent copy's overrides taken from it. The
@@ -2001,6 +2141,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.fix_uncommitted = false;
         item.fix_commit = None;
         item.fix_effect = None;
+        item.fix_test_evidence = None;
         item.reply_posted = false;
         item.reply_uncertain = false;
         item.last_agent_summary = None;
@@ -2047,15 +2188,17 @@ fn delivery_view(plan: &PrReviewPlan) -> PrReviewPlan {
 }
 
 /// The delivery and publication state only Apply and Sync write: whether a
-/// fix is done and uncommitted, the commit and effect that prove it, whether a
-/// reply was posted, whether a PR-level POST may have landed, and the GitHub
-/// id of the reply. A copy's own decision, approval and note are not here.
+/// fix is done and uncommitted, the commit, effect and test evidence that
+/// prove it, whether a reply was posted, whether a PR-level POST may have
+/// landed, and the GitHub id of the reply. A copy's own decision, approval and
+/// note are not here.
 #[derive(PartialEq)]
 struct DeliveryRecord<'a> {
     fix_done: bool,
     fix_uncommitted: bool,
     fix_commit: Option<&'a str>,
     fix_effect: Option<&'a crate::domain::task::FixEffect>,
+    fix_test_evidence: Option<&'a crate::domain::pr_reply_stage::FixTestEvidence>,
     reply_posted: bool,
     reply_uncertain: bool,
     reply_comment_id: Option<u64>,
@@ -2067,6 +2210,7 @@ fn delivery_record(item: &PrReviewItem) -> DeliveryRecord<'_> {
         fix_uncommitted: item.fix_uncommitted,
         fix_commit: item.fix_commit.as_deref(),
         fix_effect: item.fix_effect.as_ref(),
+        fix_test_evidence: item.fix_test_evidence.as_ref(),
         reply_posted: item.reply_posted,
         reply_uncertain: item.reply_uncertain,
         reply_comment_id: item.reply_comment_id,
@@ -2257,7 +2401,9 @@ async fn check_apply_preflight(
 /// A plan that does not record the checkout's provenance counts as unknown
 /// and must be analyzed again, exactly like a plan without the analyzed PR
 /// head. The task branch and its uncommitted state are checked separately so
-/// the two refusals say which part moved.
+/// the two refusals say which part moved. The checkout's `HEAD` must also be
+/// that branch: another branch, or a detached `HEAD`, can hold the same tip
+/// and content, but no fix made there could be committed to the task branch.
 async fn check_plan_matches_worktree(
     plan: &PrReviewPlan,
     working_dir: &str,
@@ -2311,7 +2457,39 @@ async fn check_plan_matches_worktree(
                 .to_string(),
         ),
         Some(_) => Ok(()),
+    }?;
+    refuse_unless_checkout_on_branch(working_dir, branch).await
+}
+
+/// [`refuse_unless_checkout_on_branch`] for a Task, refusing a Task with no
+/// branch recorded.
+async fn refuse_unless_checkout_on_branch_of(working_dir: &str, task: &Task) -> Result<(), String> {
+    let branch = task.branch_name.as_deref().ok_or_else(|| {
+        "The task has no branch recorded, so the fix agent was not started. Nothing was changed."
+            .to_string()
+    })?;
+    refuse_unless_checkout_on_branch(working_dir, branch).await
+}
+
+/// Refuses unless the checkout's `HEAD` names `branch` itself. Checked here and
+/// again just before a fix agent starts: a checkout moved to another branch at
+/// the same tip would still pass every other check.
+async fn refuse_unless_checkout_on_branch(working_dir: &str, branch: &str) -> Result<(), String> {
+    // `HEAD` itself, not the branch's tip: a detached checkout answers "HEAD".
+    let head = run_query(
+        "git",
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+        working_dir,
+    )
+    .await?;
+    if head.trim() != format!("refs/heads/{branch}") {
+        return Err(format!(
+            "The task's checkout is not on the task's branch '{branch}', so a fix made there \
+             could not be committed to it. Switch the checkout back to that branch, then apply \
+             again. Nothing was changed."
+        ));
     }
+    Ok(())
 }
 
 /// The checkout facts one analysis binds: the task branch's tip and the
@@ -2916,14 +3094,19 @@ pub async fn address_pr_review_inner(
             let outcome = match launch {
                 Err(error) => Err(error),
                 Ok(()) => match crate::agents::provider_lease::acquire_proven(&provider_lease_path) {
-                    Ok(lease) => match ledger.begin_apply_item(task.id, apply_op, &working_dir).await.map(|()| apply_op) {
-                        Ok(attempt) => {
-                            residue_attempt = Some(attempt);
-                            apply_ran = true;
-                            head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
-                            run_claude_pr_helper(prompt, working_dir.clone(), true, cancel_rx.clone(), lease).await
-                        }
+                    // The checkout's branch is checked again once the lease is held: a
+                    // checkout switched since the preflight must not receive the agent's edits.
+                    Ok(lease) => match refuse_unless_checkout_on_branch_of(&working_dir, &task).await {
                         Err(error) => Err(error),
+                        Ok(()) => match ledger.begin_apply_item(task.id, apply_op, &working_dir).await.map(|()| apply_op) {
+                            Ok(attempt) => {
+                                residue_attempt = Some(attempt);
+                                apply_ran = true;
+                                head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
+                                run_claude_pr_helper(prompt, working_dir.clone(), true, cancel_rx.clone(), lease).await
+                            }
+                            Err(error) => Err(error),
+                        },
                     },
                     Err(error) => Err(format!(
                         "The Task's provider lease could not be taken; nothing was launched: {error}"
@@ -3027,6 +3210,9 @@ pub async fn address_pr_review_inner(
                         p.fix_uncommitted = true;
                         p.fix_commit = None;
                         p.fix_effect = effect.take();
+                        // A fix made now is a new fix: evidence for an earlier
+                        // one no longer describes it, so a Human attests again.
+                        p.fix_test_evidence = None;
                         p.last_agent_summary = Some(summary.clone());
                         if reply_text.is_some() {
                             p.pr_reply_text = reply_text;
@@ -3129,7 +3315,7 @@ pub async fn address_pr_review_inner(
     // What `origin` holds now decides what is still owed a push: a commit a
     // force-push dropped is owed again, and one it already holds is not.
     if !options.dry_run && !cancelled {
-        settle_delivery(&working_dir, &task, &mut updated_plan).await;
+        read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
     }
     let owed_a_commit: Vec<usize> = updated_plan
         .items
@@ -3374,7 +3560,10 @@ pub async fn address_pr_review_inner(
                             // commit has nothing more to wait for: it is
                             // unproven, gets no reply, and a later Apply makes
                             // the fix again.
-                            Survival::Absent => item.fix_effect = None,
+                            Survival::Absent => {
+                                item.fix_effect = None;
+                                item.fix_test_evidence = None;
+                            }
                         }
                     }
                     None
@@ -3390,6 +3579,7 @@ pub async fn address_pr_review_inner(
                     // anything else: commits already made are still pushed.
                     for &idx in uncommitted {
                         updated_plan.items[idx].fix_effect = None;
+                        updated_plan.items[idx].fix_test_evidence = None;
                     }
                     let note = format!(
                         "the changes made by some review fixes are no longer in the task checkout, \
@@ -3546,8 +3736,8 @@ pub async fn address_pr_review_inner(
     // its exact text (see `sync_pr_review_replies_inner`). Disabled for a dry
     // run and when this flow was cancelled before its commit.
     if !options.dry_run && !cancelled {
-        let delivered = settle_delivery(&working_dir, &task, &mut updated_plan).await;
-        if let Some(why) = delivered.unavailable.as_ref() {
+        let delivered = read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
+        if let Some(why) = delivered.refusal.as_ref() {
             if push_error.is_none() && delivered.owed_delivery > 0 {
                 push_error = Some(format!(
                     "whether the fixes reached the pull request's branch could not be confirmed, \
@@ -3638,6 +3828,9 @@ struct SettledDelivery {
     owed_delivery: u32,
     /// Why the remote could not be asked, if it could not.
     unavailable: Option<String>,
+    /// The branch tip the remote read observed, when it was read. A reply is
+    /// posted only while the pull request's head is this commit.
+    remote_tip: Option<String>,
 }
 
 /// Whether the local task branch can no longer reach `commit`, so pushing the
@@ -3687,9 +3880,15 @@ async fn settle_delivery(
     working_dir: &str,
     task: &Task,
     plan: &mut PrReviewPlan,
+    only: Option<usize>,
 ) -> SettledDelivery {
     let branch = task.branch_name.as_deref();
-    let candidates = delivery_candidates(plan);
+    // `only` limits the settlement to one item, so a per-reply check does not
+    // re-prove every fix of the plan before each POST.
+    let candidates: Vec<usize> = delivery_candidates(plan)
+        .into_iter()
+        .filter(|idx| only.is_none_or(|o| o == *idx))
+        .collect();
     let with_commit = candidates
         .iter()
         .filter(|&&idx| plan.items[idx].fix_commit.is_some())
@@ -3704,6 +3903,7 @@ async fn settle_delivery(
         indices: Default::default(),
         owed_delivery: owing(plan, &Default::default()),
         unavailable: None,
+        remote_tip: None,
     };
     if with_commit == 0 {
         return settled;
@@ -3740,10 +3940,155 @@ async fn settle_delivery(
     }
     let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, Some(branch)).await;
     settled.unavailable = remote.unavailable().map(str::to_string);
+    settled.remote_tip = remote.tip().map(str::to_string);
     settled.indices =
         delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
     settled.owed_delivery = owing(plan, &settled.indices);
     settled
+}
+
+/// [`settle_delivery`] asked again for one item, immediately before its reply
+/// is posted. The check made when a Sync starts is stale by then: GitHub is
+/// read, and earlier replies are posted, in between, and the branch may have
+/// moved. The error is the line Sync reports for the unposted reply.
+async fn confirm_still_delivered(
+    working_dir: &str,
+    task: &Task,
+    plan: &mut PrReviewPlan,
+    idx: usize,
+    label: &str,
+) -> Result<(), String> {
+    let read = read_pull_request_fixes(working_dir, task, plan, Some(idx)).await;
+    if read.verified.contains(&idx) {
+        return Ok(());
+    }
+    let why = read.refusal.unwrap_or_else(|| {
+        "the pull request's branch no longer holds this fix".to_string()
+    });
+    Err(format!(
+        "comment {label}: the fix could not be confirmed on the pull request's branch just \
+         before posting, so nothing was posted: {why}"
+    ))
+}
+
+/// What one read of the pull request and its branch verifies.
+struct PullRequestRead {
+    /// The approved fixes this read verifies: the branch holds each fix's commit
+    /// and surviving effect, the recorded pull request is the branch's own, and
+    /// GitHub's head for that pull request is the tip the read observed.
+    verified: std::collections::HashSet<usize>,
+    /// Why nothing more is verified, when the read could not establish it.
+    refusal: Option<String>,
+    /// Approved fixes still owed delivery: not verified by this read and not
+    /// already replied to. The caller reports them as unconfirmed.
+    owed_delivery: u32,
+}
+
+/// One read of the pull request's identity and head, and of its remote branch.
+/// [`settle_delivery`] settles the branch part and the Task's fix records, as it
+/// always has. A fix is verified only when the pull request's own head, read
+/// from GitHub now, is the same tip, so a branch that moved on verifies nothing.
+///
+/// Provenance (`fix_commit`, `fix_effect`, `fix_test_evidence`, `fix_uncommitted`)
+/// is settled on a staged copy. The copy replaces the plan only once that head
+/// is confirmed; otherwise the plan keeps every field it had. This matters
+/// because `fix_uncommitted` decides what Apply still owes a push, so branch
+/// evidence alone must not change it.
+async fn read_pull_request_fixes(
+    working_dir: &str,
+    task: &Task,
+    plan: &mut PrReviewPlan,
+    only: Option<usize>,
+) -> PullRequestRead {
+    let mut staged = plan.clone();
+    let settled = settle_delivery(working_dir, task, &mut staged, only).await;
+    // Clearing proof (a commit, effect or test record removed) is the only
+    // change that needs the head. Setting `fix_uncommitted` only withholds, and
+    // with no delivery claimed and no remote tip, there is no head to compare.
+    let clears_proof = staged
+        .items
+        .iter()
+        .zip(&plan.items)
+        .any(|(s, p)| s.fix_commit != p.fix_commit || s.fix_effect != p.fix_effect || s.fix_test_evidence != p.fix_test_evidence);
+    if settled.indices.is_empty() && (!clears_proof || settled.remote_tip.is_none()) {
+        *plan = staged;
+        return PullRequestRead {
+            owed_delivery: settled.owed_delivery,
+            verified: Default::default(),
+            refusal: settled.unavailable,
+        };
+    }
+    let head = match pr_url_for_task(task) {
+        Ok(pr_url) => check_pr_head_is_remote_tip(&pr_url, settled.remote_tip.as_deref()).await,
+        Err(e) => Err(e),
+    };
+    match head {
+        Ok(()) => {
+            *plan = staged;
+            PullRequestRead {
+                owed_delivery: settled.owed_delivery,
+                verified: settled.indices,
+                refusal: settled.unavailable,
+            }
+        }
+        Err(why) => PullRequestRead {
+            verified: Default::default(),
+            owed_delivery: delivery_candidates(plan)
+                .into_iter()
+                .filter(|&idx| only.is_none_or(|o| o == idx) && !plan.items[idx].reply_posted)
+                .count() as u32,
+            refusal: Some(why),
+        },
+    }
+}
+
+/// The stage of each approved Fix item. `verified` holds the items whose fix a
+/// remote read in this request verified; nothing stored can stand in for it.
+fn fix_reply_stages(
+    plan: &PrReviewPlan,
+    publication: Option<&crate::domain::publication::PrPublication>,
+    verified: &std::collections::HashSet<usize>,
+) -> Vec<FixReplyStage> {
+    plan.items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.approved && matches!(i.decision, PrReviewDecision::Fix))
+        .map(|(idx, item)| FixReplyStage {
+            comment_id: item.comment_id,
+            stage: derive_stage(
+                item,
+                item.fix_test_evidence.as_ref(),
+                publication,
+                verified.contains(&idx),
+            ),
+            evidence: evidence_status(item, item.fix_test_evidence.as_ref()),
+        })
+        .collect()
+}
+
+/// Reads the pull request's head now and requires it to be `remote_tip`, the
+/// branch tip the delivery read observed just before. A head that cannot be
+/// read, or differs, refuses the reply.
+///
+/// Point-in-time limitation: this is one GitHub read. The head can still move
+/// after it returns and before the POST lands; the POST is not conditional on
+/// the head, so that window is not closed here.
+async fn check_pr_head_is_remote_tip(pr_url: &str, remote_tip: Option<&str>) -> Result<(), String> {
+    let Some(tip) = remote_tip else {
+        return Err("the remote branch's tip is unknown, so the pull request head cannot be checked."
+            .to_string());
+    };
+    let head = current_pr_head_oid(pr_url)
+        .await
+        .map_err(|e| format!("the pull request head could not be read: {e}."))?;
+    if head != tip {
+        return Err(format!(
+            "the pull request head is now {} but the branch was read at {}.",
+            short_oid(&head),
+            short_oid(tip)
+        ));
+    }
+    Ok(())
 }
 
 /// The approved Fix items a delivery check may settle: made (`fix_done`) and
@@ -3820,9 +4165,21 @@ async fn delivered_against_remote(
         if hopeless {
             plan.items[idx].fix_commit = None;
             plan.items[idx].fix_effect = None;
+            plan.items[idx].fix_test_evidence = None;
         }
     }
     delivered
+}
+
+/// The lifecycle stage of one approved Fix item, as a Sync derived it. Read-only:
+/// it comes from the Task's records and this request's remote read, and is
+/// never stored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FixReplyStage {
+    pub comment_id: Option<u64>,
+    pub stage: crate::domain::pr_reply_stage::ReplyStage,
+    /// Why the recorded test evidence does or does not apply to this fix.
+    pub evidence: EvidenceStatus,
 }
 
 /// Result of `sync_pr_review_replies` — counts the three operations Sync can
@@ -3845,7 +4202,8 @@ pub struct SyncPrRepliesResult {
     pub errors: Vec<String>,
     /// Number of approved Fix items still missing a fix on disk
     /// (`fix_done=false`), or whose fix is on disk but not yet committed and
-    /// pushed (`fix_uncommitted=true`). These are NOT replied to — a reply
+    /// pushed (`fix_uncommitted=true`), including one that could no longer be
+    /// confirmed just before its POST. These are NOT replied to — a reply
     /// claiming a fix that has not reached the pull request would be false
     /// (see #79) — the user must run Apply for them. Carried back so the UI
     /// can warn instead of silently dropping.
@@ -3858,7 +4216,17 @@ pub struct SyncPrRepliesResult {
     /// other text (or several copies of the approved text).
     #[serde(default)]
     pub held_uncertain: u32,
+    /// The lifecycle stage of each approved Fix item, derived from the Task's
+    /// durable records (test evidence and the publication record for the fix
+    /// commit) and this Sync's remote read. Never persisted.
+    #[serde(default)]
+    pub reply_stages: Vec<FixReplyStage>,
 }
+
+/// Why Sync adopts, and for an unposted reply posts, nothing when `gh` does
+/// not say which account it posts as.
+const UNKNOWN_REPLY_ACCOUNT: &str = "the GitHub account that posts replies could not be \
+     determined, so an existing reply could not be verified";
 
 /// A reply the person approved for publication, as they saw its text. Sync
 /// posts it only while the plan still produces exactly `body` for the comment.
@@ -3911,10 +4279,7 @@ pub async fn sync_pr_review_replies(
     // The checkout when the task still has one; the repository otherwise,
     // which holds the same remote-tracking refs and is only asked where the
     // pull request's branch is, never to run work.
-    let working_dir = match resolve_task_workspace(&state.task.tasks, task_uuid).await {
-        Ok(dir) => dir,
-        Err(_) => resolve_repository_dir(&state, task_uuid).await?,
-    };
+    let working_dir = sync_working_dir(&state, task_uuid).await?;
     let task = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
@@ -3949,6 +4314,46 @@ pub async fn sync_pr_review_replies(
     Ok(result)
 }
 
+/// The directory a Sync reads Git from: the Task's checkout when it still has
+/// one, the repository otherwise.
+async fn sync_working_dir(state: &crate::AppState, task_uuid: Uuid) -> Result<String, String> {
+    match resolve_task_workspace(&state.task.tasks, task_uuid).await {
+        Ok(dir) => Ok(dir),
+        Err(_) => resolve_repository_dir(state, task_uuid).await,
+    }
+}
+
+/// The lifecycle stage of each approved Fix, read now. It changes nothing: it
+/// reads the Task's records and makes the same remote read a Sync makes, so the
+/// stages are visible between Syncs. Only Sync posts replies.
+#[tauri::command]
+pub async fn get_pr_reply_stages(
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+) -> Result<Vec<FixReplyStage>, String> {
+    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let task = {
+        let tasks = state.task.tasks.read().await;
+        tasks.get(&task_uuid).cloned().ok_or("Task not found")?
+    };
+    let Some(mut plan) = task.pr_review_plan.clone() else {
+        return Ok(Vec::new());
+    };
+    // A plan for another pull request has no stages on this Task's pull request.
+    let Ok(pr_url) = pr_url_for_task(&task) else {
+        return Ok(Vec::new());
+    };
+    if !same_pull_request(&plan.pr_url, &pr_url) {
+        return Ok(Vec::new());
+    }
+    plan.backfill_lifecycle_from_last_apply();
+    let working_dir = sync_working_dir(&state, task_uuid).await?;
+    let verified = read_pull_request_fixes(&working_dir, &task, &mut plan, None)
+        .await
+        .verified;
+    Ok(fix_reply_stages(&plan, task.pr_publication.as_ref(), &verified))
+}
+
 /// Core logic of `sync_pr_review_replies` without a store, for tests that do
 /// not exercise persistence.
 #[cfg(test)]
@@ -3965,8 +4370,9 @@ pub async fn sync_pr_review_replies_inner(
 
 /// Posts a reply only for an item the person approved in `approved`,
 /// and only with the exact text they were shown: a mismatch refuses the whole
-/// call before any GitHub write. Returns the updated plan with `reply_posted`
-/// flipped on whatever succeeded.
+/// call before any GitHub write. The pull request's branch is read back again
+/// before each POST, and a fix it no longer holds gets no reply. Returns the
+/// updated plan with `reply_posted` flipped on whatever succeeded.
 ///
 /// `persist` stores a snapshot of the plan and of the Task's reply records,
 /// together. A PR-level reply is recorded as uncertain before its POST, so a
@@ -3986,6 +4392,7 @@ pub async fn sync_pr_review_replies_persisting<Persist, Saved>(
 ) -> Result<(SyncPrRepliesResult, PrReviewPlan, Vec<PrReplyRecord>), String>
 where
     Persist: Fn(PrReviewPlan, Vec<PrReplyRecord>) -> Saved,
+    Persist: Sync,
     Saved: std::future::Future<Output = Result<(), String>> + Send,
 {
     let pr_url = pr_url_for_task(&task)?;
@@ -4088,8 +4495,15 @@ where
     let mut discovered = 0u32;
     let mut unmatched = 0u32;
 
-    // The same rule Apply's reply pass uses, asked once for the whole plan.
-    let delivered = settle_delivery(&working_dir, &task, &mut updated_plan).await;
+    // The fixes this Sync may call delivered, from one read of the pull request
+    // and its branch. Every later check in this request replaces this set.
+    let initial_read = read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
+    // Why the remote read held back the fixes it did not verify, if it did.
+    let head_refusal = initial_read.refusal;
+    let mut verified = initial_read.verified;
+    // Fixes this Sync posted. Each was verified by the read that gated its POST,
+    // and the stage report keeps that fact after a later read moves on.
+    let mut verified_when_posted = std::collections::HashSet::new();
 
     // Resolved once, before the reply loop: a reply on GitHub is adopted as
     // ours (or, for a lost response, takes the place of a new POST) only
@@ -4105,14 +4519,24 @@ where
         // Sync, and Sync never resurrects a reply Apply withheld for the
         // same reason. A reply already posted is only maintained below: it
         // makes no new claim.
-        if !item.fix_done || (!item.reply_posted && !delivered.indices.contains(&orig_idx)) {
-            fix_pending += 1;
-            continue;
-        }
         let label = item
             .comment_id
             .map(|id| id.to_string())
             .unwrap_or_else(|| "<none>".to_string());
+        if !item.fix_done || (!item.reply_posted && !verified.contains(&orig_idx)) {
+            fix_pending += 1;
+            // A fix that is done but not posted is held back by the remote read
+            // as a whole; say why, once per approved fix.
+            if item.fix_done && !item.reply_posted {
+                if let Some(why) = &head_refusal {
+                    errors.push(format!(
+                        "comment {label}: nothing was posted, because the pull request's \
+                         branch could not be confirmed: {why}"
+                    ));
+                }
+            }
+            continue;
+        }
 
         // A posted reply whose public text is recorded is up to date. One posted
         // before public drafts were recorded has no text this plan can publish,
@@ -4124,19 +4548,25 @@ where
                     continue;
                 };
                 // Discovery only adopts a reply written by this account.
-                let own = match authenticated_login.as_deref() {
-                    // Fail closed: with no verified account, no reply is ours.
-                    None => Ok(Vec::new()),
-                    Some(expected) => {
-                        discover_own_replies(&repo, &number, original_id, expected).await
-                    }
+                // Fail closed: with no verified account, no reply is ours.
+                let Some(expected) = authenticated_login.as_deref() else {
+                    unmatched += 1;
+                    errors.push(format!("comment {label} (discover): {UNKNOWN_REPLY_ACCOUNT}"));
+                    continue;
                 };
+                let own = discover_own_replies(&repo, &number, original_id, expected).await;
                 match own.map(|own| latest_own_reply(&own)) {
                     Ok(Some(found_id)) => {
                         updated_plan.items[orig_idx].reply_comment_id = Some(found_id);
                         discovered += 1;
                     }
-                    Ok(None) => unmatched += 1,
+                    Ok(None) => {
+                        unmatched += 1;
+                        errors.push(format!(
+                            "comment {label} (discover): no reply by the posting account was \
+                             found on its thread, so none was adopted. Check the pull request."
+                        ));
+                    }
                     Err(e) => errors.push(format!("comment {} (discover): {}", label, e)),
                 }
             }
@@ -4157,65 +4587,141 @@ where
             ));
             continue;
         };
+        // A threaded reply may already be on the thread: an earlier POST can
+        // succeed with its response lost. Look before the evidence gate, so a
+        // reply that exists is adopted, and no second one is posted.
+        if let Some(original_id) = updated_plan.inline_reply_target(item.comment_id) {
+            // No adoption without a verified author: failing closed also refuses
+            // to post blind, which could duplicate a reply whose response was lost.
+            let own = match authenticated_login.as_deref() {
+                None => Err(UNKNOWN_REPLY_ACCOUNT.to_string()),
+                Some(expected) => discover_own_replies(&repo, &number, original_id, expected).await,
+            };
+            match own.map(|own| classify_existing_reply(&own, &body)) {
+                Ok(ExistingReply::Matched(found_id)) => {
+                    discovered += 1;
+                    let key = item.comment_id.and_then(|id| {
+                        reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
+                    });
+                    adopt_threaded_reply(
+                        &mut updated_plan,
+                        orig_idx,
+                        &mut records,
+                        key.as_ref(),
+                        found_id,
+                        body,
+                    );
+                    if let Err(e) = persist(updated_plan.clone(), records.clone()).await {
+                        errors.push(format!(
+                            "comment {label}: the reply was found on GitHub, but recording \
+                             it failed: {e}"
+                        ));
+                    }
+                    continue;
+                }
+                Ok(ExistingReply::Absent) => {}
+                // Held, not adopted, not rewritten, not posted again: a
+                // person decides what happens on GitHub.
+                Ok(ExistingReply::Differs(ids)) => {
+                    held_uncertain += 1;
+                    errors.push(format!(
+                        "comment {label}: this account already replied on the thread \
+                         (comment {}) with text other than the approved reply. Nothing \
+                         was posted or changed. Decide on GitHub whether that reply \
+                         stands.",
+                        join_ids(&ids)
+                    ));
+                    continue;
+                }
+                Ok(ExistingReply::Ambiguous(ids)) => {
+                    held_uncertain += 1;
+                    errors.push(format!(
+                        "comment {label}: {} replies by this account (comments {}) already \
+                         have the approved text, so the delivery cannot be told apart. \
+                         Nothing was posted or changed.",
+                        ids.len(),
+                        join_ids(&ids)
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("comment {} (discover): {}", label, e));
+                    continue;
+                }
+            }
+        }
+        // The reply says the fix was made, and tested if it claims so. Both
+        // the recorded evidence and the remote read that holds the fix must
+        // stand for that claim; the read here is the one the gate above used.
+        if let Err(reason) = reply_claim_allowed(
+            &item,
+            item.fix_test_evidence.as_ref(),
+            verified.contains(&orig_idx),
+        ) {
+            fix_pending += 1;
+            // Say what is missing: the evidence, or the remote branch that must hold the fix.
+            let next = match applicable_evidence(&item, item.fix_test_evidence.as_ref()) {
+                TestedState::NotRecorded => "Record passing test evidence for this fix, then Sync again.",
+                TestedState::Recorded(_) => {
+                    "Push the fix so the pull request's branch holds it, then Sync again."
+                }
+            };
+            errors.push(format!("comment {label}: {reason}, so nothing was posted. {next}"));
+            continue;
+        }
 
         // Case A: no reply on GitHub yet — POST a new one.
         if !item.reply_posted {
             let target = updated_plan.inline_reply_target(item.comment_id);
             let pr_level = target.is_none();
             let posted = match target {
-                // A valid inline comment is answered only in its own thread.
-                // Look for a reply first: an earlier POST may have succeeded
-                // with its response lost, and a second one would duplicate it.
+                // A valid inline comment is answered only in its own thread. The
+                // thread was searched for an earlier reply above, before the
+                // evidence gate, so no reply is posted twice.
                 Some(original_id) => {
-                    // No adoption without a verified author: failing closed
-                    // also refuses to post blind, which could duplicate a
-                    // reply whose response was lost.
-                    let own = match authenticated_login.as_deref() {
-                        None => Err("the GitHub account that posts replies could not be \
-                                     determined, so an existing reply could not be verified"
-                            .to_string()),
-                        Some(expected) => {
-                            discover_own_replies(&repo, &number, original_id, expected).await
-                        }
+                    // The remote read that verifies this fix is taken again for
+                    // this reply alone, just before its POST.
+                    if let Err(e) = confirm_still_delivered(
+                        &working_dir,
+                        &task,
+                        &mut updated_plan,
+                        orig_idx,
+                        &label,
+                    )
+                    .await
+                    {
+                        verified.remove(&orig_idx);
+                        fix_pending += 1;
+                        errors.push(e);
+                        continue;
+                    }
+                    verified.insert(orig_idx);
+                    // Recorded as uncertain before the POST, as a PR-level reply
+                    // is: a POST whose response is lost has still posted. The
+                    // next Sync looks on the thread before it posts again, and a
+                    // record that cannot be saved means no POST.
+                    let Some(key) = item
+                        .comment_id
+                        .and_then(|id| reply_record_key(&updated_plan, &key_repository, key_pull_request, id))
+                    else {
+                        errors.push(format!(
+                            "comment {label}: the plan does not identify the comment this reply \
+                             answers, so nothing was posted. Re-analyze the PR comments."
+                        ));
+                        continue;
                     };
-                    match own.map(|own| classify_existing_reply(&own, &body)) {
-                        Ok(ExistingReply::Matched(found_id)) => {
-                            discovered += 1;
-                            let it = &mut updated_plan.items[orig_idx];
-                            it.reply_posted = true;
-                            it.reply_comment_id = Some(found_id);
-                            it.pr_reply_text = Some(body);
-                            continue;
-                        }
-                        Ok(ExistingReply::Absent) => {}
-                        // Held, not adopted, not rewritten, not posted again: a
-                        // person decides what happens on GitHub.
-                        Ok(ExistingReply::Differs(ids)) => {
-                            held_uncertain += 1;
-                            errors.push(format!(
-                                "comment {label}: this account already replied on the thread \
-                                 (comment {}) with text other than the approved reply. Nothing \
-                                 was posted or changed. Decide on GitHub whether that reply \
-                                 stands.",
-                                join_ids(&ids)
-                            ));
-                            continue;
-                        }
-                        Ok(ExistingReply::Ambiguous(ids)) => {
-                            held_uncertain += 1;
-                            errors.push(format!(
-                                "comment {label}: {} replies by this account (comments {}) already \
-                                 have the approved text, so the delivery cannot be told apart. \
-                                 Nothing was posted or changed.",
-                                ids.len(),
-                                join_ids(&ids)
-                            ));
-                            continue;
-                        }
-                        Err(e) => {
-                            errors.push(format!("comment {} (discover): {}", label, e));
-                            continue;
-                        }
+                    if let Err(e) = persist_attempt_before_post(
+                        &mut updated_plan,
+                        orig_idx,
+                        &mut records,
+                        &key,
+                        &persist,
+                        "this reply",
+                    )
+                    .await
+                    {
+                        errors.push(format!("comment {label}: {e}"));
+                        continue;
                     }
                     post_inline_reply_only(&repo, &number, original_id, &body).await
                 }
@@ -4248,36 +4754,43 @@ where
                         ));
                         continue;
                     };
+                    // Before the record below: a reply that is not sent must
+                    // not be held as possibly posted.
+                    if let Err(e) = confirm_still_delivered(
+                        &working_dir,
+                        &task,
+                        &mut updated_plan,
+                        orig_idx,
+                        &label,
+                    )
+                    .await
+                    {
+                        verified.remove(&orig_idx);
+                        fix_pending += 1;
+                        errors.push(e);
+                        continue;
+                    }
+                    verified.insert(orig_idx);
                     // Recorded as uncertain before the POST: if the process
                     // dies after the POST, the saved record still holds the
                     // reply. If the record cannot be saved, nothing is posted.
                     // The comment was found uniquely above, so its kind is known.
                     let Some(key) = item.comment_id.and_then(|id| {
-                        pr_level_key(&updated_plan, &key_repository, key_pull_request, id)
+                        reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
                     }) else {
                         continue;
                     };
-                    let was_uncertain = updated_plan.items[orig_idx].reply_uncertain;
-                    let records_before = records.clone();
-                    updated_plan.items[orig_idx].reply_uncertain = true;
-                    reply_history::record_attempt(&mut records, &key);
-                    if let Err(e) = persist(updated_plan.clone(), records.clone()).await {
-                        // No POST happens, so neither the flag nor the record may
-                        // stay: either would hold a reply that was never sent,
-                        // and every later save would carry it. An earlier
-                        // uncertainty is kept.
-                        updated_plan.items[orig_idx].reply_uncertain = was_uncertain;
-                        records = records_before;
-                        let cleared = persist(updated_plan.clone(), records.clone()).await;
-                        errors.push(format!(
-                            "comment {label}: could not record this PR-level reply before \
-                             posting it, so nothing was posted: {e}{}",
-                            if cleared.is_ok() {
-                                ""
-                            } else {
-                                " The unsent record could not be cleared either, so the reply may be held until a person checks GitHub."
-                            }
-                        ));
+                    if let Err(e) = persist_attempt_before_post(
+                        &mut updated_plan,
+                        orig_idx,
+                        &mut records,
+                        &key,
+                        &persist,
+                        "this PR-level reply",
+                    )
+                    .await
+                    {
+                        errors.push(format!("comment {label}: {e}"));
                         continue;
                     }
                     post_pr_reply(&repo, &number, None, &outgoing).await
@@ -4286,18 +4799,16 @@ where
             match posted {
                 Ok(reply_id) => {
                     replied += 1;
+                    verified_when_posted.insert(orig_idx);
                     updated_plan.items[orig_idx].reply_posted = true;
                     updated_plan.items[orig_idx].reply_uncertain = false;
                     if reply_id.is_some() {
                         updated_plan.items[orig_idx].reply_comment_id = reply_id;
                     }
                     updated_plan.items[orig_idx].pr_reply_text = Some(body);
-                    if let (true, Some(key)) = (
-                        pr_level,
-                        item.comment_id.and_then(|id| {
-                            pr_level_key(&updated_plan, &key_repository, key_pull_request, id)
-                        }),
-                    ) {
+                    if let Some(key) = item.comment_id.and_then(|id| {
+                        reply_record_key(&updated_plan, &key_repository, key_pull_request, id)
+                    }) {
                         reply_history::record_confirmed(&mut records, &key, reply_id);
                     }
                     // The outcome is saved now, not only at the end of Sync. If
@@ -4310,9 +4821,10 @@ where
                     }
                 }
                 Err(e) => {
-                    // A threaded reply is looked up before the next POST, so
-                    // only a PR-level failure, which cannot be looked up, is
-                    // recorded as possibly posted.
+                    // Both kinds were recorded as uncertain before the POST, and
+                    // stay so after a failure: the POST may have landed. A
+                    // threaded reply is looked up on its thread before the next
+                    // POST; a PR-level one is held until a person accepts the risk.
                     if pr_level {
                         updated_plan.items[orig_idx].reply_uncertain = true;
                     }
@@ -4324,6 +4836,13 @@ where
 
     }
 
+    // Derived last, from the Task's records as they were at the start and this
+    // Sync's delivery read. The publication record is the production source
+    // for `Published`; `VerifiedRemotely` needs the read that held the fix.
+    let stage_verified: std::collections::HashSet<usize> =
+        verified.union(&verified_when_posted).copied().collect();
+    let reply_stages = fix_reply_stages(&updated_plan, task.pr_publication.as_ref(), &stage_verified);
+
     Ok((
         SyncPrRepliesResult {
             replied,
@@ -4333,6 +4852,7 @@ where
             fix_pending,
             awaiting_approval,
             held_uncertain,
+            reply_stages,
         },
         updated_plan,
         records,
@@ -4346,10 +4866,10 @@ fn pull_request_identity(pr_url: &str) -> Option<(String, u64)> {
     Some((repo.to_ascii_lowercase(), number.parse().ok()?))
 }
 
-/// The items of `plan` that a record describes: PR-level replies, with the
-/// index of each item and its comment id. An inline comment is answered in its
-/// own thread and is looked up on GitHub, so it has no record.
-fn pr_level_items(plan: &PrReviewPlan) -> Vec<(usize, u64, PrCommentKind)> {
+/// The items of `plan` that a record describes, with the index of each item and
+/// its comment id. Every reply has one, PR-level or threaded: a threaded reply's
+/// attempt is recorded before its POST too, so a reload reconciles it.
+fn reply_record_items(plan: &PrReviewPlan) -> Vec<(usize, u64, PrCommentKind)> {
     plan.items
         .iter()
         .enumerate()
@@ -4358,14 +4878,15 @@ fn pr_level_items(plan: &PrReviewPlan) -> Vec<(usize, u64, PrCommentKind)> {
             // A number that names more than one comment has no identity a record
             // can hold. Such an item is never posted (see `approved_fix_identity`).
             let comment = plan.comment_for(comment_id)?;
-            (comment.kind != PrCommentKind::Inline).then(|| (idx, comment_id, comment.kind.clone()))
+            Some((idx, comment_id, comment.kind.clone()))
         })
         .collect()
 }
 
-/// The record key of the PR-level reply to `comment_id` on the pull request
-/// `repository` `pull_request`, when the plan names that comment uniquely.
-fn pr_level_key<'a>(
+/// The record key of the reply to `comment_id` on the pull request `repository`
+/// `pull_request`, when the plan names that comment uniquely. Covers a threaded
+/// reply as well as a PR-level one: both are recorded before their POST.
+fn reply_record_key<'a>(
     plan: &PrReviewPlan,
     repository: &'a str,
     pull_request: u64,
@@ -4381,6 +4902,67 @@ fn pr_level_key<'a>(
     })
 }
 
+/// Records the POST of `plan.items[idx]`'s reply as uncertain, durably, before
+/// the POST is issued. A record that cannot be saved means no POST, and neither
+/// the flag nor the record may stay behind for a reply that was never sent; an
+/// earlier uncertainty is kept. `what` names the reply in the error.
+async fn persist_attempt_before_post<Persist, Saved>(
+    plan: &mut PrReviewPlan,
+    idx: usize,
+    records: &mut Vec<PrReplyRecord>,
+    key: &ReplyKey<'_>,
+    persist: &Persist,
+    what: &str,
+) -> Result<(), String>
+where
+    Persist: Fn(PrReviewPlan, Vec<PrReplyRecord>) -> Saved,
+    // `persist` is borrowed across the awaits below, so the future is `Send` only
+    // when the closure is `Sync`. Stated here rather than left to the caller.
+    Persist: Sync,
+    Saved: std::future::Future<Output = Result<(), String>> + Send,
+{
+    let was_uncertain = plan.items[idx].reply_uncertain;
+    let records_before = records.clone();
+    plan.items[idx].reply_uncertain = true;
+    reply_history::record_attempt(records, key);
+    let Err(e) = persist(plan.clone(), records.clone()).await else {
+        return Ok(());
+    };
+    plan.items[idx].reply_uncertain = was_uncertain;
+    *records = records_before;
+    let cleared = persist(plan.clone(), records.clone()).await;
+    Err(format!(
+        "could not record {what} before posting it, so nothing was posted: {e}{}",
+        if cleared.is_ok() {
+            ""
+        } else {
+            " The unsent record could not be cleared either, so the reply may be held until a person checks GitHub."
+        }
+    ))
+}
+
+/// Adopts a threaded reply that GitHub already holds, found on the thread, as
+/// this item's posted reply. The attempt record written before the POST is
+/// confirmed with the found id, so the record no longer holds the reply as
+/// uncertain, and the plan's uncertainty is cleared with it.
+fn adopt_threaded_reply(
+    plan: &mut PrReviewPlan,
+    idx: usize,
+    records: &mut Vec<PrReplyRecord>,
+    key: Option<&ReplyKey<'_>>,
+    reply_id: u64,
+    body: String,
+) {
+    let item = &mut plan.items[idx];
+    item.reply_posted = true;
+    item.reply_uncertain = false;
+    item.reply_comment_id = Some(reply_id);
+    item.pr_reply_text = Some(body);
+    if let Some(key) = key {
+        reply_history::record_confirmed(records, key, Some(reply_id));
+    }
+}
+
 /// Settles a plan's PR-level reply flags from the Task's records: an uncertain
 /// record holds the reply, and a confirmed one marks it posted. The records
 /// decide, so a plan that lost its own flags, through a re-analysis or a comment
@@ -4389,7 +4971,7 @@ fn apply_pr_reply_records(plan: &mut PrReviewPlan, records: &[PrReplyRecord]) {
     let Some((repository, pull_request)) = pull_request_identity(&plan.pr_url) else {
         return;
     };
-    for (idx, comment_id, kind) in pr_level_items(plan) {
+    for (idx, comment_id, kind) in reply_record_items(plan) {
         let key = ReplyKey {
             host: GITHUB_HOST,
             repository: &repository,
@@ -4420,7 +5002,7 @@ fn import_legacy_pr_reply_records(records: &mut Vec<PrReplyRecord>, plan: &PrRev
     let Some((repository, pull_request)) = pull_request_identity(&plan.pr_url) else {
         return;
     };
-    for (idx, comment_id, kind) in pr_level_items(plan) {
+    for (idx, comment_id, kind) in reply_record_items(plan) {
         let item = &plan.items[idx];
         let key = ReplyKey {
             host: GITHUB_HOST,
@@ -4529,6 +5111,57 @@ fn pr_log_label(pr_url: &str) -> String {
         Some(number) => format!("#{number}"),
         None => "<unrecognized pull request URL>".to_string(),
     }
+}
+
+/// Persists an attestation, and publishes it to shared memory only once its
+/// write is on disk. A write that published nothing leaves memory as it was, so a
+/// refused attestation never stands as the Task's state. A write that published
+/// but could not be confirmed durable is kept, and the error says so.
+async fn save_attested_review_plan(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    plan: PrReviewPlan,
+) -> Result<(), String> {
+    let mut tasks_w = tasks.write().await;
+    let Some(task) = tasks_w.get(&task_id) else {
+        return Err(format!("Task {task_id} no longer exists, so the attestation was not saved"));
+    };
+    let project_id = task.project_id;
+    let now = chrono::Utc::now();
+    let staged: Vec<Task> = tasks_w
+        .values()
+        .filter(|t| t.project_id == project_id)
+        .map(|t| {
+            let mut staged = t.clone();
+            if staged.id == task_id {
+                staged.pr_review_plan = Some(plan.clone());
+                staged.updated_at = now;
+            }
+            staged
+        })
+        .collect();
+    let outcome = storage.save_project_tasks(project_id, &staged);
+    let published = match &outcome {
+        Ok(()) => true,
+        Err(error) => crate::config::storage::board_write_published(error),
+    };
+    if published {
+        if let Some(t) = tasks_w.get_mut(&task_id) {
+            t.pr_review_plan = Some(plan);
+            t.updated_at = now;
+        }
+    }
+    outcome.map_err(|error| {
+        if published {
+            format!(
+                "The attestation is recorded for task {task_id}, but the save is not confirmed \
+                 durable: {error:#}"
+            )
+        } else {
+            format!("The attestation was not saved for task {task_id}: {error:#}")
+        }
+    })
 }
 
 /// Persist `task_id`'s review plan, then publish it to shared memory.
@@ -5438,6 +6071,7 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -12289,6 +12923,7 @@ mod tests {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
             proposed_change_override: None,
@@ -12376,6 +13011,7 @@ mod tests {
             reply_uncertain: false,
             pr_reply_text: Some("addressed the original wording".to_string()),
             reply_comment_id: Some(555),
+            fix_test_evidence: None,
             ..fresh_item(cid)
         }
     }
@@ -12607,11 +13243,41 @@ mod tests {
     }
 
     #[test]
+    fn reanalysis_keeps_the_test_evidence_of_a_delivered_fix() {
+        let text = comment_text(42, "same", Some("2024-05-30T00:00:00Z"));
+        let evidence = FixTestEvidence {
+            comment_id: 42,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test".into(),
+            exit_code: None,
+            tested_tree: "tree-a".into(),
+            recorded_at: chrono::Utc::now(),
+            attested_by: Some("reviewer".into()),
+        };
+        let prev_item = PrReviewItem {
+            fix_test_evidence: Some(evidence.clone()),
+            ..fixed_and_replied(42)
+        };
+        let prior = prior_plan(
+            vec![prev_item],
+            vec![text.clone()],
+            Some("2024-06-01T00:00:00Z"),
+            vec![fixed_from(&text)],
+        );
+        let mut items = vec![fresh_item(42)];
+
+        carry_forward_reanalysis_lifecycle(&mut items, &prior, &[text]);
+
+        assert_eq!(items[0].fix_test_evidence, Some(evidence));
+    }
+
+    #[test]
     fn carry_forward_reanalysis_lifecycle_preserves_reply_text_and_id() {
         let text = comment_text(42, "same", Some("2024-05-30T00:00:00Z"));
         let prev_item = PrReviewItem {
             pr_reply_text: Some("Thanks, fixed in the latest commit.".to_string()),
             reply_comment_id: Some(9999),
+            fix_test_evidence: None,
             last_agent_summary: Some("agent report".to_string()),
             ..fixed_and_replied(42)
         };
@@ -12774,6 +13440,7 @@ mod tests {
         let prev_item = PrReviewItem {
             pr_reply_text: Some("stale text".to_string()),
             reply_comment_id: Some(1),
+            fix_test_evidence: None,
             ..fixed_and_replied(7)
         };
         let prior = prior_plan(
@@ -12791,6 +13458,29 @@ mod tests {
 
         assert_eq!(items[0].pr_reply_text.as_deref(), Some("fresh text"));
         assert_eq!(items[0].reply_comment_id, Some(2));
+    }
+
+    #[test]
+    fn an_attestation_matches_the_displayed_and_current_pr_identity() {
+        let original = "https://github.com/TestOrg/TestRepo/pull/405";
+        assert!(refuse_stale_attestation_pr(
+            original,
+            original,
+            "https://github.com/testorg/testrepo/pull/405/files",
+        )
+        .is_ok());
+        assert!(refuse_stale_attestation_pr(
+            "https://github.com/testorg/testrepo/pull/404",
+            original,
+            original,
+        )
+        .is_err());
+        assert!(refuse_stale_attestation_pr(
+            original,
+            original,
+            "https://github.com/testorg/other/pull/405",
+        )
+        .is_err());
     }
 
     #[test]
@@ -15461,6 +16151,101 @@ mod tests {
                 "refusing before anything runs means gh must never be invoked: {}",
                 mock.read_log()
             );
+        }
+
+        #[cfg(unix)]
+        /// An attestation whose write did not publish leaves the Task's shared
+        /// plan as it was. One that published but is not confirmed durable is
+        /// kept in memory, because that is what the file now holds.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
+            let (state, _tmp) = build_test_state().await;
+            let task_id = seed_task(
+                &state,
+                "/nonexistent/attestation-repo",
+                Some("task-branch"),
+                TaskStatus::PrCreated,
+            )
+            .await;
+            let stored = PrReviewPlan {
+                analyzed_head_oid: None,
+                analyzed_worktree_oid: None,
+                analyzed_worktree_fingerprint: None,
+                analyzed_at: None,
+                human_edit_revision: 0,
+                generated_at: chrono::Utc::now(),
+                pr_url: "https://github.com/testorg/testrepo/pull/405".to_string(),
+                review_decision: None,
+                comments: Vec::new(),
+                items: Vec::new(),
+                raw_plan: String::new(),
+                last_apply: None,
+                fixed_content: Vec::new(),
+            };
+            state
+                .task
+                .tasks
+                .write()
+                .await
+                .get_mut(&task_id)
+                .unwrap()
+                .pr_review_plan = Some(stored.clone());
+            let mut attested = stored.clone();
+            attested.human_edit_revision = 7;
+
+            // The replacement itself fails: nothing is published.
+            let fault = slashit_durable_fs::fault::fail_at(
+                slashit_durable_fs::Stage::Replace,
+                std::io::ErrorKind::Other,
+            );
+            let refused = save_attested_review_plan(
+                &state.task.tasks,
+                &state.storage,
+                task_id,
+                attested.clone(),
+            )
+            .await;
+            drop(fault);
+            assert!(refused.is_err(), "the failed write is reported");
+            assert!(
+                !refused.unwrap_err().contains("is recorded"),
+                "an unpublished write is not reported as recorded"
+            );
+            assert_eq!(
+                state.task.tasks.read().await[&task_id].pr_review_plan.as_ref(),
+                Some(&stored),
+                "shared state keeps the previous plan"
+            );
+
+            // The new content is visible, but the directory sync that confirms it fails.
+            let fault = slashit_durable_fs::fault::fail_at(
+                slashit_durable_fs::Stage::SyncDirectory,
+                std::io::ErrorKind::Other,
+            );
+            let unconfirmed = save_attested_review_plan(
+                &state.task.tasks,
+                &state.storage,
+                task_id,
+                attested.clone(),
+            )
+            .await;
+            drop(fault);
+            let message = unconfirmed.expect_err("the unconfirmed write is reported");
+            assert!(message.contains("is recorded"), "{message}");
+            assert_eq!(
+                state.task.tasks.read().await[&task_id].pr_review_plan.as_ref(),
+                Some(&attested),
+                "shared state follows the visible file"
+            );
+            let project_id = state.task.tasks.read().await[&task_id].project_id;
+            let on_disk = state
+                .storage
+                .load_project_tasks(project_id)
+                .expect("the Task board loads")
+                .into_iter()
+                .find(|t| t.id == task_id)
+                .and_then(|t| t.pr_review_plan);
+            assert_eq!(on_disk, Some(attested), "the file holds the attested plan");
         }
 
         /// U3a: generic pull request creation, single and bulk, must not publish a
@@ -26022,6 +26807,8 @@ mod tests {
                         "base",
                     ],
                 );
+                // The fix runs only while the checkout is on the task's branch.
+                git(workdir.path(), &["checkout", "-q", "-b", "task-branch"]);
                 let task_id = seed_task(
                     &state,
                     "/tmp/unused-repo-for-this-test",
@@ -26074,6 +26861,7 @@ mod tests {
                         last_error: None,
                         pr_reply_text: None,
                         reply_comment_id: None,
+                        fix_test_evidence: None,
                         fix_commit: None,
                         fix_effect: None,
                         proposed_change_override: None,
@@ -26596,6 +27384,7 @@ mod tests {
                     last_error: None,
                     pr_reply_text: None,
                     reply_comment_id: None,
+                    fix_test_evidence: None,
                     fix_commit: None,
                     fix_effect: None,
                     proposed_change_override: None,
@@ -26616,6 +27405,8 @@ mod tests {
                 // cancellation, so its checkout starts clean.
                 git(&repo.checkout, &["reset", "-q", "--hard"]);
                 git(&repo.checkout, &["clean", "-fdq"]);
+                // Fixes run only while the checkout is on the task's branch.
+                git(&repo.checkout, &["checkout", "-q", "task-branch"]);
                 let head_before = git(&repo.checkout, &["rev-parse", "HEAD"]);
                 let tools = FixThenBlockTools::install();
 
@@ -26720,6 +27511,54 @@ mod tests {
                 wait_until(|| !pid_is_alive(blocked)).await;
             }
 
+            /// Two fixtures alive at once: each fake `gh` answers `pr view` from
+            /// its own remote. A shared remote variable would let the second
+            /// fixture's head reach the first fixture's shim.
+            #[cfg(unix)]
+            #[tokio::test]
+            async fn each_fixtures_fake_gh_reports_its_own_remote_head() {
+                fn push_task_tip(repo: &RepoFixture, message: &str) -> String {
+                    let run = |args: &[&str]| {
+                        let out = std::process::Command::new("git")
+                            .args(args)
+                            .current_dir(&repo.checkout)
+                            .env("GIT_AUTHOR_NAME", "Test")
+                            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                            .env("GIT_COMMITTER_NAME", "Test")
+                            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                            .output()
+                            .expect("run git");
+                        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+                        String::from_utf8_lossy(&out.stdout).trim().to_string()
+                    };
+                    run(&["commit", "-q", "--allow-empty", "-m", message]);
+                    run(&["push", "-q", "origin", "HEAD:refs/heads/task-branch"]);
+                    run(&["rev-parse", "HEAD"])
+                }
+
+                let _guard = crate::test_helpers::PATH_LOCK.lock().await;
+                let repo_a = RepoFixture::new();
+                let repo_b = RepoFixture::new();
+                let head_a = push_task_tip(&repo_a, "task tip of fixture a");
+                let head_b = push_task_tip(&repo_b, "task tip of fixture b");
+                assert_ne!(head_a, head_b, "the two fixtures must differ to discriminate");
+
+                let claude_a = EditingClaude::install(&repo_a.remote, "");
+                let claude_b = EditingClaude::install(&repo_b.remote, "");
+                // Both shims run from the same directory, so the answer cannot come
+                // from the working directory either.
+                let pr_view = |claude: &EditingClaude| {
+                    let out = std::process::Command::new(&claude.gh)
+                        .args(["pr", "view", "405"])
+                        .current_dir(&repo_b.checkout)
+                        .output()
+                        .expect("run the fake gh");
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                };
+                assert!(pr_view(&claude_a).contains(&head_a), "fixture a's shim: {}", pr_view(&claude_a));
+                assert!(pr_view(&claude_b).contains(&head_b), "fixture b's shim: {}", pr_view(&claude_b));
+            }
+
             /// A fake `claude` on `PATH` that makes a fix: each run runs
             /// `before_fix` (shell), writes `review-fix-<n>.txt` into its
             /// working directory and succeeds. Beside it, a fake `gh` that
@@ -26732,16 +27571,18 @@ mod tests {
             }
 
             impl EditingClaude {
-                fn install(before_fix: &str) -> Self {
-                    Self::install_editing(before_fix, true)
+                /// `remote` is the bare remote of the fixture whose fake `gh` this
+                /// installs; each fixture binds its own, so none reads another's.
+                fn install(remote: &Path, before_fix: &str) -> Self {
+                    Self::install_editing(remote, before_fix, true)
                 }
 
                 /// A fix agent that reports success without changing a file.
-                fn install_changing_nothing() -> Self {
-                    Self::install_editing("", false)
+                fn install_changing_nothing(remote: &Path) -> Self {
+                    Self::install_editing(remote, "", false)
                 }
 
-                fn install_editing(before_fix: &str, edits: bool) -> Self {
+                fn install_editing(remote: &Path, before_fix: &str, edits: bool) -> Self {
                     let edit = if edits {
                         "printf 'fixed\\n' > \"review-fix-$n.txt\""
                     } else {
@@ -26766,9 +27607,14 @@ mod tests {
                     );
                     write_executable(&bin_dir.join("claude"), &claude);
                     let gh = bin_dir.join("gh");
+                    // `pr view` answers the head a test records in pr_head.json; without
+                    // one, it answers the HEAD of the directory gh runs in, the commit
+                    // a fix was pushed at.
                     write_executable(
                         &gh,
-                        "#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                        &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else printf '{\"headRefOid\":\"%s\"}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\"; fi ;;\n  *) echo 4242 ;;\nesac\n"
+                            .replace("HEAD_FILE", &bin_dir.join("pr_head.json").display().to_string())
+                            .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(remote)),
                     );
                     let saved_path = std::env::var("PATH").ok();
                     let new_path = match &saved_path {
@@ -27046,7 +27892,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
 
@@ -27086,7 +27932,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27128,7 +27974,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27176,7 +28022,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27210,7 +28056,7 @@ mod tests {
                 }
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, true);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
 
                 let result = apply_one_fix(&state, &repo, &worktree, PathBuf::from("jj")).await;
@@ -27252,7 +28098,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
 
@@ -27281,7 +28127,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote,
                     "git checkout -q -b conflicting main && printf 'other\\n' > taskfile.txt \
                      && git add -A && git commit -q -m conflicting && git checkout -q task-branch \
                      && git rebase -q conflicting; git checkout -q --ours -- taskfile.txt \
@@ -27334,7 +28180,7 @@ mod tests {
                     let repo = RepoFixture::new();
                     let worktree = task_checkout_for_review(&repo, false);
                     let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                    let claude = EditingClaude::install(before_fix);
+                    let claude = EditingClaude::install(&repo.remote, before_fix);
                     let (state, tmp) = build_test_state().await;
                     let no_jj = tmp.path().join("no-such-jj");
 
@@ -27373,7 +28219,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let base_head = git(&worktree, &["rev-parse", "HEAD"]);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27456,7 +28302,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27486,7 +28332,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27520,7 +28366,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -27552,7 +28398,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("printf 'applied\\n' > applied.txt");
+                let claude = EditingClaude::install(&repo.remote, "printf 'applied\\n' > applied.txt");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27600,7 +28446,7 @@ mod tests {
                 for (label, edit) in [("modified", "modify"), ("deleted", "delete")] {
                     let repo = RepoFixture::new();
                     let worktree = task_checkout_for_review(&repo, false);
-                    let claude = EditingClaude::install("");
+                    let claude = EditingClaude::install(&repo.remote, "");
                     let (state, tmp) = build_test_state().await;
                     let no_jj = tmp.path().join("no-such-jj");
                     let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27652,7 +28498,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27692,7 +28538,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27734,7 +28580,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27810,7 +28656,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -27855,7 +28701,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27892,7 +28738,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -27929,7 +28775,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 std::fs::write(worktree.join("leftover.txt"), "kept\n").unwrap();
@@ -27962,7 +28808,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install(
+                let _claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -ge 2 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -28074,7 +28920,7 @@ mod tests {
                     let repo = RepoFixture::new();
                     let worktree = task_checkout_for_review(&repo, false);
                     let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                    let claude = EditingClaude::install(SECOND_RUN_FAILS_PART_WAY);
+                    let claude = EditingClaude::install(&repo.remote, SECOND_RUN_FAILS_PART_WAY);
                     let (state, tmp) = build_test_state().await;
                     let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28107,7 +28953,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install(SECOND_RUN_FAILS_PART_WAY);
+                let claude = EditingClaude::install(&repo.remote, SECOND_RUN_FAILS_PART_WAY);
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28145,7 +28991,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > shared.txt; exit 1; fi; printf 'b\\n' >> shared.txt",
                     true,
                 );
@@ -28220,7 +29066,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28263,7 +29109,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "case \"$n\" in 1) printf 'b\\n' >> shared.txt ;; 2) printf 'partial\\n' > shared.txt; exit 1 ;; *) printf 'c\\n' >> shared.txt ;; esac",
                     true,
                 );
@@ -28335,7 +29181,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "case \"$n\" in 1) exit 1 ;; 2) printf 'b\\n' >> shared.txt ;; *) printf 'a\\n' >> shared.txt ;; esac",
                     true,
                 );
@@ -28376,7 +29222,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > shared.txt; exit 1; fi; printf 'b\\n' >> shared.txt",
                     true,
                 );
@@ -28434,7 +29280,7 @@ mod tests {
                         "add files",
                     ],
                 );
-                let claude = EditingClaude::install_editing("rm -f old.txt; chmod +x run.sh", true);
+                let claude = EditingClaude::install_editing(&repo.remote, "rm -f old.txt; chmod +x run.sh", true);
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28472,7 +29318,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install(SECOND_RUN_FAILS_PART_WAY);
+                let claude = EditingClaude::install(&repo.remote, SECOND_RUN_FAILS_PART_WAY);
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28585,7 +29431,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
                 let pidfile = repo.checkout.parent().unwrap().join("blocked.pid");
-                let _claude = EditingClaude::install(&format!(
+                let _claude = EditingClaude::install(&repo.remote, &format!(
                     "if [ \"$n\" -eq 2 ]; then printf 'partial\\n' > partial.txt; \
                      printf '%s\\n' \"$$\" > {pidfile:?}; exec sleep 300; fi"
                 ));
@@ -28646,7 +29492,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28701,7 +29547,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28737,7 +29583,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28775,6 +29621,7 @@ mod tests {
                 // The second fix's comment must be in the plan for Sync to name it.
                 let mut plan = plan;
                 plan.comments.push(comment(2));
+                attest_delivered_fixes(&mut plan);
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 2, "{synced:?}");
                 assert!(
@@ -28793,7 +29640,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install_changing_nothing();
+                let _claude = EditingClaude::install_changing_nothing(&repo.remote);
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 let (_root, ledger) = detached_ledger(&task);
@@ -28821,7 +29668,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28853,7 +29700,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28920,7 +29767,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -28952,7 +29799,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -28965,6 +29812,7 @@ mod tests {
                 // offers nothing for a fix the remote does not hold yet.
                 let mut for_sync = plan;
                 for_sync.backfill_lifecycle_from_last_apply();
+                attest_delivered_fixes(&mut for_sync);
                 let (synced, plan) = sync_plan(&task, &worktree, for_sync).await.unwrap();
                 assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
@@ -29007,10 +29855,15 @@ mod tests {
             /// `log`. `post` is the shell run for a threaded POST, `existing`
             /// the JSON answered to the list of inline comments. It posts as
             /// the account `login`.
-            fn sync_gh(claude: &EditingClaude, log: &Path, post: &str, existing: &str) {
+            /// The fake `gh`. Its `pr view` answers the pull request head: the
+            /// JSON in `pr_head.json` beside `log` when a test wrote one, else the
+            /// worktree's HEAD, the commit a delivered fix was pushed at.
+            fn sync_gh(claude: &EditingClaude, log: &Path, worktree: &Path, post: &str, existing: &str) {
+                let head_file = log.with_file_name("pr_head.json");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login:?} ;;\n  *'-X POST'*) {post} ;;\n  *'pr comment'*) echo done ;;\n  *'--paginate'*) printf '%s' '{existing}' ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login:?} ;;\n  *'-X POST'*) {post} ;;\n  *'pr comment'*) echo done ;;\n  *'pr view'*) if [ -f {head_file:?} ]; then cat {head_file:?}; else printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {wt:?} rev-parse HEAD)\"; fi ;;\n  *'--paginate'*) printf '%s' '{existing}' ;;\n  *) echo 4242 ;;\nesac\n",
                     login = SYNC_FIXTURE_LOGIN,
+                    wt = worktree,
                 );
                 write_executable(&claude.gh, &script);
             }
@@ -29028,7 +29881,264 @@ mod tests {
                     apply(&task, plan, worktree, tmp.join("no-such-jj")).await;
                 assert!(first.pushed && first.replies_posted == 0, "{first:?}");
                 plan.backfill_lifecycle_from_last_apply();
+                attest_delivered_fixes(&mut plan);
                 (task, plan)
+            }
+
+            /// The attestation a Human records for each made fix, bound to the
+            /// tree that fix produced. Replies need it to say the fix was tested.
+            fn attest_delivered_fixes(plan: &mut PrReviewPlan) {
+                for item in plan.items.iter_mut() {
+                    let (Some(comment_id), Some(effect)) =
+                        (item.comment_id, item.fix_effect.as_ref())
+                    else {
+                        continue;
+                    };
+                    item.fix_test_evidence = Some(FixTestEvidence {
+                        comment_id,
+                        source: TestEvidenceSource::HumanAttested,
+                        command: "cargo test".into(),
+                        exit_code: None,
+                        tested_tree: effect.after_tree.clone(),
+                        recorded_at: chrono::Utc::now(),
+                        attested_by: Some(SYNC_FIXTURE_LOGIN.into()),
+                    });
+                }
+            }
+
+            /// A delivered fix with no evidence for it, or evidence that does not
+            /// apply, gets no reply: nothing is posted and the reason is named.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_without_applicable_test_evidence() {
+                for (case, mutate) in [
+                    ("no evidence", None),
+                    ("another tree", Some("other-tree")),
+                ] {
+                    let _guard = PATH_LOCK.lock().await;
+                    let repo = RepoFixture::new();
+                    let worktree = task_checkout_for_review(&repo, false);
+                    let claude = EditingClaude::install(&repo.remote, "");
+                    let (state, tmp) = build_test_state().await;
+                    let (task, mut plan) =
+                        delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                    match mutate {
+                        None => plan.items[0].fix_test_evidence = None,
+                        Some(tree) => {
+                            if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
+                                e.tested_tree = tree.into();
+                            }
+                        }
+                    }
+                    let log = tmp.path().join("gh.log");
+                    sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
+
+                    let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                    assert_eq!(call_count(&log, "-X POST"), 0, "{case}: {synced:?}");
+                    assert_eq!(call_count(&log, "pr comment"), 0, "{case}: {synced:?}");
+                    assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{case}: {synced:?}");
+                    assert!(
+                        synced.errors.iter().any(|e| e.contains("no passing test evidence")),
+                        "{case}: {synced:?}"
+                    );
+                    assert!(!plan.items[0].reply_posted, "{case}: {:?}", plan.items[0]);
+                }
+            }
+
+            /// A failed execution is not evidence: its exit status is not 0, so
+            /// the fix gets no reply and the reason is named.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_after_a_failed_test_run() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
+                    e.source = TestEvidenceSource::Executed;
+                    e.attested_by = None;
+                    e.exit_code = Some(1);
+                }
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(call_count(&log, "pr comment"), 0, "{synced:?}");
+                assert!(
+                    synced.errors.iter().any(|e| e.contains("no passing test evidence")),
+                    "{synced:?}"
+                );
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+            }
+
+            /// Evidence for another review comment does not stand for this one.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_with_evidence_for_another_comment() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
+                    e.comment_id = 999_999;
+                }
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+            }
+
+            /// A publication record for the fix commit is not the evidence a
+            /// reply needs. Delivery is established for real first (the branch
+            /// holds the fix, the PR head is at it), so the only thing that
+            /// varies is the test evidence: missing evidence alone posts
+            /// nothing, and the same state with evidence posts exactly once.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_publication_record_without_test_evidence_does_not_post_a_fix_reply() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (mut task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let commit = plan.items[0]
+                    .fix_commit
+                    .clone()
+                    .expect("a delivered fix records its commit");
+                let mut record = crate::domain::publication::PrPublication::pending(
+                    uuid::Uuid::nil(),
+                    commit,
+                    "task-branch".into(),
+                    "https://github.com/testorg/testrepo/pull/405".into(),
+                    None,
+                    chrono::Utc::now(),
+                );
+                record.state = crate::domain::publication::PublicationState::Published {};
+                task.pr_publication = Some(record);
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
+
+                // Negative: the record is present, the evidence is not.
+                plan.items[0].fix_test_evidence = None;
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+
+                // Positive control: the same delivery with the evidence posts once.
+                let mut plan = plan;
+                attest_delivered_fixes(&mut plan);
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
+                let stages: Vec<_> = synced.reply_stages.iter().map(|s| s.stage).collect();
+                assert_eq!(
+                    stages,
+                    vec![crate::domain::pr_reply_stage::ReplyStage::VerifiedRemotely],
+                    "{synced:?}"
+                );
+            }
+
+            /// Sync posts nothing when the pull request's head is not the branch
+            /// tip its delivery read observed: the head moved on, so the reply
+            /// would not be about the commit GitHub is showing.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_fix_reply_is_not_posted_when_the_pr_head_is_not_the_branch_tip() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                attest_delivered_fixes(&mut plan);
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!(r#"{{"headRefOid":"{}"}}"#, "0".repeat(40)),
+                )
+                .unwrap();
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(synced.errors.iter().any(|e| e.contains("pull request head is now")), "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+            }
+
+            /// The attestation names the command, binds to the fix's tree and
+            /// the attesting account, and refuses an item with no fix made.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_attestation_binds_to_the_fix_it_describes_and_refuses_unfixed_items() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let _claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (_task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let comment = plan.items[0].comment_id.unwrap();
+                let tree = plan.items[0].fix_effect.as_ref().unwrap().after_tree.clone();
+                plan.items[0].fix_test_evidence = None;
+                let at = chrono::Utc::now();
+
+                record_attestation(&mut plan, comment, "cargo test", &tree, "reviewer", at).unwrap();
+
+                let evidence = plan.items[0].fix_test_evidence.clone().unwrap();
+                assert_eq!(evidence.tested_tree, tree);
+                assert_eq!(evidence.comment_id, comment);
+                assert_eq!(evidence.command, "cargo test");
+                assert_eq!(evidence.attested_by.as_deref(), Some("reviewer"));
+                assert_eq!(evidence.source, TestEvidenceSource::HumanAttested);
+                assert_eq!(evidence.recorded_at, at);
+                // The stored record survives a restart as the same record.
+                let json = serde_json::to_string(&plan).unwrap();
+                let back: PrReviewPlan = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.items[0].fix_test_evidence, Some(evidence.clone()));
+
+                // A comment that another item shares names no single fix: refused,
+                // and the recorded attestation is left as it was.
+                let copy = plan.items[0].clone();
+                plan.items.push(copy);
+                let shared = record_attestation(&mut plan, comment, "cargo test", &tree, "other", at);
+                assert!(shared.unwrap_err().contains("More than one review item"));
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
+                plan.items.pop();
+
+                // Only a Fix takes an attestation.
+                plan.items[0].decision = PrReviewDecision::Skip;
+                assert!(record_attestation(&mut plan, comment, "cargo test", &tree, "other", at).is_err());
+                plan.items[0].decision = PrReviewDecision::Fix;
+
+                // A made fix with no recorded effect has nothing to bind to.
+                let effect_before = plan.items[0].fix_effect.take();
+                assert!(record_attestation(&mut plan, comment, "cargo test", &tree, "other", at).is_err());
+                plan.items[0].fix_effect = effect_before;
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
+
+                // A tree other than the one this fix produced is refused, and nothing changes.
+                let other = record_attestation(&mut plan, comment, "cargo test", "not-the-fix-tree", "reviewer", at);
+                assert!(other.unwrap_err().contains("not run on the tree"));
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
+
+                plan.items[0].fix_done = false;
+                assert!(record_attestation(&mut plan, comment, "cargo test", &tree, "reviewer", at).is_err());
+                assert!(record_attestation(&mut plan, 999_999, "cargo test", &tree, "reviewer", at).is_err());
+                assert_eq!(plan.items[0].fix_test_evidence.as_ref().map(|e| e.comment_id), Some(comment));
             }
 
             /// Approves every reply the plan would post, each with the text it
@@ -29077,12 +30187,12 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 777", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
@@ -29101,12 +30211,12 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "exit 1", "[]");
+                sync_gh(&claude, &log, &worktree, "exit 1", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 0, "{synced:?}");
@@ -29126,7 +30236,7 @@ mod tests {
 
                 // The endpoint works again: one threaded reply, no PR comment.
                 std::fs::remove_file(&log).unwrap();
-                sync_gh(&claude, &log, "echo 778", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 778", "[]");
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
                 assert_eq!(call_count(&log, "-X POST"), 1);
@@ -29140,14 +30250,14 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 1",
                     r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
                 );
@@ -29170,14 +30280,14 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 777",
                     r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"I will investigate.","created_at":"2026-01-01T00:00:00Z"}]"#,
                 );
@@ -29205,14 +30315,14 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 777",
                     r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"},{"id":902,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-02T00:00:00Z"}]"#,
                 );
@@ -29230,14 +30340,14 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
                 sync_gh(
                     &claude,
-                    &log,
+                    &log, &worktree,
                     "echo 777",
                     r#"[{"id":5,"in_reply_to_id":7,"user":{"login":"someone-else"},"body":"x"}][{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
                 );
@@ -29255,12 +30365,12 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 777", "not json");
+                sync_gh(&claude, &log, &worktree, "echo 777", "not json");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 0, "{synced:?}");
@@ -29486,7 +30596,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29524,6 +30634,126 @@ mod tests {
                     "{:?}",
                     plan.items[0]
                 );
+                assert_eq!(synced.errors.len(), 1, "{synced:?}");
+                assert!(
+                    synced.errors[0].starts_with("comment 1")
+                        && synced.errors[0].contains("could not be determined"),
+                    "{synced:?}"
+                );
+            }
+
+            /// A thread that holds only another person's reply adopts nothing,
+            /// and the unmatched item says why.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_sync_that_adopts_no_reply_names_the_unmatched_item() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                plan.items[0].reply_posted = true;
+                plan.items[0].reply_comment_id = None;
+                plan.items[0].pr_reply_text = None;
+                let log = tmp.path().join("gh.log");
+                sync_gh(
+                    &claude,
+                    &log, &worktree,
+                    "exit 1",
+                    r#"[{"id":5,"in_reply_to_id":1,"user":{"login":"someone-else"},"body":"Done."}]"#,
+                );
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!((synced.discovered, synced.unmatched), (0, 1), "{synced:?}");
+                assert_eq!(synced.errors.len(), 1, "{synced:?}");
+                assert!(
+                    synced.errors[0].starts_with("comment 1")
+                        && synced.errors[0].contains("no reply by the posting account"),
+                    "{synced:?}"
+                );
+                assert_eq!(plan.items[0].reply_comment_id, None, "{:?}", plan.items[0]);
+                assert_eq!(call_count(&log, "-X POST"), 0);
+            }
+
+            /// Installs a `gh` for Sync that force-moves the pull request's
+            /// branch back before the fix when it is asked `trigger`: the remote
+            /// moves after Sync first read it and before it posts.
+            fn gh_that_drops_the_fix_on(
+                claude: &EditingClaude,
+                repo: &RepoFixture,
+                log: &Path,
+                trigger: &str,
+            ) {
+                let before_fix = git(&repo.remote, &["rev-parse", "refs/heads/task-branch~1"]);
+                let remote = &repo.remote;
+                let script = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in *{trigger:?}*) git --git-dir={remote:?} update-ref refs/heads/task-branch {before_fix} || exit 9 ;; esac\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir={remote:?} rev-parse refs/heads/task-branch)\" ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    login = SYNC_FIXTURE_LOGIN,
+                );
+                write_executable(&claude.gh, &script);
+            }
+
+            /// The branch moves while Sync looks for an existing reply: the fix
+            /// is no longer on it, so the threaded reply is not posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_is_not_posted_when_the_remote_head_moves_during_sync() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                gh_that_drops_the_fix_on(&claude, &repo, &log, "--paginate");
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert!(
+                    synced.errors.iter().any(|e| e.contains("nothing was posted")),
+                    "{synced:?}"
+                );
+                assert!(
+                    !plan.items[0].reply_posted && plan.items[0].fix_uncommitted,
+                    "{:?}",
+                    plan.items[0]
+                );
+            }
+
+            /// The same for a PR-level reply, which must also leave no record:
+            /// nothing was sent, so nothing is held as possibly posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_pr_level_reply_is_not_posted_when_the_remote_head_moves_during_sync() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                plan.comments[0].kind = PrCommentKind::Conversation;
+                let log = tmp.path().join("gh.log");
+                gh_that_drops_the_fix_on(&claude, &repo, &log, "api user");
+                let approved = approve_all_owed(&plan);
+
+                let (synced, plan, records) = sync_pr_review_replies_persisting(
+                    task,
+                    worktree.to_str().unwrap().to_string(),
+                    plan,
+                    &approved,
+                    |_, _| async { Ok(()) },
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(call_count(&log, "pr comment"), 0, "{synced:?}");
+                assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
+                assert!(!plan.items[0].reply_uncertain, "{:?}", plan.items[0]);
+                assert!(records.is_empty(), "{records:?}");
             }
 
             /// A uniquely identified non-inline comment gets one PR-level
@@ -29533,7 +30763,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
@@ -29541,7 +30771,7 @@ mod tests {
                 plan.comments[0].url =
                     Some("https://github.com/testorg/testrepo/pull/405#issuecomment-1".to_string());
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 1", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 1", "[]");
 
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
@@ -29565,12 +30795,12 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) =
                     delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
                 let log = tmp.path().join("gh.log");
-                sync_gh(&claude, &log, "echo 1", "[]");
+                sync_gh(&claude, &log, &worktree, "echo 1", "[]");
 
                 let mut missing = plan.clone();
                 missing.comments.clear();
@@ -29601,7 +30831,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -29649,7 +30879,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -29740,6 +30970,14 @@ mod tests {
             ) -> (Task, PrReviewPlan, PathBuf, PathBuf) {
                 let worktree = task_checkout_for_review(repo, false);
                 let no_jj = repo.checkout.join("no-such-jj");
+                let log = repo.checkout.parent().unwrap().join("gh-calls.log");
+                // `pr view` answers the head the fix is pushed at, as the head check
+                // Apply and Sync make requires. Installed before the first Apply.
+                let script = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    worktree = worktree,
+                );
+                write_executable(&claude.gh, &script);
                 let (task, plan) = task_with_one_fix(state, repo, &worktree).await;
                 let (first, mut plan) = apply(&task, plan, &worktree, no_jj).await;
                 assert!(
@@ -29748,11 +30986,7 @@ mod tests {
                 );
                 plan.comments = comments;
                 edit(&mut plan);
-                let log = repo.checkout.parent().unwrap().join("gh-calls.log");
-                let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
-                );
-                write_executable(&claude.gh, &script);
+                attest_delivered_fixes(&mut plan);
                 (task, plan, worktree, log)
             }
 
@@ -29767,6 +31001,7 @@ mod tests {
                         !l.starts_with("pr list")
                             && !l.starts_with("api --paginate")
                             && !l.starts_with("api user")
+                            && !l.starts_with("pr view")
                     })
                     .map(str::to_string)
                     .collect()
@@ -29774,9 +31009,10 @@ mod tests {
 
             /// A fake `gh` that answers like the default one and logs every call,
             /// for a test that must see what Apply itself sends.
-            fn logging_default_gh(claude: &EditingClaude, log: &Path) {
+            fn logging_default_gh(claude: &EditingClaude, log: &Path, worktree: &Path) {
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                    worktree = worktree,
                 );
                 write_executable(&claude.gh, &script);
             }
@@ -29788,9 +31024,9 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let log = repo.checkout.parent().unwrap().join("apply-gh.log");
-                logging_default_gh(&claude, &log);
+                logging_default_gh(&claude, &log, &worktree);
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -29811,7 +31047,7 @@ mod tests {
             async fn sync_posts_the_exact_approved_text_once() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -29853,7 +31089,7 @@ mod tests {
             async fn sync_refuses_changed_or_unapproved_text_and_posts_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -29899,7 +31135,7 @@ mod tests {
             async fn sync_with_no_approval_posts_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -29930,7 +31166,7 @@ mod tests {
             async fn an_ambiguous_threaded_post_is_adopted_not_repeated() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -29954,8 +31190,9 @@ mod tests {
                 }]);
                 std::fs::write(&listing, reply.to_string()).unwrap();
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
                 let approved = vec![ApprovedPublicReply {
@@ -29989,7 +31226,7 @@ mod tests {
             async fn an_ambiguous_pr_level_post_is_held_until_the_duplicate_risk_is_accepted() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30003,8 +31240,9 @@ mod tests {
                 // The first PR-level POST fails after it may have landed; later ones succeed.
                 let attempted = log.with_extension("attempted");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
                 let body = outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply");
@@ -30079,7 +31317,7 @@ mod tests {
             async fn a_pr_level_reply_is_not_posted_when_its_record_cannot_be_saved() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30102,19 +31340,25 @@ mod tests {
                 }];
                 let dir = worktree.to_str().unwrap().to_string();
 
+                // The save is attempted and fails. Naming the save failure (not
+                // only "nothing was posted") shows the refusal was not the head check.
+                let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let counter = attempts.clone();
                 let (result, plan, _) =
-                    sync_pr_review_replies_persisting(task, dir, plan, &approved, |_, _| async {
-                        Err::<(), String>("disk full".to_string())
+                    sync_pr_review_replies_persisting(task, dir, plan, &approved, move |_, _| {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async { Err::<(), String>("disk full".to_string()) }
                     })
                     .await
                     .unwrap();
 
+                assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the record was never saved");
                 assert_eq!(result.replied, 0, "{result:?}");
                 assert!(
                     result
                         .errors
                         .iter()
-                        .any(|e| e.contains("nothing was posted")),
+                        .any(|e| e.contains("could not record") && e.contains("disk full")),
                     "{result:?}"
                 );
                 assert_eq!(
@@ -30125,6 +31369,86 @@ mod tests {
                 assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
             }
 
+            /// Waits until a sync reaches the point where its record is saved. It
+            /// panics, instead of hanging, when the sync finishes first (no record
+            /// was saved) or does not reach that point within 60 seconds. Every
+            /// failing path leaves no spawned task running.
+            async fn wait_for_persistence_point<T: Send + 'static, E: std::fmt::Debug + Send + 'static>(
+                interrupted: &mut tokio::task::JoinHandle<Result<T, E>>,
+                reached: &tokio::sync::Notify,
+            ) {
+                let abort = interrupted.abort_handle();
+                tokio::select! {
+                    () = reached.notified() => {}
+                    done = &mut *interrupted => {
+                        panic!("the sync finished before its record was saved: {:?}", done.map(|r| r.map(|_| ())));
+                    }
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        abort.abort();
+                        panic!("the sync did not reach its record within 60 seconds");
+                    }
+                }
+            }
+
+            /// Negative control for the persistence wait: when GitHub's head is not
+            /// the branch tip, Sync reports that refusal and saves no record. The
+            /// test asserts the reported refusal, so an unrelated early return
+            /// cannot pass it.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_head_other_than_the_branch_tip_is_refused_and_saves_no_record() {
+                // Installing the fake `claude` and `gh` changes PATH, so the test
+                // holds the same lock as its siblings, taken before the install.
+                let _guard = crate::test_helpers::PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, _tmp) = build_test_state().await;
+                let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
+                let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
+                    &claude,
+                    &state,
+                    &repo,
+                    vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+                    |_| {},
+                )
+                .await;
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                std::fs::write(
+                    log.with_file_name("pr_head.json"),
+                    "{\"headRefOid\":\"0000000000000000000000000000000000000000\"}",
+                )
+                .unwrap();
+                let dir = worktree.to_str().unwrap().to_string();
+                let body = outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply");
+                let plain = vec![ApprovedPublicReply {
+                    comment_id: 1,
+                    body,
+                    accept_possible_duplicate: false,
+                }];
+                let stored: Stored = Default::default();
+                let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+                let mut interrupted = tokio::spawn({
+                    let (task, dir, plan, plain) =
+                        (task.clone(), dir.clone(), plan.clone(), plain.clone());
+                    let (stored, reached) = (stored.clone(), reached.clone());
+                    async move {
+                        sync_pr_review_replies_persisting(task, dir, plan, &plain, move |p, _| {
+                            save_then_stop(stored.clone(), reached.clone(), p)
+                        })
+                        .await
+                    }
+                });
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(60), &mut interrupted)
+                    .await
+                    .expect("the refused sync finishes within 60 seconds")
+                    .expect("the sync task does not panic");
+                let (result, _, _) = outcome.expect("the refusal is reported as a result");
+                assert!(
+                    result.errors.iter().any(|e| e.contains("pull request head is now")),
+                    "{result:?}"
+                );
+                assert!(stored.lock().unwrap().is_empty(), "a refused head saves no record");
+            }
+
             /// R3: a process that stops after the record and before the POST
             /// leaves a record that holds the reply. Restarting does not post it
             /// until the person accepts the duplicate risk.
@@ -30132,7 +31456,7 @@ mod tests {
             async fn a_recorded_pr_level_reply_survives_a_stop_before_its_post() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30169,8 +31493,10 @@ mod tests {
                         .await
                     }
                 });
-                reached.notified().await;
-                interrupted.abort();
+                let mut interrupted = interrupted;
+                let abort = interrupted.abort_handle();
+                wait_for_persistence_point(&mut interrupted, &reached).await;
+                abort.abort();
                 assert!(interrupted.await.unwrap_err().is_cancelled());
                 assert_eq!(call_count(&log, "pr comment"), 0, "stopped before the POST");
 
@@ -30199,7 +31525,7 @@ mod tests {
             async fn an_ambiguous_pr_level_post_is_held_after_restart_from_the_record() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30213,8 +31539,9 @@ mod tests {
                 // The first PR-level POST fails after it may have landed.
                 let attempted = log.with_extension("attempted");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
                 write_executable(&claude.gh, &script);
                 let dir = worktree.to_str().unwrap().to_string();
                 let body = outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply");
@@ -30278,7 +31605,7 @@ mod tests {
             async fn a_posted_pr_level_reply_whose_outcome_was_not_saved_is_held_after_restart() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30336,7 +31663,7 @@ mod tests {
             async fn a_successful_pr_level_reply_is_recorded_before_and_after_its_post() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30393,7 +31720,7 @@ mod tests {
             async fn a_pr_level_approval_must_match_the_full_posted_text() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-1";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30440,7 +31767,7 @@ mod tests {
             async fn a_fix_without_a_public_reply_is_never_posted_as_its_reasoning() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/406#issuecomment-2";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30480,7 +31807,7 @@ mod tests {
             async fn sync_refuses_an_approved_fix_without_a_comment_id() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30491,6 +31818,8 @@ mod tests {
                 )
                 .await;
                 let before = serde_json::to_value(&plan).unwrap();
+                // Setup (the Apply that made the fix) logs its own calls; only the refusal is checked.
+                std::fs::remove_file(&log).ok();
                 let err = sync_pr_review_replies_inner(
                     task,
                     worktree.to_str().unwrap().to_string(),
@@ -30513,7 +31842,7 @@ mod tests {
             async fn sync_refuses_an_approved_fix_whose_comment_number_is_repeated() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30527,6 +31856,8 @@ mod tests {
                 )
                 .await;
                 let before = serde_json::to_value(&plan).unwrap();
+                // Setup (the Apply that made the fix) logs its own calls; only the refusal is checked.
+                std::fs::remove_file(&log).ok();
                 let err = sync_pr_review_replies_inner(
                     task,
                     worktree.to_str().unwrap().to_string(),
@@ -30550,7 +31881,7 @@ mod tests {
             async fn sync_replies_inline_once_to_a_unique_inline_comment() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30590,7 +31921,7 @@ mod tests {
             async fn sync_answers_a_unique_conversation_comment_at_pr_level_naming_it() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30688,7 +32019,7 @@ mod tests {
             async fn a_pr_level_reply_whose_record_fails_is_neither_posted_nor_held() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30750,7 +32081,7 @@ mod tests {
             async fn a_pr_level_record_whose_rollback_also_fails_holds_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30835,7 +32166,7 @@ mod tests {
             async fn a_posted_pr_level_reply_whose_outcome_is_not_saved_is_held_after_restart() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -30890,6 +32221,588 @@ mod tests {
                 assert_eq!(call_count(&log, "pr comment"), 1, "{:?}", gh_writes(&log));
             }
 
+            /// The Task's reply records as the file holds them: what a restart loads.
+            async fn stored_records_after_restart(
+                state: &crate::AppState,
+                task: &Task,
+            ) -> Vec<PrReplyRecord> {
+                state
+                    .storage
+                    .load_project_tasks(task.project_id)
+                    .expect("the Task board loads")
+                    .into_iter()
+                    .find(|t| t.id == task.id)
+                    .map(|t| t.pr_reply_records)
+                    .expect("the Task is stored")
+            }
+
+            /// A threaded reply's record is written before its POST, and the
+            /// confirmed outcome is saved with the record, through real storage.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_is_recorded_before_its_post_and_survives_restart() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                let (synced, _) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1);
+                let records = stored_records_after_restart(&state, &task).await;
+                let record = records
+                    .iter()
+                    .find(|r| r.comment_id == 1)
+                    .expect("a record for the threaded reply");
+                assert_eq!(record.kind, Some(PrCommentKind::Inline), "{record:?}");
+                assert_eq!(record.state, reply_history::PrReplyState::Confirmed, "{record:?}");
+                assert_eq!(record.reply_id, Some(777), "{record:?}");
+                let stored = stored_plan_after_restart(&state, &task).await;
+                assert!(
+                    stored.items[0].reply_posted && !stored.items[0].reply_uncertain,
+                    "{:?}",
+                    stored.items[0]
+                );
+            }
+
+            /// A threaded reply whose record cannot be saved before the POST is
+            /// not posted, and neither the flag nor a record stays behind.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_is_not_posted_when_its_record_cannot_be_saved() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                // The first write after this point is the pre-POST record.
+                let fault = slashit_durable_fs::fault::fail_after(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                    0,
+                );
+                let (synced, plan) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+                drop(fault);
+
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 0, "no POST without a saved record");
+                assert!(
+                    synced
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("could not record this reply before posting it")),
+                    "{synced:?}"
+                );
+                assert!(
+                    !plan.items[0].reply_uncertain && !plan.items[0].reply_posted,
+                    "{:?}",
+                    plan.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(records.iter().all(|r| r.comment_id != 1), "{records:?}");
+            }
+
+            /// A threaded POST that landed while its outcome could not be saved is
+            /// held as uncertain on disk. After a restart the next Sync finds the
+            /// reply on its thread and adopts it: no second POST.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_threaded_reply_posted_before_a_lost_outcome_is_adopted_after_restart() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                // Save 1 (the record before the POST) lands; save 2 (the outcome) fails.
+                let fault = slashit_durable_fs::fault::fail_after(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                    1,
+                );
+                let (first, _) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+                drop(fault);
+                assert_eq!(call_count(&log, "-X POST"), 1, "{first:?}");
+                assert!(
+                    first.errors.iter().any(|e| e.contains("recording it failed")),
+                    "{first:?}"
+                );
+
+                // After the restart the file holds the flag and the uncertain record.
+                let stored = stored_plan_after_restart(&state, &task).await;
+                assert!(
+                    stored.items[0].reply_uncertain && !stored.items[0].reply_posted,
+                    "{:?}",
+                    stored.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records.iter().any(|r| r.comment_id == 1
+                        && r.state == reply_history::PrReplyState::Uncertain),
+                    "{records:?}"
+                );
+
+                // The thread now holds this account's reply, with the approved text.
+                sync_gh(
+                    &claude,
+                    &log,
+                    &worktree,
+                    "echo 999",
+                    r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
+                );
+                let approved = approve_without_duplicate_risk(&stored);
+                let (again, plan) = sync_persisting(&state, &task, &worktree, stored, &approved)
+                    .await
+                    .unwrap();
+
+                assert_eq!(again.replied, 0, "{again:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "posted again after restart");
+                assert!(
+                    plan.items[0].reply_posted && plan.items[0].reply_comment_id == Some(901),
+                    "{:?}",
+                    plan.items[0]
+                );
+                // The adoption confirms the attempt record, and the stored copy says so.
+                assert!(!plan.items[0].reply_uncertain, "{:?}", plan.items[0]);
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records.iter().any(|r| r.comment_id == 1
+                        && r.state == reply_history::PrReplyState::Confirmed
+                        && r.reply_id == Some(901)),
+                    "{records:?}"
+                );
+            }
+
+            /// A recorded effect whose after-tree is not a tree the repository
+            /// holds can never be shown on the branch. The pull request head is
+            /// the observed branch tip, so the remote read is confirmed, and the
+            /// effect is provably absent: the commit, effect and test evidence are
+            /// cleared, and nothing is posted. The evidence is then missing, not
+            /// stale, because no recorded evidence applies to the fix any longer.
+            /// A realistic loss of the change is covered by
+            /// `reanalysis_then_sync_voids_evidence_when_the_branch_lost_the_fix`,
+            /// and an evidence-only mismatch by
+            /// `stale_evidence_alone_refuses_a_reply_while_delivery_holds`.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_unshowable_recorded_effect_is_cleared_and_posts_nothing() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                plan.items[0].fix_effect.as_mut().expect("a fix effect").after_tree =
+                    "0".repeat(40);
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_commit.is_none(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_effect.is_none(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_test_evidence.is_none(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_uncommitted, "{:?}", plan.items[0]);
+                let stage = &synced.reply_stages[0];
+                assert_eq!(stage.evidence, EvidenceStatus::Missing, "{stage:?}");
+                assert_eq!(
+                    stage.stage,
+                    crate::domain::pr_reply_stage::ReplyStage::AppliedLocally,
+                    "{stage:?}"
+                );
+            }
+
+            /// The evidence gate alone refuses a reply. The branch still holds the
+            /// fix and its effect (so the delivery read verifies it, and the refusal
+            /// names the evidence, not the branch), and only the evidence names
+            /// another tree. The same state with matching evidence posts once.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn stale_evidence_alone_refuses_a_reply_while_delivery_holds() {
+                use crate::domain::pr_reply_stage::ReplyStage;
+
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, mut plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let fix_tree = plan.items[0]
+                    .fix_effect
+                    .as_ref()
+                    .expect("a fix effect")
+                    .after_tree
+                    .clone();
+                plan.items[0]
+                    .fix_test_evidence
+                    .as_mut()
+                    .expect("attested evidence")
+                    .tested_tree = "0".repeat(40);
+
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(
+                    synced
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("no passing test evidence")),
+                    "the evidence gate, not delivery, refuses: {synced:?}"
+                );
+                assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
+                let stage = &synced.reply_stages[0];
+                assert_eq!(stage.evidence, EvidenceStatus::Stale, "{stage:?}");
+                assert_eq!(stage.stage, ReplyStage::AppliedLocally, "{stage:?}");
+
+                // Positive control: the evidence names the tree the fix produced.
+                let mut plan = plan;
+                plan.items[0]
+                    .fix_test_evidence
+                    .as_mut()
+                    .expect("attested evidence")
+                    .tested_tree = fix_tree;
+                let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::VerifiedRemotely);
+                assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
+            }
+
+            /// A push is not verification. With the remote head not holding the
+            /// fix, a recorded publication stops at Published and posts nothing; the
+            /// same state with the head holding the fix verifies and posts once.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn published_without_a_fresh_remote_read_posts_nothing() {
+                use crate::domain::pr_reply_stage::ReplyStage;
+                use crate::domain::publication::{PrPublication, PublicationState};
+
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let commit = plan.items[0].fix_commit.clone().expect("a fix commit");
+                let mut publication = PrPublication::pending(
+                    Uuid::new_v4(),
+                    commit,
+                    "task-branch".into(),
+                    "https://github.com/testorg/testrepo/pull/405".into(),
+                    None,
+                    chrono::Utc::now(),
+                );
+                publication.state = PublicationState::Published {};
+                let mut published = task.clone();
+                published.pr_publication = Some(publication);
+
+                // The remote head is not the fix: the earlier publication is not a read now.
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!(r#"{{"headRefOid":"{}"}}"#, "0".repeat(40)),
+                )
+                .unwrap();
+                let (synced, _) = sync_plan(&published, &worktree, plan.clone()).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::Published, "{synced:?}");
+
+                // Positive control: the fresh read finds the fix, so it verifies and posts once.
+                std::fs::remove_file(tmp.path().join("pr_head.json")).unwrap();
+                let (synced, plan) = sync_plan(&published, &worktree, plan).await.unwrap();
+                assert_eq!(synced.replied, 1, "{synced:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::VerifiedRemotely);
+                assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
+            }
+
+            /// Re-analysis as analysis lists the comment again, carrying the
+            /// lifecycle of the stored plan.
+            async fn reanalyzed_delivered_fix(
+                state: &crate::AppState,
+                task: &Task,
+                plan: &PrReviewPlan,
+            ) -> PrReviewPlan {
+                reanalyze_saved(
+                    state,
+                    task,
+                    plan,
+                    Some(plan),
+                    PR_405,
+                    plan.comments.clone(),
+                    plan.items.iter().map(triaged_again).collect(),
+                )
+                .await
+            }
+
+            /// Commits on the remote branch that restores its parent's tree. The fix
+            /// commit stays on the branch, but its change is gone from the tip.
+            /// Returns the new tip.
+            fn revert_fix_on_remote(repo: &RepoFixture) -> String {
+                let before_tree = git(&repo.remote, &["rev-parse", "refs/heads/task-branch~1^{tree}"]);
+                let tip = git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]);
+                let revert = git(
+                    &repo.remote,
+                    &[
+                        "-c",
+                        "user.name=slashit-fixture",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit-tree",
+                        before_tree.as_str(),
+                        "-p",
+                        tip.as_str(),
+                        "-m",
+                        "Revert the fix",
+                    ],
+                );
+                git(&repo.remote, &["update-ref", "refs/heads/task-branch", revert.as_str()]);
+                revert
+            }
+
+            /// Re-analysis keeps the test evidence of a fix that the pull request's
+            /// branch still holds, and Sync then posts the fix's reply once.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn reanalysis_keeps_evidence_for_a_fix_the_branch_still_holds() {
+                use crate::domain::pr_reply_stage::ReplyStage;
+
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let evidence = plan.items[0]
+                    .fix_test_evidence
+                    .clone()
+                    .expect("attested evidence");
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+
+                let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
+                assert_eq!(relisted.items[0].fix_test_evidence, Some(evidence.clone()));
+
+                let (synced, plan) = sync_plan(&task, &worktree, relisted).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 1, "{synced:?}");
+                assert_eq!(synced.reply_stages[0].stage, ReplyStage::VerifiedRemotely);
+                assert_eq!(plan.items[0].fix_test_evidence, Some(evidence));
+            }
+
+            /// Re-analysis keeps the test evidence of a delivered fix, and Sync
+            /// voids that evidence once the branch no longer holds the fix's
+            /// change. Nothing is posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn reanalysis_then_sync_voids_evidence_when_the_branch_lost_the_fix() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+
+                let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
+                assert!(
+                    relisted.items[0].fix_test_evidence.is_some(),
+                    "{:?}",
+                    relisted.items[0]
+                );
+                // The recorded effect is left as it was, and the pull request's head
+                // is the new tip, so the head check passes.
+                let revert = revert_fix_on_remote(&repo);
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{revert}\"}}"),
+                )
+                .unwrap();
+
+                let (synced, plan) = sync_plan(&task, &worktree, relisted).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert!(
+                    plan.items[0].fix_test_evidence.is_none(),
+                    "{:?}",
+                    plan.items[0]
+                );
+                assert!(plan.items[0].fix_uncommitted, "{:?}", plan.items[0]);
+            }
+
+            /// The branch loses the fix's change, but GitHub still reports the old
+            /// fix commit as the pull request head. That head is not the tip Sync
+            /// read, so the fix's provenance is not cleared, and nothing is posted.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_pull_request_head_other_than_the_branch_tip_keeps_the_fix_provenance() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
+                let commit = relisted.items[0].fix_commit.clone();
+                let uncommitted = relisted.items[0].fix_uncommitted;
+                let fix_tip = git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]);
+                revert_fix_on_remote(&repo);
+                std::fs::write(
+                    tmp.path().join("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{fix_tip}\"}}"),
+                )
+                .unwrap();
+
+                let (synced, plan) = sync_plan(&task, &worktree, relisted).await.unwrap();
+                assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
+                assert_eq!(synced.replied, 0, "{synced:?}");
+                assert_eq!(plan.items[0].fix_commit, commit, "{:?}", plan.items[0]);
+                assert_eq!(plan.items[0].fix_uncommitted, uncommitted, "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_effect.is_some(), "{:?}", plan.items[0]);
+                assert!(plan.items[0].fix_test_evidence.is_some(), "{:?}", plan.items[0]);
+            }
+
+            /// Sync cancelled between adopting a threaded reply and its persist
+            /// (async-safety rule 9) leaves the attempt record Uncertain on disk,
+            /// not Confirmed. A retry adopts the reply that GitHub holds, with no
+            /// second POST.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_cancelled_threaded_adoption_stays_uncertain_and_retries_once() {
+                let _guard = PATH_LOCK.lock().await;
+                let repo = RepoFixture::new();
+                let worktree = task_checkout_for_review(&repo, false);
+                let claude = EditingClaude::install(&repo.remote, "");
+                let (state, tmp) = build_test_state().await;
+                let (task, plan) =
+                    delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+                let log = tmp.path().join("gh.log");
+                sync_gh(&claude, &log, &worktree, "echo 777", "[]");
+                let approved = approve_without_duplicate_risk(&plan);
+
+                // The POST lands; its outcome is not saved, so the record stays Uncertain.
+                let fault = slashit_durable_fs::fault::fail_after(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                    1,
+                );
+                let (first, _) = sync_persisting(&state, &task, &worktree, plan, &approved)
+                    .await
+                    .unwrap();
+                drop(fault);
+                assert_eq!(call_count(&log, "-X POST"), 1, "{first:?}");
+
+                // GitHub now shows the reply on the thread, so the next Sync adopts it.
+                sync_gh(
+                    &claude,
+                    &log,
+                    &worktree,
+                    "echo 999",
+                    r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
+                );
+                let stored = stored_plan_after_restart(&state, &task).await;
+                let approved = approve_without_duplicate_risk(&stored);
+
+                // The adoption's persist signals, then never completes; the Sync future is dropped.
+                let (reached_tx, reached_rx) = tokio::sync::oneshot::channel::<()>();
+                let reached = std::sync::Mutex::new(Some(reached_tx));
+                // Shared references and a copied id, so the closure is `Fn` and can be called repeatedly.
+                let tasks = &state.task.tasks;
+                let storage = &state.storage;
+                let task_id = task.id;
+                let persist = |snap: PrReviewPlan, records: Vec<PrReplyRecord>| {
+                    let signal = if snap.items[0].reply_posted {
+                        reached.lock().unwrap().take()
+                    } else {
+                        None
+                    };
+                    async move {
+                        if let Some(signal) = signal {
+                            let _ = signal.send(());
+                            std::future::pending::<()>().await;
+                        }
+                        save_review_state_on_task(tasks, storage, task_id, snap, Some(records)).await
+                    }
+                };
+                let sync = sync_pr_review_replies_persisting(
+                    task.clone(),
+                    worktree.to_str().unwrap().to_string(),
+                    stored,
+                    &approved,
+                    persist,
+                );
+                tokio::select! {
+                    _ = sync => panic!("Sync finished without reaching the adoption's persist"),
+                    _ = reached_rx => {}
+                }
+
+                // Nothing confirmed reached the file: the reply is still held, not Confirmed.
+                let after_cancel = stored_plan_after_restart(&state, &task).await;
+                assert!(
+                    after_cancel.items[0].reply_uncertain && !after_cancel.items[0].reply_posted,
+                    "{:?}",
+                    after_cancel.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records
+                        .iter()
+                        .all(|r| r.state != reply_history::PrReplyState::Confirmed),
+                    "{records:?}"
+                );
+                assert_eq!(call_count(&log, "-X POST"), 1, "{:?}", gh_writes(&log));
+
+                // The retry adopts the reply found on the thread: no second POST, and the record is Confirmed.
+                let (again, plan) =
+                    sync_persisting(&state, &task, &worktree, after_cancel, &approved)
+                        .await
+                        .unwrap();
+                assert_eq!(again.replied, 0, "{again:?}");
+                assert_eq!(call_count(&log, "-X POST"), 1, "{:?}", gh_writes(&log));
+                assert!(
+                    plan.items[0].reply_posted && plan.items[0].reply_comment_id == Some(901),
+                    "{:?}",
+                    plan.items[0]
+                );
+                let records = stored_records_after_restart(&state, &task).await;
+                assert!(
+                    records.iter().any(|r| r.comment_id == 1
+                        && r.state == reply_history::PrReplyState::Confirmed
+                        && r.reply_id == Some(901)),
+                    "{records:?}"
+                );
+            }
+
             /// A plan made for PR 405 is never published to a Task that a later
             /// link moved to PR 406: nothing is posted, and the stored plan is
             /// left as it was.
@@ -30897,7 +32810,7 @@ mod tests {
             async fn sync_refuses_a_plan_for_another_pull_request_and_posts_nothing() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (mut task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -30932,7 +32845,7 @@ mod tests {
             async fn sync_accepts_the_same_pull_request_spelled_differently() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (mut task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -31008,7 +32921,7 @@ mod tests {
             async fn an_uncertain_reply_survives_an_edit_and_a_new_apply_until_accepted() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31075,6 +32988,8 @@ mod tests {
                 );
 
                 // Sync holds the reply until the person accepts the duplicate risk.
+                let mut applied_plan = applied_plan;
+                attest_delivered_fixes(&mut applied_plan);
                 let approved = approve_without_duplicate_risk(&applied_plan);
                 let (held, held_plan) =
                     sync_persisting(&state, &task, &worktree, applied_plan.clone(), &approved)
@@ -31096,11 +33011,19 @@ mod tests {
             const PR_406: &str = "https://github.com/testorg/testrepo/pull/406";
 
             /// A fake `gh` whose PR-level comment call runs `pr_comment` (a shell
-            /// fragment) and whose list shows pull request `pr`.
-            fn replacement_gh(claude: &EditingClaude, log: &Path, pr: u32, pr_comment: &str) {
+            /// fragment) and whose list shows pull request `pr`. `remote` is the
+            /// fixture's own bare remote, which its `pr view` answers from.
+            fn replacement_gh(
+                claude: &EditingClaude,
+                remote: &Path,
+                log: &Path,
+                pr: u32,
+                pr_comment: &str,
+            ) {
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
-                );
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
+                )
+                .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(remote));
                 write_executable(&claude.gh, &script);
             }
 
@@ -31117,6 +33040,7 @@ mod tests {
                     reply_posted: false,
                     reply_uncertain: false,
                     reply_comment_id: None,
+                    fix_test_evidence: None,
                     last_agent_summary: None,
                     last_error: None,
                     ..item.clone()
@@ -31177,12 +33101,13 @@ mod tests {
             async fn uncertain_pr_level_reply(
                 state: &crate::AppState,
                 claude: &EditingClaude,
+                remote: &Path,
                 task: &Task,
                 worktree: &Path,
                 log: &Path,
                 plan: PrReviewPlan,
             ) -> PrReviewPlan {
-                replacement_gh(claude, log, 405, "echo boom >&2; exit 1");
+                replacement_gh(claude, remote, log, 405, "echo boom >&2; exit 1");
                 let approved = approve_without_duplicate_risk(&plan);
                 let (failed, failed_plan) = sync_persisting(state, task, worktree, plan, &approved)
                     .await
@@ -31214,6 +33139,9 @@ mod tests {
                 let (applied, applied_plan) =
                     apply(task, relisted, worktree, repo.checkout.join("no-such-jj")).await;
                 assert!(applied.pushed, "{applied:?}");
+                // The re-listed comment was fixed again: that fix needs its own attestation.
+                let mut applied_plan = applied_plan;
+                attest_delivered_fixes(&mut applied_plan);
                 let approved = approve_without_duplicate_risk(&applied_plan);
                 let (result, _) = sync_persisting(state, task, worktree, applied_plan, &approved)
                     .await
@@ -31227,7 +33155,7 @@ mod tests {
             async fn publication_history_a_replaced_plan_keeps_an_uncertain_reply_held() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31243,7 +33171,7 @@ mod tests {
                 )
                 .await;
                 let uncertain =
-                    uncertain_pr_level_reply(&state, &claude, &task, &worktree, &log, plan).await;
+                    uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
 
                 let gone =
                     reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
@@ -31271,7 +33199,7 @@ mod tests {
             async fn publication_history_a_relink_round_trip_keeps_the_hold() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31287,7 +33215,7 @@ mod tests {
                 )
                 .await;
                 let uncertain =
-                    uncertain_pr_level_reply(&state, &claude, &task, &worktree, &log, plan).await;
+                    uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
 
                 let mut linked_406 = task.clone();
                 linked_406.pr_url = Some(PR_406.to_string());
@@ -31325,7 +33253,7 @@ mod tests {
             async fn publication_history_a_replaced_plan_does_not_repost_a_confirmed_reply() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31340,7 +33268,7 @@ mod tests {
                     |_| {},
                 )
                 .await;
-                replacement_gh(&claude, &log, 405, "echo 4242");
+                replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
                 let approved = approve_without_duplicate_risk(&plan);
                 let (posted, posted_plan) =
                     sync_persisting(&state, &task, &worktree, plan, &approved)
@@ -31382,7 +33310,7 @@ mod tests {
             async fn publication_history_changed_reply_text_does_not_clear_the_hold() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31398,7 +33326,7 @@ mod tests {
                 )
                 .await;
                 let uncertain =
-                    uncertain_pr_level_reply(&state, &claude, &task, &worktree, &log, plan).await;
+                    uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
 
                 let gone =
                     reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
@@ -31428,7 +33356,7 @@ mod tests {
             async fn publication_history_an_unsaved_outcome_survives_a_replaced_plan() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31443,7 +33371,7 @@ mod tests {
                     |_| {},
                 )
                 .await;
-                replacement_gh(&claude, &log, 405, "echo 4242");
+                replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
                 let fault = slashit_durable_fs::fault::fail_after(
                     slashit_durable_fs::Stage::Replace,
                     std::io::ErrorKind::Other,
@@ -31490,7 +33418,7 @@ mod tests {
             async fn publication_history_a_legacy_uncertain_flag_survives_a_replaced_plan() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let url = "https://github.com/testorg/testrepo/pull/405#issuecomment-77";
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
@@ -31528,7 +33456,7 @@ mod tests {
                     vec![triaged_again(&legacy.items[0])],
                 )
                 .await;
-                replacement_gh(&claude, &log, 405, "echo 4242");
+                replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
                 let held =
                     sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
@@ -31542,7 +33470,7 @@ mod tests {
             async fn sync_does_not_claim_a_fix_that_delivery_does_not_confirm() {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, _tmp) = build_test_state().await;
                 let (task, plan, worktree, log) = delivered_fix_with_logging_gh(
                     &claude,
@@ -31691,7 +33619,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 // The branch is already on origin, as it is for a task with a
@@ -31738,21 +33666,28 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-                let (result, plan) =
+                let (result, mut plan) =
                     apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
                 assert!(result.pushed && result.replies_posted == 0, "{result:?}");
                 assert_eq!(plan.items[0].fix_commit.as_deref(), Some(tip.as_str()));
-                assert_eq!(repo.remote_has_branch("task-branch"), Some(tip));
+                assert_eq!(repo.remote_has_branch("task-branch"), Some(tip.clone()));
+                // GitHub's head is the branch tip just pushed.
+                std::fs::write(
+                    _claude.gh.with_file_name("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{tip}\"}}"),
+                )
+                .unwrap();
                 assert!(!plan.items[0].reply_posted && !plan.items[0].fix_uncommitted);
 
                 // Sync offers the delivered fix's reply, and posts it once the
                 // person has approved it (Sync takes every owed reply here).
+                attest_delivered_fixes(&mut plan);
                 let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
                 assert_eq!(synced.replied, 1, "{synced:?}");
                 assert!(plan.items[0].reply_posted, "{:?}", plan.items[0]);
@@ -31765,7 +33700,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -31801,7 +33736,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 // The second run succeeds without editing anything.
-                let _claude = EditingClaude::install(
+                let _claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 2 ]; then printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"nothing to do\"}'; exit 0; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -31850,7 +33785,7 @@ mod tests {
                 git(&worktree, &["commit", "-q", "-m", "notes"]);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install(&format!(
+                let _claude = EditingClaude::install(&repo.remote, &format!(
                     "if [ \"$n\" -eq 1 ]; then {a_edit}; else {b_edit}; fi"
                 ));
                 let (state, tmp) = build_test_state().await;
@@ -32016,7 +33951,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
                 // Every second run changes nothing.
-                let claude = EditingClaude::install(
+                let claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 2 ]; then printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"nothing to do\"}'; exit 0; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -32063,7 +33998,7 @@ mod tests {
                 git(&worktree, &["add", "-A"]);
                 git(&worktree, &["commit", "-q", "-m", "notes"]);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
-                let _claude = EditingClaude::install("sed -i 's/^one$/ONE/' notes.txt");
+                let _claude = EditingClaude::install(&repo.remote, "sed -i 's/^one$/ONE/' notes.txt");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32081,9 +34016,17 @@ mod tests {
                 git(&worktree, &["add", "-A"]);
                 git(&worktree, &["commit", "-q", "--allow-empty", "-m", "c2"]);
                 git(&worktree, &["push", "-q", "origin", "task-branch"]);
+                // GitHub's head is the branch tip just pushed.
+                let pushed_tip = git(&worktree, &["rev-parse", "task-branch"]);
+                std::fs::write(
+                    _claude.gh.with_file_name("pr_head.json"),
+                    format!("{{\"headRefOid\":\"{pushed_tip}\"}}"),
+                )
+                .unwrap();
 
                 // The plan comes back from the board file after a restart.
-                let plan = restarted(&plan);
+                let mut plan = restarted(&plan);
+                attest_delivered_fixes(&mut plan);
                 assert!(
                     plan.items[0].fix_effect.is_some(),
                     "the retained effect is persisted"
@@ -32189,7 +34132,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_commits(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32218,7 +34161,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32243,7 +34186,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 claude.set_pr_list_url("https://github.com/testorg/testrepo/pull/406");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
@@ -32271,7 +34214,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32309,7 +34252,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32340,7 +34283,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32387,7 +34330,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32412,7 +34355,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
@@ -32456,7 +34399,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32502,7 +34445,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32535,7 +34478,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install("");
+                let _claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32568,7 +34511,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install("");
+                let claude = EditingClaude::install(&repo.remote, "");
                 let (state, tmp) = build_test_state().await;
                 let no_jj = tmp.path().join("no-such-jj");
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -32616,7 +34559,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
-                let claude = EditingClaude::install_changing_nothing();
+                let claude = EditingClaude::install_changing_nothing(&repo.remote);
                 let (state, tmp) = build_test_state().await;
                 let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
                 plan.items[0].fix_done = true;
@@ -36436,6 +38379,120 @@ mod review_plan_provenance {
         );
     }
 
+    /// A threaded reply whose attempt was recorded and then found on its thread
+    /// is adopted: its record is confirmed with the found id and no longer holds
+    /// the reply as uncertain, and the plan's uncertainty is cleared with it.
+    #[test]
+    fn an_adopted_threaded_reply_confirms_its_record_and_clears_uncertainty() {
+        let mut plan = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![PrReviewItem {
+                fix_done: true,
+                reply_uncertain: true,
+                ..identity_fix(Some(12))
+            }],
+        );
+        let key = reply_record_key(&plan, "o/r", 1, 12).expect("the comment is unique");
+        let mut records = Vec::new();
+        reply_history::record_attempt(&mut records, &key);
+        assert_eq!(records[0].state, reply_history::PrReplyState::Uncertain);
+
+        adopt_threaded_reply(&mut plan, 0, &mut records, Some(&key), 901, "Fixed it.".into());
+
+        let item = &plan.items[0];
+        assert!(item.reply_posted && !item.reply_uncertain, "{item:?}");
+        assert_eq!(item.reply_comment_id, Some(901), "{item:?}");
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].state, reply_history::PrReplyState::Confirmed);
+        assert_eq!(records[0].reply_id, Some(901));
+    }
+
+    /// Re-analysis replaces the plan's flags. A threaded reply confirmed in the
+    /// Task's records must come back posted in the new plan, not be offered again.
+    #[test]
+    fn a_confirmed_threaded_record_reconciles_into_a_reanalyzed_plan() {
+        let mut fresh = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![identity_fix(Some(12))],
+        );
+        let key = reply_record_key(&fresh, "o/r", 1, 12).expect("the comment is unique");
+        let mut records = Vec::new();
+        reply_history::record_confirmed(&mut records, &key, Some(901));
+
+        apply_pr_reply_records(&mut fresh, &records);
+
+        let item = &fresh.items[0];
+        assert!(item.reply_posted && !item.reply_uncertain, "{item:?}");
+        assert_eq!(item.reply_comment_id, Some(901), "{item:?}");
+    }
+
+    /// An uncertain threaded attempt survives a reload as uncertain, so the
+    /// reconciled plan shows it was not confirmed.
+    #[test]
+    fn an_uncertain_threaded_record_reconciles_into_a_reloaded_plan() {
+        let mut fresh = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![identity_fix(Some(12))],
+        );
+        let key = reply_record_key(&fresh, "o/r", 1, 12).expect("the comment is unique");
+        let mut records = Vec::new();
+        reply_history::record_attempt(&mut records, &key);
+
+        apply_pr_reply_records(&mut fresh, &records);
+
+        assert!(fresh.items[0].reply_uncertain, "{:?}", fresh.items[0]);
+        assert!(!fresh.items[0].reply_posted, "{:?}", fresh.items[0]);
+    }
+
+    /// The stage report follows the verified set of this request, not the
+    /// records alone: a publication record stands at `Published` until a read
+    /// verifies the fix, and only then reads `VerifiedRemotely`.
+    #[test]
+    fn the_stage_report_follows_the_verified_set_not_the_records() {
+        use crate::domain::pr_reply_stage::ReplyStage;
+        use crate::domain::publication::{PrPublication, PublicationState};
+        use crate::domain::task::FixEffect;
+
+        let item = PrReviewItem {
+            fix_done: true,
+            fix_commit: Some("c1".into()),
+            fix_effect: Some(FixEffect {
+                before_tree: "b".into(),
+                after_tree: "t".into(),
+            }),
+            fix_test_evidence: Some(FixTestEvidence {
+                comment_id: 12,
+                source: TestEvidenceSource::HumanAttested,
+                command: "cargo test".into(),
+                exit_code: None,
+                tested_tree: "t".into(),
+                recorded_at: chrono::Utc::now(),
+                attested_by: Some("reviewer".into()),
+            }),
+            ..identity_fix(Some(12))
+        };
+        let plan = identity_plan(
+            vec![identity_comment(Some(12), PrCommentKind::Inline)],
+            vec![item],
+        );
+        let mut publication = PrPublication::pending(
+            Uuid::new_v4(),
+            "c1".into(),
+            "task-branch".into(),
+            PR_URL.into(),
+            None,
+            chrono::Utc::now(),
+        );
+        publication.state = PublicationState::Published {};
+        let stage_with = |verified: &std::collections::HashSet<usize>| {
+            fix_reply_stages(&plan, Some(&publication), verified)[0].stage
+        };
+
+        assert_eq!(stage_with(&Default::default()), ReplyStage::Published);
+        let verified: std::collections::HashSet<usize> = [0].into_iter().collect();
+        assert_eq!(stage_with(&verified), ReplyStage::VerifiedRemotely);
+    }
+
     fn identity_comment(id: Option<u64>, kind: PrCommentKind) -> PrReviewComment {
         PrReviewComment {
             id,
@@ -36471,6 +38528,7 @@ mod review_plan_provenance {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            fix_test_evidence: None,
         }
     }
 
@@ -36983,6 +39041,37 @@ mod review_plan_provenance {
         .await
     }
 
+    /// A checkout switched to another branch, or detached, keeps the Task
+    /// branch's tip and the same content. It is still not the analyzed
+    /// checkout: a fix made there could never be committed to the Task branch.
+    #[tokio::test]
+    async fn a_checkout_off_the_task_branch_is_refused_with_matching_tip_and_content() {
+        for switch in [&["switch", "-q", "-c", "other"][..], &["switch", "-q", "--detach"]] {
+            let (_task, mut sent) = analyzed_plan_with_items();
+            let dir = tempfile::tempdir().unwrap();
+            real_checkout(dir.path());
+            let (tip, fingerprint) = checkout_facts(dir.path()).await;
+            sent.analyzed_worktree_oid = Some(tip);
+            sent.analyzed_worktree_fingerprint = Some(fingerprint);
+            let path = dir.path().to_str().unwrap();
+            check_plan_matches_worktree(&sent, path, Some(FIXTURE_BRANCH))
+                .await
+                .expect("the analyzed checkout is accepted");
+            let status = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(switch)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {switch:?} failed");
+
+            let error = check_plan_matches_worktree(&sent, path, Some(FIXTURE_BRANCH))
+                .await
+                .expect_err("a checkout off the task branch is refused");
+
+            assert!(error.contains("is not on the task's branch"), "{error}");
+        }
+    }
+
     #[test]
     fn a_changed_item_body_is_refused_even_with_matching_provenance() {
         let (task, stored) = analyzed_plan_with_items();
@@ -37064,6 +39153,24 @@ mod review_plan_provenance {
         }
         assert_eq!(task.pr_review_plan.as_ref(), Some(&stored), "stored plan untouched");
         assert!(stored_plan_for_apply(task.pr_review_plan.as_ref(), &stored).is_ok());
+
+        // A test attestation recorded after the copy was loaded: the copy has none,
+        // and saving it would clear the attestation.
+        let mut attested = stored.clone();
+        attested.items[0].fix_test_evidence = Some(FixTestEvidence {
+            comment_id: 1,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test".to_string(),
+            exit_code: None,
+            tested_tree: "after".to_string(),
+            recorded_at: chrono::Utc::now(),
+            attested_by: Some("reviewer".to_string()),
+        });
+        assert!(
+            refuse_stale_delivery_records(&attested, &stored).is_err(),
+            "a copy without the attestation must be refused"
+        );
+        assert!(refuse_stale_delivery_records(&attested, &attested.clone()).is_ok());
     }
 
     /// A copy that marks an undone fix as done would make Apply skip the agent
