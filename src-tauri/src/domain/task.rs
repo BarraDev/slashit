@@ -387,6 +387,15 @@ pub struct Task {
     #[serde(skip)]
     pub new_attempt_confirmed: bool,
 
+    /// The instructions a person gave to individual recovery runs, one entry
+    /// per run that started with any, oldest first. Each is appended in the
+    /// write that records that run's start and is never changed or removed, so
+    /// a later recovery adds its own entry and an earlier one is never applied
+    /// again. It is run history, not part of the Task's definition: it does not
+    /// enter the description, the approval digests or a pull request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuation_instructions: Vec<ContinuationInstructions>,
+
     /// The coding input a Human approved when the Project Coordinator queued
     /// this Task, bound to the one run that approval may start. The executor
     /// compares it with the Task in the same write that records the run's
@@ -401,6 +410,12 @@ pub struct Task {
     /// saved before it existed, which authorized nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executed_approvals: Vec<ExecutedApproval>,
+
+    /// What external agents asked a person to approve or authorize, oldest
+    /// first, with the decision and the one use of it. See
+    /// [`super::agent_request`]. Only the desktop app writes a decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_requests: Vec<super::agent_request::AgentRequest>,
 
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
@@ -527,6 +542,27 @@ pub struct NewAttemptDecision {
     /// will include.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirty_paths: Vec<String>,
+    /// What the person told the new run, if anything. It is part of the
+    /// decision's identity, and reaches only the run this decision starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    pub authorized_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The longest continuation instructions one recovery run accepts.
+pub const MAX_CONTINUATION_INSTRUCTIONS_CHARS: usize = 20_000;
+
+/// The instructions one recovery run was started with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContinuationInstructions {
+    /// The run that received the instructions.
+    pub run: u32,
+    /// The recovered run it continued.
+    pub follows_run: u32,
+    /// The new-attempt decision that carried them.
+    pub decision_id: Uuid,
+    pub instructions: String,
     pub authorized_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -1074,8 +1110,10 @@ impl Task {
             review_fix_residue: None,
             new_attempt: None,
             new_attempt_confirmed: false,
+            continuation_instructions: Vec::new(),
             approved_execution: None,
             executed_approvals: Vec::new(),
+            agent_requests: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -2041,6 +2079,22 @@ pub fn parse_reviewer_model(requested: &str) -> Result<Option<String>, String> {
     Ok(Some(model.to_string()))
 }
 
+/// Why an explicit Automatic review request is refused without a reviewer.
+pub const AUTOMATIC_REVIEW_NEEDS_REVIEWER: &str = "Automatic AI Review needs an AI Reviewer model, and none is chosen for this Task. Choose a Claude model for the AI Reviewer, or set review to Manual. Without a reviewer, a finished run waits in Human Review and no AI Review runs.";
+
+/// Refuses a review configuration that asks for Automatic AI Review with no
+/// reviewer to run it. Callers apply it only to a write that asks for the
+/// configuration, so a Task that already stands this way is left alone.
+pub fn check_automatic_has_reviewer(
+    review_mode: ReviewMode,
+    reviewer_model: Option<&str>,
+) -> Result<(), String> {
+    if review_mode == ReviewMode::Automatic && reviewer_model.is_none() {
+        return Err(AUTOMATIC_REVIEW_NEEDS_REVIEWER.to_string());
+    }
+    Ok(())
+}
+
 /// The model a Task's Worker is saved with, for `provider`. Every write of the
 /// field (the desktop form, `create_task`, `update_task` and the control
 /// channel) applies this one rule, so the same identifier gets the same answer
@@ -2472,6 +2526,16 @@ impl HumanReviewRecord {
         self.current_decision()
             .filter(|e| e.decision == HumanReviewDecision::Approved)
             .and_then(|e| e.approved_tip.as_deref())
+    }
+
+    /// The commit of the most recent approval that recorded one, whether or not
+    /// that approval is still current.
+    pub fn latest_approved_tip(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.decision == HumanReviewDecision::Approved)
+            .find_map(|e| e.approved_tip.as_deref())
     }
 
     /// Whether the current approval still covers `branch_tip`, the tip of the
@@ -2991,6 +3055,7 @@ mod tests {
             expected_head: "a".repeat(40),
             dirty_fingerprint: "sha256:0".into(),
             dirty_paths: Vec::new(),
+            instructions: None,
             authorized_at: chrono::Utc::now(),
         };
         task.new_attempt = Some(decision.clone());
@@ -3388,6 +3453,17 @@ mod tests {
             assert!(refusal.contains("provider/model"), "{refusal}");
             assert!(refusal.contains("was not saved"), "{refusal}");
         }
+    }
+
+    #[test]
+    fn an_automatic_review_needs_a_reviewer_and_a_manual_one_does_not() {
+        use crate::domain::task::{check_automatic_has_reviewer, ReviewMode, AUTOMATIC_REVIEW_NEEDS_REVIEWER};
+        assert_eq!(
+            check_automatic_has_reviewer(ReviewMode::Automatic, None),
+            Err(AUTOMATIC_REVIEW_NEEDS_REVIEWER.to_string())
+        );
+        assert!(check_automatic_has_reviewer(ReviewMode::Automatic, Some("sonnet")).is_ok());
+        assert!(check_automatic_has_reviewer(ReviewMode::Manual, None).is_ok());
     }
 
     #[test]

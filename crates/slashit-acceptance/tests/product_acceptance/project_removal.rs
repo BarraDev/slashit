@@ -13,6 +13,7 @@
 //! are created by the harness; everything else goes through the application.
 
 use super::*;
+use slashit_acceptance::diagnostics::shown;
 use std::fs;
 
 const RAIL_ORGANIZE: &str = "[data-testid=\"rail-organize-projects\"]";
@@ -160,7 +161,7 @@ async fn organizer_row(driver: &WebDriver, name: &str) -> Result<WebElement> {
     let index = names
         .iter()
         .position(|n| n == name)
-        .with_context(|| format!("the organizer does not list {name:?}; it lists {names:?}"))?;
+        .with_context(|| format!("the organizer does not list {name:?}; it lists {}", shown(format!("{names:?}"))))?;
     let rows = driver.find_all(By::Css(ORGANIZER_ROW)).await?;
     rows.into_iter()
         .nth(index)
@@ -262,7 +263,11 @@ async fn organize(
     organizer_row(driver, "Alpha").await?.find(By::Css(ORGANIZER_CONFIRM)).await?.click().await?;
     let refusal = ui::visible(driver, ORGANIZER_ERROR).await?.text().await?;
     if !refusal.contains("in Queue") || !refusal.contains("Nothing was changed") {
-        bail!("the refusal did not say why removal is blocked: {refusal:?}");
+        bail!(
+            "the refusal must say the Project is in Queue and that nothing was changed; it shows {}. \
+             The failure screenshot in the artifacts directory shows the Organizer",
+            shown(format!("{refusal:?}"))
+        );
     }
     driver.screenshot(&artifacts.join("organizer-refusal.png")).await.context("could not capture the refusal")?;
     if !organizer_has_name(driver, "Alpha").await? || !rail_has(driver, &alpha_id).await? {
@@ -295,7 +300,7 @@ async fn organize(
         .map(|items| items.iter().filter_map(|p| p["name"].as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     if names.contains(&"Alpha".to_string()) {
-        bail!("a removed Project is still listed as active: {names:?}");
+        bail!("a removed Project is still listed as active; list_projects returns {}", shown(format!("{names:?}")));
     }
     let refused = ui::invoke_expecting_refusal(
         driver,
@@ -307,7 +312,10 @@ async fn organize(
     )
     .await?;
     if !refused.contains("removed") {
-        bail!("creating a Task in a removed Project was refused without saying why: {refused}");
+        bail!(
+            "creating a Task in a removed Project must be refused and say the Project was removed; the backend replied {}",
+            shown(&refused)
+        );
     }
     let conversation = ui::invoke_expecting_refusal(
         driver,
@@ -316,7 +324,7 @@ async fn organize(
     )
     .await?;
     if !conversation.contains("removed") {
-        bail!("a removed Project's Conversation was not refused: {conversation}");
+        bail!("a removed Project's Conversation must be refused; the backend replied {}", shown(&conversation));
     }
     let renamed = ui::invoke_expecting_refusal(
         driver,
@@ -325,7 +333,7 @@ async fn organize(
     )
     .await?;
     if !renamed.contains("removed") {
-        bail!("renaming a removed Project was not refused: {renamed}");
+        bail!("renaming a removed Project must be refused; the backend replied {}", shown(&renamed));
     }
 
     // Beta is untouched apart from its name: its Backlog Task is still there.
@@ -452,7 +460,7 @@ async fn organizer_focus(driver: &WebDriver, folder: &Path) -> Result<()> {
         driver.active_element().await?.send_keys(WEBDRIVER_TAB).await.context("could not press Tab")?;
         let location = focus_location(driver).await?;
         if location != "inside" {
-            bail!("Tab press {step} moved keyboard focus out of the open Organizer to {location}");
+            bail!("Tab press {step} moved keyboard focus out of the open Organizer to {}", shown(&location));
         }
     }
 
@@ -461,7 +469,7 @@ async fn organizer_focus(driver: &WebDriver, folder: &Path) -> Result<()> {
     ui::visible(driver, ORGANIZER_CANCEL).await?.click().await.context("could not press Cancel")?;
     let location = focus_location(driver).await?;
     if location != "inside" {
-        bail!("cancelling a removal left keyboard focus at {location}, outside the Organizer");
+        bail!("cancelling a removal left keyboard focus at {}, outside the Organizer", shown(&location));
     }
 
     driver.active_element().await?.send_keys(WEBDRIVER_ESCAPE).await.context("could not press Escape")?;

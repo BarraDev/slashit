@@ -954,6 +954,41 @@ fn current_run_reviewer(task: &Task) -> Option<String> {
     }
 }
 
+/// The status checks one polling loop owns. Dropping it, on any exit of the
+/// loop, stops the checks and ends the watcher that stops them early, so no
+/// check outlives the loop that started it.
+struct PollingChecks {
+    statuses: Arc<crate::pr_status::PrStatuses>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PollingChecks {
+    /// Start the watcher that stops the checks when `shutdown` fires, so a
+    /// pass waiting on GitHub does not hold shutdown up.
+    fn start(
+        statuses: Arc<crate::pr_status::PrStatuses>,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Self {
+        let watcher = shutdown.map(|mut rx| {
+            let statuses = Arc::clone(&statuses);
+            tokio::spawn(async move {
+                let _ = rx.wait_for(|stop| *stop).await;
+                statuses.stop_polls();
+            })
+        });
+        Self { statuses, watcher }
+    }
+}
+
+impl Drop for PollingChecks {
+    fn drop(&mut self) {
+        self.statuses.stop_polls();
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+    }
+}
+
 /// Whether `task` sits where a delivered pull request lives, so that the
 /// poll may finish it when the pull request merges and record a failure when
 /// it closes.
@@ -984,25 +1019,43 @@ fn links_pull_request(task: &Task, key: &crate::pr_status::PrKey) -> bool {
 fn linked_pull_requests(tasks: &HashMap<Uuid, Task>) -> Vec<crate::pr_status::PrKey> {
     tasks
         .values()
-        .flat_map(|t| t.external_refs.iter())
-        .filter_map(|r| match r {
-            ExternalRef::GithubPr { number, repo, .. } => {
-                Some(crate::pr_status::PrKey::new(repo.clone(), *number))
-            }
-            _ => None,
+        .flat_map(|t| {
+            let referenced = t.external_refs.iter().filter_map(|r| match r {
+                ExternalRef::GithubPr { number, repo, .. } => {
+                    Some(crate::pr_status::PrKey::new(repo.clone(), *number))
+                }
+                _ => None,
+            });
+            referenced.chain(pr_url_only_key(t))
         })
         .collect()
+}
+
+/// The pull request a Task linked by `pr_url` alone is asked about by: its
+/// address, when no GitHub reference names that same pull request. Such a
+/// Task has no reference to read a state from, so only the address can be
+/// asked. The same key the explicit refresh uses (`published_key`).
+pub(crate) fn pr_url_only_key(task: &Task) -> Option<crate::pr_status::PrKey> {
+    let key = crate::commands::human_review::published_key(task)?.ok()?;
+    let referenced = task.external_refs.iter().any(|r| {
+        matches!(r, ExternalRef::GithubPr { number, repo, .. } if *number == key.number && *repo == key.repo)
+    });
+    (!referenced).then_some(key)
 }
 
 /// The pull requests the background poll asks about, each with the tasks
 /// linked to it, in a stable order.
 ///
-/// Every GitHub pull request linked to a task is asked about, in whatever
-/// column the task is, unless:
+/// Every GitHub pull request linked to a task is asked about, by its reference
+/// or, for a task linked by `pr_url` alone, by its address ([`pr_url_only_key`]),
+/// in whatever column the task is, unless:
 ///
 /// - the task's interrupted cleanup is being reported on the task itself
 ///   (`cleanup_in_flight`): it cannot be finished automatically, so asking is
 ///   a `gh` call that can only end in the same refusal;
+/// - the task's Project is removed (`removed_projects`): removal is final, and
+///   nothing the poll learns could be written, so asking would only spend a
+///   `gh` call every interval on a Project nobody can see;
 /// - the task records the pull request as merged or closed, which is final;
 /// - the task is outside [`in_pr_lifecycle`] and this process already heard
 ///   GitHub say merged. Nothing durable follows from that there (see
@@ -1013,33 +1066,43 @@ fn linked_pull_requests(tasks: &HashMap<Uuid, Task>) -> Vec<crate::pr_status::Pr
 ///   is retried.
 fn polled_pull_requests(
     tasks: &HashMap<Uuid, Task>,
+    removed_projects: &std::collections::HashSet<Uuid>,
     statuses: &crate::pr_status::PrStatuses,
 ) -> Vec<(crate::pr_status::PrKey, Vec<Uuid>)> {
     let mut polled: std::collections::BTreeMap<(String, u32), Vec<Uuid>> = Default::default();
-    for task in tasks.values().filter(|t| !t.cleanup_in_flight) {
-        for r in &task.external_refs {
-            let ExternalRef::GithubPr {
+    for task in tasks
+        .values()
+        .filter(|t| !t.cleanup_in_flight && !removed_projects.contains(&t.project_id))
+    {
+        let referenced = task.external_refs.iter().filter_map(|r| match r {
+            ExternalRef::GithubPr {
                 number,
                 repo,
                 state,
                 ..
-            } = r
-            else {
-                continue;
-            };
-            if state.as_deref().is_some_and(|s| {
-                s.eq_ignore_ascii_case("MERGED") || s.eq_ignore_ascii_case("CLOSED")
-            }) {
-                continue;
+            } => {
+                let is_final = state.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("MERGED") || s.eq_ignore_ascii_case("CLOSED")
+                });
+                (!is_final).then(|| crate::pr_status::PrKey::new(repo.clone(), *number))
             }
-            let key = crate::pr_status::PrKey::new(repo.clone(), *number);
-            let heard_merged = || {
-                statuses
-                    .get(&key)
-                    .and_then(|e| e.status)
-                    .is_some_and(|s| s.state == crate::pr_status::PrState::Merged)
-            };
-            if !in_pr_lifecycle(task) && heard_merged() {
+            _ => None,
+        });
+        // A Task linked by `pr_url` alone is asked until its answer is final, as a
+        // reference is: a merged or closed answer is kept in the cache, and no
+        // further request is spent on it.
+        let pr_url_only = pr_url_only_key(task).filter(|key| {
+            !statuses
+                .get(key)
+                .and_then(|e| e.status)
+                .is_some_and(|s| matches!(s.state, crate::pr_status::PrState::Merged | crate::pr_status::PrState::Closed))
+        });
+        for key in referenced.chain(pr_url_only) {
+            let heard_merged = statuses
+                .get(&key)
+                .and_then(|e| e.status)
+                .is_some_and(|s| s.state == crate::pr_status::PrState::Merged);
+            if !in_pr_lifecycle(task) && heard_merged {
                 continue;
             }
             let ids = polled.entry((key.repo, key.number)).or_default();
@@ -2408,6 +2471,10 @@ impl TaskExecutor {
         let executor = Arc::clone(self);
         async move {
             let mut shutdown = shutdown;
+            // Owned by this loop, so the status checks end with it on every
+            // exit path. Shutdown must not wait for GitHub either: the watcher
+            // stops the checks a pass is waiting on, while the pass runs.
+            let _checks = PollingChecks::start(Arc::clone(&executor.pr_statuses), shutdown.clone());
             loop {
                 // A quiesced poller stays alive so that `resume_admission` leaves
                 // Queue promotion working. It starts nothing while closed.
@@ -3584,16 +3651,25 @@ impl TaskExecutor {
     /// [`crate::pr_status::POLL_INTERVAL`], or after a rate-limit backoff),
     /// keep each answer in the shared cache, and act on the durable part.
     ///
-    /// A few are asked at a time ([`crate::pr_status::PrStatuses::refresh_each`]),
+    /// A few are asked at a time ([`crate::pr_status::PrStatuses::poll_each`]),
     /// each bounded by [`crate::pr_status::FETCH_TIMEOUT`], so one hung `gh`
     /// holds up this pass by at most that long and never stops the others
     /// from being asked. A failed answer is already recorded in the cache
     /// beside the last good one; nothing durable follows from it.
     async fn poll_pull_requests(&self) {
         let now = chrono::Utc::now();
+        // Read before the Task map, not inside it, so the two locks never nest here.
+        let removed_projects: std::collections::HashSet<Uuid> = self
+            .projects
+            .read()
+            .await
+            .values()
+            .filter(|p| p.is_removed())
+            .map(|p| p.id)
+            .collect();
         let (keys, task_ids): (Vec<_>, Vec<_>) = {
             let tasks = self.tasks.read().await;
-            let due: (Vec<_>, Vec<_>) = polled_pull_requests(&tasks, &self.pr_statuses)
+            let due: (Vec<_>, Vec<_>) = polled_pull_requests(&tasks, &removed_projects, &self.pr_statuses)
                 .into_iter()
                 .filter(|(key, _)| self.pr_statuses.poll_due(key, now))
                 .unzip();
@@ -3606,11 +3682,16 @@ impl TaskExecutor {
             }
             due
         };
-        let answers = self.pr_statuses.refresh_each(keys).await;
+        let answers = self.pr_statuses.poll_each(keys).await;
 
         for ((key, answer), task_ids) in answers.into_iter().zip(task_ids) {
             let Ok(status) = answer else { continue };
             for task_id in task_ids {
+                // A stop that arrives mid-pass ends the pass before the next Task is
+                // written. A write already under way for one Task is not interrupted.
+                if self.pr_statuses.polls_stopped() {
+                    return;
+                }
                 if let Err(message) = self.apply_polled_pr_state(
                     task_id,
                     &key,
@@ -5230,15 +5311,25 @@ impl TaskExecutor {
                 }
                 // What is handed to the provider is built from this snapshot.
                 let model = t.configured_model().map(str::to_string);
-                *launch_input.lock().unwrap_or_else(|p| p.into_inner()) = Some((
-                    build_run_prompt(
-                        t,
-                        Some(acquired.info.path.as_str()),
-                        approved.as_ref().and_then(|binding| binding.request.as_deref()),
-                    ),
-                    model,
-                    t.provider,
-                ));
+                let mut prompt = build_run_prompt(
+                    t,
+                    Some(acquired.info.path.as_str()),
+                    approved.as_ref().and_then(|binding| binding.request.as_deref()),
+                );
+                // Only this attempt's own decision supplies instructions. Those
+                // of earlier runs stay in the history and are not sent again.
+                if let Some((decision, instructions)) =
+                    new_attempt.and_then(|d| Some((d, d.instructions.as_deref()?)))
+                {
+                    prompt = crate::queue::prompt::with_continuation_instructions(
+                        prompt,
+                        instructions,
+                        decision.for_run,
+                        &acquired.info.path,
+                    );
+                }
+                *launch_input.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((prompt, model, t.provider));
                 if let Some(decision) = new_attempt {
                     // Only the decision the person made may start this run, and
                     // only while the Task still records exactly that recovery.
@@ -5250,6 +5341,19 @@ impl TaskExecutor {
                         return;
                     }
                     QueueManager::apply_promotion(t);
+                    // Bound to the run this same write starts.
+                    if let Some(instructions) = &decision.instructions {
+                        let run = t.next_run();
+                        t.continuation_instructions.push(
+                            crate::domain::task::ContinuationInstructions {
+                                run,
+                                follows_run: decision.for_run,
+                                decision_id: decision.decision_id,
+                                instructions: instructions.clone(),
+                                authorized_at: decision.authorized_at,
+                            },
+                        );
+                    }
                     // Consumed by this same record: the start cannot be recorded
                     // without the authorization ending, and the authorization
                     // cannot end without the run starting.
@@ -7257,6 +7361,7 @@ impl TaskExecutor {
         let stopped = {
             let mut stopped = task.clone();
             stopped.status = TaskStatus::Backlog;
+            stopped.retire_agent_requests_outside_review();
             stopped.reset_execution_state();
             if let Some(tools) = tools {
                 tools.apply_to(&mut stopped);
@@ -11413,7 +11518,7 @@ mod tests {
         expected.push((PrKey::new("o/r", 200), vec![unrecorded.id]));
         tasks.insert(unrecorded.id, unrecorded);
 
-        let mut polled = polled_pull_requests(&tasks, &statuses);
+        let mut polled = polled_pull_requests(&tasks, &Default::default(), &statuses);
         polled.sort_by_key(|(key, _)| key.number);
         assert_eq!(
             polled, expected,
@@ -11442,7 +11547,7 @@ mod tests {
             .push(pr_ref("o/x", 5, Some("OPEN")));
         statuses.remember(&PrKey::new("o/x", 5), polled_status(PrState::Merged));
         excluded.insert(heard_merged.id, heard_merged);
-        assert_eq!(polled_pull_requests(&excluded, &statuses), vec![]);
+        assert_eq!(polled_pull_requests(&excluded, &Default::default(), &statuses), vec![]);
 
         // Heard closed but not recorded, because recording it failed: asked
         // again, so the write is retried.
@@ -11455,7 +11560,7 @@ mod tests {
         let retried = vec![(PrKey::new("o/x", 7), vec![unrecorded_closure.id])];
         let mut with_closure = excluded.clone();
         with_closure.insert(unrecorded_closure.id, unrecorded_closure);
-        assert_eq!(polled_pull_requests(&with_closure, &statuses), retried);
+        assert_eq!(polled_pull_requests(&with_closure, &Default::default(), &statuses), retried);
 
         // Heard merged, but in a column the merge finishes: still asked, so
         // the lifecycle gets its answer.
@@ -11465,7 +11570,7 @@ mod tests {
         let delivered_id = delivered.id;
         excluded.insert(delivered_id, delivered);
         assert_eq!(
-            polled_pull_requests(&excluded, &statuses),
+            polled_pull_requests(&excluded, &Default::default(), &statuses),
             vec![(PrKey::new("o/x", 5), vec![delivered_id])]
         );
     }
@@ -11485,7 +11590,7 @@ mod tests {
         }
         ids.sort();
         assert_eq!(
-            polled_pull_requests(&tasks, &statuses),
+            polled_pull_requests(&tasks, &Default::default(), &statuses),
             vec![(crate::pr_status::PrKey::new("o/r", 9), ids)]
         );
     }
@@ -11738,7 +11843,7 @@ mod tests {
         assert_eq!(merges, 1, "one merge happened");
 
         let tasks = executor.tasks.read().await.clone();
-        let polled = polled_pull_requests(&tasks, &crate::pr_status::PrStatuses::github());
+        let polled = polled_pull_requests(&tasks, &Default::default(), &crate::pr_status::PrStatuses::github());
         assert_eq!(
             polled,
             vec![(crate::pr_status::PrKey::new("other/repo", 7), vec![id])],
@@ -11824,7 +11929,7 @@ mod tests {
         }
         let tasks = executor.tasks.read().await.clone();
         assert_eq!(
-            polled_pull_requests(&tasks, &crate::pr_status::PrStatuses::github()),
+            polled_pull_requests(&tasks, &Default::default(), &crate::pr_status::PrStatuses::github()),
             vec![(crate::pr_status::PrKey::new("other/repo", 7), vec![id])],
         );
     }
@@ -11886,7 +11991,7 @@ mod tests {
         let key = crate::pr_status::PrKey::new("owner/repo", 7);
         // The selection the poll made before it started waiting on GitHub.
         let selected =
-            polled_pull_requests(&executor.tasks.read().await.clone(), &executor.pr_statuses);
+            polled_pull_requests(&executor.tasks.read().await.clone(), &Default::default(), &executor.pr_statuses);
         assert_eq!(selected, vec![(key.clone(), vec![id])]);
 
         remove_ref(&executor, id, 0)
@@ -12289,7 +12394,7 @@ mod tests {
 
         let tasks = executor.tasks.read().await;
         assert!(
-            polled_pull_requests(&tasks, &executor.pr_statuses).is_empty(),
+            polled_pull_requests(&tasks, &Default::default(), &executor.pr_statuses).is_empty(),
             "latched: the poll is not asked about this pull request again"
         );
     }
@@ -12402,6 +12507,211 @@ mod tests {
             assert!(executor.pr_statuses.get(&crate::pr_status::PrKey::new("o/r", number))
                 .unwrap().status.is_some());
         }
+    }
+
+    #[test]
+    fn a_removed_projects_pull_requests_are_not_polled() {
+        use crate::pr_status::{PrKey, PrStatuses};
+        let statuses = PrStatuses::with_program("unused", Duration::from_secs(1));
+        let (removed, live) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut tasks = HashMap::new();
+        let mut gone = crate::test_helpers::create_test_task_full("t", removed, TaskStatus::PrCreated, 0);
+        gone.external_refs.push(pr_ref("o/r", 1, Some("OPEN")));
+        tasks.insert(gone.id, gone);
+        let mut kept = crate::test_helpers::create_test_task_full("t", live, TaskStatus::PrCreated, 1);
+        kept.external_refs.push(pr_ref("o/r", 2, Some("OPEN")));
+        let kept_id = kept.id;
+        tasks.insert(kept.id, kept);
+        let removed_projects = std::collections::HashSet::from([removed]);
+        assert_eq!(
+            polled_pull_requests(&tasks, &removed_projects, &statuses),
+            vec![(PrKey::new("o/r", 2), vec![kept_id])],
+            "a removed Project's pull request is not asked about; a live one still is"
+        );
+    }
+
+    /// The poll selects a Task, its Project is removed while the lookup is
+    /// out, and the MERGED answer arrives afterwards. Nothing is completed.
+    #[tokio::test]
+    async fn a_merge_answered_after_its_project_is_removed_completes_nothing() {
+        use crate::pr_status::{PrKey, PrState};
+        let recording = Arc::new(crate::events::RecordingEventSink::new());
+        let (executor, _temps) = test_executor_with_events(recording.clone());
+        let (id, project_id) = seed_with_pr(
+            &executor,
+            TaskStatus::PrCreated,
+            pr_ref("o/r", 7, Some("OPEN")),
+        )
+        .await;
+        let mut gone = test_project(project_id, crate::domain::ProjectScope::Standalone);
+        gone.removed_at = Some(chrono::Utc::now());
+        executor.projects.write().await.insert(project_id, gone);
+
+        executor
+            .apply_polled_pr_state(id, &PrKey::new("o/r", 7), PrState::Merged, Some("abc123"))
+            .await
+            .expect("a refused answer is not an error");
+        let task = executor.tasks.read().await[&id].clone();
+        assert!(matches!(task.status, TaskStatus::PrCreated), "a removed Project's Task is not finished");
+        assert!(
+            matches!(&task.external_refs[0], ExternalRef::GithubPr { state, .. } if state.as_deref() == Some("OPEN")),
+            "the pull request reference is not written from a removed Project"
+        );
+    }
+
+    /// A Task linked by `pr_url` alone has no reference, so the poll asked
+    /// about it never. It is asked by its address now, and still held back
+    /// when its Project is removed or its reference is recorded final.
+    #[test]
+    fn a_task_linked_only_by_its_pr_url_is_polled() {
+        use crate::pr_status::{PrKey, PrStatuses};
+        let statuses = PrStatuses::with_program("unused", Duration::from_secs(1));
+        let project = Uuid::new_v4();
+        let mut legacy = crate::test_helpers::create_test_task_full("t", project, TaskStatus::PrCreated, 0);
+        legacy.pr_url = Some("https://github.com/o/r/pull/9".to_string());
+        let legacy_id = legacy.id;
+        let mut tasks = HashMap::from([(legacy_id, legacy.clone())]);
+        assert_eq!(
+            polled_pull_requests(&tasks, &Default::default(), &statuses),
+            vec![(PrKey::new("o/r", 9), vec![legacy_id])],
+            "a pr_url-only Task is asked about by its address"
+        );
+        assert_eq!(linked_pull_requests(&tasks), vec![PrKey::new("o/r", 9)], "its backoff streak is kept");
+        let removed = std::collections::HashSet::from([project]);
+        assert!(polled_pull_requests(&tasks, &removed, &statuses).is_empty(), "a removed Project is not asked");
+
+        // An address whose answer is already final is not asked again, as a reference's is.
+        for final_state in [crate::pr_status::PrState::Merged, crate::pr_status::PrState::Closed] {
+            let answered = PrStatuses::with_program("unused", Duration::from_secs(1));
+            answered.remember(&PrKey::new("o/r", 9), polled_status(final_state));
+            assert!(
+                polled_pull_requests(&tasks, &Default::default(), &answered).is_empty(),
+                "a pr_url-only Task whose address is {final_state:?} in the cache is not asked again"
+            );
+        }
+
+        // The same address as a reference recorded MERGED: that reference is
+        // final, so the address is not asked about a second time either.
+        legacy.external_refs.push(pr_ref("o/r", 9, Some("MERGED")));
+        tasks.insert(legacy_id, legacy);
+        assert!(
+            polled_pull_requests(&tasks, &Default::default(), &statuses).is_empty(),
+            "a pull request recorded merged by a reference is not asked again through pr_url"
+        );
+    }
+
+    /// The background pass, as the executor runs it, asks only about the
+    /// pull request of the Project still live: the one of a Project removed
+    /// before the pass is never sent to `gh`, so nothing polls it after removal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removed_projects_pull_request_is_never_asked_by_the_background_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let asks = dir.path().join("asks");
+        let gh = fake_gh(
+            dir.path(),
+            &format!("*) echo \"$3\" >> \"{}\"; {} ;;", asks.display(), OPEN_FAILING),
+        );
+        let statuses = Arc::new(crate::pr_status::PrStatuses::with_program(gh, Duration::from_secs(5)));
+        let (executor, _temps) = test_executor_with_prs(statuses.clone());
+        let (_, removed) = seed_with_pr(&executor, TaskStatus::PrCreated, pr_ref("o/r", 1, Some("OPEN"))).await;
+        let (_, _live) = seed_with_pr(&executor, TaskStatus::PrCreated, pr_ref("o/r", 2, Some("OPEN"))).await;
+        let mut gone = test_project(removed, crate::domain::ProjectScope::Standalone);
+        gone.removed_at = Some(chrono::Utc::now());
+        executor.projects.write().await.insert(removed, gone);
+
+        executor.poll_pull_requests().await;
+
+        let asked = std::fs::read_to_string(&asks).unwrap_or_default();
+        assert_eq!(asked.lines().collect::<Vec<_>>(), vec!["2"], "only the live Project's pull request is asked");
+        assert!(statuses.get(&crate::pr_status::PrKey::new("o/r", 1)).is_none());
+    }
+
+    /// Reads the pid that a stand-in `gh` wrote, waiting a bounded time for it.
+    #[cfg(target_os = "linux")]
+    async fn pid_written_by(path: &std::path::Path) -> i32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok()) {
+                return pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "the gh never started");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Whether `pid` is running, not counting a zombie or a process being reaped.
+    #[cfg(target_os = "linux")]
+    fn pid_running(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with(['Z', 'X', 'x']),
+            Err(_) => false,
+        }
+    }
+
+    /// The production loop, not a fixture: the executor's own `polling_loop` is
+    /// blocked inside a `gh` that never answers when shutdown is signalled. The
+    /// loop must end without waiting for GitHub, the `gh` it started must be
+    /// gone, and no later check may start.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shutdown_ends_a_polling_loop_blocked_in_gh_and_the_gh_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let gh = fake_gh(
+            dir.path(),
+            &format!("*) echo $$ > \"{}\"; exec sleep 600 ;;", pid_file.display()),
+        );
+        let statuses = Arc::new(crate::pr_status::PrStatuses::with_program(gh, Duration::from_secs(600)));
+        let (executor, _temps) = test_executor_with_prs(statuses.clone());
+        seed_with_pr(&executor, TaskStatus::PrCreated, pr_ref("o/r", 1, Some("OPEN"))).await;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(executor.polling_loop(Some(rx)));
+
+        let pid = pid_written_by(&pid_file).await;
+        assert!(pid_running(pid), "the check is in flight before shutdown");
+        tx.send(true).expect("the polling loop holds the receiver");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the loop ends without waiting for GitHub")
+            .expect("the loop must not panic");
+        assert!(!pid_running(pid), "the gh the loop started is still running");
+        let answer = statuses
+            .poll_each(vec![crate::pr_status::PrKey::new("o/r", 1)])
+            .await
+            .remove(0)
+            .1;
+        assert!(answer.is_err(), "a stopped loop starts no new poll check");
+    }
+
+    /// The loop also ends when the executor's shutdown fence closes without any
+    /// signal on its channel. Its poll checks must stop with it, so a poll pass
+    /// made afterwards starts no `gh`. Admitted refreshes are not stopped here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_polling_loop_ended_by_the_shutdown_fence_stops_its_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let gh = fake_gh(dir.path(), &format!("*) touch \"{}\" ;; ", started.display()));
+        let statuses = Arc::new(crate::pr_status::PrStatuses::with_program(gh, Duration::from_secs(5)));
+        let (executor, _temps) = test_executor_with_prs(statuses.clone());
+        seed_with_pr(&executor, TaskStatus::PrCreated, pr_ref("o/r", 1, Some("OPEN"))).await;
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(executor.polling_loop(Some(rx)));
+
+        executor.close_admission().await;
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the loop ends once the fence is closed")
+            .expect("the loop must not panic");
+        let _ = std::fs::remove_file(&started);
+        let key = crate::pr_status::PrKey::new("o/r", 1);
+        let answer = statuses.poll_each(vec![key]).await.remove(0).1;
+        assert!(answer.is_err(), "a poll pass after the loop ended is refused");
+        assert!(!started.exists(), "a poll pass after the loop ended started gh");
     }
 
     /// How many times the fake `gh` has been asked, counted from its log at `asks`.
@@ -12663,7 +12973,7 @@ mod tests {
         );
         let tasks = executor.tasks.read().await;
         assert!(
-            polled_pull_requests(&tasks, &statuses).is_empty(),
+            polled_pull_requests(&tasks, &Default::default(), &statuses).is_empty(),
             "heard final: not asked again"
         );
     }
@@ -12729,7 +13039,7 @@ mod tests {
             .collect();
         let fresh = crate::pr_status::PrStatuses::with_program("unused", Duration::from_secs(1));
         assert!(
-            polled_pull_requests(&restarted, &fresh).is_empty(),
+            polled_pull_requests(&restarted, &Default::default(), &fresh).is_empty(),
             "a closed pull request is not an open one to ask about again"
         );
         assert_eq!(RecordedPr::of(&restarted[&id]), RecordedPr::ClosedUnmerged);
@@ -23835,6 +24145,7 @@ VERDICT: APPROVED"
                 expected_head: head,
                 dirty_fingerprint: String::new(),
                 dirty_paths: Vec::new(),
+                instructions: None,
                 authorized_at: chrono::Utc::now(),
             };
             let membership = TaskExecutor::read_membership(&w.executor.tasks, &w.executor.projects, &w.executor.workspace_registry, w.task_id).await;
@@ -25224,6 +25535,7 @@ VERDICT: APPROVED"
                     expected_head: fingerprint.head.clone(),
                     dirty_fingerprint: fingerprint.digest.clone(),
                     dirty_paths: fingerprint.dirty_paths.clone(),
+                    instructions: None,
                     authorized_at: chrono::Utc::now(),
                 };
                 let id = w.task_id;
