@@ -907,6 +907,9 @@ fn migrate_task(task: &mut Task) -> bool {
         changed = true;
     }
 
+    // Startup recovery above can take a Task out of Human Review.
+    changed |= task.retire_agent_requests_outside_review();
+
     changed
 }
 
@@ -1850,6 +1853,7 @@ mod tests {
             expected_head: "a".repeat(40),
             dirty_fingerprint: "sha256:0".into(),
             dirty_paths: Vec::new(),
+            instructions: None,
             authorized_at: chrono::Utc::now(),
         });
 
