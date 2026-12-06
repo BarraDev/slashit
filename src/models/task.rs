@@ -1071,7 +1071,7 @@ impl Default for QueueConfig {
             parallel_task_limit: 3,
             auto_promote: true,
             fifo_ordering: true,
-            use_coderabbit: true,
+            use_coderabbit: false,
         }
     }
 }

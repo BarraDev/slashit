@@ -27,7 +27,7 @@ mod republish;
 pub use republish::{RepublishOutcome, RepublishStatus};
 
 mod inspection;
-pub(crate) use inspection::pr_comment_review;
+pub(crate) use inspection::{check_head, pr_comment_review};
 
 mod publication;
 pub use publication::*;
@@ -2084,20 +2084,19 @@ pub async fn address_pr_review(
 /// The head commit GitHub reports for `pr_url` now.
 async fn current_pr_head_oid(pr_url: &str) -> Result<String, String> {
     let (repo, number) = parse_pr_url(pr_url)?;
-    let json = run_cmd_no_cwd(
-        "gh",
-        &[
-            "pr",
-            "view",
-            &number,
-            "--repo",
-            &repo,
-            "--json",
-            "headRefOid",
-        ],
+    // An admitted read: shutdown does not stop it, so its stop never fires.
+    // A timeout or a caller that stops waiting ends gh's whole process group.
+    let (_never_stopped, stop) = tokio::sync::watch::channel(false);
+    let args = ["pr", "view", number.as_str(), "--repo", repo.as_str(), "--json", "headRefOid"];
+    let stdout = crate::pr_status::run_bounded(
+        &std::ffi::OsString::from("gh"),
+        &args,
+        crate::pr_status::FETCH_TIMEOUT,
+        stop,
     )
-    .await?;
-    pr_head_oid_from_json(&json)
+    .await
+    .map_err(|e| e.to_string())?;
+    pr_head_oid_from_json(&String::from_utf8_lossy(&stdout))
 }
 
 /// Refuses a plan that was not analyzed at `current_head`. A plan saved
