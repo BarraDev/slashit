@@ -352,6 +352,18 @@ pub fn merged_delivery(
     merged_head: Option<&str>,
     merge_commit: Option<&str>,
 ) -> MergedDelivery {
+    merged_delivery_for_pr(task, task.authoritative_pr_url(), merged_head, merge_commit)
+}
+
+/// Decide a merged observation for the exact PR URL that was polled. A Task
+/// can link more than one PR, so a stable Held result must not be keyed to a
+/// different, merely authoritative, link.
+pub fn merged_delivery_for_pr(
+    task: &Task,
+    observed_pr_url: Option<&str>,
+    merged_head: Option<&str>,
+    merge_commit: Option<&str>,
+) -> MergedDelivery {
     let (Some(head), Some(commit)) = (
         merged_head.filter(|h| is_full_object_id(h)),
         merge_commit.filter(|c| is_full_object_id(c)),
@@ -368,9 +380,7 @@ pub fn merged_delivery(
              merge commit {commit}: {why}."
         ),
     };
-    if let (Some(pr_url), Some(previous)) =
-        (task.authoritative_pr_url(), task.merged_delivery_hold.as_ref())
-    {
+    if let (Some(pr_url), Some(previous)) = (observed_pr_url, task.merged_delivery_hold.as_ref()) {
         if previous.pr_url == pr_url && previous.head_oid == head && previous.merge_commit == commit {
             return MergedDelivery::Held {
                 message: previous.message.clone(),
@@ -416,6 +426,7 @@ mod tests {
     const OLD: &str = "1111111111111111111111111111111111111111";
     const NEW: &str = "2222222222222222222222222222222222222222";
     const PR: &str = "https://github.com/BarraDev/slashit/pull/9";
+    const OTHER_PR: &str = "https://github.com/BarraDev/slashit/pull/10";
     const BRANCH: &str = "task-branch";
 
     fn ready() -> StartObservation {
@@ -679,6 +690,38 @@ mod tests {
             merged_delivery(&task, Some(APPROVED), Some("4444444444444444444444444444444444444444")),
             MergedDelivery::Delivered,
             "a different merge result is evaluated on its own evidence"
+        );
+    }
+
+    #[test]
+    fn a_stable_held_merge_is_bound_to_the_observed_pr() {
+        let mut task = task_approved_at(Some(APPROVED));
+        task.pr_url = Some(PR.to_string());
+        task.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
+            url: OTHER_PR.to_string(),
+            number: 10,
+            repo: "BarraDev/slashit".to_string(),
+            state: Some("MERGED".to_string()),
+            merge_commit: Some(SQUASH.to_string()),
+        });
+        task.merged_delivery_hold = Some(MergedDeliveryHold {
+            pr_url: OTHER_PR.to_string(),
+            head_oid: APPROVED.to_string(),
+            merge_commit: SQUASH.to_string(),
+            message: "the observed PR was held".to_string(),
+        });
+        task.human_review.record_arrival();
+        task.human_review.approve(Some(APPROVED.to_string()), Utc::now());
+        task.pr_publication = Some(published(APPROVED));
+
+        assert_eq!(
+            merged_delivery_for_pr(&task, Some(OTHER_PR), Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { message: "the observed PR was held".to_string() }
+        );
+        assert_eq!(
+            merged_delivery_for_pr(&task, Some(PR), Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Delivered,
+            "a different linked PR is evaluated on its own identity"
         );
     }
 
