@@ -377,14 +377,14 @@ pub struct DiffViewMemory {
     pub collapsed: HashMap<String, bool>,
 }
 
-/// The file being read: the last one whose section starts at or above the
-/// top of the scrolled pane. `tops` are the sections' offsets in the pane, in
-/// order.
 /// How far short of a section's top a scroll position may be and still count
 /// as having reached it. Shared by selection and restoring, so a restored
 /// position never selects a file it was not saved in.
 const SELECT_TOLERANCE: f64 = 1.0;
 
+/// The file being read: the last one whose section starts at or above the
+/// top of the scrolled pane. `tops` are the sections' offsets in the pane, in
+/// order.
 fn current_file(tops: &[f64], scroll_top: f64) -> Option<usize> {
     if tops.is_empty() {
         return None;

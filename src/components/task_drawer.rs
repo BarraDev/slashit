@@ -1046,7 +1046,6 @@ struct ChangesView {
     review: Option<ReviewChanges>,
 }
 
-/// The commit a person has been shown, given the one seen before, whether the
 /// The drawer's width. Wide while the Changes tab is open, so the diff and its
 /// file list are not squeezed into the narrow column. The change is instant:
 /// an animated width moves the approval controls while they are being pressed.
@@ -1058,6 +1057,7 @@ fn drawer_width_class(changes_open: bool) -> &'static str {
     }
 }
 
+/// The commit a person has been shown, given the one seen before, whether the
 /// Changes tab is open, and the commit of the diff that is loaded. A diff that
 /// is still loading, failed, or arrived behind another tab shows nothing.
 fn seen_tip(previous: Option<String>, on_screen: bool, loaded: Option<&str>) -> Option<String> {
