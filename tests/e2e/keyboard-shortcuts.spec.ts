@@ -68,7 +68,7 @@ test.describe('Keyboard Shortcuts', () => {
 
   test('n key should create new task (if implemented)', async ({ page }) => {
     // First navigate to Kanban
-    const kanbanNav = page.locator('button:has-text("Kanban")');
+    const kanbanNav = page.locator('button:has-text("Tasks")');
     if (await kanbanNav.count() > 0) {
       await kanbanNav.first().click();
       await page.waitForTimeout(500);
@@ -108,7 +108,7 @@ test.describe('Keyboard Navigation', () => {
 
   test('Arrow keys should navigate in lists (if implemented)', async ({ page }) => {
     // Navigate to a list context first
-    const kanbanNav = page.locator('button:has-text("Kanban")');
+    const kanbanNav = page.locator('button:has-text("Tasks")');
     if (await kanbanNav.count() > 0) {
       await kanbanNav.first().click();
       await page.waitForTimeout(500);

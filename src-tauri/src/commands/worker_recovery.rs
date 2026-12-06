@@ -775,6 +775,13 @@ pub(crate) async fn accept_result(
                     ),
                 });
             }
+            // A confirmed, re-proved acceptance is a person's move to AI Review,
+            // so it supersedes a refused Stop. Not reached for a replay or for
+            // an unconfirmed write.
+            crate::lifecycle::supersede_pending_stop(
+                crate::commands::task::executor_of(state),
+                task_id,
+            );
             let mut tasks = state.task.tasks.write().await;
             let task = tasks.get_mut(&task_id).ok_or("Task not found")?;
             task.worker_handoff_confirmed = true;
@@ -1007,6 +1014,7 @@ mod tests {
                 scope: ProjectScope::default(),
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: AgentType::ClaudeCode,
                 agent_config: AgentConfig {
                     agent_type: AgentType::ClaudeCode,
@@ -1019,6 +1027,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
 
@@ -1696,6 +1705,80 @@ mod tests {
             .await
             .unwrap();
         assert!(evidence.active_execution);
+    }
+
+    /// A new, durably accepted result is a person's lifecycle action, so it
+    /// clears a Stop that was refused earlier.
+    #[tokio::test]
+    async fn a_new_acceptance_supersedes_a_refused_stop() {
+        let fx = fixture().await;
+        let executor = fx.state.executor.get().unwrap().clone();
+        executor.mark_stop_pending_for_test(fx.task_id);
+
+        let outcome = accept_result(&fx.state, fx.request(Uuid::new_v4()))
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(outcome, AcceptWorkerResultOutcome::Accepted { .. }),
+            "{outcome:?}"
+        );
+        assert!(!executor.stop_pending_for_test(fx.task_id));
+    }
+
+    /// A replay of an applied acceptance must not clear a Stop recorded after it.
+    #[tokio::test]
+    async fn a_replayed_acceptance_does_not_clear_a_newer_stop() {
+        let fx = fixture().await;
+        let executor = fx.state.executor.get().unwrap().clone();
+        let id = Uuid::new_v4();
+        accept_result(&fx.state, fx.request(id)).await.unwrap();
+        executor.mark_stop_pending_for_test(fx.task_id);
+
+        let outcome = accept_result(&fx.state, fx.request(id)).await.unwrap();
+
+        assert!(
+            matches!(outcome, AcceptWorkerResultOutcome::AlreadyApplied { .. }),
+            "{outcome:?}"
+        );
+        assert!(executor.stop_pending_for_test(fx.task_id));
+    }
+
+    /// A decision that could not be written is not an accepted lifecycle action,
+    /// so the Stop stays.
+    #[tokio::test]
+    async fn a_failed_acceptance_write_keeps_the_stop() {
+        let fx = fixture().await;
+        let executor = fx.state.executor.get().unwrap().clone();
+        executor.mark_stop_pending_for_test(fx.task_id);
+        let _fault = fault::fail_at(Stage::WriteTemp, std::io::ErrorKind::Other);
+
+        let outcome = accept_result(&fx.state, fx.request(Uuid::new_v4())).await;
+
+        assert!(
+            !matches!(outcome, Ok(AcceptWorkerResultOutcome::Accepted { .. })),
+            "{outcome:?}"
+        );
+        assert!(executor.stop_pending_for_test(fx.task_id));
+    }
+
+    /// The acceptance reached the file but its directory sync failed. It is
+    /// reported as unconfirmed and is not a person's accepted move, so the
+    /// refused Stop stays.
+    #[tokio::test]
+    async fn a_published_but_not_durable_acceptance_keeps_a_refused_stop() {
+        let fx = fixture().await;
+        let executor = fx.state.executor.get().unwrap().clone();
+        executor.mark_stop_pending_for_test(fx.task_id);
+        let _fault = fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
+
+        let outcome = accept_result(&fx.state, fx.request(Uuid::new_v4())).await;
+
+        assert!(
+            matches!(outcome, Ok(AcceptWorkerResultOutcome::DurabilityUnconfirmed { .. })),
+            "{outcome:?}"
+        );
+        assert!(executor.stop_pending_for_test(fx.task_id));
     }
 
     #[tokio::test]

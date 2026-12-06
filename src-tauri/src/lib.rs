@@ -12,6 +12,7 @@ pub mod review_fix_residue;
 pub mod review_fix_apply;
 mod pty;
 mod host_process;
+mod process_tree;
 mod worktree;
 mod main_window;
 mod storage_accounting;
@@ -459,6 +460,7 @@ pub fn run() {
             get_project_readiness,
             set_project_base,
             set_project_base_source,
+            set_project_base_sync,
             detect_remote_default_branch,
             preview_vcs_initialization,
             initialize_project_vcs,
@@ -476,6 +478,7 @@ pub fn run() {
             delete_project,
             remove_project,
             update_project,
+            set_project_pr_review_defaults,
             get_project_path,
             attach_project_to_workspace,
             detach_project_from_workspace,
@@ -579,8 +582,10 @@ pub fn run() {
             address_pr_review,
             review_fix::resolve_review_fix,
             sync_pr_review_replies,
+            get_pr_reply_stages,
             discuss_pr_review_questions,
             save_pr_review_instructions,
+            attest_pr_review_fix_tests,
             refresh_task_pr_state,
             create_roadmap_feature,
             update_roadmap_feature,

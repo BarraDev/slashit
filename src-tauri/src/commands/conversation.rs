@@ -1037,6 +1037,7 @@ pub async fn act_on_project_conversation(
             projects: &state.project.projects,
             locks: &state.task_lifecycle_locks,
             gate: &state.task.project_gate,
+            running: crate::commands::task::executor_of(&state),
         };
         conversation_actions::decide(&scope, &mut conversation, action_id, decision).await?;
         return Ok(snapshot(&state, conversation, None).await);
@@ -1814,6 +1815,7 @@ mod tests {
                     scope: Default::default(),
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
+                    base_sync: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,
@@ -1826,6 +1828,7 @@ mod tests {
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
+                    pr_review_defaults: Default::default(),
                 },
             );
             let mut task = board_task(project_id, TaskStatus::Error);
@@ -1985,6 +1988,7 @@ mod tests {
                     scope: Default::default(),
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
+                    base_sync: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,
@@ -1997,6 +2001,7 @@ mod tests {
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
+                    pr_review_defaults: Default::default(),
                 },
             );
             let task = board_task(project_id, TaskStatus::Backlog);
@@ -2300,6 +2305,7 @@ mod tests {
                     scope: Default::default(),
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
+                    base_sync: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,
@@ -2312,6 +2318,7 @@ mod tests {
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
+                    pr_review_defaults: Default::default(),
                 },
             );
             let mut task = board_task(project_id, TaskStatus::Error);
@@ -2679,6 +2686,7 @@ mod tests {
                     scope: Default::default(),
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
+                    base_sync: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,
@@ -2691,6 +2699,7 @@ mod tests {
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
+                    pr_review_defaults: Default::default(),
                 },
             );
             let app = tauri::test::mock_app();

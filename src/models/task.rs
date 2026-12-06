@@ -409,6 +409,36 @@ impl PrReviewItem {
         self.fix_done || self.fix_commit.is_some() || self.fix_effect.is_some()
     }
 
+    /// Mirrors the backend rule (`applicable_evidence`): evidence applies only
+    /// while the fix is made, the record names this item's comment and is well
+    /// formed, and its tree is the tree the fix produced.
+    pub fn test_evidence_status(&self) -> TestEvidenceStatus<'_> {
+        let Some(evidence) = self.fix_test_evidence.as_ref() else {
+            return TestEvidenceStatus::Absent;
+        };
+        let applies = self.fix_done
+            && self.comment_id == Some(evidence.comment_id)
+            && evidence.is_passing_and_well_formed()
+            && self
+                .fix_effect
+                .as_ref()
+                .is_some_and(|effect| effect.after_tree == evidence.tested_tree);
+        if applies {
+            TestEvidenceStatus::Current(evidence)
+        } else {
+            TestEvidenceStatus::Invalidated(evidence)
+        }
+    }
+
+    /// The comment a Human may attest tests for: a Fix whose change is made and
+    /// has a recorded effect, on an item with a comment identity. `None` means no
+    /// new attestation is offered. Mirrors the backend's `record_attestation`
+    /// refusals; the caller also rules out a comment identity shared by items.
+    pub fn test_attestation_target(&self) -> Option<u64> {
+        let is_fix = matches!(self.decision, PrReviewDecisionKind::Fix);
+        if is_fix && self.fix_done && self.fix_effect.is_some() { self.comment_id } else { None }
+    }
+
     /// The instruction the backend will act on: the override when it has text,
     /// otherwise the Worker's original proposal.
     pub fn effective_proposed_change(&self) -> &str {
@@ -424,6 +454,60 @@ impl PrReviewItem {
 pub struct FixEffect {
     pub before_tree: String,
     pub after_tree: String,
+}
+
+/// Mirrors the backend type of the same name. An execution SlashIt observed and
+/// a Human's attestation are kept apart by `source`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestEvidenceSource {
+    Executed,
+    HumanAttested,
+}
+
+/// Mirrors the backend type of the same name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FixTestEvidence {
+    pub comment_id: u64,
+    pub source: TestEvidenceSource,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub tested_tree: String,
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_by: Option<String>,
+}
+
+impl FixTestEvidence {
+    /// Mirrors the backend rule of the same name: a record that is complete and
+    /// states a passing result. An attestation carries a login and no exit
+    /// status; an execution carries exit status 0 and no login.
+    pub fn is_passing_and_well_formed(&self) -> bool {
+        if self.command.trim().is_empty() || self.tested_tree.trim().is_empty() {
+            return false;
+        }
+        match self.source {
+            TestEvidenceSource::Executed => self.exit_code == Some(0) && self.attested_by.is_none(),
+            TestEvidenceSource::HumanAttested => {
+                self.exit_code.is_none()
+                    && self.attested_by.as_deref().is_some_and(|login| !login.trim().is_empty())
+            }
+        }
+    }
+}
+
+/// What the stored test evidence says about an item's fix now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestEvidenceStatus<'a> {
+    /// Evidence that applies to the fix as it stands.
+    Current(&'a FixTestEvidence),
+    /// Evidence is recorded but no longer applies: the fix changed after it was
+    /// tested, or the record is malformed or names another comment.
+    Invalidated(&'a FixTestEvidence),
+    /// No evidence is recorded.
+    Absent,
 }
 
 /// Mirrors the backend type of the same name.
@@ -585,6 +669,10 @@ pub struct PrReviewItem {
     /// Mirrors the backend field; it must round trip for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_effect: Option<FixEffect>,
+    /// Mirrors the backend field. Dropping it here would erase recorded
+    /// evidence on the next instruction save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_test_evidence: Option<FixTestEvidence>,
     #[serde(default)]
     pub reply_posted: bool,
     /// Mirrors the backend: a PR-level reply may already be on GitHub.
@@ -983,7 +1071,7 @@ impl Default for QueueConfig {
             parallel_task_limit: 3,
             auto_promote: true,
             fifo_ordering: true,
-            use_coderabbit: true,
+            use_coderabbit: false,
         }
     }
 }
@@ -1657,4 +1745,115 @@ pub struct RepublishOutcome {
     pub base: String,
     pub previous_tip: String,
     pub new_tip: String,
+}
+
+#[cfg(test)]
+mod test_evidence_tests {
+    use super::*;
+
+    fn item(fix_done: bool, tree: &str) -> PrReviewItem {
+        serde_json::from_value(serde_json::json!({
+            "comment_id": 7, "summary": "s", "decision": "fix",
+            "reasoning": "r", "proposed_change": "p", "approved": true,
+            "fix_done": fix_done,
+            "fix_effect": { "before_tree": "before", "after_tree": tree },
+        }))
+        .unwrap()
+    }
+
+    fn attested(comment_id: u64, tree: &str) -> FixTestEvidence {
+        FixTestEvidence {
+            comment_id,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test -p slashit-frontend".into(),
+            exit_code: None,
+            tested_tree: tree.into(),
+            recorded_at: chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+            attested_by: Some("reviewer".into()),
+        }
+    }
+
+    #[test]
+    fn evidence_survives_the_frontend_round_trip_with_its_provenance() {
+        let mut plan_item = item(true, "tree-a");
+        plan_item.fix_test_evidence = Some(attested(7, "tree-a"));
+        let json = serde_json::to_value(&plan_item).unwrap();
+        assert_eq!(json["fix_test_evidence"]["source"], "human_attested");
+        assert_eq!(json["fix_test_evidence"]["attested_by"], "reviewer");
+        assert!(json["fix_test_evidence"].get("exit_code").is_none(), "{json}");
+        let back: PrReviewItem = serde_json::from_value(json).unwrap();
+        assert_eq!(back, plan_item);
+    }
+
+    #[test]
+    fn an_executed_record_round_trips_with_its_exit_status() {
+        let record = FixTestEvidence {
+            source: TestEvidenceSource::Executed,
+            attested_by: None,
+            exit_code: Some(0),
+            ..attested(7, "tree-a")
+        };
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["source"], "executed");
+        assert_eq!(json["exit_code"], 0);
+        let back: FixTestEvidence = serde_json::from_value(json).unwrap();
+        assert_eq!(back, record);
+    }
+
+    #[test]
+    fn an_item_without_evidence_keeps_the_field_absent() {
+        let json = serde_json::to_value(item(true, "tree-a")).unwrap();
+        assert!(json.get("fix_test_evidence").is_none(), "{json}");
+    }
+
+    #[test]
+    fn unknown_evidence_fields_are_refused() {
+        let json = serde_json::json!({
+            "comment_id": 7, "source": "human_attested", "command": "x",
+            "tested_tree": "tree-a", "recorded_at": "2026-11-28T10:00:00Z",
+            "attested_by": "reviewer", "passed": true,
+        });
+        assert!(serde_json::from_value::<FixTestEvidence>(json).is_err());
+    }
+
+    #[test]
+    fn evidence_is_current_only_for_the_tree_the_fix_produced() {
+        let mut current = item(true, "tree-a");
+        current.fix_test_evidence = Some(attested(7, "tree-a"));
+        assert!(matches!(current.test_evidence_status(), TestEvidenceStatus::Current(_)));
+
+        let mut changed = item(true, "tree-b");
+        changed.fix_test_evidence = Some(attested(7, "tree-a"));
+        assert!(matches!(changed.test_evidence_status(), TestEvidenceStatus::Invalidated(_)));
+    }
+
+    #[test]
+    fn evidence_for_another_comment_or_an_unmade_fix_is_invalidated() {
+        let mut other_comment = item(true, "tree-a");
+        other_comment.fix_test_evidence = Some(attested(8, "tree-a"));
+        assert!(matches!(other_comment.test_evidence_status(), TestEvidenceStatus::Invalidated(_)));
+
+        let mut unmade = item(false, "tree-a");
+        unmade.fix_test_evidence = Some(attested(7, "tree-a"));
+        assert!(matches!(unmade.test_evidence_status(), TestEvidenceStatus::Invalidated(_)));
+    }
+
+    #[test]
+    fn a_failed_execution_is_recorded_but_not_current() {
+        let mut failed = item(true, "tree-a");
+        failed.fix_test_evidence = Some(FixTestEvidence {
+            source: TestEvidenceSource::Executed,
+            attested_by: None,
+            exit_code: Some(101),
+            ..attested(7, "tree-a")
+        });
+        assert!(matches!(failed.test_evidence_status(), TestEvidenceStatus::Invalidated(_)));
+    }
+
+    #[test]
+    fn no_evidence_is_absent() {
+        assert_eq!(item(true, "tree-a").test_evidence_status(), TestEvidenceStatus::Absent);
+    }
 }

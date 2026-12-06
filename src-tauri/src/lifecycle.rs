@@ -162,6 +162,30 @@ pub trait ExecutionOwnership: Send + Sync {
     async fn end_ownership_under_lease(&self, _task_id: Uuid) -> Result<(), String> {
         Ok(())
     }
+
+    /// Drops the Stop that a refused Stop left pending for `task_id`, because a
+    /// person's explicit lifecycle action (a status move, Run now or Queue,
+    /// Complete Locally, Request Changes, or an accepted Worker Recovery result)
+    /// has just been durably written. Called only through
+    /// [`supersede_pending_stop`], under the task's lease. Ending an owner, PR
+    /// operations, system transitions, replays and refused operations never call it.
+    fn supersede_pending_stop(&self, task_id: Uuid);
+
+    /// A count that rises whenever a refused Stop is recorded. A Coordinator
+    /// approval compares it before and after its write: a Stop recorded in
+    /// between is newer than the approval, so it is kept.
+    fn stop_marks(&self) -> u64 {
+        0
+    }
+}
+
+/// Clears a pending Stop once a person's explicit lifecycle action for `task_id`
+/// is durably written. The caller holds the task's lease, so the poll pass cannot
+/// settle the Stop between the write and this clear.
+pub fn supersede_pending_stop(running: Option<&dyn ExecutionOwnership>, task_id: Uuid) {
+    if let Some(owner) = running {
+        owner.supersede_pending_stop(task_id);
+    }
 }
 
 /// End active ownership before a lifecycle-changing status transition
@@ -1178,7 +1202,13 @@ async fn enqueue_current_held(
     let Some(seen_in) = tasks.read().await.get(&task_id).map(|t| t.status.clone()) else {
         return Ok(EnqueueVerdict::Missing);
     };
-    enqueue_leased(tasks, storage, projects, task.project_id, task_id, &seen_in, None).await
+    let verdict = enqueue_leased(tasks, storage, projects, task.project_id, task_id, &seen_in, None).await?;
+    // Only a Task that actually entered Queue is a move: a request for Queue
+    // while already there is `AlreadyQueued`, and that does not supersede.
+    if matches!(verdict, EnqueueVerdict::Queued(_)) {
+        supersede_pending_stop(running, task_id);
+    }
+    Ok(verdict)
 }
 
 /// Select, amend and durably commit a task the caller does not yet have the id
@@ -2109,6 +2139,7 @@ mod tests {
             scope: ProjectScope::Standalone,
             state_location: StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -2121,6 +2152,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
 
         World {
@@ -2453,6 +2485,8 @@ mod tests {
         async fn is_task_running(&self, _task_id: Uuid) -> bool {
             true
         }
+
+        fn supersede_pending_stop(&self, _task_id: Uuid) {}
     }
 
     #[tokio::test]
@@ -4208,6 +4242,7 @@ mod tests {
                 scope: ProjectScope::Standalone,
                 state_location: StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,
@@ -4220,6 +4255,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
         let ok = create(
@@ -4330,6 +4366,8 @@ mod tests {
         async fn is_task_running(&self, _task_id: Uuid) -> bool {
             true
         }
+
+        fn supersede_pending_stop(&self, _task_id: Uuid) {}
 
         async fn end_ownership_under_lease(&self, _task_id: Uuid) -> Result<(), String> {
             self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4617,6 +4655,8 @@ mod tests {
         async fn is_task_running(&self, _task_id: Uuid) -> bool {
             true
         }
+
+        fn supersede_pending_stop(&self, _task_id: Uuid) {}
 
         async fn end_ownership_under_lease(&self, task_id: Uuid) -> Result<(), String> {
             let amend = move |staged: &mut HashMap<Uuid, Task>| {

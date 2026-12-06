@@ -706,6 +706,19 @@ pub(crate) async fn complete_leased(
     state: &crate::AppState,
     task_id: Uuid,
 ) -> Result<Task, crate::lifecycle::TerminalizeRefusal> {
+    let done = complete_leased_unsuperseded(state, task_id).await?;
+    // "Complete locally" is a person's move to Done, made under the caller's lease.
+    crate::lifecycle::supersede_pending_stop(crate::commands::task::executor_of(state), task_id);
+    Ok(done)
+}
+
+/// [`complete_leased`] without the lifecycle supersede. Recovery of an older
+/// integration calls this: completing from a recorded plan is not a fresh
+/// Human decision, so a Stop recorded since then stays in force.
+pub(crate) async fn complete_leased_unsuperseded(
+    state: &crate::AppState,
+    task_id: Uuid,
+) -> Result<Task, crate::lifecycle::TerminalizeRefusal> {
     let record = |staged: &mut HashMap<Uuid, Task>| {
         if let Some(t) = staged.get_mut(&task_id) {
             t.overall_progress = 100;
@@ -715,13 +728,14 @@ pub(crate) async fn complete_leased(
     };
     let mut request = crate::lifecycle::TerminalizeRequest::new(TaskStatus::Done);
     request.on_success = Some(&record);
-    crate::lifecycle::terminalize_leased(
+    let done = crate::lifecycle::terminalize_leased(
         crate::commands::task::terminalize_ctx(state),
         task_id,
         crate::lifecycle::Origin::User,
         request,
     )
-    .await
+    .await?;
+    Ok(done)
 }
 
 async fn record_approval(
@@ -852,6 +866,7 @@ async fn request_changes(
                 .to_string(),
         );
     }
+    crate::lifecycle::supersede_pending_stop(running, task_id);
     Ok(task)
 }
 
@@ -1555,6 +1570,7 @@ mod tests {
                 scope: crate::domain::project::ProjectScope::Standalone,
                 state_location: crate::config::paths::StateLocation::External,
                 base: Some(base.clone()),
+                base_sync: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: crate::domain::AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,
@@ -1567,6 +1583,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
         (repo, project_id, base)
@@ -1579,7 +1596,7 @@ mod tests {
         let branch = "task-local-done".to_string();
         let (info, _) = state
             .worktree_manager
-            .create_or_adopt(repo.to_str().unwrap(), &branch, Some(&base))
+            .create_or_adopt(repo.to_str().unwrap(), &branch, Some(&base), crate::domain::BaseSync::Local)
             .await
             .expect("a Task Checkout");
         let worktree = std::path::PathBuf::from(&info.path);
@@ -2500,6 +2517,7 @@ mod tests {
                 base: Some(crate::domain::project::ProjectBase::LocalBranch {
                     branch: "task-branch".to_string(),
                 }),
+                base_sync: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: crate::domain::AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,
@@ -2512,6 +2530,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
         let mut task = create_test_task_full("stale in jj", project_id, TaskStatus::HumanReview, 0);

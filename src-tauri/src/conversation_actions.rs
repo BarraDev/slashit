@@ -79,6 +79,9 @@ pub struct Scope<'a> {
     /// The Project lifecycle gate; creation takes it shared so a Project
     /// deletion cannot be deciding mid-birth.
     pub gate: &'a ProjectLifecycleGate,
+    /// Clears a refused Stop once an approved move or queueing is durably
+    /// written. Only a new approval reaches here; a replay does not.
+    pub running: Option<&'a dyn crate::lifecycle::ExecutionOwnership>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +296,10 @@ pub async fn decide(
         .project_action(action_id)
         .ok_or("Action not found")?
         .status;
+    // Set only by the approval that writes Step 1 in this call. A retry of an
+    // approval already recorded as Approved leaves it None, so it never clears a
+    // Stop that was recorded after the person decided.
+    let mut fresh_marks: Option<u64> = None;
     match (status, decision) {
         // A repeated approval of finished work is a no-op, never a second effect.
         (ProjectActionStatus::Applied, Decision::Approve) => return Ok(()),
@@ -312,6 +319,9 @@ pub async fn decide(
                 Role::Human,
                 EntryKind::ProjectActionDecision { action_id, approved: true },
             );
+            // Read before the decision is written: a Stop recorded after this
+            // point is newer than the approval, and it stays.
+            fresh_marks = scope.running.map(|owner| owner.stop_marks());
             // Step 1 of the protocol: the decision is durable before any effect.
             persist_then_commit(scope, conversation, candidate)?;
         }
@@ -328,7 +338,7 @@ pub async fn decide(
         .mutation
         .clone();
     let mut candidate = conversation.clone();
-    match execute(scope, action_id, &mutation).await? {
+    match execute(scope, action_id, &mutation, fresh_marks).await? {
         Execution::Applied { task_id, title } => {
             set_status(
                 &mut candidate,
@@ -397,9 +407,33 @@ enum Execution {
     Refused(String),
 }
 
+/// The refusal for a Task with a live run. The Coordinator path never ends an
+/// owner, so it neither moves nor queues a Task under one.
+const LIVE_RUN_REFUSAL: &str =
+    "A run for this Task is still active, so the Coordinator cannot change it. Stop it on the board first.";
+
+/// Whether a run is live for `task_id`. No executor means no run.
+async fn live_run(running: Option<&dyn lifecycle::ExecutionOwnership>, task_id: Uuid) -> bool {
+    match running {
+        Some(owner) => owner.is_task_running(task_id).await,
+        None => false,
+    }
+}
+
+/// Whether an approval that took `fresh` may clear a refused Stop: only a fresh
+/// decision, and only when no Stop was recorded after it was taken.
+fn may_clear_stop(running: Option<&dyn lifecycle::ExecutionOwnership>, fresh: Option<u64>) -> bool {
+    matches!((running, fresh), (Some(owner), Some(marks)) if owner.stop_marks() == marks)
+}
+
 /// Step 2 of the protocol. `Err` is transient (the Task store could not
 /// persist); `Refused` is a definitive answer for the current state.
-async fn execute(scope: &Scope<'_>, action_id: Uuid, mutation: &TaskMutation) -> Result<Execution, String> {
+async fn execute(
+    scope: &Scope<'_>,
+    action_id: Uuid,
+    mutation: &TaskMutation,
+    fresh_marks: Option<u64>,
+) -> Result<Execution, String> {
     match mutation {
         TaskMutation::CreateTask { task_id, title, description, priority, category } => {
             let project = scope
@@ -451,7 +485,7 @@ async fn execute(scope: &Scope<'_>, action_id: Uuid, mutation: &TaskMutation) ->
             edit_task(scope, *target_task_id, changes).await
         }
         TaskMutation::MoveTask { target_task_id, from, to, .. } => {
-            move_task(scope, *target_task_id, from, to).await
+            move_task(scope, *target_task_id, from, to, fresh_marks).await
         }
         TaskMutation::EnqueueTask { target_task_id, from, input, .. } => {
             // A proposal saved before the input was recorded never showed the Human
@@ -462,7 +496,7 @@ async fn execute(scope: &Scope<'_>, action_id: Uuid, mutation: &TaskMutation) ->
                 digest: input.as_ref().map_or("", |i| i.digest.as_str()),
                 request: None,
                 checkout: None,
-            })
+            }, fresh_marks)
             .await
         }
         // The request and the digest the Human saw travel together. The Task
@@ -478,7 +512,7 @@ async fn execute(scope: &Scope<'_>, action_id: Uuid, mutation: &TaskMutation) ->
                 digest: input.digest.as_str(),
                 request: Some(request.as_str()),
                 checkout: checkout.as_deref(),
-            })
+            }, fresh_marks)
             .await?
             {
                 // A retry finds the Task queued by this approval itself, bound
@@ -525,8 +559,8 @@ enum MoveCheck {
 /// promotion to In Progress is atomic with the start of a run, so a Task still
 /// in Queue has none, and a Task in Error has already ended its run. Should
 /// either status ever coexist with a live owner, the move would leave that
-/// owner running against a Backlog Task; the Coordinator path holds no
-/// executor handle to close that, and the board remains the way to stop one.
+/// owner running against a Backlog Task. The Coordinator path does not end
+/// owners, so the board remains the way to stop one.
 ///
 /// The lifecycle lease is held so a move cannot interleave with another
 /// transition of the same Task, and the status compare-and-set runs inside the
@@ -536,12 +570,19 @@ async fn move_task(
     task_id: Uuid,
     from: &TaskStatus,
     to: &TaskStatus,
+    fresh: Option<u64>,
 ) -> Result<Execution, String> {
     // Re-validated here rather than trusted from the persisted proposal.
     if !coordinator_may_move(from, to) {
         return Ok(Execution::Refused("That move is not available to the Coordinator".into()));
     }
     let _lease = crate::commands::project::lease_active_task_in(scope.locks, scope.tasks, scope.projects, task_id).await?;
+    // A Task already in Backlog is a replay, answered by the write below; only a
+    // Task that this move would change is refused for a live run.
+    let already_there = scope.tasks.read().await.get(&task_id).is_some_and(|t| t.status == *to);
+    if !already_there && live_run(scope.running, task_id).await {
+        return Ok(Execution::Refused(LIVE_RUN_REFUSAL.into()));
+    }
     let check = Mutex::new(MoveCheck::Missing);
     let revise = |staged: &mut HashMap<Uuid, Task>| -> bool {
         let verdict;
@@ -586,6 +627,9 @@ async fn move_task(
             Ok(Execution::Refused("The Task no longer exists".into()))
         };
     }
+    if matches!(verdict, MoveCheck::Applied(_)) && may_clear_stop(scope.running, fresh) {
+        lifecycle::supersede_pending_stop(scope.running, task_id);
+    }
     Ok(match verdict {
         MoveCheck::Applied(title) | MoveCheck::AlreadyApplied(title) => {
             Execution::Applied { task_id, title }
@@ -618,12 +662,21 @@ async fn enqueue_task(
     task_id: Uuid,
     from: &TaskStatus,
     approval: lifecycle::InputApproval<'_>,
+    fresh: Option<u64>,
 ) -> Result<Execution, String> {
     // Re-validated here rather than trusted from the persisted proposal.
     if *from != TaskStatus::Backlog {
         return Ok(Execution::Refused("The Coordinator can only queue a Backlog Task".into()));
     }
     let _lease = crate::commands::project::lease_active_task_in(scope.locks, scope.tasks, scope.projects, task_id).await?;
+    // A replay is answered below, as before: a Task already in Queue, or a Task
+    // whose run this approval already started, is not refused for that run.
+    let replay = scope.tasks.read().await.get(&task_id).is_some_and(|t| {
+        t.status == TaskStatus::Queue || t.executed_approvals.iter().any(|e| e.approval_id == approval.id)
+    });
+    if !replay && live_run(scope.running, task_id).await {
+        return Ok(Execution::Refused(LIVE_RUN_REFUSAL.into()));
+    }
     // Git is read only once the lease is held, so the observation is made for
     // the write that follows it. A Task no longer in Backlog is left to the
     // queue below, which answers a retry of this same approval.
@@ -645,7 +698,12 @@ async fn enqueue_task(
         )
         .await?
         {
-            EnqueueVerdict::Queued(title) => Execution::Applied { task_id, title },
+            EnqueueVerdict::Queued(title) => {
+                if may_clear_stop(scope.running, fresh) {
+                    lifecycle::supersede_pending_stop(scope.running, task_id);
+                }
+                Execution::Applied { task_id, title }
+            }
             EnqueueVerdict::AlreadyQueued(title) => Execution::AlreadyQueued { task_id, title },
             EnqueueVerdict::Moved(status) => Execution::Refused(format!(
                 "The Task is now in {status:?} instead of Backlog; nothing was changed. \
@@ -1096,6 +1154,7 @@ mod tests {
                 scope: ProjectScope::Standalone,
                 state_location: StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: AgentType::ClaudeCode,
                 agent_config: AgentConfig {
                     agent_type: AgentType::ClaudeCode,
@@ -1108,6 +1167,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             };
             Self {
                 storage: Storage::with_paths(paths.clone()),
@@ -1129,6 +1189,7 @@ mod tests {
                 projects: &self.projects,
                 locks: &self.locks,
                 gate: &self.gate,
+                running: None,
             }
         }
 
@@ -1151,6 +1212,7 @@ mod tests {
                         scope: ProjectScope::Standalone,
                         state_location: StateLocation::External,
                         base: None,
+                        base_sync: Default::default(),
                         agent_type: AgentType::ClaudeCode,
                         agent_config: AgentConfig {
                             agent_type: AgentType::ClaudeCode,
@@ -1163,6 +1225,7 @@ mod tests {
                         created_at: chrono::Utc::now(),
                         updated_at: chrono::Utc::now(),
                         removed_at: None,
+                        pr_review_defaults: Default::default(),
                     },
                 );
             }
@@ -1382,7 +1445,7 @@ mod tests {
         conversation.project_actions[0].status = ProjectActionStatus::Approved;
         conversation.push(Role::Human, EntryKind::ProjectActionDecision { action_id: id, approved: true });
         world.storage.save_conversation(&conversation).unwrap();
-        execute(&world.scope(), conversation.project_actions[0].id, &conversation.project_actions[0].mutation.clone()).await.unwrap();
+        execute(&world.scope(), conversation.project_actions[0].id, &conversation.project_actions[0].mutation.clone(), None).await.unwrap();
         assert_eq!(world.tasks.read().await.len(), 1);
 
         let mut restarted = world.storage.load_primary_conversation(world.project_id).unwrap().unwrap();
@@ -1421,7 +1484,7 @@ mod tests {
         conversation.project_actions[0].status = ProjectActionStatus::Approved;
         conversation.push(Role::Human, EntryKind::ProjectActionDecision { action_id: id, approved: true });
         world.storage.save_conversation(&conversation).unwrap();
-        execute(&world.scope(), conversation.project_actions[0].id, &conversation.project_actions[0].mutation.clone()).await.unwrap();
+        execute(&world.scope(), conversation.project_actions[0].id, &conversation.project_actions[0].mutation.clone(), None).await.unwrap();
         // Step 3 fails: only the final Conversation save is blocked.
         let durable = block_conversation_persistence(&world, &conversation);
 
@@ -1861,6 +1924,276 @@ mod tests {
         assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Queue);
     }
 
+    /// Records each Task whose pending Stop an approved action clears.
+    #[derive(Default)]
+    struct RecordsSupersede(std::sync::Mutex<Vec<Uuid>>);
+
+    #[async_trait::async_trait]
+    impl crate::lifecycle::ExecutionOwnership for RecordsSupersede {
+        async fn is_task_running(&self, _task_id: Uuid) -> bool {
+            false
+        }
+
+        fn supersede_pending_stop(&self, task_id: Uuid) {
+            self.0.lock().unwrap().push(task_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_move_supersedes_a_refused_stop_once_and_a_replay_does_not() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Queued work").await;
+        place(&world, task.id, TaskStatus::Queue).await;
+        let owner = RecordsSupersede::default();
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(owner.0.lock().unwrap().as_slice(), &[task.id]);
+    }
+
+    #[tokio::test]
+    async fn an_approved_queue_supersedes_a_refused_stop() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Build it").await;
+        let owner = RecordsSupersede::default();
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &enqueue_json(task.id)).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(owner.0.lock().unwrap().as_slice(), &[task.id]);
+    }
+
+    /// The move reached the file but its directory sync failed. The write is
+    /// published and not confirmed durable, so the refused Stop stays.
+    #[tokio::test]
+    async fn a_published_but_not_durable_move_keeps_a_refused_stop() {
+        use slashit_durable_fs::{fault, Stage};
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Queued work").await;
+        place(&world, task.id, TaskStatus::Queue).await;
+        let owner = RecordsSupersede::default();
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
+
+        // Set in memory only, which skips the decision's own write (step 1), so
+        // the armed fault reaches the move's write rather than the decision's.
+        conversation.project_actions[0].status = ProjectActionStatus::Approved;
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        let fault = fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
+        assert!(decide(&scope, &mut conversation, id, Decision::Approve).await.is_err());
+        drop(fault);
+
+        assert_eq!(
+            conversation.project_action(id).unwrap().status,
+            ProjectActionStatus::Approved,
+            "the failed move leaves the approval to retry"
+        );
+        assert!(owner.0.lock().unwrap().is_empty(), "an unconfirmed move keeps the Stop");
+    }
+
+    /// An owner whose Stop count can rise on every read (`rising`), so a test
+    /// can record a Stop between an approval's decision and its write. Its live
+    /// run can be switched on.
+    #[derive(Default)]
+    struct StopsDuringApproval {
+        marks: std::sync::atomic::AtomicU64,
+        rising: bool,
+        live: bool,
+        supersedes: std::sync::Mutex<Vec<Uuid>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::lifecycle::ExecutionOwnership for StopsDuringApproval {
+        async fn is_task_running(&self, _task_id: Uuid) -> bool {
+            self.live
+        }
+
+        fn supersede_pending_stop(&self, task_id: Uuid) {
+            self.supersedes.lock().unwrap().push(task_id);
+        }
+
+        fn stop_marks(&self) -> u64 {
+            let order = std::sync::atomic::Ordering::SeqCst;
+            if self.rising {
+                self.marks.fetch_add(1, order)
+            } else {
+                self.marks.load(order)
+            }
+        }
+    }
+
+    /// A retry of an approval already recorded as Approved is recovery of an
+    /// older decision. It applies the move but must not clear a Stop recorded
+    /// since then.
+    #[tokio::test]
+    async fn a_resumed_approval_does_not_clear_a_newer_stop() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Queued work").await;
+        place(&world, task.id, TaskStatus::Queue).await;
+        let owner = StopsDuringApproval::default();
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
+        conversation.project_actions[0].status = ProjectActionStatus::Approved;
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Backlog);
+        assert!(owner.supersedes.lock().unwrap().is_empty(), "the newer Stop stays");
+    }
+
+    /// A Stop recorded after a fresh approval took its baseline is newer than the
+    /// approval, so the supersede does not clear it. The second read of the Stop
+    /// count stands for that Stop.
+    #[tokio::test]
+    async fn a_stop_recorded_after_a_fresh_approval_baseline_is_kept() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Queued work").await;
+        place(&world, task.id, TaskStatus::Queue).await;
+        let owner = StopsDuringApproval { rising: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Backlog);
+        assert!(owner.supersedes.lock().unwrap().is_empty(), "the Stop after the approval stays");
+    }
+
+    /// The Coordinator path never ends an owner, so a move while a run is live
+    /// is refused and the refused Stop stays.
+    #[tokio::test]
+    async fn a_move_is_refused_while_a_run_is_live_and_keeps_the_stop() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Queued work").await;
+        place(&world, task.id, TaskStatus::Queue).await;
+        let owner = StopsDuringApproval { live: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Queue);
+        assert!(matches!(
+            conversation.project_action(id).unwrap().outcome,
+            Some(crate::domain::conversation::ProjectActionOutcome::Refused { .. })
+        ));
+        assert!(owner.supersedes.lock().unwrap().is_empty());
+    }
+
+    /// A replay whose earlier write landed is answered as applied even while a
+    /// run is live. The live-run refusal is for a change, not for a replay.
+    #[tokio::test]
+    async fn a_replayed_move_is_answered_while_a_run_is_live() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Queued work").await;
+        place(&world, task.id, TaskStatus::Queue).await;
+        let owner = StopsDuringApproval { live: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &move_json(task.id, "backlog")).await.unwrap();
+        // The move's write landed, but its outcome was lost before the approval was recorded.
+        place(&world, task.id, TaskStatus::Backlog).await;
+        conversation.project_actions[0].status = ProjectActionStatus::Approved;
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Backlog);
+        assert!(matches!(
+            conversation.project_action(id).unwrap().outcome,
+            Some(crate::domain::conversation::ProjectActionOutcome::Applied { .. })
+        ));
+    }
+
+    /// Queueing a Backlog Task while a run is live is refused, and the refused
+    /// Stop stays.
+    #[tokio::test]
+    async fn a_queue_request_is_refused_while_a_run_is_live() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Build it").await;
+        let owner = StopsDuringApproval { live: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &enqueue_json(task.id)).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Backlog);
+        assert!(matches!(
+            conversation.project_action(id).unwrap().outcome,
+            Some(crate::domain::conversation::ProjectActionOutcome::Refused { .. })
+        ));
+        assert!(owner.supersedes.lock().unwrap().is_empty());
+    }
+
+    /// A retry of a queue approval whose run has started is refused as a Task
+    /// that has left Backlog, which is what the queue reports for it. It is not
+    /// the live-run refusal, which is for a change to a Task that is still there.
+    #[tokio::test]
+    async fn a_retried_queue_approval_is_not_refused_for_its_own_live_run() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Build it").await;
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &enqueue_json(task.id)).await.unwrap();
+        let idle = StopsDuringApproval::default();
+        let scope = Scope { running: Some(&idle), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Queue);
+
+        // The run start clears the binding and records the approval as executed,
+        // as the executor's start write does; then the retry arrives.
+        let task_id = task.id;
+        lifecycle::commit_task(&world.tasks, &world.storage, task_id, &move |staged: &mut HashMap<Uuid, Task>| {
+            let started = staged.get_mut(&task_id).unwrap();
+            started.status = TaskStatus::InProgress;
+            started.approved_execution = None;
+            started.executed_approvals.push(crate::domain::task::ExecutedApproval {
+                approval_id: id,
+                run: 1,
+                digest: String::new(),
+                checkout: None,
+            });
+        })
+        .await
+        .unwrap();
+        let live = StopsDuringApproval { live: true, ..Default::default() };
+        conversation.project_actions[0].status = ProjectActionStatus::Approved;
+        let scope = Scope { running: Some(&live), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        let outcome = conversation.project_action(id).unwrap().outcome.clone();
+        assert!(
+            matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { .. }))
+                && !matches!(&outcome, Some(crate::domain::conversation::ProjectActionOutcome::Refused { reason }) if reason == LIVE_RUN_REFUSAL),
+            "the retry is refused as a Task that left Backlog, not as the live-run refusal: {outcome:?}"
+        );
+    }
+
+    /// A Stop recorded after a fresh queue approval took its baseline is newer
+    /// than the approval, so the supersede does not clear it.
+    #[tokio::test]
+    async fn a_queue_approval_keeps_a_stop_recorded_after_its_baseline() {
+        let world = World::new();
+        let task = world.seed_task(world.project_id, "Build it").await;
+        let owner = StopsDuringApproval { rising: true, ..Default::default() };
+        let mut conversation = world.conversation();
+        let id = world.propose(&mut conversation, &enqueue_json(task.id)).await.unwrap();
+
+        let scope = Scope { running: Some(&owner), ..world.scope() };
+        decide(&scope, &mut conversation, id, Decision::Approve).await.unwrap();
+
+        assert_eq!(world.tasks.read().await[&task.id].status, TaskStatus::Queue);
+        assert!(owner.supersedes.lock().unwrap().is_empty(), "the Stop after the approval stays");
+    }
+
     #[tokio::test]
     async fn repeated_move_approval_is_idempotent_and_recovers_after_a_lost_outcome() {
         let world = World::new();
@@ -1872,7 +2205,7 @@ mod tests {
         conversation.project_actions[0].status = ProjectActionStatus::Approved;
         conversation.push(Role::Human, EntryKind::ProjectActionDecision { action_id: id, approved: true });
         world.storage.save_conversation(&conversation).unwrap();
-        execute(&world.scope(), conversation.project_actions[0].id, &conversation.project_actions[0].mutation.clone()).await.unwrap();
+        execute(&world.scope(), conversation.project_actions[0].id, &conversation.project_actions[0].mutation.clone(), None).await.unwrap();
         let moved = moves(&world.tasks.read().await[&task.id]);
 
         decide(&world.scope(), &mut conversation, id, Decision::Approve).await.unwrap();

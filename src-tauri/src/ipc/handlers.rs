@@ -317,8 +317,9 @@ async fn handle_get_task(ctx: &IpcContext, task_id: String) -> IpcResponse {
 }
 
 /// One Task's PR Comment Review, read from a copy of the Task record taken
-/// under the board's read lock. The builder is a pure function of that copy:
-/// it reaches no analyzer, agent runner, approval writer or storage.
+/// under the board's read lock, which is released before the pull request's
+/// head is read from GitHub. That read and a pure builder see only the copy:
+/// they reach no analyzer, agent runner, approval writer or storage.
 async fn handle_get_pr_comment_review(ctx: &IpcContext, task_id: String) -> IpcResponse {
     let task_uuid = match Uuid::parse_str(&task_id) {
         Ok(id) => id,
@@ -327,7 +328,8 @@ async fn handle_get_pr_comment_review(ctx: &IpcContext, task_id: String) -> IpcR
     let Some(task) = ctx.tasks.read().await.get(&task_uuid).cloned() else {
         return IpcResponse::error(format!("Task {task_id} not found"));
     };
-    json_reply(Ok(crate::commands::pr::pr_comment_review(&task)))
+    let head_check = crate::commands::pr::check_head(&task).await;
+    json_reply(Ok(crate::commands::pr::pr_comment_review(&task, head_check)))
 }
 
 // --- Agent review and delivery -----------------------------------------------
@@ -1387,6 +1389,9 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
         .await
         {
             Ok(task) => {
+                if current != Some(crate::domain::TaskStatus::Done) {
+                    supersede_stop(ctx, task_uuid);
+                }
                 let projects = ctx.projects.read().await;
                 let pname = projects
                     .get(&task.project_id)
@@ -1519,7 +1524,10 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
             .promote_queued(crate::queue::PromotionChoice::Exact(task_uuid), record_move)
             .await
         {
-            Ok(crate::queue::PromotionOutcome::Promoted(task)) => task_summary_reply(ctx, &task).await,
+            Ok(crate::queue::PromotionOutcome::Promoted(task)) => {
+                supersede_stop(ctx, task_uuid);
+                task_summary_reply(ctx, &task).await
+            }
             Ok(refused) => IpcResponse::error(
                 executor.queued_promotion_refusal(Some(task_uuid), &refused).await,
             ),
@@ -1546,10 +1554,24 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
     };
 
     match crate::lifecycle::commit_task(&ctx.tasks, &ctx.storage, task_uuid, &amend).await {
-        Ok(Some(task)) => task_summary_reply(ctx, &task).await,
+        Ok(Some(task)) => {
+            if old_status != new_status {
+                supersede_stop(ctx, task_uuid);
+            }
+            task_summary_reply(ctx, &task).await
+        }
         Ok(None) => IpcResponse::error(format!("Task {task_id} not found")),
         Err(e) => IpcResponse::error(e),
     }
+}
+
+/// Clears a pending Stop once a status move from the command line is durably
+/// written. The caller holds the Task's lease.
+fn supersede_stop(ctx: &IpcContext, task_id: Uuid) {
+    crate::lifecycle::supersede_pending_stop(
+        ctx.executor.get().map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership),
+        task_id,
+    );
 }
 
 /// The reply that carries a Task's summary, for a move that wrote the Task or
@@ -2031,6 +2053,7 @@ pub(super) mod tests {
                 scope: crate::domain::project::ProjectScope::Standalone,
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: crate::domain::project::AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,
@@ -2043,6 +2066,7 @@ pub(super) mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
 
@@ -2159,6 +2183,7 @@ pub(super) mod tests {
                 scope: crate::domain::project::ProjectScope::Standalone,
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: crate::domain::project::AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,
@@ -2171,6 +2196,7 @@ pub(super) mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
 
@@ -2316,6 +2342,7 @@ pub(super) mod tests {
                 scope: crate::domain::project::ProjectScope::Standalone,
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: crate::domain::project::AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,
@@ -2328,6 +2355,7 @@ pub(super) mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
 
@@ -2402,6 +2430,7 @@ pub(super) mod tests {
             scope: crate::domain::project::ProjectScope::Standalone,
             state_location: crate::config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: crate::domain::AgentType::ClaudeCode,
             agent_config: crate::domain::project::AgentConfig {
                 agent_type: crate::domain::AgentType::ClaudeCode,
@@ -2414,6 +2443,7 @@ pub(super) mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
         ctx.projects.write().await.insert(
             with_repo_id,
@@ -2649,6 +2679,27 @@ mod lifecycle_ownership {
             .save_project_tasks(project_id, &[task])
             .expect("seed the board");
         task_id
+    }
+
+    /// A person's `slashit move` is a lifecycle action: once its write is
+    /// accepted it clears a Stop that was refused earlier.
+    #[tokio::test]
+    async fn ipc_move_task_supersedes_a_refused_stop() {
+        let (_tmp, ctx) = test_ctx().await;
+        let executor = attach_test_executor_ipc(&ctx).await;
+        let task_id = seed(&ctx, TaskStatus::Queue).await;
+        executor.mark_stop_pending_for_test(task_id);
+
+        let answer = dispatch(
+            IpcRequest::MoveTask { task_id: task_id.to_string(), status: "backlog".to_string() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+
+        assert!(answer.ok, "{answer:?}");
+        assert!(!executor.stop_pending_for_test(task_id), "the move supersedes the Stop");
     }
 
     #[tokio::test]
@@ -3263,6 +3314,7 @@ mod task_configuration_writes {
             scope: ProjectScope::Standalone,
             state_location: StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -3275,6 +3327,7 @@ mod task_configuration_writes {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         }
     }
 
@@ -3999,6 +4052,7 @@ mod import_lock_order {
             scope: ProjectScope::Standalone,
             state_location: StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -4011,6 +4065,7 @@ mod import_lock_order {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         }
     }
 
@@ -6192,8 +6247,8 @@ mod evidence_bounds_and_redaction {
     }
 }
 
-/// `GetPrCommentReview` is a read: it answers from the Task record and
-/// reaches nothing that analyzes, runs an agent or records a decision.
+/// `GetPrCommentReview` is a read: it answers from the Task record and the
+/// pull request's head, and reaches nothing that analyzes, runs an agent or records a decision.
 #[cfg(all(test, unix))]
 mod pr_comment_review_read {
     use super::*;
@@ -6203,12 +6258,13 @@ mod pr_comment_review_read {
     use slashit_ipc::Endpoint;
     use std::sync::Arc;
 
-    /// The analyzer and the fix agents run `claude` (or `opencode`), and
-    /// publication runs `gh`; each is replaced by a fake that logs a launch.
+    /// The analyzer and the fix agents run `claude` (or `opencode`), and the
+    /// head check and publication run `gh`; each is replaced by a fake that
+    /// logs a launch and fails, so the head read here is a failed one.
     /// The context has no application state, so no approval writer is
     /// reachable, and no executor, so no run can start. The read must leave
     /// the Task, the files under the instance's roots, the event sink and the
-    /// executor exactly as they were, and launch none of the programs.
+    /// executor exactly as they were, and launch only `gh`, once.
     #[tokio::test]
     async fn the_read_calls_no_analyzer_agent_runner_or_approval_writer() {
         let fake = FakeProgram::install("claude", "exit 1").await;
@@ -6226,7 +6282,8 @@ mod pr_comment_review_read {
         let sink = Arc::new(crate::events::RecordingEventSink::new());
         ctx.events = sink.clone();
 
-        let (mut task, plan) = create_test_pr_review_setup();
+        let (mut task, mut plan) = create_test_pr_review_setup();
+        plan.analyzed_head_oid = Some("a".repeat(40));
         task.pr_review_plan = Some(plan);
         let task_id = task.id;
         ctx.tasks.write().await.insert(task_id, task.clone());
@@ -6247,15 +6304,20 @@ mod pr_comment_review_read {
         let view: slashit_ipc::PrCommentReview =
             serde_json::from_value(reply.data).expect("the answer is a PR Comment Review");
         assert_eq!(view.plan.expect("the plan is shown").findings.len(), 2);
+        assert_eq!(
+            view.head_check.state,
+            slashit_ipc::pr_comment_review::PrCommentReviewHeadState::Unavailable
+        );
 
         let after = serde_json::to_value(ctx.tasks.read().await.get(&task_id).unwrap()).unwrap();
         assert_eq!(after, serde_json::to_value(&task).unwrap(), "the Task is unchanged");
         assert_eq!(files_under(tmp.path()), files_before, "nothing was written");
         assert!(sink.recorded().is_empty(), "no event was emitted");
         assert!(ctx.executor.get().is_none(), "no executor was reached");
-        for program in ["claude", "opencode", "gh"] {
+        for program in ["claude", "opencode"] {
             assert_eq!(fake.launches(program), 0, "{program} was launched");
         }
+        assert_eq!(fake.launches("gh"), 1, "only the head read runs");
     }
 
     #[tokio::test]

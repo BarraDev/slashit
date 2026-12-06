@@ -335,6 +335,7 @@ mod tests {
                     scope: crate::domain::ProjectScope::Standalone,
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
+                    base_sync: Default::default(),
                     agent_type: crate::domain::AgentType::ClaudeCode,
                     agent_config: crate::domain::AgentConfig {
                         agent_type: crate::domain::AgentType::ClaudeCode,
@@ -347,6 +348,7 @@ mod tests {
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
+                    pr_review_defaults: Default::default(),
                 };
                 self.projects.write().await.insert(project_id, project);
             }
