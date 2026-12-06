@@ -394,14 +394,23 @@ fn current_file(tops: &[f64], scroll_top: f64) -> Option<usize> {
 
 /// The file being read in a pane. A pane scrolled to its bottom reads the last
 /// file: a short last file cannot bring its header to the top, so the header
-/// position alone would name the file before it. Unscrollable panes read from
-/// the top.
-fn current_in_view(tops: &[f64], scroll_top: f64, client: f64, end: f64) -> Option<usize> {
+/// position alone would name the file before it. A file the reader chose
+/// (`chosen`) whose header could not reach the top stays current there
+/// instead. Unscrollable panes read from the top.
+fn current_in_view(
+    tops: &[f64],
+    scroll_top: f64,
+    client: f64,
+    end: f64,
+    chosen: Option<usize>,
+) -> Option<usize> {
     let at_bottom = end > client && scroll_top + client >= end - SELECT_TOLERANCE;
-    if at_bottom {
-        tops.len().checked_sub(1)
-    } else {
-        current_file(tops, scroll_top)
+    if !at_bottom {
+        return current_file(tops, scroll_top);
+    }
+    match chosen {
+        Some(idx) if tops.get(idx).is_some_and(|&top| top > scroll_top + SELECT_TOLERANCE) => Some(idx),
+        _ => tops.len().checked_sub(1),
     }
 }
 
@@ -521,11 +530,17 @@ pub fn DiffViewer(
     // The scrolled pane of file sections, and the file at its top.
     let pane = NodeRef::<leptos::html::Div>::new();
     let current = RwSignal::new(None::<usize>);
+    // The file last jumped to or restored, until the reader scrolls elsewhere.
+    let chosen = StoredValue::new(None::<usize>);
     let on_scroll = move |_| {
         let Some(el) = pane.try_get_untracked().flatten() else { return };
         let tops = section_tops(&el);
         let top = f64::from(el.scroll_top());
-        let idx = current_in_view(&tops, top, f64::from(el.client_height()), f64::from(el.scroll_height()));
+        let picked = chosen.try_get_value().flatten();
+        let idx = current_in_view(&tops, top, f64::from(el.client_height()), f64::from(el.scroll_height()), picked);
+        if idx != picked {
+            chosen.try_set_value(None);
+        }
         current.try_set(idx);
         let anchor = idx.and_then(|idx| paths.try_with_value(|p| anchor_at(p, &tops, idx, top)).flatten());
         memory.try_update_value(|m| m.anchor = anchor);
@@ -541,18 +556,26 @@ pub fn DiffViewer(
             let anchor = memory.try_with_value(|m| m.anchor.clone()).flatten();
             let end = f64::from(el.scroll_height());
             let restored = anchor.and_then(|anchor| {
-                paths.try_with_value(|p| restored_scroll_top(&anchor, p, &tops, end)).flatten()
+                paths
+                    .try_with_value(|p| {
+                        let idx = p.iter().position(|path| *path == anchor.path)?;
+                        Some((idx, restored_scroll_top(&anchor, p, &tops, end)?))
+                    })
+                    .flatten()
             });
-            if let Some(top) = restored {
+            if let Some((idx, top)) = restored {
+                chosen.try_set_value(Some(idx));
                 el.set_scroll_top(top.round() as i32);
             }
-            let idx = current_in_view(&tops, f64::from(el.scroll_top()), f64::from(el.client_height()), end);
+            let picked = chosen.try_get_value().flatten();
+            let idx = current_in_view(&tops, f64::from(el.scroll_top()), f64::from(el.client_height()), end, picked);
             current.try_set(idx);
         });
     });
     // Open a file and bring its header to the top of the pane.
     let jump = move |idx: usize, collapsed: RwSignal<bool>| {
         collapsed.set(false);
+        chosen.set_value(Some(idx));
         current.set(Some(idx));
         request_animation_frame(move || {
             let Some(el) = pane.try_get_untracked().flatten() else { return };
@@ -985,11 +1008,27 @@ mod tests {
         // Sections at 0 and 1200 in a 600px pane scrolling to 1300px: the
         // second file cannot reach the top, so the bottom names it.
         let tops = [0.0, 1200.0];
-        assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0), Some(1));
-        assert_eq!(current_in_view(&tops, 500.0, 600.0, 1300.0), Some(0));
+        assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0, None), Some(1));
+        assert_eq!(current_in_view(&tops, 500.0, 600.0, 1300.0, None), Some(0));
         // A pane that does not scroll reads from the top, not the bottom.
-        assert_eq!(current_in_view(&[0.0], 0.0, 600.0, 600.0), Some(0));
-        assert_eq!(current_in_view(&[], 0.0, 600.0, 1300.0), None);
+        assert_eq!(current_in_view(&[0.0], 0.0, 600.0, 600.0, None), Some(0));
+        assert_eq!(current_in_view(&[], 0.0, 600.0, 1300.0, None), None);
+    }
+
+    #[test]
+    fn a_chosen_file_that_cannot_reach_the_top_stays_current_at_the_bottom() {
+        // A 600px pane scrolling to 1300px: choosing b.rs asks for 1200 and
+        // the browser stops at 700, the bottom.
+        let tops = [0.0, 1200.0, 1250.0];
+        assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0, Some(1)), Some(1));
+        // Scrolled to the bottom without a choice, the last file is read.
+        assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0, None), Some(2));
+        // A chosen file whose header the reader has scrolled past is not kept.
+        assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0, Some(0)), Some(2));
+        // Away from the bottom, the header position decides, whatever was chosen.
+        assert_eq!(current_in_view(&tops, 500.0, 600.0, 1300.0, Some(1)), Some(0));
+        // A choice beyond the files does not panic.
+        assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0, Some(9)), Some(2));
     }
 
     #[test]
