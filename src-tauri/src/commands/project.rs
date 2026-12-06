@@ -1539,6 +1539,8 @@ pub(crate) mod tests {
         async fn is_task_running(&self, task_id: Uuid) -> bool {
             self.running.contains(&task_id)
         }
+
+        fn supersede_pending_stop(&self, _task_id: Uuid) {}
     }
 
     fn no_repositories() -> RwLock<HashMap<Uuid, crate::domain::Repository>> {
