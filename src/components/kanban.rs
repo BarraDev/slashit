@@ -4063,7 +4063,7 @@ mod tests {
     fn a_failed_attestation_refreshes_stages_only_for_the_opening_shown() {
         let owner = Owner::new();
         let dialog = dialog(&owner);
-        dialog.open(task_with_plan_for_pr(1, 101));
+        dialog.open(task_with_plan_for_pr(1, 101), crate::models::PrReviewDefaults::default());
         let opening_a = dialog.opening().expect("A is shown");
         let attest_error = owner.with(|| RwSignal::new(None::<String>));
 
@@ -4071,7 +4071,7 @@ mod tests {
         assert_eq!(attest_error.get_untracked().as_deref(), Some("not confirmed durable"));
         assert_eq!(dialog.stage_refresh.get_untracked(), 1);
 
-        dialog.open(task_with_plan_for_pr(2, 202));
+        dialog.open(task_with_plan_for_pr(2, 202), crate::models::PrReviewDefaults::default());
         attest_error.set(None);
         dialog.attestation_failed(opening_a, attest_error, "late failure".to_string());
         assert_eq!(attest_error.get_untracked(), None, "A's failure must not reach B");
