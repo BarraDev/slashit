@@ -150,7 +150,7 @@ test.describe('Project Selection', () => {
       await page.waitForTimeout(500);
       
       // Kanban should be visible
-      const kanban = page.locator('h1:has-text("Kanban"), *:has-text("Kanban Board")');
+      const kanban = page.locator('h1:has-text("Tasks")');
       if (await kanban.count() > 0) {
         await expect(kanban.first()).toBeVisible();
       }
