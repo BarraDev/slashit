@@ -189,7 +189,7 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
                                 (Some(base), _) => view! {
                                     <p class="text-sm text-green-400" data-testid="repository-ready">
                                         {match base.source {
-                                            BaseSource::Remote if r.base_sync == BaseSync::FetchRemote => format!("Ready. Each new task fetches origin's default branch {} first and starts from the commit that fetch brings (last fetched: {}), not from unpushed local commits.", base.branch, short(&base.commit)),
+                                            BaseSource::Remote if r.base_sync == BaseSync::FetchRemote => format!("Ready. A new, non-stacked task checkout fetches origin's default branch {} and starts from that fetched commit (last fetched: {}). Existing checkouts are adopted without fetching; stacked tasks start from their dependency.", base.branch, short(&base.commit)),
                                             BaseSource::Remote => format!("Ready. New tasks start from origin's default branch {} ({}).", base.branch, short(&base.commit)),
                                             BaseSource::Local if r.prefers_local => format!("Ready. New tasks start from the local branch {} ({}), as you chose. Origin is not consulted.", base.branch, short(&base.commit)),
                                             BaseSource::Local => format!("Ready. New tasks start from the local branch {} ({}).", base.branch, short(&base.commit)),
@@ -202,7 +202,7 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
                                 (None, None) => match pending_fetch {
                                     Some(branch) => view! {
                                         <p class="text-sm text-sky-400" data-testid="repository-pending-fetch">
-                                            {format!("Ready, pending synchronization. Origin's default branch {branch} has not been fetched here yet; the next new task fetches it first and starts from the commit that fetch brings. If the fetch fails, the task is not started.")}
+                                            {format!("Ready, pending synchronization. Origin's default branch {branch} has not been fetched here yet. A new, non-stacked checkout will fetch it before starting; existing checkouts are adopted without fetching, and stacked tasks start from their dependency. A failed fetch refuses that new checkout.")}
                                         </p>
                                     }.into_any(),
                                     None => ().into_any(),

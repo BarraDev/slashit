@@ -7573,6 +7573,35 @@ branch refs/heads/some-other-branch
         assert_eq!(all_refs(repo_path), refs_before);
     }
 
+    /// FetchRemote admission checks every held commit against the fetched
+    /// base, even when a different local branch contains the held commit.
+    #[tokio::test]
+    async fn a_fetched_remote_base_must_contain_every_held_commit() {
+        let tmp = create_temp_git_repo();
+        let repo_path = tmp.path().to_str().unwrap();
+        run_git(repo_path, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(tmp.path().join("held.txt"), "held\n").unwrap();
+        run_git(repo_path, &["add", "held.txt"]);
+        run_git(repo_path, &["commit", "-q", "-m", "held work"]);
+        let held_commit = run_git(repo_path, &["rev-parse", "HEAD"]);
+        run_git(repo_path, &["checkout", "-q", "main"]);
+        let refs_before = all_refs(repo_path);
+
+        let refused = test_manager()
+            .create_or_adopt_holding(
+                repo_path,
+                "task-0a1b2c3d",
+                None,
+                BaseSync::FetchRemote,
+                std::slice::from_ref(&held_commit),
+            )
+            .await
+            .expect_err("fetched base lacks the dependency commit");
+
+        assert!(refused.message.contains(&held_commit), "{}", refused.message);
+        assert_eq!(all_refs(repo_path), refs_before, "no task ref was created");
+    }
+
     /// A checkout exactly as its creation left it is taken back whole: the
     /// worktree, its registration and the branch.
     #[tokio::test]
