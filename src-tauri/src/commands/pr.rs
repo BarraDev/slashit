@@ -33,7 +33,7 @@ pub use unconfirmed::*;
 
 /// Parse a GitHub PR URL into an ExternalRef::GithubPr
 pub(crate) fn parse_pr_url_to_ref(pr_url: &str) -> Option<ExternalRef> {
-    let parts: Vec<&str> = pr_url.trim_end_matches('/').split('/').collect();
+    let parts: Vec<&str> = pr_url_address(pr_url).trim_end_matches('/').split('/').collect();
     let pull_idx = parts.iter().position(|&p| p == "pull")?;
     let gh_idx = parts.iter().position(|&p| p == "github.com")?;
     if gh_idx + 2 >= pull_idx {
@@ -50,8 +50,14 @@ pub(crate) fn parse_pr_url_to_ref(pr_url: &str) -> Option<ExternalRef> {
     })
 }
 
+/// The address part of a PR URL. A query string or fragment is not part of it,
+/// so `pull/42#issuecomment-1` addresses pull request 42.
+fn pr_url_address(pr_url: &str) -> &str {
+    pr_url.split(['?', '#']).next().unwrap_or(pr_url)
+}
+
 fn parse_pr_url(pr_url: &str) -> Result<(String, String), String> {
-    let parts: Vec<&str> = pr_url.trim_end_matches('/').split('/').collect();
+    let parts: Vec<&str> = pr_url_address(pr_url).trim_end_matches('/').split('/').collect();
     let pull_idx = parts
         .iter()
         .position(|&p| p == "pull")
@@ -9614,20 +9620,21 @@ pub async fn refresh_pr_status(
     let keys: Vec<crate::pr_status::PrKey> = {
         let tasks = state.task.tasks.read().await;
         let task = tasks.get(&task_uuid).ok_or("Task not found")?;
-        task.external_refs
-            .iter()
-            .filter_map(|r| match r {
-                ExternalRef::GithubPr {
-                    repo,
-                    number,
-                    state,
-                    merge_commit,
-                    ..
-                } if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) => {
-                    Some(crate::pr_status::PrKey::new(repo.clone(), *number))
-                }
-                _ => None,
-            })
+        let referenced = task.external_refs.iter().filter_map(|r| match r {
+            ExternalRef::GithubPr {
+                repo,
+                number,
+                state,
+                merge_commit,
+                ..
+            } if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) => {
+                Some(crate::pr_status::PrKey::new(repo.clone(), *number))
+            }
+            _ => None,
+        });
+        // A Task linked by `pr_url` alone has no reference to ask through.
+        referenced
+            .chain(crate::queue::executor::pr_url_only_key(task))
             .collect()
     };
     // Asked a few at a time, like the poll; applied in order afterwards, each
@@ -11523,6 +11530,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_pr_url_ignores_a_query_string_and_a_fragment() {
+        for url in [
+            "https://github.com/org/repo/pull/42?x=1",
+            "https://github.com/org/repo/pull/42#discussion_r1",
+        ] {
+            match parse_pr_url_to_ref(url).expect(url) {
+                ExternalRef::GithubPr { number, repo, .. } => {
+                    assert_eq!(number, 42, "{url}");
+                    assert_eq!(repo, "org/repo", "{url}");
+                }
+                _ => panic!("Expected GithubPr for {url}"),
+            }
+            // The strict parser the head and review checks use must agree with the poll's.
+            assert_eq!(parse_pr_url(url), Ok(("org/repo".to_string(), "42".to_string())), "{url}");
+        }
+    }
+
+    #[test]
     fn parse_pr_url_invalid_no_pull() {
         let result = parse_pr_url_to_ref("https://github.com/org/repo/issues/42");
         assert!(result.is_none());
@@ -11573,7 +11598,9 @@ mod tests {
                 !label.contains("fake-token") && !label.contains("fake-fragment"),
                 "{label}"
             );
-            assert_eq!(label, "<unrecognized pull request URL>");
+            // The query and fragment are dropped before parsing, so the label is
+            // the ordinary number-only form, with nothing from them.
+            assert_eq!(label, "#9");
         }
     }
 
