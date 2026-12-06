@@ -3426,6 +3426,43 @@ mod task_dependency_contract {
         }
     }
 
+    /// An explicit Automatic create with no reviewer is refused and writes no
+    /// Task. Its absence would otherwise create a Task whose review is skipped.
+    #[tokio::test]
+    async fn an_explicit_automatic_create_without_a_reviewer_writes_nothing() {
+        use crate::domain::task::ReviewMode::Automatic;
+        let project_id = Uuid::new_v4();
+        let (_tmp, _paths, app) = app_with(vec![], &[project_id]).await;
+
+        let refused = create_task(
+            GuiMutation::untracked(),
+            app.state(),
+            CreateTaskParams {
+                reviewer_model: None,
+                project_id: project_id.to_string(),
+                title: "Refused".to_string(),
+                description: None,
+                model: "default".to_string(),
+                planning_mode: false,
+                dependencies: vec![],
+                category: None,
+                priority: None,
+                complexity: None,
+                impact: None,
+                security_severity: None,
+                github_issue_url: None,
+                gitlab_issue_url: None,
+                linear_ticket_id: None,
+                review_mode: Some(Automatic),
+                provider: None,
+            },
+        )
+        .await;
+
+        assert!(refused.is_err(), "an explicit Automatic without a reviewer must be refused");
+        assert!(app.state::<crate::AppState>().task.tasks.read().await.is_empty());
+    }
+
     fn git(dir: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .current_dir(dir)
