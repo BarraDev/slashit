@@ -415,6 +415,8 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     // are offered, unchecked, and nothing is selected by reopening.
     click(driver, CLOSE, "Close").await?;
     await_gone(driver, MODAL, "the dialog after Close").await?;
+    // Sync and Apply results stay as toasts, which can cover the card menu.
+    dismiss_toasts(driver).await?;
     open_dialog(driver, executed).await?;
     await_count(driver, REPLY, 2).await?;
     for comment in [THREAD_TEST, PR_CHANGELOG] {
@@ -460,6 +462,8 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     // Closing discards the browser-only approval: reopening starts from the stored plan.
     click(driver, CLOSE, "Close").await?;
     await_gone(driver, MODAL, "the dialog after Close").await?;
+    // Sync and Apply results stay as toasts, which can cover the card menu.
+    dismiss_toasts(driver).await?;
     open_dialog(driver, executed).await?;
     await_count(driver, ITEM, 6).await?;
     if is_checked(driver, &item_part(THREAD_RETRY, ITEM_APPROVE)).await? {
