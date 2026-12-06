@@ -1154,6 +1154,10 @@ impl PrReviewDialog {
         self.opening() == Some(opening)
     }
 
+    fn can_apply(self) -> bool {
+        self.auto_push_ready.try_get_untracked().unwrap_or(false)
+    }
+
     /// Adopts the plan an operation of `opening` returned, and reports whether
     /// it did. A plan from an earlier opening is dropped, nothing else changes.
     fn adopt_plan(self, opening: ReviewOpening, plan: PrReviewPlan) -> bool {
@@ -1371,7 +1375,7 @@ fn PrReviewModal(
     };
 
     let on_apply = move |_| {
-        if !dialog.auto_push_ready.try_get_untracked().unwrap_or(false) {
+        if !dialog.can_apply() {
             return;
         }
         let Some(task_value) = task.get() else { return; };
@@ -3895,6 +3899,7 @@ mod tests {
             "the fresh Project default replaces the stale cached value"
         );
         assert!(dialog.auto_push_ready.get_untracked());
+        assert!(dialog.can_apply());
         dialog.show.set(false);
 
         assert!(dialog.open(column_task(2, "b"), Default::default()));
@@ -3903,6 +3908,40 @@ mod tests {
             !dialog.auto_push_ready.get_untracked(),
             "each opening waits for its own Project read"
         );
+    }
+
+    #[test]
+    fn apply_waits_until_the_fresh_project_default_read_settles() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let cached_on = crate::models::PrReviewDefaults { auto_push: true };
+
+        assert!(dialog.open(column_task(1, "a"), cached_on));
+        let opening = dialog.opening().expect("the dialog shows task a");
+        assert!(!dialog.can_apply(), "cached on cannot authorize Apply");
+
+        assert!(dialog.adopt_saved_auto_push(opening, cached_on, Some(Default::default())));
+        assert!(!dialog.auto_push.get_untracked());
+        assert!(dialog.can_apply(), "the fresh off value has settled");
+    }
+
+    #[test]
+    fn a_project_default_read_from_an_earlier_dialog_opening_is_ignored() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let on = crate::models::PrReviewDefaults { auto_push: true };
+        let off = crate::models::PrReviewDefaults::default();
+
+        assert!(dialog.open(column_task(1, "a"), on));
+        let opening_a = dialog.opening().expect("the dialog shows task a");
+        assert!(dialog.open(column_task(2, "b"), off));
+        let opening_b = dialog.opening().expect("the dialog shows task b");
+
+        assert!(!dialog.adopt_saved_auto_push(opening_a, on, Some(on)));
+        assert!(!dialog.auto_push.get_untracked());
+        assert!(!dialog.can_apply());
+        assert!(dialog.adopt_saved_auto_push(opening_b, off, Some(off)));
+        assert!(dialog.can_apply());
     }
 
     /// A failed Project read must not leave Auto-push on just because the
