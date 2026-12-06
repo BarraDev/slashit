@@ -15,9 +15,6 @@ use crate::events::{EventSink, SharedEventSink};
 use crate::queue::QueueManager;
 use crate::queue::admission::{Admission, AdmissionPermit};
 use super::retained_trees::{self, Attempt, RetainedTrees};
-use crate::process_tree::StopOutcome;
-#[cfg(test)]
-use crate::process_tree::UnconfirmedTree;
 use crate::queue::coderabbit::{self, CodeRabbitReview};
 use crate::queue::prompt::{build_fix_prompt, build_review_prompt, build_run_prompt};
 use crate::queue::start_guard::StartGuard;
@@ -157,14 +154,14 @@ fn workspace_context(root: &std::path::Path) -> WorkspaceContext {
 struct StartFailure {
     message: String,
     refused_before_spawn: bool,
-    /// Resolves once the process the start spawned has been reaped. Present only
-    /// for a failure after a spawn; see `OpenCodeStartError::reaped`.
-    reaped: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// True only when the shared supervisor has not confirmed the process tree
+    /// ended. Its ProcessAuthority remains in the Task registry for recheck.
+    owner_remains: bool,
 }
 
 impl StartFailure {
     fn refused(message: String) -> Self {
-        Self { message, refused_before_spawn: true, reaped: None }
+        Self { message, refused_before_spawn: true, owner_remains: false }
     }
 }
 
@@ -251,6 +248,7 @@ async fn start_opencode_run(
     model: Option<String>,
     instructions: Option<String>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
+    register: impl FnOnce(crate::process_tree::ProcessAuthority),
 ) -> Result<CodingRunner, StartFailure> {
     if let Some(message) = opencode_refusal(model.as_deref()) {
         return Err(StartFailure::refused(message));
@@ -271,12 +269,15 @@ async fn start_opencode_run(
             instructions,
         },
         lease,
+        register,
     )
     .await
-    .map_err(|e| StartFailure {
-        message: e.message,
-        refused_before_spawn: false,
-        reaped: e.reaped,
+    .map_err(|error| {
+        StartFailure {
+            message: error.to_string(),
+            refused_before_spawn: !error.spawned(),
+            owner_remains: error.owner_remains(),
+        }
     })
 }
 
@@ -285,8 +286,10 @@ async fn start_opencode_run(
 fn opencode_start_failure(failure: StartFailure) -> LaunchError {
     if failure.refused_before_spawn {
         LaunchError::before_spawn(failure.message)
-    } else {
+    } else if failure.owner_remains {
         LaunchError::after_spawn(failure.message)
+    } else {
+        LaunchError::ended_after_spawn(failure.message)
     }
 }
 
@@ -294,11 +297,13 @@ fn opencode_start_failure(failure: StartFailure) -> LaunchError {
 /// after the spawn carries the report of its process's end, so the interrupted
 /// start waits for it rather than treating the failure as nothing spawned.
 fn claude_start_failure(error: LaunchError) -> StartFailure {
-    let (message, spawned, reaped) = error.into_parts();
+    let message = error.to_string();
+    let spawned = error.spawned();
+    let owner_remains = error.owner_remains();
     StartFailure {
         message,
         refused_before_spawn: !spawned,
-        reaped,
+        owner_remains,
     }
 }
 
@@ -1558,6 +1563,23 @@ fn release_retained_tree(
     drop(held);
 }
 
+type TaskProcessRegistrationSlot = Arc<std::sync::Mutex<Vec<retained_trees::LiveRegistration>>>;
+
+fn task_process_registration_slot() -> TaskProcessRegistrationSlot {
+    Arc::new(std::sync::Mutex::new(Vec::new()))
+}
+
+fn register_task_process(
+    trees: &RetainedTrees,
+    task_id: Uuid,
+    slot: &TaskProcessRegistrationSlot,
+    authority: crate::process_tree::ProcessAuthority,
+) {
+    slot.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(retained_trees::register_live(trees, task_id, authority));
+}
+
 /// Whether an execution or an AI review still owns `task_id`. Its owner ends
 /// with its own announcement, so a release for the task must not announce a
 /// Stopped meanwhile. Callers hold the task's lease, which every owner
@@ -1572,8 +1594,12 @@ async fn run_owns_task(
 
 /// Keeps `tree` registered for `task_id` as an attempt no review owns.
 #[cfg(test)]
-fn retain_unconfirmed_tree(trees: &RetainedTrees, task_id: Uuid, tree: UnconfirmedTree) {
-    retained_trees::retain(trees, task_id, tree);
+fn retain_unconfirmed_tree(
+    trees: &RetainedTrees,
+    task_id: Uuid,
+    authority: crate::process_tree::ProcessAuthority,
+) {
+    retained_trees::retain(trees, task_id, authority);
 }
 
 /// The longest a Stop waits for a check that holds an attempt. A check is bounded
@@ -2455,66 +2481,46 @@ const START_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_sec
 /// never dies cannot fill the run's output with identical lines.
 const START_STOP_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Makes one attempt to end a provider start that a stop interrupted: polls it
-/// to its end under a bound, then ends and reaps the process it produced under a
-/// bound. `runner` keeps a started run between attempts. `Ok` means the end is
-/// confirmed; `Err` means it is not yet, and the caller must keep `start` and
-/// `runner` alive and try again rather than drop them.
-/// Waits, bounded, for a reap report kept from an earlier attempt. The report is
-/// kept until it arrives, so a later attempt waits for the same process.
-async fn await_reap(reaped: &mut Option<tokio::sync::oneshot::Receiver<()>>) -> Result<(), String> {
-    let Some(report) = reaped.as_mut() else {
-        return Ok(());
-    };
-    match tokio::time::timeout(START_REAP_TIMEOUT, report).await {
-        Ok(Ok(())) => {
-            *reaped = None;
-            Ok(())
-        }
-        Ok(Err(_)) => Err(
-            "The provider started and was stopped, but its process end was not reported.".to_string(),
-        ),
-        Err(_) => Err(format!(
-            "The provider started and was stopped, but its process was not confirmed reaped within {} seconds.",
-            START_REAP_TIMEOUT.as_secs()
-        )),
-    }
-}
-
+/// Makes one bounded attempt to settle a provider start interrupted by Stop.
+/// `failure` records a completed start error so later attempts recheck its
+/// registered ProcessAuthority instead of polling a completed future again.
+/// `runner` keeps a successfully started run between attempts. `Ok` means the
+/// process tree is confirmed ended; `Err` means the caller must retain all
+/// owners and retry.
 async fn end_interrupted_start(
     start: std::pin::Pin<&mut impl std::future::Future<Output = Result<CodingRunner, StartFailure>>>,
     runner: &mut Option<CodingRunner>,
-    reaped: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    failure: &mut Option<StartFailure>,
+    registrations: &TaskProcessRegistrationSlot,
 ) -> Result<(), String> {
-    if reaped.is_some() {
-        return await_reap(reaped).await;
-    }
-    if runner.is_none() {
+    if runner.is_none() && failure.is_none() {
         match tokio::time::timeout(START_END_TIMEOUT, start).await {
-            // A refused start never spawned a process.
-            Ok(Err(failure)) if failure.refused_before_spawn => return Ok(()),
-            // A failure after a spawn is ended only once its process is reaped.
-            Ok(Err(failure)) => {
-                if let Some(report) = failure.reaped {
-                    *reaped = Some(report);
-                    return await_reap(reaped).await;
-                }
-                // No report: nothing was spawned by this start. Every Claude failure
-                // after its spawn carries a report, so only an OpenCode failure before
-                // its spawn reaches this arm.
-                return Ok(());
-            }
+            // A start that created no process, or whose supervisor confirmed
+            // termination, leaves no owner behind.
+            Ok(Err(failure)) if !failure.owner_remains => return Ok(()),
+            Ok(Err(start_error)) => *failure = Some(start_error),
             Ok(Ok(started)) => *runner = Some(started),
             Err(_) => {
+                let ownership = recheck_start_registrations(registrations).await;
+                let ownership = match ownership {
+                    Ok(()) => "The registered process tree is confirmed ended; the start operation is still settling.".to_string(),
+                    Err(reason) => reason,
+                };
                 return Err(format!(
-                    "The provider was still starting {} seconds after it was stopped; its start is kept, and its process group is not yet confirmed ended.",
-                    START_END_TIMEOUT.as_secs()
+                    "The provider was still starting {} seconds after it was stopped; its start stays owned. {}",
+                    START_END_TIMEOUT.as_secs(),
+                    ownership,
                 ));
             }
         }
     }
+    if let Some(failure) = failure.as_ref() {
+        return recheck_start_registrations(registrations)
+            .await
+            .map_err(|reason| format!("The provider start failed: {}. {reason}", failure.message));
+    }
     let Some(started) = runner.as_ref() else {
-        return Ok(());
+        return Err("The provider start has not settled; its registered process owner remains held.".into());
     };
     match tokio::time::timeout(START_REAP_TIMEOUT, started.kill()).await {
         Ok(Ok(())) => {
@@ -2528,6 +2534,36 @@ async fn end_interrupted_start(
             "The provider started and was stopped, but its process group was not confirmed ended within {} seconds.",
             START_REAP_TIMEOUT.as_secs()
         )),
+    }
+}
+
+/// Rechecks every ProcessAuthority captured by this start's Task registration
+/// slot. The slot retains each guard until the enclosing Worker returns.
+async fn recheck_start_registrations(
+    registrations: &TaskProcessRegistrationSlot,
+) -> Result<(), String> {
+    let authorities = registrations
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .map(retained_trees::LiveRegistration::authority)
+        .collect::<Vec<_>>();
+    if authorities.is_empty() {
+        return Err("No registered process authority is available for recovery; the start remains unresolved.".into());
+    }
+    let mut unresolved = Vec::new();
+    for authority in authorities {
+        if retained_trees::confirmed(&authority) {
+            continue;
+        }
+        if let Err(reason) = authority.end(START_REAP_TIMEOUT).await {
+            unresolved.push(reason);
+        }
+    }
+    if unresolved.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("The provider process tree is still unconfirmed: {}", unresolved.join("; ")))
     }
 }
 
@@ -6978,6 +7014,12 @@ impl TaskExecutor {
         let storage = self.storage.clone();
         let working_dir_for_commit = working_dir.clone();
         let run_tools = self.run_tools.clone();
+        let task_trees = self.unconfirmed_trees.clone();
+        let process_registrations = task_process_registration_slot();
+        let opencode_slot = process_registrations.clone();
+        let claude_slot = process_registrations.clone();
+        let opencode_trees = task_trees.clone();
+        let claude_trees = task_trees;
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         // Named before the future exists so the registered run can already be
         // asked its status; the future records the execution under this id.
@@ -7012,6 +7054,9 @@ impl TaskExecutor {
         });
 
         let handle = tokio::spawn(async move {
+            // Keep each registered shared authority reachable until this
+            // execution has completed its normal, failure or cancellation path.
+            let _process_registrations = process_registrations;
             // Held for the whole life of this future, not just the
             // synchronous call that started it: capacity is returned when
             // `_permit` drops, which is exactly when this future -- the
@@ -7045,6 +7090,14 @@ impl TaskExecutor {
                         task_model,
                         workspace_context.clone(),
                         lease,
+                        move |authority| {
+                            register_task_process(
+                                &opencode_trees,
+                                task_id,
+                                &opencode_slot,
+                                authority,
+                            );
+                        },
                     )
                     .await
                 } else {
@@ -7077,7 +7130,14 @@ impl TaskExecutor {
                         // hooks, stay out of the run. The project's CLAUDE.md still loads.
                         isolate_customizations: true,
                         json_schema: None,
-                    }, lease)
+                    }, lease, move |authority| {
+                        register_task_process(
+                            &claude_trees,
+                            task_id,
+                            &claude_slot,
+                            authority,
+                        );
+                    })
                     .await
                     .map_err(claude_start_failure)
                 };
@@ -7145,12 +7205,19 @@ impl TaskExecutor {
                     // dropping signals the group without reaping it. A stop that
                     // waits on this owner is refused, not answered as ended.
                     let mut interrupted_runner = None;
-                    let mut interrupted_reaped = None;
+                    let mut interrupted_failure = None;
                     let mut delay = START_END_TIMEOUT;
                     let mut attempts: u32 = 0;
                     let mut last_report: Option<std::time::Instant> = None;
                     loop {
-                        match end_interrupted_start(start.as_mut(), &mut interrupted_runner, &mut interrupted_reaped).await {
+                        match end_interrupted_start(
+                            start.as_mut(),
+                            &mut interrupted_runner,
+                            &mut interrupted_failure,
+                            &_process_registrations,
+                        )
+                        .await
+                        {
                             Ok(()) => break,
                             Err(message) => {
                                 attempts = attempts.saturating_add(1);
@@ -8300,12 +8367,58 @@ impl TaskExecutor {
         config: ClaudeRunConfig,
         lease: Option<crate::agents::provider_lease::ProviderLease>,
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
+        trees: &RetainedTrees,
+        task_id: Uuid,
     ) -> Result<Option<AgentRun>, LaunchError> {
-        Self::run_started_cancellably(
-            async move { CodingRunner::start_claude(config, lease).await },
+        let registrations = task_process_registration_slot();
+        let register_slot = registrations.clone();
+        let trees = trees.clone();
+        let run = Self::run_started_cancellably(
+            async move {
+                CodingRunner::start_claude(config, lease, move |authority| {
+                    register_task_process(&trees, task_id, &register_slot, authority);
+                })
+                .await
+            },
             cancelled,
         )
-        .await
+        .await;
+        drop(registrations);
+        run
+    }
+
+    // These inputs are the provider request plus its cancellation and Task-owner hooks.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_cancellable_opencode(
+        prompt: String,
+        working_dir: String,
+        model: Option<String>,
+        instructions: Option<String>,
+        lease: Option<crate::agents::provider_lease::ProviderLease>,
+        cancelled: &mut tokio::sync::watch::Receiver<bool>,
+        trees: &RetainedTrees,
+        task_id: Uuid,
+    ) -> Result<Option<AgentRun>, LaunchError> {
+        let registrations = task_process_registration_slot();
+        let register_slot = registrations.clone();
+        let trees = trees.clone();
+        let start = async move {
+            start_opencode_run(
+                prompt,
+                working_dir,
+                model,
+                instructions,
+                lease,
+                move |authority| {
+                    register_task_process(&trees, task_id, &register_slot, authority);
+                },
+            )
+            .await
+            .map_err(opencode_start_failure)
+        };
+        let run = Self::run_started_cancellably(start, cancelled).await;
+        drop(registrations);
+        run
     }
 
     /// [`Self::run_cancellable_agent`] for any provider: `start` launches the
@@ -8857,7 +8970,9 @@ impl TaskExecutor {
 
         let tasks = self.tasks.clone();
         let reviewing_handles = self.reviewing_handles.clone();
-        let unconfirmed_trees_for_review = self.unconfirmed_trees.clone();
+        let unconfirmed_trees_for_claude = self.unconfirmed_trees.clone();
+        let unconfirmed_trees_for_coderabbit = self.unconfirmed_trees.clone();
+        let unconfirmed_trees_for_fix = self.unconfirmed_trees.clone();
         let events = self.events.clone();
         let storage = self.storage.clone();
         // The residue record is written under the lease only for each short
@@ -9027,6 +9142,8 @@ impl TaskExecutor {
                     },
                     None,
                     &mut cancelled_for_claude,
+                    &unconfirmed_trees_for_claude,
+                    task_id,
                 )
                 .await
                 {
@@ -9079,7 +9196,7 @@ impl TaskExecutor {
                     &base_commit,
                     &mut cancelled_for_coderabbit,
                     coderabbit::REVIEW_TIMEOUT,
-                    &unconfirmed_trees_for_review,
+                    &unconfirmed_trees_for_coderabbit,
                     task_id,
                 )
                 .await
@@ -9321,6 +9438,8 @@ impl TaskExecutor {
                                     },
                                     fix_lease,
                                     &mut cancelled,
+                                    &unconfirmed_trees_for_fix,
+                                    task_id,
                                 )
                                 .await
                             }
@@ -9330,19 +9449,15 @@ impl TaskExecutor {
                             // process, so it counts as a run that may have edited.
                             CodingProvider::OpenCode => {
                                 let opencode_dir = working_dir.clone();
-                                Self::run_started_cancellably(
-                                    async move {
-                                        start_opencode_run(
-                                            fix_prompt,
-                                            opencode_dir,
-                                            fix_model,
-                                            None,
-                                            fix_lease,
-                                        )
-                                        .await
-                                        .map_err(opencode_start_failure)
-                                    },
+                                Self::run_cancellable_opencode(
+                                    fix_prompt,
+                                    opencode_dir,
+                                    fix_model,
+                                    None,
+                                    fix_lease,
                                     &mut cancelled,
+                                    &unconfirmed_trees_for_fix,
+                                    task_id,
                                 )
                                 .await
                             }
@@ -9895,7 +10010,7 @@ impl TaskExecutor {
             }
             // A check that holds the attempt is bounded, so the wait is too: a
             // Stop does not hold the lifecycle lease indefinitely.
-            let Ok(mut tree) =
+            let Ok(tree) =
                 tokio::time::timeout(SETTLE_LOCK_BOUND, attempt.tree.lock()).await
             else {
                 return Err(format!(
@@ -9909,7 +10024,7 @@ impl TaskExecutor {
                 released = true;
                 continue;
             }
-            if tree.recheck().await == StopOutcome::Uncertain {
+            if tree.end(crate::process_tree::CONFIRM_WAIT).await.is_err() {
                 attempt.settle();
                 return Err(format!(
                     "the processes of an earlier AI review for task {task_id} are not \
@@ -9956,7 +10071,7 @@ impl TaskExecutor {
         for (task_id, attempt) in entries {
             // The guard, held for the whole check, keeps a second check out, and
             // keeps a live review's own run out of this check.
-            let Ok(mut guard) = attempt.tree.clone().try_lock_owned() else {
+            let Ok(guard) = attempt.tree.clone().try_lock_owned() else {
                 continue;
             };
             // Taken after the lock: a Stop may have released this attempt between
@@ -9973,7 +10088,7 @@ impl TaskExecutor {
             let running_handles = self.running_handles.clone();
             let reviewing_handles = self.reviewing_handles.clone();
             tokio::spawn(async move {
-                if guard.recheck().await == StopOutcome::Confirmed {
+                if guard.end(crate::process_tree::CONFIRM_WAIT).await.is_ok() {
                     drop(guard);
                     // The attempt stays registered, so admission is still refused,
                     // until the release below. The release, and the settle of a
@@ -23893,6 +24008,7 @@ VERDICT: APPROVED"
                     Some("ollama/llama3.2:3b".to_string()),
                     None,
                     None,
+                    |_| {},
                 );
                 let outcome = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -24899,28 +25015,28 @@ VERDICT: APPROVED"
             execution.release.send(()).expect("the execution is still waiting for release");
         }
 
-        /// Spawns a real `sleep` under a tree owner, stops it with the stop
-        /// outcome forced to `Uncertain` (the process still ends), and retains
-        /// it for `task_id`. The fault is injected once per stop or check, so
-        /// the test controls which checks are unconfirmed.
-        #[cfg(unix)]
+        /// Registers one shared authority after an unconfirmed end. Its fake
+        /// supervisor confirms only after the requested number of rechecks.
         async fn retain_unconfirmed_sleep(
             executor: &TaskExecutor,
             task_id: Uuid,
             unconfirmed_checks: usize,
         ) {
-            let mut command = tokio::process::Command::new("sleep");
-            command.arg("300").kill_on_drop(true);
-            let (mut child, owner) =
-                crate::process_tree::TreeOwner::spawn(&mut command).expect("test setup: spawn");
-            // The first stop reports the forced outcome; the rest of the count
-            // is for the checks that follow.
-            owner.force_uncertain_outcomes(unconfirmed_checks + 1);
-            assert_eq!(owner.stop(&mut child).await, StopOutcome::Uncertain);
+            let authority = crate::process_tree::fake_authority(move |attempt| {
+                attempt >= unconfirmed_checks + 2
+            })
+            .0;
+            assert!(
+                authority
+                    .end(crate::process_tree::CONFIRM_WAIT)
+                    .await
+                    .is_err(),
+                "the initial stop remains unconfirmed"
+            );
             retain_unconfirmed_tree(
                 &executor.unconfirmed_trees,
                 task_id,
-                UnconfirmedTree { owner, child },
+                authority,
             );
         }
 
@@ -24928,7 +25044,6 @@ VERDICT: APPROVED"
         /// replacement run, a PR helper and a new review are all refused, and a
         /// Stop is refused, until a check confirms the tree gone. The task's
         /// status is not touched on the way.
-        #[cfg(unix)]
         #[tokio::test]
         async fn a_retained_tree_keeps_its_task_owned_until_a_check_confirms_it() {
             let (executor, _temps) = test_executor();
@@ -25048,18 +25163,14 @@ VERDICT: APPROVED"
             executor.tasks.write().await.insert(task_id, task);
 
             // The review's own termination is uncertain on its first check.
-            let mut command = tokio::process::Command::new("sleep");
-            command.arg("300").kill_on_drop(true);
-            let (mut child, owner) =
-                crate::process_tree::TreeOwner::spawn(&mut command).expect("test setup: spawn");
-            owner.force_uncertain_outcomes(1);
-            assert_eq!(owner.stop(&mut child).await, StopOutcome::Uncertain);
+            let authority = crate::process_tree::fake_authority(|attempt| attempt >= 2).0;
+            assert!(authority.end(crate::process_tree::CONFIRM_WAIT).await.is_err());
             let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
             let trees = executor.unconfirmed_trees.clone();
             let handle = tokio::spawn(async move {
                 let _ = cancelled.changed().await;
                 // The review retains its tree in the same step that it ends.
-                retain_unconfirmed_tree(&trees, task_id, UnconfirmedTree { owner, child });
+                retain_unconfirmed_tree(&trees, task_id, authority);
             });
             executor
                 .reviewing_handles
@@ -25472,16 +25583,14 @@ VERDICT: APPROVED"
             let task = reviewing_task(Uuid::new_v4(), repo.path().to_str().unwrap(), &base_commit);
             let task_id = task.id;
             executor.tasks.write().await.insert(task_id, task);
-            let mut command = tokio::process::Command::new("sleep");
-            command.arg("300").kill_on_drop(true);
-            let (child, owner) =
-                crate::process_tree::TreeOwner::spawn(&mut command).expect("test setup: spawn");
-            let (attempt, guard) = retained_trees::register_live(
+            let authority = crate::process_tree::fake_authority(|_| true).0;
+            let registration = retained_trees::register_live(
                 &executor.unconfirmed_trees,
                 task_id,
-                UnconfirmedTree { owner, child },
+                authority,
             );
-            drop(guard);
+            let attempt = registration.attempt().clone();
+            drop(registration);
 
             assert!(executor.retains_tree(task_id));
             assert!(executor.is_task_running(task_id).await);
@@ -25621,14 +25730,11 @@ VERDICT: APPROVED"
                 locked_at_emit: locked_at_emit.clone(),
             });
             let task_id = Uuid::new_v4();
-            let mut command = tokio::process::Command::new("sleep");
-            command.arg("300").kill_on_drop(true);
-            let (child, owner) =
-                crate::process_tree::TreeOwner::spawn(&mut command).expect("test setup: spawn");
+            let authority = crate::process_tree::fake_authority(|_| false).0;
             let attempt = retained_trees::retain(
                 &trees,
                 task_id,
-                UnconfirmedTree { owner, child },
+                authority,
             );
 
             release_retained_tree(&trees, &events, task_id, &attempt, true);
@@ -25642,17 +25748,13 @@ VERDICT: APPROVED"
         /// so the next check confirms it.
         #[cfg(unix)]
         async fn live_review_retaining_on_cancel(executor: &Arc<TaskExecutor>, task_id: Uuid) {
-            let mut command = tokio::process::Command::new("sleep");
-            command.arg("300").kill_on_drop(true);
-            let (mut child, owner) =
-                crate::process_tree::TreeOwner::spawn(&mut command).expect("test setup: spawn");
-            owner.force_uncertain_outcomes(1);
-            assert_eq!(owner.stop(&mut child).await, StopOutcome::Uncertain);
+            let authority = crate::process_tree::fake_authority(|attempt| attempt >= 2).0;
+            assert!(authority.end(crate::process_tree::CONFIRM_WAIT).await.is_err());
             let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
             let trees = executor.unconfirmed_trees.clone();
             let handle = tokio::spawn(async move {
                 let _ = cancelled.changed().await;
-                retain_unconfirmed_tree(&trees, task_id, UnconfirmedTree { owner, child });
+                retain_unconfirmed_tree(&trees, task_id, authority);
             });
             executor
                 .reviewing_handles
@@ -34139,77 +34241,95 @@ mod interrupted_start_tests {
     use std::future::ready;
 
     #[tokio::test]
-    async fn a_failed_start_is_not_ended_while_its_process_is_unreaped() {
-        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
-        let failure = Err(StartFailure {
-            message: "spawned".into(),
-            refused_before_spawn: false,
-            reaped: Some(unreaped),
-        });
-        let mut start = std::pin::pin!(ready(failure));
-        let (mut runner, mut reaped) = (None, None);
-        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
-        // Keeps the sender alive, so the report never arrives.
-        let _keep = report;
-        assert!(result.is_err(), "an unreaped process must not be reported ended");
-        assert!(reaped.is_some(), "the report is kept for the next attempt");
+    async fn an_uncertain_failed_start_is_rechecked_without_repolling_and_releases_admission_after_confirmation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        let task_id = Uuid::new_v4();
+        let trees = RetainedTrees::default();
+        let registrations = task_process_registration_slot();
+        let (authority, kills) = crate::process_tree::fake_authority(|attempt| attempt >= 2);
+        register_task_process(&trees, task_id, &registrations, authority);
+        assert!(retained_trees::has_task(&trees, task_id), "admission is held while the process is uncertain");
+
+        let polls = AtomicUsize::new(0);
+        let mut start = std::pin::pin!(std::future::poll_fn(|_| {
+            assert_eq!(polls.fetch_add(1, Ordering::SeqCst), 0, "a completed start future must never be polled again");
+            Poll::Ready(Err(StartFailure {
+                message: "spawned".into(),
+                refused_before_spawn: false,
+                owner_remains: true,
+            }))
+        }));
+        let mut runner = None;
+        let mut failure = None;
+        let first = end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &registrations).await;
+        assert!(first.is_err(), "the first uncertain end cannot release admission");
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert!(retained_trees::has_task(&trees, task_id), "admission remains held until confirmation");
+
+        let second = end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &registrations).await;
+        assert!(second.is_ok(), "a later confirmed recheck completes Stop: {second:?}");
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "the completed failed start is not polled again");
+        assert_eq!(kills.load(Ordering::SeqCst), 2);
+        assert!(retained_trees::has_task(&trees, task_id), "the live guard persists until the Worker releases it");
+        drop(registrations);
+        assert!(!retained_trees::has_task(&trees, task_id), "confirmed authority release unblocks Task admission");
     }
 
     #[tokio::test]
-    async fn a_failed_start_is_ended_once_its_process_is_reaped() {
-        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
-        report.send(()).expect("the receiver is alive");
+    async fn a_failed_start_confirmed_ended_does_not_block_stop() {
         let failure = Err(StartFailure {
             message: "spawned".into(),
             refused_before_spawn: false,
-            reaped: Some(unreaped),
+            owner_remains: false,
         });
         let mut start = std::pin::pin!(ready(failure));
-        let (mut runner, mut reaped) = (None, None);
-        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
-        assert!(result.is_ok(), "a reaped process is ended: {result:?}");
-        assert!(reaped.is_none());
+        let mut runner = None;
+        let mut failure = None;
+        let registrations = task_process_registration_slot();
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &registrations).await;
+        assert!(result.is_ok(), "a confirmed process tree is ended: {result:?}");
     }
 
     #[tokio::test]
-    async fn a_claude_failure_after_its_spawn_is_not_ended_until_reaped() {
-        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
-        // Keeps the sender alive, so the report never arrives.
-        let _keep = report;
-        let failure = Err(claude_start_failure(LaunchError::after_spawn_reaped("spawned", unreaped)));
+    async fn a_claude_failure_after_spawn_remains_owned_until_confirmation() {
+        let failure = Err(claude_start_failure(LaunchError::after_spawn("spawned")));
         let mut start = std::pin::pin!(ready(failure));
-        let (mut runner, mut reaped) = (None, None);
-        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
+        let mut runner = None;
+        let mut failure = None;
+        let registrations = task_process_registration_slot();
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut failure, &registrations).await;
         assert!(result.is_err(), "a Claude process that is not reaped must not be reported ended");
-        assert!(reaped.is_some(), "the report is kept for the next attempt");
     }
 
     #[tokio::test]
-    async fn a_claude_failure_after_its_spawn_is_ended_once_reaped() {
-        let (report, unreaped) = tokio::sync::oneshot::channel::<()>();
-        report.send(()).expect("the receiver is alive");
-        let failure = Err(claude_start_failure(LaunchError::after_spawn_reaped("spawned", unreaped)));
+    async fn a_claude_failure_after_spawn_with_confirmed_tree_allows_stop() {
+        let failure = Err(claude_start_failure(LaunchError::ended_after_spawn("spawned")));
         let mut start = std::pin::pin!(ready(failure));
-        let (mut runner, mut reaped) = (None, None);
-        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
-        assert!(result.is_ok(), "a reaped Claude process is ended: {result:?}");
+        let mut runner = None;
+        let mut failed_start = None;
+        let registrations = task_process_registration_slot();
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut failed_start, &registrations).await;
+        assert!(result.is_ok(), "a confirmed Claude process tree is ended: {result:?}");
     }
 
     #[test]
     fn a_claude_failure_keeps_whether_its_process_existed() {
         let before = claude_start_failure(LaunchError::before_spawn("refused"));
-        assert!(before.refused_before_spawn && before.reaped.is_none());
-        let (_keep, unreaped) = tokio::sync::oneshot::channel::<()>();
-        let after = claude_start_failure(LaunchError::after_spawn_reaped("spawned", unreaped));
-        assert!(!after.refused_before_spawn && after.reaped.is_some());
+        assert!(before.refused_before_spawn && !before.owner_remains);
+        let after = claude_start_failure(LaunchError::after_spawn("spawned"));
+        assert!(!after.refused_before_spawn && after.owner_remains);
     }
 
     #[tokio::test]
     async fn a_refused_start_is_ended_without_a_report() {
         let failure = Err::<CodingRunner, _>(StartFailure::refused("refused".into()));
         let mut start = std::pin::pin!(ready(failure));
-        let (mut runner, mut reaped) = (None, None);
-        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut reaped).await;
+        let mut runner = None;
+        let mut failed_start = None;
+        let registrations = task_process_registration_slot();
+        let result = end_interrupted_start(start.as_mut(), &mut runner, &mut failed_start, &registrations).await;
         assert!(result.is_ok(), "a refused start spawned nothing: {result:?}");
     }
 }
