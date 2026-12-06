@@ -45,11 +45,11 @@ test.describe('Sidebar Navigation', () => {
   });
 
   test('should navigate to Kanban page', async ({ page }) => {
-    await page.locator('button:has-text("Kanban")').click();
+    await page.locator('button:has-text("Tasks")').click();
     await page.waitForTimeout(500);
     
     // Should show Kanban board
-    await expect(page.locator('text=Kanban Board')).toBeVisible();
+    await expect(page.locator('h1:has-text("Tasks")')).toBeVisible();
   });
 
   test('should navigate to Agent Terminals page', async ({ page }) => {
@@ -162,7 +162,7 @@ test.describe('Keyboard Navigation', () => {
     await page.waitForTimeout(300);
     
     // Should navigate to Kanban (if shortcuts are enabled)
-    const kanbanTitle = page.locator('text=Kanban Board');
+    const kanbanTitle = page.locator('h1:has-text("Tasks")');
     // May or may not work depending on focus state
   });
 
@@ -183,7 +183,7 @@ test.describe('Page Routing', () => {
 
   test('should default to dashboard/kanban on initial load', async ({ page }) => {
     // By default, should show kanban board or welcome state
-    const kanbanBoard = page.locator('text=Kanban Board');
+    const kanbanBoard = page.locator('h1:has-text("Tasks")');
     const welcomeState = page.locator('text=Welcome to SlashIt');
     
     const hasKanban = await kanbanBoard.count() > 0;
