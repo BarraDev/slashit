@@ -11,8 +11,6 @@
 //! last Apply and the Task's PR-level reply records are applied to a copy of
 //! the stored plan, never to the plan itself.
 
-use std::time::Duration;
-
 use slashit_ipc::pr_comment_review::{
     PrCommentReview, PrCommentReviewApply, PrCommentReviewComment, PrCommentReviewExecution,
     PrCommentReviewFinding, PrCommentReviewHeadCheck, PrCommentReviewHeadState,
@@ -47,20 +45,16 @@ pub(crate) async fn check_head(task: &Task) -> PrCommentReviewHeadCheck {
             "the stored plan is for another pull request than the Task links",
         );
     }
-    let read = tokio::time::timeout(HEAD_READ_TIMEOUT, super::current_pr_head_oid(pr_url)).await;
-    match read {
-        Ok(Ok(head)) => PrCommentReviewHeadCheck {
+    // Bounded by the status check's timeout, which also ends gh's process group.
+    match super::current_pr_head_oid(pr_url).await {
+        Ok(head) => PrCommentReviewHeadCheck {
             state: if head == *analyzed { Current } else { Stale },
             observed_head_oid: Some(head),
             reason: None,
         },
-        Ok(Err(error)) => not_compared(Unavailable, error.trim()),
-        Err(_) => not_compared(Unavailable, "reading the pull request head timed out"),
+        Err(error) => not_compared(Unavailable, error.trim()),
     }
 }
-
-/// How long [`check_head`] waits for GitHub.
-const HEAD_READ_TIMEOUT: Duration = crate::pr_status::FETCH_TIMEOUT;
 
 /// One Task's PR Comment Review, as SlashIt holds it, with the head
 /// observation [`check_head`] made for it.

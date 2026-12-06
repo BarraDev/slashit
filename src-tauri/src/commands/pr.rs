@@ -1944,17 +1944,19 @@ pub async fn address_pr_review(
 /// The head commit GitHub reports for `pr_url` now.
 async fn current_pr_head_oid(pr_url: &str) -> Result<String, String> {
     let (repo, number) = parse_pr_url(pr_url)?;
-    // A read, so the child is killed if a caller stops waiting for it.
-    let output = crate::host_process::tokio_command("gh")
-        .args(["pr", "view", &number, "--repo", &repo, "--json", "headRefOid"])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run gh: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("gh failed: {}", String::from_utf8_lossy(&output.stderr)));
-    }
-    pr_head_oid_from_json(&String::from_utf8_lossy(&output.stdout))
+    // An admitted read: shutdown does not stop it, so its stop never fires.
+    // A timeout or a caller that stops waiting ends gh's whole process group.
+    let (_never_stopped, stop) = tokio::sync::watch::channel(false);
+    let args = ["pr", "view", number.as_str(), "--repo", repo.as_str(), "--json", "headRefOid"];
+    let stdout = crate::pr_status::run_bounded(
+        &std::ffi::OsString::from("gh"),
+        &args,
+        crate::pr_status::FETCH_TIMEOUT,
+        stop,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    pr_head_oid_from_json(&String::from_utf8_lossy(&stdout))
 }
 
 /// Refuses a plan that was not analyzed at `current_head`. A plan saved
