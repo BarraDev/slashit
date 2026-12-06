@@ -271,12 +271,14 @@ pub async fn attest_pr_review_fix_tests(
     comment_id: u64,
     command: String,
     tested_tree: String,
+    expected_pr_url: String,
 ) -> Result<crate::models::task::PrReviewPlan, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({
         "taskId": task_id,
         "commentId": comment_id,
         "command": command,
         "testedTree": tested_tree,
+        "expectedPrUrl": expected_pr_url,
     })).unwrap();
     let response = invoke("attest_pr_review_fix_tests", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())

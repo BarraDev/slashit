@@ -2292,6 +2292,10 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
     let current = matches!(status, TestEvidenceStatus::Current(_));
     let text = test_evidence_text(status);
     let (command, attest_error, plan, busy) = (row.command, row.attest_error, row.plan, row.busy);
+    let expected_pr_url = plan
+        .get_untracked()
+        .map(|plan| plan.pr_url)
+        .unwrap_or_default();
     let dialog = row.dialog;
 
     let on_attest = move |_: leptos::ev::MouseEvent| {
@@ -2304,7 +2308,8 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
         let tree = rendered_tree.clone();
         attest_error.set(None);
         spawn_local(async move {
-            match attest_pr_review_fix_tests(task_id, comment_id, text, tree).await {
+            match attest_pr_review_fix_tests(task_id, comment_id, text, tree, expected_pr_url).await
+            {
                 Ok(saved) => {
                     if !dialog.shows(opening) {
                         return;

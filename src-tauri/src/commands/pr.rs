@@ -1717,6 +1717,7 @@ pub async fn attest_pr_review_fix_tests(
     comment_id: u64,
     command: String,
     tested_tree: String,
+    expected_pr_url: String,
 ) -> Result<PrReviewPlan, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     let command = command.trim().to_string();
@@ -1737,14 +1738,40 @@ pub async fn attest_pr_review_fix_tests(
         .pr_review_plan
         .clone()
         .ok_or("This Task has no stored review plan. Nothing was changed.")?;
+    refuse_stale_attestation_pr(&expected_pr_url, &saved.pr_url, &pr_url_for_task(&task)?)?;
     let attested_by = gh_authenticated_login().await.ok_or(
         "The GitHub account could not be determined, so the attestation cannot name who made \
          it. Nothing was changed.",
     )?;
     let tested_tree = tested_tree.trim();
-    record_attestation(&mut saved, comment_id, &command, tested_tree, &attested_by, chrono::Utc::now())?;
+    record_attestation(
+        &mut saved,
+        comment_id,
+        &command,
+        tested_tree,
+        &attested_by,
+        chrono::Utc::now(),
+    )?;
     save_attested_review_plan(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
     Ok(saved)
+}
+
+/// Refuses an attestation submitted from a different displayed PR or after
+/// the Task was relinked while the dialog was open.
+fn refuse_stale_attestation_pr(
+    expected_pr_url: &str,
+    plan_pr_url: &str,
+    task_pr_url: &str,
+) -> Result<(), String> {
+    refuse_other_pull_request(plan_pr_url, task_pr_url)?;
+    if same_pull_request(expected_pr_url, plan_pr_url) {
+        return Ok(());
+    }
+    Err(format!(
+        "This attestation was started for pull request {} but the stored plan is for pull request {}. Nothing was changed. Reopen the review for the linked pull request.",
+        pr_identity_label(expected_pr_url),
+        pr_identity_label(plan_pr_url),
+    ))
 }
 
 /// Sets the Human attestation on the fix of the item `comment_id`. Only a Fix
@@ -13432,6 +13459,29 @@ mod tests {
 
         assert_eq!(items[0].pr_reply_text.as_deref(), Some("fresh text"));
         assert_eq!(items[0].reply_comment_id, Some(2));
+    }
+
+    #[test]
+    fn an_attestation_matches_the_displayed_and_current_pr_identity() {
+        let original = "https://github.com/TestOrg/TestRepo/pull/405";
+        assert!(refuse_stale_attestation_pr(
+            original,
+            original,
+            "https://github.com/testorg/testrepo/pull/405/files",
+        )
+        .is_ok());
+        assert!(refuse_stale_attestation_pr(
+            "https://github.com/testorg/testrepo/pull/404",
+            original,
+            original,
+        )
+        .is_err());
+        assert!(refuse_stale_attestation_pr(
+            original,
+            original,
+            "https://github.com/testorg/other/pull/405",
+        )
+        .is_err());
     }
 
     #[test]
