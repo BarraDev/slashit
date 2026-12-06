@@ -16020,6 +16020,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             };
             let project_id = project.id;
             state
@@ -28126,7 +28127,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install(&repo.remote, 
+                let claude = EditingClaude::install(&repo.remote,
                     "git checkout -q -b conflicting main && printf 'other\\n' > taskfile.txt \
                      && git add -A && git commit -q -m conflicting && git checkout -q task-branch \
                      && git rebase -q conflicting; git checkout -q --ours -- taskfile.txt \
@@ -28365,7 +28366,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install(&repo.remote, 
+                let claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -28655,7 +28656,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install(&repo.remote, 
+                let claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -28807,7 +28808,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let _claude = EditingClaude::install(&repo.remote, 
+                let _claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -ge 2 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -28990,7 +28991,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(&repo.remote, 
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > shared.txt; exit 1; fi; printf 'b\\n' >> shared.txt",
                     true,
                 );
@@ -29108,7 +29109,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(&repo.remote, 
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "case \"$n\" in 1) printf 'b\\n' >> shared.txt ;; 2) printf 'partial\\n' > shared.txt; exit 1 ;; *) printf 'c\\n' >> shared.txt ;; esac",
                     true,
                 );
@@ -29180,7 +29181,7 @@ mod tests {
                 let _guard = PATH_LOCK.lock().await;
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
-                let claude = EditingClaude::install_editing(&repo.remote, 
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "case \"$n\" in 1) exit 1 ;; 2) printf 'b\\n' >> shared.txt ;; *) printf 'a\\n' >> shared.txt ;; esac",
                     true,
                 );
@@ -29221,7 +29222,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 let tip = git(&worktree, &["rev-parse", "task-branch"]);
-                let claude = EditingClaude::install_editing(&repo.remote, 
+                let claude = EditingClaude::install_editing(&repo.remote,
                     "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > shared.txt; exit 1; fi; printf 'b\\n' >> shared.txt",
                     true,
                 );
@@ -33735,7 +33736,7 @@ mod tests {
                 let repo = RepoFixture::new();
                 let worktree = task_checkout_for_review(&repo, false);
                 // The second run succeeds without editing anything.
-                let _claude = EditingClaude::install(&repo.remote, 
+                let _claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 2 ]; then printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"nothing to do\"}'; exit 0; fi",
                 );
                 let (state, tmp) = build_test_state().await;
@@ -33950,7 +33951,7 @@ mod tests {
                 let worktree = task_checkout_for_review(&repo, false);
                 let hook = reject_push(&repo);
                 // Every second run changes nothing.
-                let claude = EditingClaude::install(&repo.remote, 
+                let claude = EditingClaude::install(&repo.remote,
                     "if [ \"$n\" -eq 2 ]; then printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"nothing to do\"}'; exit 0; fi",
                 );
                 let (state, tmp) = build_test_state().await;
