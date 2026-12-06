@@ -4535,7 +4535,12 @@ impl TaskExecutor {
                 t.status = TaskStatus::PrCreated;
                 t.human_review.pr_error = None;
                 changed = true;
-            } else if correction && t.status == TaskStatus::HumanReview {
+            } else if correction
+                && t.status == TaskStatus::HumanReview
+                && t.human_review.is_approved()
+                // Only the pull request the Task is delivered through names its shortfall.
+                && t.authoritative_pr_url().and_then(crate::pr_status::PrKey::from_pr_url).as_ref() == Some(&key_owned)
+            {
                 // G2's "not yet observed": the error names what is missing; the
                 // status, approval and owner stay as they are.
                 if let Some(reason) = delivery_shortfall(t, &key_owned, &state_owned, head_owned.as_deref()) {
@@ -7703,9 +7708,7 @@ impl TaskExecutor {
         let tools = take_run_tools(&self.run_tools, task_id);
         let settled =
             Self::settle_stopped_static(&self.tasks, &self.storage, task_id, from_status, tools).await;
-        if settled.is_err() {
-            return settled;
-        }
+        settled?;
         // The Stop is not complete while the task still works or waits in AI review.
         let still_in_run = self
             .tasks

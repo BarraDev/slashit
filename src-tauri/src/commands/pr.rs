@@ -10087,6 +10087,7 @@ pub async fn refresh_task_pr_state(
                 && !keeps_merged
                 && crate::domain::publication::is_post_pr_correction(task, true)
                 && task.status == TaskStatus::HumanReview
+                && task.human_review.is_approved()
             {
                 // G2's "not yet observed": the error names what is missing; the
                 // status, approval and owner stay as they are.
