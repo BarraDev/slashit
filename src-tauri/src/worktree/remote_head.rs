@@ -225,29 +225,60 @@ async fn fetch_once_owned(repo: &Path, refspec: &str) -> Result<Result<(), Strin
         .stderr(std::process::Stdio::piped());
     let (mut child, owner) = crate::process_tree::TreeOwner::spawn(&mut command)
         .map_err(|e| format!("Failed to run git fetch: {e}"))?;
-    let status = match tokio::time::timeout(REMOTE_DEADLINE, child.wait()).await {
-        Ok(result) => result.map_err(|e| format!("Failed waiting for git fetch: {e}"))?,
-        Err(_) => {
-            let outcome = owner.stop(&mut child).await;
-            return Err(match outcome {
-                crate::process_tree::StopOutcome::Confirmed => format!(
-                    "origin did not answer within {} seconds; fetch process tree termination was confirmed",
-                    REMOTE_DEADLINE.as_secs()
-                ),
-                crate::process_tree::StopOutcome::Uncertain => format!(
-                    "origin did not answer within {} seconds; fetch process tree termination is uncertain",
-                    REMOTE_DEADLINE.as_secs()
-                ),
-            });
+    let mut stderr_pipe = child.stderr.take().expect("git fetch stderr is piped");
+    let mut stderr_reader = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut stderr = Vec::with_capacity(4096);
+        let mut buffer = [0; 1024];
+        loop {
+            let read = stderr_pipe.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok::<_, std::io::Error>(stderr);
+            }
+            let keep = (32 * 1024usize).saturating_sub(stderr.len()).min(read);
+            stderr.extend_from_slice(&buffer[..keep]);
+        }
+    });
+    let timed_out = tokio::time::timeout(REMOTE_DEADLINE, owner.wait_for_leader_exit())
+        .await
+        .is_err();
+    let outcome = owner.stop(&mut child).await;
+    if outcome != crate::process_tree::StopOutcome::Confirmed {
+        stderr_reader.abort();
+        return Err(if timed_out {
+            format!(
+                "origin did not answer within {} seconds; fetch process tree termination is uncertain",
+                REMOTE_DEADLINE.as_secs()
+            )
+        } else {
+            "git fetch exited, but its process tree termination is uncertain".to_string()
+        });
+    }
+    if timed_out {
+        stderr_reader.abort();
+        return Err(format!(
+            "origin did not answer within {} seconds; fetch process tree termination was confirmed",
+            REMOTE_DEADLINE.as_secs()
+        ));
+    }
+    let status = match child.try_wait() {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            stderr_reader.abort();
+            return Err("git fetch leader was not reaped after tree termination".to_string());
+        }
+        Err(error) => {
+            stderr_reader.abort();
+            return Err(format!("Failed reading git fetch status: {error}"));
         }
     };
-    let mut stderr = Vec::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        use tokio::io::AsyncReadExt;
-        pipe.read_to_end(&mut stderr)
-            .await
-            .map_err(|e| format!("Failed reading git fetch error: {e}"))?;
-    }
+    let stderr = match tokio::time::timeout(Duration::from_secs(1), &mut stderr_reader).await {
+        Ok(Ok(Ok(stderr))) => stderr,
+        _ => {
+            stderr_reader.abort();
+            Vec::new()
+        }
+    };
     Ok(if status.success() {
         Ok(())
     } else {
