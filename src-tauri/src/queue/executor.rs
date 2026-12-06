@@ -22354,6 +22354,50 @@ mod tests {
                 assert!(mock.fix_args().is_empty(), "{:?}", mock.fix_args());
             }
 
+            /// A failing exit whose completion event says the review is
+            /// incomplete, with no error event, records that reason and never
+            /// approves, even when Claude approves.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_incomplete_coderabbit_completion_with_a_failing_exit_is_never_approved() {
+                let _path_guard = PATH_LOCK.lock().await;
+                let mock = MockReviewer::install("Looks good.\nVERDICT: APPROVED", 0);
+                mock.coderabbit_runs(
+                    "cat <<'EVENTS'\n\
+                     {\"type\":\"complete\",\"status\":\"review_completed\",\"findings\":0,\"unreviewedFileCount\":3,\"message\":\"Review incomplete\"}\n\
+                     EVENTS\n\
+                     exit 1",
+                );
+                let (repo, base_commit) = git_repo_with_change();
+                let task = settle_review_task_with(
+                    true,
+                    repo.path().to_str().unwrap(),
+                    &base_commit,
+                    |_| {},
+                )
+                .await;
+
+                assert!(
+                    task.activity.iter().any(|entry| matches!(
+                        &entry.kind,
+                        ActivityKind::CoderabbitReviewFailed { reason, .. }
+                            if reason.contains("3 file(s) unreviewed: Review incomplete")
+                                && reason.contains("exited with code 1")
+                    )),
+                    "{:?}",
+                    task.activity
+                );
+                assert_eq!(task.qa_signoff.expect("a signoff").status, QaStatus::Rejected);
+                assert!(
+                    !task.activity.iter().any(|entry| matches!(
+                        entry.kind,
+                        ActivityKind::AiReviewApproved { .. }
+                    )),
+                    "{:?}",
+                    task.activity
+                );
+                assert!(mock.fix_args().is_empty(), "{:?}", mock.fix_args());
+            }
+
             /// Findings from a CodeRabbit run that then failed are kept on the
             /// review but never start an automatic correction.
             #[tokio::test(flavor = "multi_thread")]

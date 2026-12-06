@@ -725,6 +725,9 @@ mod windows_tests {
     /// The directory the fixture records pids in.
     const RECORD: &str = "SLASHIT_TREE_FIXTURE_RECORD";
     const ENTRY: &str = "process_tree::windows_tests::fixture_entry";
+    /// How long a fixture may take to start and record its pids. Separate from
+    /// any interval a test measures, which starts only once the pids exist.
+    const FIXTURE_START: Duration = Duration::from_secs(30);
 
     /// The fixture. Does nothing unless a test started this executable with
     /// [`MODE`] set, so the ordinary test run passes it at once.
@@ -810,16 +813,18 @@ mod windows_tests {
             command
         }
 
-        /// The pid the fixture recorded as `name`, once it has started.
+        /// The pid the fixture recorded as `name`, once it has started. Fails
+        /// the test if that takes longer than [`FIXTURE_START`].
         async fn recorded(&self, name: &str) -> u32 {
-            for _ in 0..400 {
+            let deadline = std::time::Instant::now() + FIXTURE_START;
+            while std::time::Instant::now() < deadline {
                 let text = std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default();
                 if let Ok(pid) = text.trim().parse() {
                     return pid;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            panic!("the fixture never recorded {name}");
+            panic!("the fixture did not record its {name} pid within {FIXTURE_START:?}");
         }
     }
 
@@ -955,17 +960,27 @@ mod windows_tests {
     async fn a_timed_out_run_ends_the_whole_tree() {
         let fixture = Fixture::new();
         let unrelated = Unrelated::start(&fixture);
-        let completed = run_until(
-            fixture.command("sleep_with_descendant"),
-            tokio::time::sleep(Duration::from_secs(2)),
-        )
-        .await;
+        let (ready, started) = tokio::sync::oneshot::channel::<()>();
+        // The timeout interval starts only once both pids are recorded, so a
+        // slow fixture start cannot end the run before the tree exists. The
+        // start itself is bounded by `FIXTURE_START` in `Fixture::recorded`.
+        let (completed, (leader, descendant)) = tokio::join!(
+            run_until(fixture.command("sleep_with_descendant"), async {
+                let _ = started.await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }),
+            async {
+                let ids = (
+                    fixture.recorded("leader").await,
+                    fixture.recorded("descendant").await,
+                );
+                // A run that already ended is reported by `!completed` below.
+                let _ = ready.send(());
+                ids
+            }
+        );
 
         assert!(!completed);
-        let (leader, descendant) = (
-            fixture.recorded("leader").await,
-            fixture.recorded("descendant").await,
-        );
         assert!(wait_until_stopped(&[leader, descendant]).await);
         assert!(
             is_running(unrelated.pid()),
