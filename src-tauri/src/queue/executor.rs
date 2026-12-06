@@ -4916,6 +4916,10 @@ impl TaskExecutor {
     /// approved work integrated into a local branch, and the base a new task
     /// of `task_id`'s project would start from holds that work.
     ///
+    /// `Ok(true)` also when an existing checkout of the Task's branch will be
+    /// adopted: no base is resolved for it, and the adoption itself requires
+    /// the branch to hold the approved work (see [`Self::held_evidence`]).
+    ///
     /// `Ok(false)` means the base resolved and does not hold the work (or the
     /// dependency was not integrated locally): stacking may be appropriate.
     /// `Err` means the base could not be resolved or compared (invalid,
@@ -4947,6 +4951,18 @@ impl TaskExecutor {
                 _ => return Ok(false),
             }
         };
+        // An existing checkout is adopted as it is, so the base it would start
+        // from is not resolved: an unfetched or stale tracking ref must not
+        // refuse a checkout that already holds the work.
+        let branch = WorktreeManager::branch_for_task(task_id);
+        if self
+            .worktree_manager
+            .adoptable_task_checkout(repo_path, &branch)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
         // Read without fetching: whether the dependency's work is in the base
         // decides between starting from the base and stacking, and a stacked
         // start fetches nothing. A start from the base fetches when it
@@ -15352,6 +15368,43 @@ mod tests {
         } = acquired.expect("the existing checkout is adopted without a fetch");
         assert_eq!(what_happened, "Adopted worktree");
         assert_eq!(base_commit, None);
+        assert_eq!(
+            std::fs::canonicalize(&info.path).unwrap(),
+            std::fs::canonicalize(&leftover.path).unwrap()
+        );
+    }
+
+    /// An existing checkout that holds a locally integrated dependency's
+    /// approved work is adopted under the latest remote base before origin's
+    /// default branch was ever fetched: the base is not resolved for an
+    /// adoption, so the missing tracking ref does not refuse it.
+    #[tokio::test]
+    async fn an_existing_checkout_holding_integrated_work_is_adopted_before_origin_is_fetched() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, dependency_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-adopt02").await;
+        publish_default_base(&repo);
+        commit_unmerged_work(&repo, "task-adopt02", "dependency.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-adopt02"]);
+        git_in(&repo, &["push", "-q", "origin", "main"]);
+        integrate_dependency_locally(&executor, &repo, dependency_id, "task-adopt02").await;
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("a leftover checkout of the task's branch");
+        git_in(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+
+        let (_, acquired) = executor
+            .acquire_task_worktree(task_id, repo.to_str().unwrap())
+            .await;
+
+        let Acquired { info, what_happened, .. } =
+            acquired.expect("the existing checkout is adopted without resolving the base");
+        assert_eq!(what_happened, "Adopted worktree");
         assert_eq!(
             std::fs::canonicalize(&info.path).unwrap(),
             std::fs::canonicalize(&leftover.path).unwrap()

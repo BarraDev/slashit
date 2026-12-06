@@ -1200,7 +1200,7 @@ impl WorktreeManager {
     /// The worktree already holding `branch`, when there is one to adopt. A
     /// folder git cannot create a worktree from is refused saying what to do
     /// about it, not with whatever `git worktree list` answers.
-    async fn adoptable_task_checkout(&self, repo_path: &str, branch: &str) -> Result<Option<WorktreeInfo>, String> {
+    pub(crate) async fn adoptable_task_checkout(&self, repo_path: &str, branch: &str) -> Result<Option<WorktreeInfo>, String> {
         if let Some(refused) = super::vcs::detect(Path::new(repo_path)).await?.refusal(repo_path) {
             return Err(refused);
         }
