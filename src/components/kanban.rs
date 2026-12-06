@@ -2410,6 +2410,7 @@ fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> 
         let task_id = row.task_id.get_value();
         let text = command.get_untracked().trim().to_string();
         let tree = rendered_tree.clone();
+        let expected_pr_url = expected_pr_url.clone();
         attest_error.set(None);
         spawn_local(async move {
             match attest_pr_review_fix_tests(task_id, comment_id, text, tree, expected_pr_url).await
