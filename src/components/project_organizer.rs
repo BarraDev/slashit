@@ -387,7 +387,8 @@ fn ProjectRow(
     // change, the Memo does not re-run `prop:checked`, so set the DOM directly.
     // `None` shows the value as unknown (indeterminate) rather than as either one.
     let show_auto_push = move |checked: Option<bool>| {
-        if let Some(input) = auto_push_ref.get_untracked() {
+        // try_: the row is disposed if the organizer closed while the save was in flight.
+        if let Some(Some(input)) = auto_push_ref.try_get_untracked() {
             input.set_indeterminate(checked.is_none());
             if let Some(checked) = checked {
                 input.set_checked(checked);
