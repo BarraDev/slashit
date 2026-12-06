@@ -974,7 +974,8 @@ mod windows_tests {
                     fixture.recorded("leader").await,
                     fixture.recorded("descendant").await,
                 );
-                ready.send(()).expect("the run is still waiting");
+                // A run that already ended is reported by `!completed` below.
+                let _ = ready.send(());
                 ids
             }
         );
