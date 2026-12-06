@@ -55,7 +55,8 @@ pub async fn list_projects() -> Result<Vec<Project>, String> {
 
 pub async fn get_project(id: String) -> Result<Option<Project>, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "id": id })).unwrap();
-    let response = invoke("get_project", args).await;
+    // Checked: a rejected read is an error the caller handles, not a panic.
+    let response = invoke_checked("get_project", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
