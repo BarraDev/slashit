@@ -613,7 +613,7 @@ pub fn Kanban(
             <div class="flex items-center justify-between mb-6 flex-shrink-0">
                 <div class="flex items-center gap-4">
                     <div>
-                        <h1 class="text-2xl font-bold text-white/90">"Tasks"</h1>
+                        <h1 class="text-2xl font-bold text-white/90 text-left">"Tasks"</h1>
                         {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| view! {
                             <p class="text-sm text-white/40 mt-0.5">"Drag and drop tasks to change status"</p>
                         })}
