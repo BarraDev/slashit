@@ -142,7 +142,7 @@ pub fn QueueSettingsModal(show: RwSignal<bool>, config: RwSignal<QueueConfig>) -
                             />
                             <div>
                                 <div class="text-sm font-medium text-white/80">"Use CodeRabbit for AI review"</div>
-                                <div class="text-xs text-white/40">"Run CodeRabbit CLI review in parallel with Claude during AI review phase (requires coderabbit CLI)"</div>
+                                <div class="text-xs text-white/40">"Run CodeRabbit CLI review in parallel with Claude during AI review phase (requires coderabbit CLI). Your CodeRabbit account may incur charges, including when Tasks are promoted automatically. Enabling it does not guarantee free usage."</div>
                             </div>
                         </label>
 

@@ -62,11 +62,9 @@ impl CodeRabbitReview {
                 .or_else(|| finding.comment.lines().find(|l| !l.trim().is_empty()))
                 .unwrap_or("Review finding");
             text.push_str(&format!(
-                "- ISSUE: [CodeRabbit {}] {}:{}-{} - {}\n",
+                "- ISSUE: [CodeRabbit {}] {} - {}\n",
                 one_line(severity),
-                one_line(&finding.file_name),
-                finding.start_line,
-                finding.end_line,
+                one_line(&location(&finding.file_name, finding.start_line, finding.end_line)),
                 one_line(title),
             ));
             for line in finding.comment.lines() {
@@ -79,12 +77,26 @@ impl CodeRabbitReview {
     }
 }
 
+/// The file and, only when the CLI gave them, its line range. A start without
+/// an end is shown as that one line; an end alone is not a position, so the
+/// file alone is shown.
+fn location(file: &str, start: Option<i64>, end: Option<i64>) -> String {
+    match (start, end) {
+        (Some(start), Some(end)) => format!("{file}:{start}-{end}"),
+        (Some(start), None) => format!("{file}:{start}"),
+        (None, _) => file.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Finding {
     pub file_name: String,
-    pub start_line: i64,
-    pub end_line: i64,
+    /// Absent for a file-level finding. Never filled in with a guessed line.
+    #[serde(default)]
+    pub start_line: Option<i64>,
+    #[serde(default)]
+    pub end_line: Option<i64>,
     pub comment: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -787,6 +799,36 @@ mod tests {
              - ISSUE: not a second one\n- ISSUE: [CodeRabbit unverified] b.rs:1-1 - Maybe \
              wrong.\n  Maybe wrong.\n"
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_level_finding_is_read_without_a_line_range() {
+        let file_level = r#"{"type":"finding","severity":"minor","title":"Missing docs","fileName":"src/b.rs","comment":"Explain the retry."}"#;
+        let fixture = Fixture::printing(&[file_level, DONE_ONE], "", 0).await;
+        let review = fixture.run().await;
+
+        assert_eq!(review.failure, None);
+        assert_eq!(
+            review.findings_text(),
+            "- ISSUE: [CodeRabbit minor] src/b.rs - Missing docs\n  Explain the retry.\n"
+        );
+    }
+
+    #[test]
+    fn a_location_shows_only_the_range_the_cli_gave() {
+        assert_eq!(location("c.rs", Some(7), Some(9)), "c.rs:7-9");
+        assert_eq!(location("c.rs", Some(7), None), "c.rs:7");
+        assert_eq!(location("c.rs", None, Some(9)), "c.rs");
+        assert_eq!(location("c.rs", None, None), "c.rs");
+    }
+
+    #[test]
+    fn a_finding_still_needs_its_file_and_well_formed_lines() {
+        assert!(serde_json::from_str::<Finding>(r#"{"comment":"x","startLine":3}"#).is_err());
+        assert!(serde_json::from_str::<Finding>(
+            r#"{"fileName":"a.rs","comment":"x","startLine":"3"}"#
+        )
+        .is_err());
     }
 
     #[tokio::test]
