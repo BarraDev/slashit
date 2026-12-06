@@ -177,6 +177,16 @@ fn plan_json(pr_url: &str, commit: &str, effect: &Value) -> Value {
             "fix_effect": effect,
             "reply_posted": false,
             "reply_uncertain": uncertain,
+            // A reply may say a fix was made only with passing test evidence
+            // for the tree that fix produced, so each delivered fix carries it.
+            "fix_test_evidence": {
+                "comment_id": comment_id,
+                "source": "executed",
+                "command": "cargo test",
+                "exit_code": 0,
+                "tested_tree": effect["after_tree"],
+                "recorded_at": "2026-11-16T10:00:00Z",
+            },
         });
         if let Some(reply) = public_reply {
             item["pr_reply_text"] = json!(reply);
