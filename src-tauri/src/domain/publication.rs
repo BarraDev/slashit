@@ -51,6 +51,7 @@ pub struct PrPublication {
 /// Durable Rule D hold bound to one observed merged PR and exact merge result.
 /// The message is presentation only; classification uses the identity fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct MergedDeliveryHold {
     pub pr_url: String,
     pub head_oid: String,
