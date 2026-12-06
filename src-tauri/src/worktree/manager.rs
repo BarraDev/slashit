@@ -7587,7 +7587,7 @@ branch refs/heads/some-other-branch
         run_git(repo_path, &["checkout", "-q", "main"]);
         let refs_before = all_refs(repo_path);
 
-        let refused = test_manager()
+        let refused = match test_manager()
             .create_or_adopt_holding(
                 repo_path,
                 "task-0a1b2c3d",
@@ -7596,7 +7596,10 @@ branch refs/heads/some-other-branch
                 std::slice::from_ref(&held_commit),
             )
             .await
-            .expect_err("fetched base lacks the dependency commit");
+        {
+            Err(refused) => refused,
+            Ok(_) => panic!("fetched base lacking held work was admitted"),
+        };
 
         assert!(refused.message.contains(&held_commit), "{}", refused.message);
         assert_eq!(all_refs(repo_path), refs_before, "no task ref was created");
