@@ -670,7 +670,10 @@ fn ProjectRow(
 
 #[cfg(test)]
 mod tests {
-    use super::{removal_outcome, selection_after_removal, tab_wrap_index, RemovalOutcome};
+    use super::{
+        defaults_after_failed_save, removal_outcome, selection_after_removal, tab_wrap_index,
+        RemovalOutcome,
+    };
 
     #[test]
     fn tab_leaves_the_organizer_only_by_wrapping_to_its_first_or_last_control() {
