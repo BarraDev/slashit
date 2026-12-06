@@ -559,7 +559,16 @@ fn parse_output(stdout: &str, stderr: &str, success: bool, code: Option<i32>) ->
     let failure = if let Some(reported) = reported {
         Some(reported)
     } else if !success {
-        Some(exit())
+        // A completion that says why the review is incomplete is the better
+        // reason; the exit diagnostic is kept beside it, and stands alone when
+        // there is none.
+        let reason = complete
+            .as_ref()
+            .and_then(|done| incomplete_reason(done, &findings));
+        Some(match reason {
+            Some(reason) => format!("{reason}; {}", exit()),
+            None => exit(),
+        })
     } else if let Some(unreadable) = unreadable {
         Some(format!(
             "CodeRabbit's output could not be read, {unreadable}"
@@ -849,6 +858,20 @@ mod tests {
         let review = fixture.run().await;
 
         assert_eq!(failure(&review), "the CodeRabbit CLI exited with code 1");
+        assert_eq!(review.findings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failing_exit_reports_the_completions_reason_and_keeps_findings() {
+        let incomplete = r#"{"type":"complete","status":"review_completed","findings":1,"unreviewedFiles":["b.rs","c.rs"],"message":"Review incomplete"}"#;
+        let fixture = Fixture::printing(&[FINDING, incomplete], "", 1).await;
+        let review = fixture.run().await;
+
+        assert_eq!(
+            failure(&review),
+            "CodeRabbit left 2 file(s) unreviewed: Review incomplete; the CodeRabbit CLI \
+             exited with code 1"
+        );
         assert_eq!(review.findings.len(), 1);
     }
 
