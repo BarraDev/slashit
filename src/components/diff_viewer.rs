@@ -579,8 +579,14 @@ pub fn DiffViewer(
         current.set(Some(idx));
         request_animation_frame(move || {
             let Some(el) = pane.try_get_untracked().flatten() else { return };
-            if let Some(top) = section_tops(&el).get(idx) {
+            let tops = section_tops(&el);
+            if let Some(top) = tops.get(idx) {
                 el.set_scroll_top(top.round() as i32);
+                let actual_top = f64::from(el.scroll_top());
+                let anchor = paths
+                    .try_with_value(|p| anchor_at(p, &tops, idx, actual_top))
+                    .flatten();
+                memory.try_update_value(|m| m.anchor = anchor);
             }
         });
     };
@@ -1029,6 +1035,14 @@ mod tests {
         assert_eq!(current_in_view(&tops, 500.0, 600.0, 1300.0, Some(1)), Some(0));
         // A choice beyond the files does not panic.
         assert_eq!(current_in_view(&tops, 700.0, 600.0, 1300.0, Some(9)), Some(2));
+    }
+
+    #[test]
+    fn selecting_a_file_at_the_scroll_limit_saves_it_as_the_refresh_anchor() {
+        let names = paths(&["a.rs", "b.rs"]);
+        let anchor = anchor_at(&names, &[0.0, 1200.0], 1, 700.0).unwrap();
+        assert_eq!(anchor.path, "b.rs");
+        assert_eq!(anchor.offset, 0.0);
     }
 
     #[test]
