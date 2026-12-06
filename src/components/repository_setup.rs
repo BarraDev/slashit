@@ -75,19 +75,40 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
             apply(answer);
         });
     };
+    // A refusal can come after the save. What is shown is read back from the
+    // project, never the value that was clicked.
+    let read_back = move |id: String, refusal: String| async move {
+        match get_project_readiness(id).await {
+            Ok(report) => {
+                let message = sync_refusal_message(&refusal, Ok(&report));
+                apply(Ok(report));
+                error.set(Some(message));
+            }
+            Err(reload) => {
+                // Unknown until it can be read again: no stale choice or checkbox.
+                readiness.set(None);
+                preview.set(None);
+                error.set(Some(sync_refusal_message(&refusal, Err(&reload))));
+                busy.set(false);
+            }
+        }
+    };
     let choose_source = move |prefer_local: bool| {
         busy.set(true);
         let id = pid.get_value();
         spawn_local(async move {
-            let answer = set_project_base_source(id, prefer_local).await;
-            if answer.is_ok() {
-                toast::success(if prefer_local {
-                    "New tasks will start from your local base branch, whatever origin has.".to_string()
-                } else {
-                    "New tasks will start from origin's default branch where the repository names one.".to_string()
-                });
+            match set_project_base_source(id.clone(), prefer_local).await {
+                Ok(report) => {
+                    toast::success(if prefer_local {
+                        "New tasks will start from your local base branch, whatever origin has.".to_string()
+                    } else {
+                        "New tasks will start from origin's default branch where the repository names one.".to_string()
+                    });
+                    apply(Ok(report));
+                }
+                // Choosing the local branch also stops fetching, so the policy is read back too.
+                Err(refusal) => read_back(id, refusal).await,
             }
-            apply(answer);
         });
     };
     let choose_sync = move |fetch_remote: bool| {
@@ -103,24 +124,7 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
                     });
                     apply(Ok(report));
                 }
-                Err(refusal) => {
-                    // A refusal can come after the save. What is shown is read
-                    // back from the project, never the value that was clicked.
-                    match get_project_readiness(id).await {
-                        Ok(report) => {
-                            let message = sync_refusal_message(&refusal, Ok(&report));
-                            apply(Ok(report));
-                            error.set(Some(message));
-                        }
-                        Err(reload) => {
-                            // Unknown until it can be read again: no stale checkbox.
-                            readiness.set(None);
-                            preview.set(None);
-                            error.set(Some(sync_refusal_message(&refusal, Err(&reload))));
-                            busy.set(false);
-                        }
-                    }
-                }
+                Err(refusal) => read_back(id, refusal).await,
             }
         });
     };
@@ -255,7 +259,21 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
                             let prefers_local = r.prefers_local;
                             let base_sync = r.base_sync;
                             let standing = r.standing.clone();
-                            base_branch.map(|branch| view! {
+                            // The policy needs no local base branch, and an enabled one can
+                            // always be turned off, even with origin gone.
+                            let fetches = base_sync == BaseSync::FetchRemote;
+                            let sync_control = (has_remote || fetches).then(|| view! {
+                                <div class="p-4 rounded-xl bg-white/5 border border-white/10">
+                                    <label class="flex items-start gap-2 text-xs text-white/70" data-testid="repository-base-sync">
+                                        <input type="checkbox" class="mt-0.5" data-testid="repository-base-sync-fetch"
+                                            prop:checked=fetches
+                                            disabled=move || busy.get()
+                                            on:change=move |_| choose_sync(!fetches) />
+                                        <span>"Fetch origin's default branch before each new task and start from the latest remote base. The task starts from origin's revision as fetched, so commits on your local branches that you have not pushed are not in it. A failed fetch stops the task instead of starting it elsewhere. Your local branches and existing task checkouts are never moved."</span>
+                                    </label>
+                                </div>
+                            });
+                            let source = base_branch.map(|branch| view! {
                                 <div class="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3" data-testid="repository-source" data-prefers-local=prefers_local.to_string()>
                                     <p class="font-medium text-white/90">"Where new tasks start"</p>
                                     {if has_remote || prefers_local {
@@ -278,18 +296,6 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
                                                 </button>
                                             </div>
                                             {standing.map(|st| view! { <p class="text-xs text-white/60" data-testid="repository-source-standing">{st.describe()}</p> })}
-                                            {has_remote.then(|| {
-                                                let fetches = base_sync == BaseSync::FetchRemote;
-                                                view! {
-                                                    <label class="flex items-start gap-2 text-xs text-white/70" data-testid="repository-base-sync">
-                                                        <input type="checkbox" class="mt-0.5" data-testid="repository-base-sync-fetch"
-                                                            prop:checked=fetches
-                                                            disabled=move || busy.get()
-                                                            on:change=move |_| choose_sync(!fetches) />
-                                                        <span>"Fetch origin's default branch before each new task and start from the latest remote base. The task starts from origin's revision as fetched, so commits on your local branches that you have not pushed are not in it. A failed fetch stops the task instead of starting it elsewhere. Your local branches and existing task checkouts are never moved."</span>
-                                                    </label>
-                                                }
-                                            })}
                                         }.into_any()
                                     } else {
                                         view! {
@@ -297,7 +303,8 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
                                         }.into_any()
                                     }}
                                 </div>
-                            })
+                            });
+                            view! { {source} {sync_control} }
                         })}
 
                         // Remote delivery: optional.
