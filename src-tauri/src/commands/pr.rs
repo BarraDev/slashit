@@ -16103,8 +16103,6 @@ mod tests {
             );
         }
 
-        /// U3a: generic pull request creation, single and bulk, must not publish a
-        /// Task that is in Human Review without a current human approval.
         #[cfg(unix)]
         /// An attestation whose write did not publish leaves the Task's shared
         /// plan as it was. One that published but is not confirmed durable is
@@ -16200,6 +16198,9 @@ mod tests {
             assert_eq!(on_disk, Some(attested), "the file holds the attested plan");
         }
 
+        /// U3a: generic pull request creation, single and bulk, must not publish a
+        /// Task that is in Human Review without a current human approval.
+        #[cfg(unix)]
         mod human_review_gate {
             use super::*;
             use crate::commands::human_review::approve_shown;
@@ -27471,9 +27472,13 @@ mod tests {
                         let out = std::process::Command::new("git")
                             .args(args)
                             .current_dir(&repo.checkout)
+                            .env("GIT_AUTHOR_NAME", "Test")
+                            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                            .env("GIT_COMMITTER_NAME", "Test")
+                            .env("GIT_COMMITTER_EMAIL", "test@example.com")
                             .output()
                             .expect("run git");
-                        assert!(out.status.success(), "git {args:?} failed");
+                        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
                         String::from_utf8_lossy(&out.stdout).trim().to_string()
                     };
                     run(&["commit", "-q", "--allow-empty", "-m", message]);
