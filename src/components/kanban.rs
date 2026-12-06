@@ -2896,6 +2896,18 @@ pub(crate) fn menu_anchor(detail: i32, pointer: (i32, i32), button_left_bottom: 
     }
 }
 
+/// The card menu button's classes. A compact card is one line high, and the
+/// action tabs below it start 4px above its bottom edge (`-mt-1`), so the
+/// compact button is smaller and sits higher to end above the tabs. Above
+/// them it would take clicks meant for the rightmost tab.
+fn card_menu_class(compact: bool) -> &'static str {
+    if compact {
+        "absolute top-1.5 right-2 p-1 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
+    } else {
+        "absolute top-2 right-2 p-1.5 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
+    }
+}
+
 #[component]
 fn KanbanTaskCard(
     task: Task,
@@ -3222,7 +3234,7 @@ fn KanbanTaskCard(
                 // 3-dot menu button (appears on hover)
                 <button
                     data-testid="task-card-menu"
-                    class="absolute top-2 right-2 p-1.5 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
+                    class=move || card_menu_class(compact.get())
                     on:click=on_menu_button_click
                     title="Task options"
                     aria-label="Task options"
@@ -3592,6 +3604,18 @@ mod tests {
         assert_eq!(super::menu_anchor(0, (430, 215), button), (612, 88));
         // A mouse click keeps the pointer placement.
         assert_eq!(super::menu_anchor(1, (640, 301), button), (640, 301));
+    }
+
+    /// The compact card menu ends inside the card, clear of the action tabs.
+    /// Rendered in Chromium on a 38px compact card: `top-2 p-1.5` gave a 30px
+    /// button ending at the card's bottom edge, inside the tabs; `top-1.5 p-1`
+    /// gives a 26px button ending above them. The detailed menu is unchanged.
+    #[test]
+    fn the_compact_card_menu_ends_above_the_action_tabs() {
+        let compact: Vec<&str> = super::card_menu_class(true).split_whitespace().collect();
+        assert!(compact.contains(&"top-1.5") && compact.contains(&"p-1"));
+        assert!(!compact.contains(&"top-2") && !compact.contains(&"p-1.5"));
+        assert!(super::card_menu_class(false).starts_with("absolute top-2 right-2 p-1.5 "));
     }
 
     /// The dialog's state, created the way the board creates it.
