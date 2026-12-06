@@ -190,7 +190,7 @@ pub fn Dashboard(project_id: String) -> impl IntoView {
                                     </svg>
                                 </div>
                                 <h2 class="text-2xl font-bold text-white/90 mb-3">"Welcome to SlashIt"</h2>
-                                <p class="text-white/50 mb-6">"Select a project from the sidebar or create a new one to get started with your Kanban board."</p>
+                                <p class="text-white/50 mb-6">"Select a project from the sidebar or create a new one to get started with your tasks."</p>
                                 <div class="flex items-center justify-center gap-2 text-sm text-white/30">
                                     <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7l5 5m0 0l-5 5m5-5H6" />

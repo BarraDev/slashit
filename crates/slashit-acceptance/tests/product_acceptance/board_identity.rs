@@ -5,7 +5,8 @@
 //! button went down on has left the page by the time it comes up, so a card
 //! the board replaces on an ordinary update (a title edit, a progress report,
 //! a sibling entering or leaving the column) can swallow a click aimed at it.
-//! This journey marks one rendered card and holds it against those updates.
+//! This journey marks one rendered card and holds it against those updates
+//! and against a switch of card density.
 
 use super::*;
 
@@ -103,6 +104,20 @@ async fn wait_for_title(driver: &WebDriver, task_id: &str, title: &str) -> Resul
     Ok(())
 }
 
+/// The density the marked card reports on its own node.
+const DENSITY_OF_MARKED: &str = "return window.__marked.card.getAttribute('data-density');";
+
+async fn wait_for_density(driver: &WebDriver, density: &str) -> Result<()> {
+    let started = Instant::now();
+    while page(driver, DENSITY_OF_MARKED, vec![]).await? != json!(density) {
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!("the marked card never showed the {density} density");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
+}
+
 async fn assert_same_nodes(driver: &WebDriver, after: &str) -> Result<()> {
     let state = page(driver, SAME_NODES, vec![]).await?;
     for key in ["cardStillOnBoard", "cardConnected", "wrapperConnected", "draggableConnected", "taskIdStillMatches"] {
@@ -153,6 +168,18 @@ async fn keep_the_node(driver: &WebDriver, repository: &GitFixture) -> Result<()
         page(driver, ANNOUNCE, vec![json!(task_id), json!(20 * round)]).await?;
         wait_for_title(driver, &task_id, &renamed).await?;
         assert_same_nodes(driver, &format!("its own update {round}")).await?;
+    }
+
+    // The card density switched both ways: the marked card changes its
+    // layout in place rather than being rebuilt.
+    for density in ["compact", "detailed"] {
+        ui::visible(driver, &format!("[data-testid=\"tasks-density-{density}\"]"))
+            .await?
+            .click()
+            .await
+            .with_context(|| format!("could not press the {density} density"))?;
+        wait_for_density(driver, density).await?;
+        assert_same_nodes(driver, &format!("the switch to {density} density")).await?;
     }
 
     // The column changing around it: each card ahead of it leaves and comes
