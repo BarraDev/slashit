@@ -277,6 +277,26 @@ async fn select_model(
     }
 }
 
+/// A failed OpenCode start. `reaped` is present once the start may have spawned
+/// a process: it resolves when that process has been reaped and its supervisor
+/// released it. It is absent when this start spawned nothing.
+pub struct OpenCodeStartError {
+    pub message: String,
+    pub reaped: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl OpenCodeStartError {
+    fn spawned(message: String, reaped: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self { message, reaped: Some(reaped) }
+    }
+}
+
+impl From<String> for OpenCodeStartError {
+    fn from(message: String) -> Self {
+        Self { message, reaped: None }
+    }
+}
+
 impl OpenCodeRunner {
     /// Starts the process, initializes the protocol, creates a session and
     /// sends the prompt. `lease`, when present, is held by the process for
@@ -284,10 +304,20 @@ impl OpenCodeRunner {
     /// process was ended. The configuration directory is handed to the
     /// process supervisor, which removes it once the process has been reaped,
     /// so no path, including a kill or a failed start, removes it earlier.
+    #[cfg(test)]
     pub async fn start(
         config: OpenCodeRunConfig,
         lease: Option<ProviderLease>,
     ) -> Result<Self, String> {
+        Self::start_reporting(config, lease).await.map_err(|error| error.message)
+    }
+
+    /// [`OpenCodeRunner::start`], with the reap report of a failure that may
+    /// have spawned a process (see [`OpenCodeStartError`]).
+    pub async fn start_reporting(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+    ) -> Result<Self, OpenCodeStartError> {
         // Checked before anything starts, so a run without a model never
         // spawns OpenCode.
         let model = config.model.clone().ok_or_else(|| {
@@ -318,8 +348,26 @@ impl OpenCodeRunner {
             permission_timeout: PERMISSION_TIMEOUT,
         };
         check_opencode_version(&spec.program, &spec.cwd, &spec.env).await?;
-        let connection = Connection::spawn_holding(&spec, lease, Box::new(config_dir))
-            .map_err(|e| e.to_string())?;
+        // The configuration directory is released only when the process is reaped,
+        // and `reaped` reports that, so a failure after the spawn can be confirmed.
+        let (guard, reaped) = crate::acp::v1::process::reap_signal(Box::new(config_dir));
+        let connection = match Connection::spawn_holding(&spec, lease, guard) {
+            Ok(connection) => connection,
+            Err(error) => return Err(OpenCodeStartError::spawned(error.to_string(), reaped)),
+        };
+        Self::connected(connection, config, model, config_path)
+            .await
+            .map_err(|message| OpenCodeStartError::spawned(message, reaped))
+    }
+
+    /// Everything a start does once its process has been spawned.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    async fn connected(
+        connection: Connection,
+        config: OpenCodeRunConfig,
+        model: String,
+        config_path: String,
+    ) -> Result<Self, String> {
         connection.initialize().await.map_err(|e| e.to_string())?;
         let session = connection
             .new_session_with_dirs(&config.working_dir, &config.additional_dirs)

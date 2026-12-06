@@ -30,14 +30,19 @@
 //! descendant of it. It uses `--force-with-lease` for the comparison, after
 //! proving the fast-forward locally; nothing is ever rewritten.
 //!
-//! Residual limits. The pull request is read again after the record is written
-//! and before the push, but GitHub can still merge or close it in the moments
-//! between that read and the push, and the push then reaches the branch. A repeated request for a commit already recorded as published
-//! from the same branch to the same pull request is answered from the record,
-//! without reading the remote again. A record of another branch or pull request
-//! never answers it: a pending one is settled for its own operation first, and
-//! the request is then refused for the person to confirm again. A run that
-//! starts after the live-run check and before the reservation is not refused.
+//! Residual limits. A settlement of an unsettled record reads the remote before
+//! its compare-and-set write, which is local. A remote move in between is not
+//! seen. `updated_at` is the local settlement time, not the time of the remote
+//! read, and that read is not stored; the next request reads the remote again.
+//! The pull request is read again after the record is written and before the
+//! push, but GitHub can still merge or close it in the moments between that
+//! read and the push, and the push then reaches the branch. A repeated request
+//! for a commit already recorded as published from the same branch to the same
+//! pull request is answered from the record, without reading the remote again.
+//! A record of another branch or pull request never answers it: a pending one
+//! is settled for its own operation first, and the request is then refused for
+//! the person to confirm again. A run that starts after the live-run check and
+//! before the reservation is not refused.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -53,6 +58,7 @@ use crate::domain::publication::{
     classify_outcome, reconcile, replay, start_refusal, PrPublication, PublicationState, PullRequestObservation,
     Replay, StartObservation,
 };
+use crate::domain::task::FixEffect;
 use crate::domain::{Task, TaskStatus};
 use crate::lifecycle::{self, RecordWriteError};
 use crate::worktree::delivery::RemoteBranch;
@@ -255,13 +261,17 @@ async fn observe_pull_request(
 ) -> Result<(bool, String, bool), String> {
     #[cfg(test)]
     if let Some(fixed) = test_seam::fixed() {
+        // The hook runs synchronously, so what it does synchronously is in place
+        // before this returns; work it spawned has not finished.
         test_seam::run_hook();
         // Lets whatever a hook started run before the request resumes.
         tokio::task::yield_now().await;
         return Ok(fixed);
     }
     let (open, head_branch) = pull_request_state(working_dir, pr_url).await?;
-    let own = own_pr_url_for_branch(working_dir, branch).await?.as_deref() == Some(pr_url);
+    let own = own_pr_url_for_branch(working_dir, branch)
+        .await?
+        .is_some_and(|own| crate::pr_status::same_pr_url(&own, pr_url));
     Ok((open, head_branch, own))
 }
 
@@ -315,6 +325,9 @@ struct DeliveredFix {
     index: usize,
     comment_id: Option<u64>,
     commit: String,
+    /// The effect the remote read proved present in the branch tip. The write
+    /// clears the marker only while the item still records this same effect.
+    effect: FixEffect,
 }
 
 /// The review fixes of the Task's plan that `remote` provably holds, by the
@@ -338,7 +351,12 @@ async fn delivered_review_fixes(
         .into_iter()
         .filter_map(|index| {
             let item = &plan.items[index];
-            Some(DeliveredFix { index, comment_id: item.comment_id, commit: item.fix_commit.clone()? })
+            Some(DeliveredFix {
+                index,
+                comment_id: item.comment_id,
+                commit: item.fix_commit.clone()?,
+                effect: item.fix_effect.clone()?,
+            })
         })
         .collect();
     fixes.sort_by_key(|f| f.index);
@@ -376,12 +394,20 @@ async fn write_publication_settling(
             if task.pr_publication.as_ref() == expected {
                 task.pr_publication = Some(record.clone());
                 recorded.store(true, Ordering::SeqCst);
-                if let Some(plan) = task.pr_review_plan.as_mut() {
+                // A recorded residue is evidence of edits the plan does not account for
+                // (a failed fix left them in the checkout). While it stands, no marker
+                // is cleared, however the remote reads.
+                let residue_free = task.review_fix_residue.is_none();
+                if let Some(plan) = task.pr_review_plan.as_mut().filter(|_| residue_free) {
                     for fix in delivered {
                         if let Some(item) = plan.items.get_mut(fix.index) {
+                            // Only the commit and effect the remote read proved are cleared:
+                            // a later Apply that re-records the item (no commit, or another
+                            // commit and effect) keeps its marker.
                             if item.fix_done
                                 && item.comment_id == fix.comment_id
                                 && item.fix_commit.as_deref() == Some(fix.commit.as_str())
+                                && item.fix_effect.as_ref() == Some(&fix.effect)
                             {
                                 item.fix_uncommitted = false;
                             }
@@ -405,6 +431,96 @@ async fn write_publication_settling(
 /// The message for a publication record that did not land.
 fn record_write_failure(error: RecordWriteError) -> String {
     format!("the publication could not be recorded: {error}")
+}
+
+/// Record that the approved `commit` is on `branch` for `pr_url`, after the
+/// remote was read at it: pushed by this request, or already there. Without
+/// this record an approved correction linked to its pull request is not
+/// delivered (see `open_delivery`), so a retry that finds the remote already
+/// at the commit must write it too.
+///
+/// A record already `Published` for this exact commit, branch and pull request
+/// is left as it is. An unreconciled record for anything else is not
+/// overwritten, because its outcome is still unknown; the caller refuses.
+pub(in crate::commands::pr) async fn record_approved_publication(
+    state: &crate::AppState,
+    task_id: Uuid,
+    branch: &str,
+    commit: &str,
+    pr_url: &str,
+) -> Result<(), String> {
+    let existing = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .and_then(|t| t.pr_publication.clone());
+    let same = |r: &PrPublication| {
+        r.commit == commit && r.branch == branch && crate::pr_status::same_pr_url(&r.pr_url, pr_url)
+    };
+    if let Some(record) = existing.as_ref() {
+        if same(record) && record.state == (PublicationState::Published {}) {
+            return Ok(());
+        }
+        if record.needs_reconciliation() && !same(record) {
+            return Err(format!(
+                "An earlier publication of {} to {} is still unsettled, so the approved commit {} was \
+                 not recorded as published. Reconcile that publication first.",
+                short_commit(&record.commit),
+                record.pr_url,
+                short_commit(commit),
+            ));
+        }
+    }
+    let settles_matching = existing.as_ref().is_some_and(|r| same(r) && r.needs_reconciliation());
+    // The review fixes that the same remote read confirms; cleared with the settlement.
+    let mut delivered = Vec::new();
+    if settles_matching {
+        // Settling an unsettled record is a claim that the remote holds the commit.
+        // The caller's read is not taken as proof here: the remote is read again,
+        // and a record the remote does not confirm stays as it is (Pending or Unknown).
+        // The read precedes the compare-and-set write below. The settled record does not
+        // store that read; a remote move between the two is a residual limit (module docs).
+        let working_dir = resolve_repository_dir(state, task_id).await?;
+        let remote = RemoteBranch::refresh(&working_dir, Some(branch)).await;
+        let head = remote_head_of(&remote)?;
+        if commit_on_remote(&working_dir, commit, &head).await != Some(true) {
+            return Err(format!(
+                "The publication of {} to {} is not confirmed by the remote branch, so it was not \
+                 settled as published. It stays unsettled until GitHub confirms it.",
+                short_commit(commit),
+                pr_url,
+            ));
+        }
+        delivered = delivered_review_fixes(state, task_id, &working_dir, &remote).await;
+    }
+    let now = chrono::Utc::now();
+    let record = match existing.as_ref() {
+        // The same publication, settled by the remote read: only its outcome and
+        // update time change. Its request, the remote head it was made against and
+        // its original request time stay as they were recorded.
+        Some(recorded) if settles_matching => PrPublication {
+            state: PublicationState::Published {},
+            updated_at: now,
+            settled_from_unknown: settled_from_unknown_of(recorded),
+            ..recorded.clone()
+        },
+        _ => PrPublication {
+            request_id: Uuid::new_v4(),
+            commit: commit.to_string(),
+            branch: branch.to_string(),
+            pr_url: pr_url.to_string(),
+            remote_before: None,
+            state: PublicationState::Published {},
+            requested_at: now,
+            updated_at: now,
+            settled_from_unknown: None,
+        },
+    };
+    write_publication_settling(state, task_id, existing.as_ref(), &record, &delivered)
+        .await
+        .map_err(record_write_failure)
 }
 
 /// Refuse while the task is queued, being worked on, in AI review, or while
@@ -433,6 +549,16 @@ async fn commit_on_remote(working_dir: &str, commit: &str, head: &Option<String>
         None => Some(false),
         Some(h) if h == commit => Some(true),
         Some(h) => restack::is_ancestor(dir, commit, h).await.ok(),
+    }
+}
+
+/// The reason of the Unknown outcome that `record` carries, or the one an
+/// earlier settlement already kept. Every settlement that replaces the state
+/// uses it, so the reason survives the change of state.
+fn settled_from_unknown_of(record: &PrPublication) -> Option<String> {
+    match &record.state {
+        PublicationState::Unknown { reason } => Some(reason.clone()),
+        _ => record.settled_from_unknown.clone(),
     }
 }
 
@@ -482,7 +608,7 @@ async fn publish(
         .branch_name
         .clone()
         .ok_or("This task has no branch recorded, so there is nothing to publish.")?;
-    if pr_url_for_task(&task)? != pr_url {
+    if !crate::pr_status::same_pr_url(&pr_url_for_task(&task)?, pr_url) {
         return Err(
             "The pull request you confirmed is not this task's pull request, so nothing was published."
                 .to_string(),
@@ -509,14 +635,19 @@ async fn publish(
                         .to_string(),
                 );
             };
-            let updated = PrPublication { state: state_now, updated_at: chrono::Utc::now(), ..record.clone() };
+            let updated = PrPublication {
+                state: state_now,
+                updated_at: chrono::Utc::now(),
+                settled_from_unknown: settled_from_unknown_of(&record),
+                ..record.clone()
+            };
             // The remote was just read: when it holds the record's commit, it
             // also settles the review fixes it carries, but only for a record
             // of this branch and pull request: another branch's remote says
             // nothing about this Task's plan.
             let delivered = if updated.state == (PublicationState::Published {})
                 && record.branch == branch
-                && record.pr_url == pr_url
+                && crate::pr_status::same_pr_url(&record.pr_url, pr_url)
             {
                 delivered_review_fixes(state, task_id, &working_dir, &remote).await
             } else {
@@ -525,7 +656,10 @@ async fn publish(
             write_publication_settling(state, task_id, Some(&record), &updated, &delivered)
                 .await
                 .map_err(record_write_failure)?;
-            if updated.commit != commit || updated.branch != branch || updated.pr_url != pr_url {
+            if updated.commit != commit
+                || updated.branch != branch
+                || !crate::pr_status::same_pr_url(&updated.pr_url, pr_url)
+            {
                 // The stored record was for another commit, branch or pull request.
                 // Its outcome is now settled, but this request was not pushed, and
                 // reconciling must not start a push for it.
@@ -697,9 +831,13 @@ mod orchestration {
     //! The publish command against a real bare remote. GitHub's answer is the
     //! only stand-in ([`super::test_seam`]); every Git effect is real.
 
-    use super::{inspect, remote_head_of, test_seam};
+    use super::{
+        inspect, record_approved_publication, remote_head_of, test_seam, write_publication_settling, DeliveredFix,
+    };
     use crate::domain::publication::{PrPublication, PublicationState};
-    use crate::domain::task::{FixEffect, HumanReviewRecord, PrReviewDecision, PrReviewItem, PrReviewPlan};
+    use crate::domain::task::{
+        FixEffect, HumanReviewRecord, PrReviewDecision, PrReviewItem, PrReviewPlan, ReviewFixResidue,
+    };
     use crate::domain::{AgentConfig, AgentType, Project, ProjectScope, Repository, Task, TaskStatus};
     use crate::test_helpers::create_test_task_full;
     use crate::worktree::delivery;
@@ -746,6 +884,7 @@ mod orchestration {
         checkout: PathBuf,
         config: PathBuf,
         base: String,
+        paths: std::sync::Arc<crate::config::paths::AppPaths>,
     }
 
     async fn fixture() -> Fx {
@@ -757,7 +896,7 @@ mod orchestration {
             tmp.path().join("cache"),
             tmp.path().join("runtime"),
         ));
-        let (state, _) = crate::app_core::build_state_with_paths(paths).await.unwrap();
+        let (state, _) = crate::app_core::build_state_with_paths(paths.clone()).await.unwrap();
 
         let remote = tmp.path().join("remote.git");
         let checkout = tmp.path().join("checkout");
@@ -813,7 +952,7 @@ mod orchestration {
         state.task.tasks.write().await.insert(task_id, task.clone());
         state.storage.save_project_tasks(project_id, &[task]).unwrap();
 
-        Fx { _tmp: tmp, state, task_id, project_id, remote, checkout, config, base }
+        Fx { _tmp: tmp, state, task_id, project_id, remote, checkout, config, base, paths }
     }
 
     impl Fx {
@@ -945,6 +1084,33 @@ mod orchestration {
 
         async fn record(&self) -> Option<PrPublication> {
             self.task().await.pr_publication
+        }
+
+        /// The publication record as the board file on disk holds it.
+        fn persisted_record(&self) -> Option<PrPublication> {
+            let board = self.state.storage.load_project_tasks(self.project_id).unwrap();
+            board.into_iter().find(|t| t.id == self.task_id).unwrap().pr_publication
+        }
+
+        /// A new instance built from the same directories, as a fresh process
+        /// would be: the board is read from disk, and nothing else of the old
+        /// instance is shared. The Project and its Repository are configuration,
+        /// not board state, so they are copied across as a restart would load them.
+        async fn fresh_instance(&self) -> crate::AppState {
+            let (fresh, _) = crate::app_core::build_state_with_paths(self.paths.clone()).await.unwrap();
+            let projects = self.state.project.projects.read().await.clone();
+            *fresh.project.projects.write().await = projects;
+            let repositories = self.state.repository.repositories.read().await.clone();
+            *fresh.repository.repositories.write().await = repositories;
+            fresh
+        }
+
+        /// Restart: the in-memory Task is rebuilt from the board file, so what
+        /// the next request sees is exactly what was persisted.
+        async fn reload_from_disk(&self) {
+            let board = self.state.storage.load_project_tasks(self.project_id).unwrap();
+            let task = board.into_iter().find(|t| t.id == self.task_id).unwrap();
+            self.state.task.tasks.write().await.insert(self.task_id, task);
         }
 
         /// Write a publication record as a crash would have left it.
@@ -1100,6 +1266,348 @@ mod orchestration {
         let retried = publish(&fx.state, fx.task_id, BRANCH, &c1, PR).await.unwrap();
         assert_eq!(retried.state, PublicationState::Published {});
         assert_eq!(fx.remote_head().as_deref(), Some(c1.as_str()));
+    }
+
+    #[tokio::test]
+    async fn an_approved_commit_already_on_the_remote_is_recorded_and_the_retry_is_idempotent() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        // An earlier attempt pushed it, and only the record was lost.
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the approved commit is recorded as published");
+        let first = fx.record().await.expect("a record exists");
+        assert_eq!(first.state, PublicationState::Published {});
+        assert_eq!(first.commit, c1);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("a retry of the same outcome succeeds");
+        assert_eq!(
+            fx.record().await.expect("the record stays").request_id,
+            first.request_id,
+            "the retry writes no new record"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_publication_record_is_reported_and_a_retry_records_it() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+        fx.block_persistence();
+
+        let error = record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect_err("a persistence failure is returned to the caller");
+        assert!(!error.is_empty());
+        assert!(fx.record().await.is_none(), "an unwritten record is not published");
+
+        fx.unblock_persistence();
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the retry records the outcome");
+        assert_eq!(fx.record().await.unwrap().state, PublicationState::Published {});
+    }
+
+    #[tokio::test]
+    async fn a_matching_pending_record_is_settled_in_place_keeping_its_provenance() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        // The push landed before the record was settled, so the remote is at c1.
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the matching pending record is settled");
+        let settled = fx.record().await.expect("a record exists");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the request is the one recorded");
+        assert_eq!(settled.remote_before, recorded.remote_before, "the remote head before is kept");
+        assert_eq!(settled.requested_at, recorded.requested_at, "the request time is kept");
+        assert_eq!(settled.commit, recorded.commit);
+        assert_eq!(settled.branch, recorded.branch);
+        assert_eq!(settled.pr_url, recorded.pr_url);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("a retry of the settled outcome succeeds");
+        assert_eq!(fx.record().await.expect("the record stays"), settled);
+    }
+
+    #[tokio::test]
+    async fn a_matching_unknown_record_is_settled_in_place_keeping_its_provenance() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = PrPublication {
+            state: PublicationState::Unknown { reason: "the push outcome was not read back".into() },
+            ..pending_record(&c1, &fx.base)
+        };
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the matching unknown record is settled");
+        let settled = fx.record().await.expect("a record exists");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(
+            settled.settled_from_unknown.as_deref(),
+            Some("the push outcome was not read back"),
+            "the earlier unknown outcome survives settlement"
+        );
+        assert_eq!(settled.request_id, recorded.request_id);
+        assert_eq!(settled.remote_before, recorded.remote_before);
+        assert_eq!(settled.requested_at, recorded.requested_at);
+    }
+
+    /// The explicit Publish settles an unsettled record of the same commit through
+    /// its reconcile path, which replaces the record's state. The Unknown reason
+    /// it replaces must survive, as it does on the approved path.
+    #[tokio::test]
+    async fn an_explicit_reconcile_keeps_the_unknown_reason_it_settles() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = PrPublication {
+            state: PublicationState::Unknown { reason: "the push outcome was not read back".into() },
+            ..pending_record(&c1, &fx.base)
+        };
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+        test_seam::fix_observation(true, BRANCH, true);
+
+        let settled = publish(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the explicit publish settles the matching unknown record");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(
+            settled.settled_from_unknown.as_deref(),
+            Some("the push outcome was not read back"),
+            "the Unknown reason survives the explicit reconcile"
+        );
+        assert_eq!(settled.request_id, recorded.request_id);
+        assert_eq!(fx.record().await.expect("a record exists"), settled);
+    }
+
+    #[tokio::test]
+    async fn a_failed_settlement_keeps_the_pending_request_and_a_retry_settles_it() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+        fx.block_persistence();
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect_err("a persistence failure is returned to the caller");
+        assert_eq!(fx.record().await, Some(recorded.clone()), "the unsettled record is unchanged");
+
+        fx.unblock_persistence();
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the retry settles the record");
+        let settled = fx.record().await.expect("a record exists");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the retry keeps the original request");
+        assert_eq!(settled.remote_before, recorded.remote_before);
+        assert_eq!(settled.requested_at, recorded.requested_at);
+    }
+
+    #[tokio::test]
+    async fn a_pending_record_for_the_same_pull_request_spelled_differently_settles_without_a_new_request() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let spelled = "https://github.com/barradev/SLASHIT/pull/9/";
+        let recorded = PrPublication::pending(
+            Uuid::new_v4(),
+            c1.clone(),
+            BRANCH.to_string(),
+            spelled.to_string(),
+            Some(fx.base.clone()),
+            chrono::Utc::now(),
+        );
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the same pull request under another spelling settles the record");
+        let settled = fx.record().await.expect("a record exists");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "no new request is made");
+        assert_eq!(settled.pr_url, spelled, "the recorded spelling is kept");
+    }
+
+    #[tokio::test]
+    async fn a_pending_record_reloaded_from_disk_settles_with_its_full_provenance() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        // A restart rebuilds the Task from the board file.
+        fx.reload_from_disk().await;
+        assert_eq!(fx.persisted_record(), Some(recorded.clone()), "the persisted record is the recorded one");
+
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the reloaded pending record is settled");
+        let settled = fx.persisted_record().expect("the settled record is on disk");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the request survives the reload");
+        assert_eq!(settled.remote_before, recorded.remote_before, "the remote head before is kept");
+        assert_eq!(settled.requested_at, recorded.requested_at, "the request time is kept");
+        assert_eq!(settled.commit, recorded.commit);
+        assert_eq!(settled.branch, recorded.branch);
+        assert_eq!(settled.pr_url, recorded.pr_url);
+    }
+
+    #[tokio::test]
+    async fn a_pending_record_settles_in_a_fresh_instance_built_from_the_same_directories() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+
+        let fresh = fx.fresh_instance().await;
+        let loaded = fresh.task.tasks.read().await.get(&fx.task_id).and_then(|t| t.pr_publication.clone());
+        assert_eq!(loaded, Some(recorded.clone()), "the fresh instance loads the pending record from disk");
+
+        record_approved_publication(&fresh, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the fresh instance settles the pending record");
+        let board = fresh.storage.load_project_tasks(fx.project_id).unwrap();
+        let settled = board
+            .into_iter()
+            .find(|t| t.id == fx.task_id)
+            .and_then(|t| t.pr_publication)
+            .expect("the settled record is on disk");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id, "the request survives the new instance");
+        assert_eq!(settled.remote_before, recorded.remote_before);
+        assert_eq!(settled.requested_at, recorded.requested_at);
+        assert_eq!(settled.commit, recorded.commit);
+    }
+
+    #[tokio::test]
+    async fn a_pending_record_the_remote_does_not_hold_stays_pending_in_a_fresh_instance() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = pending_record(&c1, &fx.base);
+        fx.leave_record(recorded.clone()).await;
+
+        // Negative control: the remote never received the commit.
+        let fresh = fx.fresh_instance().await;
+        let error = record_approved_publication(&fresh, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect_err("a pending record the remote does not hold is not settled");
+        assert!(error.contains("not confirmed by the remote"), "{error}");
+        let board = fresh.storage.load_project_tasks(fx.project_id).unwrap();
+        let still = board.into_iter().find(|t| t.id == fx.task_id).and_then(|t| t.pr_publication);
+        assert_eq!(still, Some(recorded), "the record on disk is unchanged");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_record_reloaded_from_disk_settles_only_once_the_remote_confirms_it() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let recorded = PrPublication {
+            state: PublicationState::Unknown { reason: "the push outcome was not read back".into() },
+            ..pending_record(&c1, &fx.base)
+        };
+        fx.leave_record(recorded.clone()).await;
+        fx.reload_from_disk().await;
+
+        // Negative control: the remote does not hold the commit, so the unknown
+        // outcome is not settled as published, and nothing on disk changes.
+        let error = record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect_err("an unconfirmed unknown record is not settled");
+        assert!(error.contains("not confirmed by the remote"), "{error}");
+        assert_eq!(fx.persisted_record(), Some(recorded.clone()), "the unknown record stays unknown on disk");
+        assert_eq!(fx.record().await, Some(recorded.clone()), "and in memory");
+
+        // Once the remote holds the commit, the same record settles, keeping its provenance.
+        git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
+        record_approved_publication(&fx.state, fx.task_id, BRANCH, &c1, PR)
+            .await
+            .expect("the confirmed unknown record is settled");
+        let settled = fx.persisted_record().expect("the settled record is on disk");
+        assert_eq!(settled.state, PublicationState::Published {});
+        assert_eq!(settled.request_id, recorded.request_id);
+        assert_eq!(settled.remote_before, recorded.remote_before);
+        assert_eq!(settled.requested_at, recorded.requested_at);
+    }
+
+    #[tokio::test]
+    async fn a_delivered_fix_clears_its_marker_only_for_the_effect_it_proved_and_never_under_a_residue() {
+        let fx = fixture().await;
+        let (fix_commit, effect) = fx.fix_committed("fixed.txt").await;
+        fx.seed_plan_with_unpublished_fix(&fix_commit, effect.clone()).await;
+        let record = PrPublication {
+            state: PublicationState::Published {},
+            ..pending_record(&fix_commit, &fx.base)
+        };
+        let delivered = |effect: FixEffect| DeliveredFix {
+            index: 0,
+            comment_id: Some(7),
+            commit: fix_commit.clone(),
+            effect,
+        };
+        // A later Apply recorded another effect for this item: the proof is for
+        // a different edit, so the marker stays.
+        let other = FixEffect { before_tree: effect.after_tree.clone(), after_tree: effect.before_tree.clone() };
+        write_publication_settling(&fx.state, fx.task_id, None, &record, &[delivered(other)])
+            .await
+            .expect("the settled record is written");
+        assert!(fx.plan_item().await.fix_uncommitted, "a different effect does not clear the marker");
+
+        // Residue recorded for the checkout: no marker is cleared, however the
+        // remote reads.
+        let residue = ReviewFixResidue {
+            attempt_id: Uuid::new_v4(),
+            branch: BRANCH.to_string(),
+            checkout_path: fx.checkout.to_string_lossy().to_string(),
+            base_head: fx.base.clone(),
+            reason: "an AI Review fix applied, but its edits were not committed".into(),
+            commit_authorized: false,
+            apply_scope: false,
+            awaiting_commit: false,
+        };
+        fx.state.task.tasks.write().await.get_mut(&fx.task_id).unwrap().review_fix_residue = Some(residue);
+        write_publication_settling(&fx.state, fx.task_id, Some(&record), &record, &[delivered(effect.clone())])
+            .await
+            .expect("the settled record is written");
+        assert!(fx.plan_item().await.fix_uncommitted, "a standing residue keeps every marker");
+
+        // The proven effect, with no residue, clears it on disk as well as in memory.
+        fx.state.task.tasks.write().await.get_mut(&fx.task_id).unwrap().review_fix_residue = None;
+        write_publication_settling(&fx.state, fx.task_id, Some(&record), &record, &[delivered(effect)])
+            .await
+            .expect("the settled record is written");
+        assert!(!fx.plan_item().await.fix_uncommitted, "the proven effect clears the marker");
+        assert!(!fx.persisted_plan_item().fix_uncommitted, "and the cleared marker is on disk");
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_publication_of_another_commit_is_not_overwritten() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let c2 = fx.commit("two");
+        fx.leave_record(pending_record(&c1, &fx.base)).await;
+
+        let error = record_approved_publication(&fx.state, fx.task_id, BRANCH, &c2, PR)
+            .await
+            .expect_err("an unsettled record for another commit is not overwritten");
+        assert!(error.contains("still unsettled"), "{error}");
+        assert_eq!(fx.record().await.unwrap().commit, c1);
     }
 
     #[tokio::test]

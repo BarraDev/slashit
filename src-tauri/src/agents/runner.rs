@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::coding_run::CodingRunEvent;
 use super::provider_lease::ProviderLease;
+use crate::acp::v1::process::end_spawned;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1138,12 +1139,14 @@ impl Drop for ClaudeRunner {
 /// Why a Claude run did not start. `spawned` is false when the failure came
 /// before any provider process existed: an unsupported CLI, a settings file or
 /// lease mark that could not be written, or a spawn that failed. It is true
-/// when a process had been spawned, which is then ended (its child is dropped
-/// and `kill_on_drop` ends it).
+/// when a process had been spawned. That process's group was signalled and its
+/// leader is reaped in the background; `reaped` resolves once that reap is
+/// reported. It is `None` only for a spawned failure that carries no report.
 #[derive(Debug)]
 pub struct LaunchError {
     message: String,
     spawned: bool,
+    reaped: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl LaunchError {
@@ -1152,20 +1155,42 @@ impl LaunchError {
         Self {
             message: message.into(),
             spawned: false,
+            reaped: None,
         }
     }
 
-    /// A failure after a process was spawned.
+    /// A failure after a process was spawned, with no report of its end.
     pub fn after_spawn(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             spawned: true,
+            reaped: None,
+        }
+    }
+
+    /// A failure after a process was spawned and ended by
+    /// [`crate::acp::v1::process::end_spawned`], reported through `reaped`.
+    pub(crate) fn after_spawn_reaped(
+        message: impl Into<String>,
+        reaped: tokio::sync::oneshot::Receiver<()>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            spawned: true,
+            reaped: Some(reaped),
         }
     }
 
     /// Whether a provider process existed when the start failed.
     pub fn spawned(&self) -> bool {
         self.spawned
+    }
+
+    /// The message, whether a process existed, and the reap report if one exists.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (String, bool, Option<tokio::sync::oneshot::Receiver<()>>) {
+        (self.message, self.spawned, self.reaped)
     }
 }
 
@@ -1324,16 +1349,16 @@ impl ClaudeRunner {
         // while the lock is still held, and the child is dropped with it, so no
         // provider runs that a later attempt could not account for.
         if let Some(lease) = lease {
-            let pid = child.id().ok_or_else(|| {
-                LaunchError::after_spawn(
-                    "The provider exited before its process could be recorded.",
-                )
-            })?;
-            lease.record_group(pid).map_err(|e| {
-                LaunchError::after_spawn(format!(
-                    "The provider's lease could not be recorded, so the provider was ended: {e}"
-                ))
-            })?;
+            let recorded = match child.id() {
+                Some(pid) => lease.record_group(pid).map_err(|e| {
+                    format!("The provider's lease could not be recorded, so the provider was ended: {e}")
+                }),
+                None => Err("The provider exited before its process could be recorded.".to_string()),
+            };
+            if let Err(message) = recorded {
+                let pid = child.id();
+                return Err(LaunchError::after_spawn_reaped(message, end_spawned(child, pid)));
+            }
         }
 
         // Take stdout here, while the child is still ours alone, and hand it
@@ -1350,11 +1375,18 @@ impl ClaudeRunner {
         // the exit wait would never start at all.
         let stderr = child.stderr.take();
 
-        // Piped above, so always present. Returning here drops the child,
-        // and `kill_on_drop` ends it.
-        let stdin = child.stdin.take().ok_or_else(|| {
-            LaunchError::after_spawn("Failed to open claude's stdin for the prompt")
-        })?;
+        // Piped above, so always present. Its absence ends the child through the
+        // same group kill and reap as every other failure after the spawn.
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let pid = child.id();
+                return Err(LaunchError::after_spawn_reaped(
+                    "Failed to open claude's stdin for the prompt",
+                    end_spawned(child, pid),
+                ));
+            }
+        };
 
         let (event_tx, first_subscriber) = broadcast::channel(512);
         let prompt_written = Arc::new(AtomicBool::new(false));

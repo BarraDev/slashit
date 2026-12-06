@@ -23,6 +23,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::task::{Task, TaskStatus};
+
 /// The publication most recently requested for a Task. One record is kept:
 /// a new request replaces it only once the previous one is settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +45,10 @@ pub struct PrPublication {
     pub state: PublicationState,
     pub requested_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The reason of the `Unknown` outcome this record was settled from, kept
+    /// after the remote confirmed the commit. Absent when it was never unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_from_unknown: Option<String>,
 }
 
 /// Where a publication stands. Only `Published` says the remote holds the
@@ -84,6 +90,7 @@ impl PrPublication {
             state: PublicationState::Pending {},
             requested_at: now,
             updated_at: now,
+            settled_from_unknown: None,
         }
     }
 
@@ -301,11 +308,148 @@ pub fn replay(existing: Option<&PrPublication>, commit: &str, branch: &str, pr_u
         Some(record) if record.state == PublicationState::Published {}
             && record.commit == commit
             && record.branch == branch
-            && record.pr_url == pr_url =>
+            && crate::pr_status::same_pr_url(&record.pr_url, pr_url) =>
         {
             Replay::AlreadyPublished
         }
         Some(_) => Replay::Start,
+    }
+}
+
+/// What an observed open pull request says about a Task's current approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenDelivery {
+    /// The open pull request holds the approved commit, and SlashIt published
+    /// that commit to this pull request.
+    Delivered,
+    /// Some evidence is missing or disagrees. The reason names what, for the
+    /// person reading the board and for the tests.
+    NotYetObserved(String),
+}
+
+/// Whether an observed open pull request shows a published Task's current
+/// approval as delivered (G2 of `docs/architecture/post-pr-corrections.md`).
+///
+/// Every piece is required, and each is read from the same observation:
+/// - the current decision is an approval that recorded its commit B;
+/// - the observation reads `OPEN` with a full head equal to B (an absent,
+///   abbreviated or different head is not evidence);
+/// - `pr_publication` is `Published` at B for this pull request. An absent,
+///   other, pending, unknown or refused record is not evidence.
+///
+/// Pure: it decides nothing about the Task's status, owner or record.
+pub fn open_delivery(
+    task: &Task,
+    pr_url: &str,
+    observed_state: &str,
+    observed_head: Option<&str>,
+) -> OpenDelivery {
+    use OpenDelivery::NotYetObserved;
+    if !observed_state.eq_ignore_ascii_case("OPEN") {
+        return NotYetObserved("the pull request is not open".to_string());
+    }
+    if !task.human_review.is_approved() {
+        return NotYetObserved("the Task has no current approval".to_string());
+    }
+    let Some(approved) = task.human_review.approved_tip() else {
+        return NotYetObserved("the current approval records no commit".to_string());
+    };
+    let Some(head) = observed_head else {
+        return NotYetObserved(format!(
+            "GitHub reported no full head for the pull request; the approved commit is {approved}"
+        ));
+    };
+    if head != approved {
+        return NotYetObserved(format!(
+            "the pull request head is {head}; the approved commit is {approved}"
+        ));
+    }
+    match task.pr_publication.as_ref() {
+        None => NotYetObserved(format!("no publication record shows {approved} published")),
+        Some(p) if !crate::pr_status::same_pr_url(&p.pr_url, pr_url) => {
+            NotYetObserved("the publication record names another pull request".to_string())
+        }
+        Some(p) if p.commit != approved => NotYetObserved(format!(
+            "the publication record names {}, not the approved commit {approved}",
+            p.commit
+        )),
+        Some(p) if !matches!(p.state, PublicationState::Published {}) => {
+            NotYetObserved("the publication is not settled as published".to_string())
+        }
+        Some(_) => OpenDelivery::Delivered,
+    }
+}
+
+/// Whether a Task is in a post-PR correction for the pull request it is
+/// linked to: linked before the observation, and out of PR Created in a
+/// status a correction run or its review occupies.
+pub fn is_post_pr_correction(task: &Task, linked_before: bool) -> bool {
+    linked_before
+        && matches!(
+            task.status,
+            TaskStatus::Queue | TaskStatus::InProgress | TaskStatus::AiReview | TaskStatus::HumanReview
+        )
+}
+
+/// Whether a Task's recorded `CLOSED` reference to `key` is still watched, so
+/// a reopening is observed. Only an active post-PR correction whose publication
+/// record names that same pull request qualifies; any other closed reference
+/// stays closed and out of the poll. A reopening is admitted and decided as an
+/// `OPEN` observation is everywhere else (see `open_delivery`).
+pub fn reopen_watch_eligible(task: &Task, key: &crate::pr_status::PrKey) -> bool {
+    let published_here = task
+        .pr_publication
+        .as_ref()
+        .and_then(|p| crate::pr_status::PrKey::from_pr_url(&p.pr_url))
+        .is_some_and(|published| published == *key);
+    let linked = task.external_refs.iter().any(|r| {
+        matches!(r, crate::domain::ExternalRef::GithubPr { number, repo, .. } if key.names(repo, *number))
+    });
+    published_here && is_post_pr_correction(task, linked)
+}
+
+/// What an observation of an open or closed pull request does to its Task's
+/// status and owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrObservationEffect {
+    /// The Task moves to PR Created, and its live owner is ended first, as a
+    /// link has always done.
+    MovesToPrCreated,
+    /// Only the pull request's state is recorded. The status, the run and the
+    /// Task Checkout are kept, and no owner is ended.
+    RecordsStateOnly,
+}
+
+/// The effect of one observed pull request state (and its full head) on a
+/// Task. Outside a post-PR correction this is today's rule; inside one, only
+/// an open pull request that [`open_delivery`] verifies moves the Task.
+///
+/// The caller passes the state and head of the same observation it writes,
+/// and handles `MERGED` itself.
+///
+/// `latest` says the observation is still the newest reading of the pull
+/// request (no newer reading with another state or head has been recorded).
+/// A superseded observation is not evidence inside a correction, whatever
+/// its head says: a newer reading decides, and the one judged here does not.
+pub fn pr_observation_effect(
+    task: &Task,
+    pr_url: &str,
+    linked_before: bool,
+    observed_state: &str,
+    observed_head: Option<&str>,
+    latest: bool,
+) -> PrObservationEffect {
+    if !is_post_pr_correction(task, linked_before) {
+        return PrObservationEffect::MovesToPrCreated;
+    }
+    // Only Human Review can be delivered by an observation. A queued, running
+    // or AI-reviewed correction belongs to its run, which keeps its status.
+    if task.status != TaskStatus::HumanReview || !latest {
+        return PrObservationEffect::RecordsStateOnly;
+    }
+    match open_delivery(task, pr_url, observed_state, observed_head) {
+        OpenDelivery::Delivered => PrObservationEffect::MovesToPrCreated,
+        OpenDelivery::NotYetObserved(_) => PrObservationEffect::RecordsStateOnly,
     }
 }
 
@@ -512,6 +656,11 @@ mod tests {
             replay(Some(&published), NEW, BRANCH, "https://github.com/BarraDev/slashit/pull/10"),
             Replay::Start
         );
+        // The same pull request spelled differently is the same request.
+        assert_eq!(
+            replay(Some(&published), NEW, BRANCH, "https://github.com/barradev/SLASHIT/pull/9/"),
+            Replay::AlreadyPublished
+        );
     }
 
     #[test]
@@ -534,5 +683,208 @@ mod tests {
             let back: PrPublication = toml::from_str(&text).expect("deserialize");
             assert_eq!(back, r);
         }
+    }
+
+    // ── G2: open delivery evidence (open_delivery) and the effect that
+    // follows from it (pr_observation_effect) ──
+
+    const PR_URL: &str = "https://github.com/testorg/testrepo/pull/9";
+
+    /// A Task in Human Review, approved at `APPROVED`, linked to `PR`, with
+    /// `publication` recorded for the approved commit (or none).
+    fn approved_correction(status: TaskStatus, publication: Option<PublicationState>) -> Task {
+        let mut task = crate::test_helpers::create_test_task_full(
+            "correction",
+            Uuid::new_v4(),
+            status,
+            0,
+        );
+        task.pr_url = Some(PR_URL.to_string());
+        task.human_review.record_arrival();
+        task.human_review.approve(Some(APPROVED.to_string()), Utc::now());
+        task.pr_publication = publication.map(|state| {
+            let mut p = PrPublication::pending(
+                Uuid::new_v4(),
+                APPROVED.to_string(),
+                "task-branch".to_string(),
+                PR_URL.to_string(),
+                None,
+                Utc::now(),
+            );
+            p.state = state;
+            p
+        });
+        task
+    }
+
+    #[test]
+    fn only_a_correction_watches_the_closed_reference_to_its_own_pull_request() {
+        let key = crate::pr_status::PrKey::from_pr_url(PR_URL).expect("a pull request key");
+        let closed_ref = |number: u32| crate::domain::ExternalRef::GithubPr {
+            url: format!("https://github.com/testorg/testrepo/pull/{number}"),
+            number,
+            repo: "testorg/testrepo".to_string(),
+            state: Some("CLOSED".to_string()),
+            merge_commit: None,
+        };
+        let mut task = approved_correction(TaskStatus::InProgress, published());
+        task.external_refs.push(closed_ref(key.number));
+        // Positive: an active correction whose publication names this pull
+        // request, with the reference recorded CLOSED, is watched.
+        assert!(reopen_watch_eligible(&task, &key));
+        assert!(reopen_watch_eligible(&task, &crate::pr_status::PrKey::new("TestOrg/TestRepo", key.number)));
+        // Negative control: the same closure for a different pull request
+        // number, and the same number under another repository, stay out.
+        assert!(!reopen_watch_eligible(&task, &crate::pr_status::PrKey::new("testorg/testrepo", key.number + 1)));
+        assert!(!reopen_watch_eligible(&task, &crate::pr_status::PrKey::new("other/slashit", key.number)));
+        // Negative control: a Task outside the correction statuses is not watched.
+        let mut pr_created = approved_correction(TaskStatus::PrCreated, published());
+        pr_created.external_refs.push(closed_ref(key.number));
+        assert!(!reopen_watch_eligible(&pr_created, &key));
+        // Negative control: a closed reference with no publication for it.
+        let mut unpublished = approved_correction(TaskStatus::InProgress, None);
+        unpublished.external_refs.push(closed_ref(key.number));
+        assert!(!reopen_watch_eligible(&unpublished, &key));
+    }
+
+    const APPROVED: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const OTHER: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+
+    fn published() -> Option<PublicationState> {
+        Some(PublicationState::Published {})
+    }
+
+    #[test]
+    fn an_open_pr_at_the_approved_head_with_a_published_record_is_delivered() {
+        let task = approved_correction(TaskStatus::HumanReview, published());
+        assert_eq!(
+            open_delivery(&task, PR_URL, "OPEN", Some(APPROVED)),
+            OpenDelivery::Delivered
+        );
+    }
+
+    #[test]
+    fn each_missing_or_disagreeing_piece_of_evidence_is_not_delivered() {
+        let cases: Vec<(&str, Task, &str, Option<&str>)> = vec![
+            ("an absent head", approved_correction(TaskStatus::HumanReview, published()), "OPEN", None),
+            ("an abbreviated head", approved_correction(TaskStatus::HumanReview, published()), "OPEN", Some(&APPROVED[..7])),
+            ("a different head", approved_correction(TaskStatus::HumanReview, published()), "OPEN", Some(OTHER)),
+            ("no publication record", approved_correction(TaskStatus::HumanReview, None), "OPEN", Some(APPROVED)),
+            ("a pending record", approved_correction(TaskStatus::HumanReview, Some(PublicationState::Pending {})), "OPEN", Some(APPROVED)),
+            ("an unknown record", approved_correction(TaskStatus::HumanReview, Some(PublicationState::Unknown { reason: "x".into() })), "OPEN", Some(APPROVED)),
+            ("a refused record", approved_correction(TaskStatus::HumanReview, Some(PublicationState::Refused { reason: "x".into() })), "OPEN", Some(APPROVED)),
+            ("a closed pull request", approved_correction(TaskStatus::HumanReview, published()), "CLOSED", Some(APPROVED)),
+            ("no current approval", {
+                let mut t = approved_correction(TaskStatus::HumanReview, published());
+                t.human_review.withdraw_approval();
+                t
+            }, "OPEN", Some(APPROVED)),
+        ];
+        for (why, task, state, head) in cases {
+            assert!(
+                matches!(open_delivery(&task, PR_URL, state, head), OpenDelivery::NotYetObserved(_)),
+                "{why} must not be evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_for_another_commit_or_pull_request_is_not_evidence() {
+        let mut other_commit = approved_correction(TaskStatus::HumanReview, published());
+        other_commit.pr_publication.as_mut().unwrap().commit = OTHER.to_string();
+        assert!(matches!(
+            open_delivery(&other_commit, PR_URL, "OPEN", Some(APPROVED)),
+            OpenDelivery::NotYetObserved(_)
+        ));
+
+        let mut other_pr = approved_correction(TaskStatus::HumanReview, published());
+        other_pr.pr_publication.as_mut().unwrap().pr_url =
+            "https://github.com/testorg/testrepo/pull/10".to_string();
+        assert!(matches!(
+            open_delivery(&other_pr, PR_URL, "OPEN", Some(APPROVED)),
+            OpenDelivery::NotYetObserved(_)
+        ));
+    }
+
+    #[test]
+    fn a_case_or_trailing_slash_variant_of_the_publication_url_is_the_same_pull_request() {
+        let task = approved_correction(TaskStatus::HumanReview, published());
+        // Positive: the same pull request under another case and a trailing slash.
+        let variant = format!("{}/", PR_URL.replace("testorg/testrepo", "TestOrg/TestRepo"));
+        assert_ne!(variant, PR_URL);
+        assert_eq!(
+            open_delivery(&task, &variant, "OPEN", Some(APPROVED)),
+            OpenDelivery::Delivered
+        );
+        // Negative control: the same number in another repository is not it.
+        let other_repo = PR_URL.replace("testorg/testrepo", "other/testrepo");
+        assert!(matches!(
+            open_delivery(&task, &other_repo, "OPEN", Some(APPROVED)),
+            OpenDelivery::NotYetObserved(_)
+        ));
+    }
+
+    #[test]
+    fn a_correction_outside_pr_created_moves_only_on_open_delivery() {
+        let unverified = approved_correction(TaskStatus::HumanReview, None);
+        assert_eq!(
+            pr_observation_effect(&unverified, PR_URL, true, "OPEN", Some(APPROVED), true),
+            PrObservationEffect::RecordsStateOnly
+        );
+        let verified = approved_correction(TaskStatus::HumanReview, published());
+        assert_eq!(
+            pr_observation_effect(&verified, PR_URL, true, "OPEN", Some(APPROVED), true),
+            PrObservationEffect::MovesToPrCreated
+        );
+        // A closure during a correction records the state only, even when the
+        // record and head agree: G2 covers open pull requests only.
+        assert_eq!(
+            pr_observation_effect(&verified, PR_URL, true, "CLOSED", Some(APPROVED), true),
+            PrObservationEffect::RecordsStateOnly
+        );
+    }
+
+    #[test]
+    fn a_running_correction_records_only_the_state_until_its_head_is_delivered() {
+        for status in [TaskStatus::Queue, TaskStatus::InProgress, TaskStatus::AiReview] {
+            let task = approved_correction(status.clone(), published());
+            assert_eq!(
+                pr_observation_effect(&task, PR_URL, true, "OPEN", Some(APPROVED), true),
+                PrObservationEffect::RecordsStateOnly,
+                "{status:?} is a correction whose run owns the status"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_a_correction_the_effect_is_todays_rule() {
+        // A first link (not linked before) and a Task that is not a correction
+        // keep the move they have always made, whatever the observation.
+        let first_link = approved_correction(TaskStatus::HumanReview, None);
+        assert_eq!(
+            pr_observation_effect(&first_link, PR_URL, false, "OPEN", None, true),
+            PrObservationEffect::MovesToPrCreated
+        );
+        let closed_in_pr_created = approved_correction(TaskStatus::PrCreated, None);
+        assert_eq!(
+            pr_observation_effect(&closed_in_pr_created, PR_URL, true, "CLOSED", None, true),
+            PrObservationEffect::MovesToPrCreated
+        );
+    }
+
+    #[test]
+    fn a_superseded_open_observation_during_a_correction_records_only_the_state() {
+        // The same OPEN answer at the approved head moves the correction only
+        // while it is the newest reading. A newer reading that replaced it
+        // (another head, or another state) decides instead, so this one holds.
+        let verified = approved_correction(TaskStatus::HumanReview, published());
+        assert_eq!(
+            pr_observation_effect(&verified, PR_URL, true, "OPEN", Some(APPROVED), true),
+            PrObservationEffect::MovesToPrCreated
+        );
+        assert_eq!(
+            pr_observation_effect(&verified, PR_URL, true, "OPEN", Some(APPROVED), false),
+            PrObservationEffect::RecordsStateOnly
+        );
     }
 }

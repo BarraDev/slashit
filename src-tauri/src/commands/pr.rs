@@ -7,7 +7,7 @@ use crate::domain::github_issue_link::{parse_issue_url, IssueAddress};
 use crate::domain::pr_reply_history::{
     self as reply_history, PrReplyRecord, ReplyKey, GITHUB_HOST,
 };
-use crate::domain::publication::PushFailure;
+use crate::domain::publication::{pr_observation_effect, PrObservationEffect, PushFailure};
 use crate::domain::task::{
     ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision,
     PrReviewItem, PrReviewPlan,
@@ -4343,8 +4343,8 @@ where
 /// The repository and number a pull request URL names, whatever its spelling
 /// (the case of the repository, a trailing slash, a path after the number).
 fn pull_request_identity(pr_url: &str) -> Option<(String, u64)> {
-    let (repo, number) = parse_pr_url(pr_url).ok()?;
-    Some((repo.to_ascii_lowercase(), number.parse().ok()?))
+    let key = crate::pr_status::PrKey::from_pr_url(pr_url)?;
+    Some((key.repo, u64::from(key.number)))
 }
 
 /// The items of `plan` that a record describes: PR-level replies, with the
@@ -4456,7 +4456,7 @@ fn pr_reply_records_for(
 /// Whether two pull request URLs name the same pull request. Compared by
 /// repository and number, because the same pull request can be written in
 /// more than one way and a plan must never follow a different one.
-fn same_pull_request(a: &str, b: &str) -> bool {
+pub(crate) fn same_pull_request(a: &str, b: &str) -> bool {
     matches!(
         (pull_request_identity(a), pull_request_identity(b)),
         (Some(x), Some(y)) if x == y
@@ -6619,7 +6619,16 @@ async fn publish_approved_to_existing_pr(
     refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
     refuse_unless_still_approved(state, task_id).await?;
     match remote_branch_relation(working_dir, branch, tip).await? {
-        RemoteBranchRelation::At | RemoteBranchRelation::Contains => return Ok(()),
+        // Already on the remote (an earlier attempt pushed it): the outcome is
+        // still recorded, so the link that follows finds the evidence it needs.
+        RemoteBranchRelation::At | RemoteBranchRelation::Contains => {
+            // The pull request carries the delivery from here on, so a failed
+            // evidence write is reported with its URL, not as an unpublished attempt.
+            if let Some(authorized) = exact {
+                authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
+            }
+            return publication::record_approved_publication(state, task_id, branch, tip, pr_url).await;
+        }
         RemoteBranchRelation::Missing | RemoteBranchRelation::Other => {}
     }
     let pr_state = fetch_pr_state(&state.pr_statuses, pr_url).await;
@@ -6645,8 +6654,14 @@ async fn publish_approved_to_existing_pr(
         Ok(())
     })
     .await
-    .map(|_| ())
-    .map_err(explain_refused_publication)
+    .map_err(explain_refused_publication)?;
+    // The push landed at `tip`: record the outcome before the caller links the
+    // pull request. A failed record holds the link, and the retry finds the
+    // remote At `tip` and records it then.
+    if let Some(authorized) = exact {
+        authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
+    }
+    publication::record_approved_publication(state, task_id, branch, tip, pr_url).await
 }
 
 /// What a refused push to an existing pull request means to the person. A
@@ -9333,7 +9348,29 @@ async fn link_pr_to_task_reserved(
     crate::commands::project::refuse_if_task_project_removed(state, task_uuid)
         .await
         .map_err(PrLinkFailure::NotRecorded)?;
-    let remote_state = fetch_pr_state(&state.pr_statuses, pr_url).await;
+    // The pull request this task is linked to before GitHub is asked. The
+    // lease check below compares against it, so a relink during the read is
+    // refused rather than judged as a first link.
+    let linked_before_read = linked_pr_identity(state, task_uuid).await;
+    // One answer supplies both the state and the full head: G2 judges the head
+    // of the same observation that the state is recorded from.
+    let answer = match refresh_pr_url(&state.pr_statuses, pr_url).await {
+        Ok(observation) => Some(observation),
+        // A newer reading replaced this one in the cache. That is not an
+        // unavailable status: the first-link fallback below must not record
+        // from it, so the link is refused and asked again.
+        Err(e) if e.kind == crate::pr_status::PrFetchErrorKind::Superseded => {
+            return Err(PrLinkFailure::NotRecorded(format!(
+                "a newer reading of {pr_url} arrived while GitHub was being asked, so the pull \
+                 request was not linked to the task. Refresh again."
+            )));
+        }
+        Err(_) => None,
+    };
+    let remote_state = answer
+        .as_ref()
+        .and_then(|s| s.state.as_recorded().map(str::to_string));
+    let observed_head = answer.as_ref().and_then(|s| s.head_oid.clone());
     let merged = matches!(remote_state.as_deref(), Some("MERGED"));
 
     let not_linked = || {
@@ -9363,6 +9400,29 @@ async fn link_pr_to_task_reserved(
     // failure to report a PR against.
     if !state.task.tasks.read().await.contains_key(&task_uuid) {
         return Ok(());
+    }
+    // A link changed while GitHub was asked (relinked to another pull request,
+    // or unlinked) makes the answer about a pull request the task no longer
+    // links. Refused here, before the admission, any owner end or any write.
+    // An equivalent URL of the same pull request is not a change.
+    if linked_pr_identity(state, task_uuid).await != linked_before_read {
+        return Err(PrLinkFailure::NotRecorded(
+            "the task was changed while the pull request was being opened, so it was not \
+             linked to the task"
+                .to_string(),
+        ));
+    }
+    // The admission boundary, under the lease and before any owner is ended or
+    // anything is written. A reading a newer one replaced authorizes nothing,
+    // so nothing is recorded, not even the link: the pull request is asked
+    // about again, and the link is recorded from that reading.
+    if let Some(observation) = answer.as_ref() {
+        if !state.pr_statuses.admit(observation).await {
+            return Err(PrLinkFailure::NotRecorded(format!(
+                "a newer reading of {pr_url} arrived while GitHub was being asked, so the pull \
+                 request was not linked to the task. Refresh again."
+            )));
+        }
     }
 
     // Every PR side-effect caller of this function has already ended active
@@ -9397,7 +9457,32 @@ async fn link_pr_to_task_reserved(
         .get(&task_uuid)
         .map(|t| t.integration_unfinished_refusal().is_some())
         .unwrap_or(false);
-    if !pinned {
+    // G1: a published Task in a post-PR correction is moved only by an open
+    // pull request that G2 verifies. Otherwise the pull request's state alone
+    // is recorded: the owner is not ended and the status is kept. Decided on
+    // the Task before the owner is ended, under the same lease. The reading
+    // was admitted above, so it is the latest one (`true`).
+    let held = !merged
+        && state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_uuid)
+            .is_some_and(|t| {
+                let linked_before = t
+                    .authoritative_pr_url()
+                    .is_some_and(|linked| same_pull_request(linked, pr_url));
+                pr_observation_effect(
+                    t,
+                    pr_url,
+                    linked_before,
+                    remote_state.as_deref().unwrap_or(""),
+                    observed_head.as_deref(),
+                    true,
+                ) == PrObservationEffect::RecordsStateOnly
+            });
+    if !pinned && !held {
         let running = state
             .executor
             .get()
@@ -9408,8 +9493,23 @@ async fn link_pr_to_task_reserved(
     }
 
     let remote = remote_state.clone();
+    let head = observed_head.clone();
+    // No freshness check here: the admission above is the decision, and a
+    // later publication does not revoke it.
     let apply = move |staged: &mut std::collections::HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_uuid) {
+            // Judged on the staged Task, before this write links it.
+            let linked_before = task
+                .authoritative_pr_url()
+                .is_some_and(|linked| same_pull_request(linked, pr_url));
+            let moves = pr_observation_effect(
+                task,
+                pr_url,
+                linked_before,
+                remote.as_deref().unwrap_or(""),
+                head.as_deref(),
+                true,
+            ) == PrObservationEffect::MovesToPrCreated;
             apply_pr_link(task, pr_url, remote.as_deref());
             // The branch's pull request is now known, so a request to open
             // one that was left unconfirmed is settled in this same write.
@@ -9423,7 +9523,7 @@ async fn link_pr_to_task_reserved(
             // `local_integration` holds this lease, and a disagreement (say, a
             // future lease-less mutator) refuses the move instead of writing
             // it, the always-safe direction.
-            if !merged && !pinned && task.integration_unfinished_refusal().is_none() {
+            if !merged && !pinned && moves && task.integration_unfinished_refusal().is_none() {
                 task.status = TaskStatus::PrCreated;
             }
         }
@@ -9519,14 +9619,23 @@ fn apply_pr_link(task: &mut Task, pr_url: &str, remote_state: Option<&str>) {
     if !task
         .external_refs
         .iter()
-        .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if url == pr_url))
+        .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, pr_url)))
     {
         task.external_refs.push(ref_);
-    } else if let Some(remote) = remote_state {
+    } else {
+        // The same pull request under another spelling: the reference takes
+        // the URL the Task now records, so `pr_url` and the reference agree.
         for r in task.external_refs.iter_mut() {
             if let ExternalRef::GithubPr { url, state: s, .. } = r {
-                if url == pr_url {
-                    *s = Some(remote.to_string());
+                if same_pull_request(url, pr_url) {
+                    *url = pr_url.to_string();
+                    // A recorded merge is final: a relink that reads the pull
+                    // request as open must not reopen the reference.
+                    let merged_is_final = s.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("MERGED"))
+                        && remote_state != Some("MERGED");
+                    if let (Some(remote), false) = (remote_state, merged_is_final) {
+                        *s = Some(remote.to_string());
+                    }
                 }
             }
         }
@@ -9535,12 +9644,7 @@ fn apply_pr_link(task: &mut Task, pr_url: &str, remote_state: Option<&str>) {
 
 /// The pull request a GitHub pull request URL names.
 fn pr_key_for_url(pr_url: &str) -> Option<crate::pr_status::PrKey> {
-    match parse_pr_url_to_ref(pr_url)? {
-        ExternalRef::GithubPr { repo, number, .. } => {
-            Some(crate::pr_status::PrKey::new(repo, number))
-        }
-        _ => None,
-    }
+    crate::pr_status::PrKey::from_pr_url(pr_url)
 }
 
 /// Ask GitHub about the pull request at `pr_url`, through the same owner the
@@ -9548,10 +9652,24 @@ fn pr_key_for_url(pr_url: &str) -> Option<crate::pr_status::PrKey> {
 async fn refresh_pr_url(
     statuses: &crate::pr_status::PrStatuses,
     pr_url: &str,
-) -> Result<crate::pr_status::PrStatus, String> {
-    let key = pr_key_for_url(pr_url)
-        .ok_or_else(|| format!("{pr_url} is not a GitHub pull request URL"))?;
-    statuses.refresh(&key).await.map_err(|e| e.message)
+) -> Result<crate::pr_status::PrObservation, crate::pr_status::PrFetchError> {
+    let key = pr_key_for_url(pr_url).ok_or_else(|| crate::pr_status::PrFetchError {
+        kind: crate::pr_status::PrFetchErrorKind::Failed,
+        message: format!("{pr_url} is not a GitHub pull request URL"),
+    })?;
+    statuses.refresh(&key).await
+}
+
+/// The identity of the pull request `task_uuid` is linked to now, if any.
+async fn linked_pr_identity(state: &crate::AppState, task_uuid: Uuid) -> Option<(String, u64)> {
+    state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_uuid)?
+        .authoritative_pr_url()
+        .and_then(pull_request_identity)
 }
 
 /// The state ("OPEN" | "CLOSED" | "MERGED") GitHub reports for `pr_url`, or
@@ -9620,32 +9738,17 @@ pub async fn refresh_pr_status(
     let keys: Vec<crate::pr_status::PrKey> = {
         let tasks = state.task.tasks.read().await;
         let task = tasks.get(&task_uuid).ok_or("Task not found")?;
-        let referenced = task.external_refs.iter().filter_map(|r| match r {
-            ExternalRef::GithubPr {
-                repo,
-                number,
-                state,
-                merge_commit,
-                ..
-            } if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) => {
-                Some(crate::pr_status::PrKey::new(repo.clone(), *number))
-            }
-            _ => None,
-        });
-        // A Task linked by `pr_url` alone has no reference to ask through.
-        referenced
-            .chain(crate::queue::executor::pr_url_only_key(task))
-            .collect()
+        refresh_keys(task)
     };
     // Asked a few at a time, like the poll; applied in order afterwards, each
     // on its own answer, so a timeout on one never drops another's.
     let mut errors = Vec::new();
     for (key, answer) in state.pr_statuses.refresh_each(keys.clone()).await {
-        if let Ok(status) = answer {
+        if let Ok(observation) = answer {
             match state.executor.get() {
                 Some(executor) => {
                     if let Err(error) = executor
-                        .apply_polled_pr_state(task_uuid, &key, status.state, status.merge_commit.as_deref())
+                        .apply_polled_pr_state(task_uuid, &observation)
                         .await
                     {
                         errors.push(error);
@@ -9659,6 +9762,32 @@ pub async fn refresh_pr_status(
         return Err(errors.join("\n"));
     }
     Ok(state.pr_statuses.entries_for(keys.iter()))
+}
+
+/// The pull requests an explicit refresh asks GitHub about for `task`: each
+/// GitHub reference the refresh is due for, and the task's own `pr_url` when no
+/// reference names that pull request, so a Task linked by `pr_url` alone is
+/// asked too. A reference that names it decides by its own state, so a recorded
+/// closure is not asked again here.
+fn refresh_keys(task: &Task) -> Vec<crate::pr_status::PrKey> {
+    let mut keys: Vec<crate::pr_status::PrKey> = Vec::new();
+    let mut referenced: Vec<crate::pr_status::PrKey> = Vec::new();
+    for r in &task.external_refs {
+        let ExternalRef::GithubPr { repo, number, state, merge_commit, .. } = r else {
+            continue;
+        };
+        let key = crate::pr_status::PrKey::new(repo.clone(), *number);
+        referenced.push(key.clone());
+        // A recorded closure is asked about only for an eligible post-PR
+        // correction, so a reopening is seen by hand too.
+        let closed_correction = state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("CLOSED"))
+            && crate::domain::publication::reopen_watch_eligible(task, &key);
+        if asked_on_refresh(state.as_deref(), merge_commit.as_deref()) || closed_correction {
+            keys.push(key);
+        }
+    }
+    keys.extend(crate::queue::executor::pr_url_only_key(task));
+    keys
 }
 
 /// Whether an explicit refresh asks GitHub about a pull request reference in
@@ -9679,17 +9808,39 @@ fn asked_on_refresh(state: Option<&str>, merge_commit: Option<&str>) -> bool {
 
 /// Whether recording `remote` for `pr_url` would change `task`: a reference
 /// to that pull request records another state, or the task would move.
-fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str) -> bool {
+fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str, head: Option<&str>) -> bool {
     // A task a pending local integration pins is never moved by the refresh
     // below either (the `apply` closure withholds the status), so a move to
     // `PrCreated` it would imply is not a change to make: asking again is
     // metadata only, and the pinned task is not disturbed for it (issue #192).
     let movable = task.integration_unfinished_refusal().is_none();
-    let moves =
-        matches!(remote, "CLOSED" | "OPEN") && movable && task.status != TaskStatus::PrCreated;
-    let restates = task.external_refs.iter().any(|r| {
-        matches!(r, ExternalRef::GithubPr { url, state, .. } if url == pr_url && state.as_deref() != Some(remote))
-    });
+    // Asked about a link the Task may since have lost (unlinked while GitHub
+    // was asked): judged from the Task as it is now, so a lost link is not
+    // treated as a correction and the lease path refuses it.
+    let linked_before = task.authoritative_pr_url() == Some(pr_url);
+    // Asked before the lease, so only whether a write is needed: a reading a
+    // newer one replaced is refused under the lease by `refresh_task_pr_state`.
+    let moves = matches!(remote, "CLOSED" | "OPEN")
+        && movable
+        && task.status != TaskStatus::PrCreated
+        && pr_observation_effect(task, pr_url, linked_before, remote, head, true)
+            == PrObservationEffect::MovesToPrCreated;
+    // A legacy Task linked only by `pr_url` has no reference to this pull
+    // request yet: recording the state creates one, so that is a change too,
+    // and the state survives a restart instead of living only in the cache.
+    let has_reference = task
+        .external_refs
+        .iter()
+        .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, pr_url)));
+    let unrecorded_link = !has_reference
+        && task.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, pr_url));
+    // A reference spelled differently from the Task's `pr_url` is rewritten by the
+    // refresh, so a spelling mismatch is a change even when the state agrees.
+    let restates = unrecorded_link
+        || task.external_refs.iter().any(|r| {
+            matches!(r, ExternalRef::GithubPr { url, state, .. }
+                if same_pull_request(url, pr_url) && (state.as_deref() != Some(remote) || url != pr_url))
+        });
     moves || restates
 }
 
@@ -9720,10 +9871,11 @@ pub async fn refresh_task_pr_state(
     // already what GitHub says is answered from the record, without taking
     // the task from whatever is working on it and without a write. A merge is
     // never skipped: finishing the task is what it asks for.
+    let observed_head = status.head_oid.clone();
     if remote_state != "MERGED" {
         let tasks = state.task.tasks.read().await;
         let task = tasks.get(&task_uuid).ok_or("Task not found")?;
-        if !pr_refresh_changes(task, &pr_url, &remote_state) {
+        if !pr_refresh_changes(task, &pr_url, &remote_state, observed_head.as_deref()) {
             return Ok(Some(task.clone()));
         }
     }
@@ -9756,7 +9908,7 @@ pub async fn refresh_task_pr_state(
         .read()
         .await
         .get(&task_uuid)
-        .map(|t| t.authoritative_pr_url() == Some(pr_url.as_str()));
+        .map(|t| t.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, &pr_url)));
     match still_linked {
         None => return Ok(None),
         Some(false) => {
@@ -9766,6 +9918,35 @@ pub async fn refresh_task_pr_state(
             ))
         }
         Some(true) => {}
+    }
+
+    // A merge recorded on the reference is final: an open or closed reading of
+    // the same pull request authorizes nothing here. It must not move the Task
+    // to PR Created, end its owner or reopen the reference, so the Task is
+    // returned as it is, with no write. Decided under the lease, before any
+    // owner is ended.
+    if remote_state != "MERGED" {
+        let merged_here = state.task.tasks.read().await.get(&task_uuid).is_some_and(|t| {
+            t.external_refs.iter().any(|r| {
+                matches!(r, ExternalRef::GithubPr { url, state: recorded, .. }
+                    if same_pull_request(url, &pr_url)
+                        && recorded.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED")))
+            })
+        });
+        if merged_here {
+            return Ok(state.task.tasks.read().await.get(&task_uuid).cloned());
+        }
+    }
+
+    // The admission boundary, under the lease and before any owner is ended or
+    // any state written: a reading a newer publication replaced authorizes
+    // nothing, not even its state. The newer reading is observed on its own
+    // refresh, so asking again is the remedy.
+    if !state.pr_statuses.admit(&status).await {
+        return Err(format!(
+            "A newer reading of {pr_url} arrived while GitHub was being asked, so nothing \
+             was changed. Refresh again."
+        ));
     }
 
     // Same live hole `link_pr_to_task` had before this unit, and the same
@@ -9789,7 +9970,29 @@ pub async fn refresh_task_pr_state(
         .get(&task_uuid)
         .map(|t| t.integration_unfinished_refusal().is_some())
         .unwrap_or(false);
-    if !pinned {
+    // G1: during a post-PR correction, only an open pull request that G2
+    // verifies moves the Task. Any other answer records the state alone: the
+    // owner, the status, the run and the Task Checkout are kept. Decided
+    // before the owner is ended. The reading is the newest one: a superseded
+    // answer was refused above, under this lease.
+    let held = remote_state != "MERGED"
+        && state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_uuid)
+            .is_some_and(|t| {
+                pr_observation_effect(
+                    t,
+                    &pr_url,
+                    true,
+                    &remote_state,
+                    observed_head.as_deref(),
+                    true,
+                ) == PrObservationEffect::RecordsStateOnly
+            });
+    if !pinned && !held {
         let running = state
             .executor
             .get()
@@ -9805,9 +10008,37 @@ pub async fn refresh_task_pr_state(
     // state, so this refresh is also how a merged reference recorded before
     // the commit was kept gets its evidence.
     let merge_commit = status.merge_commit.clone();
+    let head = observed_head.clone();
+    // No freshness check in the write: the admission above is the decision,
+    // and a later publication does not revoke it.
     let apply = move |staged: &mut std::collections::HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_uuid) {
             let mut numbers = Vec::new();
+            // A legacy Task linked only by `pr_url` gets the reference the
+            // observation describes, written in this same durable write.
+            let has_reference = task
+                .external_refs
+                .iter()
+                .any(|r| matches!(r, ExternalRef::GithubPr { url, .. } if same_pull_request(url, &target)));
+            // The link was checked under this lease, so the Task's spelling now is
+            // the one to write. A relink in the read-to-lease gap changes it.
+            let spelling = task.authoritative_pr_url().map(str::to_string).unwrap_or_else(|| target.clone());
+            if !has_reference {
+                if let Some(mut created) = parse_pr_url_to_ref(&spelling) {
+                    if let ExternalRef::GithubPr { state: s, merge_commit: recorded, .. } = &mut created {
+                        *s = Some(refreshed.clone());
+                        *recorded = merge_commit.clone();
+                    }
+                    task.external_refs.push(created);
+                }
+            }
+            // MERGED is final: a recorded merge keeps its state against any
+            // later answer that is not a merge. Only evidence still lands.
+            let keeps_merged = refreshed != "MERGED"
+                && task.external_refs.iter().any(|r| {
+                    matches!(r, ExternalRef::GithubPr { url, state: s, .. }
+                        if same_pull_request(url, &target) && s.as_deref() == Some("MERGED"))
+                });
             for r in task.external_refs.iter_mut() {
                 if let ExternalRef::GithubPr {
                     url,
@@ -9817,12 +10048,17 @@ pub async fn refresh_task_pr_state(
                     ..
                 } = r
                 {
-                    if url == &target {
-                        *s = Some(refreshed.clone());
+                    if same_pull_request(url, &target) {
+                        // The reference takes the spelling the Task records, so
+                        // `pr_url` and the reference agree after the refresh.
+                        *url = spelling.clone();
+                        if !keeps_merged {
+                            *s = Some(refreshed.clone());
+                            numbers.push(*number);
+                        }
                         if let Some(commit) = &merge_commit {
                             *recorded = Some(commit.clone());
                         }
-                        numbers.push(*number);
                     }
                 }
             }
@@ -9839,10 +10075,27 @@ pub async fn refresh_task_pr_state(
             // refuses the move instead of writing it, the always-safe
             // direction.
             if matches!(refreshed.as_str(), "CLOSED" | "OPEN")
+                && !keeps_merged
                 && !pinned
                 && task.integration_unfinished_refusal().is_none()
+                && pr_observation_effect(task, &target, true, &refreshed, head.as_deref(), true)
+                    == PrObservationEffect::MovesToPrCreated
             {
                 task.status = TaskStatus::PrCreated;
+                task.human_review.pr_error = None;
+            } else if refreshed == "OPEN"
+                && !keeps_merged
+                && crate::domain::publication::is_post_pr_correction(task, true)
+                && task.status == TaskStatus::HumanReview
+                && task.human_review.is_approved()
+            {
+                // G2's "not yet observed": the error names what is missing; the
+                // status, approval and owner stay as they are.
+                if let crate::domain::publication::OpenDelivery::NotYetObserved(reason) =
+                    crate::domain::publication::open_delivery(task, &target, &refreshed, head.as_deref())
+                {
+                    task.human_review.pr_error = Some(reason);
+                }
             }
         }
     };
@@ -11255,6 +11508,59 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_refresh_asks_about_a_task_linked_only_by_its_pr_url() {
+        let mut task = create_test_task("Linked by URL");
+        task.pr_url = Some("https://github.com/Org/Repo/pull/50".to_string());
+        assert_eq!(
+            refresh_keys(&task),
+            vec![crate::pr_status::PrKey::new("org/repo", 50)],
+            "the recorded URL is asked, under its canonical key"
+        );
+
+        // A reference that names the same pull request decides by its own state.
+        task.external_refs = vec![ExternalRef::GithubPr {
+            url: "https://github.com/org/repo/pull/50".to_string(),
+            number: 50,
+            repo: "org/repo".to_string(),
+            state: Some("CLOSED".to_string()),
+            merge_commit: None,
+        }];
+        assert!(refresh_keys(&task).is_empty(), "a recorded closure is not asked again");
+    }
+
+    #[test]
+    fn a_reference_spelled_differently_from_the_pr_url_is_a_change_even_when_the_state_agrees() {
+        // Already in PrCreated, so the observed OPEN state cannot be the reason for a write.
+        let mut task = create_test_task("Spelling");
+        task.status = TaskStatus::PrCreated;
+        task.pr_url = Some("https://github.com/Org/Repo/pull/9/".to_string());
+        task.external_refs = vec![ExternalRef::GithubPr {
+            url: "https://github.com/org/repo/pull/9".to_string(),
+            number: 9,
+            repo: "org/repo".to_string(),
+            state: Some("OPEN".to_string()),
+            merge_commit: None,
+        }];
+        assert!(
+            pr_refresh_changes(&task, "https://github.com/Org/Repo/pull/9/", "OPEN", None),
+            "the reference is rewritten to the Task's spelling, so the refresh must write"
+        );
+
+        // Negative control: the same spelling and state is answered from the record.
+        task.external_refs[0] = ExternalRef::GithubPr {
+            url: "https://github.com/Org/Repo/pull/9/".to_string(),
+            number: 9,
+            repo: "org/repo".to_string(),
+            state: Some("OPEN".to_string()),
+            merge_commit: None,
+        };
+        assert!(
+            !pr_refresh_changes(&task, "https://github.com/Org/Repo/pull/9/", "OPEN", None),
+            "an unchanged spelling and state need no write"
+        );
+    }
+
+    #[test]
     fn pr_body_github_pr_refs_only_no_fixes() {
         let mut task = create_test_task("Follow-up PR");
         task.description = Some("Follow-up changes".to_string());
@@ -11664,27 +11970,34 @@ mod tests {
         assert!(!pr_refresh_changes(
             &with_pr(TaskStatus::PrCreated, Some("OPEN")),
             url,
-            "OPEN"
+            "OPEN",
+            None
         ));
         assert!(pr_refresh_changes(
             &with_pr(TaskStatus::PrCreated, None),
             url,
-            "OPEN"
+            "OPEN",
+            None
         ));
         assert!(pr_refresh_changes(
             &with_pr(TaskStatus::PrCreated, Some("OPEN")),
             url,
-            "CLOSED"
+            "CLOSED",
+            None
         ));
-        assert!(pr_refresh_changes(
+        // A published Task in Human Review holds: with no current approval
+        // an open answer moves nothing (G2), and its state is already OPEN.
+        assert!(!pr_refresh_changes(
             &with_pr(TaskStatus::HumanReview, Some("OPEN")),
             url,
-            "OPEN"
+            "OPEN",
+            None
         ));
         assert!(!pr_refresh_changes(
             &with_pr(TaskStatus::PrCreated, Some("OPEN")),
             "https://github.com/o/r/pull/6",
-            "OPEN"
+            "OPEN",
+            None
         ));
     }
 
@@ -11714,10 +12027,10 @@ mod tests {
         // The move to PR Created the refresh would otherwise imply is
         // refused, so it is not a change: a repeating refresh of a pinned
         // task answers from the record without a lease and without a write.
-        assert!(!pr_refresh_changes(&pinned, url, "OPEN"));
+        assert!(!pr_refresh_changes(&pinned, url, "OPEN", None));
         // A stale reference is still restated, and that is metadata only: no
         // move is implicated by a `MERGED` answer at all.
-        assert!(pr_refresh_changes(&pinned, url, "MERGED"));
+        assert!(pr_refresh_changes(&pinned, url, "MERGED", None));
     }
 
     #[tokio::test]
@@ -24310,7 +24623,7 @@ mod tests {
             /// poll/refresh call sites (`kanban.rs`) for any task with a
             /// `pr_url`, including one still `InProgress` with a live owner.
             #[tokio::test(flavor = "multi_thread")]
-            async fn refresh_task_pr_state_ends_a_live_owner_before_writing_pr_created() {
+            async fn a_refresh_of_an_open_pr_without_a_head_keeps_the_run_and_its_status() {
                 use tauri::Manager;
 
                 let _guard = PATH_LOCK.lock().await;
@@ -24343,10 +24656,1254 @@ mod tests {
                     task_id.to_string(),
                 )
                 .await
-                .expect("refreshing must succeed once the live owner is safely ended");
+                .expect("refreshing records the observation");
 
-                assert!(cleaned_up.load(std::sync::atomic::Ordering::SeqCst));
-                assert_eq!(updated.unwrap().status, TaskStatus::PrCreated);
+                // G1/G2: an open answer with no head is not evidence that the
+                // correction is delivered, so the run is not ended and the
+                // status stays where the correction run has it.
+                assert!(!cleaned_up.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(updated.unwrap().status, TaskStatus::InProgress);
+            }
+
+            // ──────────────────────────────────────────────
+            // A published Task's correction (G1 and G2). Each `gh pr view`
+            // answer below supplies both the state and the full head, and that
+            // one answer decides the move.
+            // ──────────────────────────────────────────────
+
+            const CORRECTION_PR: &str = "https://github.com/testorg/testrepo/pull/9";
+            const APPROVED_HEAD: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+            const OTHER_HEAD: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+
+            fn open_at(head: &str) -> String {
+                format!(r#"{{"state":"OPEN","headRefOid":"{head}"}}"#)
+            }
+
+            /// The sentinel a real temporary Task Checkout holds, which every
+            /// refused transition must leave as it was.
+            const SENTINEL_FILE: &str = "sentinel.txt";
+            const SENTINEL_TEXT: &str = "checkout sentinel: a refused transition must not touch it";
+
+            /// A real temporary Task Checkout holding the sentinel. The caller
+            /// keeps the directory alive for as long as the checkout is used.
+            fn sentinel_checkout() -> tempfile::TempDir {
+                let dir = tempfile::tempdir().expect("checkout dir");
+                std::fs::write(dir.path().join(SENTINEL_FILE), SENTINEL_TEXT).expect("sentinel");
+                dir
+            }
+
+            /// Whether the sentinel in `checkout` is still the text written at setup.
+            fn sentinel_kept(checkout: &tempfile::TempDir) -> bool {
+                std::fs::read_to_string(checkout.path().join(SENTINEL_FILE)).ok().as_deref()
+                    == Some(SENTINEL_TEXT)
+            }
+
+            /// Stamp `task_id` as a published correction: linked to the
+            /// correction pull request, approved at `APPROVED_HEAD` in a new
+            /// arrival, with `publication` recorded for that commit (or none).
+            async fn stamp_correction(
+                state: &crate::AppState,
+                task_id: Uuid,
+                publication: Option<crate::domain::publication::PublicationState>,
+            ) {
+                stamp_correction_recorded(state, task_id, publication, None).await
+            }
+
+            /// [`stamp_correction`], with the state the reference records
+            /// (`None` as it is stamped by default).
+            async fn stamp_correction_recorded(
+                state: &crate::AppState,
+                task_id: Uuid,
+                publication: Option<crate::domain::publication::PublicationState>,
+                recorded: Option<&str>,
+            ) {
+                use crate::domain::publication::PrPublication;
+                use crate::domain::task::ExternalRef;
+                let mut tasks = state.task.tasks.write().await;
+                let t = tasks.get_mut(&task_id).unwrap();
+                t.pr_url = Some(CORRECTION_PR.to_string());
+                t.external_refs.push(ExternalRef::GithubPr {
+                    url: CORRECTION_PR.to_string(),
+                    number: 9,
+                    repo: "testorg/testrepo".to_string(),
+                    state: recorded.map(str::to_string),
+                    merge_commit: None,
+                });
+                t.human_review.record_arrival();
+                t.human_review
+                    .approve(Some(APPROVED_HEAD.to_string()), chrono::Utc::now());
+                t.pr_publication = publication.map(|state| {
+                    let mut p = PrPublication::pending(
+                        Uuid::new_v4(),
+                        APPROVED_HEAD.to_string(),
+                        "task-branch".to_string(),
+                        CORRECTION_PR.to_string(),
+                        None,
+                        chrono::Utc::now(),
+                    );
+                    p.state = state;
+                    p
+                });
+            }
+
+            fn recorded_pr_state(task: &Task) -> Option<String> {
+                task.external_refs.iter().find_map(|r| match r {
+                    crate::domain::task::ExternalRef::GithubPr { state, .. } => state.clone(),
+                    _ => None,
+                })
+            }
+
+            /// One refresh of a stamped correction, and what it left behind.
+            struct CorrectionRefresh {
+                before: Task,
+                result: Result<Option<Task>, String>,
+                owner_ended: bool,
+                after: Task,
+                checkout: tempfile::TempDir,
+            }
+
+            /// Run `refresh_task_pr_state` once with `pr_view_json` as GitHub's
+            /// answer, for a correction in `status` with a live run.
+            #[cfg(unix)]
+            async fn refresh_correction(
+                status: TaskStatus,
+                publication: Option<crate::domain::publication::PublicationState>,
+                pr_view_json: &str,
+            ) -> CorrectionRefresh {
+                refresh_correction_recorded(status, publication, None, pr_view_json).await
+            }
+
+            /// [`refresh_correction`], for a reference that records `recorded`.
+            #[cfg(unix)]
+            async fn refresh_correction_recorded(
+                status: TaskStatus,
+                publication: Option<crate::domain::publication::PublicationState>,
+                recorded: Option<&str>,
+                pr_view_json: &str,
+            ) -> CorrectionRefresh {
+                use std::sync::atomic::Ordering;
+                use tauri::Manager;
+                let _mock = MockGh::setup(CORRECTION_PR, pr_view_json);
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id = seed_task(&state, "/tmp", Some("task-branch"), status).await;
+                stamp_correction_recorded(&state, task_id, publication, recorded).await;
+                let checkout = sentinel_checkout();
+                state.task.tasks.write().await.get_mut(&task_id).unwrap().worktree_path =
+                    Some(checkout.path().display().to_string());
+                let owner = executor
+                    .register_fake_running_execution_for_test(task_id)
+                    .await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let result = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await;
+                let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+                CorrectionRefresh {
+                    before,
+                    result,
+                    owner_ended: owner.load(Ordering::SeqCst),
+                    after,
+                    checkout,
+                }
+            }
+
+            /// The Task stayed a published correction: in Human Review with its
+            /// approval of the approved commit still current, the live run not
+            /// ended, the checkout and review record as they were, and only the
+            /// pull request's state recorded.
+            fn assert_correction_held(run: &CorrectionRefresh, state: &str, why: &str) {
+                let after = &run.after;
+                assert_eq!(after.status, TaskStatus::HumanReview, "{why}");
+                assert!(
+                    after.human_review.is_approved()
+                        && after.human_review.approved_tip() == Some(APPROVED_HEAD),
+                    "{why}: the approval of the approved commit stays current"
+                );
+                assert!(!run.owner_ended, "{why}: the owner is not ended");
+                assert_eq!(after.branch_name, run.before.branch_name, "{why}: checkout branch");
+                assert_eq!(after.worktree_path, run.before.worktree_path, "{why}: checkout path");
+                assert!(sentinel_kept(&run.checkout), "{why}: the checkout's sentinel is kept");
+                assert_eq!(after.pr_url, run.before.pr_url, "{why}: link kept");
+                assert_eq!(after.human_review.entries, run.before.human_review.entries, "{why}");
+                assert_eq!(after.pr_publication, run.before.pr_publication, "{why}");
+                assert_eq!(after.error_message, run.before.error_message, "{why}");
+                assert_eq!(recorded_pr_state(after).as_deref(), Some(state), "{why}: state recorded");
+            }
+
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_correction_observed_at_its_approved_head_moves_to_pr_created() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction(
+                    TaskStatus::HumanReview,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    &open_at(APPROVED_HEAD),
+                )
+                .await;
+                let after = run.result.clone().expect("refresh succeeds").expect("task");
+                assert_eq!(after.status, TaskStatus::PrCreated);
+                assert!(run.owner_ended, "the live run is ended before the move");
+                assert_eq!(after.human_review.entries, run.before.human_review.entries);
+            }
+
+            /// The same answer decides the move as it does the state: a
+            /// different head is not the approved commit, so nothing moves.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_correction_observed_at_another_head_keeps_it_in_human_review() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction(
+                    TaskStatus::HumanReview,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    &open_at(OTHER_HEAD),
+                )
+                .await;
+                assert!(run.result.is_ok(), "{:?}", run.result);
+                assert_correction_held(&run, "OPEN", "a different head");
+                let error = run.after.human_review.pr_error.as_deref().unwrap_or_default();
+                assert!(
+                    error.contains(OTHER_HEAD) && error.contains(APPROVED_HEAD),
+                    "the error names the observed and the approved commit: {error:?}"
+                );
+            }
+
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_open_answer_without_a_full_head_keeps_the_correction_in_human_review() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction(
+                    TaskStatus::HumanReview,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    r#"{"state":"OPEN"}"#,
+                )
+                .await;
+                assert!(run.result.is_ok(), "{:?}", run.result);
+                assert_correction_held(&run, "OPEN", "an absent head");
+            }
+
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_approved_correction_without_a_published_record_stays_in_human_review() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction(TaskStatus::HumanReview, None, &open_at(APPROVED_HEAD)).await;
+                assert!(run.result.is_ok(), "{:?}", run.result);
+                assert_correction_held(&run, "OPEN", "a missing publication record");
+                let error = run.after.human_review.pr_error.as_deref().unwrap_or_default();
+                assert!(
+                    error.contains("no publication record") && error.contains(APPROVED_HEAD),
+                    "the error names what is missing: {error:?}"
+                );
+            }
+
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_unsettled_publication_keeps_the_correction_in_human_review() {
+                use crate::domain::publication::PublicationState;
+                let _guard = PATH_LOCK.lock().await;
+                for publication in [
+                    PublicationState::Pending {},
+                    PublicationState::Unknown { reason: "remote not read".to_string() },
+                ] {
+                    let run = refresh_correction(
+                        TaskStatus::HumanReview,
+                        Some(publication.clone()),
+                        &open_at(APPROVED_HEAD),
+                    )
+                    .await;
+                    assert!(run.result.is_ok(), "{:?}", run.result);
+                    assert_correction_held(&run, "OPEN", &format!("{publication:?}"));
+                }
+            }
+
+            /// G1's named CLOSED case: a closure during a correction run records
+            /// the state and keeps the run, the status and the checkout.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_closed_pr_observed_during_a_correction_records_the_state_and_keeps_the_run() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction(
+                    TaskStatus::InProgress,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    r#"{"state":"CLOSED"}"#,
+                )
+                .await;
+                let after = run.result.clone().expect("refresh succeeds").expect("task");
+                assert_eq!(after.status, TaskStatus::InProgress);
+                assert!(!run.owner_ended, "the correction run is not ended");
+                assert_eq!(after.branch_name, run.before.branch_name);
+                assert_eq!(after.worktree_path, run.before.worktree_path);
+                assert_eq!(after.error_message, run.before.error_message);
+                assert_eq!(recorded_pr_state(&after).as_deref(), Some("CLOSED"));
+            }
+
+            /// CLOSED-to-OPEN by explicit refresh: a closed correction
+            /// that GitHub reopens at its approved head moves, as the poll moves
+            /// it, and only that head does; another or no full head records the
+            /// reopening and holds the correction with its approval, publication,
+            /// owner and checkout kept.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_closed_correction_reopened_by_refresh_moves_only_at_its_approved_head() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction_recorded(
+                    TaskStatus::HumanReview,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    Some("CLOSED"),
+                    &open_at(APPROVED_HEAD),
+                )
+                .await;
+                assert!(run.result.is_ok(), "the refresh succeeds");
+                assert_eq!(run.after.status, TaskStatus::PrCreated, "the approved head moves it");
+                assert_eq!(recorded_pr_state(&run.after).as_deref(), Some("OPEN"), "reopened");
+                assert_eq!(run.after.pr_publication, run.before.pr_publication);
+
+                for (json, why) in [
+                    (open_at(OTHER_HEAD), "another head"),
+                    (r#"{"state":"OPEN"}"#.to_string(), "no full head"),
+                ] {
+                    let run = refresh_correction_recorded(
+                        TaskStatus::HumanReview,
+                        Some(crate::domain::publication::PublicationState::Published {}),
+                        Some("CLOSED"),
+                        &json,
+                    )
+                    .await;
+                    assert!(run.result.is_ok(), "{why}: the refresh succeeds");
+                    assert_correction_held(&run, "OPEN", why);
+                }
+            }
+
+            /// A merge recorded on the reference is final. An open
+            /// reading at the approved head, asked by refresh, moves nothing,
+            /// ends no owner and reopens nothing.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_recorded_merge_read_as_open_by_refresh_keeps_the_correction() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_correction_recorded(
+                    TaskStatus::HumanReview,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    Some("MERGED"),
+                    &open_at(APPROVED_HEAD),
+                )
+                .await;
+                assert!(run.result.is_ok(), "the refresh succeeds");
+                assert_correction_held(&run, "MERGED", "a recorded merge is final");
+            }
+
+            /// Relinking the same pull request, read as open, does not
+            /// reopen a reference recorded merged, and ends no owner.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_relink_that_reads_open_keeps_a_recorded_merge() {
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction_recorded(
+                    &state,
+                    task_id,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                    Some("MERGED"),
+                )
+                .await;
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+
+                link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None)
+                    .await
+                    .expect("the relink succeeds");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "the owner is not ended");
+                assert_eq!(after.status, before.status, "status kept");
+                assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"), "MERGED is final");
+            }
+
+            /// A Task linked through another spelling of its pull request
+            /// (case and trailing slash) refreshes the one reference under the URL
+            /// the Task records, and unlinking that reference clears `pr_url`.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_equivalent_spelling_refreshes_one_reference_and_unlinks_with_it() {
+                use crate::domain::task::ExternalRef;
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(
+                    &state,
+                    task_id,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                )
+                .await;
+                let spelled = format!("{}/", CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo"));
+                state.task.tasks.write().await.get_mut(&task_id).unwrap().pr_url = Some(spelled.clone());
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let state = app.state::<crate::AppState>();
+                refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                    .await
+                    .expect("the refresh succeeds");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "held: owner not ended");
+                assert_eq!(after.status, TaskStatus::HumanReview);
+                assert_eq!(after.pr_url.as_deref(), Some(spelled.as_str()));
+                let refs: Vec<&ExternalRef> = after
+                    .external_refs
+                    .iter()
+                    .filter(|r| matches!(r, ExternalRef::GithubPr { .. }))
+                    .collect();
+                assert_eq!(refs.len(), 1, "one reference");
+                assert!(matches!(refs[0], ExternalRef::GithubPr { url, state: Some(s), .. }
+                    if *url == spelled && s == "OPEN"),
+                    "the reference takes the Task's spelling and records the reading");
+
+                let cleared = crate::commands::task::remove_external_ref_serialized(
+                    &state.task.tasks,
+                    &state.storage,
+                    &state.task_lifecycle_locks,
+                    task_id,
+                    0,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(cleared.pr_url, None, "unlinking the reference clears the delivery it names");
+                assert!(cleared.external_refs.is_empty());
+            }
+
+            /// Relink and unlink through the command paths. Relinking
+            /// the same pull request in another spelling (case and trailing
+            /// slash) through `link_pr_to_task_reserved` records that spelling
+            /// on both `pr_url` and the one reference, keeps the approval and
+            /// publication, and unlinking that reference through the
+            /// `remove_external_ref` command clears `pr_url` with it.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_equivalent_relink_and_unlink_keep_pr_url_and_the_reference_consistent() {
+                use crate::domain::task::ExternalRef;
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let _executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(
+                    &state,
+                    task_id,
+                    Some(crate::domain::publication::PublicationState::Published {}),
+                )
+                .await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let spelled = format!("{}/", CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo"));
+
+                link_pr_to_task_reserved(&state, task_id, &spelled, None)
+                    .await
+                    .expect("the relink succeeds");
+
+                let linked = state.task.tasks.read().await[&task_id].clone();
+                assert_eq!(linked.pr_url.as_deref(), Some(spelled.as_str()), "pr_url takes the spelling given");
+                let urls: Vec<String> = linked
+                    .external_refs
+                    .iter()
+                    .filter_map(|r| match r {
+                        ExternalRef::GithubPr { url, .. } => Some(url.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(urls, vec![spelled.clone()], "one reference, under the spelling the Task records");
+                assert_eq!(linked.human_review.entries, before.human_review.entries, "approval history kept");
+                assert!(
+                    linked.human_review.is_approved()
+                        && linked.human_review.approved_tip() == Some(APPROVED_HEAD),
+                    "the approval of the approved commit stays current"
+                );
+                assert_eq!(linked.pr_publication, before.pr_publication, "publication record kept");
+
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let cleared = crate::commands::task::remove_external_ref(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                    0,
+                    linked.external_refs[0].clone(),
+                )
+                .await
+                .expect("the unlink succeeds")
+                .expect("the task is still there");
+                assert_eq!(cleared.pr_url, None, "unlinking clears the pr_url the reference named");
+                assert!(cleared.external_refs.is_empty(), "the one reference is removed");
+            }
+
+            /// Check now asks the same question as the refresh: the answer's
+            /// full head decides the move and the run is ended only with it.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn check_now_moves_a_correction_only_at_its_approved_head() {
+                use crate::domain::publication::PublicationState;
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                for (head, expected) in [
+                    (APPROVED_HEAD, TaskStatus::PrCreated),
+                    (OTHER_HEAD, TaskStatus::HumanReview),
+                ] {
+                    let _mock = MockGh::setup(CORRECTION_PR, &open_at(head));
+                    let (state, _tmp) = build_test_state().await;
+                    let executor = attach_test_executor(&state);
+                    let task_id =
+                        seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                    stamp_correction(&state, task_id, Some(PublicationState::Published {})).await;
+                    let owner = executor
+                        .register_fake_running_execution_for_test(task_id)
+                        .await;
+                    let before = state.task.tasks.read().await[&task_id].clone();
+                    let app = tauri::test::mock_app();
+                    app.manage(state);
+
+                    refresh_pr_status(GuiMutation::untracked(), app.state(), task_id.to_string())
+                        .await
+                        .expect("check now records the answer");
+                    let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+                    assert_eq!(after.status, expected, "head {head}");
+                    assert_eq!(
+                        owner.load(std::sync::atomic::Ordering::SeqCst),
+                        expected == TaskStatus::PrCreated,
+                        "the run is ended only when the Task moves (head {head})"
+                    );
+                    assert_eq!(after.branch_name, before.branch_name);
+                    assert_eq!(recorded_pr_state(&after).as_deref(), Some("OPEN"));
+                }
+            }
+
+            /// Check now holds a correction unless the same answer carries all
+            /// of G2's evidence, and a closure during a run keeps that run.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn check_now_holds_a_correction_without_full_delivery_evidence() {
+                use crate::domain::publication::PublicationState;
+                use std::sync::atomic::Ordering;
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let cases: Vec<(&str, String, Option<PublicationState>, TaskStatus)> = vec![
+                    (
+                        "an absent head",
+                        r#"{"state":"OPEN"}"#.to_string(),
+                        Some(PublicationState::Published {}),
+                        TaskStatus::HumanReview,
+                    ),
+                    (
+                        "a missing publication record",
+                        open_at(APPROVED_HEAD),
+                        None,
+                        TaskStatus::HumanReview,
+                    ),
+                    (
+                        "a pending publication record",
+                        open_at(APPROVED_HEAD),
+                        Some(PublicationState::Pending {}),
+                        TaskStatus::HumanReview,
+                    ),
+                    (
+                        "a closed pull request during a run",
+                        r#"{"state":"CLOSED"}"#.to_string(),
+                        Some(PublicationState::Published {}),
+                        TaskStatus::InProgress,
+                    ),
+                ];
+                for (why, json, publication, status) in cases {
+                    let _mock = MockGh::setup(CORRECTION_PR, &json);
+                    let (state, _tmp) = build_test_state().await;
+                    let executor = attach_test_executor(&state);
+                    let task_id =
+                        seed_task(&state, "/tmp", Some("task-branch"), status.clone()).await;
+                    stamp_correction(&state, task_id, publication).await;
+                    let checkout = sentinel_checkout();
+                    state.task.tasks.write().await.get_mut(&task_id).unwrap().worktree_path =
+                        Some(checkout.path().display().to_string());
+                    let owner = executor
+                        .register_fake_running_execution_for_test(task_id)
+                        .await;
+                    let before = state.task.tasks.read().await[&task_id].clone();
+                    let app = tauri::test::mock_app();
+                    app.manage(state);
+
+                    refresh_pr_status(GuiMutation::untracked(), app.state(), task_id.to_string())
+                        .await
+                        .expect("check now records the answer");
+                    let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id]
+                        .clone();
+                    assert_eq!(after.status, status, "{why}");
+                    assert!(!owner.load(Ordering::SeqCst), "{why}: the owner is not ended");
+                    assert_eq!(after.branch_name, before.branch_name, "{why}: checkout branch");
+                    assert_eq!(after.worktree_path, before.worktree_path, "{why}: checkout path");
+                    assert!(sentinel_kept(&checkout), "{why}: the checkout's sentinel is kept");
+                    assert!(
+                        after.human_review.is_approved()
+                            && after.human_review.approved_tip() == Some(APPROVED_HEAD),
+                        "{why}: the approval of the approved commit stays current"
+                    );
+                    assert_eq!(after.error_message, before.error_message, "{why}");
+                }
+            }
+
+            /// An approved correction whose pull request has not been read yet.
+            /// The cache holds no reading, so the first one published is the
+            /// refresh's own, and each test places its barrier around it.
+            #[cfg(unix)]
+            async fn open_correction_fixture() -> (crate::AppState, Uuid, std::sync::Arc<crate::queue::TaskExecutor>, tempfile::TempDir, MockGh) {
+                use crate::domain::publication::PublicationState;
+                let mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
+                let (state, tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(&state, task_id, Some(PublicationState::Published {})).await;
+                (state, task_id, executor, tmp, mock)
+            }
+
+            /// An OPEN reading at `head`, as GitHub reports it.
+            fn open_reading(head: &str) -> crate::pr_status::PrStatus {
+                use crate::pr_status::{ChecksState, PrState, PrStatus};
+                PrStatus {
+                    state: PrState::Open,
+                    checks: ChecksState::Passing,
+                    failing_checks: vec![],
+                    failing_check_count: 0,
+                    review_decision: None,
+                    mergeable: None,
+                    merge_commit: None,
+                    head_oid: Some(head.to_string()),
+                }
+            }
+
+            /// Waits, bounded, until a refresh publishes a reading for `key`,
+            /// and returns that reading.
+            async fn await_published_reading(
+                statuses: &crate::pr_status::PrStatuses,
+                key: &crate::pr_status::PrKey,
+            ) -> crate::pr_status::PrObservation {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if let Some(entry) = statuses.get(key) {
+                            if let Some(status) = entry.status {
+                                return crate::pr_status::PrObservation {
+                                    key: key.clone(),
+                                    generation: entry.generation,
+                                    status,
+                                };
+                            }
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the refresh did not publish its reading of pull request #{} within 10s",
+                        key.number
+                    )
+                })
+            }
+
+            /// The barrier between a route's publication and its admission.
+            /// Waits for the valid OPEN answer at the approved head to be
+            /// published, then, when `superseding` is set, publishes a newer
+            /// OPEN reading at that head with its own generation. Returns
+            /// with the route still ahead of its admission.
+            async fn barrier_before_admission(
+                statuses: &crate::pr_status::PrStatuses,
+                key: &crate::pr_status::PrKey,
+                superseding: Option<&str>,
+            ) {
+                let published = await_published_reading(statuses, key).await;
+                assert!(
+                    matches!(published.status.state, crate::pr_status::PrState::Open)
+                        && published.status.head_oid.as_deref() == Some(APPROVED_HEAD),
+                    "the barrier sees the valid OPEN answer at the approved head"
+                );
+                if let Some(head) = superseding {
+                    statuses.remember(key, open_reading(head));
+                    let newer = statuses.get(key).expect("the newer reading is published");
+                    assert!(
+                        newer.generation > published.generation,
+                        "the newer reading has its own generation"
+                    );
+                    assert_eq!(newer.status.and_then(|s| s.head_oid).as_deref(), Some(head));
+                }
+            }
+
+            /// What one route did across its barrier: the Task before and
+            /// after, whether the correction run was ended, the route's
+            /// answer, and the head the cache holds at the end.
+            struct BarrierRun {
+                before: crate::domain::task::Task,
+                after: crate::domain::task::Task,
+                owner_ended: bool,
+                answer: Result<(), String>,
+                cached_head: Option<String>,
+            }
+
+            /// Check now on the approved correction, across the barrier. The
+            /// barrier holds the answer's application at its admission point:
+            /// the application reads the projects gate after the answer is
+            /// published and before it takes the lease, so the gate is held
+            /// until the barrier has run.
+            #[cfg(unix)]
+            async fn check_now_across_barrier(superseding: Option<&str>) -> BarrierRun {
+                use tauri::Manager;
+                let (state, task_id, executor, _tmp, _mock) = open_correction_fixture().await;
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let key = crate::pr_status::PrKey::new("testorg/testrepo", 9);
+                let statuses = state.pr_statuses.clone();
+                let projects = state.project.projects.clone();
+                let gate = projects.write().await;
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let (answer, ()) = tokio::join!(
+                    refresh_pr_status(GuiMutation::untracked(), app.state(), task_id.to_string()),
+                    async move {
+                        barrier_before_admission(&statuses, &key, superseding).await;
+                        drop(gate);
+                    }
+                );
+                let state = app.state::<crate::AppState>();
+                let after = state.task.tasks.read().await[&task_id].clone();
+                let cached_head = state
+                    .pr_statuses
+                    .get(&crate::pr_status::PrKey::new("testorg/testrepo", 9))
+                    .and_then(|e| e.status)
+                    .and_then(|s| s.head_oid);
+                BarrierRun {
+                    before,
+                    after,
+                    owner_ended: owner.load(std::sync::atomic::Ordering::SeqCst),
+                    answer: answer.map(|_| ()),
+                    cached_head,
+                }
+            }
+
+            /// The explicit refresh on the approved correction, across the
+            /// barrier. The lease is held from before the call, so the
+            /// refresh's answer waits for it at admission.
+            #[cfg(unix)]
+            async fn refresh_task_pr_state_across_barrier(superseding: Option<&str>) -> BarrierRun {
+                use tauri::Manager;
+                let (state, task_id, executor, _tmp, _mock) = open_correction_fixture().await;
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let key = crate::pr_status::PrKey::new("testorg/testrepo", 9);
+                let statuses = state.pr_statuses.clone();
+                let lease = state
+                    .task_lifecycle_locks
+                    .acquire(task_id)
+                    .await
+                    .expect("the lease is free");
+                let app = tauri::test::mock_app();
+                app.manage(state);
+
+                let (answer, ()) = tokio::join!(
+                    refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string()),
+                    async move {
+                        barrier_before_admission(&statuses, &key, superseding).await;
+                        drop(lease);
+                    }
+                );
+                let state = app.state::<crate::AppState>();
+                let after = state.task.tasks.read().await[&task_id].clone();
+                let cached_head = state
+                    .pr_statuses
+                    .get(&crate::pr_status::PrKey::new("testorg/testrepo", 9))
+                    .and_then(|e| e.status)
+                    .and_then(|s| s.head_oid);
+                BarrierRun {
+                    before,
+                    after,
+                    owner_ended: owner.load(std::sync::atomic::Ordering::SeqCst),
+                    answer: answer.map(|_| ()),
+                    cached_head,
+                }
+            }
+
+            /// Check now's superseded OPEN answer is refused at admission: the
+            /// newer reading replaces it after publication, so nothing is
+            /// ended or written, and the newer reading stays cached.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn check_now_does_not_move_a_correction_on_an_open_answer_a_newer_reading_replaced() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = check_now_across_barrier(Some(OTHER_HEAD)).await;
+                run.answer.expect("check now answers");
+
+                assert_eq!(run.after.status, TaskStatus::HumanReview);
+                assert!(!run.owner_ended, "the correction run is not ended");
+                assert!(
+                    run.after.human_review.is_approved()
+                        && run.after.human_review.approved_tip() == Some(APPROVED_HEAD),
+                    "the approval of the approved commit stays current"
+                );
+                assert_eq!(run.after.human_review.entries, run.before.human_review.entries);
+                assert_eq!(run.after.worktree_path, run.before.worktree_path, "checkout path");
+                assert_eq!(run.after.branch_name, run.before.branch_name, "checkout branch");
+                assert_eq!(run.after.pr_publication, run.before.pr_publication, "publication record");
+                assert_eq!(run.after.external_refs, run.before.external_refs, "linked references");
+                assert_eq!(recorded_pr_state(&run.after), recorded_pr_state(&run.before), "nothing recorded");
+                assert_eq!(run.cached_head.as_deref(), Some(OTHER_HEAD), "the newer reading is kept");
+            }
+
+            /// Positive control for the test above: with no newer reading, the
+            /// same barrier admits the answer and the approved correction moves.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn check_now_moves_a_correction_across_the_same_barrier_without_a_newer_reading() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = check_now_across_barrier(None).await;
+                run.answer.expect("check now answers");
+
+                assert_eq!(run.after.status, TaskStatus::PrCreated);
+                assert!(run.owner_ended, "the admitted answer ends the correction run");
+                assert_eq!(run.cached_head.as_deref(), Some(APPROVED_HEAD));
+            }
+
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_refuses_an_open_answer_a_newer_reading_replaced() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_task_pr_state_across_barrier(Some(OTHER_HEAD)).await;
+                let error = run.answer.expect_err("a superseded answer is refused");
+                assert!(
+                    error.contains("arrived while GitHub was being asked"),
+                    "refused at admission, not at publication: {error}"
+                );
+
+                assert_eq!(run.after.status, TaskStatus::HumanReview);
+                assert!(!run.owner_ended, "the correction run is not ended");
+                assert!(
+                    run.after.human_review.is_approved()
+                        && run.after.human_review.approved_tip() == Some(APPROVED_HEAD),
+                    "the approval of the approved commit stays current"
+                );
+                assert_eq!(run.after.human_review.entries, run.before.human_review.entries);
+                assert_eq!(run.after.worktree_path, run.before.worktree_path, "checkout path");
+                assert_eq!(run.after.pr_publication, run.before.pr_publication, "publication record");
+                assert_eq!(run.after.external_refs, run.before.external_refs, "linked references");
+                assert_eq!(recorded_pr_state(&run.after), recorded_pr_state(&run.before), "nothing recorded");
+                assert_eq!(run.cached_head.as_deref(), Some(OTHER_HEAD), "the newer reading is kept");
+            }
+
+            /// Positive control for the refresh: with no newer reading, the
+            /// same barrier admits the answer and the approved correction moves.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_moves_a_correction_across_the_same_barrier_without_a_newer_reading() {
+                let _guard = PATH_LOCK.lock().await;
+                let run = refresh_task_pr_state_across_barrier(None).await;
+                run.answer.expect("the refresh answers");
+
+                assert_eq!(run.after.status, TaskStatus::PrCreated);
+                assert!(run.owner_ended, "the admitted answer ends the correction run");
+                assert_eq!(run.cached_head.as_deref(), Some(APPROVED_HEAD));
+            }
+
+            /// PR link, refused before any owner ends: the link's answer is
+            /// published, then a newer OPEN at another head lands while the
+            /// Task lifecycle lease is still held by the test. The link waits
+            /// for that lease at admission, so the answer is stale when it is
+            /// checked and nothing is recorded.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pr_link_refuses_an_answer_a_newer_reading_replaced_before_admission() {
+                use crate::pr_status::{PrKey, PrState, PrStatus, ChecksState};
+                use std::sync::atomic::Ordering;
+                let _guard = PATH_LOCK.lock().await;
+                let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let key = PrKey::new("testorg/testrepo", 9);
+                let statuses = state.pr_statuses.clone();
+                let lease = state
+                    .task_lifecycle_locks
+                    .acquire(task_id)
+                    .await
+                    .expect("the lease is free");
+
+                let (answer, ()) = tokio::join!(
+                    link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None),
+                    async move {
+                        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            while statuses.get(&key).and_then(|e| e.status).is_none() {
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .expect("the link has read the PR status before it waits for the lease");
+                        statuses.remember(
+                            &key,
+                            PrStatus {
+                                state: PrState::Open,
+                                checks: ChecksState::Passing,
+                                failing_checks: vec![],
+                                failing_check_count: 0,
+                                review_decision: None,
+                                mergeable: None,
+                                merge_commit: None,
+                                head_oid: Some(OTHER_HEAD.to_string()),
+                            },
+                        );
+                        drop(lease);
+                    },
+                );
+                assert!(answer.is_err(), "a superseded answer is refused: {answer:?}");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(!owner.load(Ordering::SeqCst), "the correction run is not ended");
+                assert_eq!(after.status, TaskStatus::HumanReview);
+                assert!(
+                    after.human_review.is_approved()
+                        && after.human_review.approved_tip() == Some(APPROVED_HEAD),
+                    "the approval of the approved commit stays current"
+                );
+                assert_eq!(after.human_review.entries, before.human_review.entries);
+                assert_eq!(after.pr_publication, before.pr_publication, "publication record");
+                assert_eq!(after.worktree_path, before.worktree_path, "checkout path");
+                assert_eq!(recorded_pr_state(&after), recorded_pr_state(&before), "nothing recorded");
+            }
+
+            /// A first link whose read the cache refuses as superseded is not an
+            /// unavailable status. Superseded deterministically: a reading stamped
+            /// after this read starts is already published, so the read's own
+            /// result is refused. The first-link fallback must not record from
+            /// it, so the task keeps its status, link and references.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_superseded_first_link_is_refused_and_not_recorded_as_unavailable() {
+                use crate::pr_status::{ChecksState, PrKey, PrState, PrStatus};
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                {
+                    let mut tasks = state.task.tasks.write().await;
+                    let t = tasks.get_mut(&task_id).unwrap();
+                    t.human_review.record_arrival();
+                    t.human_review.approve(Some(APPROVED_HEAD.to_string()), chrono::Utc::now());
+                }
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let newer = PrStatus {
+                    state: PrState::Open,
+                    checks: ChecksState::Passing,
+                    failing_checks: vec![],
+                    failing_check_count: 0,
+                    review_decision: None,
+                    mergeable: None,
+                    merge_commit: None,
+                    head_oid: Some(OTHER_HEAD.to_string()),
+                };
+                state.pr_statuses.remember_at(
+                    &PrKey::new("testorg/testrepo", 9),
+                    newer,
+                    chrono::Utc::now() + chrono::TimeDelta::hours(1),
+                );
+
+                let answer = link_pr_to_task(&state, task_id, CORRECTION_PR).await;
+                assert!(
+                    matches!(answer, Err(PrLinkFailure::NotRecorded(_))),
+                    "a superseded read is refused, not linked as unavailable: {answer:?}"
+                );
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert_eq!(after.status, TaskStatus::HumanReview, "status kept");
+                assert_eq!(after.pr_url, before.pr_url, "no link recorded");
+                assert_eq!(after.external_refs, before.external_refs, "no reference added");
+            }
+
+            /// A link changed while GitHub is read (here, relinked to another
+            /// pull request) is refused under the lease, before the owner ends or
+            /// anything is written. The read was of a pull request the task no
+            /// longer links, so it is judged as the change it is, not as a first
+            /// link that would move the task and relink it back.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_relink_while_the_pull_request_is_read_is_refused_before_any_effect() {
+                use crate::pr_status::PrKey;
+                let _guard = PATH_LOCK.lock().await;
+                let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let key = PrKey::new("testorg/testrepo", 9);
+                let statuses = state.pr_statuses.clone();
+                let tasks = state.task.tasks.clone();
+                let lease = state
+                    .task_lifecycle_locks
+                    .acquire(task_id)
+                    .await
+                    .expect("the lease is free");
+                const OTHER_PR: &str = "https://github.com/testorg/testrepo/pull/10";
+
+                let (answer, ()) = tokio::join!(
+                    link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None),
+                    async move {
+                        // The read has answered, so the link has taken its snapshot
+                        // and is waiting for the lease this test holds.
+                        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            while statuses.get(&key).and_then(|e| e.status).is_none() {
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .expect("the link has read the PR status before it waits for the lease");
+                        tasks.write().await.get_mut(&task_id).unwrap().pr_url =
+                            Some(OTHER_PR.to_string());
+                        drop(lease);
+                    },
+                );
+                assert!(
+                    matches!(answer, Err(PrLinkFailure::NotRecorded(_))),
+                    "a relink during the read is refused: {answer:?}"
+                );
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "the owner is not ended");
+                assert_eq!(after.status, TaskStatus::HumanReview, "status kept");
+                assert_eq!(after.pr_url.as_deref(), Some(OTHER_PR), "the other link is kept");
+                assert_eq!(after.external_refs, before.external_refs, "references kept");
+                assert_eq!(after.human_review.entries, before.human_review.entries, "approval history");
+                assert_eq!(after.pr_publication, before.pr_publication, "publication record");
+                assert_eq!(after.worktree_path, before.worktree_path, "checkout path");
+            }
+
+            /// Linking the pull request a task already links under an equivalent
+            /// URL (trailing slash) is the same pull request, so the correction
+            /// guard still applies: an OPEN pull request whose head does not
+            /// contain the approved commit records its state and ends no owner.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_equivalent_url_for_the_linked_pull_request_keeps_the_correction_guard() {
+                use crate::domain::task::ExternalRef;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(&state, task_id, Some(crate::domain::publication::PublicationState::Published {})).await;
+                let slashed = format!("{CORRECTION_PR}/");
+                {
+                    let mut tasks = state.task.tasks.write().await;
+                    let t = tasks.get_mut(&task_id).unwrap();
+                    t.pr_url = Some(slashed.clone());
+                    for r in t.external_refs.iter_mut() {
+                        if let ExternalRef::GithubPr { url, .. } = r {
+                            *url = slashed.clone();
+                        }
+                    }
+                }
+                let owner = executor.register_fake_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+
+                link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None)
+                    .await
+                    .expect("recording the state of the linked pull request succeeds");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "the owner is not ended");
+                assert_eq!(after.status, TaskStatus::HumanReview, "status kept");
+                assert_eq!(after.pr_publication, before.pr_publication, "publication record");
+                let github_refs = after
+                    .external_refs
+                    .iter()
+                    .filter(|r| matches!(r, ExternalRef::GithubPr { .. }))
+                    .count();
+                assert_eq!(github_refs, 1, "the equivalent URL is not a second reference");
+            }
+
+            /// PR link, a newer reading published while an admitted move waits
+            /// on its owner: the admitted move stands, as it does for Check now.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pr_link_keeps_an_admitted_move_when_a_newer_reading_lands_while_the_owner_ends() {
+                let _guard = PATH_LOCK.lock().await;
+                let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
+                let gated = executor.register_gated_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let statuses = state.pr_statuses.clone();
+
+                let (answer, ()) = tokio::join!(
+                    link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None),
+                    land_newer_open_while_owner_ends(&gated, &statuses),
+                );
+                answer.expect("the link records the admitted move");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert!(gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended");
+                assert_admitted_move_kept(&after, &before, "pr link");
+            }
+
+            /// A published correction approved at APPROVED_HEAD, with no newer
+            /// reading cached, so the first freshness check passes and the
+            /// owner end is the next effect.
+            #[cfg(unix)]
+            async fn correction_at_approved_head() -> (
+                crate::AppState,
+                Uuid,
+                std::sync::Arc<crate::queue::TaskExecutor>,
+                tempfile::TempDir,
+                MockGh,
+            ) {
+                use crate::domain::publication::PublicationState;
+                let mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
+                let (state, tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(&state, task_id, Some(PublicationState::Published {})).await;
+                (state, task_id, executor, tmp, mock)
+            }
+
+            /// Lands a newer OPEN reading at OTHER_HEAD after the observation's
+            /// first freshness check and while its owner is being ended. The
+            /// owner's cancellation is the first effect after that check, so
+            /// the gate waits until it is seen, caches the newer reading, and
+            /// only then lets the owner finish. Both futures are polled by the
+            /// same task, so this is a fixed ordering, not a timed one.
+            #[cfg(unix)]
+            async fn land_newer_open_while_owner_ends(
+                gated: &crate::queue::executor::GatedOwner,
+                statuses: &crate::pr_status::PrStatuses,
+            ) {
+                use crate::pr_status::{ChecksState, PrKey, PrState, PrStatus};
+                use std::sync::atomic::Ordering;
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !gated.cancel_seen.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the owner is told to stop");
+                statuses.remember(
+                    &PrKey::new("testorg/testrepo", 9),
+                    PrStatus {
+                        state: PrState::Open,
+                        checks: ChecksState::Passing,
+                        failing_checks: vec![],
+                        failing_check_count: 0,
+                        review_decision: None,
+                        mergeable: None,
+                        merge_commit: None,
+                        head_oid: Some(OTHER_HEAD.to_string()),
+                    },
+                );
+                gated.release.send(true).expect("the owner is waiting for release");
+            }
+
+            /// An admitted move to PR Created, with the approval, publication
+            /// record and Checkout the same as before it.
+            #[cfg(unix)]
+            fn assert_admitted_move_kept(after: &Task, before: &Task, why: &str) {
+                assert_eq!(after.status, TaskStatus::PrCreated, "{why}: admitted move");
+                assert!(
+                    after.human_review.is_approved()
+                        && after.human_review.approved_tip() == Some(APPROVED_HEAD),
+                    "{why}: the approval of the approved commit stays current"
+                );
+                assert_eq!(after.human_review.entries, before.human_review.entries, "{why}: approval history");
+                assert_eq!(after.pr_publication, before.pr_publication, "{why}: publication record");
+                assert_eq!(after.worktree_path, before.worktree_path, "{why}: checkout path");
+            }
+
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn check_now_keeps_an_admitted_move_when_a_newer_reading_lands_while_the_owner_ends() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
+                let gated = executor.register_gated_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let statuses = app.state::<crate::AppState>().pr_statuses.clone();
+
+                let (answer, ()) = tokio::join!(
+                    refresh_pr_status(GuiMutation::untracked(), app.state(), task_id.to_string()),
+                    land_newer_open_while_owner_ends(&gated, &statuses),
+                );
+                answer.expect("check now answers");
+
+                // Admitted before the owner ended: the newer reading that landed
+                // during the shutdown does not revoke the move.
+                let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+                assert!(gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended");
+                assert_admitted_move_kept(&after, &before, "check now");
+            }
+
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_keeps_an_admitted_move_when_a_newer_reading_lands_while_the_owner_ends() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
+                let gated = executor.register_gated_running_execution_for_test(task_id).await;
+                let before = state.task.tasks.read().await[&task_id].clone();
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let statuses = app.state::<crate::AppState>().pr_statuses.clone();
+
+                let (result, ()) = tokio::join!(
+                    refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string()),
+                    land_newer_open_while_owner_ends(&gated, &statuses),
+                );
+                result.expect("refresh answers");
+
+                let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+                assert!(gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended");
+                assert_admitted_move_kept(&after, &before, "refresh_task_pr_state");
+            }
+
+            /// The first link of a pull request (Approve & Create PR) keeps the
+            /// move it has always made: the pull request was just opened from
+            /// the approved commit, and coverage reports any other head.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_first_pull_request_link_still_moves_the_task_to_pr_created() {
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let task_id =
+                    seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                {
+                    let mut tasks = state.task.tasks.write().await;
+                    let t = tasks.get_mut(&task_id).unwrap();
+                    t.human_review.record_arrival();
+                    t.human_review
+                        .approve(Some(APPROVED_HEAD.to_string()), chrono::Utc::now());
+                }
+
+                link_pr_to_task(&state, task_id, CORRECTION_PR)
+                    .await
+                    .expect("linking succeeds");
+
+                let after = state.task.tasks.read().await[&task_id].clone();
+                assert_eq!(after.status, TaskStatus::PrCreated);
+                assert_eq!(after.pr_url.as_deref(), Some(CORRECTION_PR));
             }
 
             // ──────────────────────────────────────────────
@@ -24862,6 +26419,65 @@ mod tests {
                 assert_eq!(
                     after.needs_you(false),
                     Some(crate::domain::task::AttentionReason::IntegrationUnfinished)
+                );
+            }
+
+            /// A merge recorded on the reference is final on the Check now path:
+            /// an OPEN answer does not overwrite its state or move the task, and
+            /// it is not recorded as a new state, while the evidence it carries
+            /// is still kept.
+            #[cfg(unix)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn refresh_task_pr_state_keeps_a_recorded_merge_final() {
+                use tauri::Manager;
+
+                let _guard = PATH_LOCK.lock().await;
+                let mock = MockGh::setup("unused", r#"{"state":"OPEN"}"#);
+                let _ = &mock;
+
+                let (state, _tmp) = build_test_state().await;
+                let task_id = seed_task(
+                    &state,
+                    "/tmp",
+                    Some("task-branch-merged-final"),
+                    TaskStatus::PrCreated,
+                )
+                .await;
+                let merge = "d".repeat(40);
+                {
+                    let mut tasks = state.task.tasks.write().await;
+                    let task = tasks.get_mut(&task_id).unwrap();
+                    task.pr_url = Some("https://github.com/testorg/testrepo/pull/18".to_string());
+                    task.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
+                        url: "https://github.com/testorg/testrepo/pull/18".to_string(),
+                        number: 18,
+                        repo: "testorg/testrepo".to_string(),
+                        state: Some("MERGED".to_string()),
+                        merge_commit: Some(merge.clone()),
+                    });
+                }
+
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let after = refresh_task_pr_state(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                )
+                .await
+                .expect("the refresh of a merged reference succeeds")
+                .expect("the task is there");
+
+                assert_eq!(after.status, TaskStatus::PrCreated, "a merged task does not move");
+                assert!(
+                    after.external_refs.iter().any(|r| matches!(
+                        r,
+                        crate::domain::task::ExternalRef::GithubPr { state, merge_commit, .. }
+                            if state.as_deref() == Some("MERGED")
+                                && merge_commit.as_deref() == Some(merge.as_str())
+                    )),
+                    "MERGED stays recorded with its commit: {:?}",
+                    after.external_refs
                 );
             }
 
@@ -25451,7 +27067,9 @@ mod tests {
                 )
                 .await;
                 let after = linked.result.expect("refresh succeeds").expect("task");
-                assert_eq!(after.status, TaskStatus::PrCreated);
+                // G1: a closure during a published correction records only the
+                // pull request's state. The status is kept.
+                assert_eq!(after.status, TaskStatus::HumanReview);
                 assert!(after.external_refs.iter().any(
                     |r| matches!(r, crate::domain::task::ExternalRef::GithubPr { state, .. } if state.as_deref() == Some("CLOSED"))
                 ));
@@ -25468,8 +27086,19 @@ mod tests {
                     .result
                     .expect("a pr_url-only task is still linked")
                     .expect("task");
-                assert_eq!(after.status, TaskStatus::PrCreated);
+                assert_eq!(after.status, TaskStatus::HumanReview);
                 assert_eq!(after.pr_url.as_deref(), Some(PR_A));
+                // The observed closure is persisted as a reference to the pull
+                // request, created from the admitted observation, not only cached.
+                assert!(
+                    after.external_refs.iter().any(|r| matches!(
+                        r,
+                        crate::domain::task::ExternalRef::GithubPr { url, state, .. }
+                            if url == PR_A && state.as_deref() == Some("CLOSED")
+                    )),
+                    "the legacy pull request reference records CLOSED: {:?}",
+                    after.external_refs
+                );
             }
 
             /// A write that fails during a valid refresh is reported and
