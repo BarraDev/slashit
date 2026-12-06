@@ -3558,6 +3558,7 @@ baz = 123
             scope: ProjectScope::Standalone,
             state_location: StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -3570,6 +3571,7 @@ baz = 123
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         }
     }
 
@@ -3611,6 +3613,7 @@ baz = 123
             scope: crate::domain::ProjectScope::Standalone,
             state_location: crate::config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -3623,6 +3626,7 @@ baz = 123
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
         config.projects.insert(project_id.to_string(), project);
         
@@ -4111,6 +4115,7 @@ user_name = "Test"
                 scope: crate::domain::ProjectScope::Standalone,
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: AgentType::ClaudeCode,
                 agent_config: AgentConfig {
                     agent_type: AgentType::ClaudeCode,
@@ -4123,6 +4128,7 @@ user_name = "Test"
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
 
@@ -4208,6 +4214,7 @@ user_name = "Test"
             scope: crate::domain::ProjectScope::Standalone,
             state_location: crate::config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -4220,6 +4227,7 @@ user_name = "Test"
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
 
         let mut config = AppConfig::default();

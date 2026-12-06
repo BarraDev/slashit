@@ -22,7 +22,7 @@ use crate::queue::coderabbit::{self, CodeRabbitReview};
 use crate::queue::prompt::{build_fix_prompt, build_review_prompt, build_run_prompt};
 use crate::queue::start_guard::StartGuard;
 use crate::queue::tool_activity::RunTools;
-use crate::worktree::{CheckoutCommit, WorktreeInfo, WorktreeManager};
+use crate::worktree::{CheckoutCommit, HeldStartRefusal, WorktreeInfo, WorktreeManager};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -5057,16 +5057,12 @@ impl TaskExecutor {
         } else {
             Vec::new()
         };
-        // The base a dependency's merge was checked against, when one was:
-        // the ordinary branch below is created at exactly that commit.
-        let mut delivered_base: Option<crate::worktree::ResolvedBase> = None;
         if dependency_ids.len() > 1 {
-            match self
+            if let Err(refused) = self
                 .dependencies_are_in_the_base(task_id, &dependency_ids, repo_path)
                 .await
             {
-                Ok(base) => delivered_base = base,
-                Err(refused) => return (existing_branch, Err(refused)),
+                return (existing_branch, Err(refused));
             }
         }
         let dependency = match dependency_ids.as_slice() {
@@ -5167,15 +5163,12 @@ impl TaskExecutor {
                         )),
                     );
                 }
-                // A merge is delivered only when its commit is in the base the
-                // branch would start from. That base is checked here and the
-                // branch is created at it, so the two cannot disagree.
-                let base = match self.resolve_merge_base(task_id, repo_path).await {
-                    Ok(base) => base,
-                    Err(refused) => return (existing_branch, Err(refused)),
-                };
+                // Only the recorded merge commit is checked here, before anything is
+                // adopted or fetched. The base is checked when a branch is created
+                // from one, so an existing checkout that holds the commit is never
+                // refused for the base it would start from.
                 if let Err(refused) = self
-                    .merged_work_is_in_the_base(dependency_ids[0], repo_path, &base)
+                    .merged_work_is_in_the_base(dependency_ids[0])
                     .await
                 {
                     return (existing_branch, Err(refused));
@@ -5185,12 +5178,10 @@ impl TaskExecutor {
                     level: LogLevel::Info,
                     message: format!(
                         "The dependency's pull request was merged and its branch {branch} \
-                         no longer exists locally, and its merge commit is in the base {}; \
-                         starting an ordinary branch instead of stacking on it",
-                        base.describe()
+                         no longer exists locally; starting an ordinary branch instead of \
+                         stacking on it"
                     ),
                 });
-                delivered_base = Some(base);
                 None
             }
             Some((branch, ..)) => Some(branch),
@@ -5307,28 +5298,26 @@ impl TaskExecutor {
             } else {
                 self.held_evidence(&dependency_ids).await
             };
-            let created = match delivered_base {
-                Some(base) => {
-                    self.worktree_manager
-                        .create_or_adopt_from(repo_path, &branch_name, base, &held)
-                        .await
-                }
-                None if !dependency_ids.is_empty() => {
-                    let project_base = self.project_base_of(task_id).await;
-                    self.worktree_manager
-                        .create_or_adopt_holding(
-                            repo_path,
-                            &branch_name,
-                            project_base.as_ref(),
-                            &held,
-                        )
-                        .await
-                }
-                None => {
-                    let project_base = self.project_base_of(task_id).await;
-                    self.worktree_manager
-                        .create_or_adopt(repo_path, &branch_name, project_base.as_ref())
-                        .await
+            let created = if dependency_ids.is_empty() {
+                let (project_base, sync) = self.project_base_of(task_id).await;
+                self.worktree_manager
+                    .create_or_adopt(repo_path, &branch_name, project_base.as_ref(), sync)
+                    .await
+            } else {
+                let (project_base, sync) = self.project_base_of(task_id).await;
+                match self
+                    .worktree_manager
+                    .create_or_adopt_holding(
+                        repo_path,
+                        &branch_name,
+                        project_base.as_ref(),
+                        sync,
+                        &held,
+                    )
+                    .await
+                {
+                    Ok(created) => Ok(created),
+                    Err(refusal) => Err(self.name_held_refusal(refusal, &dependency_ids).await),
                 }
             };
             match created {
@@ -5430,23 +5419,20 @@ impl TaskExecutor {
     ///
     /// A dependency with no branch recorded has no work SlashIt made, so it
     /// needs nothing. A merged dependency whose branch is gone must pass
-    /// [`Self::merged_work_is_in_the_base`] against one base, resolved on the
-    /// first such dependency. Any other must pass
+    /// [`Self::merged_work_is_in_the_base`]. Any other must pass
     /// [`Self::dependency_work_is_in_the_base`]. A Task that is not on the
     /// board, or whose work is not proven there, refuses the start and says
     /// which one it was.
     ///
-    /// `Ok` carries the base the merged checks were made against, `None` when
-    /// none needed one. The start creates its branch at that base.
+    /// `Ok` means every dependency's recorded delivery is well formed. The
+    /// branch the start uses must still hold the merged commits, and no base is
+    /// resolved here, so nothing is fetched before an existing checkout is adopted.
     async fn dependencies_are_in_the_base(
         &self,
         task_id: Uuid,
         dependency_ids: &[Uuid],
         repo_path: &str,
-    ) -> Result<Option<crate::worktree::ResolvedBase>, String> {
-        // The base every merged dependency is checked against, resolved on
-        // first need. It is the base the start creates its branch at.
-        let mut merge_base: Option<crate::worktree::ResolvedBase> = None;
+    ) -> Result<(), String> {
         for dependency_id in dependency_ids {
             let (branch, recorded) = {
                 let tasks = self.tasks.read().await;
@@ -5472,13 +5458,8 @@ impl TaskExecutor {
             if recorded == RecordedPr::Merged
                 && WorktreeManager::local_branch_exists(repo_path, &branch).await == Ok(false)
             {
-                let base = match merge_base.take() {
-                    Some(base) => base,
-                    None => self.resolve_merge_base(task_id, repo_path).await?,
-                };
-                self.merged_work_is_in_the_base(*dependency_id, repo_path, &base)
+                self.merged_work_is_in_the_base(*dependency_id)
                     .await?;
-                merge_base = Some(base);
                 continue;
             }
             if !self
@@ -5501,7 +5482,7 @@ impl TaskExecutor {
                 ));
             }
         }
-        Ok(merge_base)
+        Ok(())
     }
 
     /// The commits a checkout of a Task with `dependency_ids` must hold before
@@ -5542,41 +5523,52 @@ impl TaskExecutor {
         held
     }
 
-    /// The base a start checks its merged dependencies against, and creates
-    /// its branch at. Resolved once per start, so every check and the branch
-    /// agree on one commit.
-    async fn resolve_merge_base(
-        &self,
-        task_id: Uuid,
-        repo_path: &str,
-    ) -> Result<crate::worktree::ResolvedBase, String> {
-        let project_base = self.project_base_of(task_id).await;
-        crate::worktree::resolve_default_base(repo_path, project_base.as_ref())
-            .await
-            .map_err(|e| {
-                format!(
-                    "it depends on merged pull requests, but the base could not be read to show \
-                     that their work is in it; nothing was started. {e}"
-                )
+    /// The reason for a start the worktree layer refused because a commit a
+    /// dependency's work is in is missing. The commit arrives as data; the
+    /// dependency that holds it is found here, from the record, so the reason
+    /// names the pull request or Task that is not in the checkout or base.
+    async fn name_held_refusal(&self, refusal: HeldStartRefusal, dependency_ids: &[Uuid]) -> String {
+        let Some(commit) = refusal.missing_commit else {
+            return refusal.message;
+        };
+        let tasks = self.tasks.read().await;
+        let owner = dependency_ids.iter().find_map(|dependency_id| {
+            let dependency = tasks.get(dependency_id)?;
+            let pull_request = dependency.external_refs.iter().find_map(|external| match external {
+                crate::domain::task::ExternalRef::GithubPr {
+                    number,
+                    merge_commit: Some(merge),
+                    ..
+                } if *merge == commit => Some(format!("the merged work of pull request #{number}")),
+                _ => None,
+            });
+            let integrated = dependency
+                .local_integration
+                .as_ref()
+                .is_some_and(|integration| integration.approved_tip == commit);
+            pull_request.or_else(|| {
+                integrated.then(|| format!("the approved work of Task {dependency_id}"))
             })
+        });
+        match owner {
+            Some(what) => format!(
+                "{} The missing commit {commit} is {what}, a dependency of this Task.",
+                refusal.message
+            ),
+            None => refusal.message,
+        }
     }
 
-    /// Whether every pull request recorded as merged on `dependency_id` is
-    /// delivered to `base`, the base a new branch of the dependent Task would
-    /// start from.
+    /// Whether every pull request recorded as merged on `dependency_id` carries
+    /// a recorded merge commit that is a full object ID. A merged reference
+    /// without one proves nothing, so the start is refused.
     ///
-    /// A merge counts only when the merge commit GitHub reported for it is an
-    /// ancestor of `base`. A merged reference without a recorded commit proves
-    /// nothing, and neither does a commit the repository cannot find or `base`
-    /// does not contain. Nothing is fetched, so a base that is behind is
-    /// refused, and the refusal names the recovery.
-    async fn merged_work_is_in_the_base(
-        &self,
-        dependency_id: Uuid,
-        repo_path: &str,
-        base: &crate::worktree::ResolvedBase,
-    ) -> Result<(), String> {
-        use crate::worktree::restack::{has_commit, is_ancestor, is_full_object_id};
+    /// The commits themselves are not looked up here. The branch the start
+    /// adopts or creates must hold them: `require_branch_holds` checks an
+    /// adopted checkout, and `require_base_holds` checks the base after it is
+    /// resolved under the configured fetch policy. Nothing is fetched here.
+    async fn merged_work_is_in_the_base(&self, dependency_id: Uuid) -> Result<(), String> {
+        use crate::worktree::restack::is_full_object_id;
 
         let merges: Vec<(u32, Option<String>)> = {
             let tasks = self.tasks.read().await;
@@ -5614,7 +5606,6 @@ impl TaskExecutor {
                  request, so nothing shows its work reached the base; nothing was started"
             ));
         }
-        let repo = std::path::Path::new(repo_path);
         for (number, merge_commit) in merges {
             let Some(commit) = merge_commit else {
                 return Err(format!(
@@ -5632,44 +5623,6 @@ impl TaskExecutor {
                      then start this Task again"
                 ));
             }
-            match has_commit(repo, &commit).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!(
-                        "it depends on pull request #{number}, merged as {commit}, and this \
-                         repository does not contain that commit, so the base cannot be shown to \
-                         hold its work; nothing was started. Fetch the repository (for example, \
-                         git fetch origin) and start this Task again; nothing was fetched"
-                    ));
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "it depends on pull request #{number}, merged as {commit}, and Git could \
-                         not look that commit up, so the base cannot be shown to hold its work; \
-                         nothing was started. {e}"
-                    ));
-                }
-            }
-            match is_ancestor(repo, &commit, &base.commit).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(format!(
-                        "it depends on pull request #{number}, merged as {commit}, but the base \
-                         {} at {} does not contain that commit, so the start would omit its work; \
-                         nothing was started. Fetch the repository, or update the project's base \
-                         branch, and start this Task again; nothing was fetched",
-                        base.describe(),
-                        base.commit,
-                    ));
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "it depends on pull request #{number}, merged as {commit}, and Git could \
-                         not check that the base {} contains it; nothing was started. {e}",
-                        base.describe(),
-                    ));
-                }
-            }
         }
         Ok(())
     }
@@ -5677,6 +5630,11 @@ impl TaskExecutor {
     /// Whether `dependency_id` was completed locally, has its currently
     /// approved work integrated into a local branch, and the base a new task
     /// of `task_id`'s project would start from holds that work.
+    ///
+    /// `Ok(true)` also when, under the latest remote base, an existing
+    /// checkout of the Task's branch will be adopted: no base is resolved for
+    /// it, and the adoption itself requires
+    /// the branch to hold the approved work (see [`Self::held_evidence`]).
     ///
     /// `Ok(false)` means the base resolved and does not hold the work (or the
     /// dependency was not integrated locally): stacking may be appropriate.
@@ -5709,8 +5667,25 @@ impl TaskExecutor {
                 _ => return Ok(false),
             }
         };
-        let project_base = self.project_base_of(task_id).await;
-        let base = crate::worktree::resolve_default_base(repo_path, project_base.as_ref()).await?;
+        let (project_base, sync) = self.project_base_of(task_id).await;
+        // Under the latest remote base, an existing checkout is adopted as it
+        // is, so the base it would start from is not resolved: an unfetched or
+        // stale tracking ref must not refuse a checkout that already holds the work.
+        if sync == crate::domain::BaseSync::FetchRemote
+            && self
+                .worktree_manager
+                .adoptable_task_checkout(repo_path, &WorktreeManager::branch_for_task(task_id))
+                .await?
+                .is_some()
+        {
+            return Ok(true);
+        }
+        // Read without fetching: whether the dependency's work is in the base
+        // decides between starting from the base and stacking, and a stacked
+        // start fetches nothing. A start from the base fetches when it
+        // creates its branch.
+        let base =
+            crate::worktree::resolve_base_as_fetched(repo_path, project_base.as_ref(), sync).await?;
         crate::worktree::restack::is_ancestor(
             std::path::Path::new(repo_path),
             &approved,
@@ -5719,11 +5694,22 @@ impl TaskExecutor {
         .await
     }
 
-    /// The local base (`domain::ProjectBase`) of the project `task_id`
-    /// belongs to, as recorded now.
-    async fn project_base_of(&self, task_id: Uuid) -> Option<crate::domain::ProjectBase> {
-        let project_id = self.tasks.read().await.get(&task_id)?.project_id;
-        self.projects.read().await.get(&project_id)?.base.clone()
+    /// The local base (`domain::ProjectBase`) and base policy
+    /// (`domain::BaseSync`) of the project `task_id` belongs to, as recorded
+    /// now.
+    async fn project_base_of(
+        &self,
+        task_id: Uuid,
+    ) -> (Option<crate::domain::ProjectBase>, crate::domain::BaseSync) {
+        let Some(project_id) = self.tasks.read().await.get(&task_id).map(|t| t.project_id) else {
+            return (None, crate::domain::BaseSync::Local);
+        };
+        self.projects
+            .read()
+            .await
+            .get(&project_id)
+            .map(|p| (p.base.clone(), p.base_sync))
+            .unwrap_or((None, crate::domain::BaseSync::Local))
     }
 
     /// Record a run's start on the task, durably before the board shows it:
@@ -11230,6 +11216,7 @@ mod tests {
             scope,
             state_location: crate::config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -11242,6 +11229,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         }
     }
 
@@ -17266,6 +17254,71 @@ mod tests {
         );
     }
 
+    /// Origin's `main` gains a commit `repo` has not fetched, pushed from
+    /// another clone. Returns that commit.
+    fn advance_published_main(repo: &std::path::Path) -> String {
+        let parent = repo.parent().unwrap();
+        let clone = parent.join("another-clone");
+        git_in(parent, &["clone", "-q", "-b", "main", parent.join("origin.git").to_str().unwrap(), clone.to_str().unwrap()]);
+        git_in(&clone, &["commit", "-q", "--allow-empty", "-m", "remote only"]);
+        git_in(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        git_in(&clone, &["rev-parse", "HEAD"])
+    }
+
+    async fn fetch_remote_base(executor: &TaskExecutor, task_id: Uuid) {
+        let project_id = executor.tasks.read().await[&task_id].project_id;
+        executor.projects.write().await.get_mut(&project_id).unwrap().base_sync =
+            crate::domain::BaseSync::FetchRemote;
+    }
+
+    /// Under the latest remote base, a Task with no dependency fetches
+    /// origin's default branch and records the commit it started from, which
+    /// is the fetched one, not the stale remote-tracking ref or local `main`.
+    #[tokio::test]
+    async fn a_task_under_the_latest_remote_base_records_the_fetched_base_commit() {
+        let (executor, temps) = test_executor_with_events(Arc::new(crate::events::RecordingEventSink::new()));
+        let (repo, task_id, _) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-unused01").await;
+        executor.tasks.write().await.get_mut(&task_id).unwrap().dependencies.clear();
+        publish_default_base(&repo);
+        let local_main = git_in(&repo, &["rev-parse", "main"]);
+        let newer = advance_published_main(&repo);
+        fetch_remote_base(&executor, task_id).await;
+
+        let (_, acquired) = executor.acquire_task_worktree(task_id, repo.to_str().unwrap()).await;
+
+        let Acquired { info, base_commit, origin, .. } = acquired.expect("a new worktree");
+        assert_eq!(base_commit.as_deref(), Some(newer.as_str()));
+        assert_eq!(git_in(std::path::Path::new(&info.path), &["rev-parse", "HEAD"]), newer);
+        assert_eq!(origin, Some(BranchOrigin::DefaultBase { branch: Some("main".to_string()) }));
+        assert_eq!(git_in(&repo, &["rev-parse", "main"]), local_main, "local main is not moved");
+    }
+
+    /// A dependent Task stacked on its dependency's branch starts there under
+    /// the latest remote base too: nothing is fetched and its base is the
+    /// dependency's tip, exactly as under the local base revision.
+    #[tokio::test]
+    async fn a_stacked_task_under_the_latest_remote_base_stacks_without_fetching() {
+        let (executor, temps) = test_executor_with_events(Arc::new(crate::events::RecordingEventSink::new()));
+        let (repo, task_id, _) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::InProgress, None, "task-parent01").await;
+        git_in(&repo, &["checkout", "-q", "-b", "task-parent01"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "dependency work"]);
+        let parent_tip = git_in(&repo, &["rev-parse", "HEAD"]);
+        git_in(&repo, &["checkout", "-q", "main"]);
+        publish_default_base(&repo);
+        let stale = git_in(&repo, &["rev-parse", "refs/remotes/origin/main"]);
+        advance_published_main(&repo);
+        fetch_remote_base(&executor, task_id).await;
+
+        let (_, acquired) = executor.acquire_task_worktree(task_id, repo.to_str().unwrap()).await;
+
+        let Acquired { base_commit, origin, .. } = acquired.expect("a stacked worktree");
+        assert_eq!(base_commit.as_deref(), Some(parent_tip.as_str()));
+        assert_eq!(origin, Some(BranchOrigin::Stacked { parent_branch: "task-parent01".to_string() }));
+        assert_eq!(git_in(&repo, &["rev-parse", "refs/remotes/origin/main"]), stale, "nothing was fetched");
+    }
+
     /// A dependency that is done, with a pull request, and whose local
     /// branch has since been deleted has been delivered, so the task gets an
     /// ordinary branch instead of a stacked one, and the log says why. The
@@ -17782,7 +17835,7 @@ mod tests {
             &repo,
             task_id,
             &refs_before,
-            "does not contain that commit",
+            &format!("does not contain {merged}"),
         )
         .await;
     }
@@ -17843,13 +17896,13 @@ mod tests {
             .await
             .expect_err("an unknown merge commit refuses the start");
 
-        assert!(refused.contains("git fetch origin"), "{refused}");
+        assert!(refused.contains("Fetch the repository"), "{refused}");
         assert_refused_before_attach(
             &executor,
             &repo,
             task_id,
             &refs_before,
-            "does not contain that commit",
+            "does not contain 0123456789abcdef",
         )
         .await;
     }
@@ -17882,6 +17935,282 @@ mod tests {
             "is not a full commit ID",
         )
         .await;
+    }
+
+    /// An existing checkout of the Task's branch that already holds the merged
+    /// dependency's commit is adopted without a network fetch, even when the
+    /// project fetches the latest remote base and origin is unreachable.
+    #[tokio::test]
+    async fn an_existing_checkout_holding_the_merge_is_adopted_without_fetching_when_origin_is_unreachable() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, dependency_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, Some("MERGED"), "task-adopt01")
+                .await;
+        publish_default_base(&repo);
+        commit_unmerged_work(&repo, "task-adopt01", "dependency.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-adopt01"]);
+        let merged = git_in(&repo, &["rev-parse", "main"]);
+        git_in(&repo, &["branch", "-D", "task-adopt01"]);
+        git_in(&repo, &["push", "-q", "origin", "main"]);
+        set_merge_commit(&executor, dependency_id, &merged).await;
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("a leftover checkout of the task's branch");
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+
+        let (_, acquired) = executor
+            .acquire_task_worktree(task_id, repo.to_str().unwrap())
+            .await;
+
+        let Acquired {
+            info,
+            what_happened,
+            base_commit,
+            ..
+        } = acquired.expect("the existing checkout is adopted without a fetch");
+        assert_eq!(what_happened, "Adopted worktree");
+        assert_eq!(base_commit, None);
+        assert_eq!(
+            std::fs::canonicalize(&info.path).unwrap(),
+            std::fs::canonicalize(&leftover.path).unwrap()
+        );
+    }
+
+    /// An existing checkout that holds a locally integrated dependency's
+    /// approved work is adopted under the latest remote base before origin's
+    /// default branch was ever fetched: the base is not resolved for an
+    /// adoption, so the missing tracking ref does not refuse it.
+    #[tokio::test]
+    async fn an_existing_checkout_holding_integrated_work_is_adopted_before_origin_is_fetched() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, dependency_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-adopt02").await;
+        publish_default_base(&repo);
+        commit_unmerged_work(&repo, "task-adopt02", "dependency.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-adopt02"]);
+        git_in(&repo, &["push", "-q", "origin", "main"]);
+        integrate_dependency_locally(&executor, &repo, dependency_id, "task-adopt02").await;
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("a leftover checkout of the task's branch");
+        git_in(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+
+        let (_, acquired) = executor
+            .acquire_task_worktree(task_id, repo.to_str().unwrap())
+            .await;
+
+        let Acquired { info, what_happened, .. } =
+            acquired.expect("the existing checkout is adopted without resolving the base");
+        assert_eq!(what_happened, "Adopted worktree");
+        assert_eq!(
+            std::fs::canonicalize(&info.path).unwrap(),
+            std::fs::canonicalize(&leftover.path).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_existing_checkout_holding_multiple_dependencies_is_adopted_before_fetch() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, first_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-adopt03").await;
+        let project_id = executor.tasks.read().await[&task_id].project_id;
+        let mut second = create_test_task_full("second", project_id, TaskStatus::Done, 0);
+        second.branch_name = Some("task-second03".to_string());
+        let second_id = second.id;
+        executor.tasks.write().await.insert(second_id, second);
+
+        commit_unmerged_work(&repo, "task-adopt03", "first.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-adopt03"]);
+        integrate_dependency_locally(&executor, &repo, first_id, "task-adopt03").await;
+        commit_unmerged_work(&repo, "task-second03", "second.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-second03"]);
+        integrate_dependency_locally(&executor, &repo, second_id, "task-second03").await;
+        publish_default_base(&repo);
+        set_recorded_dependencies(&executor, task_id, vec![first_id, second_id]).await;
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("an existing checkout containing both dependency commits");
+        let branch_before = git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+
+        let (_, acquired) = executor.acquire_task_worktree(task_id, repo.to_str().unwrap()).await;
+
+        let Acquired { info, what_happened, base_commit, .. } =
+            acquired.expect("adoption must not resolve or fetch the configured base");
+        assert_eq!(what_happened, "Adopted worktree");
+        assert_eq!(base_commit, None);
+        assert_eq!(
+            std::fs::canonicalize(&info.path).unwrap(),
+            std::fs::canonicalize(&leftover.path).unwrap()
+        );
+        assert!(std::path::Path::new(&info.path).join("first.txt").exists());
+        assert!(std::path::Path::new(&info.path).join("second.txt").exists());
+        assert_eq!(git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]), branch_before);
+    }
+
+    #[tokio::test]
+    async fn an_existing_checkout_missing_one_of_multiple_dependencies_is_refused_unchanged() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, first_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-adopt04").await;
+        let project_id = executor.tasks.read().await[&task_id].project_id;
+        let mut second = create_test_task_full("second", project_id, TaskStatus::Done, 0);
+        second.branch_name = Some("task-second04".to_string());
+        let second_id = second.id;
+        executor.tasks.write().await.insert(second_id, second);
+
+        commit_unmerged_work(&repo, "task-adopt04", "first.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-adopt04"]);
+        integrate_dependency_locally(&executor, &repo, first_id, "task-adopt04").await;
+        publish_default_base(&repo);
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("a checkout that predates the second dependency");
+        let checkout = std::path::PathBuf::from(&leftover.path);
+        let branch_before = git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+        commit_unmerged_work(&repo, "task-second04", "second.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-second04"]);
+        integrate_dependency_locally(&executor, &repo, second_id, "task-second04").await;
+        set_recorded_dependencies(&executor, task_id, vec![first_id, second_id]).await;
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+        let refs_before = refs_of(&repo);
+        let worktrees_before = worktree_count(&repo);
+
+        let (_, acquired) = executor.acquire_task_worktree(task_id, repo.to_str().unwrap()).await;
+
+        let refusal = match acquired {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("a checkout missing a dependency commit was adopted"),
+        };
+        assert!(refusal.contains("does not contain"), "{refusal}");
+        assert_eq!(refs_of(&repo), refs_before);
+        assert_eq!(worktree_count(&repo), worktrees_before);
+        assert_eq!(git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]), branch_before);
+        assert!(checkout.join("first.txt").exists());
+        assert!(!checkout.join("second.txt").exists());
+    }
+
+    /// A new checkout under the latest-remote-base policy needs the base, so
+    /// it fetches it. When origin cannot be fetched the start is refused, and
+    /// it does not fall back to a local base or create a branch.
+    #[tokio::test]
+    async fn a_new_checkout_under_fetch_remote_is_refused_when_origin_is_unreachable() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, dependency_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, Some("MERGED"), "task-newfetch01")
+                .await;
+        publish_default_base(&repo);
+        commit_unmerged_work(&repo, "task-newfetch01", "dependency.txt");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-newfetch01"]);
+        let merged = git_in(&repo, &["rev-parse", "main"]);
+        git_in(&repo, &["branch", "-D", "task-newfetch01"]);
+        set_merge_commit(&executor, dependency_id, &merged).await;
+        fetch_remote_base(&executor, task_id).await;
+        git_in(&repo, &["remote", "set-url", "origin", "/nonexistent/origin"]);
+        let refs_before = refs_of(&repo);
+        let worktrees_before = worktree_count(&repo);
+
+        let (_, acquired) = executor
+            .acquire_task_worktree(task_id, repo.to_str().unwrap())
+            .await;
+
+        let refused = match acquired {
+            Err(refused) => refused,
+            Ok(_) => panic!("a new checkout started without the fetch it requires"),
+        };
+        assert!(refused.contains("fetching it failed"), "{refused}");
+        assert_eq!(refs_of(&repo), refs_before);
+        assert_eq!(worktree_count(&repo), worktrees_before);
+    }
+
+    /// An existing checkout whose branch lacks the merged dependency's commit
+    /// does not satisfy the adoption contract, so it is refused and left as is.
+    #[tokio::test]
+    async fn an_existing_checkout_lacking_the_merge_is_refused_and_left_unchanged() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, dependency_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, Some("MERGED"), "task-lacks01")
+                .await;
+        publish_default_base(&repo);
+        commit_unmerged_work(&repo, "task-lacks01", "dependency.txt");
+        let branch = WorktreeManager::branch_for_task(task_id);
+        // The leftover checkout is created before the merge, so its branch
+        // starts from a base that lacks the merge commit.
+        executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("a leftover checkout that predates the merge");
+        git_in(&repo, &["merge", "-q", "--no-edit", "task-lacks01"]);
+        let merged = git_in(&repo, &["rev-parse", "main"]);
+        git_in(&repo, &["branch", "-D", "task-lacks01"]);
+        set_merge_commit(&executor, dependency_id, &merged).await;
+        let branch_before = git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+        assert_ne!(branch_before, merged);
+
+        let (_, acquired) = executor
+            .acquire_task_worktree(task_id, repo.to_str().unwrap())
+            .await;
+
+        let refused = match acquired {
+            Err(refused) => refused,
+            Ok(_) => panic!("a checkout that lacks the merged work was adopted"),
+        };
+        assert!(refused.contains("was not adopted"), "{refused}");
+        assert_eq!(git_in(&repo, &["rev-parse", &format!("refs/heads/{branch}")]), branch_before);
+    }
+
+    /// Adoption does not resolve or check the base. A checkout that already
+    /// holds the merge commit is adopted even when the local base has not
+    /// moved to it.
+    #[tokio::test]
+    async fn an_adopted_checkout_is_not_refused_for_a_base_that_lacks_the_merge() {
+        let (executor, temps) = test_executor();
+        let (repo, task_id, dependency_id) =
+            stacked_task_fixture(&executor, &temps, TaskStatus::Done, Some("MERGED"), "task-stale01")
+                .await;
+        publish_default_base(&repo);
+        commit_unmerged_work(&repo, "task-stale01", "dependency.txt");
+        let merged = git_in(&repo, &["rev-parse", "task-stale01"]);
+        git_in(&repo, &["branch", "-D", "task-stale01"]);
+        set_merge_commit(&executor, dependency_id, &merged).await;
+        let branch = WorktreeManager::branch_for_task(task_id);
+        let (leftover, _) = executor
+            .worktree_manager
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
+            .await
+            .expect("a leftover checkout of the task's branch");
+        git_in(std::path::Path::new(&leftover.path), &["merge", "-q", "--no-edit", &merged]);
+        let main_before = git_in(&repo, &["rev-parse", "main"]);
+        assert_ne!(main_before, merged);
+
+        let (_, acquired) = executor
+            .acquire_task_worktree(task_id, repo.to_str().unwrap())
+            .await;
+
+        let Acquired { what_happened, .. } =
+            acquired.expect("the adopted checkout holds the merge, so it is not refused for the base");
+        assert_eq!(what_happened, "Adopted worktree");
+        assert_eq!(git_in(&repo, &["rev-parse", "main"]), main_before);
     }
 
     /// Several dependencies in mixed states: one integrated locally and one
@@ -17972,7 +18301,7 @@ mod tests {
             &repo,
             task_id,
             &refs_before,
-            "does not contain that commit",
+            &format!("does not contain {merged}"),
         )
         .await;
     }
@@ -18015,16 +18344,12 @@ mod tests {
     #[tokio::test]
     async fn a_dependency_with_no_merged_reference_is_not_proven_delivered() {
         let (executor, temps) = test_executor();
-        let (repo, task_id, dependency_id) =
+        let (repo, _task_id, dependency_id) =
             stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-none01").await;
         publish_default_base(&repo);
-        let base = executor
-            .resolve_merge_base(task_id, repo.to_str().unwrap())
-            .await
-            .expect("a base");
 
         let refused = executor
-            .merged_work_is_in_the_base(dependency_id, repo.to_str().unwrap(), &base)
+            .merged_work_is_in_the_base(dependency_id)
             .await
             .expect_err("nothing shows the work was delivered");
 
@@ -18119,7 +18444,7 @@ mod tests {
         let branch = WorktreeManager::branch_for_task(task_id);
         let (leftover, _) = executor
             .worktree_manager
-            .create_or_adopt(repo.to_str().unwrap(), &branch, None)
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
             .await
             .expect("a leftover checkout of the task's branch");
         commit_unmerged_work(&repo, "task-leftover01", "dependency.txt");
@@ -18157,7 +18482,7 @@ mod tests {
         let branch = WorktreeManager::branch_for_task(task_id);
         let (leftover, _) = executor
             .worktree_manager
-            .create_or_adopt(repo.to_str().unwrap(), &branch, None)
+            .create_or_adopt(repo.to_str().unwrap(), &branch, None, crate::domain::BaseSync::Local)
             .await
             .expect("a leftover checkout of the task's branch");
         std::fs::write(repo.join("later.txt"), "later\n").unwrap();

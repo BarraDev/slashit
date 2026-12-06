@@ -177,6 +177,16 @@ fn plan_json(pr_url: &str, commit: &str, effect: &Value) -> Value {
             "fix_effect": effect,
             "reply_posted": false,
             "reply_uncertain": uncertain,
+            // A reply may say a fix was made only with passing test evidence
+            // for the tree that fix produced, so each delivered fix carries it.
+            "fix_test_evidence": {
+                "comment_id": comment_id,
+                "source": "executed",
+                "command": "cargo test",
+                "exit_code": 0,
+                "tested_tree": effect["after_tree"],
+                "recorded_at": "2026-11-16T10:00:00Z",
+            },
         });
         if let Some(reply) = public_reply {
             item["pr_reply_text"] = json!(reply);
@@ -405,6 +415,8 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     // are offered, unchecked, and nothing is selected by reopening.
     click(driver, CLOSE, "Close").await?;
     await_gone(driver, MODAL, "the dialog after Close").await?;
+    // Sync and Apply results stay as toasts, which can cover the card menu.
+    dismiss_toasts(driver).await?;
     open_dialog(driver, executed).await?;
     await_count(driver, REPLY, 2).await?;
     for comment in [THREAD_TEST, PR_CHANGELOG] {
@@ -450,6 +462,8 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     // Closing discards the browser-only approval: reopening starts from the stored plan.
     click(driver, CLOSE, "Close").await?;
     await_gone(driver, MODAL, "the dialog after Close").await?;
+    // Sync and Apply results stay as toasts, which can cover the card menu.
+    dismiss_toasts(driver).await?;
     open_dialog(driver, executed).await?;
     await_count(driver, ITEM, 6).await?;
     if is_checked(driver, &item_part(THREAD_RETRY, ITEM_APPROVE)).await? {

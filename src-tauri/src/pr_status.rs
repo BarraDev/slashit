@@ -1010,7 +1010,7 @@ impl PrStatuses {
 /// whole group before reaping the leader, so nothing it started is left
 /// behind. Linux also signals the child if this process dies without running
 /// any cleanup (see [`die_with_parent`]).
-async fn run_bounded(
+pub(crate) async fn run_bounded(
     program: &OsString,
     args: &[&str],
     timeout: Duration,

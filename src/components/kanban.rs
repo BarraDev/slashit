@@ -5,19 +5,21 @@ use leptos::callback::Callback;
 use wasm_bindgen::JsCast;
 use crate::models::{Task, TaskStatus};
 use crate::models::task::{
-    PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind, PrReviewItem,
-    PrReviewPlan,
+    FixTestEvidence, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind,
+    PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
 };
 use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast, TaskContextMenu, DiffModal};
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
+use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
+use crate::components::task_list::TaskList;
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
 use crate::components::task_live::{activity_from_event, changes_task_record, ActivityUpdate, LiveRuns};
 use crate::models::AgentEvent;
 use crate::services::task_run_service::{get_live_runs, listen_agent_events_with_ready};
 use crate::components::markdown::render_safe_markdown;
 use crate::services::clipboard_service::write_text;
-use crate::services::{reorder_task, queue_service, promoted_message, run_queued_task, RunNowOutcome,get_task_diff, get_task_diff_stat, analyze_pr_comments, address_pr_review, sync_pr_review_replies, ApprovedPublicReply, discuss_pr_review_questions, save_pr_review_instructions, find_pr_candidates, link_existing_pr, get_pr_push_recovery, recover_private_email_and_create_pr, refresh_task_pr_state, AddressPrReviewOptions, PrCandidate, PrPushRecoveryPlan};
+use crate::services::{reorder_task, queue_service, promoted_message, run_queued_task, RunNowOutcome,get_task_diff, get_task_diff_stat, analyze_pr_comments, address_pr_review, sync_pr_review_replies, ApprovedPublicReply, discuss_pr_review_questions, save_pr_review_instructions, attest_pr_review_fix_tests, find_pr_candidates, link_existing_pr, get_pr_push_recovery, recover_private_email_and_create_pr, refresh_task_pr_state, AddressPrReviewOptions, PrCandidate, PrPushRecoveryPlan};
 use uuid::Uuid;
 use std::collections::{HashMap, HashSet};
 
@@ -52,6 +54,11 @@ fn column_rank(status: &TaskStatus) -> usize {
 /// The name of a status's column, as the board titles it.
 pub(crate) fn column_title(status: &TaskStatus) -> &'static str {
     COLUMNS.iter().find(|c| c.status == *status).map_or("another column", |c| c.title)
+}
+
+/// A status's place from left to right on the board; the List keeps this order.
+pub(crate) fn column_order(status: &TaskStatus) -> usize {
+    COLUMNS.iter().position(|c| c.status == *status).unwrap_or(usize::MAX)
 }
 
 /// Per-item live status updated as `pr-review-progress` events arrive during
@@ -203,6 +210,17 @@ pub fn Kanban(
     let pr_review_applying = RwSignal::new(false);
     let pr_review_error = RwSignal::new(None::<String>);
     let pr_review_auto_push = RwSignal::new(crate::services::PR_REVIEW_AUTO_PUSH_DEFAULT);
+    let pr_review_auto_push_ready = RwSignal::new(false);
+    // The Project's saved PR review defaults; refreshed at each dialog opening.
+    let pr_review_defaults = RwSignal::new(crate::models::PrReviewDefaults::default());
+    {
+        let project_id = project_id.clone();
+        spawn_local(async move {
+            if let Ok(Some(project)) = crate::services::get_project(project_id).await {
+                let _ = pr_review_defaults.try_set(project.pr_review_defaults);
+            }
+        });
+    }
     let pr_review_selected_replies = RwSignal::new(Vec::<(u64, String, bool)>::new());
     let pr_review_dry_run = RwSignal::new(false);
     let pr_review_last_apply = RwSignal::new(None::<PrReviewApplyResult>);
@@ -327,6 +345,10 @@ pub fn Kanban(
 
     // The task whose drawer is open, if any.
     let drawer_task = RwSignal::new(None::<Uuid>);
+
+    // Board or List, Detailed or Compact cards: kept across reloads.
+    let board_prefs = BoardPrefs::load();
+    provide_context(board_prefs);
 
     // A Task the Issues page asked to open. Only the board of its Project takes it.
     if let Some(OpenTaskRequest(request)) = use_context::<OpenTaskRequest>() {
@@ -491,17 +513,41 @@ pub fn Kanban(
         error: pr_review_error,
         last_apply: pr_review_last_apply,
         auto_push: pr_review_auto_push,
+        auto_push_ready: pr_review_auto_push_ready,
         selected_replies: pr_review_selected_replies,
         generation: RwSignal::new(0_u64),
+        stage_refresh: RwSignal::new(0_u64),
     };
     let on_analyze_pr_comments = Callback::new({
+        let project_id = project_id.clone();
         move |task: Task| {
-            if !pr_review_dialog.open(task.clone()) {
-                return;
-            }
+            // The Project's saved default, read as of this opening so a change
+            // made in the Project settings applies at once. A failed read
+            // falls back to the safe default: off.
+            let defaults = pr_review_defaults.get_untracked();
+            let needs_analysis = pr_review_dialog.open(task.clone(), defaults);
             let Some(opening) = pr_review_dialog.opening() else {
                 return;
             };
+            // Refresh the Project's defaults at every opening, including one
+            // that reuses a cached plan, so a changed default applies at once.
+            spawn_local({
+                let project_id = project_id.clone();
+                async move {
+                    let read = crate::services::get_project(project_id).await;
+                    let saved = match &read {
+                        Ok(Some(project)) => Some(project.pr_review_defaults),
+                        _ => None,
+                    };
+                    pr_review_dialog.adopt_saved_auto_push(opening, defaults, saved);
+                    if let Some(saved) = saved {
+                        let _ = pr_review_defaults.try_set(saved);
+                    }
+                }
+            });
+            if !needs_analysis {
+                return;
+            }
             spawn_local(async move {
                 match analyze_pr_comments(task.id.to_string()).await {
                     Ok(plan) => {
@@ -602,8 +648,10 @@ pub fn Kanban(
             <div class="flex items-center justify-between mb-6 flex-shrink-0">
                 <div class="flex items-center gap-4">
                     <div>
-                        <h1 class="text-2xl font-bold text-white/90">"Kanban Board"</h1>
-                        <p class="text-sm text-white/40 mt-0.5">"Drag and drop tasks to change status"</p>
+                        <h1 class="text-2xl font-bold text-white/90" style="text-align: left">"Tasks"</h1>
+                        {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| view! {
+                            <p class="text-sm text-white/40 mt-0.5">"Drag and drop tasks to change status"</p>
+                        })}
                     </div>
                     <div class="flex items-center gap-3 ml-4">
                         // One button for the board's lifetime, so keyboard focus
@@ -643,6 +691,8 @@ pub fn Kanban(
                         }}
                     </div>
                 </div>
+                <div class="flex items-center gap-3">
+                <BoardPrefsToggle prefs=board_prefs />
                 <button
                     data-testid="new-task-button"
                     on:click=on_create_click
@@ -653,11 +703,31 @@ pub fn Kanban(
                     </svg>
                     "New Task"
                 </button>
+                </div>
             </div>
 
-            // Kanban columns
-            <div class="flex gap-4 overflow-x-auto pb-4 snap-x snap-mandatory">
-                {COLUMNS.iter().map(|column| {
+            // Kanban columns. On the board they fill the height left below the
+            // header and each scrolls on its own; as a list they stack and the
+            // list scrolls.
+            <div
+                data-testid="kanban-columns"
+                data-layout=move || if board_prefs.layout.get() == BoardLayout::List { "list" } else { "board" }
+                class=move || if board_prefs.layout.get() == BoardLayout::List {
+                    "flex-1 min-h-0 flex flex-col gap-4 overflow-y-auto pb-4"
+                } else {
+                    "flex-1 min-h-0 flex gap-4 overflow-x-auto pb-4 snap-x snap-mandatory"
+                }
+            >
+                {move || (board_prefs.layout.get() == BoardLayout::List).then(|| view! {
+                    <TaskList
+                        tasks=tasks_signal
+                        on_task_click=on_task_click
+                        set_show_context_menu=set_show_context_menu
+                        set_context_menu_pos=set_context_menu_pos
+                        set_context_menu_task=set_context_menu_task
+                    />
+                })}
+                {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| COLUMNS.iter().map(|column| {
                     let status = column.status.clone();
                     let tasks = tasks_signal;
                     let drag_over = drag_over_column;
@@ -694,7 +764,7 @@ pub fn Kanban(
                             request_close=request_close
                         />
                     }
-                }).collect::<Vec<_>>()}
+                }).collect::<Vec<_>>())}
             </div>
 
             // Task drawer, keyed by task: switching tasks mounts a new one.
@@ -1044,6 +1114,7 @@ struct PrReviewDialog {
     error: RwSignal<Option<String>>,
     last_apply: RwSignal<Option<PrReviewApplyResult>>,
     auto_push: RwSignal<bool>,
+    auto_push_ready: RwSignal<bool>,
     /// The replies selected for posting, each with the text the person saw and
     /// whether a duplicate was accepted. A selection belongs to one opening, so
     /// `open` clears it; the backend still checks each text before posting.
@@ -1051,6 +1122,9 @@ struct PrReviewDialog {
     /// Advanced by every `open`. An asynchronous operation records the opening
     /// it started from, and may change the dialog only while that one is shown.
     generation: RwSignal<u64>,
+    /// Advanced when a change to the stored plan can alter a reply's stage
+    /// (for example a test attestation), so the stage summary is read again.
+    stage_refresh: RwSignal<u64>,
 }
 
 /// The opening an asynchronous PR-review operation started from: the dialog's
@@ -1084,6 +1158,10 @@ impl PrReviewDialog {
         self.opening() == Some(opening)
     }
 
+    fn can_apply(self) -> bool {
+        self.auto_push_ready.try_get_untracked().unwrap_or(false)
+    }
+
     /// Adopts the plan an operation of `opening` returned, and reports whether
     /// it did. A plan from an earlier opening is dropped, nothing else changes.
     fn adopt_plan(self, opening: ReviewOpening, plan: PrReviewPlan) -> bool {
@@ -1095,6 +1173,18 @@ impl PrReviewDialog {
         true
     }
 
+    /// Shows the error of a failed attestation of `opening`, and reads the reply
+    /// stages again. A save that published but was not confirmed durable is in
+    /// place, so the stage summary must not keep the state from before it. Only
+    /// the same opening is changed.
+    fn attestation_failed(self, opening: ReviewOpening, attest_error: RwSignal<Option<String>>, error: String) {
+        if !self.shows(opening) {
+            return;
+        }
+        attest_error.set(Some(error));
+        self.stage_refresh.update(|n| *n += 1);
+    }
+
     /// Reports a refused or failed operation of `opening`. The error is shown;
     /// the plan is left as it is, so the Human's drafts (decision, approval,
     /// note, instruction) are not replaced by the stored plan.
@@ -1103,6 +1193,26 @@ impl PrReviewDialog {
             return false;
         }
         self.error.set(Some(message));
+        true
+    }
+
+    /// Applies the Project's saved Auto-push default read for `opening`, which
+    /// started from the cached `started_with`. A failed read (`saved` is
+    /// `None`) falls back to the safe default: off. A cached value cannot
+    /// authorize Apply until this read settles.
+    fn adopt_saved_auto_push(
+        self,
+        opening: ReviewOpening,
+        started_with: crate::models::PrReviewDefaults,
+        saved: Option<crate::models::PrReviewDefaults>,
+    ) -> bool {
+        if !self.shows(opening) {
+            return false;
+        }
+        if self.auto_push.try_get_untracked() == Some(started_with.auto_push) {
+            self.auto_push.set(saved.is_some_and(|d| d.auto_push));
+        }
+        self.auto_push_ready.set(true);
         true
     }
 
@@ -1120,15 +1230,16 @@ impl PrReviewDialog {
 impl PrReviewDialog {
     /// Prepares and shows the dialog for `task`. Returns `true` when no usable
     /// plan is cached, so the caller must analyze the task's comments.
-    fn open(self, task: Task) -> bool {
+    fn open(self, task: Task, defaults: crate::models::PrReviewDefaults) -> bool {
         // Every operation started before this opening is now stale.
         self.generation.update(|g| *g += 1);
         // Auto-push is a choice for one dialog opening. Every opening starts
-        // from the default, so enabling it for one Task never reaches another,
-        // or the same Task on a later opening. Nothing else resets it while
-        // the dialog is open.
-        self.auto_push
-            .set(crate::services::PR_REVIEW_AUTO_PUSH_DEFAULT);
+        // from the Project's saved default (off unless the Project turned it
+        // on), so enabling it for one Task never reaches another, or the same
+        // Task on a later opening. Nothing else resets it while the dialog is
+        // open.
+        self.auto_push.set(defaults.auto_push);
+        self.auto_push_ready.set(false);
         // Reply selections follow the same rule: a Task A selection must not
         // leave Task B's Post button enabled.
         self.selected_replies.set(Vec::new());
@@ -1218,6 +1329,35 @@ fn PrReviewModal(
     let busy_memo = Memo::new(move |_| loading.get() || applying.get() || discussing.get());
     let busy = move || busy_memo.get();
 
+    // The review list's shape and row keys. Each changes only when the list
+    // itself changes, so a row is not rebuilt on every edit to another item.
+    let list_shape = Memo::new(move |_| plan.with(|p| match p {
+        None => ReviewListShape::Absent,
+        Some(p) if p.comments.is_empty() => ReviewListShape::NoComments,
+        Some(p) if p.items.is_empty() => ReviewListShape::NoItems,
+        Some(_) => ReviewListShape::Items,
+    }));
+    // Each row finds its item by key. The key-to-position map is built once per
+    // plan change here, not once per row: a row then looks up its position.
+    let key_positions = Memo::new(move |_| plan.with(|p| {
+        p.as_ref().map_or_else(std::collections::HashMap::new, |p| {
+            review_item_keys(&p.items)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, key)| (key, idx))
+                .collect::<std::collections::HashMap<String, usize>>()
+        })
+    }));
+    let visible_item_keys = Memo::new(move |_| plan.with(|p| p.as_ref().map(|p| {
+        review_item_keys(&p.items).into_iter().zip(&p.items)
+            .filter(|(_, it)| item_visible(it, p))
+            .map(|(key, _)| key)
+            .collect::<Vec<String>>()
+    }).unwrap_or_default()));
+    let hidden_items = Memo::new(move |_| plan.with(|p| p.as_ref().map_or(0, |p| {
+        p.items.iter().filter(|it| !item_visible(it, p)).count()
+    })));
+
     // Auto-scroll the modal's scrollable body to the top whenever a fresh
     // apply/dry-run result lands, so the new result panel (rendered at the
     // top of the items list) is immediately visible without manual scrolling.
@@ -1228,6 +1368,26 @@ fn PrReviewModal(
                 el.set_scroll_top(0);
             }
         }
+    });
+
+    // The stage of each approved fix, read from the backend whenever the dialog
+    // opens (which sets `last_apply`) and after each Apply, so it shows between
+    // Syncs. A result for an earlier opening is dropped.
+    let reply_stages = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let _ = last_apply.get();
+        let _ = dialog.stage_refresh.get();
+        let Some(opening) = dialog.opening() else {
+            return;
+        };
+        reply_stages.set(String::new());
+        spawn_local(async move {
+            if let Ok(stages) = crate::services::pr_service::get_pr_reply_stages(opening.task_id.to_string()).await {
+                if dialog.shows(opening) {
+                    reply_stages.set(crate::services::pr_service::reply_stage_summary(&stages).unwrap_or_default());
+                }
+            }
+        });
     });
 
     let trigger_analyze = move |force: bool| {
@@ -1280,6 +1440,9 @@ fn PrReviewModal(
     };
 
     let on_apply = move |_| {
+        if !dialog.can_apply() {
+            return;
+        }
         let Some(task_value) = task.get() else { return; };
         let Some(opening) = dialog.opening() else { return; };
         let Some(current_plan) = plan.get() else {
@@ -1510,6 +1673,14 @@ fn PrReviewModal(
                     if result.held_uncertain > 0 { parts.push(format!("{} held: may already be on GitHub", result.held_uncertain)); }
                     if !result.errors.is_empty() { parts.push(format!("{} errors", result.errors.len())); }
                     let msg = if parts.is_empty() { "Nothing to sync".to_string() } else { parts.join(", ") };
+                    // Each approved fix's stage and evidence status, so a refusal names what is missing.
+                    let msg = match crate::services::pr_service::reply_stage_summary(&result.reply_stages) {
+                        Some(stages) => format!("{msg}. {stages}"),
+                        None => msg,
+                    };
+                    if dialog.shows(opening) {
+                        reply_stages.set(crate::services::pr_service::reply_stage_summary(&result.reply_stages).unwrap_or_default());
+                    }
                     let did_work = result.replied > 0;
                     if result.errors.is_empty() && did_work {
                         toast::success(msg);
@@ -1647,6 +1818,13 @@ fn PrReviewModal(
                                 </div>
                             })}
 
+                            {move || {
+                                let text = reply_stages.get();
+                                (!text.is_empty()).then(|| view! {
+                                    <div class="px-3 py-2 text-xs text-stone-300 break-words" data-testid="pr-reply-stages">{text}</div>
+                                })
+                            }}
+
                             {move || last_apply.get().map(|res| {
                                 let any_failure = !res.fix_errors.is_empty()
                                     || !res.reply_errors.is_empty()
@@ -1782,49 +1960,48 @@ fn PrReviewModal(
                                 }
                             })}
 
-                            // Items list
-                            {move || plan.get().map(|p| {
-                                if p.comments.is_empty() {
-                                    return view! {
-                                        <div class="rounded-md border border-white/10 bg-white/[0.03] p-4 text-sm text-white/60">
-                                            <div class="font-medium text-white/80 mb-1">"No reviewer comments yet"</div>
-                                            <p>{format!(
-                                                "{} did not receive any review comments, conversation comments, or inline comments. Click Re-analyze once a reviewer leaves feedback.",
-                                                p.pr_url,
-                                            )}</p>
-                                        </div>
-                                    }.into_any();
-                                }
-                                if p.items.is_empty() {
-                                    return view! {
-                                        <div class="rounded-md border border-amber-500/20 bg-amber-500/[0.04] p-4 text-sm text-white/70">
-                                            <div class="font-medium text-amber-200 mb-1">"Triage returned no structured items"</div>
-                                            <p class="text-white/60">"The agent could not produce a JSON plan. Raw output below — Re-analyze, or paste a manual decision into the items list above."</p>
-                                            <pre class="mt-2 text-xs whitespace-pre-wrap font-mono text-white/50 max-h-60 overflow-y-auto">{p.raw_plan.clone()}</pre>
-                                        </div>
-                                    }.into_any();
-                                }
-                                let total = p.items.len();
-                                let visible: Vec<(usize, PrReviewItem)> = p.items.iter().enumerate()
-                                    .filter(|(_, it)| item_visible(it, &p))
-                                    .map(|(idx, it)| (idx, it.clone()))
-                                    .collect();
-                                let visible_count = visible.len();
-                                let hidden = total.saturating_sub(visible_count);
-                                let items_view = visible.into_iter().map(|(idx, item)| {
-                                    render_review_item(idx, item, plan, busy_memo, item_status, auto_push)
-                                }).collect_view();
-                                view! {
-                                    <div class="space-y-2">
-                                        {(hidden > 0).then(|| view! {
-                                            <div class="text-[11px] text-white/45 px-1">
-                                                {format!("{} hidden (already addressed before last apply)", hidden)}
-                                            </div>
-                                        })}
-                                        {items_view}
+                            // Items list. Only the list's shape is tracked here; each row is keyed by
+                            // its review item, so filtering or reordering moves rows instead of
+                            // rebinding their typed state to another comment.
+                            {move || match list_shape.get() {
+                                ReviewListShape::Absent => ().into_any(),
+                                ReviewListShape::NoComments => view! {
+                                    <div class="rounded-md border border-white/10 bg-white/[0.03] p-4 text-sm text-white/60">
+                                        <div class="font-medium text-white/80 mb-1">"No reviewer comments yet"</div>
+                                        <p>{move || plan.with(|p| p.as_ref().map(|p| format!(
+                                            "{} did not receive any review comments, conversation comments, or inline comments. Click Re-analyze once a reviewer leaves feedback.",
+                                            p.pr_url,
+                                        )).unwrap_or_default())}</p>
                                     </div>
-                                }.into_any()
-                            })}
+                                }.into_any(),
+                                ReviewListShape::NoItems => view! {
+                                    <div class="rounded-md border border-amber-500/20 bg-amber-500/[0.04] p-4 text-sm text-white/70">
+                                        <div class="font-medium text-amber-200 mb-1">"Triage returned no structured items"</div>
+                                        <p class="text-white/60">"The agent could not produce a JSON plan. Raw output below — Re-analyze, or paste a manual decision into the items list above."</p>
+                                        <pre class="mt-2 text-xs whitespace-pre-wrap font-mono text-white/50 max-h-60 overflow-y-auto">{move || plan.with(|p| p.as_ref().map(|p| p.raw_plan.clone()).unwrap_or_default())}</pre>
+                                    </div>
+                                }.into_any(),
+                                ReviewListShape::Items => {
+                                    let task_id = task.get_untracked().map(|t| t.id.to_string()).unwrap_or_default();
+                                    view! {
+                                        <div class="space-y-2">
+                                            {move || {
+                                                let hidden = hidden_items.get();
+                                                (hidden > 0).then(|| view! {
+                                                    <div class="text-[11px] text-white/45 px-1">
+                                                        {format!("{} hidden (already addressed before last apply)", hidden)}
+                                                    </div>
+                                                })
+                                            }}
+                                            <For
+                                                each=move || visible_item_keys.get()
+                                                key=|key| key.clone()
+                                                children=move |key| render_review_item(key, task_id.clone(), plan, key_positions, busy_memo, item_status, auto_push, dialog)
+                                            />
+                                        </div>
+                                    }.into_any()
+                                }
+                            }}
                         </Show>
                     </div>
 
@@ -2003,7 +2180,13 @@ fn PrReviewModal(
                                 data-testid="pr-review-apply"
                                 title="Edits code for approved Fix items and commits it (pushes when Auto-push is on). Replies are not posted here; select them in the replies list."
                                 on:click=on_apply
-                                disabled=move || loading.get() || applying.get() || discussing.get() || approved_fix_count() == 0
+                                disabled=move || {
+                                    loading.get()
+                                        || applying.get()
+                                        || discussing.get()
+                                        || !dialog.auto_push_ready.get()
+                                        || approved_fix_count() == 0
+                                }
                             >
                                 {move || if applying.get() {
                                     let label = if dry_run.get() { "Previewing" } else { "Applying" };
@@ -2095,14 +2278,276 @@ fn fix_not_delivered_hint(auto_push: bool) -> &'static str {
     }
 }
 
-fn render_review_item(
-    idx: usize,
-    item: PrReviewItem,
+/// The evidence line for an item's test evidence, in words. A Human's
+/// attestation is named as a claim, apart from an execution SlashIt observed.
+fn test_evidence_text(status: TestEvidenceStatus<'_>) -> String {
+    match status {
+        TestEvidenceStatus::Absent => "No test evidence is recorded for this fix.".to_string(),
+        TestEvidenceStatus::Current(e) => format!("{} · current for this fix", evidence_provenance(e)),
+        TestEvidenceStatus::Invalidated(e) => format!(
+            "{} · no longer applies to this fix, so a reply may not say it was tested. Record the tests again.",
+            evidence_provenance(e)
+        ),
+    }
+}
+
+/// Who or what established the test result, the command and when.
+fn evidence_provenance(e: &FixTestEvidence) -> String {
+    let when = e.recorded_at.format("%Y-%m-%d %H:%M UTC");
+    match (e.source, e.attested_by.as_deref()) {
+        (TestEvidenceSource::HumanAttested, Some(login)) => {
+            format!("Human attestation by {login} (a claim, not a run): `{}` at {when}", e.command)
+        }
+        (TestEvidenceSource::HumanAttested, None) => {
+            format!("Human attestation (a claim, not a run): `{}` at {when}", e.command)
+        }
+        (TestEvidenceSource::Executed, _) => {
+            let status = e.exit_code.map_or_else(|| "without a status".to_string(), |c| format!("exit {c}"));
+            format!("Executed by SlashIt: `{}` {status} at {when}", e.command)
+        }
+    }
+}
+
+/// The test evidence of a made fix, and the explicit Human action that records
+/// that the tests passed for it while no evidence applies. The attestation
+/// names the command the person ran; the backend binds it to this fix's tree
+/// and to the account that made it.
+/// The key of every item in the plan, in plan order. An item is keyed by its
+/// comment only while the plan holds exactly one item for that comment. An item
+/// with no comment, or whose comment another item shares, has no stable
+/// identity: its key is positional so the row is distinct, but a row with such a
+/// key takes no stateful action (see [`is_stateful_key`]).
+fn review_item_keys(items: &[PrReviewItem]) -> Vec<String> {
+    // One pass counts each comment id, so a comment named by two items is
+    // ambiguous and neither item gets a stable key.
+    let mut counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for id in items.iter().filter_map(|it| it.comment_id) {
+        *counts.entry(id).or_insert(0) += 1;
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, it)| match it.comment_id {
+            Some(id) if counts.get(&id) == Some(&1) => format!("comment-{id}"),
+            Some(_) => format!("ambiguous-{idx}"),
+            None => format!("unidentified-{idx}"),
+        })
+        .collect()
+}
+
+/// Whether a row key is a stable comment identity. Only such a row may change
+/// the plan, record a decision, or attest tests; the others are read-only.
+fn is_stateful_key(key: &str) -> bool {
+    key.starts_with("comment-")
+}
+
+/// The position of the item a row key names, if the plan still holds it.
+fn review_item_position(items: &[PrReviewItem], key: &str) -> Option<usize> {
+    review_item_keys(items).iter().position(|k| k == key)
+}
+
+/// The item a row key names, if the plan still holds it.
+fn review_item_at<'a>(items: &'a [PrReviewItem], key: &str) -> Option<&'a PrReviewItem> {
+    review_item_position(items, key).and_then(|idx| items.get(idx))
+}
+
+/// Which body the review list shows; the list is rebuilt only when this changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewListShape {
+    Absent,
+    NoComments,
+    NoItems,
+    Items,
+}
+
+/// The state a review row owns. It is created with the row, so it stays with
+/// the comment the row is keyed by, whatever else the list does.
+#[derive(Clone, Copy)]
+struct ReviewRow {
+    key: StoredValue<String>,
+    task_id: StoredValue<String>,
     plan: RwSignal<Option<PrReviewPlan>>,
+    dialog: PrReviewDialog,
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     auto_push: RwSignal<bool>,
+    command: RwSignal<String>,
+    attest_error: RwSignal<Option<String>>,
+}
+
+/// Whether the evidence block is shown: while any record is stored, and for a
+/// fix that may be attested, so the record stays visible when it stops applying.
+fn shows_test_evidence(item: &PrReviewItem) -> bool {
+    item.test_attestation_target().is_some()
+        || !matches!(item.test_evidence_status(), TestEvidenceStatus::Absent)
+}
+
+/// The evidence block of an item. A read-only row shows the record but offers
+/// no attestation, since it has no stable identity to attest for.
+fn render_test_evidence(item: &PrReviewItem, row: ReviewRow, stateful: bool) -> AnyView {
+    if !shows_test_evidence(item) {
+        return view! { <span></span> }.into_any();
+    }
+    let target = if stateful { item.test_attestation_target() } else { None };
+    // The tree this row was rendered for: the attestation names it, so a fix
+    // that has since changed the tree cannot take the test run on the old one.
+    let rendered_tree = item.fix_effect.as_ref().map(|effect| effect.after_tree.clone()).unwrap_or_default();
+    let status = item.test_evidence_status();
+    let current = matches!(status, TestEvidenceStatus::Current(_));
+    let text = test_evidence_text(status);
+    let (command, attest_error, plan, busy) = (row.command, row.attest_error, row.plan, row.busy);
+    let expected_pr_url = plan
+        .get_untracked()
+        .map(|plan| plan.pr_url)
+        .unwrap_or_default();
+    let dialog = row.dialog;
+
+    let on_attest = move |_: leptos::ev::MouseEvent| {
+        let Some(comment_id) = target else { return };
+        // The result belongs to the dialog opening that started it. A result that
+        // arrives after another opening is shown is dropped.
+        let Some(opening) = dialog.opening() else { return };
+        let task_id = row.task_id.get_value();
+        let text = command.get_untracked().trim().to_string();
+        let tree = rendered_tree.clone();
+        let expected_pr_url = expected_pr_url.clone();
+        attest_error.set(None);
+        spawn_local(async move {
+            match attest_pr_review_fix_tests(task_id, comment_id, text, tree, expected_pr_url).await
+            {
+                Ok(saved) => {
+                    if !dialog.shows(opening) {
+                        return;
+                    }
+                    // Only this item's evidence is taken: the browser copy may
+                    // hold edits that are not saved yet.
+                    let evidence = saved
+                        .items
+                        .iter()
+                        .find(|i| i.comment_id == Some(comment_id))
+                        .and_then(|i| i.fix_test_evidence.clone());
+                    plan.update(|opt| {
+                        if let Some(it) = opt
+                            .as_mut()
+                            .and_then(|p| p.items.iter_mut().find(|i| i.comment_id == Some(comment_id)))
+                        {
+                            it.fix_test_evidence = evidence;
+                        }
+                    });
+                    // The reply stage depends on this evidence, so the stage summary is read again.
+                    dialog.stage_refresh.update(|n| *n += 1);
+                    command.set(String::new());
+                    toast::success("Test attestation recorded for this fix".to_string());
+                }
+                Err(e) => dialog.attestation_failed(opening, attest_error, e),
+            }
+        });
+    };
+
+    view! {
+        <div class="text-[11px] space-y-1" data-testid="pr-review-item-test-evidence">
+            <div class=if current { "text-emerald-300/80" } else { "text-amber-300/80" }>{text}</div>
+            {target.map(|_| view! {
+                <div class="flex items-center gap-2 flex-wrap">
+                    <input
+                        type="text"
+                        class="flex-1 min-w-[12rem] text-xs bg-white/[0.05] border border-white/10 rounded px-2 py-1 text-white/80 disabled:opacity-60"
+                        placeholder="Command you ran, e.g. cargo test -p slashit-ui"
+                        prop:value=move || command.get()
+                        on:input=move |ev| command.set(event_target_value(&ev))
+                        disabled=move || busy.get()
+                    />
+                    <button
+                        type="button"
+                        data-testid="pr-review-item-attest-tests"
+                        class="text-xs px-2 py-1 rounded border border-white/10 text-white/80 hover:bg-white/10 disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Record that you ran these tests and they passed for this fix. Recorded as your claim, not as a run SlashIt observed."
+                        disabled=move || busy.get() || command.get().trim().is_empty()
+                        on:click=on_attest
+                    >
+                        "I confirm these tests passed"
+                    </button>
+                </div>
+            })}
+            {move || attest_error.get().map(|e| view! { <div class="text-red-300">{e}</div> })}
+        </div>
+    }
+    .into_any()
+}
+
+/// One keyed row of the review list. The row's record is read from the plan by
+/// its key, so an edit or a re-analysis shows in place; the row's typed state
+/// (the test command and its error) is created here and never moves to another
+/// comment.
+fn render_review_item(
+    key: String,
+    task_id: String,
+    plan: RwSignal<Option<PrReviewPlan>>,
+    key_positions: Memo<std::collections::HashMap<String, usize>>,
+    busy: Memo<bool>,
+    item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
+    auto_push: RwSignal<bool>,
+    dialog: PrReviewDialog,
 ) -> impl IntoView {
+    // A row keyed without a stable identity is read-only: it shows its record
+    // and evidence, and offers no control that could reach another item.
+    let stateful = is_stateful_key(&key);
+    let key = StoredValue::new(key);
+    let record = Memo::new(move |_| {
+        let position = key_positions.with(|m| m.get(&key.get_value()).copied());
+        plan.with(|p| {
+            p.as_ref()
+                .and_then(|p| position.and_then(|i| p.items.get(i)))
+                .cloned()
+        })
+    });
+    let row = ReviewRow {
+        key,
+        task_id: StoredValue::new(task_id),
+        plan,
+        dialog,
+        busy,
+        item_status,
+        auto_push,
+        command: RwSignal::new(String::new()),
+        attest_error: RwSignal::new(None::<String>),
+    };
+    move || record.get().map(|item| {
+        if stateful {
+            review_item_body(item, row).into_any()
+        } else {
+            review_item_read_only(item, row).into_any()
+        }
+    })
+}
+
+/// The read-only row of an item with no stable identity: its summary, decision,
+/// and any stored test evidence, with the reason its actions are unavailable.
+fn review_item_read_only(item: PrReviewItem, row: ReviewRow) -> AnyView {
+    let reason = match item.comment_id {
+        Some(_) => "Another item has the same comment, so this item's actions are unavailable.",
+        None => "This item has no comment identity, so its actions are unavailable.",
+    };
+    let decision = match item.decision {
+        PrReviewDecisionKind::Fix => "Fix",
+        PrReviewDecisionKind::Skip => "Skip",
+        PrReviewDecisionKind::Question => "Question",
+    };
+    let summary = item.summary.clone();
+    let test_evidence = render_test_evidence(&item, row, false);
+    view! {
+        <div class="rounded-lg border border-white/10 bg-white/[0.02] p-3 space-y-2" data-testid="pr-review-item-read-only">
+            <div class="text-xs text-white/45">{format!("Decision: {decision}")}</div>
+            <div class="text-sm text-white/90 font-medium">{summary}</div>
+            {test_evidence}
+            <div class="text-[11px] text-amber-300/80">{reason}</div>
+        </div>
+    }
+    .into_any()
+}
+
+fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
+    let ReviewRow { key, plan, busy, item_status, auto_push, .. } = row;
     let comment_id = item.comment_id;
     let related = plan.get_untracked()
         .and_then(|p| comment_id.and_then(|id| p.comments.into_iter().find(|c| c.id == Some(id))));
@@ -2113,11 +2558,14 @@ fn render_review_item(
         .and_then(|c| c.author_association.clone())
         .unwrap_or_else(|| "UNKNOWN".to_string());
 
-    // Apply a mutation to the item at `idx` inside the (possibly absent) plan.
+    // Apply a mutation to the item this row is keyed by, inside the (possibly absent) plan.
     let update_item = move |mutate: &dyn Fn(&mut PrReviewItem)| {
+        let key = key.get_value();
         plan.update(|opt| {
-            if let Some(it) = opt.as_mut().and_then(|p| p.items.get_mut(idx)) {
-                mutate(it);
+            if let Some(p) = opt.as_mut() {
+                if let Some(idx) = review_item_position(&p.items, &key) {
+                    mutate(&mut p.items[idx]);
+                }
             }
         });
     };
@@ -2179,6 +2627,8 @@ fn render_review_item(
         PrReviewDecisionKind::Skip => "skip",
         PrReviewDecisionKind::Question => "question",
     };
+
+    let test_evidence = render_test_evidence(&item, row, true);
 
     view! {
         <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string())>
@@ -2293,6 +2743,7 @@ fn render_review_item(
                         <span class="block text-[10px] uppercase tracking-wide text-white/40 font-normal">"Agent summary (not the reviewer's words)"</span>
                         {summary}
                     </div>
+                    {test_evidence}
                 </div>
                 <select
                     class="text-xs bg-white/[0.05] border border-white/10 rounded px-2 py-1 text-white/80 flex-shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
@@ -2346,7 +2797,7 @@ fn render_review_item(
                             data-testid="pr-review-item-override"
                             on:input=on_change_input
                             prop:value=move || plan.with(|p| p.as_ref()
-                                .and_then(|p| p.items.get(idx))
+                                .and_then(|p| review_item_at(&p.items, &key.get_value()))
                                 .and_then(|i| i.proposed_change_override.clone())
                                 .unwrap_or_else(|| override_text.clone()))
                             disabled=move || busy.get() || instruction_locked
@@ -2618,6 +3069,10 @@ fn KanbanColumn(
     let status_for_class = status.clone();
     let status_for_testid = format!("{:?}", status).to_lowercase();
     let column_bg = column_clone.bg_class;
+    let list_layout = {
+        let prefs = use_context::<BoardPrefs>();
+        move || prefs.is_some_and(|p| p.layout.get() == BoardLayout::List)
+    };
     let empty_icon = column_clone.empty_icon;
     let empty_msg = column_clone.empty_message;
 
@@ -2626,8 +3081,13 @@ fn KanbanColumn(
             data-testid=format!("column-{}", status_for_testid)
             class=move || {
                 let is_drag_over = drag_over_column.get() == Some(status_for_class.clone());
+                let size = if list_layout() {
+                    "w-full flex-shrink-0"
+                } else {
+                    "min-w-[240px] w-[240px] h-full min-h-0 flex-shrink-0 snap-start"
+                };
                 format!(
-                    "min-w-[240px] w-[240px] flex-shrink-0 snap-start rounded-xl border-2 transition-all duration-300 flex flex-col max-h-[calc(100vh-180px)] {} {}",
+                    "{size} rounded-xl border-2 transition-all duration-300 flex flex-col {} {}",
                     if is_drag_over {
                         format!("border-white/30 {} scale-[1.01] shadow-xl", column_bg)
                     } else {
@@ -2692,7 +3152,7 @@ fn KanbanColumn(
             </div>
 
             // Column content - compact spacing
-            <div class="p-2 flex-1 overflow-y-auto">
+            <div class=move || if list_layout() { "p-2" } else { "p-2 flex-1 min-h-0 overflow-y-auto" }>
                 <div class="space-y-1">
                     {move || {
                         if column_is_empty.get() {
@@ -2844,11 +3304,23 @@ fn offers_pr_sync(task: &Task, pr_unavailable: bool) -> bool {
 /// coordinates are not a position: Chromium and Firefox report (0, 0) and
 /// WebKitGTK reports synthetic values. Such a menu opens at the button's
 /// bottom-left corner instead, as a pointer click on that corner would.
-fn menu_anchor(detail: i32, pointer: (i32, i32), button_left_bottom: (f64, f64)) -> (i32, i32) {
+pub(crate) fn menu_anchor(detail: i32, pointer: (i32, i32), button_left_bottom: (f64, f64)) -> (i32, i32) {
     if detail == 0 {
         (button_left_bottom.0 as i32, button_left_bottom.1 as i32)
     } else {
         pointer
+    }
+}
+
+/// The card menu button's classes. A compact card is one line high, and the
+/// action tabs below it start 4px above its bottom edge (`-mt-1`), so the
+/// compact button is smaller and sits higher to end above the tabs. Above
+/// them it would take clicks meant for the rightmost tab.
+fn card_menu_class(compact: bool) -> &'static str {
+    if compact {
+        "absolute top-1.5 right-2 p-1 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
+    } else {
+        "absolute top-2 right-2 p-1.5 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
     }
 }
 
@@ -2897,6 +3369,10 @@ fn KanbanTaskCard(
         .map(|live| Signal::derive(move || live.0.with(|m| m.get(&task_uuid).cloned())));
     let live_run = use_context::<LiveRunsContext>()
         .map(|live| Signal::derive(move || live.0.with(|r| r.status(&task_uuid))));
+    let compact = {
+        let prefs = use_context::<BoardPrefs>();
+        Signal::derive(move || prefs.is_some_and(|p| p.density.get() == CardDensity::Compact))
+    };
 
     // Check if this task is selected
     let is_selected = move || selected_tasks.get().contains(&task_uuid);
@@ -3174,7 +3650,7 @@ fn KanbanTaskCard(
                 // 3-dot menu button (appears on hover)
                 <button
                     data-testid="task-card-menu"
-                    class="absolute top-2 right-2 p-1.5 rounded-md opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100 hover:bg-white/10 z-10 transition-all"
+                    class=move || card_menu_class(compact.get())
                     on:click=on_menu_button_click
                     title="Task options"
                     aria-label="Task options"
@@ -3183,7 +3659,8 @@ fn KanbanTaskCard(
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z" />
                     </svg>
                 </button>
-                <TaskCard task=task.clone() activity=live_activity run=live_run />
+                <TaskCard task=task.clone() activity=live_activity run=live_run compact=compact />
+
                 </div>
                 // Action tabs below the card. They share the draggable element, so
                 // hover and drag styling move with the card; the drag ghost excludes them.
@@ -3484,9 +3961,12 @@ mod tests {
     use super::approved_after_decision_change;
     use super::comment_copy_text;
     use crate::models::task::{PrCommentKind, PrReviewComment};
-    use super::{delivered_reply_fix, reply_offered};
+    use super::{delivered_reply_fix, reply_offered, test_evidence_text};
+    use super::{is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
     use super::next_card_id;
-    use crate::models::task::{PrReviewItem, PrReviewPlan};
+    use crate::models::task::{
+        FixEffect, FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
+    };
     use super::{awaiting_delivery, offers_pr_sync};
     use super::PrReviewDialog;
     use crate::models::{HumanReviewDecision, HumanReviewEntry, Task, TaskStatus};
@@ -3494,6 +3974,24 @@ mod tests {
     use leptos::prelude::{GetUntracked, RwSignal, Set};
     use leptos::reactive::owner::Owner;
     use uuid::Uuid;
+
+    /// The List orders rows by board column, so a status sorts before every status
+    /// to its right and the board's eight statuses all have distinct places.
+    #[test]
+    fn the_list_orders_statuses_as_the_board_lays_out_its_columns() {
+        use super::column_order;
+        assert!(column_order(&TaskStatus::Backlog) < column_order(&TaskStatus::Queue));
+        assert!(column_order(&TaskStatus::HumanReview) < column_order(&TaskStatus::PrCreated));
+        assert!(column_order(&TaskStatus::PrCreated) < column_order(&TaskStatus::Done));
+        let places: std::collections::HashSet<usize> = [
+            TaskStatus::Backlog, TaskStatus::Error, TaskStatus::Queue, TaskStatus::InProgress,
+            TaskStatus::AiReview, TaskStatus::HumanReview, TaskStatus::PrCreated, TaskStatus::Done,
+        ]
+        .iter()
+        .map(column_order)
+        .collect();
+        assert_eq!(places.len(), 8);
+    }
 
     #[test]
     fn comment_copy_text_keeps_identity_and_original_body() {
@@ -3527,6 +4025,18 @@ mod tests {
         assert_eq!(super::menu_anchor(1, (640, 301), button), (640, 301));
     }
 
+    /// The compact card menu ends inside the card, clear of the action tabs.
+    /// Rendered in Chromium on a 38px compact card: `top-2 p-1.5` gave a 30px
+    /// button ending at the card's bottom edge, inside the tabs; `top-1.5 p-1`
+    /// gives a 26px button ending above them. The detailed menu is unchanged.
+    #[test]
+    fn the_compact_card_menu_ends_above_the_action_tabs() {
+        let compact: Vec<&str> = super::card_menu_class(true).split_whitespace().collect();
+        assert!(compact.contains(&"top-1.5") && compact.contains(&"p-1"));
+        assert!(!compact.contains(&"top-2") && !compact.contains(&"p-1.5"));
+        assert!(super::card_menu_class(false).starts_with("absolute top-2 right-2 p-1.5 "));
+    }
+
     /// The dialog's state, created the way the board creates it.
     fn dialog(owner: &Owner) -> PrReviewDialog {
         owner.with(|| PrReviewDialog {
@@ -3538,9 +4048,34 @@ mod tests {
             error: RwSignal::new(None),
             last_apply: RwSignal::new(None),
             auto_push: RwSignal::new(PR_REVIEW_AUTO_PUSH_DEFAULT),
+            auto_push_ready: RwSignal::new(false),
             selected_replies: RwSignal::new(Vec::new()),
             generation: RwSignal::new(0),
+            stage_refresh: RwSignal::new(0),
         })
+    }
+
+    /// A failed attestation shows its error and reads the reply stages again
+    /// when it is still the opening shown. This covers a save that published but
+    /// was not confirmed durable, which the backend reports as an error. A
+    /// failure of an earlier opening changes nothing.
+    #[test]
+    fn a_failed_attestation_refreshes_stages_only_for_the_opening_shown() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        dialog.open(task_with_plan_for_pr(1, 101), crate::models::PrReviewDefaults::default());
+        let opening_a = dialog.opening().expect("A is shown");
+        let attest_error = owner.with(|| RwSignal::new(None::<String>));
+
+        dialog.attestation_failed(opening_a, attest_error, "not confirmed durable".to_string());
+        assert_eq!(attest_error.get_untracked().as_deref(), Some("not confirmed durable"));
+        assert_eq!(dialog.stage_refresh.get_untracked(), 1);
+
+        dialog.open(task_with_plan_for_pr(2, 202), crate::models::PrReviewDefaults::default());
+        attest_error.set(None);
+        dialog.attestation_failed(opening_a, attest_error, "late failure".to_string());
+        assert_eq!(attest_error.get_untracked(), None, "A's failure must not reach B");
+        assert_eq!(dialog.stage_refresh.get_untracked(), 1, "B's stages are not refreshed by A");
     }
 
     /// A Task whose cached plan is for the pull request numbered `pr_number`.
@@ -3560,11 +4095,11 @@ mod tests {
         let dialog = dialog(&owner);
         let task_a = task_with_plan_for_pr(1, 101);
         let task_b = task_with_plan_for_pr(2, 202);
-        assert!(!dialog.open(task_a.clone()), "A has a cached plan");
+        assert!(!dialog.open(task_a.clone(), Default::default()), "A has a cached plan");
         let opening_a = dialog.opening().expect("A is shown");
         dialog.show.set(false);
 
-        assert!(!dialog.open(task_b.clone()), "B has a cached plan");
+        assert!(!dialog.open(task_b.clone(), Default::default()), "B has a cached plan");
         let opening_b = dialog.opening().expect("B is shown");
         dialog
             .selected_replies
@@ -3600,7 +4135,7 @@ mod tests {
         let owner = Owner::new();
         let dialog = dialog(&owner);
         let task_a = task_with_plan_for_pr(1, 101);
-        assert!(!dialog.open(task_a.clone()));
+        assert!(!dialog.open(task_a.clone(), Default::default()));
         let opening_a = dialog.opening().expect("A is shown");
 
         let refreshed = task_with_plan_for_pr(1, 303).pr_review_plan.expect("a plan");
@@ -3619,10 +4154,10 @@ mod tests {
         let owner = Owner::new();
         let dialog = dialog(&owner);
         let task_a = task_with_plan_for_pr(1, 101);
-        assert!(!dialog.open(task_a.clone()));
+        assert!(!dialog.open(task_a.clone(), Default::default()));
         let first = dialog.opening().expect("shown");
         dialog.show.set(false);
-        assert!(!dialog.open(task_a.clone()));
+        assert!(!dialog.open(task_a.clone(), Default::default()));
         assert!(!dialog.shows(first));
         let stale = task_with_plan_for_pr(1, 999).pr_review_plan.expect("a plan");
         assert!(!dialog.adopt_plan(first, stale));
@@ -3635,7 +4170,7 @@ mod tests {
         let owner = Owner::new();
         let dialog = dialog(&owner);
         let task_a = task_with_plan_for_pr(1, 101);
-        assert!(!dialog.open(task_a.clone()));
+        assert!(!dialog.open(task_a.clone(), Default::default()));
         let opening_a = dialog.opening().expect("shown");
         dialog.show.set(false);
         let refreshed = task_with_plan_for_pr(1, 404).pr_review_plan.expect("a plan");
@@ -3656,7 +4191,7 @@ mod tests {
     fn a_disposed_dialog_shows_nothing_and_does_not_panic() {
         let owner = Owner::new();
         let dialog = dialog(&owner);
-        assert!(!dialog.open(task_with_cached_plan(1)));
+        assert!(!dialog.open(task_with_cached_plan(1), Default::default()));
         let opening = dialog.opening().expect("shown before disposal");
         drop(owner);
         assert_eq!(dialog.opening(), None);
@@ -3692,7 +4227,7 @@ mod tests {
         let task_b = column_task(2, "b");
 
         assert!(
-            dialog.open(task_a.clone()),
+            dialog.open(task_a.clone(), Default::default()),
             "no cached plan, so task A is analyzed"
         );
         assert!(
@@ -3702,7 +4237,7 @@ mod tests {
         dialog.auto_push.set(true);
         dialog.show.set(false);
 
-        assert!(dialog.open(task_b), "task B is analyzed");
+        assert!(dialog.open(task_b, Default::default()), "task B is analyzed");
         assert!(
             !dialog.auto_push.get_untracked(),
             "task B opens with Auto-push off"
@@ -3710,11 +4245,104 @@ mod tests {
 
         dialog.auto_push.set(true);
         dialog.show.set(false);
-        assert!(dialog.open(task_a), "reopening task A is analyzed");
+        assert!(dialog.open(task_a, Default::default()), "reopening task A is analyzed");
         assert!(
             !dialog.auto_push.get_untracked(),
             "reopening task A opens with Auto-push off"
         );
+    }
+
+    /// The dialog's Auto-push toggle starts from the Project's saved default,
+    /// and a later opening with the default off clears it again.
+    #[test]
+    fn the_dialog_initial_auto_push_reads_the_project_default() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let on = crate::models::PrReviewDefaults { auto_push: true };
+
+        assert!(dialog.open(column_task(1, "a"), on));
+        assert!(dialog.auto_push.get_untracked(), "the Project turned Auto-push on");
+        assert!(
+            !dialog.auto_push_ready.get_untracked(),
+            "a cached default cannot authorize Apply before the fresh read"
+        );
+        let opening = dialog.opening().expect("the dialog shows task a");
+        assert!(dialog.adopt_saved_auto_push(opening, on, Some(Default::default())));
+        assert!(
+            !dialog.auto_push.get_untracked(),
+            "the fresh Project default replaces the stale cached value"
+        );
+        assert!(dialog.auto_push_ready.get_untracked());
+        assert!(dialog.can_apply());
+        dialog.show.set(false);
+
+        assert!(dialog.open(column_task(2, "b"), Default::default()));
+        assert!(!dialog.auto_push.get_untracked(), "a Project with the default off opens it off");
+        assert!(
+            !dialog.auto_push_ready.get_untracked(),
+            "each opening waits for its own Project read"
+        );
+    }
+
+    #[test]
+    fn apply_waits_until_the_fresh_project_default_read_settles() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let cached_on = crate::models::PrReviewDefaults { auto_push: true };
+
+        assert!(dialog.open(column_task(1, "a"), cached_on));
+        let opening = dialog.opening().expect("the dialog shows task a");
+        assert!(!dialog.can_apply(), "cached on cannot authorize Apply");
+
+        assert!(dialog.adopt_saved_auto_push(opening, cached_on, Some(Default::default())));
+        assert!(!dialog.auto_push.get_untracked());
+        assert!(dialog.can_apply(), "the fresh off value has settled");
+    }
+
+    #[test]
+    fn a_project_default_read_from_an_earlier_dialog_opening_is_ignored() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let on = crate::models::PrReviewDefaults { auto_push: true };
+        let off = crate::models::PrReviewDefaults::default();
+
+        assert!(dialog.open(column_task(1, "a"), on));
+        let opening_a = dialog.opening().expect("the dialog shows task a");
+        assert!(dialog.open(column_task(2, "b"), off));
+        let opening_b = dialog.opening().expect("the dialog shows task b");
+
+        assert!(!dialog.adopt_saved_auto_push(opening_a, on, Some(on)));
+        assert!(!dialog.auto_push.get_untracked());
+        assert!(!dialog.can_apply());
+        assert!(dialog.adopt_saved_auto_push(opening_b, off, Some(off)));
+        assert!(dialog.can_apply());
+    }
+
+    /// A failed Project read must not leave Auto-push on just because the
+    /// cached default was on; a successful read still applies the saved value,
+    /// and a toggle the person already changed is left alone.
+    #[test]
+    fn a_failed_project_read_turns_a_cached_auto_push_default_off() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let on = crate::models::PrReviewDefaults { auto_push: true };
+
+        assert!(dialog.open(column_task(1, "a"), on));
+        let opening = dialog.opening().expect("the dialog shows task a");
+        assert!(dialog.adopt_saved_auto_push(opening, on, None));
+        assert!(!dialog.auto_push.get_untracked(), "a failed read falls back to off");
+
+        assert!(dialog.open(column_task(2, "b"), on));
+        let opening = dialog.opening().expect("the dialog shows task b");
+        assert!(dialog.adopt_saved_auto_push(opening, on, Some(on)));
+        assert!(dialog.auto_push.get_untracked(), "a saved default of on still applies");
+
+        assert!(dialog.open(column_task(3, "c"), Default::default()));
+        let opening = dialog.opening().expect("the dialog shows task c");
+        dialog.auto_push.set(true);
+        assert!(dialog.adopt_saved_auto_push(opening, Default::default(), None));
+        assert!(dialog.auto_push.get_untracked(), "the person's own choice is kept");
+        assert!(dialog.auto_push_ready.get_untracked());
     }
 
     /// A reply selected for Task A must not stay selected, and keep Post enabled,
@@ -3726,13 +4354,13 @@ mod tests {
         let task_a = column_task(1, "a");
         let task_b = column_task(2, "b");
 
-        assert!(dialog.open(task_a), "task A is analyzed");
+        assert!(dialog.open(task_a, Default::default()), "task A is analyzed");
         dialog
             .selected_replies
             .set(vec![(7, "Fixed it.".to_string(), false)]);
         dialog.show.set(false);
 
-        assert!(dialog.open(task_b), "task B is analyzed");
+        assert!(dialog.open(task_b, Default::default()), "task B is analyzed");
         assert!(
             dialog.selected_replies.get_untracked().is_empty(),
             "task A's selection must not carry over to task B"
@@ -3746,18 +4374,189 @@ mod tests {
         let cached = task_with_cached_plan(3);
 
         assert!(
-            !dialog.open(cached.clone()),
+            !dialog.open(cached.clone(), Default::default()),
             "a usable cached plan is shown without analysis"
         );
         assert!(dialog.show.get_untracked());
         dialog.auto_push.set(true);
         dialog.show.set(false);
 
-        assert!(!dialog.open(cached));
+        assert!(!dialog.open(cached, Default::default()));
         assert!(
             !dialog.auto_push.get_untracked(),
             "the cached-plan opening starts with Auto-push off"
         );
+    }
+
+    /// The evidence line names who established the result and says whether it
+    /// still applies: an attestation is a claim, never presented as a run.
+    #[test]
+    fn test_evidence_names_its_provenance_and_whether_it_still_applies() {
+        let recorded_at = chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let attested = FixTestEvidence {
+            comment_id: 7,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test -p slashit-ui".into(),
+            exit_code: None,
+            tested_tree: "tree-a".into(),
+            recorded_at,
+            attested_by: Some("reviewer".into()),
+        };
+        let executed = FixTestEvidence {
+            source: TestEvidenceSource::Executed,
+            attested_by: None,
+            exit_code: Some(0),
+            ..attested.clone()
+        };
+
+        let current = test_evidence_text(TestEvidenceStatus::Current(&attested));
+        assert!(current.contains("Human attestation by reviewer (a claim, not a run)"), "{current}");
+        assert!(current.contains("`cargo test -p slashit-ui`"), "{current}");
+        assert!(current.contains("2026-11-28 10:00 UTC"), "{current}");
+        assert!(current.ends_with("current for this fix"), "{current}");
+
+        let run = test_evidence_text(TestEvidenceStatus::Current(&executed));
+        assert!(run.starts_with("Executed by SlashIt: `cargo test -p slashit-ui` exit 0"), "{run}");
+        assert!(!run.contains("claim"), "{run}");
+
+        let stale = test_evidence_text(TestEvidenceStatus::Invalidated(&attested));
+        assert!(stale.contains("no longer applies to this fix"), "{stale}");
+        assert!(!stale.contains("current for this fix"), "{stale}");
+
+        assert_eq!(
+            test_evidence_text(TestEvidenceStatus::Absent),
+            "No test evidence is recorded for this fix."
+        );
+    }
+
+    /// Stored evidence stays visible when its fix is undone or its item has no
+    /// comment identity; only a made fix with a comment identity takes new
+    /// attestation.
+    #[test]
+    fn stored_test_evidence_stays_visible_when_it_no_longer_applies() {
+        let mut undone = review_item(7, "fix", true);
+        undone.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
+        assert!(shows_test_evidence(&undone));
+        assert!(undone.test_attestation_target().is_none());
+        assert!(matches!(undone.test_evidence_status(), TestEvidenceStatus::Invalidated(_)));
+
+        let mut no_comment: PrReviewItem = serde_json::from_value(serde_json::json!({
+            "summary": "s", "decision": "fix", "reasoning": "r",
+            "proposed_change": "p", "approved": true, "fix_done": true,
+        }))
+        .unwrap();
+        no_comment.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
+        assert!(shows_test_evidence(&no_comment));
+        assert!(no_comment.test_attestation_target().is_none());
+
+        let mut fresh = review_item(7, "fix", true);
+        fresh.fix_done = true;
+        fresh.fix_effect = Some(effect("tree-a"));
+        assert!(shows_test_evidence(&fresh), "a made fix offers an attestation");
+        assert_eq!(fresh.test_attestation_target(), Some(7));
+
+        let untouched = review_item(7, "fix", true);
+        assert!(!shows_test_evidence(&untouched));
+    }
+
+    /// An attestation is offered only for a Fix that is made and has a recorded
+    /// effect. A Skip or Question, or a made fix with no effect, offers none,
+    /// though any evidence already stored stays visible.
+    #[test]
+    fn attestation_needs_a_fix_decision_a_made_fix_and_a_recorded_effect() {
+        let mut skipped = review_item(7, "skip", false);
+        skipped.fix_done = true;
+        skipped.fix_effect = Some(effect("tree-a"));
+        assert_eq!(skipped.test_attestation_target(), None);
+
+        let mut question = review_item(7, "question", false);
+        question.fix_done = true;
+        question.fix_effect = Some(effect("tree-a"));
+        assert_eq!(question.test_attestation_target(), None);
+
+        let mut no_effect = review_item(7, "fix", true);
+        no_effect.fix_done = true;
+        assert_eq!(no_effect.test_attestation_target(), None);
+        no_effect.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
+        assert!(shows_test_evidence(&no_effect), "stored evidence stays visible");
+    }
+
+    /// Items that share a comment, or have none, get no stateful key, so no
+    /// row can act on or attest for another finding. A comment that is unique
+    /// keeps its stateful key.
+    #[test]
+    fn duplicate_or_missing_identities_have_no_stateful_key() {
+        let mut first = review_item(7, "fix", true);
+        first.fix_done = true;
+        first.fix_effect = Some(effect("tree-a"));
+        let duplicate = review_item(7, "fix", true);
+        let keys = review_item_keys(&[first.clone(), duplicate]);
+        assert_eq!(keys, vec!["ambiguous-0", "ambiguous-1"]);
+        assert!(keys.iter().all(|k| !is_stateful_key(k)), "{keys:?}");
+        assert!(review_item_position(&[first.clone(), review_item(7, "fix", true)], "comment-7").is_none());
+
+        // Alone, the same comment is stateful again.
+        let alone = review_item_keys(&[first]);
+        assert_eq!(alone, vec!["comment-7"]);
+        assert!(is_stateful_key(&alone[0]));
+
+        let positional: PrReviewItem = serde_json::from_value(serde_json::json!({
+            "summary": "s", "decision": "fix", "reasoning": "r",
+            "proposed_change": "p", "approved": true,
+        }))
+        .unwrap();
+        let keys = review_item_keys(&[positional]);
+        assert_eq!(keys, vec!["unidentified-0"]);
+        assert!(!is_stateful_key(&keys[0]));
+    }
+
+    /// A row is keyed by its comment, so filtering or reordering the list
+    /// never hands its record, or an attestation, to another comment.
+    #[test]
+    fn review_rows_follow_their_comment_through_filter_and_reorder() {
+        let mut first = review_item(7, "fix", true);
+        first.fix_done = true;
+        let second = review_item(8, "skip", false);
+        let positional: PrReviewItem = serde_json::from_value(serde_json::json!({
+            "summary": "s", "decision": "question", "reasoning": "r",
+            "proposed_change": "p", "approved": false,
+        }))
+        .unwrap();
+        let items = vec![first, second, positional];
+        let keys = review_item_keys(&items);
+        assert_eq!(keys, vec!["comment-7", "comment-8", "unidentified-2"]);
+
+        // Filtered (comment 7 hidden) and reordered: a comment's key still names
+        // its own item at its new position, and a hidden comment has no record.
+        let reordered = vec![items[1].clone()];
+        assert_eq!(review_item_at(&reordered, "comment-8").and_then(|i| i.comment_id), Some(8));
+        assert_eq!(review_item_position(&reordered, "comment-8"), Some(0));
+        assert!(review_item_at(&reordered, "comment-7").is_none(), "a hidden item has no row record");
+        let swapped = vec![items[1].clone(), items[0].clone()];
+        assert_eq!(review_item_position(&swapped, "comment-7"), Some(1));
+        assert_eq!(review_item_at(&swapped, "comment-7").map(|i| i.fix_done), Some(true));
+    }
+
+    /// A recorded fix effect whose change ends at `tree`.
+    fn effect(tree: &str) -> FixEffect {
+        FixEffect { before_tree: "tree-0".into(), after_tree: tree.into() }
+    }
+
+    /// Attested evidence for a comment, used to exercise the evidence gate.
+    fn attested_evidence(comment_id: u64, tree: &str) -> FixTestEvidence {
+        FixTestEvidence {
+            comment_id,
+            source: TestEvidenceSource::HumanAttested,
+            command: "cargo test -p slashit-frontend".into(),
+            exit_code: None,
+            tested_tree: tree.into(),
+            recorded_at: chrono::DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+            attested_by: Some("reviewer".into()),
+        }
     }
 
     /// A plan item as the backend returns it; lifecycle fields start unset.
@@ -3793,7 +4592,7 @@ mod tests {
     fn a_refused_operation_keeps_the_drafts() {
         let owner = Owner::new();
         let dialog = dialog(&owner);
-        assert!(!dialog.open(task_with_cached_plan(1)));
+        assert!(!dialog.open(task_with_cached_plan(1), Default::default()));
         let opening = dialog.opening().expect("shown");
         let mut drafted = dialog.plan.get_untracked().expect("plan");
         let item = &mut drafted.items[0];

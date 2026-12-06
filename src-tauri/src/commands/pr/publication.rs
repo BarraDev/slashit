@@ -930,6 +930,7 @@ mod orchestration {
                 scope: ProjectScope::default(),
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: AgentType::ClaudeCode,
                 agent_config: AgentConfig {
                     agent_type: AgentType::ClaudeCode,
@@ -942,6 +943,7 @@ mod orchestration {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
 
@@ -1045,6 +1047,7 @@ mod orchestration {
                 last_error: None,
                 pr_reply_text: None,
                 reply_comment_id: None,
+                fix_test_evidence: None,
             };
             let plan = PrReviewPlan {
                 analyzed_head_oid: None,

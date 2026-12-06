@@ -264,6 +264,26 @@ pub async fn save_pr_review_instructions(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+/// Records the Human's attestation that the tests passed for one review item's
+/// fix. A fix-related reply is posted only while this record applies.
+pub async fn attest_pr_review_fix_tests(
+    task_id: String,
+    comment_id: u64,
+    command: String,
+    tested_tree: String,
+    expected_pr_url: String,
+) -> Result<crate::models::task::PrReviewPlan, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+        "taskId": task_id,
+        "commentId": comment_id,
+        "command": command,
+        "testedTree": tested_tree,
+        "expectedPrUrl": expected_pr_url,
+    })).unwrap();
+    let response = invoke("attest_pr_review_fix_tests", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
 /// Result of `sync_pr_review_replies` — mirrors `commands::pr::SyncPrRepliesResult`.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct SyncPrRepliesResult {
@@ -280,6 +300,75 @@ pub struct SyncPrRepliesResult {
     pub awaiting_approval: u32,
     #[serde(default)]
     pub held_uncertain: u32,
+    #[serde(default)]
+    pub reply_stages: Vec<FixReplyStage>,
+}
+
+/// The lifecycle stage of a fix. Mirrors `domain::pr_reply_stage::ReplyStage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyStage {
+    Suggested,
+    AppliedLocally,
+    Tested,
+    Committed,
+    Published,
+    VerifiedRemotely,
+}
+
+/// Why the recorded test evidence does or does not apply to a fix. Mirrors
+/// `domain::pr_reply_stage::EvidenceStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceStatus {
+    Missing,
+    Recorded,
+    Failed,
+    Malformed,
+    Stale,
+    Mismatched,
+}
+
+/// One approved fix's stage and evidence status. Mirrors `FixReplyStage`.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct FixReplyStage {
+    pub comment_id: Option<u64>,
+    pub stage: ReplyStage,
+    pub evidence: EvidenceStatus,
+}
+
+/// A short, person-readable summary of the fix stages, or `None` when there are
+/// no approved fixes. Each evidence problem is named, not folded into "untested".
+pub fn reply_stage_summary(stages: &[FixReplyStage]) -> Option<String> {
+    if stages.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = stages
+        .iter()
+        .map(|s| {
+            let stage = match s.stage {
+                ReplyStage::Suggested => "suggested",
+                ReplyStage::AppliedLocally => "applied locally",
+                ReplyStage::Tested => "tested",
+                ReplyStage::Committed => "committed",
+                ReplyStage::Published => "published (not re-read)",
+                ReplyStage::VerifiedRemotely => "verified on GitHub",
+            };
+            let evidence = match s.evidence {
+                EvidenceStatus::Missing => "no test evidence",
+                EvidenceStatus::Recorded => "tested",
+                EvidenceStatus::Failed => "test run failed",
+                EvidenceStatus::Malformed => "test evidence incomplete",
+                EvidenceStatus::Stale => "test evidence stale",
+                EvidenceStatus::Mismatched => "test evidence for another comment",
+            };
+            match s.comment_id {
+                Some(id) => format!("comment {id}: {stage}, {evidence}"),
+                None => format!("{stage}, {evidence}"),
+            }
+        })
+        .collect();
+    Some(format!("Fix status: {}", parts.join("; ")))
 }
 
 /// A reply the person approved, with the exact text they were shown.
@@ -301,6 +390,14 @@ pub async fn sync_pr_review_replies(
     }))
     .unwrap();
     let response = invoke("sync_pr_review_replies", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// The lifecycle stage of each approved Fix, read now. Read-only: it changes no
+/// record, and only `sync_pr_review_replies` posts.
+pub async fn get_pr_reply_stages(task_id: String) -> Result<Vec<FixReplyStage>, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+    let response = invoke("get_pr_reply_stages", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 

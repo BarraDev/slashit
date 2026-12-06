@@ -2139,6 +2139,7 @@ mod tests {
             scope: ProjectScope::Standalone,
             state_location: StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -2151,6 +2152,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
 
         World {
@@ -4240,6 +4242,7 @@ mod tests {
                 scope: ProjectScope::Standalone,
                 state_location: StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,
@@ -4252,6 +4255,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
         let ok = create(

@@ -1264,6 +1264,7 @@ mod tests {
                 scope: domain::ProjectScope::Standalone,
                 state_location: config::paths::StateLocation::External,
                 base: None,
+                base_sync: Default::default(),
                 agent_type: domain::AgentType::ClaudeCode,
                 agent_config: domain::AgentConfig {
                     agent_type: domain::AgentType::ClaudeCode,
@@ -1276,6 +1277,7 @@ mod tests {
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
+                pr_review_defaults: Default::default(),
             },
         );
         config
@@ -1383,6 +1385,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -1395,6 +1398,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
         let project_id = project.id;
 
@@ -1522,6 +1526,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -1534,6 +1539,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
         let project_id = project.id;
 
@@ -1944,6 +1950,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -1956,6 +1963,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
 
         let mut task = crate::test_helpers::create_test_task("A task");
@@ -2079,6 +2087,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2091,6 +2100,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
         let stale = tmp
             .path()
@@ -2189,6 +2199,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2201,6 +2212,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
         let stale = tmp
             .path()
@@ -2320,6 +2332,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2332,6 +2345,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
 
         // `InProgress` with an idle phase, which is exactly what the queue
@@ -2592,6 +2606,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2604,6 +2619,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
 
         let recorded_path = tmp
@@ -2718,6 +2734,7 @@ mod tests {
             scope: domain::ProjectScope::Standalone,
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2730,6 +2747,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
 
         let mut task = crate::test_helpers::create_test_task("checkout vanished");
@@ -3225,6 +3243,7 @@ mod tests {
             },
             state_location: config::paths::StateLocation::External,
             base: None,
+            base_sync: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -3237,6 +3256,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             removed_at: None,
+            pr_review_defaults: Default::default(),
         };
         let storage = Storage::with_paths((*paths).clone());
         let mut cfg = config::storage::AppConfig::default();
