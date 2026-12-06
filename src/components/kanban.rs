@@ -203,6 +203,7 @@ pub fn Kanban(
     let pr_review_applying = RwSignal::new(false);
     let pr_review_error = RwSignal::new(None::<String>);
     let pr_review_auto_push = RwSignal::new(crate::services::PR_REVIEW_AUTO_PUSH_DEFAULT);
+    let pr_review_auto_push_ready = RwSignal::new(false);
     // The Project's saved PR review defaults; refreshed at each dialog opening.
     let pr_review_defaults = RwSignal::new(crate::models::PrReviewDefaults::default());
     {
@@ -501,6 +502,7 @@ pub fn Kanban(
         error: pr_review_error,
         last_apply: pr_review_last_apply,
         auto_push: pr_review_auto_push,
+        auto_push_ready: pr_review_auto_push_ready,
         selected_replies: pr_review_selected_replies,
         generation: RwSignal::new(0_u64),
     };
@@ -1076,6 +1078,7 @@ struct PrReviewDialog {
     error: RwSignal<Option<String>>,
     last_apply: RwSignal<Option<PrReviewApplyResult>>,
     auto_push: RwSignal<bool>,
+    auto_push_ready: RwSignal<bool>,
     /// The replies selected for posting, each with the text the person saw and
     /// whether a duplicate was accepted. A selection belongs to one opening, so
     /// `open` clears it; the backend still checks each text before posting.
@@ -1140,18 +1143,21 @@ impl PrReviewDialog {
 
     /// Applies the Project's saved Auto-push default read for `opening`, which
     /// started from the cached `started_with`. A failed read (`saved` is
-    /// `None`) falls back to the safe default: off. Only before the person has
-    /// touched the toggle: it still shows the value this opening started with.
+    /// `None`) falls back to the safe default: off. A cached value cannot
+    /// authorize Apply until this read settles.
     fn adopt_saved_auto_push(
         self,
         opening: ReviewOpening,
         started_with: crate::models::PrReviewDefaults,
         saved: Option<crate::models::PrReviewDefaults>,
     ) -> bool {
-        if !self.shows(opening) || self.auto_push.try_get_untracked() != Some(started_with.auto_push) {
+        if !self.shows(opening) {
             return false;
         }
-        self.auto_push.set(saved.is_some_and(|d| d.auto_push));
+        if self.auto_push.try_get_untracked() == Some(started_with.auto_push) {
+            self.auto_push.set(saved.is_some_and(|d| d.auto_push));
+        }
+        self.auto_push_ready.set(true);
         true
     }
 
@@ -1178,6 +1184,7 @@ impl PrReviewDialog {
         // Task on a later opening. Nothing else resets it while the dialog is
         // open.
         self.auto_push.set(defaults.auto_push);
+        self.auto_push_ready.set(false);
         // Reply selections follow the same rule: a Task A selection must not
         // leave Task B's Post button enabled.
         self.selected_replies.set(Vec::new());
@@ -1329,6 +1336,9 @@ fn PrReviewModal(
     };
 
     let on_apply = move |_| {
+        if !dialog.auto_push_ready.try_get_untracked().unwrap_or(false) {
+            return;
+        }
         let Some(task_value) = task.get() else { return; };
         let Some(opening) = dialog.opening() else { return; };
         let Some(current_plan) = plan.get() else {
@@ -2052,7 +2062,13 @@ fn PrReviewModal(
                                 data-testid="pr-review-apply"
                                 title="Edits code for approved Fix items and commits it (pushes when Auto-push is on). Replies are not posted here; select them in the replies list."
                                 on:click=on_apply
-                                disabled=move || loading.get() || applying.get() || discussing.get() || approved_fix_count() == 0
+                                disabled=move || {
+                                    loading.get()
+                                        || applying.get()
+                                        || discussing.get()
+                                        || !dialog.auto_push_ready.get()
+                                        || approved_fix_count() == 0
+                                }
                             >
                                 {move || if applying.get() {
                                     let label = if dry_run.get() { "Previewing" } else { "Applying" };
@@ -3587,6 +3603,7 @@ mod tests {
             error: RwSignal::new(None),
             last_apply: RwSignal::new(None),
             auto_push: RwSignal::new(PR_REVIEW_AUTO_PUSH_DEFAULT),
+            auto_push_ready: RwSignal::new(false),
             selected_replies: RwSignal::new(Vec::new()),
             generation: RwSignal::new(0),
         })
@@ -3776,10 +3793,25 @@ mod tests {
 
         assert!(dialog.open(column_task(1, "a"), on));
         assert!(dialog.auto_push.get_untracked(), "the Project turned Auto-push on");
+        assert!(
+            !dialog.auto_push_ready.get_untracked(),
+            "a cached default cannot authorize Apply before the fresh read"
+        );
+        let opening = dialog.opening().expect("the dialog shows task a");
+        assert!(dialog.adopt_saved_auto_push(opening, on, Some(Default::default())));
+        assert!(
+            !dialog.auto_push.get_untracked(),
+            "the fresh Project default replaces the stale cached value"
+        );
+        assert!(dialog.auto_push_ready.get_untracked());
         dialog.show.set(false);
 
         assert!(dialog.open(column_task(2, "b"), Default::default()));
         assert!(!dialog.auto_push.get_untracked(), "a Project with the default off opens it off");
+        assert!(
+            !dialog.auto_push_ready.get_untracked(),
+            "each opening waits for its own Project read"
+        );
     }
 
     /// A failed Project read must not leave Auto-push on just because the
@@ -3804,8 +3836,9 @@ mod tests {
         assert!(dialog.open(column_task(3, "c"), Default::default()));
         let opening = dialog.opening().expect("the dialog shows task c");
         dialog.auto_push.set(true);
-        assert!(!dialog.adopt_saved_auto_push(opening, Default::default(), None));
+        assert!(dialog.adopt_saved_auto_push(opening, Default::default(), None));
         assert!(dialog.auto_push.get_untracked(), "the person's own choice is kept");
+        assert!(dialog.auto_push_ready.get_untracked());
     }
 
     /// A reply selected for Task A must not stay selected, and keep Post enabled,
