@@ -4997,8 +4997,9 @@ impl TaskExecutor {
     /// approved work integrated into a local branch, and the base a new task
     /// of `task_id`'s project would start from holds that work.
     ///
-    /// `Ok(true)` also when an existing checkout of the Task's branch will be
-    /// adopted: no base is resolved for it, and the adoption itself requires
+    /// `Ok(true)` also when, under the latest remote base, an existing
+    /// checkout of the Task's branch will be adopted: no base is resolved for
+    /// it, and the adoption itself requires
     /// the branch to hold the approved work (see [`Self::held_evidence`]).
     ///
     /// `Ok(false)` means the base resolved and does not hold the work (or the
@@ -5032,15 +5033,16 @@ impl TaskExecutor {
                 _ => return Ok(false),
             }
         };
-        // An existing checkout is adopted as it is, so the base it would start
-        // from is not resolved: an unfetched or stale tracking ref must not
-        // refuse a checkout that already holds the work.
-        let branch = WorktreeManager::branch_for_task(task_id);
-        if self
-            .worktree_manager
-            .adoptable_task_checkout(repo_path, &branch)
-            .await?
-            .is_some()
+        let (project_base, sync) = self.project_base_of(task_id).await;
+        // Under the latest remote base, an existing checkout is adopted as it
+        // is, so the base it would start from is not resolved: an unfetched or
+        // stale tracking ref must not refuse a checkout that already holds the work.
+        if sync == crate::domain::BaseSync::FetchRemote
+            && self
+                .worktree_manager
+                .adoptable_task_checkout(repo_path, &WorktreeManager::branch_for_task(task_id))
+                .await?
+                .is_some()
         {
             return Ok(true);
         }
@@ -5048,7 +5050,6 @@ impl TaskExecutor {
         // decides between starting from the base and stacking, and a stacked
         // start fetches nothing. A start from the base fetches when it
         // creates its branch.
-        let (project_base, sync) = self.project_base_of(task_id).await;
         let base =
             crate::worktree::resolve_base_as_fetched(repo_path, project_base.as_ref(), sync).await?;
         crate::worktree::restack::is_ancestor(
