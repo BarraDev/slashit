@@ -10082,6 +10082,19 @@ pub async fn refresh_task_pr_state(
                     == PrObservationEffect::MovesToPrCreated
             {
                 task.status = TaskStatus::PrCreated;
+                task.human_review.pr_error = None;
+            } else if refreshed == "OPEN"
+                && !keeps_merged
+                && crate::domain::publication::is_post_pr_correction(task, true)
+                && task.status == TaskStatus::HumanReview
+            {
+                // G2's "not yet observed": the error names what is missing; the
+                // status, approval and owner stay as they are.
+                if let crate::domain::publication::OpenDelivery::NotYetObserved(reason) =
+                    crate::domain::publication::open_delivery(task, &target, &refreshed, head.as_deref())
+                {
+                    task.human_review.pr_error = Some(reason);
+                }
             }
         }
     };
@@ -24853,6 +24866,11 @@ mod tests {
                 .await;
                 assert!(run.result.is_ok(), "{:?}", run.result);
                 assert_correction_held(&run, "OPEN", "a different head");
+                let error = run.after.human_review.pr_error.as_deref().unwrap_or_default();
+                assert!(
+                    error.contains(OTHER_HEAD) && error.contains(APPROVED_HEAD),
+                    "the error names the observed and the approved commit: {error:?}"
+                );
             }
 
             #[cfg(unix)]
@@ -24876,6 +24894,11 @@ mod tests {
                 let run = refresh_correction(TaskStatus::HumanReview, None, &open_at(APPROVED_HEAD)).await;
                 assert!(run.result.is_ok(), "{:?}", run.result);
                 assert_correction_held(&run, "OPEN", "a missing publication record");
+                let error = run.after.human_review.pr_error.as_deref().unwrap_or_default();
+                assert!(
+                    error.contains("no publication record") && error.contains(APPROVED_HEAD),
+                    "the error names what is missing: {error:?}"
+                );
             }
 
             #[cfg(unix)]

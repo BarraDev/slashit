@@ -1052,6 +1052,23 @@ fn delivery_verified(
     })
 }
 
+/// What G2 still misses for an open pull request `key` that does not deliver
+/// `task`'s approved correction, or `None` when it delivers it or is not open.
+fn delivery_shortfall(
+    task: &Task,
+    key: &crate::pr_status::PrKey,
+    state: &str,
+    head_oid: Option<&str>,
+) -> Option<String> {
+    if !state.eq_ignore_ascii_case("OPEN") {
+        return None;
+    }
+    match crate::domain::publication::open_delivery(task, &linked_pull_request_url(task, key)?, state, head_oid) {
+        crate::domain::publication::OpenDelivery::NotYetObserved(reason) => Some(reason),
+        crate::domain::publication::OpenDelivery::Delivered => None,
+    }
+}
+
 /// Whether `task` is in a post-PR correction for the pull request `key`.
 fn is_post_pr_correction(task: &Task, key: &crate::pr_status::PrKey) -> bool {
     crate::domain::publication::is_post_pr_correction(task, links_pull_request(task, key))
@@ -4516,7 +4533,17 @@ impl TaskExecutor {
             }
             if delivered_now {
                 t.status = TaskStatus::PrCreated;
+                t.human_review.pr_error = None;
                 changed = true;
+            } else if correction && t.status == TaskStatus::HumanReview {
+                // G2's "not yet observed": the error names what is missing; the
+                // status, approval and owner stay as they are.
+                if let Some(reason) = delivery_shortfall(t, &key_owned, &state_owned, head_owned.as_deref()) {
+                    if t.human_review.pr_error.as_deref() != Some(reason.as_str()) {
+                        t.human_review.pr_error = Some(reason);
+                        changed = true;
+                    }
+                }
             }
             changed
         };
@@ -14741,6 +14768,30 @@ mod tests {
         executor.apply_polled_pr_state(id, &later).await.expect("observation applies");
         assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::PrCreated);
         assert!(owner.load(std::sync::atomic::Ordering::SeqCst), "the admitted move ends the owner");
+    }
+
+    #[tokio::test]
+    async fn a_polled_open_at_another_head_names_what_is_missing_and_a_delivery_clears_it() {
+        let (executor, _temps) = test_executor();
+        let key = crate::pr_status::PrKey::new("owner/repo", 7);
+        let id = published_correction(&executor, TaskStatus::HumanReview).await;
+        let owner = executor.register_fake_running_execution_for_test(id).await;
+        let before = executor.tasks.read().await[&id].clone();
+
+        let other = executor.pr_statuses.observe(&key, open_reading(Some(NEWER_AT)));
+        executor.apply_polled_pr_state(id, &other).await.expect("observation applies");
+        assert_correction_kept(&executor, id, &before, &owner, "OPEN at another head").await;
+        let error = executor.tasks.read().await[&id].human_review.pr_error.clone().unwrap_or_default();
+        assert!(
+            error.contains(NEWER_AT) && error.contains(APPROVED_AT),
+            "the error names the observed and the approved commit: {error:?}"
+        );
+
+        let delivered = executor.pr_statuses.observe(&key, open_reading(Some(APPROVED_AT)));
+        executor.apply_polled_pr_state(id, &delivered).await.expect("observation applies");
+        let after = executor.tasks.read().await[&id].clone();
+        assert_eq!(after.status, TaskStatus::PrCreated);
+        assert_eq!(after.human_review.pr_error, None, "a delivery clears the shortfall");
     }
 
     #[tokio::test]
