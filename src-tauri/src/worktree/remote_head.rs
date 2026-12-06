@@ -151,6 +151,147 @@ fn explain_failure(stderr: &str) -> String {
     format!("{what} Nothing was changed. (git: {stderr})")
 }
 
+/// Fetch origin's branch `branch` into `refs/remotes/origin/<branch>`, and
+/// only that ref, returning the object ID it then holds.
+///
+/// Run for a project whose new Task Checkouts start from the latest remote
+/// base (`domain::BaseSync::FetchRemote`), just before the base is resolved.
+/// The refspec is spelled out and `--refmap=` is empty, so the fetch
+/// mappings configured for origin (`remote.origin.fetch`, which may map
+/// origin's branches onto local ones) play no part: no other ref, no tag and
+/// no local branch is touched, nothing is pruned, and nothing is pushed. The
+/// caller has already checked that the destination is not a symbolic ref,
+/// which git would follow to wherever it points. Bounded like
+/// [`detect_default_branch`], and never waits on a credential prompt.
+/// `branch` must already have passed [`super::checked_task_branch`].
+///
+/// Two task starts of one project may fetch the same branch at once. Git
+/// then refuses whichever loses the race for the ref's lock, which is not a
+/// failure to reach origin, so that fetch is run again, a bounded number of
+/// times.
+pub(super) async fn fetch_origin_branch(repo: &Path, branch: &str) -> Result<String, String> {
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let refspec = format!("+refs/heads/{branch}:{tracking}");
+    let mut attempt = 1;
+    loop {
+        match fetch_once(repo, &refspec).await? {
+            Ok(()) => break,
+            Err(stderr) if attempt < FETCH_ATTEMPTS && lost_a_ref_lock(&stderr) => attempt += 1,
+            Err(stderr) => return Err(format!("git fetch origin {branch} failed: {stderr}")),
+        }
+    }
+    super::restack::exact_ref(repo, &tracking)
+        .await?
+        .ok_or_else(|| format!("{tracking} does not exist after fetching {branch} from origin"))
+}
+
+/// How many times [`fetch_origin_branch`] runs a fetch that lost a ref lock.
+const FETCH_ATTEMPTS: u32 = 3;
+
+/// The arguments of the one fetch [`fetch_origin_branch`] runs. Submodules are
+/// not fetched: an unreachable one would refuse the Task although the base was fetched.
+fn fetch_args(refspec: &str) -> [&str; 8] {
+    [
+        "fetch",
+        "--no-tags",
+        "--no-prune",
+        "--no-recurse-submodules",
+        "--refmap=",
+        "--quiet",
+        "origin",
+        refspec,
+    ]
+}
+
+/// One `git fetch` of `refspec`: `Ok(Err(stderr))` when git ran and failed.
+async fn fetch_once(repo: &Path, refspec: &str) -> Result<Result<(), String>, String> {
+    let repo = repo.to_owned();
+    let refspec = refspec.to_owned();
+    tokio::spawn(async move { fetch_once_owned(&repo, &refspec).await })
+        .await
+        .map_err(|e| format!("git fetch supervision task failed: {e}"))?
+}
+
+async fn fetch_once_owned(repo: &Path, refspec: &str) -> Result<Result<(), String>, String> {
+    let mut command = crate::host_process::tokio_command("git");
+    command
+        .args(fetch_args(refspec))
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let (mut child, owner) = crate::process_tree::TreeOwner::spawn(&mut command)
+        .map_err(|e| format!("Failed to run git fetch: {e}"))?;
+    let mut stderr_pipe = child.stderr.take().expect("git fetch stderr is piped");
+    let mut stderr_reader = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut stderr = Vec::with_capacity(4096);
+        let mut buffer = [0; 1024];
+        loop {
+            let read = stderr_pipe.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok::<_, std::io::Error>(stderr);
+            }
+            let keep = (32 * 1024usize).saturating_sub(stderr.len()).min(read);
+            stderr.extend_from_slice(&buffer[..keep]);
+        }
+    });
+    let timed_out = tokio::time::timeout(REMOTE_DEADLINE, owner.wait_for_leader_exit())
+        .await
+        .is_err();
+    let outcome = owner.stop(&mut child).await;
+    if outcome != crate::process_tree::StopOutcome::Confirmed {
+        stderr_reader.abort();
+        return Err(if timed_out {
+            format!(
+                "origin did not answer within {} seconds; fetch process tree termination is uncertain",
+                REMOTE_DEADLINE.as_secs()
+            )
+        } else {
+            "git fetch exited, but its process tree termination is uncertain".to_string()
+        });
+    }
+    if timed_out {
+        stderr_reader.abort();
+        return Err(format!(
+            "origin did not answer within {} seconds; fetch process tree termination was confirmed",
+            REMOTE_DEADLINE.as_secs()
+        ));
+    }
+    let status = match child.try_wait() {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            stderr_reader.abort();
+            return Err("git fetch leader was not reaped after tree termination".to_string());
+        }
+        Err(error) => {
+            stderr_reader.abort();
+            return Err(format!("Failed reading git fetch status: {error}"));
+        }
+    };
+    let stderr = match tokio::time::timeout(Duration::from_secs(1), &mut stderr_reader).await {
+        Ok(Ok(Ok(stderr))) => stderr,
+        _ => {
+            stderr_reader.abort();
+            Vec::new()
+        }
+    };
+    Ok(if status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&stderr).trim().to_string())
+    })
+}
+
+/// Whether a failed fetch failed only because another `git` held, or had
+/// just moved, the ref it was updating.
+fn lost_a_ref_lock(stderr: &str) -> bool {
+    stderr.contains("cannot lock ref")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
