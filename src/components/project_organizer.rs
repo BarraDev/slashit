@@ -280,6 +280,37 @@ fn selection_after_removal(
     }
 }
 
+/// What the PR review defaults show after a save replied `error`, from a fresh
+/// read of the saved value (`stored`). The save may have taken effect without
+/// being confirmed durable, so only the read decides what is shown; when the
+/// read fails too, the value is unknown (`None`) and the previous one is not
+/// presented as current.
+fn defaults_after_failed_save(
+    next: crate::models::PrReviewDefaults,
+    stored: Result<crate::models::PrReviewDefaults, String>,
+    error: &str,
+) -> (Option<crate::models::PrReviewDefaults>, String) {
+    match stored {
+        Ok(stored) if stored == next => (
+            Some(stored),
+            format!(
+                "The PR review default changed, but SlashIt could not confirm the save is \
+                 durable; it may be lost if the computer stops before the next successful \
+                 save. {error}"
+            ),
+        ),
+        Ok(stored) => (Some(stored), format!("Could not save the PR review defaults: {error}")),
+        Err(read) => (
+            None,
+            format!(
+                "The PR review default may have changed: SlashIt could not confirm the save, \
+                 and could not read the saved value back ({read}), so it is unknown. Close and \
+                 reopen the organizer to read it again. {error}"
+            ),
+        ),
+    }
+}
+
 /// What a removal attempt left behind, from its reply and a fresh Project list.
 #[derive(Debug, PartialEq, Eq)]
 enum RemovalOutcome {
@@ -354,15 +385,19 @@ fn ProjectRow(
     let auto_push_ref = NodeRef::<leptos::html::Input>::new();
     // The click already flipped the checkbox; when the stored value did not
     // change, the Memo does not re-run `prop:checked`, so set the DOM directly.
-    let show_auto_push = move |checked: bool| {
+    // `None` shows the value as unknown (indeterminate) rather than as either one.
+    let show_auto_push = move |checked: Option<bool>| {
         if let Some(input) = auto_push_ref.get_untracked() {
-            input.set_checked(checked);
+            input.set_indeterminate(checked.is_none());
+            if let Some(checked) = checked {
+                input.set_checked(checked);
+            }
         }
     };
     let save_defaults = move |next: crate::models::PrReviewDefaults| {
         if saving_defaults.get_untracked() {
             if let Some(confirmed) = defaults.try_get_untracked() {
-                show_auto_push(confirmed.auto_push);
+                show_auto_push(Some(confirmed.auto_push));
             }
             return;
         }
@@ -381,32 +416,19 @@ fn ProjectRow(
                     // A failed save can still have taken effect (the change is in
                     // place but not confirmed durable), so show what the backend holds.
                     let stored = match get_project(id.to_string()).await {
-                        Ok(Some(project)) => Some(project.pr_review_defaults),
-                        _ => None,
+                        Ok(Some(project)) => Ok(project.pr_review_defaults),
+                        Ok(None) => Err("the Project was not found".to_string()),
+                        Err(read) => Err(read),
                     };
-                    let shown = match stored {
-                        Some(stored) => {
-                            let _ = projects.try_update(|list| {
-                                for project in list.iter_mut().filter(|p| p.id == id) {
-                                    project.pr_review_defaults = stored;
-                                }
-                            });
-                            Some(stored)
-                        }
-                        None => defaults.try_get_untracked(),
-                    };
-                    if let Some(shown) = shown {
-                        show_auto_push(shown.auto_push);
+                    if let Ok(stored) = stored {
+                        let _ = projects.try_update(|list| {
+                            for project in list.iter_mut().filter(|p| p.id == id) {
+                                project.pr_review_defaults = stored;
+                            }
+                        });
                     }
-                    let message = if stored == Some(next) {
-                        format!(
-                            "The PR review default changed, but SlashIt could not confirm the \
-                             save is durable; it may be lost if the computer stops before the \
-                             next successful save. {e}"
-                        )
-                    } else {
-                        format!("Could not save the PR review defaults: {e}")
-                    };
+                    let (shown, message) = defaults_after_failed_save(next, stored, &e);
+                    show_auto_push(shown.map(|d| d.auto_push));
                     let _ = action_error.try_set(Some(message));
                 }
             }
@@ -702,6 +724,31 @@ mod tests {
             selection_after_removal("removed", "", "removed", None),
             Some(String::new())
         );
+    }
+
+    #[test]
+    fn a_failed_save_shows_what_the_read_back_holds_and_keeps_the_durability_warning() {
+        let on = crate::models::PrReviewDefaults { auto_push: true };
+        let off = crate::models::PrReviewDefaults::default();
+        let (shown, message) = defaults_after_failed_save(on, Ok(on), "not durable");
+        assert_eq!(shown, Some(on));
+        assert!(message.contains("could not confirm the save is durable"), "{message}");
+        assert!(message.contains("not durable"), "{message}");
+
+        let (shown, message) = defaults_after_failed_save(on, Ok(off), "refused");
+        assert_eq!(shown, Some(off));
+        assert!(message.starts_with("Could not save"), "{message}");
+    }
+
+    #[test]
+    fn a_failed_save_with_a_failed_read_back_shows_neither_value_as_current() {
+        let on = crate::models::PrReviewDefaults { auto_push: true };
+        let (shown, message) =
+            defaults_after_failed_save(on, Err("read failed".to_string()), "not durable");
+        assert_eq!(shown, None);
+        assert!(message.contains("unknown"), "{message}");
+        assert!(message.contains("read failed"), "{message}");
+        assert!(message.contains("not durable"), "{message}");
     }
 
     #[test]
