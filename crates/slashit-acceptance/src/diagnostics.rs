@@ -242,6 +242,41 @@ fn head_within(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+/// A reply as a failure message shows it. Failure output is kept as a CI
+/// artifact, and a backend refusal can echo a fixture folder, so absolute
+/// paths become `<path>` and the text is cut to one log line's worth.
+pub fn shown(reply: impl std::fmt::Display) -> String {
+    const LIMIT: usize = 240;
+    let mut out = String::new();
+    let mut in_path = false;
+    // A path opened by a quote ends at that quote, so a space inside it is hidden too.
+    let mut closer: Option<char> = None;
+    for ch in reply.to_string().chars() {
+        if in_path {
+            let ends = match closer {
+                Some(quote) => ch == quote,
+                None => ch.is_whitespace() || "\"',)]}\\".contains(ch),
+            };
+            if ends {
+                in_path = false;
+                closer = None;
+                out.push(ch);
+            }
+        } else if ch == '/' {
+            in_path = true;
+            closer = out.chars().last().filter(|c| *c == '"' || *c == '\'');
+            out.push_str("<path>");
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.len() > LIMIT {
+        format!("{}...", head_within(&out, LIMIT))
+    } else {
+        out
+    }
+}
+
 /// Drop the oldest artifact directories under `root`, keeping the most recent
 /// [`RETAINED_FAILURES`].
 ///
@@ -294,6 +329,25 @@ pub fn prune(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shown_reply_hides_paths_and_stays_one_line() {
+        assert_eq!(
+            shown("refused: /home/a/folders/alpha is busy"),
+            "refused: <path> is busy"
+        );
+        assert_eq!(shown("in \"/tmp/x\""), "in \"<path>\"");
+        assert_eq!(
+            shown("refused: \"/tmp/fixture/Private Project\" now"),
+            "refused: \"<path>\" now"
+        );
+        assert_eq!(shown("no paths here"), "no paths here");
+        assert_eq!(
+            shown("a".repeat(500)).len(),
+            243,
+            "240 bytes and an ellipsis"
+        );
+    }
 
     #[test]
     fn failure_classes_have_stable_markers() {
