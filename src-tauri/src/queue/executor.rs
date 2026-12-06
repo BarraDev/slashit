@@ -12778,8 +12778,11 @@ mod tests {
         gone.removed_at = Some(chrono::Utc::now());
         executor.projects.write().await.insert(project_id, gone);
 
+        // Full ids, so without the removed-Project check Rule D would latch
+        // the merge on the reference and the assertions below would fail.
+        let (head, merge) = ("a".repeat(40), "b".repeat(40));
         executor
-            .apply_polled_pr_state(id, &PrKey::new("o/r", 7), PrState::Merged, Some("abc123"))
+            .apply_polled_pr_state(id, &PrKey::new("o/r", 7), PrState::Merged, Some(&head), Some(&merge))
             .await
             .expect("a refused answer is not an error");
         let task = executor.tasks.read().await[&id].clone();
