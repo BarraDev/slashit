@@ -3327,6 +3327,83 @@ mod run_bounded_tests {
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
+    async fn escaped_writer_closing_both_pipes_does_not_resolve_its_durable_hold() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (recovery, storage) = recovery_fixture(dir.path());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let pid_file = dir.path().join("escaped-closed-pipes.pid");
+        let close_pipes = dir.path().join("close-pipes");
+        let pipes_closed = dir.path().join("pipes-closed");
+        let stop_writer = dir.path().join("stop-writer");
+        let _kill_escaped_writer = KillPidFile(pid_file.clone());
+        let script = format!(
+            r#"setsid sh -c '
+echo $$ > {};
+while [ ! -e {} ]; do sleep 0.01; done;
+exec 1>&- 2>&-;
+echo closed > {};
+while [ ! -e {} ]; do sleep 0.01; done;
+exec sleep 30
+' &
+while [ ! -s {} ]; do sleep 0.01; done;
+exit 0"#,
+            pid_file.display(),
+            close_pipes.display(),
+            pipes_closed.display(),
+            stop_writer.display(),
+            pid_file.display(),
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let result = run_bounded_with(
+            &mut command,
+            Duration::from_secs(6),
+            1024,
+            std::future::pending(),
+            Some(checkout.to_str().unwrap()),
+            &registry,
+            start_tree,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BoundedError::OutputDrainTimedOut { .. })),
+            "unexpected result: {result:?}"
+        );
+        let hold = recovery
+            .unresolved()
+            .pop()
+            .expect("the escaped writer keeps the resource protected");
+        assert_eq!(hold.reason, crate::resource_recovery::ResourceHoldReason::OutputDrainTimedOut);
+
+        std::fs::write(&close_pipes, b"close").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pipes_closed.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the escaped writer acknowledged closing stdout and stderr");
+
+        let restarted = crate::resource_recovery::ResourceRecovery::open(storage).unwrap();
+        let recovered = restarted
+            .unresolved()
+            .into_iter()
+            .find(|record| record.id == hold.id)
+            .expect("closing the pipes does not resolve the hold across restart");
+        assert_eq!(recovered.state, crate::resource_recovery::ResourceHoldState::Unresolved);
+        assert!(restarted
+            .blocks_resource(
+                checkout.to_str().unwrap(),
+                crate::resource_recovery::ResourceHoldAccess::Exclusive
+            )
+            .unwrap());
+        std::fs::write(&stop_writer, b"stop").unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
     async fn operation_deadline_with_an_escaped_writer_keeps_a_restart_safe_hold() {
         let dir = tempfile::tempdir().unwrap();
         let (recovery, _storage) = recovery_fixture(dir.path());
