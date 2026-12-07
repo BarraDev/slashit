@@ -1224,7 +1224,7 @@ pub(crate) mod windows_tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
@@ -1441,32 +1441,51 @@ pub(crate) mod windows_tests {
         true
     }
 
-    /// Whether the process `pid` is still running. A process that has exited
-    /// but is not yet reclaimed by its last handle counts as stopped. A probe
-    /// that fails for any other reason fails the test rather than reading as
-    /// "stopped".
-    pub(crate) fn is_running(pid: u32) -> bool {
-        const ERROR_INVALID_PARAMETER: i32 = 87;
-        // Safety: a handle this function opens and closes on every path. Its
-        // only use is to wait on the process with a zero timeout.
-        unsafe {
-            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if handle.is_null() {
-                let error = std::io::Error::last_os_error();
-                assert_eq!(
-                    error.raw_os_error(),
-                    Some(ERROR_INVALID_PARAMETER),
-                    "opening pid {pid} for a probe: {error}"
-                );
-                return false;
-            }
-            let state = WaitForSingleObject(handle, 0);
-            CloseHandle(handle);
+    /// Keeps the tested process identity stable so a reused pid cannot satisfy
+    /// a post-termination assertion.
+    pub(crate) struct ProcessProbe(HANDLE);
+
+    impl ProcessProbe {
+        pub(crate) fn new(pid: u32) -> Self {
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null(), "opening pid {pid} for a probe: {}", std::io::Error::last_os_error());
+            Self(handle)
+        }
+
+        /// A terminated process remains signalled through its stable handle.
+        pub(crate) fn is_running(&self) -> bool {
+            let state = unsafe { WaitForSingleObject(self.0, 0) };
             assert!(
                 state == WAIT_TIMEOUT || state == WAIT_OBJECT_0,
-                "probing pid {pid} failed with {state}"
+                "probing a process handle failed with {state}"
             );
             state == WAIT_TIMEOUT
+        }
+    }
+
+    impl Drop for ProcessProbe {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Whether the process `pid` is still running. A process that has exited
+    /// but is not yet reclaimed by its last handle counts as stopped.
+    pub(crate) fn is_running(pid: u32) -> bool {
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) } {
+            handle if !handle.is_null() => {
+                let probe = ProcessProbe(handle);
+                probe.is_running()
+            }
+            _ => {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(ERROR_INVALID_PARAMETER),
+                    "opening pid {pid} for a probe"
+                );
+                false
+            }
         }
     }
 

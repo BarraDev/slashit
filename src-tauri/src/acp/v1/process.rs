@@ -3950,7 +3950,7 @@ exec sleep 30"#,
 #[cfg(all(test, windows))]
 mod windows_wait_failure_tests {
     use super::*;
-    use crate::process_tree::windows_tests::{fixture_command, is_running};
+    use crate::process_tree::windows_tests::{fixture_command, ProcessProbe};
     use std::sync::atomic::Ordering::SeqCst;
 
     struct WaitFaultPid(u32);
@@ -4017,7 +4017,8 @@ mod windows_wait_failure_tests {
         })
         .await
         .expect("the fixture recorded its leader and descendant");
-        assert!(is_running(descendant), "the descendant is alive before the injected wait failure");
+        let descendant = ProcessProbe::new(descendant);
+        assert!(descendant.is_running(), "the descendant is alive before the injected wait failure");
 
         let mut exit = authority.exit_receiver();
         crate::process_tree::windows::WAIT_FAULT_PID
@@ -4036,7 +4037,7 @@ mod windows_wait_failure_tests {
             matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))),
             "the Job was terminated and observed empty: {report:?}"
         );
-        assert!(!is_running(descendant), "Job termination ended the surviving descendant");
+        assert!(!descendant.is_running(), "Job termination ended the surviving descendant");
         assert!(released.load(SeqCst), "held resources release only after Job emptiness is confirmed");
         drop(launched);
     }
@@ -4075,7 +4076,8 @@ mod windows_wait_failure_tests {
         })
         .await
         .expect("the fixture recorded its leader and descendant");
-        assert!(is_running(descendant), "the descendant is alive before the leader exits");
+        let descendant = ProcessProbe::new(descendant);
+        assert!(descendant.is_running(), "the descendant is alive before the leader exits");
 
         crate::process_tree::windows::TERMINATE_FAULT_PID
             .compare_exchange(0, leader, SeqCst, SeqCst)
@@ -4101,7 +4103,7 @@ mod windows_wait_failure_tests {
             matches!(report, Some(Ok(Exit { status: None, group: TreeEnd::Unconfirmed(_) }))),
             "the first Job retry is inconclusive while the leader status remains unknown: {report:?}"
         );
-        assert!(is_running(descendant), "the injected Job failures leave the descendant alive");
+        assert!(descendant.is_running(), "the injected Job failures leave the descendant alive");
         assert!(!released.load(SeqCst), "held resources remain while Job emptiness is uncertain");
 
         authority
@@ -4117,7 +4119,7 @@ mod windows_wait_failure_tests {
         .expect("the supervisor remains available")
         .clone();
         assert!(matches!(confirmed, Some(Ok(Exit { status: None, group: TreeEnd::Confirmed }))));
-        assert!(!is_running(descendant), "the retry ended the surviving descendant");
+        assert!(!descendant.is_running(), "the retry ended the surviving descendant");
         assert!(released.load(SeqCst), "held resources release after Job emptiness is confirmed");
         drop(launched);
     }
