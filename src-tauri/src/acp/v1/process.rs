@@ -325,6 +325,7 @@ mod spawn_boundary_tests {
     /// handles are dropped, which closes the control channel. The supervisor
     /// treats that as its kill request, ends the child, and releases the held
     /// resource only after its own confirmation. No other handle is needed.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_registration_that_panics_leaves_the_supervisor_to_end_and_release_the_child() {
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
