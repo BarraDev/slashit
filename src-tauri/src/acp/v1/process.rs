@@ -4090,7 +4090,7 @@ mod windows_wait_failure_tests {
 
         let mut exit = authority.exit_receiver();
         let report = tokio::time::timeout(
-            Duration::from_secs(10),
+            CONFIRM_WAIT + Duration::from_secs(5),
             exit.wait_for(|report| report.is_some()),
         )
         .await
