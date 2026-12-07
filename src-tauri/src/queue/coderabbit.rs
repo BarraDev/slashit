@@ -1165,7 +1165,7 @@ mod tests {
             crate::process_tree::start,
         )
         .await;
-        assert!(matches!(refused, Err(crate::acp::v1::process::BoundedError::NotStarted(error)) if error.kind() == std::io::ErrorKind::TimedOut));
+        assert!(matches!(refused, Err(crate::acp::v1::process::BoundedError::NotStarted(error)) if error.kind() == std::io::ErrorKind::Other));
 
         std::process::Command::new("kill")
             .args(["-KILL", &_escaped.0.to_string()])

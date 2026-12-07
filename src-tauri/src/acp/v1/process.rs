@@ -694,7 +694,7 @@ async fn run_bounded_core(
     // Closing stdin tells the run nothing more is coming.
     drop(stdin);
 
-    let finished = collect_run(stdout, stderr, owner.authority(), max_output, deadline, stop, admission, ticket.clone()).await;
+    let finished = collect_run(stdout, stderr, &owner, max_output, deadline, stop, admission, ticket.clone()).await;
     let outcome = match finished {
         Ok(run) => Ok(run),
         Err(error) => {
@@ -1120,7 +1120,26 @@ impl RunRegistry {
                     }
                     return Ok(admission);
                 }
-                Err(()) => changed.await,
+                Err(()) => {
+                    let durable_block = self.recovery().is_some_and(|recovery| {
+                        recovery
+                            .blocks_resource_for_task(&resource, access.into(), task_id)
+                            .unwrap_or(true)
+                    });
+                    if durable_block {
+                        let state = lock(&self.0);
+                        let owner_can_change = state.retained.iter().any(|held| {
+                            (held.resource.as_deref() == Some(resource.as_str())
+                                || task_id.is_some_and(|task_id| held.task_id == Some(task_id)))
+                                && access.conflicts(held.access)
+                                && (held.active.load(Ordering::SeqCst) || !is_confirmed(&held.authority))
+                        });
+                        if !owner_can_change {
+                            return Err(());
+                        }
+                    }
+                    changed.await;
+                }
             }
         }
     }
@@ -1332,7 +1351,7 @@ mod registry_tests {
     use std::sync::atomic::Ordering::SeqCst;
 
     #[tokio::test]
-    async fn durable_hold_allows_only_recovery_of_its_own_abandoned_authority() {
+    async fn durable_hold_allows_owner_recovery_then_requires_explicit_resolution() {
         let dir = tempfile::TempDir::new().unwrap();
         for name in ["config", "data", "cache", "runtime", "checkout"] {
             std::fs::create_dir_all(dir.path().join(name)).unwrap();
@@ -1402,19 +1421,14 @@ mod registry_tests {
             std::io::ErrorKind::Other,
             &filename,
         );
-        assert!(
-            tokio::time::timeout(
+        assert!(registry
+            .admit_recovering_access(
+                checkout.to_str().unwrap(),
+                ResourceAccess::Exclusive,
                 Duration::from_millis(10),
-                registry.admit_recovering_access(
-                    checkout.to_str().unwrap(),
-                    ResourceAccess::Exclusive,
-                    Duration::from_millis(10),
-                ),
             )
             .await
-            .is_err(),
-            "failed durable cleanup keeps admission blocked"
-        );
+            .is_err(), "failed durable cleanup keeps admission blocked");
         assert_eq!(
             registry.len(),
             1,
@@ -1422,32 +1436,28 @@ mod registry_tests {
         );
         drop(fault);
 
-        let admission = registry
+        assert!(registry
             .admit_recovering_access(
                 checkout.to_str().unwrap(),
                 ResourceAccess::Exclusive,
                 Duration::from_millis(10),
             )
             .await
-            .expect("a confirmed authority is pruned and its durable intent is resolved before admission");
+            .is_err(), "confirmed process cleanup cannot resolve abandoned output");
         assert_eq!(attempts.load(SeqCst), 3);
         let record = recovery.unresolved();
-        assert!(
-            record.is_empty(),
-            "confirmed cleanup resolves the matching durable intent"
-        );
-        assert_eq!(
-            recovery
-                .blocks_resource(checkout.to_str().unwrap(), ResourceHoldAccess::Exclusive)
-                .unwrap(),
-            false,
-        );
-        drop(admission);
-        assert_eq!(recovery.unresolved().len(), 0);
+        assert_eq!(record.len(), 1);
+        assert_eq!(record[0].output, crate::resource_recovery::ResourceOutputState::Abandoned);
+        assert!(record[0].termination_confirmed);
+        assert!(recovery
+            .blocks_resource(checkout.to_str().unwrap(), ResourceHoldAccess::Exclusive)
+            .unwrap());
+        let restarted = ResourceRecovery::open(storage.clone()).unwrap();
+        assert_eq!(restarted.unresolved()[0].id, ticket.hold_id);
         let records = storage.resource_recovery_records().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, ticket.hold_id);
-        assert_eq!(records[0].state, ResourceHoldState::Resolved);
+        assert_eq!(records[0].state, ResourceHoldState::Unresolved);
     }
 
     #[tokio::test]
@@ -1487,17 +1497,15 @@ mod registry_tests {
                 Some(task_id),
             )
             .unwrap());
-        assert!(tokio::time::timeout(
-            Duration::from_millis(20),
-            registry.admit_recovering_task_access(
+        assert!(registry
+            .admit_recovering_task_access(
                 relocated.to_str().unwrap(),
                 ResourceAccess::Exclusive,
                 Some(task_id),
                 Duration::from_millis(10),
-            ),
-        )
-        .await
-        .is_err());
+            )
+            .await
+            .is_err(), "an unresolved durable hold refuses admission promptly");
 
         let independent = registry
             .admit_recovering_task_access(
@@ -1939,13 +1947,14 @@ mod registry_tests {
 async fn collect_run(
     stdout: ChildStdout,
     stderr: ChildStderr,
-    authority: &ProcessAuthority,
+    owner: &RunOwner,
     max_output: u64,
     deadline: tokio::time::Instant,
     stop: impl std::future::Future<Output = BoundedStop>,
     admission: Admission,
     ticket: Option<crate::resource_recovery::ResourceHoldTicket>,
 ) -> Result<BoundedRun, BoundedError> {
+    let authority = owner.authority();
     let captured_stdout = Arc::new(StdMutex::new(Vec::new()));
     let captured_stderr = Arc::new(StdMutex::new(Vec::new()));
     let stdout_capture = captured_stdout.clone();
@@ -1969,6 +1978,7 @@ async fn collect_run(
         Ok::<_, BoundedError>((out.unwrap_or_default(), err.unwrap_or_default()))
     });
     let mut output = OutputDrainOwner::new(streams, admission, ticket.clone());
+    let cancel_ticket = ticket.clone();
     let collect = async move {
         let mut exit = authority.exit_receiver();
         let report = finished_report(&mut exit);
@@ -2096,15 +2106,38 @@ async fn collect_run(
     };
     tokio::pin!(collect);
     tokio::pin!(stop);
-    tokio::select! {
+    let stopped = tokio::select! {
         biased;
-        reason = &mut stop => match reason {
-            BoundedStop::Cancelled => Err(BoundedError::Cancelled),
-            BoundedStop::TimedOut => Err(BoundedError::TimedOutWithOutput {
-                stdout: snapshot(&captured_stdout), stderr: snapshot(&captured_stderr),
-            }),
-        },
-        result = &mut collect => result,
+        reason = &mut stop => reason,
+        result = &mut collect => return result,
+    };
+    match stopped {
+        BoundedStop::Cancelled => {
+            if let Err(reason) = owner.end(CONFIRM_WAIT).await {
+                return Err(BoundedError::UnconfirmedWithOutput {
+                    reason,
+                    stdout: snapshot(&captured_stdout),
+                    stderr: snapshot(&captured_stderr),
+                });
+            }
+            match tokio::time::timeout(OUTPUT_DRAIN_BOUND, &mut collect).await {
+                Ok(Ok(_)) => Err(BoundedError::Cancelled),
+                Ok(Err(BoundedError::OutputDrainTimedOut { .. })) => Err(BoundedError::Cancelled),
+                Ok(Err(error)) => Err(error),
+                Err(_) => {
+                    if let Some(ticket) = cancel_ticket.as_ref() {
+                        ticket.output_drain_timed_out().map_err(|error| BoundedError::RecoveryRequired {
+                            hold_id: ticket.hold_id,
+                            reason: error.to_string(),
+                        })?;
+                    }
+                    Err(BoundedError::Cancelled)
+                }
+            }
+        }
+        BoundedStop::TimedOut => Err(BoundedError::TimedOutWithOutput {
+            stdout: snapshot(&captured_stdout), stderr: snapshot(&captured_stderr),
+        }),
     }
 }
 
@@ -3348,27 +3381,49 @@ while [ ! -e {} ]; do sleep 0.01; done;
 exec sleep 30
 ' &
 while [ ! -s {} ]; do sleep 0.01; done;
-exit 0"#,
+exec sleep 30"#,
             pid_file.display(),
             close_pipes.display(),
             pipes_closed.display(),
             stop_writer.display(),
             pid_file.display(),
         );
-        let mut command = Command::new("sh");
-        command.args(["-c", &script]);
-        let result = run_bounded_with(
-            &mut command,
-            Duration::from_secs(6),
-            1024,
-            std::future::pending(),
-            Some(checkout.to_str().unwrap()),
-            &registry,
-            start_tree,
-        )
-        .await;
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let run_registry = registry.clone();
+        let run_checkout = checkout.clone();
+        let run = tokio::spawn(async move {
+            let mut command = Command::new("sh");
+            command.args(["-c", &script]);
+            run_bounded_with(
+                &mut command,
+                Duration::from_secs(6),
+                1024,
+                async move { let _ = cancel_rx.await; },
+                Some(run_checkout.to_str().unwrap()),
+                &run_registry,
+                move |command| {
+                    let result = start_tree(command);
+                    let _ = started_tx.send(());
+                    result
+                },
+            ).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("the managed process was launched")
+            .expect("the launch acknowledgement was sent");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pid_file.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the escaped writer started before cancellation");
+        cancel_tx.send(()).unwrap();
+        let result = run.await.unwrap();
         assert!(
-            matches!(result, Err(BoundedError::OutputDrainTimedOut { .. })),
+            matches!(result, Err(BoundedError::Cancelled)),
             "unexpected result: {result:?}"
         );
         let hold = recovery
@@ -3506,13 +3561,17 @@ exit 0"#,
             group: TreeEnd::Confirmed,
         })));
         let authority = ProcessAuthority::new(control, exit);
+        let owner = RunOwner {
+            authority: Some(authority),
+            _registration: None,
+        };
         let registry = RunRegistry::new();
         let admission = registry.admit(None).unwrap();
 
         let result = collect_run(
             stdout,
             stderr,
-            &authority,
+            &owner,
             1024,
             tokio::time::Instant::now() + Duration::from_secs(5),
             std::future::pending(),
@@ -3926,6 +3985,10 @@ mod windows_wait_failure_tests {
     async fn a_job_handle_recovers_a_failed_leader_wait_and_releases_held_after_descendants_end() {
         let record = tempfile::tempdir().expect("fixture directory");
         let mut command = Command::from(fixture_command("sleep_with_descendant", record.path()));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let released = Arc::new(AtomicBool::new(false));
         let held: Box<dyn Send> = Box::new(Held(released.clone()));
         let (registered, authority_rx) = tokio::sync::oneshot::channel();
@@ -3981,6 +4044,10 @@ mod windows_wait_failure_tests {
     async fn a_job_handle_recovers_a_reaper_error_without_fabricating_status() {
         let record = tempfile::tempdir().expect("fixture directory");
         let mut command = Command::from(fixture_command("hold_then_exit", record.path()));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let released = Arc::new(AtomicBool::new(false));
         let held: Box<dyn Send> = Box::new(Held(released.clone()));
         let (registered, authority_rx) = tokio::sync::oneshot::channel();

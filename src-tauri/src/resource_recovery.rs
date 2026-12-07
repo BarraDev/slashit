@@ -327,7 +327,10 @@ impl ResourceRecovery {
         update(&mut updated);
         updated.updated_at = Utc::now();
         if updated.termination_confirmed
-            && updated.output != ResourceOutputState::Pending
+            && matches!(
+                updated.output,
+                ResourceOutputState::Complete | ResourceOutputState::ReadFailed
+            )
             && updated.reason != ResourceHoldReason::OutputDrainTimedOut
         {
             updated.state = ResourceHoldState::Resolved;
@@ -573,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn abandoned_output_resolves_after_managed_termination_without_observed_drain_timeout() {
+    fn abandoned_output_stays_held_after_managed_termination_and_restart() {
         let (recovery, _dir, root) = fixture();
         let (ticket, active) = recovery
             .begin(
@@ -585,11 +588,20 @@ mod tests {
         ticket.output_abandoned().unwrap();
         ticket.termination_confirmed().unwrap();
         drop(active);
-        let unresolved = recovery.unresolved();
-        assert!(
-            unresolved.is_empty(),
-            "abandoned output does not outweigh confirmed managed termination without observed drain timeout"
-        );
+        let hold = recovery.unresolved().pop().unwrap();
+        assert_eq!(hold.output, ResourceOutputState::Abandoned);
+        assert!(hold.termination_confirmed);
+
+        let restarted = ResourceRecovery::open(recovery.storage.clone()).unwrap();
+        let recovered = restarted.unresolved().pop().unwrap();
+        assert_eq!(recovered.id, hold.id);
+        assert_eq!(recovered.state, ResourceHoldState::Unresolved);
+        assert!(restarted
+            .blocks_resource(
+                &recovered.resource_path,
+                ResourceHoldAccess::Exclusive
+            )
+            .unwrap());
     }
 
     #[test]
@@ -644,7 +656,7 @@ mod tests {
                 ResourceHoldAccess::Exclusive,
             )
             .unwrap();
-        ticket.output_abandoned().unwrap();
+        ticket.output_complete().unwrap();
         drop(active);
         let filename = format!("resource-hold-{}.json", ticket.hold_id);
         let fault = slashit_durable_fs::fault::fail_at_file(
