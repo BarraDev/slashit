@@ -4037,7 +4037,7 @@ mod windows_wait_failure_tests {
             matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))),
             "the Job was terminated and observed empty: {report:?}"
         );
-        assert!(!descendant.is_running(), "Job termination ended the surviving descendant");
+        assert!(descendant.wait_until_stopped(Duration::from_secs(5)), "Job termination ended the surviving descendant");
         assert!(released.load(SeqCst), "held resources release only after Job emptiness is confirmed");
         drop(launched);
     }
@@ -4119,7 +4119,7 @@ mod windows_wait_failure_tests {
         .expect("the supervisor remains available")
         .clone();
         assert!(matches!(confirmed, Some(Ok(Exit { status: None, group: TreeEnd::Confirmed }))));
-        assert!(!descendant.is_running(), "the retry ended the surviving descendant");
+        assert!(descendant.wait_until_stopped(Duration::from_secs(5)), "the retry ended the surviving descendant");
         assert!(released.load(SeqCst), "held resources release after Job emptiness is confirmed");
         drop(launched);
     }

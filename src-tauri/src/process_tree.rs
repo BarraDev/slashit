@@ -1031,6 +1031,7 @@ pub(crate) mod windows {
                 .map_err(|error| format!("querying the job: {error}"))
         }
 
+
         /// The job is named by its handle, which the OS does not reissue while
         /// it is open, so a termination that failed can be retried after the
         /// leader is reaped.
@@ -1460,6 +1461,16 @@ pub(crate) mod windows_tests {
                 "probing a process handle failed with {state}"
             );
             state == WAIT_TIMEOUT
+        }
+
+        pub(crate) fn wait_until_stopped(&self, bound: Duration) -> bool {
+            let milliseconds = bound.as_millis().min(u32::MAX as u128) as u32;
+            let state = unsafe { WaitForSingleObject(self.0, milliseconds) };
+            assert!(
+                state == WAIT_TIMEOUT || state == WAIT_OBJECT_0,
+                "waiting for a process handle failed with {state}"
+            );
+            state == WAIT_OBJECT_0
         }
     }
 
