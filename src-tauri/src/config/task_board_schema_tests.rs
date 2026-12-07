@@ -235,6 +235,12 @@ fn full_task(project_id: Uuid) -> Task {
         Some(commit('f')),
         chrono::Utc::now(),
     ));
+    task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+        pr_url: "https://github.com/BarraDev/slashit/pull/1".into(),
+        head_oid: commit('f'),
+        merge_commit: commit('a'),
+        message: "held delivery".into(),
+    });
     task.pending_republish = Some(PendingRepublish {
         parent_branch: "parent".into(),
         parent_pr: 7,
