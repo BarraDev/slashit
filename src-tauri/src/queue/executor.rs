@@ -13690,7 +13690,8 @@ mod tests {
             .apply_test_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
-                crate::pr_status::PrState::Merged, None,
+                crate::pr_status::PrState::Merged,
+                Some(head),
                 Some(merged),
             )
             .await.expect("observation applies");
@@ -13778,8 +13779,9 @@ mod tests {
             .apply_test_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
-                crate::pr_status::PrState::Merged, None,
-                None,
+                crate::pr_status::PrState::Merged,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -13869,8 +13871,9 @@ mod tests {
             .apply_test_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
-                crate::pr_status::PrState::Merged, None,
-                None,
+                crate::pr_status::PrState::Merged,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -14030,8 +14033,9 @@ mod tests {
             .apply_test_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
-                crate::pr_status::PrState::Merged, None,
-                None,
+                crate::pr_status::PrState::Merged,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -14086,8 +14090,9 @@ mod tests {
             .apply_test_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
-                crate::pr_status::PrState::Merged, None,
-                None,
+                crate::pr_status::PrState::Merged,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 
@@ -14370,8 +14375,9 @@ mod tests {
             .apply_test_state(
                 id,
                 &crate::pr_status::PrKey::new("owner/repo", 7),
-                crate::pr_status::PrState::Merged, None,
-                None,
+                crate::pr_status::PrState::Merged,
+                Some(APPROVED_HEAD),
+                Some(MERGED_AT),
             )
             .await.expect("observation applies");
 

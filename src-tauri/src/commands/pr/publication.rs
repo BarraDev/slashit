@@ -530,7 +530,7 @@ async fn record_approved_publication_inner(
         let remote = observed_remote
             .as_ref()
             .expect("the publication settlement has a remote observation");
-        let head = remote_head_of(&remote)?;
+        let head = remote_head_of(remote)?;
         if commit_on_remote(&working_dir, commit, &head).await != Some(true) {
             return Err(format!(
                 "The publication of {} to {} is not confirmed by the remote branch, so it was not \
@@ -539,7 +539,7 @@ async fn record_approved_publication_inner(
                 pr_url,
             ));
         }
-        delivered = delivered_review_fixes(state, task_id, &working_dir, &remote).await;
+        delivered = delivered_review_fixes(state, task_id, &working_dir, remote).await;
     }
     let now = chrono::Utc::now();
     let record = match existing.as_ref() {

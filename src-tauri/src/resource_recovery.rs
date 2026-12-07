@@ -368,7 +368,10 @@ impl ResourceHoldTicket {
     pub fn output_read_failed(&self) -> Result<()> {
         self.recovery
             .update_ticket(self.hold_id, |record| {
-                if record.output == ResourceOutputState::Pending {
+                if matches!(
+                    record.output,
+                    ResourceOutputState::Pending | ResourceOutputState::Abandoned
+                ) {
                     record.output = ResourceOutputState::ReadFailed;
                 }
             })
@@ -603,6 +606,32 @@ mod tests {
         ticket.termination_confirmed().unwrap();
         drop(active);
         assert!(recovery.unresolved().is_empty());
+    }
+
+    #[test]
+    fn read_failure_refines_abandoned_output_and_survives_restart() {
+        let (recovery, _dir, root) = fixture();
+        let (ticket, active) = recovery
+            .begin(
+                None,
+                &root.join("checkout-a"),
+                ResourceHoldAccess::Exclusive,
+            )
+            .unwrap();
+        ticket.output_abandoned().unwrap();
+        ticket.output_read_failed().unwrap();
+        drop(active);
+
+        let hold = recovery.unresolved().pop().unwrap();
+        assert_eq!(hold.output, ResourceOutputState::ReadFailed);
+        assert_eq!(hold.state, ResourceHoldState::Unresolved);
+        assert!(!hold.termination_confirmed);
+
+        let restarted = ResourceRecovery::open(recovery.storage.clone()).unwrap();
+        let recovered = restarted.unresolved().pop().unwrap();
+        assert_eq!(recovered.id, hold.id);
+        assert_eq!(recovered.output, ResourceOutputState::ReadFailed);
+        assert_eq!(recovered.state, ResourceHoldState::Unresolved);
     }
 
     #[test]

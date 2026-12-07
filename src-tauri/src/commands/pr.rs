@@ -9456,6 +9456,8 @@ async fn parent_pull_request_commits(
 /// How many of a branch's pull requests, newest first, [`own_branch_pr`]
 /// looks through for one that is not from a fork.
 const PR_LOOKUP_LIMIT: usize = 30;
+const PR_LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const PR_LOOKUP_MAX_OUTPUT: u64 = 32 * 1024;
 
 /// Of the pull requests `gh pr list --head <branch> --limit
 /// PR_LOOKUP_LIMIT` listed, newest first, the newest one from this
@@ -9799,9 +9801,11 @@ async fn refuse_if_pushes_and_pull_requests_use_different_repositories(
 async fn list_existing_prs(
     working_dir: &str,
     branch: &str,
-) -> Result<std::process::Output, String> {
+    deadline: std::time::Duration,
+) -> Result<crate::acp::v1::process::BoundedRun, String> {
     let limit = PR_LOOKUP_LIMIT.to_string();
-    tokio::process::Command::new("gh")
+    let mut command = crate::host_process::tokio_command("gh");
+    command
         .args([
             "pr",
             "list",
@@ -9814,10 +9818,50 @@ async fn list_existing_prs(
             "--json",
             "url,headRefName,isCrossRepository",
         ])
-        .current_dir(working_dir)
-        .output()
+        .current_dir(working_dir);
+    let resource = working_dir.to_string();
+    crate::acp::v1::process::run_bounded_shared_on(
+        &resource,
+        &mut command,
+        deadline,
+        PR_LOOKUP_MAX_OUTPUT,
+        std::future::pending(),
+    )
         .await
-        .map_err(|e| format!("Failed to run gh: {}", e))
+        .map_err(|error| match error {
+            crate::acp::v1::process::BoundedError::NotStarted(reason) => {
+                format!("Failed to start gh pr list: {reason}")
+            }
+            crate::acp::v1::process::BoundedError::Ended(reason) => {
+                format!("gh pr list failed after process creation: {reason}")
+            }
+            crate::acp::v1::process::BoundedError::OutputTooLarge(limit) => {
+                format!("gh pr list output exceeded the {limit}-byte limit")
+            }
+            crate::acp::v1::process::BoundedError::Read(reason) => {
+                format!("Failed to read gh pr list output: {reason}")
+            }
+            crate::acp::v1::process::BoundedError::ExitStatusUnavailable { reason, .. } => {
+                format!("gh pr list ended without an available exit status: {reason}")
+            }
+            crate::acp::v1::process::BoundedError::TimedOutWithOutput { .. } => format!(
+                "gh pr list exceeded its {} ms deadline; no pull-request answer was accepted",
+                deadline.as_millis()
+            ),
+            crate::acp::v1::process::BoundedError::OutputDrainTimedOut { .. } => {
+                "gh pr list output remained open beyond the bounded drain period; no answer was accepted".into()
+            }
+            crate::acp::v1::process::BoundedError::Cancelled => {
+                "gh pr list was cancelled; no pull-request answer was accepted".into()
+            }
+            crate::acp::v1::process::BoundedError::Unconfirmed(reason)
+            | crate::acp::v1::process::BoundedError::UnconfirmedWithOutput { reason, .. } => {
+                format!("gh pr list termination could not be confirmed: {reason}")
+            }
+            crate::acp::v1::process::BoundedError::RecoveryRequired { hold_id, reason } => {
+                format!("gh pr list requires resource recovery for hold {hold_id}: {reason}")
+            }
+        })
 }
 
 /// The URL of this repository's pull request whose head is `branch`, if one
@@ -9825,7 +9869,7 @@ async fn list_existing_prs(
 /// caller uses the result to bind delivery proof to the pull request recorded
 /// on the task, rather than to an unrelated local branch.
 async fn own_pr_url_for_branch(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
-    let output = list_existing_prs(working_dir, branch).await?;
+    let output = list_existing_prs(working_dir, branch, PR_LOOKUP_DEADLINE).await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr list failed: {}",
@@ -9896,11 +9940,11 @@ async fn find_existing_pr_for_branch(
     branch: &str,
 ) -> Result<Option<String>, String> {
     if branch.trim().is_empty() {
-        return Ok(None);
+        return Err("Task branch is empty".to_string());
     }
     let branch = checked_task_branch(branch)?;
 
-    let output = list_existing_prs(working_dir, branch).await?;
+    let output = list_existing_prs(working_dir, branch, PR_LOOKUP_DEADLINE).await?;
     if !output.status.success() {
         return Err(format!(
             "GitHub could not be asked whether {branch} already has a pull request, so SlashIt \
@@ -9922,7 +9966,7 @@ async fn find_existing_pr_for_branch_strict(
     }
     let branch = checked_task_branch(branch)?;
 
-    let output = list_existing_prs(working_dir, branch).await?;
+    let output = list_existing_prs(working_dir, branch, PR_LOOKUP_DEADLINE).await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr list failed: {}",
@@ -20796,6 +20840,44 @@ mod tests {
             let lenient = find_existing_pr_for_branch(working_dir, "task-branch").await;
             let strict = find_existing_pr_for_branch_strict(working_dir, "task-branch").await;
             (lenient, strict, mock.read_log())
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_lenient_existing_pr_lookup_refuses_an_empty_branch_before_asking_gh() {
+            let _guard = PATH_LOCK.lock().await;
+            let mock = MockGh::setup("unused", "{}");
+            let dir = tempfile::tempdir().expect("tempdir");
+
+            let result = find_existing_pr_for_branch(dir.path().to_str().unwrap(), " \t").await;
+
+            assert_eq!(result, Err("Task branch is empty".to_string()));
+            assert!(!mock.read_log().contains("pr\nlist"), "{log}", log = mock.read_log());
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_existing_pr_lookup_is_bounded_when_gh_stops_answering() {
+            let _guard = PATH_LOCK.lock().await;
+            let branch = "task-branch";
+            let args = format!(
+                "pr list --head {branch} --state all --limit {PR_LOOKUP_LIMIT} --json url,headRefName,isCrossRepository"
+            );
+            let mock = MockGh::setup_answering("unused", "{}", &[(args, "sleep 5".into())]);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let started = std::time::Instant::now();
+
+            let error = list_existing_prs(
+                dir.path().to_str().unwrap(),
+                branch,
+                std::time::Duration::from_millis(50),
+            )
+            .await
+            .expect_err("a timed-out lookup is not an empty PR list");
+
+            assert!(error.contains("deadline"), "{error}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
+            assert!(mock.read_log().contains("pr\nlist"), "gh was not called: {}", mock.read_log());
         }
 
         /// `gh pr list --head` matches the head branch by name only, so a

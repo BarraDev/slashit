@@ -448,20 +448,7 @@ pub(crate) async fn run_bounded(
     run_bounded_with(command, timeout, max_output, cancelled, None, &RETAINED, start_tree).await
 }
 
-/// [`run_bounded`] for a run that acts on `resource`, such as a Task checkout. A
-/// run on the same resource is refused before any process exists while an
-/// earlier tree on it is retained unconfirmed. Other resources are not affected.
-pub(crate) async fn run_bounded_on(
-    resource: &str,
-    command: &mut Command,
-    timeout: Duration,
-    max_output: u64,
-    cancelled: impl std::future::Future<Output = ()>,
-) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_access(resource, command, timeout, max_output, cancelled, ResourceAccess::Exclusive).await
-}
-
-/// [`run_bounded_on`] for operations compatible with other shared users of the resource.
+/// Runs a bounded process that may share `resource` with other read-only users.
 pub(crate) async fn run_bounded_shared_on(
     resource: &str,
     command: &mut Command,
@@ -506,59 +493,8 @@ async fn run_bounded_on_access(
     run_bounded_on_access_registered(command, resource, timeout, max_output, cancelled, access, |_| {}).await
 }
 
-/// [`run_bounded_on`] with a caller-owned Task registration. The Task registry
-/// receives a clone of the same process authority that the shared supervisor
-/// and resource registry use; it does not create another OS-process owner.
-pub(crate) async fn run_bounded_on_registered(
-    command: &mut Command,
-    resource: &str,
-    timeout: Duration,
-    max_output: u64,
-    cancelled: impl std::future::Future<Output = ()>,
-    register: impl FnOnce(ProcessAuthority),
-) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_access_registered_stoppable(
-        command, resource, timeout, max_output,
-        async move { cancelled.await; BoundedStop::Cancelled }, ResourceAccess::Exclusive, None, register,
-    ).await
-}
-
-/// [`run_bounded_on_registered`] where a caller distinguishes cancellation
-/// from its own deadline while retaining bounded output collected before stop.
-pub(crate) async fn run_bounded_on_registered_stoppable(
-    command: &mut Command,
-    resource: &str,
-    timeout: Duration,
-    max_output: u64,
-    stop: impl std::future::Future<Output = BoundedStop>,
-    register: impl FnOnce(ProcessAuthority),
-) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_access_registered_stoppable(command, resource, timeout, max_output, stop, ResourceAccess::Exclusive, None, register).await
-}
-
-pub(crate) async fn run_bounded_on_registered_stoppable_shared(
-    command: &mut Command,
-    resource: &str,
-    timeout: Duration,
-    max_output: u64,
-    stop: impl std::future::Future<Output = BoundedStop>,
-    register: impl FnOnce(ProcessAuthority),
-) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_access_registered_stoppable(command, resource, timeout, max_output, stop, ResourceAccess::Shared, None, register).await
-}
-
-pub(crate) async fn run_bounded_on_registered_stoppable_shared_for_task(
-    command: &mut Command,
-    resource: &str,
-    task_id: Uuid,
-    timeout: Duration,
-    max_output: u64,
-    stop: impl std::future::Future<Output = BoundedStop>,
-    register: impl FnOnce(ProcessAuthority),
-) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_access_registered_stoppable(command, resource, timeout, max_output, stop, ResourceAccess::Shared, Some(task_id), register).await
-}
-
+/// This boundary passes distinct launch, admission, and owner-registration inputs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_bounded_on_registered_stoppable_shared_for_task_with_registry(
     registry: &RunRegistry,
     command: &mut Command,
@@ -604,6 +540,8 @@ async fn run_bounded_on_access_registered(
     ).await
 }
 
+/// This boundary passes distinct launch, admission, and owner-registration inputs.
+#[allow(clippy::too_many_arguments)]
 async fn run_bounded_on_access_registered_stoppable(
     command: &mut Command,
     resource: &str,
@@ -1135,6 +1073,7 @@ impl RunRegistry {
 
     /// Reserves a resource and confirms any older retained process before
     /// returning admission. Uncertain ownership still refuses the operation.
+    #[cfg(test)]
     async fn admit_recovering(
         &self,
         resource: &str,
@@ -1143,6 +1082,7 @@ impl RunRegistry {
         self.admit_recovering_access(resource, ResourceAccess::Exclusive, bound).await
     }
 
+    #[cfg(test)]
     async fn admit_recovering_access(
         &self,
         resource: &str,
@@ -1995,6 +1935,7 @@ mod registry_tests {
 /// The bounded collection in [`run_bounded`]: both streams to their end, then the
 /// supervisor's report. The two streams are read together, so a full stderr
 /// cannot stall a run that is still writing stdout. Nothing here ends the tree.
+#[allow(clippy::too_many_arguments)] // Stream ownership and stop/admission state are independent inputs.
 async fn collect_run(
     stdout: ChildStdout,
     stderr: ChildStderr,

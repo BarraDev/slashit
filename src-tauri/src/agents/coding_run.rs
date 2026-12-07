@@ -59,18 +59,6 @@ pub enum CodingRunner {
 }
 
 impl CodingRunner {
-    /// Start a Claude Code run. Every run that can edit a Task Checkout passes
-    /// its provider lease. See [`ClaudeRunner::start_leased`].
-    pub async fn start_claude(
-        config: ClaudeRunConfig,
-        lease: Option<ProviderLease>,
-        register: impl FnOnce(crate::process_tree::ProcessAuthority),
-    ) -> Result<Self, LaunchError> {
-        ClaudeRunner::start_leased_registered(config, lease, register)
-            .await
-            .map(Self::Claude)
-    }
-
     pub async fn start_claude_for_task(
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
