@@ -109,6 +109,14 @@ impl CodingRunner {
         }
     }
 
+    /// Whether the managed process tree is positively confirmed ended.
+    pub async fn termination_confirmed(&self) -> bool {
+        match self {
+            Self::Claude(runner) => runner.termination_confirmed().await,
+            Self::OpenCode(runner) => runner.termination_confirmed(),
+        }
+    }
+
     /// The run's output so far. See [`ClaudeRunner::get_output`].
     pub async fn get_output(&self) -> String {
         match self {

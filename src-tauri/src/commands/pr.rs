@@ -7197,21 +7197,13 @@ async fn run_git_in(working_dir: &str, prefix: &[String], args: &[&str]) -> Resu
 /// Compare the remote branch `branch` with `approved`, reading the same remote
 /// a push would write (`origin`'s push URL). When the remote tip is not known
 /// locally, it is fetched into `FETCH_HEAD`, which never moves a branch.
-async fn remote_branch_relation(
+async fn remote_branch_relation_at(
     working_dir: &str,
     branch: &str,
     approved: &str,
+    url: &str,
 ) -> Result<(RemoteBranchRelation, Option<String>), String> {
-    let mut prefix: Vec<String> = Vec::new();
-    if let Some(git_dir) = jj_git_dir_arg(working_dir).await? {
-        prefix.push(git_dir);
-    }
-    let url = run_git_in(
-        working_dir,
-        &prefix,
-        &["remote", "get-url", "--push", "origin"],
-    )
-    .await?;
+    let prefix: Vec<String> = jj_git_dir_arg(working_dir).await?.into_iter().collect();
     let refspec = format!("refs/heads/{branch}");
     let listed = run_git_in(
         working_dir,
@@ -7255,6 +7247,55 @@ async fn remote_branch_relation(
     }
 }
 
+pub(super) async fn origin_push_destination(
+    working_dir: &str,
+) -> Result<(String, String), String> {
+    let prefix = jj_git_dir_arg(working_dir).await?.into_iter().collect::<Vec<_>>();
+    let output = run_git_in(
+        working_dir,
+        &prefix,
+        &["remote", "get-url", "--push", "--all", "origin"],
+    )
+    .await?;
+    let urls: Vec<_> = output.lines().map(str::trim).filter(|url| !url.is_empty()).collect();
+    if urls.len() != 1 {
+        return Err("SlashIt requires exactly one configured push destination so it can reconcile the publication safely.".into());
+    }
+    let url = urls[0].to_string();
+    let identity = redact_remote_url(&url).trim_end_matches('/').to_string();
+    Ok((url, identity))
+}
+
+pub(super) async fn refresh_push_branch(
+    working_dir: &str,
+    branch: &str,
+    url: &str,
+) -> Result<crate::worktree::delivery::RemoteBranch, String> {
+    let branch = checked_task_branch(branch)?;
+    let prefix = jj_git_dir_arg(working_dir).await?.into_iter().collect::<Vec<_>>();
+    let refname = format!("refs/heads/{branch}");
+    let listed = run_git_in(working_dir, &prefix, &["ls-remote", "--heads", "--", url, &refname])
+        .await
+        .map_err(|error| redact_urls_in(&error))?;
+    let Some(head) = listed.lines().find_map(|line| {
+        let (oid, name) = line.split_once(char::is_whitespace)?;
+        (name.trim() == refname).then(|| oid.to_string())
+    }) else {
+        return Ok(crate::worktree::delivery::RemoteBranch::from_observed_tip(working_dir, None));
+    };
+    run_git_in(working_dir, &prefix, &["fetch", "--no-tags", "--quiet", url, &refname])
+        .await
+        .map_err(|error| redact_urls_in(&error))?;
+    let fetched = run_git_in(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"]).await?;
+    if fetched != head {
+        return Err("The push destination branch moved while SlashIt was checking it. Nothing was pushed; try again.".into());
+    }
+    Ok(crate::worktree::delivery::RemoteBranch::from_observed_tip(
+        working_dir,
+        Some(head),
+    ))
+}
+
 /// Make the approved commit `tip` the head of the branch of the pull request
 /// `pr_url`, which already exists. Nothing is forced, and nothing is pushed
 /// unless the approved commit is actually missing from the remote branch:
@@ -7281,13 +7322,22 @@ async fn publish_approved_to_existing_pr(
 ) -> Result<(), String> {
     refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
     refuse_unless_still_approved(state, task_id).await?;
-    if let Some((pending_branch, pending_commit)) =
+    let (push_url, push_destination) = origin_push_destination(working_dir).await?;
+    if let Some((pending_branch, pending_commit, pending_destination)) =
         publication::pending_approved_publication_identity(state, task_id).await
     {
+        if pending_destination.as_deref() != Some(push_destination.as_str()) {
+            return Err("The earlier publication has missing or changed push-destination evidence. Its outcome remains unresolved; no new push was made.".into());
+        }
         // An interrupted request may name an earlier commit or branch. Read
         // that exact push ref before deciding whether it reached the remote.
-        let (_, pending_remote) =
-            remote_branch_relation(working_dir, &pending_branch, &pending_commit).await?;
+        let (_, pending_remote) = remote_branch_relation_at(
+            working_dir,
+            &pending_branch,
+            &pending_commit,
+            &push_url,
+        )
+        .await?;
         if publication::reconcile_approved_publication(
             state,
             task_id,
@@ -7296,6 +7346,7 @@ async fn publish_approved_to_existing_pr(
             tip,
             pr_url,
             pending_remote,
+            &push_destination,
         )
         .await?
         {
@@ -7305,7 +7356,8 @@ async fn publish_approved_to_existing_pr(
             return Ok(());
         }
     }
-    let (relation, remote_before) = remote_branch_relation(working_dir, branch, tip).await?;
+    let (relation, remote_before) =
+        remote_branch_relation_at(working_dir, branch, tip, &push_url).await?;
     match relation {
         // Already on the remote (an earlier attempt pushed it): the outcome is
         // still recorded, so the link that follows finds the evidence it needs.
@@ -7322,6 +7374,7 @@ async fn publish_approved_to_existing_pr(
                 tip,
                 pr_url,
                 remote_before,
+                &push_destination,
             )
             .await;
         }
@@ -7346,12 +7399,24 @@ async fn publish_approved_to_existing_pr(
         tip,
         pr_url,
         remote_before,
+        push_destination.clone(),
     )
     .await?;
     // The reads above are waits too: the approval and the cancellation are read
     // again by the gate, just before git is spawned.
     let stopped_before_push = std::sync::atomic::AtomicBool::new(false);
-    let pushed = push_branch_pinned_gated(working_dir, branch, Some(tip), &|| {
+    let (_, current_destination) = origin_push_destination(working_dir).await?;
+    if current_destination != push_destination {
+        publication::refuse_approved_publication_before_push(
+            state,
+            task_id,
+            &pending,
+            "The push destination changed before publication. Nothing was pushed.".into(),
+        )
+        .await?;
+        return Err("The push destination changed before publication. Nothing was pushed; try again after reviewing the destination.".into());
+    }
+    let pushed = push_branch_pinned_to_url_gated(working_dir, branch, Some(tip), &push_url, &|| {
         if let Err(reason) = refuse_unless_still_approved_now(state, task_id)
             .and_then(|()| refuse_if_pr_operation_cancelled(reservation, "pushing the branch"))
         {
@@ -7382,7 +7447,7 @@ async fn publish_approved_to_existing_pr(
     if let Some(authorized) = exact {
         authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
     }
-    let (_, remote_after) = remote_branch_relation(working_dir, branch, tip).await?;
+    let (_, remote_after) = remote_branch_relation_at(working_dir, branch, tip, &push_url).await?;
     publication::record_approved_publication_on_observed_remote(
         state,
         task_id,
@@ -7390,6 +7455,7 @@ async fn publish_approved_to_existing_pr(
         tip,
         pr_url,
         remote_after,
+        &push_destination,
     )
     .await
 }
@@ -7731,6 +7797,10 @@ async fn create_pr_reserved(
     // request may have been applied and the listing may not show it yet. The
     // refusal comes before anything is pushed. See `UnconfirmedPrCreate`.
     refuse_while_pr_create_unconfirmed(state, task_uuid).await?;
+    // The same empty listing cannot settle an earlier branch publication.
+    // Reconciliation must run through the publication path before this
+    // fallback can push or ask GitHub to create a PR.
+    refuse_while_publication_unsettled(state, task_uuid).await?;
 
     // Decided before the push, so a pull request that cannot be opened
     // truthfully leaves nothing half done on the remote.
@@ -8007,15 +8077,35 @@ async fn refuse_while_pr_create_unconfirmed(
     state: &crate::AppState,
     task_uuid: Uuid,
 ) -> Result<(), String> {
+    let tasks = state.task.tasks.read().await;
+    let earlier = tasks
+        .get(&task_uuid)
+        .and_then(|task| task.pr_create_unconfirmed.clone());
+    match earlier {
+        Some(earlier) => Err(unconfirmed_pr_create_refusal(&earlier)),
+        None => Ok(()),
+    }
+}
+
+async fn refuse_while_publication_unsettled(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+) -> Result<(), String> {
     let earlier = state
         .task
         .tasks
         .read()
         .await
         .get(&task_uuid)
-        .and_then(|task| task.pr_create_unconfirmed.clone());
+        .and_then(|task| task.pr_publication.as_ref())
+        .filter(|record| record.needs_reconciliation())
+        .cloned();
     match earlier {
-        Some(earlier) => Err(unconfirmed_pr_create_refusal(&earlier)),
+        Some(record) => Err(format!(
+            "An earlier publication of {} to {} is still unsettled. Reconcile it before pushing or opening a pull request.",
+            record.commit.chars().take(8).collect::<String>(),
+            record.pr_url,
+        )),
         None => Ok(()),
     }
 }
@@ -11398,7 +11488,19 @@ async fn push_branch_pinned_gated(
     pinned: Option<&str>,
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<String, String> {
-    push_task_branch(working_dir, branch, pinned, None, before_push)
+    push_task_branch(working_dir, branch, pinned, None, None, before_push)
+        .await
+        .map_err(PushFailure::into_message)
+}
+
+async fn push_branch_pinned_to_url_gated(
+    working_dir: &str,
+    branch: &str,
+    pinned: Option<&str>,
+    url: &str,
+    before_push: &(dyn Fn() -> Result<(), String> + Sync),
+) -> Result<String, String> {
+    push_task_branch(working_dir, branch, pinned, None, Some(url), before_push)
         .await
         .map_err(PushFailure::into_message)
 }
@@ -11412,14 +11514,15 @@ async fn push_branch_pinned_gated(
 /// the expected value, so this first proves from the commit objects that
 /// `expected_remote` is an ancestor of `commit`. Replace refs and grafts are
 /// ignored for that proof, because the push sends the real objects.
-async fn push_reviewed_commit_gated(
+pub(super) async fn push_reviewed_commit_to_url_gated(
     working_dir: &str,
     branch: &str,
     commit: &str,
     expected_remote: &str,
+    url: &str,
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<(), PushFailure> {
-    push_task_branch(working_dir, branch, Some(commit), Some((commit, expected_remote)), before_push)
+    push_task_branch(working_dir, branch, Some(commit), Some((commit, expected_remote)), Some(url), before_push)
         .await
         .map(|_| ())
 }
@@ -11471,6 +11574,7 @@ async fn push_task_branch(
     branch: &str,
     pinned: Option<&str>,
     lease: Option<(&str, &str)>,
+    destination: Option<&str>,
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<String, PushFailure> {
     use PushFailure::{NotSent, Rejected, Unconfirmed};
@@ -11514,7 +11618,7 @@ async fn push_task_branch(
     }
     git_args.push("push".to_string());
     git_args.extend(options);
-    git_args.extend(["--", "origin", &refspec].map(String::from));
+    git_args.extend(["--", destination.unwrap_or("origin"), &refspec].map(String::from));
     #[cfg(test)]
     before_gate_hook::run(working_dir);
     before_push().map_err(NotSent)?;
@@ -11525,7 +11629,7 @@ async fn push_task_branch(
         .await
         .map_err(|e| NotSent(format!("git push failed: Failed to run git: {e}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = redact_urls_in(&String::from_utf8_lossy(&output.stderr));
         let porcelain = String::from_utf8_lossy(&output.stdout);
         return Err(if lease.is_some() && push_was_rejected(&porcelain) {
             Rejected(format!("git push failed: {}\n{}", porcelain.trim(), stderr.trim()))
@@ -37728,6 +37832,34 @@ esac"#
                     assert_eq!(task.status, TaskStatus::PrCreated);
                     assert_eq!(task.pr_create_unconfirmed, None);
                 }
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn an_empty_pr_listing_cannot_bypass_an_unresolved_publication() {
+                let (repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
+                let pending = crate::domain::publication::PrPublication::pending(
+                    Uuid::new_v4(),
+                    sha,
+                    BRANCH.into(),
+                    PR_URL.into(),
+                    None,
+                    chrono::Utc::now(),
+                );
+                crate::lifecycle::record(&state.task.tasks, &state.storage, task_id, &|staged| {
+                    staged.get_mut(&task_id).unwrap().pr_publication = Some(pending.clone());
+                })
+                .await
+                .expect("the earlier pending publication is durable");
+
+                let error = create(&state, task_id, None)
+                    .await
+                    .expect_err("the empty listing does not settle the earlier push");
+
+                assert!(error.contains("still unsettled"), "{error}");
+                assert_eq!(repo.remote_has_branch(BRANCH), None, "no second push");
+                assert_eq!(gh.creates(), 0, "no PR creation request");
+                assert_eq!(in_memory(&state, task_id).await.pr_publication, Some(pending.clone()));
+                assert_eq!(on_disk(&state, task_id).await.pr_publication, Some(pending));
             }
 
             /// A push that reached the remote but reported failure is a push

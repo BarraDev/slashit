@@ -5002,6 +5002,7 @@ impl TaskExecutor {
             // quarantine is never touched automatically; both simply become
             // eligible again once the condition that is holding them clears.
             Err(crate::lifecycle::TerminalizeRefusal::ExecutionActive)
+            | Err(crate::lifecycle::TerminalizeRefusal::ResourceProtected)
             | Err(crate::lifecycle::TerminalizeRefusal::WorkerRecoveryRequired)
             | Err(crate::lifecycle::TerminalizeRefusal::Quarantined(_))
             | Err(crate::lifecycle::TerminalizeRefusal::Busy(_))
@@ -7609,7 +7610,17 @@ impl TaskExecutor {
                                 tools: take_run_tools(&run_tools, task_id),
                                 timeline_reason: (full_msg != err_msg).then(|| err_msg.clone()),
                             };
-                            Self::set_task_error_static_with_provider_exit(&tasks, &storage, &events, task_id, &full_msg, Some(ended), true).await;
+                            let termination_confirmed = runner.termination_confirmed().await;
+                            Self::set_task_error_static_with_provider_exit(
+                                &tasks,
+                                &storage,
+                                &events,
+                                task_id,
+                                &full_msg,
+                                Some(ended),
+                                termination_confirmed,
+                            )
+                            .await;
                             ending = Some(AgentEvent::Error {
                                 task_id: task_id.to_string(),
                                 message: full_msg,
@@ -10798,7 +10809,8 @@ impl TaskExecutor {
     /// Record a terminal provider failure separately from an interruption or
     /// a failed Git/evidence boundary. Only `runner.wait()`'s terminal error
     /// and a launch refused before any process was spawned use
-    /// `provider_exited_without_commit`: no provider process is left running,
+    /// `provider_ended_without_commit`: the provider is either confirmed ended
+    /// or was never spawned,
     /// and the Git commit operation was not entered.
     async fn set_task_error_static_with_provider_exit(
         tasks: &Tasks,
@@ -10807,7 +10819,7 @@ impl TaskExecutor {
         task_id: Uuid,
         msg: &str,
         ended: Option<RunEnd>,
-        provider_exited_without_commit: bool,
+        provider_ended_without_commit: bool,
     ) {
         let msg_owned = msg.to_string();
         let (run, tools, timeline_reason) = match ended {
@@ -10850,7 +10862,7 @@ impl TaskExecutor {
                             )
                         })
                 });
-                let recovery_required = if !provider_exited_without_commit || authorized_new_attempt {
+                let recovery_required = if !provider_ended_without_commit || authorized_new_attempt {
                     if let Some(handoff) = t.worker_handoff.as_mut().filter(|handoff| {
                         handoff.run == run
                             && matches!(
@@ -16669,6 +16681,50 @@ mod tests {
             !executor.running_handles.read().await.contains_key(&id),
             "a later scheduler poll must not launch a second coding Worker"
         );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_nonzero_provider_exit_keeps_the_existing_retry_behavior() {
+        let (executor, _temps) = test_executor();
+        let (id, project_id) = seed_task(&executor, TaskStatus::InProgress).await;
+        {
+            let mut tasks = executor.tasks.write().await;
+            let task = tasks.get_mut(&id).unwrap();
+            task.phase = TaskPhase::Coding;
+            task.worker_handoff = Some(crate::domain::task::WorkerHandoff {
+                reviewer_model: None,
+                review_mode: Default::default(),
+                task_id: id,
+                project_id,
+                repository_id: None,
+                run: Some(1),
+                branch: Some("task-confirmed-exit".into()),
+                start_head: Some("a".repeat(40)),
+                acceptance: None,
+                stage: crate::domain::task::WorkerHandoffStage::Started {},
+                review_mode_unproven: false,
+            });
+        }
+
+        TaskExecutor::set_task_error_static_with_provider_exit(
+            &executor.tasks,
+            &executor.storage,
+            &executor.events,
+            id,
+            "provider exited with status 7",
+            Some(RunEnd { run: 1, tools: None, timeline_reason: None }),
+            true,
+        )
+        .await;
+
+        let task = executor.tasks.read().await[&id].clone();
+        assert_eq!(task.status, TaskStatus::Error);
+        assert!(task.worker_handoff.is_none(), "a confirmed terminal failure remains retryable");
+        assert!(task.worker_recovery_refusal().is_none());
+        assert!(task.activity.iter().any(|entry| matches!(
+            entry.kind,
+            ActivityKind::RunFailed { run: Some(1), .. }
+        )));
     }
 
     #[tokio::test]

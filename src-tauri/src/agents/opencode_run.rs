@@ -300,6 +300,7 @@ pub struct OpenCodeRunner {
     reader: Mutex<Option<JoinHandle<()>>>,
     /// The run's outcome, set by the first `wait`. Later waits read it.
     outcome: OnceCell<Result<(), String>>,
+    termination_confirmed: std::sync::atomic::AtomicBool,
     /// One entry per permission request this run refused, in arrival order.
     refusals: Refusals,
     /// The configuration directory OpenCode was started with, for the tests
@@ -537,6 +538,7 @@ impl OpenCodeRunner {
             turn: Mutex::new(Some(turn)),
             reader: Mutex::new(Some(reader)),
             outcome: OnceCell::new(),
+            termination_confirmed: std::sync::atomic::AtomicBool::new(false),
             refusals,
             #[cfg(test)]
             config_path: std::path::PathBuf::from(config_path),
@@ -575,6 +577,8 @@ impl OpenCodeRunner {
                 // A process that is not confirmed ended fails the run, even when
                 // its turn finished: its tools may still be running.
                 let ended = self.connection.shutdown(EXIT_GRACE).await;
+                self.termination_confirmed
+                    .store(ended.is_ok(), std::sync::atomic::Ordering::SeqCst);
                 let result = match (result, ended) {
                     (result, Ok(_)) => result,
                     (Ok(()), Err(e)) => {
@@ -629,6 +633,11 @@ impl OpenCodeRunner {
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    pub fn termination_confirmed(&self) -> bool {
+        self.termination_confirmed
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

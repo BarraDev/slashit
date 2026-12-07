@@ -215,6 +215,8 @@ pub(crate) fn launch_supervised(
     let (control, control_rx) = mpsc::unbounded_channel();
     let (exit_tx, exit_rx) = watch::channel(None);
     let authority = ProcessAuthority::new(control, exit_rx);
+    let _ = authority.retain_until_confirmed(held);
+    let held = authority.retained_resources();
     let leader_waits = Arc::new(AtomicUsize::new(0));
     let stdio = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     // Supervision is established before registration. From here the child is
@@ -695,23 +697,45 @@ async fn run_bounded_core(
     // Closing stdin tells the run nothing more is coming.
     drop(stdin);
 
-    let finished = collect_run(stdout, stderr, &owner, max_output, deadline, stop, admission, ticket.clone()).await;
+    let output_completed = Arc::new(AtomicBool::new(false));
+    let output_recorded = Arc::new(AtomicBool::new(false));
+    let finished = collect_run(
+        stdout,
+        stderr,
+        &owner,
+        max_output,
+        deadline,
+        stop,
+        admission,
+        ticket.clone(),
+        output_completed.clone(),
+        output_recorded.clone(),
+    )
+    .await;
     let outcome = match finished {
         Ok(run) => Ok(run),
         Err(error) => {
             let ended = end_run(&owner, error).await;
             if let Some(ticket) = ticket.as_ref() {
-                let output_state = match &ended {
-                    BoundedError::OutputDrainTimedOut { .. } => Ok(()),
-                    BoundedError::TimedOutWithOutput { .. } => ticket.output_drain_timed_out(),
-                    _ => ticket.output_abandoned(),
-                };
-                if let Err(error) = output_state {
-                    return Err(BoundedError::RecoveryRequired { hold_id: ticket.hold_id, reason: error.to_string() });
-                }
-                if is_confirmed(owner.authority()) {
-                    if let Err(error) = ticket.termination_confirmed() {
+                let output_write_unconfirmed = output_completed.load(Ordering::SeqCst)
+                    && !output_recorded.load(Ordering::SeqCst);
+                if !output_write_unconfirmed {
+                    let output_state = if output_completed.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        match &ended {
+                            BoundedError::OutputDrainTimedOut { .. } => Ok(()),
+                            BoundedError::TimedOutWithOutput { .. } => ticket.output_drain_timed_out(),
+                            _ => ticket.output_abandoned(),
+                        }
+                    };
+                    if let Err(error) = output_state {
                         return Err(BoundedError::RecoveryRequired { hold_id: ticket.hold_id, reason: error.to_string() });
+                    }
+                    if is_confirmed(owner.authority()) {
+                        if let Err(error) = ticket.termination_confirmed() {
+                            return Err(BoundedError::RecoveryRequired { hold_id: ticket.hold_id, reason: error.to_string() });
+                        }
                     }
                 }
             }
@@ -1309,22 +1333,30 @@ pub(crate) async fn reserve_task_resource(
     resource: &str,
     access: ResourceAccess,
 ) -> Result<Admission, ()> {
-    reserve_resource_access_for_task(resource, access, Some(task_id)).await
+    reserve_resource_access_for_task(&RETAINED, resource, access, Some(task_id)).await
 }
 
 async fn reserve_resource_access(resource: &str, access: ResourceAccess) -> Result<Admission, ()> {
-    reserve_resource_access_for_task(resource, access, None).await
+    reserve_resource_access_for_task(&RETAINED, resource, access, None).await
+}
+
+pub(crate) async fn reserve_resource_with_registry(
+    registry: &RunRegistry,
+    resource: &str,
+) -> Result<Admission, ()> {
+    reserve_resource_access_for_task(registry, resource, ResourceAccess::Exclusive, None).await
 }
 
 async fn reserve_resource_access_for_task(
+    registry: &RunRegistry,
     resource: &str,
     access: ResourceAccess,
     task_id: Option<Uuid>,
 ) -> Result<Admission, ()> {
-    let (admission, needs_recovery) = RETAINED.reserve_for_recovery(resource, task_id, access)?;
+    let (admission, needs_recovery) = registry.reserve_for_recovery(resource, task_id, access)?;
     if needs_recovery {
-        let retained = RETAINED.recover_conflicting(resource, task_id, access, CONFIRM_WAIT).await;
-        let durable = RETAINED.recovery().is_some_and(|recovery| {
+        let retained = registry.recover_conflicting(resource, task_id, access, CONFIRM_WAIT).await;
+        let durable = registry.recovery().is_some_and(|recovery| {
             recovery.blocks_resource_for_task(resource, access.into(), task_id).unwrap_or(true)
         });
         if retained != 0 || durable {
@@ -1954,6 +1986,8 @@ async fn collect_run(
     stop: impl std::future::Future<Output = BoundedStop>,
     admission: Admission,
     ticket: Option<crate::resource_recovery::ResourceHoldTicket>,
+    output_completed: Arc<AtomicBool>,
+    output_recorded: Arc<AtomicBool>,
 ) -> Result<BoundedRun, BoundedError> {
     let authority = owner.authority();
     let captured_stdout = Arc::new(StdMutex::new(Vec::new()));
@@ -1979,21 +2013,34 @@ async fn collect_run(
         Ok::<_, BoundedError>((out.unwrap_or_default(), err.unwrap_or_default()))
     });
     let mut output = OutputDrainOwner::new(streams, admission, ticket.clone());
-    let cancel_ticket = ticket.clone();
+    let was_output_completed = output_completed.clone();
     let collect = async move {
+        tokio::pin!(stop);
         let mut exit = authority.exit_receiver();
         let report = finished_report(&mut exit);
         tokio::pin!(report);
-        let (stdout, stderr, report) = tokio::select! {
-            streams = tokio::time::timeout_at(deadline, output.stream()) => {
+        enum Selection {
+            Streams(Result<Result<(Vec<u8>, Vec<u8>), BoundedError>, tokio::time::error::Elapsed>),
+            Report(Result<Result<ExitReport, watch::error::RecvError>, tokio::time::error::Elapsed>),
+            Stopped(BoundedStop),
+        }
+        let selected = tokio::select! {
+            streams = tokio::time::timeout_at(deadline, output.stream()) => Selection::Streams(streams),
+            report = tokio::time::timeout_at(deadline, &mut report) => Selection::Report(report),
+            reason = &mut stop => Selection::Stopped(reason),
+        };
+        let (stdout, stderr, report) = match selected {
+            Selection::Streams(streams) => {
                 let (stdout, stderr) = match streams {
                     Ok(Ok(streams)) => {
                         output.streams_completed();
+                        was_output_completed.store(true, Ordering::SeqCst);
                         if let Some(ticket) = ticket.as_ref() {
                             ticket.output_complete().map_err(|error| BoundedError::RecoveryRequired {
                                 hold_id: ticket.hold_id,
                                 reason: error.to_string(),
                             })?;
+                            output_recorded.store(true, Ordering::SeqCst);
                         }
                         streams
                     }
@@ -2027,7 +2074,7 @@ async fn collect_run(
                 }
                 (stdout, stderr, report)
             }
-            report = tokio::time::timeout_at(deadline, &mut report) => {
+            Selection::Report(report) => {
                 let report = match report {
                     Ok(Ok(report)) => report,
                     Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
@@ -2056,11 +2103,13 @@ async fn collect_run(
                 let (stdout, stderr) = match tokio::time::timeout(OUTPUT_DRAIN_BOUND, output.stream()).await {
                     Ok(Ok(streams)) => {
                         output.streams_completed();
+                        was_output_completed.store(true, Ordering::SeqCst);
                         if let Some(ticket) = ticket.as_ref() {
                             ticket.output_complete().map_err(|error| BoundedError::RecoveryRequired {
                                 hold_id: ticket.hold_id,
                                 reason: error.to_string(),
                             })?;
+                            output_recorded.store(true, Ordering::SeqCst);
                         }
                         output.complete();
                         streams
@@ -2085,6 +2134,53 @@ async fn collect_run(
                 };
                 (stdout, stderr, report)
             }
+            Selection::Stopped(reason) => {
+                if let Err(reason) = owner.end(CONFIRM_WAIT).await {
+                    return Err(BoundedError::UnconfirmedWithOutput {
+                        reason,
+                        stdout: snapshot(&collect_stdout),
+                        stderr: snapshot(&collect_stderr),
+                    });
+                }
+                if let Some(ticket) = ticket.as_ref() {
+                    ticket.termination_confirmed().map_err(|error| BoundedError::RecoveryRequired {
+                        hold_id: ticket.hold_id,
+                        reason: error.to_string(),
+                    })?;
+                }
+                match tokio::time::timeout(OUTPUT_DRAIN_BOUND, output.stream()).await {
+                    Ok(Ok(_)) => {
+                        output.streams_completed();
+                        was_output_completed.store(true, Ordering::SeqCst);
+                        if let Some(ticket) = ticket.as_ref() {
+                            ticket.output_complete().map_err(|error| BoundedError::RecoveryRequired {
+                                hold_id: ticket.hold_id,
+                                reason: error.to_string(),
+                            })?;
+                            output_recorded.store(true, Ordering::SeqCst);
+                        }
+                        output.complete();
+                    }
+                    Ok(Err(_)) => {
+                        output.streams_abandoned();
+                        if let Some(ticket) = ticket.as_ref() {
+                            ticket.output_read_failed().map_err(|error| BoundedError::RecoveryRequired {
+                                hold_id: ticket.hold_id,
+                                reason: error.to_string(),
+                            })?;
+                        }
+                        output.complete();
+                    }
+                    Err(_) => output.drain_timed_out()?,
+                }
+                return Err(match reason {
+                    BoundedStop::Cancelled => BoundedError::Cancelled,
+                    BoundedStop::TimedOut => BoundedError::TimedOutWithOutput {
+                        stdout: snapshot(&collect_stdout),
+                        stderr: snapshot(&collect_stderr),
+                    },
+                });
+            }
         };
         match report {
             Some(Ok(Exit { status: Some(status), group: TreeEnd::Confirmed })) => {
@@ -2106,40 +2202,7 @@ async fn collect_run(
         }
     };
     tokio::pin!(collect);
-    tokio::pin!(stop);
-    let stopped = tokio::select! {
-        biased;
-        reason = &mut stop => reason,
-        result = &mut collect => return result,
-    };
-    match stopped {
-        BoundedStop::Cancelled => {
-            if let Err(reason) = owner.end(CONFIRM_WAIT).await {
-                return Err(BoundedError::UnconfirmedWithOutput {
-                    reason,
-                    stdout: snapshot(&captured_stdout),
-                    stderr: snapshot(&captured_stderr),
-                });
-            }
-            match tokio::time::timeout(OUTPUT_DRAIN_BOUND, &mut collect).await {
-                Ok(Ok(_)) => Err(BoundedError::Cancelled),
-                Ok(Err(BoundedError::OutputDrainTimedOut { .. })) => Err(BoundedError::Cancelled),
-                Ok(Err(error)) => Err(error),
-                Err(_) => {
-                    if let Some(ticket) = cancel_ticket.as_ref() {
-                        ticket.output_drain_timed_out().map_err(|error| BoundedError::RecoveryRequired {
-                            hold_id: ticket.hold_id,
-                            reason: error.to_string(),
-                        })?;
-                    }
-                    Err(BoundedError::Cancelled)
-                }
-            }
-        }
-        BoundedStop::TimedOut => Err(BoundedError::TimedOutWithOutput {
-            stdout: snapshot(&captured_stdout), stderr: snapshot(&captured_stderr),
-        }),
-    }
+    collect.await
 }
 
 fn snapshot(output: &Arc<StdMutex<Vec<u8>>>) -> Vec<u8> {
@@ -2250,7 +2313,7 @@ async fn supervise(
     exit: watch::Sender<ExitReport>,
     leader_waits: Arc<AtomicUsize>,
     kernel: Arc<dyn Kernel>,
-    held: Box<dyn Send>,
+    held: Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>>,
 ) {
     // One leader wait for the child's whole life. Each request below only
     // loops back to the select; it never starts another wait, so a burst of
@@ -2302,7 +2365,7 @@ async fn supervise(
                         let confirmed = end == TreeEnd::Confirmed;
                         exit.send_replace(Some(Ok(Exit { status: None, group: end })));
                         if confirmed {
-                            drop(held);
+                            ProcessAuthority::release_retained(&held);
                         } else {
                             retain_unconfirmed(control, &mut group, &exit, None, held).await;
                         }
@@ -2316,7 +2379,7 @@ async fn supervise(
                 let confirmed = end == TreeEnd::Confirmed;
                 exit.send_replace(Some(Ok(Exit { status: Some(status), group: end })));
                 if confirmed {
-                    drop(held);
+                    ProcessAuthority::release_retained(&held);
                 } else {
                     retain_unconfirmed(control, &mut group, &exit, Some(status), held).await;
                 }
@@ -2388,13 +2451,13 @@ async fn retain_unconfirmed(
     group: &mut Group,
     exit: &watch::Sender<ExitReport>,
     status: Option<ExitStatus>,
-    held: Box<dyn Send>,
+    held: Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>>,
 ) {
     while let Some(Control::Kill) = control.recv().await {
         group.signal();
         if group.confirm(CONFIRM_WAIT).await == TreeEnd::Confirmed {
             exit.send_replace(Some(Ok(Exit { status, group: TreeEnd::Confirmed })));
-            drop(held);
+            ProcessAuthority::release_retained(&held);
             return;
         }
     }
@@ -3316,6 +3379,31 @@ mod run_bounded_tests {
     }
 
     #[tokio::test]
+    async fn a_managed_operation_timeout_drains_after_termination_without_creating_a_stale_hold() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (recovery, _storage) = recovery_fixture(dir.path());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf ready; exec 1>&- 2>&-; exec sleep 30"]);
+
+        let result = run_bounded_with(
+            &mut command,
+            Duration::from_millis(150),
+            1024,
+            std::future::pending(),
+            Some(checkout.to_str().unwrap()),
+            &registry,
+            start_tree,
+        )
+        .await;
+
+        assert!(matches!(result, Err(BoundedError::TimedOutWithOutput { ref stdout, .. }) if stdout == b"ready"), "unexpected result: {result:?}");
+        assert!(recovery.unresolved().is_empty(), "pipe EOF preceded the operation deadline, but confirmed termination resolves the completed output intent");
+    }
+
+    #[tokio::test]
     #[cfg(target_os = "linux")]
     async fn confirmed_managed_group_with_a_writer_past_drain_bound_keeps_a_restart_safe_hold() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3578,6 +3666,8 @@ exec sleep 30"#,
             std::future::pending(),
             admission,
             None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         )
         .await;
         assert!(

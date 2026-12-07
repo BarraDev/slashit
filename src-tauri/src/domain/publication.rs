@@ -43,6 +43,10 @@ pub struct PrPublication {
     /// a `Pending` or `Unknown` record compares against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_before: Option<String>,
+    /// Sanitized identity of the push destination observed before this
+    /// request. Legacy records have no trustworthy destination provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_destination: Option<String>,
     pub state: PublicationState,
     pub requested_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -100,6 +104,7 @@ impl PrPublication {
             branch,
             pr_url,
             remote_before,
+            push_destination: None,
             state: PublicationState::Pending {},
             requested_at: now,
             updated_at: now,

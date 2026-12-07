@@ -100,6 +100,26 @@ impl ResourceHoldRecord {
             (self.state == ResourceHoldState::Resolved) == self.resolution.is_some(),
             "resource recovery state and resolution provenance disagree"
         );
+        match &self.resolution {
+            Some(ResourceHoldResolution::VerifiedCleanup { .. }) => anyhow::ensure!(
+                self.termination_confirmed
+                    && matches!(
+                        self.output,
+                        ResourceOutputState::Complete | ResourceOutputState::ReadFailed
+                    )
+                    && self.reason != ResourceHoldReason::OutputDrainTimedOut,
+                "verified cleanup lacks confirmed termination or completed output"
+            ),
+            Some(ResourceHoldResolution::HumanAcceptedResidualRisk {
+                decision_id,
+                provenance,
+                ..
+            }) => anyhow::ensure!(
+                !decision_id.is_nil() && !provenance.trim().is_empty(),
+                "human resolution lacks decision provenance"
+            ),
+            None => {}
+        }
         Ok(())
     }
 }
@@ -573,6 +593,37 @@ mod tests {
             persisted.resolution,
             Some(ResourceHoldResolution::HumanAcceptedResidualRisk { .. })
         ));
+    }
+
+    #[test]
+    fn persisted_verified_cleanup_requires_the_creation_evidence() {
+        let (recovery, _dir, root) = fixture();
+        let (ticket, active) = recovery
+            .begin(None, &root.join("checkout-a"), ResourceHoldAccess::Exclusive)
+            .unwrap();
+        ticket.output_complete().unwrap();
+        ticket.termination_confirmed().unwrap();
+        drop(active);
+        let valid = recovery.lock().get(&ticket.hold_id).unwrap().clone();
+        assert!(valid.validate().is_ok());
+
+        let mut invalid = valid.clone();
+        invalid.termination_confirmed = false;
+        assert!(invalid.validate().is_err());
+        let mut invalid = valid.clone();
+        invalid.output = ResourceOutputState::Pending;
+        assert!(invalid.validate().is_err());
+        let mut invalid = valid;
+        invalid.reason = ResourceHoldReason::OutputDrainTimedOut;
+        assert!(invalid.validate().is_err());
+        let storage = recovery.storage.clone();
+        let mut invalid = recovery.lock().get(&ticket.hold_id).unwrap().clone();
+        invalid.termination_confirmed = false;
+        storage.save_resource_recovery_record(&invalid).unwrap();
+        assert!(
+            ResourceRecovery::open(storage).is_err(),
+            "startup must retain protection by refusing inconsistent persisted resolution evidence"
+        );
     }
 
     #[test]

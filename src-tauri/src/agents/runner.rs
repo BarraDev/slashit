@@ -1091,9 +1091,12 @@ pub struct ClaudeRunner {
     /// `wait()`'s return value.
     exit_status: Arc<RwLock<ExitStatusInfo>>,
     /// The task writing the prompt to the child's stdin. Started at spawn;
-    /// [`Self::wait`] joins it once the child has exited, and [`Self::kill`]
-    /// and `Drop` abort it.
+    /// [`Self::wait`] joins it once the child has exited. Cancellation stops
+    /// further writes; the ProcessAuthority retains stdin until termination is
+    /// confirmed.
     prompt_writer: Mutex<Option<tauri::async_runtime::JoinHandle<Result<(), String>>>>,
+    prompt_stdin: Arc<Mutex<Option<tokio::process::ChildStdin>>>,
+    prompt_cancel: tokio::sync::watch::Sender<bool>,
     /// Set by the writer once the whole prompt is in the pipe, before it
     /// closes its end. A child cannot see EOF before this is set, so a child
     /// that has exited while it is still unset left without the whole
@@ -1114,9 +1117,7 @@ pub struct ClaudeRunner {
 }
 
 impl Drop for ClaudeRunner {
-    /// The writer is a detached task holding the pipe's write end. It ends
-    /// by itself when the child's end closes, but a process outside the
-    /// child's group can hold that end open, so it is not left to chance.
+    /// The authority owns the pipe until managed termination is confirmed.
     ///
     /// The reader task holds a clone of `authority` for as long as stdout is
     /// open, so dropping this runner does not close the control channel. The
@@ -1127,9 +1128,8 @@ impl Drop for ClaudeRunner {
         } else {
             self.authority.request_kill();
         }
-        if let Some(writer) = self.prompt_writer.get_mut().take() {
-            writer.abort();
-        }
+        let _ = self.prompt_cancel.send(true);
+        self.prompt_writer.get_mut().take();
     }
 }
 
@@ -1446,6 +1446,10 @@ impl ClaudeRunner {
             ..
         } = launched;
 
+        let prompt_stdin = Arc::new(Mutex::new(Some(stdin)));
+        let _ = authority.retain_until_confirmed(Box::new(prompt_stdin.clone()));
+        let (prompt_cancel, prompt_cancel_rx) = tokio::sync::watch::channel(false);
+
         let (event_tx, first_subscriber) = broadcast::channel(512);
         let prompt_written = Arc::new(AtomicBool::new(false));
         // An Auto run is held to the mode it asked for; see `auto_mode_mismatch`.
@@ -1467,6 +1471,8 @@ impl ClaudeRunner {
             raw_stderr: Arc::new(RwLock::new(String::new())),
             exit_status: Arc::new(RwLock::new(None)),
             prompt_writer: Mutex::new(None),
+            prompt_stdin: prompt_stdin.clone(),
+            prompt_cancel,
             prompt_written: prompt_written.clone(),
             prompt_failure: Arc::new(RwLock::new(None)),
             mode_mismatch: Arc::new(RwLock::new(None)),
@@ -1478,7 +1484,7 @@ impl ClaudeRunner {
         *runner.reader_handle.lock().await = Some(handle);
         *runner.stderr_handle.lock().await = Some(Self::start_stderr_drain(stderr));
         *runner.prompt_writer.lock().await =
-            Some(Self::start_prompt_writer(stdin, config.prompt, prompt_written));
+            Some(Self::start_prompt_writer(prompt_stdin, config.prompt, prompt_written, prompt_cancel_rx));
 
         Ok(runner)
     }
@@ -1491,29 +1497,60 @@ impl ClaudeRunner {
     /// had read everything. Rust ignores `SIGPIPE`, so that arrives as an
     /// error here rather than as a signal that ends this process.
     fn start_prompt_writer(
-        mut stdin: tokio::process::ChildStdin,
+        stdin: Arc<Mutex<Option<tokio::process::ChildStdin>>>,
         prompt: String,
         written: Arc<AtomicBool>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
         tauri::async_runtime::spawn(async move {
-            stdin
-                .write_all(prompt.as_bytes())
-                .await
-                .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?;
-            // A no-op on Unix, where `write_all` returns only once the bytes
-            // are in the pipe. On Windows, tokio's `ChildStdin` hands each
-            // write to the blocking pool and reports it done at once, so a
-            // failed write only surfaces here.
-            stdin
-                .flush()
-                .await
-                .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?;
+            let bytes = prompt.as_bytes();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                if *cancel.borrow() {
+                    return Err("Prompt delivery was cancelled before it completed".into());
+                }
+                let mut guard = stdin.lock().await;
+                let Some(pipe) = guard.as_mut() else {
+                    return Err("claude's stdin closed before the prompt was delivered".into());
+                };
+                let count = tokio::select! {
+                    changed = cancel.changed() => {
+                        let _ = changed;
+                        return Err("Prompt delivery was cancelled before it completed".into());
+                    }
+                    result = pipe.write(&bytes[offset..]) => result
+                        .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?,
+                };
+                if count == 0 {
+                    return Err("claude's stdin closed before the prompt was delivered".into());
+                }
+                offset += count;
+            }
+            // On Windows, tokio's `ChildStdin` hands writes to the blocking
+            // pool, so a failed write may surface here during flush.
+            let mut guard = stdin.lock().await;
+            let Some(pipe) = guard.as_mut() else {
+                return Err("claude's stdin closed before the prompt was delivered".into());
+            };
+            tokio::select! {
+                changed = cancel.changed() => {
+                    let _ = changed;
+                    return Err("Prompt delivery was cancelled before it completed".into());
+                }
+                result = pipe.flush() => result
+                    .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?,
+            }
             // Before the close, so it is set by the time the child can see
             // EOF. See `finish_prompt_writer`.
             written.store(true, Ordering::SeqCst);
-            drop(stdin);
+            drop(guard);
+            stdin.lock().await.take();
             Ok(())
         })
+    }
+
+    async fn close_prompt_stdin(&self) {
+        self.prompt_stdin.lock().await.take();
     }
 
     /// Why the prompt did not reach the child, if it did not. Only known once
@@ -1529,17 +1566,13 @@ impl ClaudeRunner {
     /// Join the prompt writer once the child has exited, and say why the
     /// prompt did not arrive if it did not.
     ///
-    /// With the child gone, a writer that has not yet written everything
-    /// never will: whatever is left had no reader. It usually fails with
-    /// `EPIPE` by itself, but a descendant outside the child's process group
-    /// could still hold the read end open without reading it, and joining a
-    /// writer blocked on that would never return. So an unfinished writer
-    /// is aborted rather than awaited. One that has written everything only
-    /// has its close left to do, and is simply joined.
+    /// Once termination is confirmed, cancel an unfinished writer before
+    /// joining it. The authority releases its retained stdin only at that
+    /// point, so an unconfirmed process cannot see premature EOF.
     async fn finish_prompt_writer(&self) -> Option<String> {
         let writer = self.prompt_writer.lock().await.take()?;
         if !self.prompt_written.load(Ordering::SeqCst) {
-            writer.abort();
+            let _ = self.prompt_cancel.send(true);
         }
         match writer.await {
             Ok(Ok(())) => None,
@@ -1642,21 +1675,34 @@ impl ClaudeRunner {
         *self.exit_status.read().await
     }
 
+    /// Whether the supervisor positively confirmed termination of the
+    /// managed process tree, independent of the provider's exit status.
+    pub async fn termination_confirmed(&self) -> bool {
+        matches!(
+            self.exit_report().await,
+            Ok(Exit {
+                group: TreeEnd::Confirmed,
+                ..
+            })
+        )
+    }
+
     /// End the run, and everything it started, and confirm it.
     ///
     /// Ends the process tree through its [`ProcessAuthority`], the same path
     /// every other provider takes. `Ok` means the supervisor confirmed the tree
-    /// ended, and it is positive evidence only. The prompt writer is aborted
-    /// after the tree is ended, so the child never sees a truncated prompt end
-    /// in EOF. A later [`wait`](Self::wait) still joins it and reports the run as failed.
+    /// ended, and it is positive evidence only. The writer is cancelled first;
+    /// stdin is released only after confirmation. A later [`wait`](Self::wait)
+    /// still joins it and reports the run as failed.
     pub async fn kill(&self) -> Result<(), String> {
+        let _ = self.prompt_cancel.send(true);
         let killed = self
             .authority
             .end(TERMINATION_BOUND)
             .await
             .map_err(|e| format!("Failed to kill claude: {e}"));
-        if let Some(writer) = self.prompt_writer.lock().await.as_ref() {
-            writer.abort();
+        if killed.is_ok() {
+            self.close_prompt_stdin().await;
         }
         killed
     }
@@ -1689,8 +1735,10 @@ impl ClaudeRunner {
         // An exit whose tree it could not confirm ended is a failed run.
         let Exit { status, group } = self.exit_report().await?;
         if let TreeEnd::Unconfirmed(reason) = group {
+            let _ = self.prompt_cancel.send(true);
             return Err(format!("The provider's process tree was not confirmed ended: {reason}"));
         }
+        self.close_prompt_stdin().await;
 
         // Stderr has been draining since spawn (see `start_program`), so a
         // child with a lot to say can still reach the exit waited for above.
@@ -4472,6 +4520,62 @@ mod tests {
 
         let error = bounded("wait after kill", &runner).await.expect_err("a killed run failed");
         assert!(!error.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_partial_prompt_keeps_stdin_open_while_termination_is_unconfirmed() {
+        let dir = TempDir::new().unwrap();
+        let gate = dir.path().join("begin-reading");
+        let reading = dir.path().join("reader-ready");
+        let eof = dir.path().join("stdin-eof");
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "while [ ! -e \"$GATE\" ]; do sleep 0.01; done; touch \"$READER_READY\"; cat >/dev/null; touch \"$EOF_MARKER\""])
+            .env("GATE", &gate)
+            .env("READER_READY", &reading)
+            .env("EOF_MARKER", &eof)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let (control, _controls) = tokio::sync::mpsc::unbounded_channel();
+        let (_exit_tx, exit_rx) = tokio::sync::watch::channel(None);
+        let authority = crate::process_tree::ProcessAuthority::new(control, exit_rx);
+        let retained = authority.retained_resources();
+        assert!(authority.retain_until_confirmed(Box::new(stdin.clone())));
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let writer = ClaudeRunner::start_prompt_writer(
+            stdin,
+            filler(UNBUFFERABLE_PROMPT),
+            Arc::new(AtomicBool::new(false)),
+            cancel_rx,
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!writer.inner().is_finished(), "the test prompt must be partially written and blocked");
+        cancel.send(true).unwrap();
+        assert!(writer.await.unwrap().is_err(), "cancellation stops further prompt delivery");
+        assert!(child.try_wait().unwrap().is_none(), "the provider remains alive while its termination is unconfirmed");
+        assert!(!eof.exists(), "cancelling the writer must not close the retained pipe");
+
+        std::fs::write(&gate, b"read").unwrap();
+        tokio::time::timeout(DEADLINE, async {
+            while !reading.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the provider entered its stdin reader");
+        assert!(!eof.exists(), "the live reader still has no EOF before ownership is confirmed");
+        crate::process_tree::ProcessAuthority::release_retained(&retained);
+        tokio::time::timeout(DEADLINE, async {
+            while !eof.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("confirmed cleanup releases stdin and the reader observes EOF");
+        child.wait().await.unwrap();
     }
 
     /// Kills whatever process it names when dropped, so a failed assertion

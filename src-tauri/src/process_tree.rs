@@ -638,11 +638,33 @@ pub(crate) type ExitReport = Option<Result<Exit, String>>;
 pub(crate) struct ProcessAuthority {
     control: mpsc::UnboundedSender<Control>,
     exit: watch::Receiver<ExitReport>,
+    retained: Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>>,
 }
 
 impl ProcessAuthority {
     pub(crate) fn new(control: mpsc::UnboundedSender<Control>, exit: watch::Receiver<ExitReport>) -> Self {
-        Self { control, exit }
+        Self {
+            control,
+            exit,
+            retained: Arc::new(std::sync::Mutex::new(Some(Vec::new()))),
+        }
+    }
+
+    pub(crate) fn retain_until_confirmed(&self, resource: Box<dyn Send>) -> bool {
+        let mut retained = self.retained.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(resources) = retained.as_mut() else {
+            return false;
+        };
+        resources.push(resource);
+        true
+    }
+
+    pub(crate) fn retained_resources(&self) -> Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>> {
+        self.retained.clone()
+    }
+
+    pub(crate) fn release_retained(resources: &std::sync::Mutex<Option<Vec<Box<dyn Send>>>>) {
+        resources.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     }
 
     /// The supervisor's reports, from the current one on.
