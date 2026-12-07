@@ -9,12 +9,11 @@ use crate::domain::{
 use chrono::Utc;
 pub use uuid::Uuid;
 
-/// The one process-global lock for every `--lib` unit test that mutates
-/// process-wide `PATH` to install a fake command shim (a fixture `claude` or
-/// `gh` binary at the front of `PATH`).
+/// The one process-global lock for every `--lib` unit test that changes
+/// process environment state, including fake command shims on `PATH`.
 ///
-/// `PATH` belongs to the whole test *process*, not to any one module. Before
-/// this lock existed, `queue::executor`'s review-lifecycle tests and
+/// The environment belongs to the whole test *process*, not to any one module.
+/// Before this lock existed, `queue::executor`'s review-lifecycle tests and
 /// `commands::pr`'s repo-level PR-creation tests each guarded their own PATH
 /// mutation with a private, module-local `static PATH_LOCK` of the same
 /// name. Two distinct `Mutex`es do not serialize against each other, so
@@ -34,13 +33,9 @@ pub use uuid::Uuid;
 /// its pidfile being written (`fixture never wrote its pid file; the
 /// blocking role was never reached`).
 ///
-/// Every test in this crate that mutates process-global `PATH` (or removes
-/// it) to install a fake command must acquire this lock -- not a private
-/// one -- before saving/mutating `PATH`, and must not release it until
-/// `PATH` has been fully restored to what it was before the mutation
-/// (typically by holding the guard for the test's whole body, so an owning
-/// fixture's `Drop` impl runs and restores `PATH` before the lock itself is
-/// released).
+/// Every test in this crate that mutates a process-global environment variable
+/// must acquire this lock before saving or changing it, and hold it until the
+/// original value is restored. A fake command fixture keeps it for its lifetime.
 ///
 /// `#[cfg(test)]`: this is compiled only when building the crate's own unit
 /// test binary (`cargo test -p slashit-ui --lib`), never into the release
@@ -1006,6 +1001,7 @@ pub fn create_test_task(title: &str) -> Task {
         pending_republish: None,
         pr_create_unconfirmed: None,
         pr_publication: None,
+        merged_delivery_hold: None,
         pr_reply_records: Vec::new(),
         local_integration: None,
         cleanup_in_flight: false,

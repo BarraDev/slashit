@@ -442,12 +442,53 @@ fn record_write_failure(error: RecordWriteError) -> String {
 /// A record already `Published` for this exact commit, branch and pull request
 /// is left as it is. An unreconciled record for anything else is not
 /// overwritten, because its outcome is still unknown; the caller refuses.
+#[cfg(test)]
 pub(in crate::commands::pr) async fn record_approved_publication(
     state: &crate::AppState,
     task_id: Uuid,
     branch: &str,
     commit: &str,
     pr_url: &str,
+) -> Result<(), String> {
+    record_approved_publication_inner(state, task_id, branch, commit, pr_url, None).await
+}
+
+/// Record an approved-existing-PR publication from a fresh observation of
+/// the same push URL used by its pinned push.
+pub(in crate::commands::pr) async fn record_approved_publication_on_observed_remote(
+    state: &crate::AppState,
+    task_id: Uuid,
+    branch: &str,
+    commit: &str,
+    pr_url: &str,
+    remote_head: Option<String>,
+) -> Result<(), String> {
+    let working_dir = resolve_repository_dir(state, task_id).await?;
+    if commit_on_remote(&working_dir, commit, &remote_head).await != Some(true) {
+        return Err(format!(
+            "The publication of {} to {} is not confirmed by the push remote. It stays unsettled until GitHub confirms it.",
+            short_commit(commit), pr_url
+        ));
+    }
+    let remote = RemoteBranch::from_observed_tip(&working_dir, remote_head);
+    record_approved_publication_inner(
+        state,
+        task_id,
+        branch,
+        commit,
+        pr_url,
+        Some(remote),
+    )
+    .await
+}
+
+async fn record_approved_publication_inner(
+    state: &crate::AppState,
+    task_id: Uuid,
+    branch: &str,
+    commit: &str,
+    pr_url: &str,
+    mut observed_remote: Option<RemoteBranch>,
 ) -> Result<(), String> {
     let existing = state
         .task
@@ -478,12 +519,17 @@ pub(in crate::commands::pr) async fn record_approved_publication(
     let mut delivered = Vec::new();
     if settles_matching {
         // Settling an unsettled record is a claim that the remote holds the commit.
-        // The caller's read is not taken as proof here: the remote is read again,
-        // and a record the remote does not confirm stays as it is (Pending or Unknown).
+        // A caller that observed the exact push URL supplies that read here;
+        // other publication paths refresh their configured origin.
         // The read precedes the compare-and-set write below. The settled record does not
         // store that read; a remote move between the two is a residual limit (module docs).
         let working_dir = resolve_repository_dir(state, task_id).await?;
-        let remote = RemoteBranch::refresh(&working_dir, Some(branch)).await;
+        if observed_remote.is_none() {
+            observed_remote = Some(RemoteBranch::refresh(&working_dir, Some(branch)).await);
+        }
+        let remote = observed_remote
+            .as_ref()
+            .expect("the publication settlement has a remote observation");
         let head = remote_head_of(&remote)?;
         if commit_on_remote(&working_dir, commit, &head).await != Some(true) {
             return Err(format!(
@@ -519,6 +565,139 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         },
     };
     write_publication_settling(state, task_id, existing.as_ref(), &record, &delivered)
+        .await
+        .map_err(record_write_failure)
+}
+
+/// Persist the approved existing-PR delivery before its push. The caller has
+/// already observed the push remote and records that exact head for recovery.
+pub(in crate::commands::pr) async fn begin_approved_publication(
+    state: &crate::AppState,
+    task_id: Uuid,
+    branch: &str,
+    commit: &str,
+    pr_url: &str,
+    remote_before: Option<String>,
+) -> Result<PrPublication, String> {
+    let key = crate::pr_status::PrKey::from_pr_url(pr_url)
+        .ok_or_else(|| "The existing pull request has no canonical GitHub identity.".to_string())?;
+    let canonical_url = format!("https://github.com/{}/pull/{}", key.repo, key.number);
+    let existing = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .and_then(|task| task.pr_publication.clone());
+    if existing.as_ref().is_some_and(PrPublication::needs_reconciliation) {
+        return Err("An earlier publication is still unsettled; reconcile it before pushing again.".to_string());
+    }
+    let record = PrPublication::pending(
+        Uuid::new_v4(),
+        commit.to_string(),
+        branch.to_string(),
+        canonical_url,
+        remote_before,
+        chrono::Utc::now(),
+    );
+    write_publication(state, task_id, existing.as_ref(), &record)
+        .await
+        .map_err(|error| format!("{}. Nothing was pushed.", record_write_failure(error)))?;
+    Ok(record)
+}
+
+/// Settle a prior approved-existing-PR request from a fresh read of the same
+/// push remote. A Published result must still pass the usual remote read-back
+/// and review-fix settlement path before it is accepted.
+pub(in crate::commands::pr) async fn reconcile_approved_publication(
+    state: &crate::AppState,
+    task_id: Uuid,
+    working_dir: &str,
+    branch: &str,
+    commit: &str,
+    pr_url: &str,
+    remote_head: Option<String>,
+) -> Result<bool, String> {
+    let existing = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .and_then(|task| task.pr_publication.clone());
+    let Some(record) = existing.filter(PrPublication::needs_reconciliation) else {
+        return Ok(false);
+    };
+    let remote_now = Ok(remote_head.clone());
+    let on_remote = commit_on_remote(working_dir, &record.commit, &remote_head).await;
+    let Some(settled_state) = reconcile(&record, &remote_now, on_remote) else {
+        return Err(format!(
+            "The earlier publication of {} to {} is still unsettled; the remote could not confirm its outcome.",
+            short_commit(&record.commit), record.pr_url
+        ));
+    };
+    let updated = PrPublication {
+        state: settled_state,
+        updated_at: chrono::Utc::now(),
+        settled_from_unknown: settled_from_unknown_of(&record),
+        ..record.clone()
+    };
+    let same_request = record.commit == commit
+        && record.branch == branch
+        && crate::pr_status::same_pr_url(&record.pr_url, pr_url);
+    if updated.state == (PublicationState::Published {}) {
+        record_approved_publication_on_observed_remote(
+            state,
+            task_id,
+            &record.branch,
+            &record.commit,
+            &record.pr_url,
+            remote_head,
+        )
+        .await?;
+        if same_request {
+            return Ok(true);
+        }
+    } else {
+        write_publication_settling(state, task_id, Some(&record), &updated, &[])
+            .await
+            .map_err(record_write_failure)?;
+    }
+    Err(format!(
+        "An earlier publication of {} to {} was reconciled. Nothing was pushed for the current request; retry it to publish {}.",
+        short_commit(&record.commit), record.pr_url, short_commit(commit)
+    ))
+}
+
+/// Identity needed to read the right push remote before reconciling an
+/// interrupted approved-existing-PR request.
+pub(in crate::commands::pr) async fn pending_approved_publication_identity(
+    state: &crate::AppState,
+    task_id: Uuid,
+) -> Option<(String, String)> {
+    state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_id)
+        .and_then(|task| task.pr_publication.as_ref())
+        .filter(|record| record.needs_reconciliation())
+        .map(|record| (record.branch.clone(), record.commit.clone()))
+}
+
+/// Keep a request that passed its pre-push write from blocking future work
+/// when approval or ownership changes at the final gate before git starts.
+pub(in crate::commands::pr) async fn refuse_approved_publication_before_push(
+    state: &crate::AppState,
+    task_id: Uuid,
+    pending: &PrPublication,
+    reason: String,
+) -> Result<(), String> {
+    let mut refused = pending.clone();
+    refused.state = PublicationState::Refused { reason };
+    refused.updated_at = chrono::Utc::now();
+    write_publication(state, task_id, Some(pending), &refused)
         .await
         .map_err(record_write_failure)
 }

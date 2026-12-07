@@ -415,6 +415,11 @@ impl AppPaths {
         self.config_dir.join(format!("{project_id}.import-pending"))
     }
 
+    /// Durable holds for managed executions whose resource is still unresolved.
+    pub fn resource_recovery_file(&self, hold_id: Uuid) -> PathBuf {
+        self.config_dir.join(format!("resource-hold-{hold_id}.json"))
+    }
+
     pub fn conversation_file(&self, conversation_id: Uuid) -> PathBuf {
         self.conversations_dir().join(format!("{conversation_id}.json"))
     }
@@ -603,7 +608,7 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 /// take it with `blocking_lock()`; they are plain `#[test]` functions with no
 /// runtime on the thread, so that cannot deadlock.
 #[cfg(test)]
-pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) use crate::test_helpers::PATH_LOCK as ENV_LOCK;
 
 #[cfg(test)]
 mod tests {

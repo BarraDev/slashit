@@ -57,6 +57,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 use tokio::sync::{broadcast, Mutex, OnceCell, RwLock};
 use tokio::task::JoinHandle;
@@ -184,6 +185,7 @@ async fn check_opencode_version(
     program: &str,
     cwd: &std::path::Path,
     env: &[(String, String)],
+    task_id: Option<Uuid>,
 ) -> Result<(), String> {
     let mut command = crate::host_process::tokio_command(program);
     command
@@ -198,7 +200,24 @@ async fn check_opencode_version(
     // next probe, so an unresolved probe cannot be bypassed by a retry.
     let key = cwd.to_string_lossy().into_owned();
     use crate::acp::v1::process::BoundedError;
-    let stdout = match crate::acp::v1::process::run_bounded_on(&key, &mut command, VERSION_PROBE_TIMEOUT, VERSION_PROBE_MAX_OUTPUT, std::future::pending()).await {
+    let result = match task_id {
+        Some(task_id) => crate::acp::v1::process::run_bounded_shared_on_for_task(
+            task_id,
+            &key,
+            &mut command,
+            VERSION_PROBE_TIMEOUT,
+            VERSION_PROBE_MAX_OUTPUT,
+            std::future::pending(),
+        ).await,
+        None => crate::acp::v1::process::run_bounded_shared_on(
+            &key,
+            &mut command,
+            VERSION_PROBE_TIMEOUT,
+            VERSION_PROBE_MAX_OUTPUT,
+            std::future::pending(),
+        ).await,
+    };
+    let stdout = match result {
         Ok(run) if run.status.success() => run.stdout,
         // The probe's tree stays retained for recovery. Its start is refused,
         // because a process that may still run must not share the start.
@@ -211,6 +230,9 @@ async fn check_opencode_version(
         Err(BoundedError::ExitStatusUnavailable { reason, .. }) => {
             return Err(format!("The OpenCode version probe ended, but its exit status is unavailable: {reason}"));
         }
+        Err(BoundedError::RecoveryRequired { hold_id, reason }) => {
+            return Err(format!("The OpenCode version probe needs resource recovery for hold {hold_id}: {reason}"));
+        }
         // A probe that did not start, including a refusal by an earlier tree on
         // this checkout, fails the start rather than passing as success.
         Err(BoundedError::NotStarted(reason)) => {
@@ -222,6 +244,7 @@ async fn check_opencode_version(
             | BoundedError::OutputTooLarge(_)
             | BoundedError::Read(_)
             | BoundedError::TimedOutWithOutput { .. }
+            | BoundedError::OutputDrainTimedOut { .. }
             | BoundedError::Cancelled,
         ) => return Ok(()),
     };
@@ -263,7 +286,7 @@ pub struct OpenCodeRunConfig {
 pub struct OpenCodeRunner {
     connection: Connection,
     /// Keeps the checkout resource active until this runner is dropped.
-    _resource_registration: crate::acp::v1::process::ResourceRegistration<'static>,
+    _resource_registration: crate::acp::v1::process::ResourceRegistration,
     session: SessionRef,
     events: broadcast::Sender<CodingRunEvent>,
     /// The receiver created with the channel, handed to the first
@@ -393,6 +416,24 @@ impl OpenCodeRunner {
         lease: Option<ProviderLease>,
         register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
+        Self::start_registered_with_task(config, lease, None, register).await
+    }
+
+    pub async fn start_registered_for_task(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Uuid,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        Self::start_registered_with_task(config, lease, Some(task_id), register).await
+    }
+
+    async fn start_registered_with_task(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Option<Uuid>,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
         // Checked before anything starts, so a run without a model never
         // spawns OpenCode.
         let model = config.model.clone().ok_or_else(|| {
@@ -422,11 +463,19 @@ impl OpenCodeRunner {
             request_timeout: REQUEST_TIMEOUT,
             permission_timeout: PERMISSION_TIMEOUT,
         };
-        check_opencode_version(&spec.program, &spec.cwd, &spec.env)
+        check_opencode_version(&spec.program, &spec.cwd, &spec.env, task_id)
             .await
             .map_err(LaunchError::before_spawn)?;
         let resource = spec.cwd.to_string_lossy().into_owned();
-        let admission = crate::acp::v1::process::reserve_resource(&resource).await.map_err(|()| {
+        let admission_result = match task_id {
+            Some(task_id) => crate::acp::v1::process::reserve_task_resource(
+                task_id,
+                &resource,
+                crate::acp::v1::process::ResourceAccess::Exclusive,
+            ).await,
+            None => crate::acp::v1::process::reserve_resource(&resource).await,
+        };
+        let admission = admission_result.map_err(|()| {
             LaunchError::before_spawn(
                 "an earlier process on this Task Checkout is not confirmed ended; the run was not started",
             )
@@ -438,7 +487,16 @@ impl OpenCodeRunner {
             Box::new(config_dir),
             |authority| {
                 resource_registration = Some(
-                    crate::acp::v1::process::register_retained_on(&resource, authority.clone()),
+                    if let Some(task_id) = task_id {
+                        crate::acp::v1::process::register_retained_task_on(
+                            task_id,
+                            &resource,
+                            authority.clone(),
+                            crate::acp::v1::process::ResourceAccess::Exclusive,
+                        )
+                    } else {
+                        crate::acp::v1::process::register_retained_on(&resource, authority.clone())
+                    },
                 );
                 register(authority);
             },
@@ -1067,7 +1125,7 @@ mod tests {
         let key = cwd.path().to_string_lossy().into_owned();
         crate::acp::v1::process::retain_for_test(&key, crate::process_tree::fake_authority(|_| false).0);
         // Negative control: the `BoundedError::NotStarted` arm returns `Ok(())`.
-        let result = check_opencode_version(&program, cwd.path(), &[]).await;
+        let result = check_opencode_version(&program, cwd.path(), &[], None).await;
         assert!(result.is_err(), "a refused probe must refuse the start: {result:?}");
     }
 

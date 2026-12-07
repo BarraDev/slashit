@@ -12,6 +12,7 @@
 //! Written against CodeRabbit CLI 0.9.7.
 
 use super::retained_trees::{self, RetainedTrees};
+use crate::acp::v1::process::{self, RunRegistry, RETAINED};
 use serde::Deserialize;
 use std::future::Future;
 use std::sync::Arc;
@@ -163,6 +164,18 @@ pub(crate) async fn run_review(
     trees: &RetainedTrees,
     task_id: Uuid,
 ) -> CodeRabbitReview {
+    run_review_with_registry(working_dir, base_commit, cancelled, timeout, trees, task_id, &RETAINED).await
+}
+
+async fn run_review_with_registry(
+    working_dir: &str,
+    base_commit: &str,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    timeout: Duration,
+    trees: &RetainedTrees,
+    task_id: Uuid,
+    registry: &RunRegistry,
+) -> CodeRabbitReview {
     if *cancelled.borrow() {
         return CodeRabbitReview::default();
     }
@@ -187,7 +200,7 @@ pub(crate) async fn run_review(
             _ = tokio::time::sleep(timeout) => Stop::TimedOut,
         }
     };
-    supervise(review_command(working_dir, base_commit), stop, timeout, working_dir, trees, task_id).await
+    supervise(review_command(working_dir, base_commit), stop, timeout, working_dir, trees, task_id, registry).await
 }
 
 fn review_command(working_dir: &str, base_commit: &str) -> tokio::process::Command {
@@ -219,6 +232,7 @@ async fn supervise(
     resource: &str,
     trees: &RetainedTrees,
     task_id: Uuid,
+    registry: &RunRegistry,
 ) -> CodeRabbitReview {
     let registration = Arc::new(std::sync::Mutex::new(None));
     let register_slot = registration.clone();
@@ -229,9 +243,11 @@ async fn supervise(
             Stop::TimedOut => crate::acp::v1::process::BoundedStop::TimedOut,
         }
     };
-    let result = crate::acp::v1::process::run_bounded_on_registered_stoppable(
+    let result = process::run_bounded_on_registered_stoppable_shared_for_task_with_registry(
+        registry,
         &mut command,
         resource,
+        task_id,
         timeout,
         MAX_OUTPUT_BYTES,
         stop,
@@ -290,6 +306,21 @@ async fn supervise(
             });
             partial
         }
+        Err(BoundedError::OutputDrainTimedOut { stdout, stderr }) => {
+            let mut partial = parse_output(
+                &String::from_utf8_lossy(&stdout),
+                &String::from_utf8_lossy(&stderr),
+                false,
+                None,
+            );
+            partial.failure = Some(match partial.failure {
+                Some(previous) => format!(
+                    "the CodeRabbit CLI kept its output open after its process tree ended; {previous}"
+                ),
+                None => "the CodeRabbit CLI kept its output open after its process tree ended".into(),
+            });
+            partial
+        }
         Err(BoundedError::Cancelled) => CodeRabbitReview::default(),
         Err(BoundedError::Unconfirmed(reason)) => CodeRabbitReview::failed(format!(
             "the CodeRabbit CLI's processes could not be confirmed stopped, so the review is not complete: {reason}"
@@ -305,6 +336,9 @@ async fn supervise(
                 "the CodeRabbit CLI's processes could not be confirmed stopped, so the review is not complete: {reason}"
             ));
             partial
+        }
+        Err(BoundedError::RecoveryRequired { hold_id, reason }) => {
+            CodeRabbitReview::failed(format!("the CodeRabbit CLI left resource recovery hold {hold_id}: {reason}"))
         }
     }
 }
@@ -472,6 +506,8 @@ mod tests {
     struct Fixture {
         dir: tempfile::TempDir,
         _program: FakeProgram,
+        registry: RunRegistry,
+        recovery: Arc<crate::resource_recovery::ResourceRecovery>,
     }
 
     impl Fixture {
@@ -480,6 +516,15 @@ mod tests {
         async fn install(body: &str) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let here = dir.path();
+            for name in ["config", "data", "cache", "runtime"] {
+                std::fs::create_dir_all(here.join(name)).unwrap();
+            }
+            let storage = crate::config::Storage::with_paths(crate::config::paths::AppPaths::with_roots(
+                here.join("config"), here.join("data"), here.join("cache"), here.join("runtime"),
+            ));
+            let recovery = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage).unwrap());
+            let registry = RunRegistry::new();
+            registry.configure_recovery(recovery.clone()).unwrap();
             let program = FakeProgram::install(
                 "coderabbit",
                 &format!(
@@ -494,6 +539,8 @@ mod tests {
             Fixture {
                 dir,
                 _program: program,
+                registry,
+                recovery,
             }
         }
 
@@ -529,13 +576,14 @@ mod tests {
             timeout: Duration,
         ) -> (CodeRabbitReview, RetainedTrees) {
             let trees = RetainedTrees::default();
-            let review = run_review(
+            let review = run_review_with_registry(
                 self.dir.path().to_str().unwrap(),
                 "abc123",
                 cancelled,
                 timeout,
                 &trees,
                 Uuid::nil(),
+                &self.registry,
             )
             .await;
             (review, trees)
@@ -811,6 +859,7 @@ mod tests {
             fixture.dir.path().to_str().unwrap(),
             &RetainedTrees::default(),
             Uuid::nil(),
+            &fixture.registry,
         )
         .await
     }
@@ -1051,7 +1100,7 @@ mod tests {
     /// process group, so only the run's own cleanup can reach it. It keeps the
     /// output pipe open and is recorded as `descendant`.
     const WITH_ESCAPED_DESCENDANT: &str =
-        "setsid sleep 300 &\necho $! > \"$here/descendant\"\nexec sleep 300";
+        "setsid sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec sleep 300' _ \"$here/descendant\" &\nexec sleep 300";
 
     /// Ends a process a test left running, when the test ends.
     struct Kill(u32);
@@ -1087,7 +1136,7 @@ mod tests {
     #[tokio::test]
     async fn a_completed_review_whose_escaped_descendant_holds_the_output_fails_within_a_bound() {
         let fixture = Fixture::install(&format!(
-            "setsid sleep 300 &\necho $! > \"$here/descendant\"\n\
+            "setsid sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec sleep 300' _ \"$here/descendant\" &\n\
              cat <<'EVENT'\n{DONE_NONE}\nEVENT\nexit 0"
         ))
         .await;
@@ -1102,6 +1151,49 @@ mod tests {
         let review = review.expect("an escaped descendant held the run open past its bound");
         assert!(failure(&review).contains("kept its output open"));
         assert!(review.findings.is_empty());
+
+        let resource = fixture.dir.path().to_str().unwrap();
+        let mut refused_command = tokio::process::Command::new("sh");
+        refused_command.args(["-c", "exit 0"]);
+        let refused = crate::acp::v1::process::run_bounded_with(
+            &mut refused_command,
+            Duration::from_millis(100),
+            1024,
+            std::future::pending(),
+            Some(resource),
+            &fixture.registry,
+            crate::process_tree::start,
+        )
+        .await;
+        assert!(matches!(refused, Err(crate::acp::v1::process::BoundedError::NotStarted(error)) if error.kind() == std::io::ErrorKind::TimedOut));
+
+        std::process::Command::new("kill")
+            .args(["-KILL", &_escaped.0.to_string()])
+            .status()
+            .expect("end the escaped fixture and close its pipe");
+        let hold = fixture.recovery.unresolved().pop().expect("the durable resource hold remains after the escaped process exits");
+        assert!(hold.termination_confirmed, "only the managed process group was confirmed");
+        fixture.recovery.accept_residual_risk(
+            hold.id,
+            &hold.resource_path,
+            Uuid::new_v4(),
+        ).expect("explicit exact-hold resolution");
+        let mut admitted_command = tokio::process::Command::new("sh");
+        admitted_command.args(["-c", "exit 0"]);
+        assert!(
+            crate::acp::v1::process::run_bounded_with(
+                &mut admitted_command,
+                Duration::from_secs(5),
+                1024,
+                std::future::pending(),
+                Some(resource),
+                &fixture.registry,
+                crate::process_tree::start,
+            )
+            .await
+            .is_ok(),
+            "EOF from the escaped writer releases this resource"
+        );
     }
 
     /// A stop that arrives once the leader has exited, while an escaped

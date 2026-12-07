@@ -39,6 +39,7 @@ pub mod features;
 pub mod state_location;
 pub mod updater;
 pub mod gui_admission;
+pub mod resource_recovery;
 
 pub use repository::*;
 pub use repository_setup::*;
@@ -60,6 +61,7 @@ pub use qa::*;
 pub use human_review::*;
 pub use agent_requests::*;
 pub use worker_recovery::{accept_worker_result, get_worker_recovery_evidence};
+pub use resource_recovery::{accept_resource_recovery_risk, list_resource_recovery_holds};
 pub mod worker_new_attempt;
 pub use worker_new_attempt::{authorize_new_attempt, get_new_attempt_evidence, start_new_attempt};
 pub use integration::*;

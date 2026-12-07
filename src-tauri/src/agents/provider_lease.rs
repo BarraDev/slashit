@@ -226,7 +226,14 @@ mod imp {
             flags |= libc::O_CREAT | libc::O_EXCL;
         }
         // Safety: `dir` is an open descriptor and `name` is a NUL-terminated name.
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::mode_t) };
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags,
+                0o600 as libc::mode_t as libc::c_uint,
+            )
+        };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -422,7 +429,7 @@ mod imp {
     /// inside `pre_exec`, before the child executes. Any failure makes the spawn
     /// fail, so the provider never runs unrecorded.
     ///
-    /// Only these calls are made: `getpgid`, `pwrite` and `fdatasync`. No heap
+    /// Only these calls are made: `getpgid`, `pwrite` and `fsync`. No heap
     /// memory is allocated, and no lock is taken. The record is encoded into a
     /// stack buffer, and its FNV-1a check is pure integer arithmetic on that
     /// buffer. Errors come from `errno` and are not formatted here.
@@ -447,8 +454,8 @@ mod imp {
         #[cfg(all(test, unix))]
         crate::agents::provider_lease::crash_seam::child_stage(2);
         loop {
-            // Safety: `fdatasync` on a descriptor the child inherited has no other effect.
-            if unsafe { libc::fdatasync(fd) } == 0 {
+            // Safety: `fsync` on a descriptor the child inherited has no other effect.
+            if unsafe { libc::fsync(fd) } == 0 {
                 #[cfg(all(test, unix))]
                 crate::agents::provider_lease::crash_seam::child_stage(3);
                 return Ok(());

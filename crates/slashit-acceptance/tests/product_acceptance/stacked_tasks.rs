@@ -217,6 +217,7 @@ async fn stack_land_and_restack(
         parent_number,
         &json!({
             "number": parent_number, "state": "MERGED", "baseRefName": "main", "headRefName": parent_branch,
+            "headRefOid": parent_tip,
             "isCrossRepository": false, "mergeCommit": { "oid": landed },
             "mergeable": "UNKNOWN", "reviewDecision": "", "statusCheckRollup": [],
         }),

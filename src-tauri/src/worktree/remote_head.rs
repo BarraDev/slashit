@@ -216,7 +216,7 @@ async fn fetch_once(repo: &Path, refspec: &str) -> Result<Result<(), String>, St
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let resource = repo.to_string_lossy().into_owned();
-    let run = crate::acp::v1::process::run_bounded_on(
+    let run = crate::acp::v1::process::run_bounded_shared_on(
         &resource,
         &mut command,
         REMOTE_DEADLINE,
@@ -227,6 +227,7 @@ async fn fetch_once(repo: &Path, refspec: &str) -> Result<Result<(), String>, St
     .map_err(|error| {
         use crate::acp::v1::process::BoundedError;
         match error {
+            BoundedError::RecoveryRequired { hold_id, reason } => format!("git fetch needs resource recovery for hold {hold_id}: {reason}"),
             BoundedError::NotStarted(error) => format!("Failed to run git fetch: {error}"),
             BoundedError::Ended(reason) => format!("git fetch start failed after creation: {reason}"),
             BoundedError::OutputTooLarge(limit) => {
@@ -240,6 +241,9 @@ async fn fetch_once(repo: &Path, refspec: &str) -> Result<Result<(), String>, St
                 "origin did not answer within {} seconds; fetch process tree termination was confirmed",
                 REMOTE_DEADLINE.as_secs()
             ),
+            BoundedError::OutputDrainTimedOut { .. } => {
+                "git fetch process tree ended, but its output remained open past the bounded drain period".into()
+            }
             BoundedError::Cancelled => "git fetch was cancelled; its process tree was ended".into(),
             BoundedError::Unconfirmed(reason) => format!(
                 "git fetch exited, but its process tree termination is uncertain: {reason}"

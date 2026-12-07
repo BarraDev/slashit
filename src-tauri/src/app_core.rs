@@ -99,6 +99,10 @@ pub async fn build_state_with_paths(
     paths: Arc<AppPaths>,
 ) -> anyhow::Result<(AppState, StartupReport)> {
     let storage = Storage::with_paths((*paths).clone());
+    let resource_recovery = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone())?);
+    #[cfg(not(test))]
+    crate::acp::v1::process::RunRegistry::configure_resource_recovery(resource_recovery.clone())
+        .map_err(|_| anyhow::anyhow!("process recovery was already configured or process ownership is active"))?;
 
     // Config must be read before the worktree manager is built: it carries the
     // worktree placement policy, and it populates Storage's project routing
@@ -169,6 +173,7 @@ pub async fn build_state_with_paths(
         updater: commands::updater::UpdaterState::new(update_channel),
         pty: PtyState::new(),
         storage,
+        resource_recovery,
         // Installed by the caller: a webview sink in the GUI, a logging sink
         // in the daemon.
         events: Arc::new(std::sync::OnceLock::new()),

@@ -19,11 +19,12 @@ use crate::process_tree::{leader_exited, reap, reaped, start as start_tree, Grou
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use uuid::Uuid;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 #[cfg(all(test, windows))]
 static REAPER_FAULT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -371,6 +372,9 @@ pub(crate) enum BoundedError {
     /// The deadline passed while streams were open. The bounded output read so
     /// far is retained for callers that can use partial diagnostics.
     TimedOutWithOutput { stdout: Vec<u8>, stderr: Vec<u8> },
+    /// The owned process tree ended, but an escaped descendant kept a captured
+    /// output pipe open past the bounded drain period.
+    OutputDrainTimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
     /// The caller's cancellation arrived first. Its tree was ended.
     Cancelled,
     /// Its tree could not be confirmed ended. The supervisor keeps its owner.
@@ -378,6 +382,9 @@ pub(crate) enum BoundedError {
     /// Its tree could not be confirmed ended; callers may still use the
     /// bounded output produced before termination was attempted.
     UnconfirmedWithOutput { reason: String, stdout: Vec<u8>, stderr: Vec<u8> },
+    /// A durable resource hold remains because its state transition could not
+    /// be confirmed. The hold id is the Human recovery handle.
+    RecoveryRequired { hold_id: Uuid, reason: String },
 }
 
 /// Why a bounded process is being asked to stop by its caller.
@@ -386,6 +393,30 @@ pub(crate) enum BoundedStop {
     Cancelled,
     TimedOut,
 }
+
+/// Shared operations may overlap; exclusive operations protect checkout writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResourceAccess {
+    Shared,
+    Exclusive,
+}
+
+impl ResourceAccess {
+    fn conflicts(self, other: Self) -> bool {
+        self == Self::Exclusive || other == Self::Exclusive
+    }
+}
+
+impl From<ResourceAccess> for crate::resource_recovery::ResourceHoldAccess {
+    fn from(access: ResourceAccess) -> Self {
+        match access {
+            ResourceAccess::Shared => Self::Shared,
+            ResourceAccess::Exclusive => Self::Exclusive,
+        }
+    }
+}
+
+const OUTPUT_DRAIN_BOUND: Duration = Duration::from_secs(2);
 
 /// A finished run: its exit status and both of its output streams.
 #[derive(Debug)]
@@ -427,7 +458,52 @@ pub(crate) async fn run_bounded_on(
     max_output: u64,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_registered(command, resource, timeout, max_output, cancelled, |_| {}).await
+    run_bounded_on_access(resource, command, timeout, max_output, cancelled, ResourceAccess::Exclusive).await
+}
+
+/// [`run_bounded_on`] for operations compatible with other shared users of the resource.
+pub(crate) async fn run_bounded_shared_on(
+    resource: &str,
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_on_access(resource, command, timeout, max_output, cancelled, ResourceAccess::Shared).await
+}
+
+pub(crate) async fn run_bounded_shared_on_for_task(
+    task_id: Uuid,
+    resource: &str,
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_core(
+        command,
+        timeout,
+        max_output,
+        async move { cancelled.await; BoundedStop::Cancelled },
+        Some(resource),
+        ResourceAccess::Shared,
+        Some(task_id),
+        &RETAINED,
+        start_tree,
+        |_| {},
+    )
+    .await
+}
+
+async fn run_bounded_on_access(
+    resource: &str,
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+    cancelled: impl std::future::Future<Output = ()>,
+    access: ResourceAccess,
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_on_access_registered(command, resource, timeout, max_output, cancelled, access, |_| {}).await
 }
 
 /// [`run_bounded_on`] with a caller-owned Task registration. The Task registry
@@ -441,9 +517,9 @@ pub(crate) async fn run_bounded_on_registered(
     cancelled: impl std::future::Future<Output = ()>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_registered_stoppable(
+    run_bounded_on_access_registered_stoppable(
         command, resource, timeout, max_output,
-        async move { cancelled.await; BoundedStop::Cancelled }, register,
+        async move { cancelled.await; BoundedStop::Cancelled }, ResourceAccess::Exclusive, None, register,
     ).await
 }
 
@@ -457,12 +533,95 @@ pub(crate) async fn run_bounded_on_registered_stoppable(
     stop: impl std::future::Future<Output = BoundedStop>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Result<BoundedRun, BoundedError> {
+    run_bounded_on_access_registered_stoppable(command, resource, timeout, max_output, stop, ResourceAccess::Exclusive, None, register).await
+}
+
+pub(crate) async fn run_bounded_on_registered_stoppable_shared(
+    command: &mut Command,
+    resource: &str,
+    timeout: Duration,
+    max_output: u64,
+    stop: impl std::future::Future<Output = BoundedStop>,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_on_access_registered_stoppable(command, resource, timeout, max_output, stop, ResourceAccess::Shared, None, register).await
+}
+
+pub(crate) async fn run_bounded_on_registered_stoppable_shared_for_task(
+    command: &mut Command,
+    resource: &str,
+    task_id: Uuid,
+    timeout: Duration,
+    max_output: u64,
+    stop: impl std::future::Future<Output = BoundedStop>,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_on_access_registered_stoppable(command, resource, timeout, max_output, stop, ResourceAccess::Shared, Some(task_id), register).await
+}
+
+pub(crate) async fn run_bounded_on_registered_stoppable_shared_for_task_with_registry(
+    registry: &RunRegistry,
+    command: &mut Command,
+    resource: &str,
+    task_id: Uuid,
+    timeout: Duration,
+    max_output: u64,
+    stop: impl std::future::Future<Output = BoundedStop>,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<BoundedRun, BoundedError> {
     run_bounded_core(
         command,
         timeout,
         max_output,
         stop,
         Some(resource),
+        ResourceAccess::Shared,
+        Some(task_id),
+        registry,
+        start_tree,
+        register,
+    ).await
+}
+
+async fn run_bounded_on_access_registered(
+    command: &mut Command,
+    resource: &str,
+    timeout: Duration,
+    max_output: u64,
+    cancelled: impl std::future::Future<Output = ()>,
+    access: ResourceAccess,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_on_access_registered_stoppable(
+        command,
+        resource,
+        timeout,
+        max_output,
+        async move { cancelled.await; BoundedStop::Cancelled },
+        access,
+        None,
+        register,
+    ).await
+}
+
+async fn run_bounded_on_access_registered_stoppable(
+    command: &mut Command,
+    resource: &str,
+    timeout: Duration,
+    max_output: u64,
+    stop: impl std::future::Future<Output = BoundedStop>,
+    access: ResourceAccess,
+    task_id: Option<Uuid>,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_core(
+        command,
+        timeout,
+        max_output,
+        stop,
+        Some(resource),
+        access,
+        task_id,
         &RETAINED,
         start_tree,
         register,
@@ -483,7 +642,7 @@ pub(crate) async fn run_bounded_with(
     registry: &RunRegistry,
     launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_core(command, timeout, max_output, async move { cancelled.await; BoundedStop::Cancelled }, resource, registry, launch, |_| {}).await
+    run_bounded_core(command, timeout, max_output, async move { cancelled.await; BoundedStop::Cancelled }, resource, ResourceAccess::Exclusive, None, registry, launch, |_| {}).await
 }
 
 // This boundary carries the process launch, resource registry, and owner registration.
@@ -494,36 +653,75 @@ async fn run_bounded_core(
     max_output: u64,
     stop: impl std::future::Future<Output = BoundedStop>,
     resource: Option<&str>,
+    access: ResourceAccess,
+    task_id: Option<Uuid>,
     registry: &RunRegistry,
     launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Result<BoundedRun, BoundedError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(stop);
     // Refused before any process exists, so "not started" is accurate. The
     // reservation holds the resource until the tree is registered below, so the
     // check and the registration cannot be interleaved by another launch.
-    let admission = match resource {
-        Some(resource) => registry.admit_recovering(resource, CONFIRM_WAIT).await,
-        None => registry.admit(None),
-    }
-    .map_err(|()| {
-        BoundedError::NotStarted(std::io::Error::other(format!(
-            "an earlier process on {} is not confirmed ended, or is still starting; this run is refused until it is",
-            resource.unwrap_or_default()
-        )))
-    })?;
+    let admission = if let Some(resource) = resource {
+        let outcome = tokio::select! {
+            biased;
+            stop = &mut stop => return Err(match stop {
+                BoundedStop::Cancelled => BoundedError::Cancelled,
+                BoundedStop::TimedOut => BoundedError::NotStarted(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the operation timed out waiting for earlier process ownership to clear",
+                )),
+            }),
+            _ = tokio::time::sleep_until(deadline) => return Err(BoundedError::NotStarted(
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out waiting for earlier process ownership on {resource} to clear"),
+                ),
+            )),
+            outcome = registry.admit_recovering_task_access(resource, access, task_id, CONFIRM_WAIT) => outcome,
+        };
+        match outcome {
+            Ok(admission) => admission,
+            Err(()) => return Err(BoundedError::NotStarted(std::io::Error::other(format!(
+                "an earlier process on {resource} is not confirmed ended; this run is refused until it is",
+            )))),
+        }
+    } else {
+        registry.admit(None).unwrap_or_else(|()| unreachable!("resource-free admission cannot be refused"))
+    };
+    let (ticket, _hold_execution) = match (resource, task_id, registry.recovery()) {
+        (Some(resource), task_id, Some(recovery)) => {
+            let (ticket, execution) = recovery
+                .mark_operation_started(task_id, resource, access.into())
+                .map_err(|error| BoundedError::NotStarted(std::io::Error::other(format!("could not persist the resource recovery intent: {error:#}"))))?;
+            (Some(ticket), Some(execution))
+        }
+        _ => (None, None),
+    };
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let deadline = tokio::time::Instant::now() + timeout;
     // Registered at creation, so a run that is still in flight is reachable by
     // recovery and by shutdown, not only after its future is dropped.
     let mut registration = None;
     let launched = launch_supervised(command, None, Box::new(()), launch, |authority| {
-        registration = Some(registry.register(resource.map(str::to_owned), authority.clone()));
+        registration = Some(registry.register_access_with_hold(
+            admission.resource.clone(),
+            task_id,
+            authority.clone(),
+            access,
+            ticket.clone(),
+        ));
         register(authority);
     });
-    drop(admission);
     let launched = match launched {
         Ok(launched) => launched,
         Err(LaunchFailure::NotCreated(error) | LaunchFailure::LeaseNotMarked(error)) => {
+            if let Some(ticket) = ticket.as_ref() {
+                if let Err(persist) = ticket.no_process_created() {
+                    return Err(BoundedError::RecoveryRequired { hold_id: ticket.hold_id, reason: persist.to_string() });
+                }
+            }
             return Err(BoundedError::NotStarted(error));
         }
         Err(LaunchFailure::Created { message, authority }) => {
@@ -535,6 +733,14 @@ async fn run_bounded_core(
                 Ok(()) => BoundedError::Ended(message),
                 Err(reason) => BoundedError::Unconfirmed(reason),
             };
+            if let Some(ticket) = ticket.as_ref() {
+                let settled = ticket.output_read_failed().and_then(|()| {
+                    if matches!(outcome, BoundedError::Ended(_)) { ticket.termination_confirmed() } else { Ok(()) }
+                });
+                if let Err(error) = settled {
+                    return Err(BoundedError::RecoveryRequired { hold_id: ticket.hold_id, reason: error.to_string() });
+                }
+            }
             registry.prune();
             return Err(outcome);
         }
@@ -550,10 +756,28 @@ async fn run_bounded_core(
     // Closing stdin tells the run nothing more is coming.
     drop(stdin);
 
-    let finished = collect_run(stdout, stderr, owner.authority(), max_output, deadline, stop).await;
+    let finished = collect_run(stdout, stderr, owner.authority(), max_output, deadline, stop, admission, ticket.clone()).await;
     let outcome = match finished {
         Ok(run) => Ok(run),
-        Err(error) => Err(end_run(&owner, error).await),
+        Err(error) => {
+            let ended = end_run(&owner, error).await;
+            if let Some(ticket) = ticket.as_ref() {
+                let output_state = match &ended {
+                    BoundedError::OutputDrainTimedOut { .. } => Ok(()),
+                    BoundedError::TimedOutWithOutput { .. } => ticket.output_drain_timed_out(),
+                    _ => ticket.output_abandoned(),
+                };
+                if let Err(error) = output_state {
+                    return Err(BoundedError::RecoveryRequired { hold_id: ticket.hold_id, reason: error.to_string() });
+                }
+                if is_confirmed(owner.authority()) {
+                    if let Err(error) = ticket.termination_confirmed() {
+                        return Err(BoundedError::RecoveryRequired { hold_id: ticket.hold_id, reason: error.to_string() });
+                    }
+                }
+            }
+            Err(ended)
+        }
     };
     registry.prune();
     outcome
@@ -564,12 +788,12 @@ async fn run_bounded_core(
 /// by a cancelled or panicking caller, requests the end of the tree. The tree is
 /// already in the registry from its creation, so it stays reachable until a
 /// confirmed end is observed.
-struct RunOwner<'a> {
+struct RunOwner {
     authority: Option<ProcessAuthority>,
-    _registration: Option<ResourceRegistration<'a>>,
+    _registration: Option<ResourceRegistration>,
 }
 
-impl RunOwner<'_> {
+impl RunOwner {
     fn authority(&self) -> &ProcessAuthority {
         self.authority
             .as_ref()
@@ -589,33 +813,39 @@ impl RunOwner<'_> {
 /// control channel exists, so a registry is what keeps a tree reachable after its
 /// caller is gone, and what lets shutdown reach a run that is still in flight. A
 /// tree leaves it once a confirmed end is observed; see [`RunRegistry::recover`].
-pub(crate) struct RunRegistry(StdMutex<RegistryState>);
+#[derive(Clone)]
+pub(crate) struct RunRegistry(Arc<StdMutex<RegistryState>>, Arc<Notify>);
 
 /// The retained trees, and the resources a launch holds while it creates its tree.
 struct RegistryState {
     retained: Vec<RetainedRun>,
-    /// A resource held from admission until its tree is registered, so two
-    /// launches on one resource cannot both pass the check.
-    reserved: Vec<String>,
+    /// A path or Task Checkout held until registration, so aliases cannot admit
+    /// conflicting launches for one Task.
+    reserved: Vec<(Uuid, String, Option<Uuid>, ResourceAccess)>,
+    recovery: Option<Arc<crate::resource_recovery::ResourceRecovery>>,
 }
 
 /// A retained tree and the resource its run acts on, if it has one.
 struct RetainedRun {
+    id: Uuid,
     resource: Option<String>,
+    task_id: Option<Uuid>,
+    access: ResourceAccess,
     authority: ProcessAuthority,
     active: Arc<AtomicBool>,
+    hold: Option<crate::resource_recovery::ResourceHoldTicket>,
 }
 
 /// Marks one caller's ownership of a registered process as active. Dropping
 /// the caller makes an unconfirmed tree eligible for later bounded recovery.
-pub(crate) struct ResourceRegistration<'a> {
-    registry: &'a RunRegistry,
+pub(crate) struct ResourceRegistration {
+    registry: RunRegistry,
     active: Arc<AtomicBool>,
     authority: ProcessAuthority,
     end_requested: Arc<AtomicBool>,
 }
 
-impl ResourceRegistration<'_> {
+impl ResourceRegistration {
     fn mark_end_requested(&self) {
         self.end_requested.store(true, Ordering::SeqCst);
     }
@@ -629,79 +859,239 @@ impl ResourceRegistration<'_> {
     }
 }
 
-impl Drop for ResourceRegistration<'_> {
+impl Drop for ResourceRegistration {
     fn drop(&mut self) {
         self.request_end_once();
         self.active.store(false, Ordering::SeqCst);
         self.registry.prune();
+        self.registry.1.notify_waiters();
     }
 }
 
 /// A resource reserved for one launch. The reservation ends when the guard drops.
-pub(crate) struct Admission<'a> {
-    registry: &'a RunRegistry,
+pub(crate) struct Admission {
+    registry: RunRegistry,
+    reservation_id: Uuid,
     resource: Option<String>,
 }
 
-impl Drop for Admission<'_> {
+impl Drop for Admission {
     fn drop(&mut self) {
-        if let Some(resource) = self.resource.take() {
-            lock(&self.registry.0).reserved.retain(|reserved| *reserved != resource);
+        if self.resource.take().is_some() {
+            let mut state = lock(&self.registry.0);
+            if let Some(index) = state.reserved.iter().position(|(id, _, _, _)| *id == self.reservation_id) {
+                state.reserved.remove(index);
+            }
+            drop(state);
+            self.registry.1.notify_waiters();
+        }
+    }
+}
+
+type CapturedStreams = Result<(Vec<u8>, Vec<u8>), BoundedError>;
+
+/// Owns bounded stream collection and its in-process admission guard.
+struct OutputDrainOwner {
+    streams: Option<std::pin::Pin<Box<dyn std::future::Future<Output = CapturedStreams> + Send>>>,
+    admission: Option<Admission>,
+    ticket: Option<crate::resource_recovery::ResourceHoldTicket>,
+}
+
+impl OutputDrainOwner {
+    fn new(
+        streams: std::pin::Pin<Box<dyn std::future::Future<Output = CapturedStreams> + Send>>,
+        admission: Admission,
+        ticket: Option<crate::resource_recovery::ResourceHoldTicket>,
+    ) -> Self {
+        Self { streams: Some(streams), admission: Some(admission), ticket }
+    }
+
+    fn stream(&mut self) -> std::pin::Pin<&mut (dyn std::future::Future<Output = CapturedStreams> + Send)> {
+        self.streams.as_mut().expect("output streams are owned until completion").as_mut()
+    }
+
+    fn streams_completed(&mut self) {
+        self.streams.take();
+    }
+
+    fn streams_abandoned(&mut self) {
+        self.streams.take();
+        if let Some(ticket) = self.ticket.as_ref() {
+            let _ = ticket.output_abandoned();
+        }
+    }
+
+    fn drain_timed_out(&mut self) -> Result<(), BoundedError> {
+        self.streams.take();
+        if let Some(ticket) = self.ticket.as_ref() {
+            ticket.output_drain_timed_out().map_err(|error| BoundedError::RecoveryRequired {
+                hold_id: ticket.hold_id,
+                reason: error.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self) {
+        self.streams.take();
+        self.admission.take();
+    }
+}
+
+impl Drop for OutputDrainOwner {
+    fn drop(&mut self) {
+        if self.streams.is_some() {
+            if let Some(ticket) = self.ticket.as_ref() {
+                let _ = ticket.output_abandoned();
+            }
         }
     }
 }
 
 /// The registry of this process. Every bounded run tree is kept here until confirmed.
-pub(crate) static RETAINED: RunRegistry = RunRegistry::new();
+pub(crate) static RETAINED: LazyLock<RunRegistry> = LazyLock::new(RunRegistry::new);
 
 impl RunRegistry {
-    pub(crate) const fn new() -> Self {
-        Self(StdMutex::new(RegistryState { retained: Vec::new(), reserved: Vec::new() }))
+    pub(crate) fn new() -> Self {
+        Self(
+            Arc::new(StdMutex::new(RegistryState { retained: Vec::new(), reserved: Vec::new(), recovery: None })),
+            Arc::new(Notify::new()),
+        )
+    }
+
+    pub(crate) fn configure_recovery(
+        &self,
+        recovery: Arc<crate::resource_recovery::ResourceRecovery>,
+    ) -> Result<(), ()> {
+        let mut state = lock(&self.0);
+        if state.recovery.is_some() || !state.retained.is_empty() || !state.reserved.is_empty() {
+            return Err(());
+        }
+        state.recovery = Some(recovery);
+        Ok(())
+    }
+
+    pub(crate) fn configure_resource_recovery(
+        recovery: Arc<crate::resource_recovery::ResourceRecovery>,
+    ) -> Result<(), ()> {
+        RETAINED.configure_recovery(recovery)
+    }
+
+    fn recovery(&self) -> Option<Arc<crate::resource_recovery::ResourceRecovery>> {
+        lock(&self.0).recovery.clone()
+    }
+
+    fn resource_key(&self, resource: &str) -> Result<String, ()> {
+        if self.recovery().is_some() {
+            std::fs::canonicalize(resource)
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned))
+                .ok_or(())
+        } else {
+            Ok(resource.to_owned())
+        }
     }
 
     fn register(
         &self,
         resource: Option<String>,
         authority: ProcessAuthority,
-    ) -> ResourceRegistration<'_> {
+    ) -> ResourceRegistration {
+        self.register_access(resource, authority, ResourceAccess::Exclusive)
+    }
+
+    fn register_access(
+        &self,
+        resource: Option<String>,
+        authority: ProcessAuthority,
+        access: ResourceAccess,
+    ) -> ResourceRegistration {
+        self.register_access_with_hold(resource, None, authority, access, None)
+    }
+
+    fn register_access_with_hold(
+        &self,
+        resource: Option<String>,
+        task_id: Option<Uuid>,
+        authority: ProcessAuthority,
+        access: ResourceAccess,
+        hold: Option<crate::resource_recovery::ResourceHoldTicket>,
+    ) -> ResourceRegistration {
+        self.prune();
+        let resource = resource.map(|resource| self.resource_key(&resource).unwrap_or(resource));
         let active = Arc::new(AtomicBool::new(true));
         let end_requested = Arc::new(AtomicBool::new(false));
         let mut state = lock(&self.0);
-        state.retained.retain(|held| !is_confirmed(&held.authority));
-        state.retained.push(RetainedRun { resource, authority, active: active.clone() });
+        state.retained.push(RetainedRun { id: Uuid::new_v4(), resource, task_id, access, authority, active: active.clone(), hold });
         let authority = state.retained.last().expect("just inserted").authority.clone();
-        ResourceRegistration { registry: self, active, authority, end_requested }
+        ResourceRegistration { registry: self.clone(), active, authority, end_requested }
     }
 
     /// Checks `resource` and reserves it under one lock take. Refused while an
     /// unconfirmed tree on it is retained, or another launch on it is in progress.
     /// `None` never reserves.
-    fn admit(&self, resource: Option<&str>) -> Result<Admission<'_>, ()> {
+    fn admit(&self, resource: Option<&str>) -> Result<Admission, ()> {
+        self.admit_access(resource, ResourceAccess::Exclusive)
+    }
+
+    fn admit_access(&self, resource: Option<&str>, access: ResourceAccess) -> Result<Admission, ()> {
         let Some(resource) = resource else {
-            return Ok(Admission { registry: self, resource: None });
+            return Ok(Admission { registry: self.clone(), reservation_id: Uuid::new_v4(), resource: None });
         };
+        let resource = self.resource_key(resource)?;
+        if self.recovery().is_some_and(|recovery| recovery.blocks_resource(&resource, access.into()).unwrap_or(true)) {
+            return Err(());
+        }
         let mut state = lock(&self.0);
         let retained = state
             .retained
             .iter()
-            .any(|held| held.resource.as_deref() == Some(resource) && !is_confirmed(&held.authority));
-        if retained || state.reserved.iter().any(|reserved| reserved == resource) {
+            .any(|held| {
+                held.resource.as_deref() == Some(resource.as_str())
+                    && access.conflicts(held.access)
+                    && !is_confirmed(&held.authority)
+            });
+        if retained || state.reserved.iter().any(|(_, key, _, reserved)| key == &resource && access.conflicts(*reserved)) {
             return Err(());
         }
-        state.reserved.push(resource.to_owned());
-        Ok(Admission { registry: self, resource: Some(resource.to_owned()) })
+        let reservation_id = Uuid::new_v4();
+        state.reserved.push((reservation_id, resource.clone(), None, access));
+        Ok(Admission { registry: self.clone(), reservation_id, resource: Some(resource) })
     }
 
     /// Reserves a resource before checking or recovering any older tree on it.
     /// The reservation remains held across recovery and the caller's launch, so
     /// another process cannot enter between confirmation and admission.
-    fn reserve_for_recovery(&self, resource: &str) -> Result<(Admission<'_>, bool), ()> {
+    fn reserve_for_recovery(
+        &self,
+        resource: &str,
+        task_id: Option<Uuid>,
+        access: ResourceAccess,
+    ) -> Result<(Admission, bool), ()> {
+        let resource = self.resource_key(resource)?;
+        self.prune();
+        let recovery = self.recovery();
+        let durable_block = recovery.as_ref().is_some_and(|recovery| {
+            recovery
+                .blocks_resource_for_task(&resource, access.into(), task_id)
+                .unwrap_or(true)
+        });
         let mut state = lock(&self.0);
-        if state.reserved.iter().any(|reserved| reserved == resource) {
+        if state
+            .reserved
+            .iter()
+            .any(|(_, key, reserved_task, reserved)| {
+                (key == &resource || task_id.is_some_and(|task_id| *reserved_task == Some(task_id)))
+                    && access.conflicts(*reserved)
+            })
+        {
             return Err(());
         }
         let matching = state.retained.iter().filter(|held| {
-            held.resource.as_deref() == Some(resource) && !is_confirmed(&held.authority)
+            (held.resource.as_deref() == Some(resource.as_str())
+                || task_id.is_some_and(|task_id| held.task_id == Some(task_id)))
+                && access.conflicts(held.access)
+                && !is_confirmed(&held.authority)
         });
         let mut needs_recovery = false;
         for held in matching {
@@ -710,8 +1100,37 @@ impl RunRegistry {
             }
             needs_recovery = true;
         }
-        state.reserved.push(resource.to_owned());
-        Ok((Admission { registry: self, resource: Some(resource.to_owned()) }, needs_recovery))
+        if durable_block {
+            let recoverable_holds: Vec<_> = state
+                .retained
+                .iter()
+                .filter(|held| {
+                    (held.resource.as_deref() == Some(resource.as_str())
+                        || task_id.is_some_and(|task_id| held.task_id == Some(task_id)))
+                        && access.conflicts(held.access)
+                        && !held.active.load(Ordering::SeqCst)
+                        && !is_confirmed(&held.authority)
+                })
+                .filter_map(|held| held.hold.as_ref().map(|ticket| ticket.hold_id))
+                .collect();
+            if !recovery.as_ref().is_some_and(|recovery| {
+                recovery
+                    .blocks_resource_except_for_task(&resource, access.into(), task_id, &recoverable_holds)
+                    .is_ok_and(|blocked| !blocked)
+            }) {
+                return Err(());
+            }
+        }
+        let reservation_id = Uuid::new_v4();
+        state.reserved.push((reservation_id, resource.clone(), task_id, access));
+        Ok((
+            Admission {
+                registry: self.clone(),
+                reservation_id,
+                resource: Some(resource),
+            },
+            needs_recovery,
+        ))
     }
 
     /// Reserves a resource and confirms any older retained process before
@@ -720,13 +1139,50 @@ impl RunRegistry {
         &self,
         resource: &str,
         bound: Duration,
-    ) -> Result<Admission<'_>, ()> {
-        let (admission, needs_recovery) = self.reserve_for_recovery(resource)?;
-        if needs_recovery && self.recover_on(Some(resource), bound).await != 0 {
-            drop(admission);
-            return Err(());
+    ) -> Result<Admission, ()> {
+        self.admit_recovering_access(resource, ResourceAccess::Exclusive, bound).await
+    }
+
+    async fn admit_recovering_access(
+        &self,
+        resource: &str,
+        access: ResourceAccess,
+        bound: Duration,
+    ) -> Result<Admission, ()> {
+        self.admit_recovering_task_access(resource, access, None, bound).await
+    }
+
+    async fn admit_recovering_task_access(
+        &self,
+        resource: &str,
+        access: ResourceAccess,
+        task_id: Option<Uuid>,
+        bound: Duration,
+    ) -> Result<Admission, ()> {
+        let resource = self.resource_key(resource)?;
+        loop {
+            let changed = self.1.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.reserve_for_recovery(&resource, task_id, access) {
+                Ok((admission, needs_recovery)) => {
+                    if needs_recovery {
+                        let retained = self.recover_conflicting(&resource, task_id, access, bound).await;
+                        let durable = self.recovery().is_some_and(|recovery| {
+                            recovery
+                                .blocks_resource_for_task(&resource, access.into(), task_id)
+                                .unwrap_or(true)
+                        });
+                        if retained != 0 || durable {
+                            drop(admission);
+                            return Err(());
+                        }
+                    }
+                    return Ok(admission);
+                }
+                Err(()) => changed.await,
+            }
         }
-        Ok(admission)
     }
 
     /// Whether an unconfirmed tree of a run on `resource` is still retained.
@@ -742,7 +1198,24 @@ impl RunRegistry {
     /// Drops the confirmed trees. Called when a run finishes, so an ordinary run
     /// leaves nothing behind.
     fn prune(&self) {
-        lock(&self.0).retained.retain(|held| !is_confirmed(&held.authority));
+        let confirmed: Vec<_> = lock(&self.0)
+            .retained
+            .iter()
+            .filter(|held| is_confirmed(&held.authority))
+            .map(|held| (held.id, held.hold.clone()))
+            .collect();
+        let removable: Vec<_> = confirmed
+            .into_iter()
+            .filter_map(|(id, hold)| match hold {
+                Some(hold) if hold.termination_confirmed().is_err() => None,
+                _ => Some(id),
+            })
+            .collect();
+        if !removable.is_empty() {
+            lock(&self.0)
+                .retained
+                .retain(|held| !removable.contains(&held.id) || !is_confirmed(&held.authority));
+        }
     }
 
     #[cfg(test)]
@@ -762,25 +1235,53 @@ impl RunRegistry {
     /// when `None`. Only a tree whose supervisor confirmed its end leaves the
     /// registry, and never by key.
     pub(crate) async fn recover_on(&self, resource: Option<&str>, bound: Duration) -> usize {
+        self.recover_matching(resource, None, None, bound).await
+    }
+
+    async fn recover_conflicting(
+        &self,
+        resource: &str,
+        task_id: Option<Uuid>,
+        access: ResourceAccess,
+        bound: Duration,
+    ) -> usize {
+        self.recover_matching(Some(resource), task_id, Some(access), bound).await
+    }
+
+    async fn recover_matching(
+        &self,
+        resource: Option<&str>,
+        task_id: Option<Uuid>,
+        access: Option<ResourceAccess>,
+        bound: Duration,
+    ) -> usize {
+        self.prune();
         let pending: Vec<ProcessAuthority> = {
-            let mut state = lock(&self.0);
-            state.retained.retain(|held| !is_confirmed(&held.authority));
+            let state = lock(&self.0);
             state
                 .retained
                 .iter()
-                .filter(|held| resource.is_none_or(|resource| held.resource.as_deref() == Some(resource)))
+                .filter(|held| {
+                    resource.is_none_or(|resource| held.resource.as_deref() == Some(resource))
+                        || task_id.is_some_and(|task_id| held.task_id == Some(task_id))
+                })
+                .filter(|held| access.is_none_or(|access| access.conflicts(held.access)))
                 .filter(|held| !held.active.load(Ordering::SeqCst))
                 .map(|held| held.authority.clone())
                 .collect()
         };
         // Concurrent, so one tree that cannot be confirmed does not delay the others.
         let _outcomes = futures::future::join_all(pending.iter().map(|authority| authority.end(bound))).await;
-        let mut state = lock(&self.0);
-        state.retained.retain(|held| !is_confirmed(&held.authority));
+        self.prune();
+        let state = lock(&self.0);
         state
             .retained
             .iter()
-            .filter(|held| resource.is_none_or(|resource| held.resource.as_deref() == Some(resource)))
+            .filter(|held| {
+                resource.is_none_or(|resource| held.resource.as_deref() == Some(resource))
+                    || task_id.is_some_and(|task_id| held.task_id == Some(task_id))
+            })
+            .filter(|held| access.is_none_or(|access| access.conflicts(held.access)))
             .count()
     }
 }
@@ -792,8 +1293,30 @@ impl RunRegistry {
 pub(crate) fn register_retained_on(
     resource: &str,
     authority: ProcessAuthority,
-) -> ResourceRegistration<'static> {
+) -> ResourceRegistration {
     RETAINED.register(Some(resource.to_owned()), authority)
+}
+
+pub(crate) fn register_retained_shared_on(
+    resource: &str,
+    authority: ProcessAuthority,
+) -> ResourceRegistration {
+    RETAINED.register_access(Some(resource.to_owned()), authority, ResourceAccess::Shared)
+}
+
+pub(crate) fn register_retained_task_on(
+    task_id: Uuid,
+    resource: &str,
+    authority: ProcessAuthority,
+    access: ResourceAccess,
+) -> ResourceRegistration {
+    RETAINED.register_access_with_hold(
+        Some(resource.to_owned()),
+        Some(task_id),
+        authority,
+        access,
+        None,
+    )
 }
 
 /// Whether the authority's supervisor has confirmed its tree ended.
@@ -813,8 +1336,43 @@ pub(crate) async fn recover_retained(bound: Duration) -> usize {
 /// without launching a tree, such as a removal. Refused while an unconfirmed
 /// tree on it is retained or a launch on it is in progress. The reservation
 /// ends when the returned guard drops, so nothing can be admitted in between.
-pub(crate) async fn reserve_resource(resource: &str) -> Result<Admission<'static>, ()> {
-    RETAINED.admit_recovering(resource, CONFIRM_WAIT).await
+pub(crate) async fn reserve_resource(resource: &str) -> Result<Admission, ()> {
+    reserve_resource_access(resource, ResourceAccess::Exclusive).await
+}
+
+pub(crate) async fn reserve_shared_resource(resource: &str) -> Result<Admission, ()> {
+    reserve_resource_access(resource, ResourceAccess::Shared).await
+}
+
+pub(crate) async fn reserve_task_resource(
+    task_id: Uuid,
+    resource: &str,
+    access: ResourceAccess,
+) -> Result<Admission, ()> {
+    reserve_resource_access_for_task(resource, access, Some(task_id)).await
+}
+
+async fn reserve_resource_access(resource: &str, access: ResourceAccess) -> Result<Admission, ()> {
+    reserve_resource_access_for_task(resource, access, None).await
+}
+
+async fn reserve_resource_access_for_task(
+    resource: &str,
+    access: ResourceAccess,
+    task_id: Option<Uuid>,
+) -> Result<Admission, ()> {
+    let (admission, needs_recovery) = RETAINED.reserve_for_recovery(resource, task_id, access)?;
+    if needs_recovery {
+        let retained = RETAINED.recover_conflicting(resource, task_id, access, CONFIRM_WAIT).await;
+        let durable = RETAINED.recovery().is_some_and(|recovery| {
+            recovery.blocks_resource_for_task(resource, access.into(), task_id).unwrap_or(true)
+        });
+        if retained != 0 || durable {
+            drop(admission);
+            return Err(());
+        }
+    }
+    Ok(admission)
 }
 
 /// Retains `authority` under `resource`, as a launch does, for tests of the gate.
@@ -829,8 +1387,226 @@ pub(crate) fn retain_for_test(resource: &str, authority: ProcessAuthority) {
 mod registry_tests {
     use super::*;
     use crate::process_tree::fake_authority;
+    use crate::resource_recovery::{ResourceHoldAccess, ResourceHoldState, ResourceRecovery};
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::SeqCst;
+
+    #[tokio::test]
+    async fn durable_hold_allows_only_recovery_of_its_own_abandoned_authority() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["config", "data", "cache", "runtime", "checkout"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let storage =
+            crate::config::Storage::with_paths(crate::config::paths::AppPaths::with_roots(
+                dir.path().join("config"),
+                dir.path().join("data"),
+                dir.path().join("cache"),
+                dir.path().join("runtime"),
+            ));
+        let recovery = Arc::new(ResourceRecovery::open(storage.clone()).unwrap());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let (ticket, execution) = recovery
+            .begin(None, &checkout, ResourceHoldAccess::Exclusive)
+            .unwrap();
+        ticket.output_abandoned().unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let (authority, _) = fake_authority(move |attempt| {
+            count.store(attempt, SeqCst);
+            attempt >= 3
+        });
+        let recovery_authority = authority.clone();
+        let registration = registry.register_access_with_hold(
+            Some(checkout.to_string_lossy().into_owned()),
+            None,
+            authority,
+            ResourceAccess::Exclusive,
+            Some(ticket.clone()),
+        );
+
+        assert!(
+            registry
+                .admit_access(Some(checkout.to_str().unwrap()), ResourceAccess::Exclusive)
+                .is_err()
+        );
+        assert_eq!(attempts.load(SeqCst), 0, "an active owner is not signalled");
+        drop(registration);
+        drop(execution);
+        assert!(
+            registry
+                .admit_recovering_access(
+                    checkout.to_str().unwrap(),
+                    ResourceAccess::Exclusive,
+                    Duration::from_millis(10),
+                )
+                .await
+                .is_err(),
+            "first abandoned-owner recovery remains uncertain"
+        );
+        assert!(
+            recovery
+                .blocks_resource(checkout.to_str().unwrap(), ResourceHoldAccess::Exclusive)
+                .unwrap()
+        );
+        recovery_authority
+            .end(Duration::from_millis(10))
+            .await
+            .expect("the abandoned owner can confirm between admission attempts");
+        let filename = format!("resource-hold-{}.json", ticket.hold_id);
+        let fault = slashit_durable_fs::fault::fail_at_file(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+            &filename,
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                registry.admit_recovering_access(
+                    checkout.to_str().unwrap(),
+                    ResourceAccess::Exclusive,
+                    Duration::from_millis(10),
+                ),
+            )
+            .await
+            .is_err(),
+            "failed durable cleanup keeps admission blocked"
+        );
+        assert_eq!(
+            registry.len(),
+            1,
+            "the authority remains available for another cleanup attempt"
+        );
+        drop(fault);
+
+        let admission = registry
+            .admit_recovering_access(
+                checkout.to_str().unwrap(),
+                ResourceAccess::Exclusive,
+                Duration::from_millis(10),
+            )
+            .await
+            .expect("a confirmed authority is pruned and its durable intent is resolved before admission");
+        assert_eq!(attempts.load(SeqCst), 3);
+        let record = recovery.unresolved();
+        assert!(
+            record.is_empty(),
+            "confirmed cleanup resolves the matching durable intent"
+        );
+        assert_eq!(
+            recovery
+                .blocks_resource(checkout.to_str().unwrap(), ResourceHoldAccess::Exclusive)
+                .unwrap(),
+            false,
+        );
+        drop(admission);
+        assert_eq!(recovery.unresolved().len(), 0);
+        let records = storage.resource_recovery_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, ticket.hold_id);
+        assert_eq!(records[0].state, ResourceHoldState::Resolved);
+    }
+
+    #[tokio::test]
+    async fn unresolved_task_hold_blocks_its_relocated_checkout_after_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["config", "data", "cache", "runtime", "old-checkout", "new-checkout"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let storage = crate::config::Storage::with_paths(
+            crate::config::paths::AppPaths::with_roots(
+                dir.path().join("config"),
+                dir.path().join("data"),
+                dir.path().join("cache"),
+                dir.path().join("runtime"),
+            ),
+        );
+        let task_id = Uuid::new_v4();
+        let recovery = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap());
+        let (ticket, execution) = recovery
+            .begin(
+                Some(task_id),
+                &dir.path().join("old-checkout"),
+                ResourceHoldAccess::Exclusive,
+            )
+            .unwrap();
+        ticket.output_abandoned().unwrap();
+        drop(execution);
+
+        let recovery = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage).unwrap());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let relocated = dir.path().join("new-checkout");
+        assert!(recovery
+            .blocks_resource_for_task(
+                relocated.to_str().unwrap(),
+                ResourceHoldAccess::Exclusive,
+                Some(task_id),
+            )
+            .unwrap());
+        assert!(tokio::time::timeout(
+            Duration::from_millis(20),
+            registry.admit_recovering_task_access(
+                relocated.to_str().unwrap(),
+                ResourceAccess::Exclusive,
+                Some(task_id),
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .is_err());
+
+        let independent = registry
+            .admit_recovering_task_access(
+                relocated.to_str().unwrap(),
+                ResourceAccess::Exclusive,
+                Some(Uuid::new_v4()),
+                Duration::from_millis(10),
+            )
+            .await
+            .expect("a hold on one Task Checkout does not block an independent Task");
+        drop(independent);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_durable_resource_intent_prevents_child_launch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["config", "data", "cache", "runtime", "checkout"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let storage = crate::config::Storage::with_paths(crate::config::paths::AppPaths::with_roots(
+            dir.path().join("config"), dir.path().join("data"), dir.path().join("cache"), dir.path().join("runtime"),
+        ));
+        let recovery = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage).unwrap());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery).unwrap();
+        std::fs::remove_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config"), b"not a directory").unwrap();
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launches_from_hook = launches.clone();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let result = run_bounded_with(
+            &mut command,
+            Duration::from_secs(2),
+            1024,
+            std::future::pending(),
+            Some(dir.path().join("checkout").to_str().unwrap()),
+            &registry,
+            move |command| {
+                launches_from_hook.fetch_add(1, Ordering::SeqCst);
+                start_tree(command)
+            },
+        ).await;
+
+        assert!(matches!(result, Err(BoundedError::NotStarted(_))));
+        assert_eq!(launches.load(SeqCst), 0, "no child is created until the intent is durable");
+    }
 
     #[tokio::test]
     async fn a_retained_tree_on_a_resource_refuses_admission_and_leaves_others_alone() {
@@ -857,20 +1633,14 @@ mod registry_tests {
         };
         let bound = Duration::from_millis(10);
 
-        assert!(registry.admit_recovering("checkout", bound).await.is_err());
-        assert_eq!(attempts.load(SeqCst), 0, "an active owner is refused without being signalled");
+        let mut waiting = Box::pin(registry.admit_recovering("checkout", bound));
+        tokio::select! {
+            _ = &mut waiting => panic!("an active resource remains reserved until its owner drops"),
+            _ = tokio::task::yield_now() => {}
+        }
         drop(active);
-        tokio::time::timeout(Duration::from_millis(100), async {
-            while attempts.load(SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("dropping the owner sends its termination request");
-        assert_eq!(attempts.load(SeqCst), 1, "dropping a bounded run owner requests termination once");
-
-        assert!(registry.admit_recovering("checkout", bound).await.is_err());
-        assert_eq!(attempts.load(SeqCst), 2);
+        assert!(waiting.await.is_err(), "the first bounded recheck remains uncertain");
+        assert!(attempts.load(SeqCst) >= 2, "owner drop and recovery both request termination");
         assert!(registry.unresolved_for("checkout"), "uncertain ownership remains retained");
 
         let admission = registry
@@ -931,6 +1701,92 @@ mod registry_tests {
     }
 
     #[tokio::test]
+    async fn shared_review_admissions_coexist_and_block_a_writer() {
+        let registry = RunRegistry::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let (authority, _) = fake_authority(move |attempt| {
+            count.store(attempt, SeqCst);
+            false
+        });
+        let active_review = registry.register_access(
+            Some("checkout".to_owned()),
+            authority,
+            ResourceAccess::Shared,
+        );
+
+        let review_a = registry.admit_access(Some("checkout"), ResourceAccess::Shared).unwrap();
+        let review_b = registry.admit_access(Some("checkout"), ResourceAccess::Shared).unwrap();
+        assert!(registry.admit_access(Some("checkout"), ResourceAccess::Exclusive).is_err());
+        assert_eq!(attempts.load(SeqCst), 0, "compatible active reviewers are never signalled");
+
+        drop(review_a);
+        assert!(registry.admit_access(Some("checkout"), ResourceAccess::Shared).is_ok());
+        drop(review_b);
+        drop(active_review);
+    }
+
+    #[test]
+    fn task_reservations_serialize_conflicting_access_across_checkout_paths() {
+        let registry = RunRegistry::new();
+        let task_id = Uuid::new_v4();
+        let (first, needs_recovery) = registry
+            .reserve_for_recovery("old-checkout", Some(task_id), ResourceAccess::Exclusive)
+            .unwrap();
+        assert!(!needs_recovery);
+        assert!(registry
+            .reserve_for_recovery("relocated-checkout", Some(task_id), ResourceAccess::Shared)
+            .is_err());
+
+        let (independent, _) = registry
+            .reserve_for_recovery("independent-checkout", Some(Uuid::new_v4()), ResourceAccess::Exclusive)
+            .unwrap();
+        drop(independent);
+        drop(first);
+
+        assert!(registry
+            .reserve_for_recovery("relocated-checkout", Some(task_id), ResourceAccess::Exclusive)
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_writer_waits_for_active_shared_review_without_signalling_it() {
+        let registry = RunRegistry::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        let (authority, _) = fake_authority(move |attempt| {
+            count.store(attempt, SeqCst);
+            attempt >= 3
+        });
+        let active_review = registry.register_access(
+            Some("checkout".to_owned()),
+            authority,
+            ResourceAccess::Shared,
+        );
+        let mut writer = Box::pin(registry.admit_recovering_access(
+            "checkout",
+            ResourceAccess::Exclusive,
+            Duration::from_millis(10),
+        ));
+        tokio::select! {
+            _ = &mut writer => panic!("a writer must wait while a reviewer is active"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(attempts.load(SeqCst), 0, "the active reviewer is not treated as abandoned");
+
+        drop(active_review);
+        assert!(writer.await.is_err(), "the first cleanup attempt remains uncertain");
+        assert!(registry.unresolved_for("checkout"), "uncertain abandoned review remains recoverable");
+        let writer = registry
+            .admit_recovering_access("checkout", ResourceAccess::Exclusive, Duration::from_millis(10))
+            .await
+            .expect("confirmed cleanup admits the conflicting writer");
+        assert_eq!(attempts.load(SeqCst), 3);
+        assert!(!registry.unresolved_for("checkout"));
+        drop(writer);
+    }
+
+    #[tokio::test]
     async fn recover_on_a_resource_never_removes_another_resource_tree() {
         let registry = RunRegistry::new();
         let (retained_a, kills_a) = fake_authority(|_| false);
@@ -985,14 +1841,14 @@ mod registry_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn two_concurrent_runs_on_one_resource_admit_exactly_one_launch() {
+    async fn two_concurrent_runs_on_one_resource_are_serialized() {
         let registry = RunRegistry::new();
         let launches = AtomicUsize::new(0);
         let mut command_a = Command::new("/bin/sh");
         command_a.args(["-c", "sleep 1"]);
         let mut command_b = Command::new("/bin/sh");
         command_b.args(["-c", "sleep 1"]);
-        // Negative control: `admit` accepts a resource while an unconfirmed tree on it is retained (the `retained ||` check is removed).
+        // The second operation waits for the first owner's release instead of overlapping it.
         let (first, second) = tokio::join!(
             run_bounded_with(&mut command_a, Duration::from_secs(5), 1024, std::future::pending(), Some("K"), &registry, |command| {
                 launches.fetch_add(1, SeqCst);
@@ -1004,8 +1860,135 @@ mod registry_tests {
             }),
         );
         assert!(first.is_ok(), "the first run completes: {first:?}");
-        assert!(matches!(second, Err(BoundedError::NotStarted(_))), "the second run is refused before its launch: {second:?}");
-        assert_eq!(launches.load(SeqCst), 1, "exactly one launch");
+        assert!(second.is_ok(), "the second run starts after the first releases: {second:?}");
+        assert_eq!(launches.load(SeqCst), 2, "both runs launch serially");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiting_for_resource_ownership_observes_timeout_and_cancellation() {
+        let registry = Arc::new(RunRegistry::new());
+        let launches = Arc::new(AtomicUsize::new(0));
+        let mut first_command = Command::new("/bin/sh");
+        first_command.args(["-c", "sleep 2"]);
+        let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
+        let first_registry = registry.clone();
+        let first_launches = launches.clone();
+        let first = tokio::spawn(async move {
+            run_bounded_with(
+                &mut first_command,
+                Duration::from_secs(5),
+                1024,
+                std::future::pending(),
+                Some("K"),
+                &first_registry,
+                move |command| {
+                    first_launches.fetch_add(1, SeqCst);
+                    let _ = registered_tx.send(());
+                    start_tree(command)
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), registered_rx)
+            .await
+            .expect("first process launch is bounded")
+            .expect("first process registered");
+
+        let mut timed_command = Command::new("/bin/sh");
+        timed_command.args(["-c", "exit 0"]);
+        let timed = run_bounded_with(
+            &mut timed_command,
+            Duration::from_millis(50),
+            1024,
+            std::future::pending(),
+            Some("K"),
+            &registry,
+            |_| panic!("a timed-out admission must not launch"),
+        )
+        .await;
+        assert!(matches!(timed, Err(BoundedError::NotStarted(error)) if error.kind() == std::io::ErrorKind::TimedOut));
+
+        let mut cancelled_command = Command::new("/bin/sh");
+        cancelled_command.args(["-c", "exit 0"]);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let cancelled = tokio::spawn(async move {
+            run_bounded_with(
+                &mut cancelled_command,
+                Duration::from_secs(5),
+                1024,
+                async move {
+                    let _ = cancel_rx.await;
+                },
+                Some("K"),
+                &registry,
+                |_| panic!("a cancelled admission must not launch"),
+            )
+            .await
+        });
+        cancel_tx.send(()).expect("cancel the waiting admission");
+        assert!(matches!(cancelled.await.unwrap(), Err(BoundedError::Cancelled)));
+        assert_eq!(launches.load(SeqCst), 1, "waiting operations never launch");
+        assert!(first.await.unwrap().is_ok(), "the first resource owner completes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancellation_wins_when_resource_release_is_ready_at_the_same_time() {
+        let registry = RunRegistry::new();
+        let active = registry.admit(Some("K")).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let request = run_bounded_with(
+            &mut command,
+            Duration::from_secs(5),
+            1024,
+            async move { let _ = cancel_rx.await; },
+            Some("K"),
+            &registry,
+            |_| panic!("a cancelled request must not launch"),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("admission must wait while the resource is reserved"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        drop(active);
+        cancel_tx.send(()).expect("cancel the pending request");
+        assert!(matches!(request.await, Err(BoundedError::Cancelled)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deadline_wins_when_resource_release_arrives_after_it_expires() {
+        let registry = RunRegistry::new();
+        let active = registry.admit(Some("K")).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let timeout = Duration::from_millis(20);
+        let requested_at = tokio::time::Instant::now();
+        let request = run_bounded_with(
+            &mut command,
+            timeout,
+            1024,
+            std::future::pending(),
+            Some("K"),
+            &registry,
+            |_| panic!("an expired request must not launch"),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("admission must wait while the resource is reserved"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        tokio::time::sleep_until(requested_at + timeout + Duration::from_millis(5)).await;
+        drop(active);
+        assert!(matches!(request.await, Err(BoundedError::NotStarted(error)) if error.kind() == std::io::ErrorKind::TimedOut));
     }
 }
 
@@ -1019,15 +2002,19 @@ async fn collect_run(
     max_output: u64,
     deadline: tokio::time::Instant,
     stop: impl std::future::Future<Output = BoundedStop>,
+    admission: Admission,
+    ticket: Option<crate::resource_recovery::ResourceHoldTicket>,
 ) -> Result<BoundedRun, BoundedError> {
     let captured_stdout = Arc::new(StdMutex::new(Vec::new()));
     let captured_stderr = Arc::new(StdMutex::new(Vec::new()));
     let stdout_capture = captured_stdout.clone();
     let stderr_capture = captured_stderr.clone();
+    let collect_stdout = captured_stdout.clone();
+    let collect_stderr = captured_stderr.clone();
     // Both streams are polled together, but an over-cap stdout is returned at
     // once. Waiting for stderr to close first would delay the overflow until
     // the deadline when a descendant keeps stderr open.
-    let streams = async move {
+    let streams = Box::pin(async move {
         let stdout = read_bounded_recording(stdout, max_output, stdout_capture);
         let stderr = read_head_recording(stderr, max_output, stderr_capture);
         tokio::pin!(stdout, stderr);
@@ -1035,23 +2022,117 @@ async fn collect_run(
         while out.is_none() || err.is_none() {
             tokio::select! {
                 result = &mut stdout, if out.is_none() => out = Some(result?),
-                head = &mut stderr, if err.is_none() => err = Some(head),
+                head = &mut stderr, if err.is_none() => err = Some(head?),
             }
         }
         Ok::<_, BoundedError>((out.unwrap_or_default(), err.unwrap_or_default()))
-    };
-    let collect = async {
-        let (stdout, stderr) = match tokio::time::timeout_at(deadline, streams).await {
-            Ok(streams) => streams?,
-            Err(_) => return Err(BoundedError::TimedOutWithOutput {
-                stdout: snapshot(&captured_stdout), stderr: snapshot(&captured_stderr),
-            }),
-        };
+    });
+    let mut output = OutputDrainOwner::new(streams, admission, ticket.clone());
+    let collect = async move {
         let mut exit = authority.exit_receiver();
-        let report = match tokio::time::timeout_at(deadline, finished_report(&mut exit)).await {
-            Ok(Ok(report)) => report,
-            Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
-            Err(_) => return Err(BoundedError::TimedOutWithOutput { stdout, stderr }),
+        let report = finished_report(&mut exit);
+        tokio::pin!(report);
+        let (stdout, stderr, report) = tokio::select! {
+            streams = tokio::time::timeout_at(deadline, output.stream()) => {
+                let (stdout, stderr) = match streams {
+                    Ok(Ok(streams)) => {
+                        output.streams_completed();
+                        if let Some(ticket) = ticket.as_ref() {
+                            ticket.output_complete().map_err(|error| BoundedError::RecoveryRequired {
+                                hold_id: ticket.hold_id,
+                                reason: error.to_string(),
+                            })?;
+                        }
+                        streams
+                    }
+                    Ok(Err(error)) => {
+                        output.streams_abandoned();
+                        if let Some(ticket) = ticket.as_ref() {
+                            ticket.output_read_failed().map_err(|failure| BoundedError::RecoveryRequired {
+                                hold_id: ticket.hold_id,
+                                reason: failure.to_string(),
+                            })?;
+                        }
+                        return Err(error);
+                    }
+                    Err(_) => return Err(BoundedError::TimedOutWithOutput {
+                        stdout: snapshot(&collect_stdout),
+                        stderr: snapshot(&collect_stderr),
+                    }),
+                };
+                let report = match tokio::time::timeout_at(deadline, &mut report).await {
+                    Ok(Ok(report)) => report,
+                    Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
+                    Err(_) => return Err(BoundedError::TimedOutWithOutput { stdout, stderr }),
+                };
+                if matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))) {
+                    if let Some(ticket) = ticket.as_ref() {
+                        ticket.termination_confirmed().map_err(|error| BoundedError::RecoveryRequired {
+                            hold_id: ticket.hold_id,
+                            reason: error.to_string(),
+                        })?;
+                    }
+                }
+                (stdout, stderr, report)
+            }
+            report = tokio::time::timeout_at(deadline, &mut report) => {
+                let report = match report {
+                    Ok(Ok(report)) => report,
+                    Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
+                    Err(_) => return Err(BoundedError::TimedOutWithOutput {
+                        stdout: snapshot(&collect_stdout),
+                        stderr: snapshot(&collect_stderr),
+                    }),
+                };
+                if !matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))) {
+                    let reason = match &report {
+                        Some(Ok(Exit { group: TreeEnd::Unconfirmed(reason), .. })) | Some(Err(reason)) => reason.clone(),
+                        _ => "the process supervisor reported no confirmed exit".into(),
+                    };
+                    return Err(BoundedError::UnconfirmedWithOutput {
+                        reason,
+                        stdout: snapshot(&collect_stdout),
+                        stderr: snapshot(&collect_stderr),
+                    });
+                }
+                if let Some(ticket) = ticket.as_ref() {
+                    ticket.termination_confirmed().map_err(|error| BoundedError::RecoveryRequired {
+                        hold_id: ticket.hold_id,
+                        reason: error.to_string(),
+                    })?;
+                }
+                let (stdout, stderr) = match tokio::time::timeout(OUTPUT_DRAIN_BOUND, output.stream()).await {
+                    Ok(Ok(streams)) => {
+                        output.streams_completed();
+                        if let Some(ticket) = ticket.as_ref() {
+                            ticket.output_complete().map_err(|error| BoundedError::RecoveryRequired {
+                                hold_id: ticket.hold_id,
+                                reason: error.to_string(),
+                            })?;
+                        }
+                        output.complete();
+                        streams
+                    }
+                    Ok(Err(error)) => {
+                        output.streams_abandoned();
+                        if let Some(ticket) = ticket.as_ref() {
+                            ticket.output_read_failed().map_err(|failure| BoundedError::RecoveryRequired {
+                                hold_id: ticket.hold_id,
+                                reason: failure.to_string(),
+                            })?;
+                        }
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        output.drain_timed_out()?;
+                        return Err(BoundedError::OutputDrainTimedOut {
+                            stdout: snapshot(&collect_stdout),
+                            stderr: snapshot(&collect_stderr),
+                        });
+                    }
+                };
+                (stdout, stderr, report)
+            }
         };
         match report {
             Some(Ok(Exit { status: Some(status), group: TreeEnd::Confirmed })) => {
@@ -1114,21 +2195,52 @@ async fn read_bounded_recording(
     Ok(bytes)
 }
 
+#[cfg(test)]
+mod output_collection_tests {
+    use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    struct FailedReader;
+
+    impl AsyncRead for FailedReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("injected output read failure")))
+        }
+    }
+
+    #[tokio::test]
+    async fn output_read_failure_is_reported_without_becoming_eof() {
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let result = read_bounded_recording(FailedReader, 1024, captured).await;
+        assert!(
+            matches!(result, Err(BoundedError::Read(message)) if message.contains("injected output read failure"))
+        );
+    }
+}
+
 async fn read_head_recording(
     mut reader: impl AsyncRead + Unpin,
     limit: u64,
     output: Arc<StdMutex<Vec<u8>>>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, BoundedError> {
     let mut head = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let count = match reader.read(&mut chunk).await { Ok(0) | Err(_) => break, Ok(count) => count };
+        let count = reader.read(&mut chunk).await.map_err(|error| BoundedError::Read(error.to_string()))?;
+        if count == 0 { break; }
         let remaining = limit.saturating_sub(head.len() as u64) as usize;
         let retained = count.min(remaining);
         head.extend_from_slice(&chunk[..retained]);
         output.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&chunk[..retained]);
     }
-    head
+    Ok(head)
 }
 
 /// Waits for the supervisor's report and returns it owned. The watch guard is
@@ -1139,11 +2251,12 @@ async fn finished_report(exit: &mut watch::Receiver<ExitReport>) -> Result<ExitR
 
 /// Ends a run that failed before it finished, and reports the failure. When the
 /// end cannot be confirmed, that is the failure instead.
-async fn end_run(owner: &RunOwner<'_>, failure: BoundedError) -> BoundedError {
+async fn end_run(owner: &RunOwner, failure: BoundedError) -> BoundedError {
     match owner.end(CONFIRM_WAIT).await {
         Ok(()) => failure,
         Err(reason) => match failure {
             BoundedError::TimedOutWithOutput { stdout, stderr }
+            | BoundedError::OutputDrainTimedOut { stdout, stderr }
             | BoundedError::UnconfirmedWithOutput { stdout, stderr, .. } => {
                 BoundedError::UnconfirmedWithOutput { reason, stdout, stderr }
             }
@@ -2176,6 +3289,187 @@ mod tests {
 mod run_bounded_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    struct KillPidFile(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillPidFile {
+        fn drop(&mut self) {
+            if let Ok(pid) = std::fs::read_to_string(&self.0).and_then(|text| {
+                text.trim().parse::<libc::pid_t>().map_err(std::io::Error::other)
+            }) {
+                // Safety: the pid is recorded by the child this test launched.
+                unsafe { libc::kill(pid, libc::SIGKILL); }
+            }
+        }
+    }
+
+    fn recovery_fixture(root: &std::path::Path) -> (Arc<crate::resource_recovery::ResourceRecovery>, crate::config::Storage) {
+        for name in ["config", "data", "cache", "runtime", "checkout"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let storage = crate::config::Storage::with_paths(crate::config::paths::AppPaths::with_roots(
+            root.join("config"), root.join("data"), root.join("cache"), root.join("runtime"),
+        ));
+        (Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap()), storage)
+    }
+
+    #[tokio::test]
+    async fn normal_managed_completion_durably_resolves_its_intent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (recovery, storage) = recovery_fixture(dir.path());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf done"]);
+        let run = run_bounded_with(
+            &mut command,
+            Duration::from_secs(3),
+            1024,
+            std::future::pending(),
+            Some(checkout.to_str().unwrap()),
+            &registry,
+            start_tree,
+        ).await.unwrap();
+        assert_eq!(run.stdout, b"done");
+        assert!(recovery.unresolved().is_empty());
+        let records = storage.resource_recovery_records().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].state, crate::resource_recovery::ResourceHoldState::Resolved);
+        assert!(records[0].termination_confirmed);
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn confirmed_managed_group_with_a_writer_past_drain_bound_keeps_a_restart_safe_hold() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (recovery, _storage) = recovery_fixture(dir.path());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let pid_file = dir.path().join("escaped.pid");
+        let _kill_escaped_writer = KillPidFile(pid_file.clone());
+        let script = format!(
+            "setsid sh -c 'echo $$ > {}; exec sleep 30' & while [ ! -s {} ]; do sleep 0.01; done; exit 0",
+            pid_file.display(),
+            pid_file.display(),
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let result = run_bounded_with(
+            &mut command,
+            Duration::from_secs(6),
+            1024,
+            std::future::pending(),
+            Some(checkout.to_str().unwrap()),
+            &registry,
+            start_tree,
+        ).await;
+        assert!(matches!(result, Err(BoundedError::OutputDrainTimedOut { .. })), "unexpected result: {result:?}");
+        let hold = recovery.unresolved().pop().expect("the material unresolved resource remains protected");
+        assert!(hold.termination_confirmed, "this reports managed group confirmation only");
+        assert_eq!(hold.reason, crate::resource_recovery::ResourceHoldReason::OutputDrainTimedOut);
+        assert_eq!(hold.output, crate::resource_recovery::ResourceOutputState::TimedOut);
+        assert!(registry.admit_access(Some(checkout.to_str().unwrap()), ResourceAccess::Exclusive).is_err());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                break text.trim().parse().expect("escaped test writer pid");
+            }
+            assert!(tokio::time::Instant::now() < deadline, "escaped writer did not publish its test pid");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(pid > 0, "escaped writer has a valid process id");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn operation_deadline_with_an_escaped_writer_keeps_a_restart_safe_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (recovery, _storage) = recovery_fixture(dir.path());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let pid_file = dir.path().join("escaped-at-deadline.pid");
+        let _kill_escaped_writer = KillPidFile(pid_file.clone());
+        let script = format!(
+            "setsid sh -c 'echo $$ > {}; exec sleep 30' & while [ ! -s {} ]; do sleep 0.01; done; exec sleep 30",
+            pid_file.display(),
+            pid_file.display(),
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+
+        let result = run_bounded_with(
+            &mut command,
+            Duration::from_millis(400),
+            1024,
+            std::future::pending(),
+            Some(checkout.to_str().unwrap()),
+            &registry,
+            start_tree,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(BoundedError::TimedOutWithOutput { .. })),
+            "unexpected result: {result:?}"
+        );
+        let hold = recovery
+            .unresolved()
+            .pop()
+            .expect("an escaped writer keeps the resource held after the managed deadline");
+        assert!(hold.termination_confirmed, "only the managed group is confirmed");
+        assert_eq!(hold.reason, crate::resource_recovery::ResourceHoldReason::OutputDrainTimedOut);
+        assert_eq!(hold.output, crate::resource_recovery::ResourceOutputState::TimedOut);
+        assert!(registry
+            .admit_access(Some(checkout.to_str().unwrap()), ResourceAccess::Exclusive)
+            .is_err());
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("escaped writer started before the deadline")
+            .trim()
+            .parse()
+            .expect("escaped writer pid");
+        assert!(pid > 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_ends_managed_work_and_does_not_leave_an_escaped_execution_hold() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (recovery, _storage) = recovery_fixture(dir.path());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let registry_for_run = registry.clone();
+        let checkout_for_run = checkout.clone();
+        let run = tokio::spawn(async move {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30"]);
+            run_bounded_with(
+                &mut command,
+                Duration::from_secs(10),
+                1024,
+                async move { let _ = cancel_rx.await; },
+                Some(checkout_for_run.to_str().unwrap()),
+                &registry_for_run,
+                move |command| {
+                    let result = start_tree(command);
+                    let _ = ready_tx.send(());
+                    result
+                },
+            ).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), ready_rx).await.unwrap().unwrap();
+        cancel_tx.send(()).unwrap();
+        assert!(matches!(run.await.unwrap(), Err(BoundedError::Cancelled)));
+        assert!(recovery.unresolved().is_empty());
+        assert!(registry.admit_access(Some(checkout.to_str().unwrap()), ResourceAccess::Exclusive).is_ok());
+    }
+
     #[tokio::test]
     async fn confirmed_tree_with_unknown_status_is_a_bounded_operation_error() {
         let mut command = Command::new("sh");
@@ -2194,6 +3488,8 @@ mod run_bounded_tests {
             group: TreeEnd::Confirmed,
         })));
         let authority = ProcessAuthority::new(control, exit);
+        let registry = RunRegistry::new();
+        let admission = registry.admit(None).unwrap();
 
         let result = collect_run(
             stdout,
@@ -2202,6 +3498,8 @@ mod run_bounded_tests {
             1024,
             tokio::time::Instant::now() + Duration::from_secs(5),
             std::future::pending(),
+            admission,
+            None,
         )
         .await;
         assert!(
@@ -2614,9 +3912,11 @@ mod windows_wait_failure_tests {
         let held: Box<dyn Send> = Box::new(Held(released.clone()));
         let (registered, authority_rx) = tokio::sync::oneshot::channel();
         let launched = launch_supervised(&mut command, None, held, start_tree, move |authority| {
-            registered.send(authority).expect("register the child authority");
+            registered
+                .send(authority)
+                .unwrap_or_else(|_| panic!("register the child authority"));
         })
-        .expect("launch the supervised fixture");
+        .unwrap_or_else(|_| panic!("launch the supervised fixture"));
         let authority = authority_rx.await.expect("the authority was registered");
 
         let (leader, descendant) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2667,9 +3967,11 @@ mod windows_wait_failure_tests {
         let held: Box<dyn Send> = Box::new(Held(released.clone()));
         let (registered, authority_rx) = tokio::sync::oneshot::channel();
         let launched = launch_supervised(&mut command, None, held, start_tree, move |authority| {
-            registered.send(authority).expect("register the child authority");
+            registered
+                .send(authority)
+                .unwrap_or_else(|_| panic!("register the child authority"));
         })
-        .expect("launch the supervised fixture");
+        .unwrap_or_else(|_| panic!("launch the supervised fixture"));
         let authority = authority_rx.await.expect("the authority was registered");
         let (leader, descendant) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

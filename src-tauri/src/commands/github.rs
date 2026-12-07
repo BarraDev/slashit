@@ -389,6 +389,7 @@ pub async fn create_task_from_issue(
         pending_republish: None,
         pr_create_unconfirmed: None,
         pr_publication: None,
+        merged_delivery_hold: None,
         pr_reply_records: Vec::new(),
         local_integration: None,
         cleanup_in_flight: false,

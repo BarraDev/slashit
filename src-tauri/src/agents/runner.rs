@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, Mutex, RwLock};
+use uuid::Uuid;
 
 /// `(exit_success, exit_code)`, as [`ClaudeRunner::exit_status`] exposes it.
 type ExitStatusInfo = Option<(bool, Option<i32>)>;
@@ -1047,7 +1048,7 @@ pub struct ClaudeRunner {
     /// through it.
     authority: ProcessAuthority,
     /// Keeps the checkout resource marked active until this runner is dropped.
-    _resource_registration: Option<crate::acp::v1::process::ResourceRegistration<'static>>,
+    _resource_registration: Option<crate::acp::v1::process::ResourceRegistration>,
     event_tx: broadcast::Sender<CodingRunEvent>,
     /// The receiver created with the channel, handed to the first
     /// [`subscribe`](Self::subscribe). The reader starts inside `start`, so a
@@ -1255,8 +1256,42 @@ impl ClaudeRunner {
         lease: Option<ProviderLease>,
         register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
+        Self::start_leased_registered_with_task(config, lease, None, register).await
+    }
+
+    pub async fn start_leased_registered_for_task(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Uuid,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        Self::start_leased_registered_with_task(config, lease, Some(task_id), register).await
+    }
+
+    async fn start_leased_registered_with_task(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Option<Uuid>,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
         let resource = config.working_dir.clone();
-        let admission = crate::acp::v1::process::reserve_resource(&resource).await.map_err(|()| {
+        let access = if matches!(&config.tools, ToolAccess::ReadOnly) {
+            crate::acp::v1::process::ResourceAccess::Shared
+        } else {
+            crate::acp::v1::process::ResourceAccess::Exclusive
+        };
+        let admission = match task_id {
+            Some(task_id) => crate::acp::v1::process::reserve_task_resource(task_id, &resource, access).await,
+            None => match access {
+                crate::acp::v1::process::ResourceAccess::Shared => {
+                    crate::acp::v1::process::reserve_shared_resource(&resource).await
+                }
+                crate::acp::v1::process::ResourceAccess::Exclusive => {
+                    crate::acp::v1::process::reserve_resource(&resource).await
+                }
+            },
+        }
+        .map_err(|()| {
             LaunchError::before_spawn(
                 "an earlier process on this Task Checkout is not confirmed ended; the run was not started",
             )
@@ -1270,7 +1305,23 @@ impl ClaudeRunner {
         let resource_slot = Arc::new(std::sync::Mutex::new(None));
         let register_resource = resource_slot.clone();
         let result = Self::start_leased_program("claude", config, lease, move |authority| {
-            let registration = crate::acp::v1::process::register_retained_on(&resource, authority.clone());
+            let registration = if let Some(task_id) = task_id {
+                crate::acp::v1::process::register_retained_task_on(
+                    task_id,
+                    &resource,
+                    authority.clone(),
+                    access,
+                )
+            } else {
+                match access {
+                    crate::acp::v1::process::ResourceAccess::Shared => {
+                        crate::acp::v1::process::register_retained_shared_on(&resource, authority.clone())
+                    }
+                    crate::acp::v1::process::ResourceAccess::Exclusive => {
+                        crate::acp::v1::process::register_retained_on(&resource, authority.clone())
+                    }
+                }
+            };
             *register_resource.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(registration);
             register(authority);
         })

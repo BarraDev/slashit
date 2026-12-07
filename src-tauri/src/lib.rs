@@ -38,6 +38,7 @@ pub mod daemon;
 pub mod events;
 /// What kind of process this is, and the few operations that differ.
 pub mod instance;
+pub mod resource_recovery;
 // The control channel. No longer Unix-gated: the transport layer now provides
 // a Windows named pipe alongside the Unix socket, so the module compiles and
 // works on every supported platform.
@@ -74,6 +75,8 @@ pub struct AppState {
     pub updater: commands::updater::UpdaterState,
     pub pty: PtyState,
     pub storage: Storage,
+    /// Durable holds for managed executions whose resource protection survives restart.
+    pub resource_recovery: Arc<crate::resource_recovery::ResourceRecovery>,
     /// Where backend events go.
     ///
     /// A `OnceLock` because the sink is not knowable when the state is built:
@@ -563,6 +566,8 @@ pub fn run() {
             get_approval_status,
             get_worker_recovery_evidence,
             accept_worker_result,
+            list_resource_recovery_holds,
+            accept_resource_recovery_risk,
             get_new_attempt_evidence,
             authorize_new_attempt,
             start_new_attempt,

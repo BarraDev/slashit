@@ -71,6 +71,17 @@ impl CodingRunner {
             .map(Self::Claude)
     }
 
+    pub async fn start_claude_for_task(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: uuid::Uuid,
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        ClaudeRunner::start_leased_registered_for_task(config, lease, task_id, register)
+            .await
+            .map(Self::Claude)
+    }
+
     /// Start an OpenCode run over ACP. `register`
     /// receives the process owner as soon as the process exists.
     pub async fn start_opencode(
@@ -79,6 +90,17 @@ impl CodingRunner {
         register: impl FnOnce(crate::process_tree::ProcessAuthority),
     ) -> Result<Self, LaunchError> {
         OpenCodeRunner::start_registered(config, lease, register)
+            .await
+            .map(Self::OpenCode)
+    }
+
+    pub async fn start_opencode_for_task(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: uuid::Uuid,
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        OpenCodeRunner::start_registered_for_task(config, lease, task_id, register)
             .await
             .map(Self::OpenCode)
     }
