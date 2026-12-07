@@ -571,6 +571,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "the process_tree tests exited with $LASTEXITCODE" }
           if (-not ($output -match 'test result: ok\. [1-9][0-9]* passed')) { throw "no process_tree test passed" }
 
+      # These exercise the shared supervisor's Windows Job Object authority,
+      # including recovery from leader-wait and reaper failures.
+      - name: Run process supervisor tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: src-tauri
+        env:
+          TEST_EXE: ${{ steps.build.outputs.exe }}
+        run: |
+          $output = & $env:TEST_EXE acp::v1::process::windows_wait_failure_tests 2>&1
+          $output | ForEach-Object { $_ }
+          if ($LASTEXITCODE -ne 0) { throw "the process supervisor tests exited with $LASTEXITCODE" }
+          if (-not ($output -match 'test result: ok\. [1-9][0-9]* passed')) { throw "no process supervisor test passed" }
+
   # Durable replacement has a different implementation on each platform
   # (fsync, F_FULLFSYNC, a directory flush on Windows), so the crate that
   # owns it runs its tests on all three. The crate is dependency-light on
