@@ -1133,7 +1133,7 @@ mod tests {
             std::fs::read_to_string(fx.checkout.join("notes.txt")).unwrap(),
             "kept"
         );
-        assert!(agent_invoked(&agent).await, "the provider starts once");
+        assert!(agent_invoked(&agent).await, "the provider starts once: task={task:?}");
         assert_eq!(agent.launches("claude"), 1);
 
         // Repeating the same authorization never starts a second run.
@@ -1266,8 +1266,8 @@ mod tests {
         let executor = fx.state.executor.get().unwrap().clone();
 
         let refused = {
-            // The first directory sync is the board check; the start's own sync fails.
-            let _fault = fault::fail_after(Stage::SyncDirectory, std::io::ErrorKind::Other, 1);
+            // The board check and durable resource intent pass; the run-start sync fails.
+            let _fault = fault::fail_after(Stage::SyncDirectory, std::io::ErrorKind::Other, 2);
             executor.start_new_attempt(fx.task_id, id).await
         };
 
@@ -1494,8 +1494,8 @@ mod tests {
         let executor = fx.state.executor.get().unwrap().clone();
 
         let refused = {
-            // The board probe passes. The start's sync and the hold's sync both fail.
-            let _fault = fault::fail_every_after(Stage::SyncDirectory, std::io::ErrorKind::Other, 1);
+            // The board probe and resource intent pass. The run-start and recovery syncs fail.
+            let _fault = fault::fail_every_after(Stage::SyncDirectory, std::io::ErrorKind::Other, 2);
             executor.start_new_attempt(fx.task_id, id).await
         };
 
@@ -1557,12 +1557,11 @@ mod tests {
         let executor = fx.state.executor.get().unwrap().clone();
 
         let refused = {
-            // The first directory sync is the board probe, which passes. The
-            // start's directory sync (the second) then fails after its replacement
-            // is visible. The hold's replacement fails, so the hold is not
-            // published at all.
+            // The board probe and durable intent sync pass. The run-start's
+            // directory sync then fails after replacement; recovery replacement
+            // fails, so the recovery hold is not published at all.
             let _fault = fault::fail_in_order(&[
-                (Stage::SyncDirectory, std::io::ErrorKind::Other, 1),
+                (Stage::SyncDirectory, std::io::ErrorKind::Other, 2),
                 (Stage::Replace, std::io::ErrorKind::Other, 0),
             ]);
             executor.start_new_attempt(fx.task_id, id).await
@@ -1877,6 +1876,43 @@ mod tests {
         assert_eq!(agent.invocations(), "");
     }
 
+    #[tokio::test]
+    async fn cancellation_after_run_recording_settles_no_process_and_recovers_the_task() {
+        let fx = fixture().await;
+        let agent = FakeProgram::install("claude", "cat >/dev/null; sleep 20").await;
+        let decision_id = Uuid::new_v4();
+        record_decision(&fx.state, fx.request(decision_id).await)
+            .await
+            .unwrap();
+        let executor = fx.state.executor.get().unwrap().clone();
+        let task_id = fx.task_id;
+        let hold = crate::queue::executor::hold_authorized_attempt_handoff(task_id);
+
+        let start = tokio::spawn(async move {
+            executor.start_new_attempt(task_id, decision_id).await
+        });
+        hold.reached.notified().await;
+        start.abort();
+        assert!(start.await.unwrap_err().is_cancelled());
+        hold.settled.notified().await;
+
+        let task = fx.task().await;
+        let on_disk = fx.on_disk();
+        assert_eq!(task.status, TaskStatus::Error);
+        assert_eq!(on_disk.status, TaskStatus::Error);
+        assert_eq!(new_attempt_runs(&task), 1, "the admitted Run remains in history");
+        assert!(task.new_attempt.is_none(), "the admitted authorization remains consumed");
+        assert!(matches!(
+            task.worker_handoff.as_ref().map(|handoff| &handoff.stage),
+            Some(WorkerHandoffStage::RecoveryRequired { .. })
+        ));
+        assert_eq!(agent.invocations(), "", "no provider process was created");
+        assert!(
+            fx.state.resource_recovery.unresolved().iter().all(|hold| hold.task_id != Some(fx.task_id)),
+            "confirmed no-process evidence should settle the resource intent"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_restart_before_the_start_drops_the_instructions_with_the_authorization() {
@@ -1950,6 +1986,17 @@ mod tests {
             matches!(outcome, AuthorizeNewAttemptOutcome::Authorized { .. }),
             "{outcome:?}"
         );
+        // Stopping run 2 left an abandoned-output hold. Confirmed process
+        // termination does not resolve that separate output obligation; the
+        // explicit Human recovery decision must precede the next attempt.
+        let hold = state.resource_recovery.unresolved().into_iter()
+            .find(|hold| hold.task_id == Some(fx.task_id))
+            .expect("run 2's unresolved recovery hold");
+        assert!(hold.termination_confirmed);
+        assert_eq!(hold.output, crate::resource_recovery::ResourceOutputState::Abandoned);
+        state.resource_recovery.accept_residual_risk(
+            hold.id, &hold.resource_path, Uuid::new_v4(),
+        ).expect("record explicit residual-risk resolution");
         std::fs::remove_file(&prompt_file).unwrap();
 
         executor.start_new_attempt(fx.task_id, second_id).await.unwrap();
@@ -1961,5 +2008,71 @@ mod tests {
         assert_eq!(recorded[0], history[0]);
         assert_eq!((recorded[1].run, recorded[1].follows_run), (3, 2));
         executor.stop_task(fx.task_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unresolved_resource_hold_preserves_new_attempt_authorization_until_explicit_resolution() {
+        for termination_confirmed in [true, false] {
+            let fx = fixture().await;
+            let agent = FakeProgram::install("claude", "cat >/dev/null; sleep 20").await;
+            let decision_id = Uuid::new_v4();
+            record_decision(&fx.state, fx.request(decision_id).await).await.unwrap();
+            let recovery = fx.state.resource_recovery.clone();
+            let checkout_path = fx.checkout_path();
+            let (ticket, execution) = recovery.mark_operation_started(
+                Some(fx.task_id),
+                &checkout_path,
+                crate::resource_recovery::ResourceHoldAccess::Exclusive,
+            ).unwrap();
+            ticket.output_abandoned().unwrap();
+            if termination_confirmed {
+                ticket.termination_confirmed().unwrap();
+            }
+            drop(execution);
+
+            let executor = fx.state.executor.get().unwrap().clone();
+            let error = executor.start_new_attempt(fx.task_id, decision_id).await.unwrap_err();
+            assert!(error.contains("durable execution resource hold"), "{error}");
+            assert_eq!(agent.invocations(), "", "admission refusal must precede provider spawn");
+            let task = fx.task().await;
+            assert!(task.new_attempt_confirmed, "authorization must remain recoverable");
+            assert_eq!(task.new_attempt.as_ref().map(|d| d.decision_id), Some(decision_id));
+            assert_eq!(new_attempt_runs(&task), 0, "a refused attempt is not a Run");
+
+            let hold = recovery.unresolved().into_iter()
+                .find(|hold| hold.task_id == Some(fx.task_id))
+                .expect("the hold remains available for explicit recovery");
+            recovery.accept_residual_risk(hold.id, &hold.resource_path, Uuid::new_v4()).unwrap();
+            executor.start_new_attempt(fx.task_id, decision_id).await.unwrap();
+            assert_eq!(new_attempt_runs(&fx.task().await), 1);
+            executor.stop_task(fx.task_id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn opencode_admission_refusal_preserves_new_attempt_authorization() {
+        let fx = fixture().await;
+        fx.edit(|task| {
+            task.provider = crate::domain::task::CodingProvider::OpenCode;
+            task.model = "ollama/test".into();
+        }).await;
+        let _opencode = FakeProgram::install("opencode", "printf 'opencode v2.0.0\\n'").await;
+        let decision_id = Uuid::new_v4();
+        record_decision(&fx.state, fx.request(decision_id).await).await.unwrap();
+        let checkout_path = fx.checkout_path();
+        let conflict = crate::acp::v1::process::reserve_task_resource(
+            fx.task_id,
+            &checkout_path,
+            crate::acp::v1::process::ResourceAccess::Exclusive,
+        ).await.expect("hold the checkout admission deterministically");
+
+        let executor = fx.state.executor.get().unwrap().clone();
+        let error = executor.start_new_attempt(fx.task_id, decision_id).await.unwrap_err();
+        assert!(error.contains("new-attempt authorization remains available"), "{error}");
+        let task = fx.task().await;
+        assert!(task.new_attempt_confirmed, "the OpenCode refusal must preserve authorization");
+        assert_eq!(task.new_attempt.as_ref().map(|decision| decision.decision_id), Some(decision_id));
+        assert_eq!(new_attempt_runs(&task), 0, "admission refusal must not record a Run");
+        drop(conflict);
     }
 }

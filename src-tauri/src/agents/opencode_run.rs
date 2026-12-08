@@ -256,6 +256,35 @@ async fn check_opencode_version(
     }
 }
 
+/// Runs the provider version probe before a Task attempt reserves its durable
+/// execution intent. The probe owns its ordinary bounded admission; the main
+/// run then reserves and retains a separate admission through process start.
+pub(crate) async fn check_task_version(
+    program: &str,
+    cwd: &std::path::Path,
+    instructions: Option<&str>,
+    task_id: Uuid,
+) -> Result<(), String> {
+    let config_dir = tempfile::Builder::new()
+        .prefix("slashit-opencode-config-")
+        .tempdir()
+        .map_err(|e| format!("The OpenCode configuration directory could not be created: {e}"))?;
+    let instructions_path = match instructions {
+        Some(text) => Some(write_instructions(config_dir.path(), text)?),
+        None => None,
+    };
+    let config_path = config_dir
+        .path()
+        .to_str()
+        .ok_or_else(|| "The OpenCode configuration directory path is not UTF-8".to_string())?;
+    let env = opencode_spawn_env(
+        std::env::vars_os(),
+        config_path,
+        instructions_path.as_deref(),
+    );
+    check_opencode_version(program, cwd, &env, Some(task_id)).await
+}
+
 /// What a run needs to start. The prompt is written to the agent's session
 /// and never passed as an argument.
 pub struct OpenCodeRunConfig {
@@ -308,6 +337,20 @@ pub struct OpenCodeRunner {
     /// directory and removes it only after the process has been reaped.
     #[cfg(test)]
     config_path: std::path::PathBuf,
+}
+
+struct PendingOpenCodeAdmission(
+    Option<crate::acp::v1::process::TaskResourceAdmission>,
+);
+
+impl Drop for PendingOpenCodeAdmission {
+    fn drop(&mut self) {
+        if let Some(admission) = self.0.take() {
+            if let Some(hold) = admission.hold.as_ref() {
+                let _ = hold.no_process_created();
+            }
+        }
+    }
 }
 
 /// The refused permission requests of one run, shared with its event reader.
@@ -371,6 +414,30 @@ async fn end_failed_start(connection: &Connection, message: String) -> LaunchErr
     }
 }
 
+fn settle_failed_launch(
+    hold: &crate::resource_recovery::ResourceHoldTicket,
+    error: LaunchError,
+) -> LaunchError {
+    let settlement = match error.termination() {
+        crate::agents::runner::LaunchTermination::NoProcess => hold.no_process_created(),
+        crate::agents::runner::LaunchTermination::Ended => {
+            hold.output_read_failed().and_then(|()| hold.termination_confirmed())
+        }
+        crate::agents::runner::LaunchTermination::Unresolved => hold.output_abandoned(),
+    };
+    match settlement {
+        Ok(()) => error,
+        Err(settlement_error) => {
+            let message = format!("{error}; durable recovery settlement failed: {settlement_error}");
+            match error.termination() {
+            crate::agents::runner::LaunchTermination::NoProcess => LaunchError::before_spawn(message),
+            crate::agents::runner::LaunchTermination::Ended => LaunchError::ended_after_spawn(message),
+            crate::agents::runner::LaunchTermination::Unresolved => LaunchError::after_spawn(message),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod spawn_error_tests {
     use super::*;
@@ -429,12 +496,42 @@ impl OpenCodeRunner {
         Self::start_registered_with_task(config, lease, Some(task_id), register).await
     }
 
+    pub async fn start_registered_for_task_with_admission(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Uuid,
+        admission: crate::acp::v1::process::TaskResourceAdmission,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        Self::start_registered_with_task_and_admission(
+            config,
+            lease,
+            Some(task_id),
+            Some(admission),
+            true,
+            register,
+        )
+        .await
+    }
+
     async fn start_registered_with_task(
         config: OpenCodeRunConfig,
         lease: Option<ProviderLease>,
         task_id: Option<Uuid>,
         register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
+        Self::start_registered_with_task_and_admission(config, lease, task_id, None, false, register).await
+    }
+
+    async fn start_registered_with_task_and_admission(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Option<Uuid>,
+        pre_admission: Option<crate::acp::v1::process::TaskResourceAdmission>,
+        version_prechecked: bool,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        let mut pre_admission = PendingOpenCodeAdmission(pre_admission);
         // Checked before anything starts, so a run without a model never
         // spawns OpenCode.
         let model = config.model.clone().ok_or_else(|| {
@@ -464,49 +561,92 @@ impl OpenCodeRunner {
             request_timeout: REQUEST_TIMEOUT,
             permission_timeout: PERMISSION_TIMEOUT,
         };
-        check_opencode_version(&spec.program, &spec.cwd, &spec.env, task_id)
-            .await
-            .map_err(LaunchError::before_spawn)?;
+        if !version_prechecked {
+            check_opencode_version(&spec.program, &spec.cwd, &spec.env, task_id)
+                .await
+                .map_err(LaunchError::before_spawn)?;
+        }
         let resource = spec.cwd.to_string_lossy().into_owned();
-        let admission_result = match task_id {
-            Some(task_id) => crate::acp::v1::process::reserve_task_resource(
+        let task_admission = match (task_id, pre_admission.0.take()) {
+            (Some(_), Some(admission)) => admission,
+            (None, Some(_)) => return Err(LaunchError::before_spawn(
+                "a pre-admitted Task resource requires a Task identity",
+            )),
+            (Some(task_id), None) => crate::acp::v1::process::reserve_task_resource(
                 task_id,
                 &resource,
                 crate::acp::v1::process::ResourceAccess::Exclusive,
-            ).await,
-            None => crate::acp::v1::process::reserve_resource(&resource).await,
-        };
-        let admission = admission_result.map_err(|()| {
-            LaunchError::before_spawn(
+            ).await.map(|admission| crate::acp::v1::process::TaskResourceAdmission {
+                admission,
+                hold: None,
+                execution: None,
+            }).map_err(|()| LaunchError::before_spawn(
                 "an earlier process on this Task Checkout is not confirmed ended; the run was not started",
-            )
-        })?;
+            ))?,
+            (None, None) => crate::acp::v1::process::reserve_resource(&resource).await
+                .map(|admission| crate::acp::v1::process::TaskResourceAdmission {
+                    admission,
+                    hold: None,
+                    execution: None,
+                })
+                .map_err(|()| LaunchError::before_spawn(
+                    "an earlier process on this Task Checkout is not confirmed ended; the run was not started",
+                ))?,
+        };
+        let admission = task_admission.admission;
+        let task_hold = task_admission.hold;
+        let settlement_ticket = task_hold.clone();
+        let task_execution = task_admission.execution;
         let mut resource_registration = None;
-        let connection = Connection::spawn_registered(
+        let connection = match Connection::spawn_registered(
             &spec,
             lease,
             Box::new(config_dir),
             |authority| {
                 resource_registration = Some(
                     if let Some(task_id) = task_id {
-                        crate::acp::v1::process::register_retained_task_on(
-                            task_id,
-                            &resource,
-                            authority.clone(),
-                            crate::acp::v1::process::ResourceAccess::Exclusive,
-                        )
+                        match (task_hold, task_execution) {
+                            (Some(hold), Some(execution)) => crate::acp::v1::process::register_retained_task_with_hold_on(
+                                task_id,
+                                &resource,
+                                authority.clone(),
+                                crate::acp::v1::process::ResourceAccess::Exclusive,
+                                hold,
+                                execution,
+                            ),
+                            _ => crate::acp::v1::process::register_retained_task_on(
+                                task_id,
+                                &resource,
+                                authority.clone(),
+                                crate::acp::v1::process::ResourceAccess::Exclusive,
+                            ),
+                        }
                     } else {
                         crate::acp::v1::process::register_retained_on(&resource, authority.clone())
                     },
                 );
                 register(authority);
             },
-        )
-            .map_err(spawn_error)?;
+        ) {
+            Ok(connection) => connection,
+            Err(error) => {
+                let error = spawn_error(error);
+                return Err(match settlement_ticket.as_ref() {
+                    Some(hold) => settle_failed_launch(hold, error),
+                    None => error,
+                });
+            }
+        };
         drop(admission);
         let (session, stream) = match establish(&connection, &config, &model).await {
             Ok(established) => established,
-            Err(message) => return Err(end_failed_start(&connection, message).await),
+            Err(message) => {
+                let error = end_failed_start(&connection, message).await;
+                return Err(match settlement_ticket.as_ref() {
+                    Some(hold) => settle_failed_launch(hold, error),
+                    None => error,
+                });
+            }
         };
 
         let (events, first) = broadcast::channel(512);

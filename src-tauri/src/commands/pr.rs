@@ -1235,7 +1235,15 @@ pub async fn analyze_pr_comments(
     let records = pr_reply_records_for(task_records, stored_plan.as_ref());
     let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
     let (mut items, raw_output) =
-        triage_pr_comments(&task, &pr_url, &working_dir, &comments, cancel_rx).await?;
+        triage_pr_comments(
+            &task,
+            &pr_url,
+            &working_dir,
+            &comments,
+            cancel_rx,
+            state.resource_recovery.clone(),
+        )
+        .await?;
     eprintln!("[pr-review] parsed {} items", items.len());
 
     // Carry over lifecycle flags from the prior plan for items whose
@@ -1313,6 +1321,7 @@ pub async fn triage_pr_comments(
     working_dir: &str,
     comments: &[PrReviewComment],
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+    resource_recovery: std::sync::Arc<crate::resource_recovery::ResourceRecovery>,
 ) -> Result<(Vec<PrReviewItem>, String), String> {
     let (collaborators, others): (Vec<_>, Vec<_>) = comments
         .iter()
@@ -1335,6 +1344,7 @@ pub async fn triage_pr_comments(
             false,
             cancel_rx.clone(),
             None,
+            resource_recovery.clone(),
             task.id,
         )
         .await?;
@@ -1670,7 +1680,14 @@ pub async fn discuss_pr_review_questions(
         refuse_stale_copy_for_discuss(stored, &plan)?;
         stamp_human_edit_revision(stored, &mut plan);
     }
-    let merged = discuss_pr_review_questions_inner(task, working_dir, plan, cancel_rx).await?;
+    let merged = discuss_pr_review_questions_inner(
+        task,
+        working_dir,
+        plan,
+        cancel_rx,
+        state.resource_recovery.clone(),
+    )
+    .await?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, merged.clone()).await?;
     Ok(merged)
 }
@@ -1863,6 +1880,7 @@ pub async fn discuss_pr_review_questions_inner(
     working_dir: String,
     plan: PrReviewPlan,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+    resource_recovery: std::sync::Arc<crate::resource_recovery::ResourceRecovery>,
 ) -> Result<PrReviewPlan, String> {
     // Discuss saves the plan it is sent, so a plan for another pull request
     // would be re-discussed and stored under this Task's link.
@@ -1911,7 +1929,15 @@ pub async fn discuss_pr_review_questions_inner(
             .collect();
         let prompt = build_discuss_prompt(&task, &plan.pr_url, &batch, &group, &new_prompt_nonce());
         let raw_output =
-            run_claude_pr_helper_for_task(prompt, working_dir.clone(), false, cancel_rx.clone(), None, task.id)
+            run_claude_pr_helper_for_task(
+                prompt,
+                working_dir.clone(),
+                false,
+                cancel_rx.clone(),
+                None,
+                resource_recovery.clone(),
+                task.id,
+            )
                 .await?;
         eprintln!("[pr-review] discuss of {label}: {} chars", raw_output.len());
         if raw_output.trim().is_empty() {
@@ -2989,7 +3015,15 @@ pub async fn address_pr_review_inner(
                 true,
                 &new_prompt_nonce(),
             );
-            match run_claude_pr_helper_for_task(prompt, working_dir.clone(), false, cancel_rx.clone(), None, task.id)
+            match run_claude_pr_helper_for_task(
+                prompt,
+                working_dir.clone(),
+                false,
+                cancel_rx.clone(),
+                None,
+                ledger.resource_recovery.clone(),
+                task.id,
+            )
                 .await
             {
                 Ok(summary) => {
@@ -3104,7 +3138,16 @@ pub async fn address_pr_review_inner(
                                 residue_attempt = Some(attempt);
                                 apply_ran = true;
                                 head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
-                                run_claude_pr_helper_for_task(prompt, working_dir.clone(), true, cancel_rx.clone(), lease, task.id).await
+                                run_claude_pr_helper_for_task(
+                                    prompt,
+                                    working_dir.clone(),
+                                    true,
+                                    cancel_rx.clone(),
+                                    lease,
+                                    ledger.resource_recovery.clone(),
+                                    task.id,
+                                )
+                                .await
                             }
                             Err(error) => Err(error),
                         },
@@ -6623,7 +6666,7 @@ async fn run_claude_pr_helper(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
 ) -> Result<String, String> {
-    run_claude_pr_helper_with_task(prompt, working_dir, can_edit, cancel_rx, lease, None).await
+    run_claude_pr_helper_with_task(prompt, working_dir, can_edit, cancel_rx, lease, None, None).await
 }
 
 async fn run_claude_pr_helper_for_task(
@@ -6632,9 +6675,19 @@ async fn run_claude_pr_helper_for_task(
     can_edit: bool,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
+    resource_recovery: std::sync::Arc<crate::resource_recovery::ResourceRecovery>,
     task_id: Uuid,
 ) -> Result<String, String> {
-    run_claude_pr_helper_with_task(prompt, working_dir, can_edit, cancel_rx, lease, Some(task_id)).await
+    run_claude_pr_helper_with_task(
+        prompt,
+        working_dir,
+        can_edit,
+        cancel_rx,
+        lease,
+        Some(task_id),
+        Some(resource_recovery),
+    )
+    .await
 }
 
 async fn run_claude_pr_helper_with_task(
@@ -6644,6 +6697,7 @@ async fn run_claude_pr_helper_with_task(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
     task_id: Option<Uuid>,
+    resource_recovery: Option<std::sync::Arc<crate::resource_recovery::ResourceRecovery>>,
 ) -> Result<String, String> {
     eprintln!(
         "[pr-review] spawning claude helper (can_edit={}, prompt_chars={})",
@@ -6662,6 +6716,7 @@ async fn run_claude_pr_helper_with_task(
             config,
             lease,
             task_id,
+            resource_recovery.expect("Task-bound PR helpers carry their AppState recovery service"),
             |_| {},
         ).await,
         None => crate::agents::runner::ClaudeRunner::start_leased(config, lease).await,
@@ -10701,7 +10756,7 @@ pub async fn refresh_pr_status(
             match state.executor.get() {
                 Some(executor) => {
                     if let Err(error) = executor
-                        .apply_polled_pr_state(task_uuid, &observation)
+                        .apply_refreshed_pr_state(task_uuid, &observation)
                         .await
                     {
                         errors.push(error);
@@ -10770,7 +10825,7 @@ fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str, head: Option<&str
     // Asked about a link the Task may since have lost (unlinked while GitHub
     // was asked): judged from the Task as it is now, so a lost link is not
     // treated as a correction and the lease path refuses it.
-    let linked_before = task.authoritative_pr_url() == Some(pr_url);
+    let linked_before = task.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, pr_url));
     // Asked before the lease, so only whether a write is needed: a reading a
     // newer one replaced is refused under the lease by `refresh_task_pr_state`.
     let moves = matches!(remote, "CLOSED" | "OPEN")
@@ -17336,7 +17391,11 @@ mod tests {
                 }
 
                 fn context(state: &Arc<crate::AppState>, desktop: bool) -> IpcContext {
-                    let mut ctx = crate::test_helpers::ipc_test_context(state.paths.clone());
+                    let mut ctx = crate::test_helpers::ipc_test_context_with_recovery(
+                        state.paths.clone(),
+                        state.storage.clone(),
+                        state.resource_recovery.clone(),
+                    );
                     ctx.app = Some(Arc::new(TestApp {
                         state: state.clone(),
                         desktop,
@@ -25291,6 +25350,46 @@ mod tests {
                 let _ = executor;
             }
 
+            #[tokio::test(flavor = "multi_thread")]
+            async fn check_now_reports_pr_state_persistence_failure_without_exposing_it() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(&state, id, Some(crate::domain::publication::PublicationState::Published {})).await;
+                {
+                    let mut tasks = state.task.tasks.write().await;
+                    tasks.get_mut(&id).unwrap().external_refs.push(ExternalRef::GithubPr {
+                        url: CORRECTION_PR.to_string(),
+                        number: 7,
+                        repo: "testorg/testrepo".to_string(),
+                        state: Some("CLOSED".to_string()),
+                        merge_commit: None,
+                    });
+                    state.storage.save_project_tasks(tasks[&id].project_id, &[tasks[&id].clone()]).unwrap();
+                }
+                let before = state.task.tasks.read().await[&id].clone();
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let fault = slashit_durable_fs::fault::fail_at(
+                    slashit_durable_fs::Stage::SyncTemp,
+                    std::io::ErrorKind::Other,
+                );
+
+                let error = refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
+                    .await
+                    .expect_err("Check Now reports the failed Task persistence");
+                drop(fault);
+                let after = app.state::<crate::AppState>().task.tasks.read().await[&id].clone();
+                assert!(error.contains("recording"), "{error}");
+                assert_eq!(after.status, before.status);
+                assert_eq!(after.external_refs, before.external_refs);
+                assert_eq!(after.pr_publication, before.pr_publication);
+                drop(executor);
+            }
+
             /// A stand-in `claude` for the PR-helper path: prints one valid
             /// `stream-json` init line (so `ClaudeRunner`'s reader has
             /// something to parse), then backgrounds a real `sleep 300` and
@@ -30493,13 +30592,19 @@ mod tests {
                     root.path().join("cache"),
                     root.path().join("runtime"),
                 );
+                let storage = crate::config::Storage::with_paths(paths);
+                let resource_recovery = std::sync::Arc::new(
+                    crate::resource_recovery::ResourceRecovery::open(storage.clone())
+                        .expect("resource recovery for detached ledger"),
+                );
                 let ledger = crate::review_fix_residue::Ledger {
                     authority: std::sync::Arc::new(crate::lifecycle::TaskLifecycleLocks::new()),
                     tasks: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::from([(
                         task.id,
                         task.clone(),
                     )]))),
-                    storage: crate::config::Storage::with_paths(paths),
+                    storage,
+                    resource_recovery,
                 };
                 (root, ledger)
             }
@@ -31090,7 +31195,7 @@ mod tests {
                 let fault = slashit_durable_fs::fault::fail_after(
                     slashit_durable_fs::Stage::Replace,
                     std::io::ErrorKind::Other,
-                    1,
+                    2,
                 );
 
                 let ledger = crate::review_fix_residue::Ledger::of(&state);
@@ -35589,6 +35694,7 @@ mod tests {
                     worktree.to_str().unwrap().to_string(),
                     plan,
                     cancel_rx,
+                    state.resource_recovery.clone(),
                 )
                 .await
                 .expect_err("a plan for another pull request is refused");
@@ -40918,6 +41024,17 @@ mod review_plan_provenance {
         plan.analyzed_at = Some(chrono::Utc::now());
         let checkout = tempfile::tempdir().unwrap();
         let lease_dir = tempfile::tempdir().unwrap();
+        let storage = crate::config::Storage::with_paths(
+            crate::config::paths::AppPaths::with_roots(
+                lease_dir.path().join("config"),
+                lease_dir.path().join("data"),
+                lease_dir.path().join("cache"),
+                lease_dir.path().join("runtime"),
+            ),
+        );
+        let resource_recovery = std::sync::Arc::new(
+            crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap(),
+        );
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let options = AddressPrReviewOptions {
             auto_push: true,
@@ -40937,14 +41054,8 @@ mod review_plan_provenance {
                 tasks: std::sync::Arc::new(tokio::sync::RwLock::new(
                     std::collections::HashMap::new(),
                 )),
-                storage: crate::config::Storage::with_paths(
-                    crate::config::paths::AppPaths::with_roots(
-                        lease_dir.path().join("config"),
-                        lease_dir.path().join("data"),
-                        lease_dir.path().join("cache"),
-                        lease_dir.path().join("runtime"),
-                    ),
-                ),
+                storage,
+                resource_recovery,
             },
         )
         .await

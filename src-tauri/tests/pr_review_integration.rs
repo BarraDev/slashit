@@ -92,6 +92,8 @@ static PATH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 #[cfg(unix)]
 struct MockEnv {
     _tmp: tempfile::TempDir,
+    storage: slashit_ui_lib::config::Storage,
+    resource_recovery: std::sync::Arc<slashit_ui_lib::resource_recovery::ResourceRecovery>,
     bin_dir: std::path::PathBuf,
     claude_log: std::path::PathBuf,
     /// Every prompt `claude` read from its stdin, each followed by
@@ -119,6 +121,17 @@ const GH_LOGIN: &str = "test-account";
 impl MockEnv {
     fn setup(claude_result: &str) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
+        let storage = slashit_ui_lib::config::Storage::with_paths(
+            slashit_ui_lib::config::paths::AppPaths::with_roots(
+                tmp.path().join("config"),
+                tmp.path().join("data"),
+                tmp.path().join("cache"),
+                tmp.path().join("runtime"),
+            ),
+        );
+        let resource_recovery = std::sync::Arc::new(
+            slashit_ui_lib::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap(),
+        );
         let bin_dir = tmp.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let working_dir = tmp.path().join("work");
@@ -183,6 +196,8 @@ impl MockEnv {
 
         MockEnv {
             _tmp: tmp,
+            storage,
+            resource_recovery,
             bin_dir,
             claude_log,
             claude_prompts,
@@ -195,20 +210,14 @@ impl MockEnv {
     /// The residue ledger for `task`: a board that holds it, and storage in this
     /// environment's temporary directory.
     fn ledger_for(&self, task: &slashit_ui_lib::domain::task::Task) -> slashit_ui_lib::review_fix_residue::Ledger {
-        let root = self._tmp.path();
-        let paths = slashit_ui_lib::config::paths::AppPaths::with_roots(
-            root.join("config"),
-            root.join("data"),
-            root.join("cache"),
-            root.join("runtime"),
-        );
         slashit_ui_lib::review_fix_residue::Ledger {
             authority: std::sync::Arc::new(slashit_ui_lib::lifecycle::TaskLifecycleLocks::new()),
             tasks: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::from([(
                 task.id,
                 task.clone(),
             )]))),
-            storage: slashit_ui_lib::config::Storage::with_paths(paths),
+            storage: self.storage.clone(),
+            resource_recovery: self.resource_recovery.clone(),
         }
     }
 
@@ -683,7 +692,7 @@ async fn discuss_round_never_writes_the_human_override() {
     let (task, mut plan) = create_test_discuss_setup();
     plan.items[0].proposed_change_override = Some("Human wording".to_string());
 
-    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled())
+    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled(), env.resource_recovery.clone())
         .await
         .expect("discuss merges successfully");
 
@@ -702,7 +711,7 @@ async fn discuss_round_merges_updates_without_reordering_or_touching_skip() {
     let env = MockEnv::setup(claude_json);
     let (task, plan) = create_test_discuss_setup();
 
-    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled())
+    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled(), env.resource_recovery.clone())
         .await
         .expect("discuss merges successfully");
 
@@ -770,7 +779,7 @@ async fn a_non_collaborator_fix_is_applied_only_after_the_user_approves_it() {
     plan.comments[0].author = "coderabbitai[bot]".to_string();
     plan.items[1].user_note.clear(); // only the bot's item is discussed
 
-    let merged = discuss_pr_review_questions_inner(task.clone(), env.working_dir_str(), plan, never_cancelled())
+    let merged = discuss_pr_review_questions_inner(task.clone(), env.working_dir_str(), plan, never_cancelled(), env.resource_recovery.clone())
         .await
         .expect("discuss merges successfully");
     let item = &merged.items[0];
@@ -822,7 +831,7 @@ async fn discuss_without_pending_questions_errors_before_calling_claude() {
     // Default 2-item plan has 1 Fix + 1 Skip — no Question items with notes.
     let (task, plan) = create_test_pr_review_setup();
 
-    let err = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled())
+    let err = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled(), env.resource_recovery.clone())
         .await
         .expect_err("should error when nothing to discuss");
     assert!(err.contains("No Question items with notes"), "got: {err}");
@@ -1782,7 +1791,7 @@ async fn an_outsider_cannot_steer_triage_into_a_pre_approved_fix() {
 
     let (items, raw) = triage_pr_comments(
         &task, "https://github.com/test-org/test-repo/pull/42", &env.working_dir_str(), &comments,
-        never_cancelled(),
+        never_cancelled(), env.resource_recovery.clone(),
     )
     .await
     .expect("triage succeeds");
@@ -1829,7 +1838,7 @@ async fn triage_with_only_outsider_comments_runs_once_and_approves_nothing() {
 
     let (items, _) = triage_pr_comments(
         &task, "https://github.com/test-org/test-repo/pull/42", &env.working_dir_str(), &comments,
-        never_cancelled(),
+        never_cancelled(), env.resource_recovery.clone(),
     )
     .await
     .expect("triage succeeds");
@@ -1860,7 +1869,7 @@ async fn discuss_runs_once_per_trust_group_and_only_the_collaborator_run_grants(
     plan.comments[1].author_association = Some("NONE".to_string());
     plan.comments[1].body = OUTSIDER_DISCUSS_COMMENT.to_string();
 
-    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled())
+    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled(), env.resource_recovery.clone())
         .await
         .expect("discuss merges successfully");
 
@@ -1907,7 +1916,7 @@ async fn a_non_granting_discuss_run_clears_approval_when_it_changes_the_item() {
     plan.items[1].approved = true;
     plan.items[1].proposed_change = "what the user approved".to_string();
 
-    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled())
+    let merged = discuss_pr_review_questions_inner(task, env.working_dir_str(), plan, never_cancelled(), env.resource_recovery.clone())
         .await
         .expect("discuss merges successfully");
 
