@@ -4359,6 +4359,9 @@ impl TaskExecutor {
         if self.task_project_removed(task_id).await {
             return Ok(());
         }
+        if self.tasks.read().await.get(&task_id).is_some_and(|task| task.cleanup_in_flight) {
+            return Ok(());
+        }
         // Freshness is not checked here. Every path that acts on the
         // observation admits it under the Task lifecycle lease, before any
         // owner is ended or any Task write: `record_pr_poll_state`,
@@ -4560,6 +4563,7 @@ impl TaskExecutor {
             let tasks = self.tasks.read().await;
             tasks.get(&task_id).is_some_and(|t| {
                 t.status == TaskStatus::HumanReview
+                    && !t.cleanup_in_flight
                     && t.integration_unfinished_refusal().is_none()
                     && delivery_verified(t, key, state, head)
             })
@@ -4581,6 +4585,9 @@ impl TaskExecutor {
             let Some(t) = staged.get_mut(&task_id) else {
                 return false;
             };
+            if t.cleanup_in_flight {
+                return false;
+            }
             // Decided on the staged Task: the move and the reopening are one
             // write. An admitted OPEN observation at the approved commit
             // reopens a recorded CLOSED reference (MERGED stays final).
@@ -15408,6 +15415,30 @@ mod tests {
             .expect("the older reading records");
 
         assert_correction_kept(&executor, id, &before, &owner, "superseded OPEN under the lease").await;
+    }
+
+    #[tokio::test]
+    async fn correction_delivery_waits_for_cleanup_resolution() {
+        let (executor, _temps) = test_executor();
+        let id = published_correction(&executor, TaskStatus::HumanReview).await;
+        let owner = executor.register_fake_running_execution_for_test(id).await;
+        let key = crate::pr_status::PrKey::new("owner/repo", 7);
+        let observation = executor.pr_statuses.observe(&key, open_reading(Some(APPROVED_AT)));
+        let before = executor.tasks.read().await[&id].clone();
+        executor.tasks.write().await.get_mut(&id).unwrap().cleanup_in_flight = true;
+
+        executor.record_pr_poll_state(id, &observation).await.expect("cleanup refusal is not an observation error");
+        let while_pending = executor.tasks.read().await[&id].clone();
+        assert_eq!(while_pending.status, before.status);
+        assert!(while_pending.cleanup_in_flight);
+        assert!(!owner.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(while_pending.human_review.entries, before.human_review.entries);
+        assert_eq!(while_pending.pr_publication, before.pr_publication);
+        assert_eq!(while_pending.worktree_path, before.worktree_path);
+
+        executor.tasks.write().await.get_mut(&id).unwrap().cleanup_in_flight = false;
+        executor.record_test_state(id, &key, "OPEN", Some(APPROVED_AT)).await;
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::PrCreated);
     }
 
     #[tokio::test]
