@@ -10770,7 +10770,7 @@ fn pr_refresh_changes(task: &Task, pr_url: &str, remote: &str, head: Option<&str
     // Asked about a link the Task may since have lost (unlinked while GitHub
     // was asked): judged from the Task as it is now, so a lost link is not
     // treated as a correction and the lease path refuses it.
-    let linked_before = task.authoritative_pr_url() == Some(pr_url);
+    let linked_before = task.authoritative_pr_url().is_some_and(|linked| same_pull_request(linked, pr_url));
     // Asked before the lease, so only whether a write is needed: a reading a
     // newer one replaced is refused under the lease by `refresh_task_pr_state`.
     let moves = matches!(remote, "CLOSED" | "OPEN")
@@ -25289,6 +25289,46 @@ mod tests {
                     ]
                 );
                 let _ = executor;
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn check_now_reports_pr_state_persistence_failure_without_exposing_it() {
+                use tauri::Manager;
+                let _guard = PATH_LOCK.lock().await;
+                let _mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
+                let (state, _tmp) = build_test_state().await;
+                let executor = attach_test_executor(&state);
+                let id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+                stamp_correction(&state, id, Some(crate::domain::publication::PublicationState::Published {})).await;
+                {
+                    let mut tasks = state.task.tasks.write().await;
+                    tasks.get_mut(&id).unwrap().external_refs.push(ExternalRef::GithubPr {
+                        url: CORRECTION_PR.to_string(),
+                        number: 7,
+                        repo: "testorg/testrepo".to_string(),
+                        state: Some("CLOSED".to_string()),
+                        merge_commit: None,
+                    });
+                    state.storage.save_project_tasks(tasks[&id].project_id, &[tasks[&id].clone()]).unwrap();
+                }
+                let before = state.task.tasks.read().await[&id].clone();
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                let fault = slashit_durable_fs::fault::fail_at(
+                    slashit_durable_fs::Stage::SyncTemp,
+                    std::io::ErrorKind::Other,
+                );
+
+                let error = refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
+                    .await
+                    .expect_err("Check Now reports the failed Task persistence");
+                drop(fault);
+                let after = app.state::<crate::AppState>().task.tasks.read().await[&id].clone();
+                assert!(error.contains("recording"), "{error}");
+                assert_eq!(after.status, before.status);
+                assert_eq!(after.external_refs, before.external_refs);
+                assert_eq!(after.pr_publication, before.pr_publication);
+                drop(executor);
             }
 
             /// A stand-in `claude` for the PR-helper path: prints one valid

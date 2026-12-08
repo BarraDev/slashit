@@ -457,6 +457,13 @@ pub fn pr_observation_effect(
     observed_head: Option<&str>,
     latest: bool,
 ) -> PrObservationEffect {
+    if task.external_refs.iter().any(|reference| matches!(
+        reference,
+        crate::domain::ExternalRef::GithubPr { url, state: Some(state), .. }
+            if crate::pr_status::same_pr_url(url, pr_url) && state.eq_ignore_ascii_case("MERGED")
+    )) {
+        return PrObservationEffect::RecordsStateOnly;
+    }
     if !is_post_pr_correction(task, linked_before) {
         return PrObservationEffect::MovesToPrCreated;
     }
@@ -529,7 +536,10 @@ pub fn merged_delivery_for_pr(
         ),
     };
     if let (Some(pr_url), Some(previous)) = (observed_pr_url, task.merged_delivery_hold.as_ref()) {
-        if previous.pr_url == pr_url && previous.head_oid == head && previous.merge_commit == commit {
+        if crate::pr_status::same_pr_url(&previous.pr_url, pr_url)
+            && previous.head_oid == head
+            && previous.merge_commit == commit
+        {
             return MergedDelivery::Held {
                 message: previous.message.clone(),
             };
@@ -960,6 +970,49 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_correction_reference_stays_final_on_a_later_open_observation() {
+        let mut task = approved_correction(TaskStatus::HumanReview, published());
+        task.external_refs.push(crate::domain::ExternalRef::GithubPr {
+            url: PR_URL.to_string(),
+            number: 42,
+            repo: "testorg/testrepo".to_string(),
+            state: Some("MERGED".to_string()),
+            merge_commit: None,
+        });
+        let equivalent = format!("{}/", PR_URL.replace("testorg/testrepo", "TestOrg/TestRepo"));
+        assert_eq!(
+            pr_observation_effect(&task, &equivalent, true, "OPEN", Some(APPROVED), true),
+            PrObservationEffect::RecordsStateOnly,
+        );
+        assert_eq!(
+            pr_observation_effect(&task, &equivalent, false, "OPEN", Some(APPROVED), true),
+            PrObservationEffect::RecordsStateOnly,
+            "a caller that misclassifies equivalent spelling as a first link still preserves MERGED finality",
+        );
+        assert_eq!(
+            pr_observation_effect(&task, "https://github.com/other/repo/pull/42", false, "OPEN", None, true),
+            PrObservationEffect::MovesToPrCreated,
+            "a different PR may still be linked independently",
+        );
+    }
+
+    #[test]
+    fn a_closed_correction_reference_can_legitimately_reopen() {
+        let mut task = approved_correction(TaskStatus::HumanReview, published());
+        task.external_refs.push(crate::domain::ExternalRef::GithubPr {
+            url: PR_URL.to_string(),
+            number: 42,
+            repo: "testorg/testrepo".to_string(),
+            state: Some("CLOSED".to_string()),
+            merge_commit: None,
+        });
+        assert_eq!(
+            pr_observation_effect(&task, PR_URL, true, "OPEN", Some(APPROVED), true),
+            PrObservationEffect::MovesToPrCreated,
+        );
+    }
+
+    #[test]
     fn a_running_correction_records_only_the_state_until_its_head_is_delivered() {
         for status in [TaskStatus::Queue, TaskStatus::InProgress, TaskStatus::AiReview] {
             let task = approved_correction(status.clone(), published());
@@ -1275,6 +1328,39 @@ mod merged_delivery_tests {
             merged_delivery(&task, Some(APPROVED), Some("4444444444444444444444444444444444444444")),
             MergedDelivery::Delivered,
             "a different merge result is evaluated on its own evidence"
+        );
+    }
+
+    #[test]
+    fn equivalent_pr_url_spellings_preserve_a_stable_merge_hold() {
+        let mut task = task_approved_at(Some(APPROVED));
+        task.pr_url = Some(PR.to_string());
+        let reason = "the original merge hold".to_string();
+        task.merged_delivery_hold = Some(MergedDeliveryHold {
+            pr_url: PR.to_string(),
+            head_oid: APPROVED.to_string(),
+            merge_commit: SQUASH.to_string(),
+            message: reason.clone(),
+        });
+        let equivalent = "https://github.com/barradev/slashit/pull/9/";
+        assert_eq!(
+            merged_delivery_for_pr(&task, Some(equivalent), Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { message: reason },
+        );
+        assert_ne!(
+            merged_delivery_for_pr(&task, Some(OTHER_PR), Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { message: "the original merge hold".to_string() },
+            "a different PR does not inherit this hold",
+        );
+        assert_ne!(
+            merged_delivery_for_pr(&task, Some("https://github.com/other/repo/pull/9"), Some(APPROVED), Some(SQUASH)),
+            MergedDelivery::Held { message: "the original merge hold".to_string() },
+            "the same number in another repository does not inherit this hold",
+        );
+        assert_ne!(
+            merged_delivery_for_pr(&task, Some(equivalent), Some("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"), Some(SQUASH)),
+            MergedDelivery::Held { message: "the original merge hold".to_string() },
+            "a different merged head does not inherit this hold",
         );
     }
 
