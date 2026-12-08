@@ -808,9 +808,20 @@ pub(crate) struct ResourceRegistration {
     active: Arc<AtomicBool>,
     authority: ProcessAuthority,
     end_requested: Arc<AtomicBool>,
+    hold: Option<crate::resource_recovery::ResourceHoldTicket>,
+    _hold_execution: Option<crate::resource_recovery::ResourceHoldExecution>,
 }
 
 impl ResourceRegistration {
+    pub(crate) fn output_finished(&self, read_failed: bool) -> Result<(), String> {
+        if let Some(hold) = &self.hold {
+            let output = if read_failed { hold.output_read_failed() } else { hold.output_complete() };
+            output.map_err(|error| format!("Could not record process output outcome: {error}"))?;
+            hold.termination_confirmed().map_err(|error| format!("Could not record confirmed process termination: {error}"))?;
+        }
+        Ok(())
+    }
+
     fn mark_end_requested(&self) {
         self.end_requested.store(true, Ordering::SeqCst);
     }
@@ -826,6 +837,9 @@ impl ResourceRegistration {
 
 impl Drop for ResourceRegistration {
     fn drop(&mut self) {
+        if let Some(hold) = &self.hold {
+            let _ = hold.output_abandoned();
+        }
         self.request_end_once();
         self.active.store(false, Ordering::SeqCst);
         self.registry.prune();
@@ -986,9 +1000,9 @@ impl RunRegistry {
         let active = Arc::new(AtomicBool::new(true));
         let end_requested = Arc::new(AtomicBool::new(false));
         let mut state = lock(&self.0);
-        state.retained.push(RetainedRun { id: Uuid::new_v4(), resource, task_id, access, authority, active: active.clone(), hold });
+        state.retained.push(RetainedRun { id: Uuid::new_v4(), resource, task_id, access, authority, active: active.clone(), hold: hold.clone() });
         let authority = state.retained.last().expect("just inserted").authority.clone();
-        ResourceRegistration { registry: self.clone(), active, authority, end_requested }
+        ResourceRegistration { registry: self.clone(), active, authority, end_requested, hold: hold.clone(), _hold_execution: None }
     }
 
     /// Checks `resource` and reserves it under one lock take. Refused while an
@@ -1304,6 +1318,21 @@ pub(crate) fn register_retained_task_on(
     )
 }
 
+pub(crate) fn register_retained_task_with_hold_on(
+    task_id: Uuid,
+    resource: &str,
+    authority: ProcessAuthority,
+    access: ResourceAccess,
+    hold: crate::resource_recovery::ResourceHoldTicket,
+    execution: crate::resource_recovery::ResourceHoldExecution,
+) -> ResourceRegistration {
+    let mut registration = RETAINED.register_access_with_hold(
+        Some(resource.to_owned()), Some(task_id), authority, access, Some(hold),
+    );
+    registration._hold_execution = Some(execution);
+    registration
+}
+
 /// Whether the authority's supervisor has confirmed its tree ended.
 fn is_confirmed(authority: &ProcessAuthority) -> bool {
     matches!(
@@ -1329,12 +1358,40 @@ pub(crate) async fn reserve_shared_resource(resource: &str) -> Result<Admission,
     reserve_resource_access(resource, ResourceAccess::Shared).await
 }
 
+pub(crate) struct TaskResourceAdmission {
+    pub(crate) admission: Admission,
+    pub(crate) hold: Option<crate::resource_recovery::ResourceHoldTicket>,
+    pub(crate) execution: Option<crate::resource_recovery::ResourceHoldExecution>,
+}
+
 pub(crate) async fn reserve_task_resource(
     task_id: Uuid,
     resource: &str,
     access: ResourceAccess,
 ) -> Result<Admission, ()> {
     reserve_resource_access_for_task(&RETAINED, resource, access, Some(task_id)).await
+}
+
+pub(crate) async fn reserve_task_resource_with_hold(
+    task_id: Uuid,
+    resource: &str,
+    access: ResourceAccess,
+) -> Result<TaskResourceAdmission, String> {
+    reserve_task_resource_with_hold_on(&RETAINED, task_id, resource, access).await
+}
+
+async fn reserve_task_resource_with_hold_on(
+    registry: &RunRegistry,
+    task_id: Uuid,
+    resource: &str,
+    access: ResourceAccess,
+) -> Result<TaskResourceAdmission, String> {
+    let admission = reserve_resource_access_for_task(registry, resource, access, Some(task_id))
+        .await.map_err(|()| "an earlier process on this Task Checkout is not confirmed ended".to_string())?;
+    let recovery = registry.recovery().ok_or_else(|| "durable Task resource recovery is unavailable".to_string())?;
+    let (hold, execution) = recovery.mark_operation_started(Some(task_id), resource, access.into())
+        .map_err(|error| format!("Could not persist Task resource recovery intent: {error}"))?;
+    Ok(TaskResourceAdmission { admission, hold: Some(hold), execution: Some(execution) })
 }
 
 async fn reserve_resource_access(resource: &str, access: ResourceAccess) -> Result<Admission, ()> {
@@ -1383,6 +1440,47 @@ mod registry_tests {
     use crate::resource_recovery::{ResourceHoldAccess, ResourceHoldState, ResourceRecovery};
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::SeqCst;
+
+    #[tokio::test]
+    async fn task_helper_admission_persists_before_launch_and_blocks_after_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["config", "data", "cache", "runtime", "checkout", "other"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let storage = crate::config::Storage::with_paths(crate::config::paths::AppPaths::with_roots(
+            dir.path().join("config"), dir.path().join("data"), dir.path().join("cache"), dir.path().join("runtime"),
+        ));
+        let recovery = Arc::new(ResourceRecovery::open(storage.clone()).unwrap());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let checkout = dir.path().join("checkout");
+        let task_id = Uuid::new_v4();
+        let admission = reserve_task_resource_with_hold_on(
+            &registry, task_id, checkout.to_str().unwrap(), ResourceAccess::Exclusive,
+        ).await.unwrap();
+        let records = storage.resource_recovery_records().unwrap();
+        assert_eq!(records.len(), 1, "durable intent exists before the caller can launch");
+        assert_eq!(records[0].task_id, Some(task_id));
+        assert_eq!(records[0].resource_path, std::fs::canonicalize(&checkout).unwrap().to_string_lossy());
+        assert!(recovery.blocks_resource(checkout.to_str().unwrap(), ResourceHoldAccess::Exclusive).unwrap());
+
+        let reloaded = Arc::new(ResourceRecovery::open(storage.clone()).unwrap());
+        let restarted = RunRegistry::new();
+        restarted.configure_recovery(reloaded).unwrap();
+        assert!(reserve_resource_with_registry(&restarted, checkout.to_str().unwrap()).await.is_err());
+        assert!(reserve_resource_with_registry(&restarted, dir.path().join("other").to_str().unwrap()).await.is_ok());
+
+        let hold = admission.hold.as_ref().unwrap();
+        hold.output_complete().unwrap();
+        hold.termination_confirmed().unwrap();
+        drop(admission.execution);
+        drop(admission.admission);
+        let after_resolution = Arc::new(ResourceRecovery::open(storage).unwrap());
+        assert!(!after_resolution.blocks_resource(checkout.to_str().unwrap(), ResourceHoldAccess::Exclusive).unwrap());
+        let resolved_registry = RunRegistry::new();
+        resolved_registry.configure_recovery(after_resolution).unwrap();
+        assert!(reserve_resource_with_registry(&resolved_registry, checkout.to_str().unwrap()).await.is_ok());
+    }
 
     #[tokio::test]
     async fn durable_hold_allows_owner_recovery_then_requires_explicit_resolution() {

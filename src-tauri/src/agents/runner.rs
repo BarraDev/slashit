@@ -1064,6 +1064,7 @@ pub struct ClaudeRunner {
     /// Set once any `result` event has `is_error: true`. A run whose child
     /// exits 0 still fails then, whatever results came after it.
     result_is_error: Arc<AtomicBool>,
+    output_drain_failed: Arc<AtomicBool>,
     /// Handle to the stdout reader task. `wait()` joins this before returning so
     /// callers can read the full accumulated output without racing the reader.
     reader_handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -1280,37 +1281,45 @@ impl ClaudeRunner {
         } else {
             crate::acp::v1::process::ResourceAccess::Exclusive
         };
-        let admission = match task_id {
-            Some(task_id) => crate::acp::v1::process::reserve_task_resource(task_id, &resource, access).await,
+        if matches!(&config.tools, ToolAccess::Full { permission_mode: Some(mode), .. } if mode == "auto") {
+            ensure_auto_supported().await.map_err(LaunchError::before_spawn)?;
+        }
+        let task_admission = match task_id {
+            Some(task_id) => crate::acp::v1::process::reserve_task_resource_with_hold(task_id, &resource, access).await,
             None => match access {
                 crate::acp::v1::process::ResourceAccess::Shared => {
-                    crate::acp::v1::process::reserve_shared_resource(&resource).await
+                    crate::acp::v1::process::reserve_shared_resource(&resource).await.map(|admission| {
+                        crate::acp::v1::process::TaskResourceAdmission { admission, hold: None, execution: None }
+                    }).map_err(|()| "an earlier process on this Task Checkout is not confirmed ended".to_string())
                 }
                 crate::acp::v1::process::ResourceAccess::Exclusive => {
-                    crate::acp::v1::process::reserve_resource(&resource).await
+                    crate::acp::v1::process::reserve_resource(&resource).await.map(|admission| {
+                        crate::acp::v1::process::TaskResourceAdmission { admission, hold: None, execution: None }
+                    }).map_err(|()| "an earlier process on this Task Checkout is not confirmed ended".to_string())
                 }
             },
         }
-        .map_err(|()| {
+        .map_err(|error| {
             LaunchError::before_spawn(
-                "an earlier process on this Task Checkout is not confirmed ended; the run was not started",
+                format!("{error}; the run was not started"),
             )
         })?;
-        if matches!(&config.tools, ToolAccess::Full { permission_mode: Some(mode), .. } if mode == "auto") {
-            if let Err(error) = ensure_auto_supported().await {
-                drop(admission);
-                return Err(LaunchError::before_spawn(error));
-            }
-        }
         let resource_slot = Arc::new(std::sync::Mutex::new(None));
         let register_resource = resource_slot.clone();
+        let task_admission_guard = task_admission.admission;
+        let task_hold = task_admission.hold;
+        let task_execution = std::sync::Arc::new(std::sync::Mutex::new(task_admission.execution));
+        let execution_for_registration = task_execution.clone();
+        let settlement_ticket = task_hold.clone();
         let result = Self::start_leased_program("claude", config, lease, move |authority| {
             let registration = if let Some(task_id) = task_id {
-                crate::acp::v1::process::register_retained_task_on(
+                crate::acp::v1::process::register_retained_task_with_hold_on(
                     task_id,
                     &resource,
                     authority.clone(),
                     access,
+                    task_hold.expect("Task launch has durable recovery ticket"),
+                    execution_for_registration.lock().unwrap_or_else(|p| p.into_inner()).take().expect("Task admission owns recovery execution"),
                 )
             } else {
                 match access {
@@ -1326,22 +1335,35 @@ impl ClaudeRunner {
             register(authority);
         })
         .await;
+        if let Err(error) = result {
+            if let Some(hold) = settlement_ticket {
+                let settlement = match error.termination() {
+                    LaunchTermination::NoProcess => hold.no_process_created(),
+                    LaunchTermination::Ended => {
+                        let output = hold.output_read_failed();
+                        output.and_then(|()| hold.termination_confirmed())
+                    }
+                    LaunchTermination::Unresolved => hold.output_abandoned(),
+                };
+                if let Err(settlement_error) = settlement {
+                    let message = format!("{error}; durable recovery settlement failed: {settlement_error}");
+                    return Err(match error.termination() {
+                        LaunchTermination::NoProcess => LaunchError::before_spawn(message),
+                        LaunchTermination::Ended => LaunchError::ended_after_spawn(message),
+                        LaunchTermination::Unresolved => LaunchError::after_spawn(message),
+                    });
+                }
+            }
+            return Err(error);
+        }
+        let mut runner = result.expect("error handled above");
+        drop(task_admission_guard);
         let resource_registration = resource_slot
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        let result = match result {
-            Ok(mut runner) => {
-                runner._resource_registration = resource_registration;
-                Ok(runner)
-            }
-            Err(error) => {
-                drop(resource_registration);
-                Err(error)
-            }
-        };
-        drop(admission);
-        result
+        runner._resource_registration = resource_registration;
+        Ok(runner)
     }
 
     /// Start `program` with the Claude Code CLI argument set, with no lease.
@@ -1455,6 +1477,7 @@ impl ClaudeRunner {
         // An Auto run is held to the mode it asked for; see `auto_mode_mismatch`.
         let expect_auto =
             matches!(&config.tools, ToolAccess::Full { permission_mode: Some(mode), .. } if mode == "auto");
+        let output_drain_failed = Arc::new(AtomicBool::new(false));
 
         let runner = Self {
             authority,
@@ -1465,6 +1488,7 @@ impl ClaudeRunner {
             accumulated_output: Arc::new(RwLock::new(String::new())),
             result_event: Arc::new(RwLock::new(None)),
             result_is_error: Arc::new(AtomicBool::new(false)),
+            output_drain_failed: output_drain_failed.clone(),
             reader_handle: Mutex::new(None),
             stderr_handle: Mutex::new(None),
             raw_stdout: Arc::new(RwLock::new(String::new())),
@@ -1482,7 +1506,7 @@ impl ClaudeRunner {
 
         let handle = runner.start_reader(Some(stdout));
         *runner.reader_handle.lock().await = Some(handle);
-        *runner.stderr_handle.lock().await = Some(Self::start_stderr_drain(stderr));
+        *runner.stderr_handle.lock().await = Some(Self::start_stderr_drain(stderr, output_drain_failed));
         *runner.prompt_writer.lock().await =
             Some(Self::start_prompt_writer(prompt_stdin, config.prompt, prompt_written, prompt_cancel_rx));
 
@@ -1756,7 +1780,13 @@ impl ClaudeRunner {
 
         // Collect stderr now that process has exited
         let stderr_text = match stderr_handle {
-            Some(handle) => handle.await.unwrap_or_default(),
+            Some(handle) => match handle.await {
+                Ok(text) => text,
+                Err(_) => {
+                    self.output_drain_failed.store(true, Ordering::SeqCst);
+                    String::new()
+                }
+            },
             None => String::new(),
         };
         *self.raw_stderr.write().await = stderr_text.clone();
@@ -1765,7 +1795,12 @@ impl ClaudeRunner {
         // Wait for the stdout reader to drain before callers read accumulated_output.
         // Without this, get_output() can race the reader and return partial/empty text.
         if let Some(handle) = self.reader_handle.lock().await.take() {
-            let _ = handle.await;
+            if handle.await.is_err() {
+                self.output_drain_failed.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(registration) = self._resource_registration.as_ref() {
+            registration.output_finished(self.output_drain_failed.load(Ordering::SeqCst))?;
         }
 
         let status = status.ok_or_else(|| {
@@ -1838,6 +1873,7 @@ impl ClaudeRunner {
     /// empty whether or not anyone has reached `wait()` yet.
     fn start_stderr_drain(
         mut stderr: tokio::process::ChildStderr,
+        output_drain_failed: Arc<AtomicBool>,
     ) -> tauri::async_runtime::JoinHandle<String> {
         tauri::async_runtime::spawn(async move {
             // Every byte is read, so the child never blocks on a full pipe.
@@ -1848,7 +1884,11 @@ impl ClaudeRunner {
             let mut chunk = [0u8; 8192];
             loop {
                 let read = match tokio::io::AsyncReadExt::read(&mut stderr, &mut chunk).await {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => {
+                        output_drain_failed.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     Ok(read) => read,
                 };
                 for &byte in &chunk[..read] {
@@ -1894,6 +1934,7 @@ impl ClaudeRunner {
         let mode_mismatch = self.mode_mismatch.clone();
         let expect_auto = self.expect_auto;
         let auto_confirmed = self.auto_confirmed.clone();
+        let output_drain_failed = self.output_drain_failed.clone();
 
         tauri::async_runtime::spawn(async move {
             // Read stdout (NDJSON stream)
@@ -1901,7 +1942,15 @@ impl ClaudeRunner {
                 let reader = BufReader::new(stdout);
                 let mut lines = reader.lines();
 
-                while let Ok(Some(line)) = lines.next_line().await {
+                loop {
+                    let line = match lines.next_line().await {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break,
+                        Err(_) => {
+                            output_drain_failed.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    };
                     if line.trim().is_empty() {
                         continue;
                     }
