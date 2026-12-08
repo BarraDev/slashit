@@ -795,6 +795,44 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
     // The decision is made in the drawer, from what it shows. Nothing starts
     // until the person confirms the exact attempt.
     let session = context.start_session("new-attempt-decision").await?;
+    // The stopped provider's termination is confirmed, but its output was
+    // abandoned. That evidence does not resolve the separate durable resource
+    // obligation. Resolve it through the existing Settings route, with the
+    // exact hold disclosure and explicit residual-risk acknowledgement, before
+    // authorizing the next attempt.
+    ui::visible(session.driver(), "[data-testid=\"nav-settings\"]")
+        .await?
+        .click()
+        .await?;
+    let hold = ui::visible(
+        session.driver(),
+        "[data-testid^=\"resource-recovery-hold-\"]",
+    )
+    .await?;
+    let hold_text = hold.prop("textContent").await?.unwrap_or_default();
+    for fact in [&worktree, "output \"abandoned\"", "managed termination confirmed"] {
+        if !hold_text.contains(fact) {
+            bail!("the recovery route omits {fact:?}: {hold_text}");
+        }
+    }
+    driver_click(
+        session.driver(),
+        "[data-testid^=\"resource-recovery-acknowledge-\"]",
+    )
+    .await?;
+    driver_click(
+        session.driver(),
+        "[data-testid^=\"resource-recovery-accept-\"]",
+    )
+    .await?;
+    ui::visible(session.driver(), &format!("[data-testid=\"rail-project-{project_id}\"]"))
+        .await?
+        .click()
+        .await?;
+    ui::visible(session.driver(), "[data-testid=\"nav-dashboard\"]")
+        .await?
+        .click()
+        .await?;
     let task = await_status(
         session.driver(),
         &project_id,

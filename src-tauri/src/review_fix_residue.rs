@@ -339,6 +339,7 @@ pub struct Ledger {
     pub authority: std::sync::Arc<TaskLifecycleLocks>,
     pub tasks: Tasks,
     pub storage: Storage,
+    pub resource_recovery: std::sync::Arc<crate::resource_recovery::ResourceRecovery>,
 }
 
 impl Ledger {
@@ -348,6 +349,7 @@ impl Ledger {
             authority: state.task_lifecycle_locks.clone(),
             tasks: state.task.tasks.clone(),
             storage: state.storage.clone(),
+            resource_recovery: state.resource_recovery.clone(),
         }
     }
 

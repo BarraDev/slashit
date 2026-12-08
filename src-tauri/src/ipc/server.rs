@@ -86,6 +86,7 @@ pub struct IpcContext {
     pub pty: crate::pty::PtyState,
     pub queue_manager: Arc<RwLock<crate::queue::QueueManager>>,
     pub storage: crate::config::Storage,
+    pub resource_recovery: std::sync::Arc<crate::resource_recovery::ResourceRecovery>,
 
     /// The Project lifecycle gate, shared with `AppState.task.project_gate`:
     /// Task creation from the CLI takes it shared, exactly as the desktop's

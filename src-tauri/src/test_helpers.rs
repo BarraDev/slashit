@@ -746,6 +746,19 @@ pub fn files_under(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)>
 /// instance control is inert, and every path lands in whatever tempdir the
 /// caller passed.
 pub fn ipc_test_context(paths: std::sync::Arc<crate::config::paths::AppPaths>) -> IpcContext {
+    let storage = crate::config::Storage::with_paths((*paths).clone());
+    let resource_recovery = std::sync::Arc::new(
+        crate::resource_recovery::ResourceRecovery::open(storage.clone())
+            .expect("resource recovery under a tempdir should load"),
+    );
+    ipc_test_context_with_recovery(paths, storage, resource_recovery)
+}
+
+pub fn ipc_test_context_with_recovery(
+    paths: std::sync::Arc<crate::config::paths::AppPaths>,
+    storage: crate::config::Storage,
+    resource_recovery: std::sync::Arc<crate::resource_recovery::ResourceRecovery>,
+) -> IpcContext {
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::{Mutex, RwLock};
@@ -771,7 +784,8 @@ pub fn ipc_test_context(paths: std::sync::Arc<crate::config::paths::AppPaths>) -
         executions: Arc::new(RwLock::new(HashMap::new())),
         pty,
         queue_manager: Arc::new(RwLock::new(crate::queue::QueueManager::with_config(tasks))),
-        storage: crate::config::Storage::with_paths((*paths).clone()),
+        storage,
+        resource_recovery,
         events: crate::events::null_sink(),
         control: Arc::new(crate::instance::InertControl),
         features: Arc::new(RwLock::new(crate::config::features::FeatureFlags::default())),
@@ -912,6 +926,7 @@ pub fn build_test_executor(state: &crate::AppState) -> std::sync::Arc<crate::que
             repositories: state.repository.repositories.clone(),
             workspace_registry: state.workspace.registry.clone(),
             storage: state.storage.clone(),
+            resource_recovery: state.resource_recovery.clone(),
             worktree_manager: state.worktree_manager.clone(),
             events: state.events(),
             lifecycle: state.task_lifecycle_locks.clone(),
@@ -947,6 +962,7 @@ pub async fn attach_test_executor_ipc(
                 .expect("a nonexistent workspaces file loads as an empty registry"),
             )),
             storage: ctx.storage.clone(),
+            resource_recovery: ctx.resource_recovery.clone(),
             worktree_manager: ctx.worktree_manager.clone(),
             events: ctx.events.clone(),
             lifecycle: ctx.task_lifecycle_locks.clone(),

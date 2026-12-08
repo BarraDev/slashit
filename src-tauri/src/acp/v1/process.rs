@@ -1376,8 +1376,9 @@ pub(crate) async fn reserve_task_resource_with_hold(
     task_id: Uuid,
     resource: &str,
     access: ResourceAccess,
+    recovery: Arc<crate::resource_recovery::ResourceRecovery>,
 ) -> Result<TaskResourceAdmission, String> {
-    reserve_task_resource_with_hold_on(&RETAINED, task_id, resource, access).await
+    reserve_task_resource_with_hold_on(&RETAINED, task_id, resource, access, recovery).await
 }
 
 async fn reserve_task_resource_with_hold_on(
@@ -1385,10 +1386,10 @@ async fn reserve_task_resource_with_hold_on(
     task_id: Uuid,
     resource: &str,
     access: ResourceAccess,
+    recovery: Arc<crate::resource_recovery::ResourceRecovery>,
 ) -> Result<TaskResourceAdmission, String> {
     let admission = reserve_resource_access_for_task(registry, resource, access, Some(task_id))
         .await.map_err(|()| "an earlier process on this Task Checkout is not confirmed ended".to_string())?;
-    let recovery = registry.recovery().ok_or_else(|| "durable Task resource recovery is unavailable".to_string())?;
     let (hold, execution) = recovery.mark_operation_started(Some(task_id), resource, access.into())
         .map_err(|error| format!("Could not persist Task resource recovery intent: {error}"))?;
     Ok(TaskResourceAdmission { admission, hold: Some(hold), execution: Some(execution) })
@@ -1456,7 +1457,7 @@ mod registry_tests {
         let checkout = dir.path().join("checkout");
         let task_id = Uuid::new_v4();
         let admission = reserve_task_resource_with_hold_on(
-            &registry, task_id, checkout.to_str().unwrap(), ResourceAccess::Exclusive,
+            &registry, task_id, checkout.to_str().unwrap(), ResourceAccess::Exclusive, recovery.clone(),
         ).await.unwrap();
         let records = storage.resource_recovery_records().unwrap();
         assert_eq!(records.len(), 1, "durable intent exists before the caller can launch");

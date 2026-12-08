@@ -45,18 +45,19 @@ pub fn ResourceRecovery() -> impl IntoView {
                             let decision_id = Uuid::new_v4();
                             let hold_for_accept = hold.clone();
                             let refresh = refresh.clone();
+                            let hold_id = hold.id;
                             view! {
-                                <li class="space-y-2 rounded-lg border border-white/10 bg-black/10 p-3">
+                                <li data-testid=format!("resource-recovery-hold-{hold_id}") class="space-y-2 rounded-lg border border-white/10 bg-black/10 p-3">
                                     <p class="break-all font-mono text-xs text-white/80">{hold.resource_path.clone()}</p>
                                     <p class="text-xs text-white/50">{format!("Operation {} · {:?} · output {:?} · managed termination {}", hold.operation_id, hold.reason, hold.output, if hold.termination_confirmed { "confirmed" } else { "unconfirmed" })}</p>
                                     <label class="flex items-start gap-2 text-xs text-amber-200/90">
-                                        <input type="checkbox" class="mt-0.5" on:change=move |event| {
+                                        <input data-testid=format!("resource-recovery-acknowledge-{hold_id}") type="checkbox" class="mt-0.5" on:change=move |event| {
                                             let checked = event_target_checked(&event);
                                             accepted.set(checked);
                                         } />
                                         <span>"I accept the residual risk for this exact resource hold. This records my decision and does not verify that an external process has ended."</span>
                                     </label>
-                                    <button class="rounded-md bg-amber-500/20 px-3 py-2 text-sm text-amber-100 disabled:opacity-40" disabled=move || !accepted.get() on:click=move |_| {
+                                    <button data-testid=format!("resource-recovery-accept-{hold_id}") class="rounded-md bg-amber-500/20 px-3 py-2 text-sm text-amber-100 disabled:opacity-40" disabled=move || !accepted.get() on:click=move |_| {
                                         let hold = hold_for_accept.clone();
                                         let refresh = refresh.clone();
                                         spawn_local(async move {

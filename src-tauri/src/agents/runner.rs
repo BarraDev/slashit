@@ -1257,22 +1257,35 @@ impl ClaudeRunner {
         lease: Option<ProviderLease>,
         register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
-        Self::start_leased_registered_with_task(config, lease, None, register).await
+        Self::start_leased_registered_with_task(config, lease, None, None, None, register).await
     }
 
     pub async fn start_leased_registered_for_task(
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
         task_id: Uuid,
+        recovery: Arc<crate::resource_recovery::ResourceRecovery>,
         register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
-        Self::start_leased_registered_with_task(config, lease, Some(task_id), register).await
+        Self::start_leased_registered_with_task(config, lease, Some(task_id), Some(recovery), None, register).await
+    }
+
+    pub async fn start_leased_registered_for_task_with_admission(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Uuid,
+        admission: crate::acp::v1::process::TaskResourceAdmission,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        Self::start_leased_registered_with_task(config, lease, Some(task_id), None, Some(admission), register).await
     }
 
     async fn start_leased_registered_with_task(
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
         task_id: Option<Uuid>,
+        recovery: Option<Arc<crate::resource_recovery::ResourceRecovery>>,
+        pre_admission: Option<crate::acp::v1::process::TaskResourceAdmission>,
         register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
         let resource = config.working_dir.clone();
@@ -1284,9 +1297,16 @@ impl ClaudeRunner {
         if matches!(&config.tools, ToolAccess::Full { permission_mode: Some(mode), .. } if mode == "auto") {
             ensure_auto_supported().await.map_err(LaunchError::before_spawn)?;
         }
-        let task_admission = match task_id {
-            Some(task_id) => crate::acp::v1::process::reserve_task_resource_with_hold(task_id, &resource, access).await,
-            None => match access {
+        let task_admission = match (task_id, pre_admission) {
+            (Some(_), Some(admission)) => Ok(admission),
+            (None, Some(_)) => Err("a pre-admitted Task resource requires a Task identity".to_string()),
+            (Some(task_id), None) => crate::acp::v1::process::reserve_task_resource_with_hold(
+                task_id,
+                &resource,
+                access,
+                recovery.expect("Task-bound runs carry their AppState recovery service"),
+            ).await,
+            (None, None) => match access {
                 crate::acp::v1::process::ResourceAccess::Shared => {
                     crate::acp::v1::process::reserve_shared_resource(&resource).await.map(|admission| {
                         crate::acp::v1::process::TaskResourceAdmission { admission, hold: None, execution: None }

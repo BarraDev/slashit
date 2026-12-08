@@ -63,11 +63,26 @@ impl CodingRunner {
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
         task_id: uuid::Uuid,
+        recovery: std::sync::Arc<crate::resource_recovery::ResourceRecovery>,
         register: impl FnOnce(crate::process_tree::ProcessAuthority),
     ) -> Result<Self, LaunchError> {
-        ClaudeRunner::start_leased_registered_for_task(config, lease, task_id, register)
+        ClaudeRunner::start_leased_registered_for_task(config, lease, task_id, recovery, register)
             .await
             .map(Self::Claude)
+    }
+
+    pub async fn start_claude_for_task_with_admission(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: uuid::Uuid,
+        admission: crate::acp::v1::process::TaskResourceAdmission,
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        ClaudeRunner::start_leased_registered_for_task_with_admission(
+            config, lease, task_id, admission, register,
+        )
+        .await
+        .map(Self::Claude)
     }
 
     /// Start an OpenCode run over ACP. `register`
@@ -91,6 +106,20 @@ impl CodingRunner {
         OpenCodeRunner::start_registered_for_task(config, lease, task_id, register)
             .await
             .map(Self::OpenCode)
+    }
+
+    pub async fn start_opencode_for_task_with_admission(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: uuid::Uuid,
+        admission: crate::acp::v1::process::TaskResourceAdmission,
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        OpenCodeRunner::start_registered_for_task_with_admission(
+            config, lease, task_id, admission, register,
+        )
+        .await
+        .map(Self::OpenCode)
     }
 
     /// Subscribe to the run's events. See [`ClaudeRunner::subscribe`].

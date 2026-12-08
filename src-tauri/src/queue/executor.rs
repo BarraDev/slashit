@@ -159,6 +159,127 @@ struct StartFailure {
     owner_remains: bool,
 }
 
+/// A Worker resource admission acquired before a new-attempt Run is recorded.
+/// Until ownership is transferred to the runner, dropping this guard proves
+/// no child was created and settles its durable intent as such.
+struct PendingTaskResourceAdmission(
+    Option<crate::acp::v1::process::TaskResourceAdmission>,
+);
+
+impl PendingTaskResourceAdmission {
+    fn new(admission: crate::acp::v1::process::TaskResourceAdmission) -> Self {
+        Self(Some(admission))
+    }
+
+    fn into_runner(mut self) -> crate::acp::v1::process::TaskResourceAdmission {
+        self.0.take().expect("pending Task resource admission is present")
+    }
+
+    fn settle_no_process(&mut self) -> Result<(), String> {
+        let Some(admission) = self.0.take() else {
+            return Ok(());
+        };
+        if let Some(hold) = admission.hold.as_ref() {
+            hold.no_process_created()
+                .map_err(|error| format!("Could not record that no Worker process was created: {error}"))?;
+        }
+        drop(admission);
+        Ok(())
+    }
+}
+
+impl Drop for PendingTaskResourceAdmission {
+    fn drop(&mut self) {
+        // Cancellation before handoff has no process owner. If the durable
+        // settlement fails, the unresolved intent remains conservative.
+        let _ = self.settle_no_process();
+    }
+}
+
+/// Once an authorized Run has been recorded, cancellation before its provider
+/// owner is spawned must not strand the Task in Coding with no process. The
+/// resource admission guard separately settles the durable intent as
+/// no-process-created; this guard records the admitted Run as requiring
+/// recovery if its caller disappears before ownership transfers to the runner.
+struct PendingAuthorizedRunRecovery {
+    tasks: Tasks,
+    storage: crate::config::Storage,
+    task_id: Uuid,
+    run: u32,
+    armed: bool,
+    #[cfg(test)] settled: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl std::fmt::Debug for PendingAuthorizedRunRecovery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingAuthorizedRunRecovery")
+            .field("task_id", &self.task_id)
+            .field("run", &self.run)
+            .field("armed", &self.armed)
+            .finish()
+    }
+}
+
+impl PendingAuthorizedRunRecovery {
+    fn new(
+        tasks: Tasks,
+        storage: crate::config::Storage,
+        task_id: Uuid,
+        run: u32,
+    ) -> Self {
+        Self {
+            tasks,
+            storage,
+            task_id,
+            run,
+            armed: true,
+            #[cfg(test)] settled: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingAuthorizedRunRecovery {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let tasks = self.tasks.clone();
+        let storage = self.storage.clone();
+        let task_id = self.task_id;
+        let run = self.run;
+        #[cfg(test)]
+        let settled = self.settled.clone();
+        let reason = "The authorized Worker attempt was interrupted before provider ownership was handed off. No process was created; review the Task recovery state before authorizing another attempt.";
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = TaskExecutor::record_recovery_required(
+                    &tasks,
+                    &storage,
+                    task_id,
+                    Some(run),
+                    None,
+                    reason,
+                )
+                .await
+                {
+                    eprintln!("[executor] could not record interrupted authorized Worker start for {task_id}, run {run}: {error}");
+                }
+                #[cfg(test)]
+                if let Some(settled) = settled {
+                    settled.notify_one();
+                }
+            });
+        } else {
+            eprintln!("[executor] could not record interrupted authorized Worker start for {task_id}, run {run}: no Tokio runtime was available");
+        }
+    }
+}
+
 impl StartFailure {
     fn refused(message: String) -> Self {
         Self { message, refused_before_spawn: true, owner_remains: false }
@@ -266,6 +387,27 @@ async fn start_opencode_run_for_task(
     start_opencode_run_for_task_id(prompt, working_dir, model, instructions, lease, Some(task_id), register).await
 }
 
+async fn start_opencode_run_for_task_with_admission(
+    prompt: String,
+    working_dir: String,
+    model: Option<String>,
+    instructions: Option<String>,
+    lease: Option<crate::agents::provider_lease::ProviderLease>,
+    task_admission: (Uuid, crate::acp::v1::process::TaskResourceAdmission),
+    register: impl FnOnce(crate::process_tree::ProcessAuthority),
+) -> Result<CodingRunner, StartFailure> {
+    start_opencode_run_for_task_id_with_admission(
+        prompt,
+        working_dir,
+        model,
+        instructions,
+        lease,
+        Some((task_admission.0, Some(task_admission.1))),
+        register,
+    )
+    .await
+}
+
 async fn start_opencode_run_for_task_id(
     prompt: String,
     working_dir: String,
@@ -273,6 +415,26 @@ async fn start_opencode_run_for_task_id(
     instructions: Option<String>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
     task_id: Option<Uuid>,
+    register: impl FnOnce(crate::process_tree::ProcessAuthority),
+) -> Result<CodingRunner, StartFailure> {
+    start_opencode_run_for_task_id_with_admission(
+        prompt,
+        working_dir,
+        model,
+        instructions,
+        lease,
+        task_id.map(|task_id| (task_id, None)),
+        register,
+    ).await
+}
+
+async fn start_opencode_run_for_task_id_with_admission(
+    prompt: String,
+    working_dir: String,
+    model: Option<String>,
+    instructions: Option<String>,
+    lease: Option<crate::agents::provider_lease::ProviderLease>,
+    task_admission: Option<(Uuid, Option<crate::acp::v1::process::TaskResourceAdmission>)>,
     register: impl FnOnce(crate::process_tree::ProcessAuthority),
 ) -> Result<CodingRunner, StartFailure> {
     if let Some(message) = opencode_refusal(model.as_deref()) {
@@ -292,8 +454,11 @@ async fn start_opencode_run_for_task_id(
             additional_dirs: Vec::new(),
             instructions,
         };
-    let result = match task_id {
-        Some(task_id) => CodingRunner::start_opencode_for_task(config, lease, task_id, register).await,
+    let result = match task_admission {
+        Some((task_id, Some(admission))) => CodingRunner::start_opencode_for_task_with_admission(
+            config, lease, task_id, admission, register,
+        ).await,
+        Some((task_id, None)) => CodingRunner::start_opencode_for_task(config, lease, task_id, register).await,
         None => CodingRunner::start_opencode(config, lease, register).await,
     };
     result
@@ -348,6 +513,7 @@ struct RunStart {
     model: Option<String>,
     /// The coding Worker the run starts, from the same snapshot.
     provider: CodingProvider,
+    pending_authorized_recovery: Option<PendingAuthorizedRunRecovery>,
 }
 
 #[derive(Debug)]
@@ -2686,6 +2852,7 @@ pub struct TaskExecutor {
     repositories: Arc<RwLock<HashMap<Uuid, crate::domain::Repository>>>,
     workspace_registry: Arc<RwLock<crate::config::WorkspaceRegistry>>,
     storage: crate::config::Storage,
+    resource_recovery: Arc<crate::resource_recovery::ResourceRecovery>,
     worktree_manager: Arc<WorktreeManager>,
     events: SharedEventSink,
     /// How many passes of `check_and_execute` reached the pull-request poll.
@@ -2952,6 +3119,7 @@ pub struct TaskExecutorConfig {
     pub repositories: Arc<RwLock<HashMap<Uuid, crate::domain::Repository>>>,
     pub workspace_registry: Arc<RwLock<crate::config::WorkspaceRegistry>>,
     pub storage: crate::config::Storage,
+    pub resource_recovery: Arc<crate::resource_recovery::ResourceRecovery>,
     pub worktree_manager: Arc<WorktreeManager>,
     pub events: SharedEventSink,
     pub lifecycle: Arc<crate::lifecycle::TaskLifecycleLocks>,
@@ -2996,6 +3164,7 @@ impl TaskExecutor {
             repositories: config.repositories,
             workspace_registry: config.workspace_registry,
             storage: config.storage,
+            resource_recovery: config.resource_recovery,
             worktree_manager: config.worktree_manager,
             events: config.events,
             pr_check_counter: std::sync::atomic::AtomicU32::new(0),
@@ -4350,6 +4519,25 @@ impl TaskExecutor {
         task_id: Uuid,
         observation: &crate::pr_status::PrObservation,
     ) -> Result<(), String> {
+        self.apply_pr_state_observation(task_id, observation, false).await
+    }
+
+    /// Apply a user-requested refresh. Unlike background polling, this path
+    /// reports a required merge-commit backfill that cleanup currently blocks.
+    pub(crate) async fn apply_refreshed_pr_state(
+        &self,
+        task_id: Uuid,
+        observation: &crate::pr_status::PrObservation,
+    ) -> Result<(), String> {
+        self.apply_pr_state_observation(task_id, observation, true).await
+    }
+
+    async fn apply_pr_state_observation(
+        &self,
+        task_id: Uuid,
+        observation: &crate::pr_status::PrObservation,
+        explicit_refresh: bool,
+    ) -> Result<(), String> {
         use crate::pr_status::PrState;
 
         let key = &observation.key;
@@ -4359,7 +4547,9 @@ impl TaskExecutor {
         if self.task_project_removed(task_id).await {
             return Ok(());
         }
-        if self.tasks.read().await.get(&task_id).is_some_and(|task| task.cleanup_in_flight) {
+        if !explicit_refresh
+            && self.tasks.read().await.get(&task_id).is_some_and(|task| task.cleanup_in_flight)
+        {
             return Ok(());
         }
         // Freshness is not checked here. Every path that acts on the
@@ -6302,6 +6492,22 @@ impl TaskExecutor {
         let recorded = crate::lifecycle::record_typed(&self.tasks, &self.storage, task_id, &amend).await;
         // The write has been published, so the membership guards end here.
         drop(membership_pinned.lock().unwrap_or_else(|p| p.into_inner()).take());
+        let published_run = run.load(std::sync::atomic::Ordering::Relaxed);
+        let mut pending_authorized_recovery = (new_attempt.is_some()
+            && published_run != 0
+            && matches!(
+                &recorded,
+                Ok(())
+                    | Err(crate::lifecycle::RecordWriteError::PublishedNotDurable(_))
+            ))
+        .then(|| {
+            PendingAuthorizedRunRecovery::new(
+                self.tasks.clone(),
+                self.storage.clone(),
+                task_id,
+                published_run,
+            )
+        });
         match recorded {
             // The Project's membership changed, or could not be read unchanged,
             // so the start was not committed and nothing was launched. The Task's
@@ -6387,6 +6593,10 @@ impl TaskExecutor {
                 // yet, so a stalled Git must not leave the start hanging. A
                 // timeout is a failed read, and says so in the note; the
                 // bounded read also ends its Git process.
+                #[cfg(test)]
+                if let Some(recovery) = pending_authorized_recovery.as_mut() {
+                    await_authorized_attempt_handoff_hold(task_id, recovery).await;
+                }
                 let edits = crate::worktree::integration::uncommitted_paths_within(
                     &acquired.info.path,
                     std::time::Duration::from_secs(10),
@@ -6400,6 +6610,7 @@ impl TaskExecutor {
                     prompt,
                     model,
                     provider,
+                    pending_authorized_recovery: pending_authorized_recovery.take(),
                 })
             }
             Err(error) => {
@@ -6419,6 +6630,11 @@ impl TaskExecutor {
                         &self.tasks, &self.storage, task_id, held_run, None,
                         "The run-start record is visible but its durability is unconfirmed. The Worker was not launched; inspect this Task before continuing.",
                     ).await;
+                    if hold.is_ok() {
+                        if let Some(recovery) = pending_authorized_recovery.as_mut() {
+                            recovery.disarm();
+                        }
+                    }
                     // A hold that is not published leaves the board showing the
                     // start. The caller is told, because the file is the authority.
                     let hold_note = match hold {
@@ -6805,6 +7021,26 @@ impl TaskExecutor {
                 },
                 StartRequest::NewAttempt { decision_id } => {
                     let task = task.ok_or("Task not found")?;
+                    // The new-attempt decision is its own authorization. It
+                    // cannot resolve a durable Checkout hold, and consuming it
+                    // before the runner reaches resource admission would leave
+                    // the person with no retry after a correct refusal. Check
+                    // the same Task and Checkout under the lifecycle lease;
+                    // the runner still performs authoritative synchronized
+                    // admission before creating its durable intent or child.
+                    if let Some(checkout) = task.worktree_path.as_deref() {
+                        if self.resource_recovery.blocks_resource_for_task(
+                            checkout,
+                            crate::resource_recovery::ResourceHoldAccess::Exclusive,
+                            Some(task_id),
+                        ).map_err(|error| format!("Could not check Task resource recovery: {error:#}"))? {
+                            return Err(
+                                "A durable execution resource hold still protects this Task Checkout. \
+                                 Resolve that exact hold in Settings before starting the authorized attempt; \
+                                 the authorization remains available.".to_string(),
+                            );
+                        }
+                    }
                     authorized = Some(Self::new_attempt_gate(task, decision_id)?);
                     // A provider of the interrupted run may still be editing this
                     // checkout. Only a proof of absence admits the new attempt.
@@ -7092,6 +7328,36 @@ impl TaskExecutor {
                     return Err(refusal);
                 }
             };
+        // A new attempt must own its Checkout admission and durable resource
+        // intent before `record_run_start_for` consumes the person's decision.
+        // The token is handed to the Claude runner below, which uses this same
+        // reservation for process registration instead of checking again.
+        let mut pending_resource_admission = if authorized.is_some() {
+            let provider = self.tasks.read().await.get(&task_id)
+                .map(|task| task.provider)
+                .ok_or_else(|| "Task not found before Worker admission".to_string())?;
+            if provider == CodingProvider::OpenCode {
+                crate::agents::opencode_run::check_task_version(
+                    crate::agents::opencode_run::OPENCODE_PROGRAM,
+                    std::path::Path::new(&claude_cwd),
+                    workspace_context.as_deref(),
+                    task_id,
+                ).await.map_err(|error| format!(
+                    "{error}. Nothing was recorded or launched; the new-attempt authorization remains available."
+                ))?;
+            }
+            let admission = crate::acp::v1::process::reserve_task_resource_with_hold(
+                task_id,
+                &claude_cwd,
+                crate::acp::v1::process::ResourceAccess::Exclusive,
+                self.resource_recovery.clone(),
+            ).await.map_err(|error| format!(
+                "{error}. Nothing was recorded or launched; the new-attempt authorization remains available."
+            ))?;
+            Some(PendingTaskResourceAdmission::new(admission))
+        } else {
+            None
+        };
         let RunStart {
             working_dir,
             run,
@@ -7099,6 +7365,7 @@ impl TaskExecutor {
             prompt,
             model: task_model,
             provider,
+            mut pending_authorized_recovery,
         } = match self
             .record_run_start_for(
                 task_id,
@@ -7125,6 +7392,11 @@ impl TaskExecutor {
                         error,
                         RunStartError::StaleApproval(_) | RunStartError::Unlaunchable(_)
                     ) {
+                        if let Some(admission) = pending_resource_admission.as_mut() {
+                            if let Err(settlement) = admission.settle_no_process() {
+                                return Err(format!("{message}; {settlement}"));
+                            }
+                        }
                         return Err(message);
                     }
                     // A failed handoff write must not be overwritten by an
@@ -7144,6 +7416,11 @@ impl TaskExecutor {
                         },
                     );
                     drop(backoff);
+                    if let Some(admission) = pending_resource_admission.as_mut() {
+                        if let Err(settlement) = admission.settle_no_process() {
+                            return Err(format!("{message}; {settlement}"));
+                        }
+                    }
                     return Err(message);
                 }
             };
@@ -7156,6 +7433,11 @@ impl TaskExecutor {
                 .confirm_new_attempt_checkout(task_id, &repo_path, decision)
                 .await
             {
+                if let Some(admission) = pending_resource_admission.as_mut() {
+                    if let Err(settlement) = admission.settle_no_process() {
+                        return Err(format!("{changed}; {settlement}"));
+                    }
+                }
                 let _ = Self::record_recovery_required(
                     &self.tasks,
                     &self.storage,
@@ -7186,6 +7468,7 @@ impl TaskExecutor {
         let logs = self.logs.clone();
         let events = self.events.clone();
         let storage = self.storage.clone();
+        let resource_recovery = self.resource_recovery.clone();
         let working_dir_for_commit = working_dir.clone();
         let run_tools = self.run_tools.clone();
         let task_trees = self.unconfirmed_trees.clone();
@@ -7256,27 +7539,40 @@ impl TaskExecutor {
             // Cloned for the test hold, which must also see a stop.
             #[cfg(test)]
             let hold_cancel = cancelled.clone();
-            let start = async {
+            let mut pending_resource_admission = pending_resource_admission;
+            let worker_working_dir = working_dir.clone();
+            let start = async move {
                 let started = if provider == CodingProvider::OpenCode {
-                    start_opencode_run_for_task(
-                        prompt,
-                        claude_cwd.clone(),
-                        task_model,
-                        workspace_context.clone(),
-                        lease,
-                        task_id,
-                        move |authority| {
-                            register_task_process(
-                                &opencode_trees,
-                                task_id,
-                                &opencode_slot,
-                                authority,
-                            );
-                        },
-                    )
-                    .await
+                    let register = move |authority| {
+                        register_task_process(
+                            &opencode_trees,
+                            task_id,
+                            &opencode_slot,
+                            authority,
+                        );
+                    };
+                    match pending_resource_admission.take() {
+                        Some(admission) => start_opencode_run_for_task_with_admission(
+                            prompt,
+                            claude_cwd.clone(),
+                            task_model,
+                            workspace_context.clone(),
+                            lease,
+                            (task_id, admission.into_runner()),
+                            register,
+                        ).await,
+                        None => start_opencode_run_for_task(
+                            prompt,
+                            claude_cwd.clone(),
+                            task_model,
+                            workspace_context.clone(),
+                            lease,
+                            task_id,
+                            register,
+                        ).await,
+                    }
                 } else {
-                    CodingRunner::start_claude_for_task(ClaudeRunConfig {
+                    let config = ClaudeRunConfig {
                         prompt,
                         working_dir: claude_cwd.clone(),
                         // Auto: the provider's classifier reviews each tool call. It
@@ -7294,8 +7590,8 @@ impl TaskExecutor {
                         model: task_model,
                         system_prompt: None,
                         append_system_prompt: Some(match workspace_context.as_deref() {
-                            Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&working_dir)),
-                            None => worker_scratch_rule(&working_dir),
+                            Some(context) => format!("{}\n\n{context}", worker_scratch_rule(&worker_working_dir)),
+                            None => worker_scratch_rule(&worker_working_dir),
                         }),
                         // A Worker needs no MCP servers, so personal connectors from
                         // the user's Claude configuration stay out of the run.
@@ -7305,16 +7601,23 @@ impl TaskExecutor {
                         // hooks, stay out of the run. The project's CLAUDE.md still loads.
                         isolate_customizations: true,
                         json_schema: None,
-                    }, lease, task_id, move |authority| {
+                    };
+                    let register = move |authority| {
                         register_task_process(
                             &claude_trees,
                             task_id,
                             &claude_slot,
                             authority,
                         );
-                    })
-                    .await
-                    .map_err(claude_start_failure)
+                    };
+                    match pending_resource_admission.take() {
+                        Some(admission) => CodingRunner::start_claude_for_task_with_admission(
+                            config, lease, task_id, admission.into_runner(), register,
+                        ).await.map_err(claude_start_failure),
+                        None => CodingRunner::start_claude_for_task(
+                            config, lease, task_id, resource_recovery.clone(), register,
+                        ).await.map_err(claude_start_failure),
+                    }
                 };
                 #[cfg(test)]
                 if started.is_ok() {
@@ -7694,6 +7997,9 @@ impl TaskExecutor {
                 execution_id: Some(execution_id),
             },
         );
+        if let Some(recovery) = pending_authorized_recovery.as_mut() {
+            recovery.disarm();
+        }
         Ok(true)
     }
 
@@ -8556,13 +8862,14 @@ impl TaskExecutor {
         cancelled: &mut tokio::sync::watch::Receiver<bool>,
         trees: &RetainedTrees,
         task_id: Uuid,
+        recovery: Arc<crate::resource_recovery::ResourceRecovery>,
     ) -> Result<Option<AgentRun>, LaunchError> {
         let registrations = task_process_registration_slot();
         let register_slot = registrations.clone();
         let trees = trees.clone();
         let run = Self::run_started_cancellably(
             async move {
-                CodingRunner::start_claude_for_task(config, lease, task_id, move |authority| {
+                CodingRunner::start_claude_for_task(config, lease, task_id, recovery, move |authority| {
                     register_task_process(&trees, task_id, &register_slot, authority);
                 })
                 .await
@@ -9163,6 +9470,7 @@ impl TaskExecutor {
         let unconfirmed_trees_for_fix = self.unconfirmed_trees.clone();
         let events = self.events.clone();
         let storage = self.storage.clone();
+        let resource_recovery = self.resource_recovery.clone();
         // The residue record is written under the lease only for each short
         // operation. The lease itself stays local to the synchronous part, so
         // `stop_task` can end this review while its agents run.
@@ -9170,6 +9478,7 @@ impl TaskExecutor {
             authority: self.lifecycle.clone(),
             tasks: tasks.clone(),
             storage: storage.clone(),
+            resource_recovery: resource_recovery.clone(),
         };
         let queue_manager = self.queue_manager.clone();
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
@@ -9305,6 +9614,7 @@ impl TaskExecutor {
             // by the fix-agent stage and by the final signoff writes.
             let mut cancelled_for_claude = cancelled.clone();
             let working_dir_for_claude = working_dir.clone();
+            let resource_recovery_for_claude = resource_recovery.clone();
             let claude_review = async move {
                 match Self::run_cancellable_agent(
                     ClaudeRunConfig {
@@ -9332,6 +9642,7 @@ impl TaskExecutor {
                     &mut cancelled_for_claude,
                     &unconfirmed_trees_for_claude,
                     task_id,
+                    resource_recovery_for_claude,
                 )
                 .await
                 {
@@ -9628,6 +9939,7 @@ impl TaskExecutor {
                                     &mut cancelled,
                                     &unconfirmed_trees_for_fix,
                                     task_id,
+                                    resource_recovery.clone(),
                                 )
                                 .await
                             }
@@ -11056,6 +11368,55 @@ pub(crate) struct StartHold {
 #[cfg(test)]
 static START_HOLDS: std::sync::Mutex<Vec<(Uuid, StartHold)>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(test)]
+pub(crate) struct AuthorizedAttemptHandoffHold {
+    pub(crate) reached: Arc<tokio::sync::Notify>,
+    pub(crate) settled: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+static AUTHORIZED_ATTEMPT_HANDOFF_HOLDS:
+    std::sync::Mutex<Vec<(Uuid, AuthorizedAttemptHandoffHold)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn hold_authorized_attempt_handoff(task_id: Uuid) -> AuthorizedAttemptHandoffHold {
+    let hold = AuthorizedAttemptHandoffHold {
+        reached: Arc::new(tokio::sync::Notify::new()),
+        settled: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let armed = AuthorizedAttemptHandoffHold {
+        reached: hold.reached.clone(),
+        settled: hold.settled.clone(),
+        release: hold.release.clone(),
+    };
+    AUTHORIZED_ATTEMPT_HANDOFF_HOLDS
+        .lock()
+        .unwrap()
+        .push((task_id, armed));
+    hold
+}
+
+#[cfg(test)]
+async fn await_authorized_attempt_handoff_hold(
+    task_id: Uuid,
+    recovery: &mut PendingAuthorizedRunRecovery,
+) {
+    let hold = {
+        let mut holds = AUTHORIZED_ATTEMPT_HANDOFF_HOLDS.lock().unwrap();
+        holds
+            .iter()
+            .position(|(id, _)| *id == task_id)
+            .map(|i| holds.swap_remove(i).1)
+    };
+    if let Some(hold) = hold {
+        recovery.settled = Some(hold.settled);
+        hold.reached.notify_one();
+        hold.release.notified().await;
+    }
+}
+
 /// Arm a hold for the next provider start of `task_id`.
 #[cfg(test)]
 fn hold_provider_start(task_id: Uuid) -> StartHold {
@@ -11436,6 +11797,20 @@ impl TaskExecutor {
             .pr_statuses
             .observe(key, test_pr_status(state, head_oid, merge_commit));
         self.apply_polled_pr_state(task_id, &observation).await
+    }
+
+    pub(crate) async fn apply_test_refreshed_state(
+        &self,
+        task_id: Uuid,
+        key: &crate::pr_status::PrKey,
+        state: crate::pr_status::PrState,
+        head_oid: Option<&str>,
+        merge_commit: Option<&str>,
+    ) -> Result<(), String> {
+        let observation = self
+            .pr_statuses
+            .observe(key, test_pr_status(state, head_oid, merge_commit));
+        self.apply_refreshed_pr_state(task_id, &observation).await
     }
 
     pub(crate) async fn record_test_state(
@@ -11882,6 +12257,7 @@ mod tests {
             projects: Arc::new(RwLock::new(HashMap::new())),
             repositories: Arc::new(RwLock::new(HashMap::new())),
             workspace_registry: Arc::new(RwLock::new(registry)),
+            resource_recovery: Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap()),
             storage,
             worktree_manager: Arc::new(WorktreeManager::new(Arc::new(
                 crate::config::paths::AppPaths::with_roots(
@@ -12424,11 +12800,25 @@ mod tests {
             assert!(error.contains("no usable merge commit"), "{error}");
         }
         executor.tasks.write().await.get_mut(&id).unwrap().cleanup_in_flight = true;
-        let error = executor.apply_test_state(id, &key,
+        executor.apply_test_state(id, &key,
+            crate::pr_status::PrState::Merged, None,
+            Some("1111111111111111111111111111111111111111")).await.unwrap();
+        assert_eq!(recorded_merge_commits(&executor.tasks.read().await[&id]), vec![None],
+            "background polling defers backfill while cleanup owns the Task");
+        let error = executor.apply_test_refreshed_state(id, &key,
             crate::pr_status::PrState::Merged, None,
             Some("1111111111111111111111111111111111111111")).await.unwrap_err();
         assert!(error.contains("cleanup"), "{error}");
         assert_eq!(recorded_merge_commits(&executor.tasks.read().await[&id]), vec![None]);
+        executor.tasks.write().await.get_mut(&id).unwrap().cleanup_in_flight = false;
+        let error = executor.apply_test_state(id, &key,
+            crate::pr_status::PrState::Merged, None, None).await.unwrap_err();
+        assert!(error.contains("no usable merge commit"), "{error}");
+        executor.apply_test_state(id, &key,
+            crate::pr_status::PrState::Merged, None,
+            Some("1111111111111111111111111111111111111111")).await.unwrap();
+        assert_eq!(recorded_merge_commits(&executor.tasks.read().await[&id]),
+            vec![Some("1111111111111111111111111111111111111111".to_string())]);
     }
 
     #[tokio::test]
@@ -17208,6 +17598,7 @@ mod tests {
             projects: Arc::new(RwLock::new(HashMap::new())),
             repositories: Arc::new(RwLock::new(HashMap::new())),
             workspace_registry: Arc::new(RwLock::new(registry)),
+            resource_recovery: Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap()),
             storage,
             worktree_manager: Arc::new(WorktreeManager::new(Arc::new(
                 crate::config::paths::AppPaths::with_roots(
@@ -17302,6 +17693,7 @@ mod tests {
                 repositories: state.repository.repositories.clone(),
                 workspace_registry: state.workspace.registry.clone(),
                 storage: state.storage.clone(),
+                resource_recovery: state.resource_recovery.clone(),
                 worktree_manager: state.worktree_manager.clone(),
                 events: crate::events::null_sink(),
                 lifecycle: state.task_lifecycle_locks.clone(),
@@ -17460,6 +17852,7 @@ mod tests {
             projects: Arc::new(RwLock::new(HashMap::new())),
             repositories: Arc::new(RwLock::new(HashMap::new())),
             workspace_registry: Arc::new(RwLock::new(registry)),
+            resource_recovery: Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap()),
             storage,
             worktree_manager: Arc::new(WorktreeManager::new(Arc::new(
                 crate::config::paths::AppPaths::with_roots(
@@ -17526,6 +17919,7 @@ mod tests {
             projects: Arc::new(RwLock::new(HashMap::new())),
             repositories: Arc::new(RwLock::new(HashMap::new())),
             workspace_registry: Arc::new(RwLock::new(registry)),
+            resource_recovery: Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap()),
             storage,
             worktree_manager: Arc::new(WorktreeManager::new(Arc::new(
                 crate::config::paths::AppPaths::with_roots(
