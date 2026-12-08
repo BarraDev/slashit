@@ -253,7 +253,13 @@ pub fn App() -> impl IntoView {
             selected_workspace=selected_workspace
             set_selected_workspace=set_selected_workspace
         >
-            <div class=move || if current_page.get() == "conversations" && selected_workspace.get().is_empty() { "content h-full min-h-0" } else { "content" }>
+            // This wrapper is the application content viewport every page
+            // sizes itself against. Bounded, so a page that claims `h-full`
+            // — the Tasks board, Conversations — really gets the height left
+            // in the window and owns its own scrolling instead of pushing the
+            // page taller; a page taller than this still overflows and is
+            // scrolled by AppLayout's `main`, as before.
+            <div class="content h-full min-h-0">
                 {
                     let current_page = current_page;
                     let selected_project = selected_project;
