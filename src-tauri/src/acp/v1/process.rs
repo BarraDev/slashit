@@ -1744,10 +1744,11 @@ mod registry_tests {
         std::fs::remove_dir_all(dir.path().join("config")).unwrap();
         std::fs::write(dir.path().join("config"), b"not a directory").unwrap();
 
-        let launches = Arc::new(AtomicUsize::new(0));
-        let launches_from_hook = launches.clone();
+        let launch_marker = dir.path().join("child-launched");
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "exit 0"]);
+        command
+            .args(["-c", "touch \"$LAUNCH_MARKER\""])
+            .env("LAUNCH_MARKER", &launch_marker);
         let result = run_bounded_with(
             &mut command,
             Duration::from_secs(2),
@@ -1755,14 +1756,11 @@ mod registry_tests {
             std::future::pending(),
             Some(dir.path().join("checkout").to_str().unwrap()),
             &registry,
-            move |command| {
-                launches_from_hook.fetch_add(1, Ordering::SeqCst);
-                start_tree(command)
-            },
+            start_tree,
         ).await;
 
         assert!(matches!(result, Err(BoundedError::NotStarted(_))));
-        assert_eq!(launches.load(SeqCst), 0, "no child is created until the intent is durable");
+        assert!(!launch_marker.exists(), "the child cannot launch until the intent is durable");
     }
 
     #[tokio::test]
