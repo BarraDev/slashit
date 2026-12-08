@@ -102,6 +102,15 @@ pub struct PublicationInspection {
     pub remote_unavailable: Option<String>,
 }
 
+pub(in crate::commands::pr) struct ApprovedPublicationObservation<'a> {
+    pub working_dir: &'a str,
+    pub branch: &'a str,
+    pub commit: &'a str,
+    pub pr_url: &'a str,
+    pub remote_head: Option<String>,
+    pub push_destination: &'a str,
+}
+
 /// Read what publishing the task's branch would deliver. It pushes nothing and
 /// records nothing; it does ask `origin` for the branch, which updates that
 /// remote-tracking ref.
@@ -651,12 +660,7 @@ pub(in crate::commands::pr) async fn begin_approved_publication(
 pub(in crate::commands::pr) async fn reconcile_approved_publication(
     state: &crate::AppState,
     task_id: Uuid,
-    working_dir: &str,
-    branch: &str,
-    commit: &str,
-    pr_url: &str,
-    remote_head: Option<String>,
-    push_destination: &str,
+    observation: ApprovedPublicationObservation<'_>,
 ) -> Result<bool, String> {
     let existing = state
         .task
@@ -668,11 +672,12 @@ pub(in crate::commands::pr) async fn reconcile_approved_publication(
     let Some(record) = existing.filter(PrPublication::needs_reconciliation) else {
         return Ok(false);
     };
-    if record.push_destination.as_deref() != Some(push_destination) {
+    if record.push_destination.as_deref() != Some(observation.push_destination) {
         return Err("The earlier publication has no matching push-destination evidence. Its outcome remains unresolved; no new push was made.".into());
     }
-    let remote_now = Ok(remote_head.clone());
-    let on_remote = commit_on_remote(working_dir, &record.commit, &remote_head).await;
+    let remote_now = Ok(observation.remote_head.clone());
+    let on_remote =
+        commit_on_remote(observation.working_dir, &record.commit, &observation.remote_head).await;
     let Some(settled_state) = reconcile(&record, &remote_now, on_remote) else {
         return Err(format!(
             "The earlier publication of {} to {} is still unsettled; the remote could not confirm its outcome.",
@@ -685,9 +690,9 @@ pub(in crate::commands::pr) async fn reconcile_approved_publication(
         settled_from_unknown: settled_from_unknown_of(&record),
         ..record.clone()
     };
-    let same_request = record.commit == commit
-        && record.branch == branch
-        && crate::pr_status::same_pr_url(&record.pr_url, pr_url);
+    let same_request = record.commit == observation.commit
+        && record.branch == observation.branch
+        && crate::pr_status::same_pr_url(&record.pr_url, observation.pr_url);
     if updated.state == (PublicationState::Published {}) {
         record_approved_publication_on_observed_remote(
             state,
@@ -695,8 +700,8 @@ pub(in crate::commands::pr) async fn reconcile_approved_publication(
             &record.branch,
             &record.commit,
             &record.pr_url,
-            remote_head,
-            push_destination,
+            observation.remote_head,
+            observation.push_destination,
         )
         .await?;
         if same_request {
@@ -709,7 +714,7 @@ pub(in crate::commands::pr) async fn reconcile_approved_publication(
     }
     Err(format!(
         "An earlier publication of {} to {} was reconciled. Nothing was pushed for the current request; retry it to publish {}.",
-        short_commit(&record.commit), record.pr_url, short_commit(commit)
+        short_commit(&record.commit), record.pr_url, short_commit(observation.commit)
     ))
 }
 

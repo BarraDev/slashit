@@ -232,6 +232,7 @@ fn full_task(project_id: Uuid) -> Task {
     task.pr_publication = Some(crate::domain::publication::PrPublication {
         state: crate::domain::publication::PublicationState::Published {},
         settled_from_unknown: Some("the push outcome was not read back".into()),
+        push_destination: Some("https://github.com/BarraDev/slashit.git".into()),
         ..crate::domain::publication::PrPublication::pending(
             Uuid::new_v4(),
             commit('e'),

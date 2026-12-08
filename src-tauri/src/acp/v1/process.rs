@@ -14,7 +14,9 @@
 use super::connection::AcpError;
 use super::frame::excerpt;
 use crate::agents::provider_lease::ProviderLease;
-pub(super) use crate::process_tree::{Control, Exit, ExitReport, ProcessAuthority, TreeEnd};
+pub(super) use crate::process_tree::{
+    Control, Exit, ExitReport, ProcessAuthority, RetainedResources, TreeEnd,
+};
 use crate::process_tree::{leader_exited, reap, reaped, start as start_tree, Group, Kernel, Leader, StartError, CONFIRM_WAIT};
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
@@ -852,6 +854,7 @@ impl Drop for Admission {
 }
 
 type CapturedStreams = Result<(Vec<u8>, Vec<u8>), BoundedError>;
+type Deadline<T> = Result<T, tokio::time::error::Elapsed>;
 
 /// Owns bounded stream collection and its in-process admission guard.
 struct OutputDrainOwner {
@@ -946,10 +949,8 @@ impl RunRegistry {
 
     fn resource_key(&self, resource: &str) -> Result<String, ()> {
         if self.recovery().is_some() {
-            std::fs::canonicalize(resource)
-                .ok()
-                .and_then(|path| path.to_str().map(str::to_owned))
-                .ok_or(())
+            crate::resource_recovery::stable_resource_path(std::path::Path::new(resource))
+                .map_err(|_| ())
         } else {
             Ok(resource.to_owned())
         }
@@ -1552,6 +1553,83 @@ mod registry_tests {
         drop(independent);
     }
 
+    #[tokio::test]
+    async fn persisted_hold_blocks_admission_after_checkout_directory_is_removed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["config", "data", "cache", "runtime", "checkout"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let storage = crate::config::Storage::with_paths(
+            crate::config::paths::AppPaths::with_roots(
+                dir.path().join("config"),
+                dir.path().join("data"),
+                dir.path().join("cache"),
+                dir.path().join("runtime"),
+            ),
+        );
+        let recovery =
+            Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap());
+        let checkout = dir.path().join("checkout");
+        let (ticket, execution) = recovery
+            .begin(
+                None,
+                &checkout,
+                crate::resource_recovery::ResourceHoldAccess::Exclusive,
+            )
+            .unwrap();
+        ticket.output_abandoned().unwrap();
+        drop(execution);
+        std::fs::remove_dir_all(&checkout).unwrap();
+
+        let restarted =
+            Arc::new(crate::resource_recovery::ResourceRecovery::open(storage).unwrap());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(restarted).unwrap();
+        assert!(registry
+            .admit_access(Some(checkout.to_str().unwrap()), ResourceAccess::Exclusive)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn active_owner_still_blocks_admission_after_checkout_directory_is_removed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["config", "data", "cache", "runtime", "checkout"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        let storage = crate::config::Storage::with_paths(
+            crate::config::paths::AppPaths::with_roots(
+                dir.path().join("config"),
+                dir.path().join("data"),
+                dir.path().join("cache"),
+                dir.path().join("runtime"),
+            ),
+        );
+        let recovery =
+            Arc::new(crate::resource_recovery::ResourceRecovery::open(storage).unwrap());
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery).unwrap();
+        let checkout = dir.path().join("checkout");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed_attempts = attempts.clone();
+        let (authority, _) = fake_authority(move |attempt| {
+            observed_attempts.store(attempt, SeqCst);
+            false
+        });
+        let registration =
+            registry.register(Some(checkout.to_string_lossy().into_owned()), authority);
+        std::fs::remove_dir_all(&checkout).unwrap();
+
+        assert!(registry
+            .reserve_for_recovery(
+                checkout.to_str().unwrap(),
+                Some(Uuid::new_v4()),
+                ResourceAccess::Exclusive,
+            )
+            .is_err());
+        assert_eq!(attempts.load(SeqCst), 0, "the active owner is not signaled");
+        drop(registration);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_durable_resource_intent_prevents_child_launch() {
@@ -2020,8 +2098,8 @@ async fn collect_run(
         let report = finished_report(&mut exit);
         tokio::pin!(report);
         enum Selection {
-            Streams(Result<Result<(Vec<u8>, Vec<u8>), BoundedError>, tokio::time::error::Elapsed>),
-            Report(Result<Result<ExitReport, watch::error::RecvError>, tokio::time::error::Elapsed>),
+            Streams(Deadline<CapturedStreams>),
+            Report(Deadline<Result<ExitReport, watch::error::RecvError>>),
             Stopped(BoundedStop),
         }
         let selected = tokio::select! {
@@ -2313,7 +2391,7 @@ async fn supervise(
     exit: watch::Sender<ExitReport>,
     leader_waits: Arc<AtomicUsize>,
     kernel: Arc<dyn Kernel>,
-    held: Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>>,
+    held: RetainedResources,
 ) {
     // One leader wait for the child's whole life. Each request below only
     // loops back to the select; it never starts another wait, so a burst of
@@ -2451,7 +2529,7 @@ async fn retain_unconfirmed(
     group: &mut Group,
     exit: &watch::Sender<ExitReport>,
     status: Option<ExitStatus>,
-    held: Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>>,
+    held: RetainedResources,
 ) {
     while let Some(Control::Kill) = control.recv().await {
         group.signal();

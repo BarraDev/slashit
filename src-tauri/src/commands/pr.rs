@@ -7208,7 +7208,7 @@ async fn remote_branch_relation_at(
     let listed = run_git_in(
         working_dir,
         &prefix,
-        &["ls-remote", "--heads", &url, &refspec],
+        &["ls-remote", "--heads", url, &refspec],
     )
     .await?;
     let Some(remote_tip) = listed.split_whitespace().next().map(str::to_string) else {
@@ -7220,7 +7220,7 @@ async fn remote_branch_relation_at(
     run_git_in(
         working_dir,
         &prefix,
-        &["fetch", "--no-tags", "--quiet", &url, &refspec],
+        &["fetch", "--no-tags", "--quiet", url, &refspec],
     )
     .await?;
     let fetched = run_git_in(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"]).await?;
@@ -7341,12 +7341,14 @@ async fn publish_approved_to_existing_pr(
         if publication::reconcile_approved_publication(
             state,
             task_id,
-            working_dir,
-            branch,
-            tip,
-            pr_url,
-            pending_remote,
-            &push_destination,
+            publication::ApprovedPublicationObservation {
+                working_dir,
+                branch,
+                commit: tip,
+                pr_url,
+                remote_head: pending_remote,
+                push_destination: &push_destination,
+            },
         )
         .await?
         {

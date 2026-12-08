@@ -456,9 +456,52 @@ impl Drop for ResourceHoldExecution {
     }
 }
 
-fn stable_resource_path(path: &Path) -> Result<String> {
-    let canonical = std::fs::canonicalize(path)
-        .with_context(|| format!("Could not resolve protected resource {path:?}"))?;
+pub(crate) fn stable_resource_path(path: &Path) -> Result<String> {
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut ancestor = path;
+            let mut missing = Vec::new();
+            let canonical_ancestor = loop {
+                match std::fs::canonicalize(ancestor) {
+                    Ok(canonical) => break canonical,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if std::fs::symlink_metadata(ancestor)
+                            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                        {
+                            anyhow::bail!("Could not resolve protected resource {path:?}");
+                        }
+                        let component = ancestor
+                            .components()
+                            .next_back()
+                            .context("Protected resource path has no existing ancestor")?;
+                        missing.push(component.as_os_str().to_os_string());
+                        ancestor = ancestor
+                            .parent()
+                            .context("Protected resource path has no existing ancestor")?;
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Could not resolve protected resource {path:?}")
+                        });
+                    }
+                }
+            };
+            let mut result = canonical_ancestor;
+            for component in missing.iter().rev() {
+                if component == ".." {
+                    result.pop();
+                } else if component != "." {
+                    result.push(component);
+                }
+            }
+            result
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Could not resolve protected resource {path:?}"));
+        }
+    };
     canonical
         .to_str()
         .map(str::to_owned)
@@ -497,6 +540,38 @@ mod tests {
             dir,
             root,
         )
+    }
+
+    #[test]
+    fn missing_resource_keeps_its_canonical_identity_and_persisted_hold() {
+        let (recovery, _dir, root) = fixture();
+        let checkout = root.join("checkout-a");
+        let identity = stable_resource_path(&checkout).unwrap();
+        let (ticket, execution) = recovery
+            .begin(None, &checkout, ResourceHoldAccess::Exclusive)
+            .unwrap();
+        ticket.output_abandoned().unwrap();
+        drop(execution);
+
+        std::fs::remove_dir_all(&checkout).unwrap();
+        let restarted = ResourceRecovery::open(recovery.storage.clone()).unwrap();
+        assert_eq!(stable_resource_path(&checkout).unwrap(), identity);
+        assert!(
+            restarted
+                .blocks_resource(checkout.to_str().unwrap(), ResourceHoldAccess::Exclusive)
+                .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolvable_symlink_is_not_given_a_new_resource_identity() {
+        let (_recovery, _dir, root) = fixture();
+        let target = root.join("checkout-a");
+        std::fs::remove_dir_all(&target).unwrap();
+        let alias = root.join("checkout-alias");
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        assert!(stable_resource_path(&alias).is_err());
     }
 
     #[test]

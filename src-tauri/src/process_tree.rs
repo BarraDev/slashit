@@ -628,6 +628,8 @@ pub(crate) struct Exit {
 /// status. A missing status is never replaced with a fabricated exit code.
 pub(crate) type ExitReport = Option<Result<Exit, String>>;
 
+pub(crate) type RetainedResources = Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>>;
+
 /// The handle to a live process tree's owner, which is provider-neutral.
 ///
 /// The supervisor keeps the child and its `held` resources from the moment the
@@ -638,7 +640,7 @@ pub(crate) type ExitReport = Option<Result<Exit, String>>;
 pub(crate) struct ProcessAuthority {
     control: mpsc::UnboundedSender<Control>,
     exit: watch::Receiver<ExitReport>,
-    retained: Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>>,
+    retained: RetainedResources,
 }
 
 impl ProcessAuthority {
@@ -659,7 +661,7 @@ impl ProcessAuthority {
         true
     }
 
-    pub(crate) fn retained_resources(&self) -> Arc<std::sync::Mutex<Option<Vec<Box<dyn Send>>>>> {
+    pub(crate) fn retained_resources(&self) -> RetainedResources {
         self.retained.clone()
     }
 
