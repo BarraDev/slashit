@@ -54,16 +54,64 @@ pub const FAILING_NAMES_KEPT: usize = 3;
 const FIELDS: &str = "state,statusCheckRollup,reviewDecision,mergeable,mergeCommit,headRefOid";
 
 /// A pull request, as GitHub identifies it.
+///
+/// GitHub owner and repository names are case-insensitive, so the repository
+/// is stored lowercased: every spelling of the same pull request is one key,
+/// one cache entry and one generation. Two repositories with the same pull
+/// request number are different keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PrKey {
-    /// `owner/name`.
+    /// `owner/name`, lowercased.
     pub repo: String,
     pub number: u32,
 }
 
 impl PrKey {
     pub fn new(repo: impl Into<String>, number: u32) -> Self {
-        Self { repo: repo.into(), number }
+        Self {
+            repo: repo.into().to_ascii_lowercase(),
+            number,
+        }
+    }
+
+    /// The pull request a GitHub pull request URL names, in any spelling of
+    /// its case or with a trailing slash. `None` when it is not one.
+    pub fn from_pr_url(pr_url: &str) -> Option<Self> {
+        let rest = pr_url.trim().trim_end_matches('/');
+        let rest = rest.strip_prefix("https://").or_else(|| rest.strip_prefix("http://")).unwrap_or(rest);
+        // The host is the first segment, so a github.com elsewhere in the path is not a host.
+        let (host, path) = rest.split_once('/')?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        let parts: Vec<&str> = path.split('/').collect();
+        let [owner, name, "pull", number_text, ..] = parts.as_slice() else {
+            return None;
+        };
+        if owner.is_empty() || name.is_empty() {
+            return None;
+        }
+        if number_text.is_empty() || !number_text.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let number: u32 = number_text.parse().ok()?;
+        Some(Self::new(format!("{owner}/{name}"), number))
+    }
+
+    /// Whether a reference naming `repo` (in any case) and `number` is this
+    /// pull request.
+    pub fn names(&self, repo: &str, number: u32) -> bool {
+        self.number == number && self.repo.eq_ignore_ascii_case(repo)
+    }
+}
+
+/// Whether two GitHub pull request URLs name one pull request, in any case or
+/// trailing-slash spelling. A URL that is not a pull request URL names none,
+/// so two such URLs are never the same.
+pub fn same_pr_url(a: &str, b: &str) -> bool {
+    match (PrKey::from_pr_url(a), PrKey::from_pr_url(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -328,6 +376,10 @@ pub enum PrFetchErrorKind {
     RateLimited,
     /// There is no `gh` to run.
     NotInstalled,
+    /// The answer arrived, but a reading that started later was published
+    /// first, so this one was not recorded and must not be acted on. Not an
+    /// absence of status: the cache holds a newer reading than this one.
+    Superseded,
     /// Anything else: GitHub refused, the network failed, the answer was
     /// unreadable.
     Failed,
@@ -446,6 +498,31 @@ pub struct PrStatusEntry {
     pub attempted_at: DateTime<Utc>,
     /// Why the latest attempt failed; `None` when it succeeded.
     pub error: Option<PrFetchError>,
+    /// The generation of the reading in `status`; zero before any reading.
+    /// Not part of the board's shape, so it is never serialized.
+    #[serde(skip)]
+    pub generation: u64,
+}
+
+/// One successfully published reading of a pull request: the answer, and the
+/// generation that identifies it. Two readings with the same state and head
+/// are still two observations, because each publication gets its own
+/// generation; a coalesced caller that joined an attempt shares its
+/// generation. Application paths decide on the generation, not on the state
+/// and head alone (see [`PrStatuses::admit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrObservation {
+    pub key: PrKey,
+    pub generation: u64,
+    pub status: PrStatus,
+}
+
+impl std::ops::Deref for PrObservation {
+    type Target = PrStatus;
+
+    fn deref(&self) -> &PrStatus {
+        &self.status
+    }
 }
 
 /// The wait a rate-limited pull request has earned: [`POLL_INTERVAL`] after
@@ -473,14 +550,23 @@ pub struct PrStatuses {
     program: OsString,
     timeout: Duration,
     entries: std::sync::RwLock<HashMap<PrKey, PrStatusEntry>>,
-    /// One sender per pull request with an attempt running. It turns `true`
-    /// once the attempt has recorded its answer; dropping it (see
-    /// [`InFlight`]) wakes every caller that joined the attempt, and one still
-    /// `false` then means the attempt was cancelled.
-    in_flight: std::sync::Mutex<HashMap<PrKey, tokio::sync::watch::Sender<bool>>>,
+    /// One sender per pull request with an attempt running. It carries the
+    /// attempt's own answer once it has settled; dropping it (see
+    /// [`InFlight`]) wakes every caller that joined the attempt, and one that
+    /// finds no answer then means the attempt was cancelled.
+    in_flight: std::sync::Mutex<HashMap<PrKey, tokio::sync::watch::Sender<SettledAnswer>>>,
     /// Rate-limit streaks, kept beside the cache because a rate limit is
     /// about GitHub's quota, not about any reading.
     backoff: std::sync::Mutex<HashMap<PrKey, RateLimitBackoff>>,
+    /// The last generation handed to a published reading. Global, so it is
+    /// also monotonic for every pull request.
+    readings: std::sync::atomic::AtomicU64,
+    /// One admission gate per pull request. A publication and an admission
+    /// for the same pull request take it, so an admitted observation was the
+    /// latest at one instant. Held only across a synchronous cache write or
+    /// comparison, never across a network call and never while waiting for a
+    /// Task lifecycle lease.
+    gates: std::sync::Mutex<HashMap<PrKey, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// Set once the background poll stops. Each poll's `gh` run watches it: a
     /// run in flight is killed and a new poll run is never started. Admitted
     /// refreshes do not watch it, so an orderly shutdown lets them finish.
@@ -494,6 +580,11 @@ pub struct PrStatuses {
     joined: tokio::sync::Notify,
 }
 
+/// What an attempt settled with, once it has: the answer its own caller got.
+/// Joined callers receive this, not whatever the cache holds by the time they
+/// resume, since a newer attempt may have replaced the entry by then.
+type SettledAnswer = Option<Result<PrObservation, PrFetchError>>;
+
 /// The claim on one pull request's attempt in flight. Dropping it ends the
 /// attempt for everyone waiting on it, including when the caller is cancelled.
 struct InFlight<'a> {
@@ -502,8 +593,8 @@ struct InFlight<'a> {
 }
 
 impl InFlight<'_> {
-    /// Tell the callers that joined this attempt that its answer is recorded.
-    fn settled(self) {
+    /// Hand the callers that joined this attempt the answer it settled with.
+    fn settled(self, answer: &Result<PrObservation, PrFetchError>) {
         if let Some(sender) = self
             .owner
             .in_flight
@@ -511,7 +602,7 @@ impl InFlight<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.key)
         {
-            sender.send_replace(true);
+            sender.send_replace(Some(answer.clone()));
         }
     }
 }
@@ -540,6 +631,8 @@ impl PrStatuses {
             entries: std::sync::RwLock::new(HashMap::new()),
             in_flight: std::sync::Mutex::new(HashMap::new()),
             backoff: std::sync::Mutex::new(HashMap::new()),
+            readings: std::sync::atomic::AtomicU64::new(0),
+            gates: std::sync::Mutex::new(HashMap::new()),
             polls_stopping: tokio::sync::watch::channel(false).0,
             admitted: tokio::sync::watch::channel(false).0,
             #[cfg(test)]
@@ -577,7 +670,7 @@ impl PrStatuses {
     /// request at once. If that attempt is cancelled before it records
     /// anything, or it recorded only a stop of the background poll while this
     /// call is still live, the waiting call asks itself.
-    pub async fn refresh(&self, key: &PrKey) -> Result<PrStatus, PrFetchError> {
+    pub async fn refresh(&self, key: &PrKey) -> Result<PrObservation, PrFetchError> {
         self.refresh_within(key, self.admitted.subscribe()).await
     }
 
@@ -586,7 +679,7 @@ impl PrStatuses {
         &self,
         key: &PrKey,
         stop: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<PrStatus, PrFetchError> {
+    ) -> Result<PrObservation, PrFetchError> {
         loop {
             let now = Utc::now();
             if let Some(until) = self.held_until(key, now) {
@@ -599,17 +692,20 @@ impl PrStatuses {
                     // stop. A stop of this scope ends the wait with its error.
                     let mut own_stop = stop.clone();
                     tokio::select! {
-                        settled = attempt.wait_for(|settled| *settled) => {
-                            if settled.is_ok() {
-                                let answer = self.answer(key);
-                                // A poll's stop settled the request. A caller whose
-                                // scope is still open asks again rather than inherit it.
-                                let inherited_stop = matches!(
-                                    &answer,
-                                    Err(error) if error.message == STOPPED_MESSAGE
-                                );
-                                if !inherited_stop || *stop.borrow() {
-                                    return answer;
+                        settled = attempt.wait_for(|settled| settled.is_some()) => {
+                            if let Ok(settled) = settled {
+                                // The attempt's own answer, not the cache's: a newer attempt may
+                                // have replaced the entry before this caller resumed.
+                                if let Some(answer) = (*settled).clone() {
+                                    // A poll's stop settled the request. A caller whose
+                                    // scope is still open asks again rather than inherit it.
+                                    let inherited_stop = matches!(
+                                        &answer,
+                                        Err(error) if error.message == STOPPED_MESSAGE
+                                    );
+                                    if !inherited_stop || *stop.borrow() {
+                                        return answer;
+                                    }
                                 }
                             }
                             continue;
@@ -627,8 +723,8 @@ impl PrStatuses {
             }
             let started = Utc::now();
             let result = self.fetch(key, stop.clone()).await;
-            let answer = self.settle(key, started, Utc::now(), result);
-            claim.settled();
+            let answer = self.settle(key, started, Utc::now(), result).await;
+            claim.settled(&answer);
             return answer;
         }
     }
@@ -645,7 +741,7 @@ impl PrStatuses {
 
     /// Claim `key`'s request in flight, or get a receiver for the one already
     /// under way. Its `changed` resolves once that request has settled.
-    fn claim(&self, key: &PrKey) -> Result<InFlight<'_>, tokio::sync::watch::Receiver<bool>> {
+    fn claim(&self, key: &PrKey) -> Result<InFlight<'_>, tokio::sync::watch::Receiver<SettledAnswer>> {
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sender) = in_flight.get(key) {
             let joined = sender.subscribe();
@@ -653,30 +749,12 @@ impl PrStatuses {
             self.joined.notify_one();
             return Err(joined);
         }
-        let (sender, _) = tokio::sync::watch::channel(false);
+        let (sender, _) = tokio::sync::watch::channel(None);
         in_flight.insert(key.clone(), sender);
         Ok(InFlight {
             owner: self,
             key: key.clone(),
         })
-    }
-
-    /// What the cache says about `key`'s latest attempt, as an answer to a
-    /// caller that did not make it.
-    fn answer(&self, key: &PrKey) -> Result<PrStatus, PrFetchError> {
-        match self.get(key) {
-            Some(PrStatusEntry {
-                error: Some(error), ..
-            }) => Err(error),
-            Some(PrStatusEntry {
-                status: Some(status),
-                ..
-            }) => Ok(status),
-            _ => Err(PrFetchError::new(
-                PrFetchErrorKind::Failed,
-                "GitHub's answer for this pull request is not available yet",
-            )),
-        }
     }
 
     /// Whether the background poll should ask about `key` at `now`.
@@ -712,18 +790,27 @@ impl PrStatuses {
     /// answer is not handed back either: a caller would otherwise write an
     /// older state onto the task, say a closure after the pull request was
     /// reopened, which the cache itself refused.
-    fn settle(
+    async fn settle(
         &self,
         key: &PrKey,
         started: DateTime<Utc>,
         finished: DateTime<Utc>,
         result: Result<PrStatus, PrFetchError>,
-    ) -> Result<PrStatus, PrFetchError> {
+    ) -> Result<PrObservation, PrFetchError> {
+        // Publication is ordered by the per-pull-request gate: an admission
+        // (`admit`) sees either this reading or none of it, never half.
+        let gate = self.gate(key);
+        let _publishing = gate.lock().await;
         if self.record(key, started, finished, &result) {
-            result
+            let generation = self.get(key).map_or(0, |e| e.generation);
+            result.map(|status| PrObservation {
+                key: key.clone(),
+                generation,
+                status,
+            })
         } else {
             Err(PrFetchError::new(
-                PrFetchErrorKind::Failed,
+                PrFetchErrorKind::Superseded,
                 "a newer reading of this pull request arrived first",
             ))
         }
@@ -735,7 +822,7 @@ impl PrStatuses {
     /// Each is its own attempt, with its own timeout and its own cache entry,
     /// so one that hangs or fails holds up a single slot and never takes a
     /// sibling's answer with it.
-    pub async fn refresh_each(&self, keys: Vec<PrKey>) -> Vec<(PrKey, Result<PrStatus, PrFetchError>)> {
+    pub async fn refresh_each(&self, keys: Vec<PrKey>) -> Vec<(PrKey, Result<PrObservation, PrFetchError>)> {
         in_order_bounded(keys, CONCURRENCY, |key| async move {
             let answer = self.refresh(&key).await;
             (key, answer)
@@ -745,7 +832,7 @@ impl PrStatuses {
 
     /// [`Self::refresh_each`] for the background poll: its `gh` runs stop with
     /// [`Self::stop_polls`] and not otherwise.
-    pub async fn poll_each(&self, keys: Vec<PrKey>) -> Vec<(PrKey, Result<PrStatus, PrFetchError>)> {
+    pub async fn poll_each(&self, keys: Vec<PrKey>) -> Vec<(PrKey, Result<PrObservation, PrFetchError>)> {
         in_order_bounded(keys, CONCURRENCY, |key| async move {
             let answer = self.refresh_within(&key, self.polls_stopping.subscribe()).await;
             (key, answer)
@@ -756,6 +843,37 @@ impl PrStatuses {
     /// The cached entry for `key`, without asking anyone.
     pub fn get(&self, key: &PrKey) -> Option<PrStatusEntry> {
         self.entries.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    /// Whether `observation` is still the cache's latest successful reading of
+    /// its pull request. Compared by generation, so a newer reading with the
+    /// same state and full head supersedes it too. A failed attempt leaves the
+    /// last good reading in place and is not a newer reading.
+    pub fn is_latest(&self, observation: &PrObservation) -> bool {
+        self.get(&observation.key)
+            .is_some_and(|e| e.status.is_some() && e.generation == observation.generation)
+    }
+
+    /// The admission boundary for an application of `observation`: whether it
+    /// is still the latest reading, decided while no publication for the same
+    /// pull request can land. The caller holds the Task lifecycle lease first
+    /// (the gate is never waited for while a lease is awaited), reads the
+    /// Task's evidence, calls this, and releases the gate at once. An admitted
+    /// decision is not revoked by a later publication.
+    pub async fn admit(&self, observation: &PrObservation) -> bool {
+        let gate = self.gate(&observation.key);
+        let _admitting = gate.lock().await;
+        self.is_latest(observation)
+    }
+
+    /// The admission and publication gate for `key`, created on first use.
+    fn gate(&self, key: &PrKey) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        self.gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_default()
+            .clone()
     }
 
     /// The cached entries among `keys`, without asking anyone.
@@ -779,6 +897,19 @@ impl PrStatuses {
         self.record(key, at, at, &Ok(status));
     }
 
+    /// Publish `status` as read now and return the observation it became, for
+    /// a test of an application path.
+    #[cfg(test)]
+    pub fn observe(&self, key: &PrKey, status: PrStatus) -> PrObservation {
+        self.remember(key, status);
+        let entry = self.get(key).expect("a published reading has an entry");
+        PrObservation {
+            key: key.clone(),
+            generation: entry.generation,
+            status: entry.status.expect("a published reading has a status"),
+        }
+    }
+
     /// Store an attempt that started at `started` and ended at `finished`.
     ///
     /// An answer to an attempt older than the one already recorded is
@@ -799,6 +930,7 @@ impl PrStatuses {
             fetched_at: None,
             attempted_at: started,
             error: None,
+            generation: 0,
         });
         if started < entry.attempted_at {
             return false;
@@ -807,6 +939,7 @@ impl PrStatuses {
         match result {
             Ok(status) => {
                 entry.status = Some(status.clone());
+                entry.generation = self.readings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 entry.fetched_at = Some(finished);
                 entry.error = None;
             }
@@ -1255,6 +1388,7 @@ mod tests {
         let entry = PrStatusEntry {
             repo: "o/r".to_string(),
             number: 7,
+            generation: 0,
             status: Some(PrStatus {
                 state: PrState::Open,
                 checks: ChecksState::NoChecks,
@@ -1462,19 +1596,42 @@ mod tests {
         let waiting = statuses.refresh(&key);
         let settle = async {
             let started = Utc::now();
-            statuses.record(
-                &key,
-                started,
-                started,
-                &Ok(status(PrState::Merged, ChecksState::Passing)),
-            );
-            claim.settled();
+            let settled = statuses
+                .settle(&key, started, started, Ok(status(PrState::Merged, ChecksState::Passing)))
+                .await;
+            claim.settled(&settled);
         };
         let (answer, ()) = tokio::join!(waiting, settle);
         assert_eq!(
             answer.map(|s| s.state),
             Ok(PrState::Merged),
             "answered from the attempt it joined, without asking gh"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_joined_refresh_gets_the_answer_of_the_attempt_it_joined_not_a_newer_one() {
+        let statuses = PrStatuses::with_program("unused", FETCH_TIMEOUT);
+        let key = PrKey::new("o/r", 5);
+        let Ok(claim) = statuses.claim(&key) else {
+            panic!("nothing in flight")
+        };
+        let waiting = statuses.refresh(&key);
+        let settle = async {
+            let started = Utc::now();
+            let joined = statuses
+                .settle(&key, started, started, Ok(status(PrState::Merged, ChecksState::Passing)))
+                .await;
+            // A newer attempt records a different state before the waiter resumes.
+            let later = started + chrono::Duration::seconds(1);
+            statuses.record(&key, later, later, &Ok(status(PrState::Closed, ChecksState::Passing)));
+            claim.settled(&joined);
+        };
+        let (answer, ()) = tokio::join!(waiting, settle);
+        assert_eq!(
+            answer.map(|s| s.state),
+            Ok(PrState::Merged),
+            "the waiter receives the attempt it joined, not the newer cache entry"
         );
     }
 
@@ -1496,12 +1653,115 @@ mod tests {
         );
     }
 
+    #[test]
+    fn same_pr_url_compares_pull_requests_not_spellings() {
+        // Positive: case and a trailing slash are spellings of one pull request.
+        assert!(same_pr_url("https://github.com/Owner/Repo/pull/7/", "https://github.com/owner/repo/pull/7"));
+        // Negative controls: another number, another repository, and a URL that
+        // is not a pull request at all.
+        assert!(!same_pr_url("https://github.com/owner/repo/pull/7", "https://github.com/owner/repo/pull/8"));
+        assert!(!same_pr_url("https://github.com/owner/repo/pull/7", "https://github.com/owner/other/pull/7"));
+        assert!(!same_pr_url("https://example.com/not-github", "https://example.com/not-github"));
+    }
+
+    #[test]
+    fn from_pr_url_accepts_only_a_github_host_with_the_pull_request_at_its_position() {
+        let key = Some(PrKey::new("owner/repo", 7));
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/7"), key);
+        assert_eq!(PrKey::from_pr_url("http://GitHub.com/Owner/Repo/pull/7/"), key);
+        assert_eq!(PrKey::from_pr_url("github.com/owner/repo/pull/7"), key);
+        // A repository named pull is the repository, and the keyword is the third segment.
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/pull/pull/7"), Some(PrKey::new("owner/pull", 7)));
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/pull/"), None);
+        // Negative controls: another host with github.com in its path, and an empty owner or repository.
+        assert_eq!(PrKey::from_pr_url("https://example.com/github.com/owner/repo/pull/7"), None);
+        assert_eq!(PrKey::from_pr_url("https://github.com.evil.example/owner/repo/pull/7"), None);
+        assert_eq!(PrKey::from_pr_url("https://github.com//repo/pull/7"), None);
+        assert_eq!(PrKey::from_pr_url("https://github.com/owner/repo/issues/7"), None);
+    }
+
+    #[test]
+    fn spellings_of_one_pull_request_share_one_identity_and_different_repositories_do_not() {
+        // Positive: case variants of owner and repository, and URLs with a
+        // trailing slash or another case, name the same pull request.
+        let canonical = PrKey::new("BarraDev/SlashIt", 420);
+        assert_eq!(canonical, PrKey::new("barradev/slashit", 420));
+        assert_eq!(PrKey::from_pr_url("https://github.com/BarraDev/SlashIt/pull/420/"), Some(canonical.clone()));
+        assert_eq!(PrKey::from_pr_url("https://github.com/barradev/slashit/pull/420"), Some(canonical.clone()));
+        assert!(canonical.names("BARRADEV/slashit", 420));
+        assert_eq!(PrKey::from_pr_url("https://github.com/o/r/pull/x"), None, "a non-numeric number is not a pull request");
+        // Negative control: the same number in another repository is distinct.
+        assert_ne!(PrKey::new("o/r", 7), PrKey::new("o/other", 7));
+        assert!(!PrKey::new("o/r", 7).names("o/other", 7));
+        assert!(!PrKey::new("o/r", 7).names("o/r", 8));
+    }
+
+    #[tokio::test]
+    async fn a_case_variant_of_one_pull_request_shares_its_generation_and_supersession() {
+        let cache = PrStatuses::with_program("unused", FETCH_TIMEOUT);
+        let upper = PrKey::new("Owner/Repo", 9);
+        let lower = PrKey::new("owner/repo", 9);
+        let other_repo = PrKey::new("owner/other", 9);
+
+        let first = cache.observe(&upper, status(PrState::Open, ChecksState::Passing));
+        // The same pull request asked under the other spelling is the one entry.
+        assert!(cache.is_latest(&PrObservation { key: lower.clone(), ..first.clone() }));
+        let second = cache.observe(&lower, status(PrState::Open, ChecksState::Failing));
+        assert!(!cache.is_latest(&first), "a newer reading under another spelling supersedes the older one");
+        assert!(cache.admit(&second).await);
+        assert_eq!(cache.entries_for([&upper, &lower]).len(), 1);
+
+        // Negative control: the same number in another repository is not
+        // superseded by this reading and keeps its own generation.
+        let elsewhere = cache.observe(&other_repo, status(PrState::Open, ChecksState::Passing));
+        assert!(cache.is_latest(&elsewhere));
+        assert!(cache.is_latest(&second));
+    }
+
     fn status(state: PrState, checks: ChecksState) -> PrStatus {
         PrStatus { state, checks, failing_checks: vec![], failing_check_count: 0, review_decision: None, mergeable: None , merge_commit: None, head_oid: None}
     }
 
-    #[test]
-    fn a_failure_keeps_the_last_good_status_and_a_success_clears_the_error() {
+    #[tokio::test]
+    async fn a_reading_is_superseded_by_any_newer_publication_even_with_the_same_state_and_head() {
+        let cache = PrStatuses::with_program("unused", FETCH_TIMEOUT);
+        let key = PrKey::new("o/r", 1);
+        let at_b = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+        let at_h = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+        let open_at = |head: Option<&str>| PrStatus {
+            head_oid: head.map(str::to_string),
+            ..status(PrState::Open, ChecksState::Passing)
+        };
+
+        let first = cache.observe(&key, open_at(Some(at_b)));
+        assert!(cache.is_latest(&first));
+        assert!(cache.admit(&first).await);
+
+        // An equal state and full head published again is a new observation.
+        let same = cache.observe(&key, open_at(Some(at_b)));
+        assert_ne!(first.generation, same.generation);
+        assert!(!cache.is_latest(&first));
+        assert!(!cache.admit(&first).await);
+        assert!(cache.admit(&same).await);
+
+        // A different head, an absent head and another state all supersede it.
+        let other_head = cache.observe(&key, open_at(Some(at_h)));
+        assert!(!cache.admit(&same).await);
+        assert!(cache.admit(&other_head).await);
+        let absent = cache.observe(&key, open_at(None));
+        assert!(!cache.admit(&other_head).await);
+        let closed = cache.observe(&key, status(PrState::Closed, ChecksState::Passing));
+        assert!(!cache.admit(&absent).await);
+        assert!(cache.admit(&closed).await);
+
+        // A failed attempt after the good reading keeps it as the latest one.
+        let later = Utc::now() + chrono::Duration::seconds(1);
+        cache.record(&key, later, later, &Err(PrFetchError::new(PrFetchErrorKind::Failed, "down")));
+        assert!(cache.admit(&closed).await);
+    }
+
+    #[tokio::test]
+    async fn a_failure_keeps_the_last_good_status_and_a_success_clears_the_error() {
         let cache = PrStatuses::with_program("unused", FETCH_TIMEOUT);
         let key = PrKey::new("o/r", 1);
         let t = |s: i64| DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap();
@@ -1523,10 +1783,10 @@ mod tests {
 
         // An older attempt answering late does not put its reading back, and
         // its caller is not handed it to act on.
-        let late = cache.settle(&key, t(45), t(90), Ok(good_again()));
-        assert_eq!(late.map_err(|e| e.kind), Err(PrFetchErrorKind::Failed));
+        let late = cache.settle(&key, t(45), t(90), Ok(good_again())).await;
+        assert_eq!(late.map_err(|e| e.kind), Err(PrFetchErrorKind::Superseded));
         assert_eq!(cache.get(&key).unwrap().status, Some(newer.clone()));
-        assert_eq!(cache.settle(&key, t(70), t(71), Ok(newer.clone())), Ok(newer));
+        assert_eq!(cache.settle(&key, t(70), t(71), Ok(newer.clone())).await.map(|o| o.status), Ok(newer));
 
         fn good_again() -> PrStatus {
             status(PrState::Open, ChecksState::Passing)
@@ -1628,7 +1888,7 @@ mod tests {
             let status = statuses.refresh(&key).await.unwrap();
             assert_eq!(status.checks, ChecksState::NoChecks);
             assert_eq!(status.review_decision, Some(ReviewDecision::Approved));
-            assert_eq!(statuses.get(&key).unwrap().status, Some(status));
+            assert_eq!(statuses.get(&key).unwrap().status, Some(status.status.clone()));
             let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
             assert_eq!(args.trim(), format!("pr view 42 --repo owner/repo --json {FIELDS}"));
         }

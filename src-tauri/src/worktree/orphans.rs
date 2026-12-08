@@ -278,6 +278,22 @@ impl WorktreeManager {
         owners: &Owners,
         path: &str,
     ) -> Result<(), String> {
+        self.reclaim_orphan_checkout_in_registry(
+            &crate::acp::v1::process::RETAINED,
+            repo_path,
+            owners,
+            path,
+        )
+        .await
+    }
+
+    async fn reclaim_orphan_checkout_in_registry(
+        &self,
+        registry: &crate::acp::v1::process::RunRegistry,
+        repo_path: &str,
+        owners: &Owners,
+        path: &str,
+    ) -> Result<(), String> {
         let scan = self.scan_orphans(repo_path, owners).await?;
         let wanted = resolved_path(Path::new(path));
         let Some(orphan) = scan
@@ -293,6 +309,16 @@ impl WorktreeManager {
         if let Some(refusal) = &orphan.refusal {
             return Err(refusal.clone());
         }
+        let _resource_admission = crate::acp::v1::process::reserve_resource_with_registry(
+            registry,
+            &orphan.path,
+        )
+            .await
+            .map_err(|_| {
+                format!(
+                    "{path} is protected by unresolved process ownership or recovery evidence. Nothing was removed."
+                )
+            })?;
         self.remove(&orphan.path, repo_path, orphan.branch.as_deref()).await
     }
 
@@ -628,6 +654,105 @@ mod tests {
         let refused = f.manager.reclaim_orphan_checkout(f.repo(), &Owners::default(), &path).await;
         assert!(refused.unwrap_err().contains("uncommitted"));
         assert!(dir.join("notes.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_active_process_owner_prevents_orphan_checkout_removal() {
+        let f = Fixture::new();
+        let (_, dir) = f.managed_checkout(Uuid::new_v4());
+        let path = dir.to_string_lossy().into_owned();
+        let ready = f._root.path().join("process-ready");
+        let pid_file = f._root.path().join("process.pid");
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let run_path = path.clone();
+        let ready_path = ready.clone();
+        let pid_path = pid_file.clone();
+        let run = tokio::spawn(async move {
+            let mut command = tokio::process::Command::new("sh");
+            command
+                .args(["-c", "echo $$ > \"$PID_FILE\"; touch \"$READY_FILE\"; exec sleep 30"])
+                .env("PID_FILE", pid_path)
+                .env("READY_FILE", ready_path);
+            crate::acp::v1::process::run_bounded_shared_on(
+                &run_path,
+                &mut command,
+                std::time::Duration::from_secs(30),
+                1024,
+                async move { let _ = cancelled.await; },
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !ready.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the process has started and owns the checkout");
+
+        let refusal = f
+            .manager
+            .reclaim_orphan_checkout(f.repo(), &Owners::default(), &path)
+            .await
+            .expect_err("an active resource owner keeps an orphan reclaim from removing its checkout");
+        assert!(refusal.contains("protected by unresolved process ownership"), "{refusal}");
+        assert!(dir.exists(), "the checkout survives the refusal");
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "reclaim does not signal an active owner");
+
+        cancel.send(()).unwrap();
+        assert!(matches!(run.await.unwrap(), Err(crate::acp::v1::process::BoundedError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn a_restart_persisted_resource_hold_refuses_reclaim_until_verified_cleanup() {
+        let f = Fixture::new();
+        let (_, protected) = f.managed_checkout(Uuid::new_v4());
+        let (_, cleared) = f.managed_checkout(Uuid::new_v4());
+        let roots = AppPaths::with_roots(
+            f._root.path().join("recovery-config"),
+            f._root.path().join("recovery-data"),
+            f._root.path().join("recovery-cache"),
+            f._root.path().join("recovery-runtime"),
+        );
+        for path in [roots.config_dir(), roots.data_dir(), roots.cache_dir(), roots.runtime_dir()] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let storage = crate::config::Storage::with_paths(roots);
+        let recovery = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap());
+        let (pending, pending_owner) = recovery
+            .begin(None, &protected, crate::resource_recovery::ResourceHoldAccess::Exclusive)
+            .unwrap();
+        pending.output_abandoned().unwrap();
+        drop(pending_owner);
+        drop(pending);
+
+        let restarted = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage.clone()).unwrap());
+        let registry = crate::acp::v1::process::RunRegistry::new();
+        registry.configure_recovery(restarted.clone()).unwrap();
+        let refusal = f
+            .manager
+            .reclaim_orphan_checkout_in_registry(&registry, f.repo(), &Owners::default(), protected.to_str().unwrap())
+            .await
+            .expect_err("a durable hold still protects its checkout after restart");
+        assert!(refusal.contains("protected by unresolved process ownership"), "{refusal}");
+        assert!(protected.exists(), "refusal preserves the checkout");
+        assert_eq!(restarted.unresolved().len(), 1, "refusal preserves recovery evidence");
+
+        let (verified, verified_owner) = restarted
+            .begin(None, &cleared, crate::resource_recovery::ResourceHoldAccess::Exclusive)
+            .unwrap();
+        verified.output_complete().unwrap();
+        verified.termination_confirmed().unwrap();
+        drop(verified_owner);
+        drop(verified);
+        f.manager
+            .reclaim_orphan_checkout_in_registry(&registry, f.repo(), &Owners::default(), cleared.to_str().unwrap())
+            .await
+            .expect("confirmed cleanup allows removal of the resolved checkout");
+        assert!(!cleared.exists());
+        assert!(protected.exists());
     }
 
     #[tokio::test]

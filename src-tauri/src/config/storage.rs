@@ -917,6 +917,56 @@ impl Storage {
             .contains_key(&project_id.to_string()))
     }
 
+    /// Load every strict resource recovery record. An unreadable record is an
+    /// error so callers fail closed before exposing resource admission.
+    pub fn resource_recovery_records(&self) -> Result<Vec<crate::resource_recovery::ResourceHoldRecord>> {
+        let mut records = Vec::new();
+        let entries = match fs::read_dir(self.paths.config_dir()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+            Err(error) => return Err(error).with_context(|| format!("Failed to list resource recovery records in {:?}", self.paths.config_dir())),
+        };
+        for entry in entries {
+            let entry = entry.context("Failed to inspect a resource recovery entry")?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id) = name.strip_prefix("resource-hold-").and_then(|name| name.strip_suffix(".json")) else {
+                continue;
+            };
+            let id: Uuid = id.parse().context("Invalid resource recovery hold filename")?;
+            let path = entry.path();
+            let bytes = fs::read(&path).with_context(|| format!("Failed to read resource recovery hold {path:?}"))?;
+            let record: crate::resource_recovery::ResourceHoldRecord =
+                serde_json::from_slice(&bytes).with_context(|| format!("Failed to parse resource recovery hold {path:?}"))?;
+            if record.id != id {
+                anyhow::bail!("Resource recovery hold identity does not match its filename: {path:?}");
+            }
+            records.push(record);
+        }
+        records.sort_by_key(|record| record.created_at);
+        Ok(records)
+    }
+
+    /// Persist a resource hold only when the durable filesystem confirms the
+    /// replacement. An unconfirmed write cannot authorize process launch or
+    /// release admission.
+    pub fn save_resource_recovery_record(
+        &self,
+        record: &crate::resource_recovery::ResourceHoldRecord,
+    ) -> Result<()> {
+        if record.id.is_nil() || record.operation_id.is_nil() || record.resource_path.is_empty() {
+            anyhow::bail!("Resource recovery identity and path must be present");
+        }
+        let bytes = serde_json::to_vec_pretty(record).context("Failed to serialize resource recovery hold")?;
+        let path = self.paths.resource_recovery_file(record.id);
+        let committed = write_private_atomic(&path, &bytes)
+            .map_err(|error| write_failure(error, "persist resource recovery hold"))?;
+        if !committed.is_fully_durable() {
+            anyhow::bail!("Resource recovery hold was written but its durability could not be confirmed");
+        }
+        Ok(())
+    }
+
     pub fn new() -> Result<Self> {
         let paths = AppPaths::new().context("Failed to resolve application directories")?;
         Ok(Self::with_paths(paths))

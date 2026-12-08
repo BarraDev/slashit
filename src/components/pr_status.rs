@@ -495,7 +495,7 @@ pub fn card_tooltip(
 /// The pull request badge on a card.
 #[component]
 pub fn PrBadge(url: String, number: u32, repo: String, state: Option<String>) -> impl IntoView {
-    let key = PrKey { repo, number };
+    let key = PrKey::new(repo, number);
     let board = PrStatusBoard::get();
     let shown = Memo::new(move |_| board.and_then(|b| b.shown(&key)));
     let recorded = StoredValue::new(state);
@@ -543,7 +543,7 @@ pub fn open_prs(task: &Task) -> Vec<PrKey> {
             ExternalRef::GithubPr { number, repo, state, .. }
                 if !state.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MERGED") || s.eq_ignore_ascii_case("CLOSED")) =>
             {
-                Some(PrKey { repo: repo.clone(), number: *number })
+                Some(PrKey::new(repo.clone(), *number))
             }
             _ => None,
         })
@@ -554,7 +554,7 @@ pub fn open_prs(task: &Task) -> Vec<PrKey> {
 fn linked_pr(task: &Task) -> Option<(String, PrKey, Option<String>)> {
     task.external_refs.iter().find_map(|r| match r {
         ExternalRef::GithubPr { url, number, repo, state } => {
-            Some((url.clone(), PrKey { repo: repo.clone(), number: *number }, state.clone()))
+            Some((url.clone(), PrKey::new(repo.clone(), *number), state.clone()))
         }
         _ => None,
     })

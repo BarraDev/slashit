@@ -285,6 +285,8 @@ pub enum TerminalizeRefusal {
     /// the agent is working in, so it is refused; ending the run is what
     /// `stop_task` is for.
     ExecutionActive,
+    /// A process owner or durable recovery hold protects this Checkout.
+    ResourceProtected,
     /// A previous process was interrupted mid-removal and the checkout is
     /// still there. Only an explicit request may act on it.
     Quarantined(String),
@@ -331,6 +333,10 @@ impl std::fmt::Display for TerminalizeRefusal {
             Self::ExecutionActive => write!(
                 f,
                 "an agent is still running for this task; stop it before finishing the task"
+            ),
+            Self::ResourceProtected => write!(
+                f,
+                "an unresolved process or recovery hold protects this task's Checkout; resolve it before cleanup"
             ),
             Self::Quarantined(path) => write!(
                 f,
@@ -1737,6 +1743,16 @@ pub async fn terminalize_leased(
     let repo_path = resolve_repo_path(ctx.projects, ctx.repositories, project_id)
         .await
         .map_err(TerminalizeRefusal::RepositoryUnresolved)?;
+
+    // Hold exclusive resource admission across the durable marker, removal,
+    // and Task commit. This also checks restart-persistent recovery records.
+    let _resource_admission = crate::acp::v1::process::reserve_task_resource(
+        task_id,
+        &worktree_path,
+        crate::acp::v1::process::ResourceAccess::Exclusive,
+    )
+    .await
+    .map_err(|_| TerminalizeRefusal::ResourceProtected)?;
 
     // Durable before destructive. Ordering, not defence in depth: once the
     // subprocess exists, a crash is indistinguishable from a healthy task

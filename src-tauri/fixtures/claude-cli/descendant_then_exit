@@ -1,0 +1,11 @@
+#!/bin/sh
+# Reads its prompt to EOF first, as `claude -p` does.
+cat > /dev/null
+printf '{"type":"system","subtype":"init","session_id":"s-descendant","model":"fixture-model"}\n'
+# Keep the descendant in the owned process group, with stdio detached from the leader.
+sh -c 'printf "%s\n" "$$" > descendant.pid; exec sleep 300' </dev/null >/dev/null 2>&1 &
+# Let the test observe the child before the leader reports success.
+i=0
+while [ ! -s descendant.pid ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+printf '{"type":"result","subtype":"success","is_error":false,"session_id":"s-descendant","result":"done"}\n'
+exit 0

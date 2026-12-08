@@ -64,6 +64,7 @@ pub mod project_conversation;
 pub mod quit_dialog;
 pub mod diff_viewer;
 pub mod update_banner;
+pub mod resource_recovery;
 
 pub use app_layout::*;
 pub use sidebar::*;

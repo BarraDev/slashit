@@ -213,6 +213,8 @@ pub fn Settings(
 
                                         <crate::components::conversation_settings::ConversationSendSettings />
 
+                                        <crate::components::resource_recovery::ResourceRecovery />
+
                                         <div class="flex items-center justify-between p-4 rounded-xl bg-white/5 border border-white/10">
                                             <div>
                                                 <p class="font-medium text-white/90">"About SlashIt"</p>

@@ -38,6 +38,7 @@ pub mod daemon;
 pub mod events;
 /// What kind of process this is, and the few operations that differ.
 pub mod instance;
+pub mod resource_recovery;
 // The control channel. No longer Unix-gated: the transport layer now provides
 // a Windows named pipe alongside the Unix socket, so the module compiles and
 // works on every supported platform.
@@ -74,6 +75,8 @@ pub struct AppState {
     pub updater: commands::updater::UpdaterState,
     pub pty: PtyState,
     pub storage: Storage,
+    /// Durable holds for managed executions whose resource protection survives restart.
+    pub resource_recovery: Arc<crate::resource_recovery::ResourceRecovery>,
     /// Where backend events go.
     ///
     /// A `OnceLock` because the sink is not knowable when the state is built:
@@ -170,6 +173,10 @@ pub fn run() {
     // that signal only after its drain completes.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_attempt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let teardown_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_recheck = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_exit_code = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // The exclusive endpoint claim, parked here after the drain and dropped
     // only at `RunEvent::Exit`, so no in-flight command can still be writing
@@ -251,6 +258,8 @@ pub fn run() {
         .setup({
             let shutdown_rx = shutdown_rx.clone();
             let shutdown_complete = shutdown_complete.clone();
+            let teardown_started = teardown_started.clone();
+            let shutdown_exit_code = shutdown_exit_code.clone();
             let restart_requested = restart_requested.clone();
             let ownership_slot = ownership_slot.clone();
             move |app| {
@@ -359,14 +368,27 @@ pub fn run() {
                         }
                     };
                     if let Err(error) = &result {
-                        eprintln!("SlashIt: the instance failed closed and is exiting: {error}");
+                        eprintln!("SlashIt: the instance failed closed during shutdown: {error}");
                     }
                     // Terminals end with the application, and the shutdown waits
                     // for their process groups to be gone: the process exits
                     // right after this, before a detached SIGKILL could run.
                     let terminals: Vec<_> = app_handle.state::<AppState>().pty.sessions.lock().await.drain().map(|(_, session)| session).collect();
                     pty::manager::end_sessions(terminals).await;
+                    let exit_code = if result.is_ok() { 0 } else { 1 };
+                    shutdown_exit_code.store(exit_code, std::sync::atomic::Ordering::SeqCst);
                     *ownership_slot.lock().unwrap() = Some(ownership);
+                    let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
+                    if unended != 0 {
+                        teardown_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                        eprintln!(
+                            "SlashIt: {unended} auxiliary process tree(s) remain unconfirmed; this instance keeps its ownership and stays open. Quit again to check once more."
+                        );
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.show();
+                        }
+                        return;
+                    }
                     shutdown_complete.store(true, std::sync::atomic::Ordering::Release);
                     // An update restart waits for the same drain as a quit.
                     if result.is_ok()
@@ -381,7 +403,7 @@ pub fn run() {
                         }
                         app_handle.restart();
                     }
-                    app_handle.exit(if result.is_ok() { 0 } else { 1 });
+                    app_handle.exit(exit_code as i32);
                 });
                 println!("SlashIt: IPC server starting");
             }
@@ -544,6 +566,8 @@ pub fn run() {
             get_approval_status,
             get_worker_recovery_evidence,
             accept_worker_result,
+            list_resource_recovery_holds,
+            accept_resource_recovery_risk,
             get_new_attempt_evidence,
             authorize_new_attempt,
             start_new_attempt,
@@ -660,7 +684,39 @@ pub fn run() {
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
                 if !shutdown_complete.load(std::sync::atomic::Ordering::Acquire) {
                     api.prevent_exit();
-                    let _ = shutdown_tx.send(true);
+                    if teardown_started.load(std::sync::atomic::Ordering::SeqCst) {
+                        if !shutdown_recheck.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            let shutdown_complete = shutdown_complete.clone();
+                            let shutdown_recheck = shutdown_recheck.clone();
+                            let shutdown_exit_code = shutdown_exit_code.clone();
+                            let restart_requested = restart_requested.clone();
+                            let app = app_handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let unended = acp::v1::process::recover_retained(crate::process_tree::CONFIRM_WAIT).await;
+                                if unended == 0 {
+                                    shutdown_complete.store(true, std::sync::atomic::Ordering::Release);
+                                    let exit_code = shutdown_exit_code.load(std::sync::atomic::Ordering::SeqCst) as i32;
+                                    if exit_code == 0
+                                        && restart_requested.load(std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        if let Err(error) = commands::updater::install_staged_after_drain(&app).await {
+                                            eprintln!("SlashIt: the staged update could not be installed: {error}");
+                                        }
+                                        app.restart();
+                                    }
+                                    app.exit(exit_code);
+                                } else {
+                                    eprintln!("SlashIt: {unended} auxiliary process tree(s) are still unconfirmed; the instance stays open");
+                                    if let Some(window) = app.get_webview_window("main") {
+                                        let _ = window.show();
+                                    }
+                                    shutdown_recheck.store(false, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            });
+                        }
+                    } else if !shutdown_attempt.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = shutdown_tx.send(true);
+                    }
                 }
             }
             if let tauri::RunEvent::WindowEvent {

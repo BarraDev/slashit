@@ -321,6 +321,17 @@ impl RemoteBranch {
         Self { dir, tip, absent }
     }
 
+    /// Hold a branch head already read from a specific remote, such as the
+    /// push URL when it differs from `origin`'s fetch URL.
+    pub(crate) fn from_observed_tip(working_dir: &str, tip: Option<String>) -> Self {
+        let absent = tip.is_none();
+        Self {
+            dir: std::path::PathBuf::from(working_dir),
+            tip: tip.ok_or_else(|| "the observed remote branch is absent".to_string()),
+            absent,
+        }
+    }
+
     /// The commit the branch was at when refreshed, if it could be.
     pub fn tip(&self) -> Option<&str> {
         self.tip.as_deref().ok()

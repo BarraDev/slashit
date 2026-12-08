@@ -11,14 +11,12 @@
 //!
 //! Written against CodeRabbit CLI 0.9.7.
 
-use super::retained_trees::{self, Attempt, RetainedTrees};
-use crate::process_tree::{StopOutcome, TreeOwner, UnconfirmedTree};
+use super::retained_trees::{self, RetainedTrees};
+use crate::acp::v1::process::{self, RunRegistry, RETAINED};
 use serde::Deserialize;
 use std::future::Future;
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 /// The CLI documents reviews of up to 15 minutes; past this it is stopped.
@@ -151,31 +149,13 @@ enum Stop {
     TimedOut,
 }
 
-/// The reads of a run's stdout and stderr, each as its own result.
-type OutputReads = (std::io::Result<usize>, std::io::Result<usize>);
-
-/// How a run ended before its output was read: `Ok` with the reads when the
-/// leader exited (`None` when a pipe stayed open past the bound), or `Err`
-/// with why it was stopped and whether its tree was confirmed ended.
-type StopEnd = Result<Option<OutputReads>, (Stop, StopOutcome)>;
-
-/// How long output is still read once the leader has exited or been stopped.
-/// Ending the tree closes its pipes, so this only bounds a descendant that
-/// escaped the tree and still holds one open.
-const OUTPUT_AFTER_STOP: Duration = Duration::from_secs(5);
+const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Run the CodeRabbit CLI found on `PATH` and read its result.
 ///
-/// The run's process tree is owned by a [`TreeOwner`] (a process group on
-/// Unix, a Job Object on Windows), and every process in it is ended when the
-/// run completes (so a descendant cannot outlive the review), times out, is
-/// cancelled, or the future is dropped. A run whose tree cannot be owned is not
-/// started. A cancelled run returns an empty result, which the caller discards.
-///
-/// The tree is registered in `trees` for `task_id` before any wait that could be
-/// cancelled, so dropping this future leaves it registered: see
-/// [`retained_trees`]. A tree whose termination is not confirmed stays
-/// registered, and a confirmed one is removed.
+/// One shared ProcessAuthority owns the tree from creation until confirmed
+/// termination. The resource registry and the Task registry retain that same
+/// authority, so an unconfirmed run blocks replacement and can be rechecked.
 pub(crate) async fn run_review(
     working_dir: &str,
     base_commit: &str,
@@ -183,6 +163,18 @@ pub(crate) async fn run_review(
     timeout: Duration,
     trees: &RetainedTrees,
     task_id: Uuid,
+) -> CodeRabbitReview {
+    run_review_with_registry(working_dir, base_commit, cancelled, timeout, trees, task_id, &RETAINED).await
+}
+
+async fn run_review_with_registry(
+    working_dir: &str,
+    base_commit: &str,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    timeout: Duration,
+    trees: &RetainedTrees,
+    task_id: Uuid,
+    registry: &RunRegistry,
 ) -> CodeRabbitReview {
     if *cancelled.borrow() {
         return CodeRabbitReview::default();
@@ -208,30 +200,7 @@ pub(crate) async fn run_review(
             _ = tokio::time::sleep(timeout) => Stop::TimedOut,
         }
     };
-    supervise(review_command(working_dir, base_commit), stop, timeout, trees, task_id).await
-}
-
-/// Test seam: working directories whose run has its first termination
-/// reported as unconfirmed. Keyed by directory so parallel tests cannot
-/// affect each other.
-#[cfg(test)]
-pub(crate) static FORCED_UNCONFIRMED_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// Applies a requested forced unconfirmed outcome to a run's tree. Consumed
-/// once, so the first stop reports it and later checks are real.
-#[cfg(test)]
-fn force_unconfirmed_if_requested(command: &tokio::process::Command, group: &TreeOwner) {
-    let Some(dir) = command.as_std().get_current_dir() else {
-        return;
-    };
-    let mut forced = FORCED_UNCONFIRMED_DIRS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(index) = forced.iter().position(|d| d == dir) {
-        forced.swap_remove(index);
-        group.force_uncertain_outcomes(1);
-    }
+    supervise(review_command(working_dir, base_commit), stop, timeout, working_dir, trees, task_id, registry).await
 }
 
 fn review_command(working_dir: &str, base_commit: &str) -> tokio::process::Command {
@@ -249,22 +218,6 @@ fn review_command(working_dir: &str, base_commit: &str) -> tokio::process::Comma
     command
 }
 
-/// Records what a stop left in the registry: an unconfirmed tree stays
-/// registered and stops being live, and a confirmed one leaves it.
-fn settle_attempt(
-    trees: &RetainedTrees,
-    task_id: Uuid,
-    attempt: &Arc<Attempt>,
-    outcome: StopOutcome,
-) {
-    match outcome {
-        StopOutcome::Uncertain => attempt.settle(),
-        StopOutcome::Confirmed => {
-            retained_trees::remove(trees, task_id, attempt);
-        }
-    }
-}
-
 /// Spawns `command` with its tree owned and reads its result. `stop` ends the
 /// run early; `timeout` is only named in the failure it reports.
 ///
@@ -276,200 +229,117 @@ async fn supervise(
     mut command: tokio::process::Command,
     stop: impl Future<Output = Stop>,
     timeout: Duration,
+    resource: &str,
     trees: &RetainedTrees,
     task_id: Uuid,
+    registry: &RunRegistry,
 ) -> CodeRabbitReview {
-    // Spawned with its tree owned (see `TreeOwner::spawn`). The owner and the
-    // child are registered together, so the leader stays unreaped while the
-    // owner is ended.
-    let (mut child, owner) = match TreeOwner::spawn(&mut command) {
-        Ok(spawned) => spawned,
-        Err(e) => {
-            return CodeRabbitReview::failed(format!(
-                "the CodeRabbit CLI could not be started with its processes owned: {e}"
-            ))
+    let registration = Arc::new(std::sync::Mutex::new(None));
+    let register_slot = registration.clone();
+    let trees = trees.clone();
+    let stop = async move {
+        match stop.await {
+            Stop::Cancelled => crate::acp::v1::process::BoundedStop::Cancelled,
+            Stop::TimedOut => crate::acp::v1::process::BoundedStop::TimedOut,
         }
     };
-    #[cfg(test)]
-    force_unconfirmed_if_requested(&command, &owner);
-
-    // The pipes belong to this run's reads, not to the registry, so they are
-    // taken out before the tree is registered.
-    let pipes = (child.stdout.take(), child.stderr.take());
-    let (attempt, mut tree) =
-        retained_trees::register_live(trees, task_id, UnconfirmedTree { owner, child });
-    let UnconfirmedTree {
-        owner: group,
-        child,
-    } = &mut *tree;
-
-    let (Some(mut out), Some(mut err)) = pipes else {
-        let outcome = group.stop(child).await;
-        settle_attempt(trees, task_id, &attempt, outcome);
-        return CodeRabbitReview::failed("the CodeRabbit CLI's output could not be captured");
-    };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-
-    // The pipes are drained while waiting: a CLI that fills one would
-    // otherwise never exit. Output written before a stop stays readable: the
-    // run is only ended, not dropped, so the pipes are read to their end.
-    // Each future is polled only until it completes, because a finished async
-    // block panics when it is polled again.
-    let ended: StopEnd = {
-        let mut drain = pin!(async {
-            tokio::join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))
-        });
-        // Once the leader has exited, whatever it left running is ended too.
-        // That also closes the pipes a descendant would otherwise hold open.
-        // The exit is awaited without reaping, so the tree is still owned.
-        let mut exit = pin!(group.wait_for_leader_exit());
-        let mut stop = pin!(stop);
-        let mut read = None;
-        let mut exited = false;
-        let stopped = loop {
-            if exited {
-                break None;
-            }
-            tokio::select! {
-                biased;
-                result = &mut drain, if read.is_none() => read = Some(result),
-                () = &mut exit => {
-                    exited = true;
-                    group.signal();
-                }
-                reason = &mut stop => break Some(reason),
-            }
-        };
-        match stopped {
-            None => Ok(match read {
-                Some(result) => Some(result),
-                // A pipe still open after the leader exited is held by a
-                // descendant that escaped the tree. Waiting for it would last
-                // until the run's timeout, so the output is cut after a bound.
-                None => tokio::time::timeout(OUTPUT_AFTER_STOP, &mut drain)
-                    .await
-                    .ok(),
-            }),
-            Some(reason) => {
-                // The tree is registered and locked by this run, so it is
-                // owned here whatever happens to this future from now on.
-                #[cfg(test)]
-                pause_before_termination(&command).await;
-                // The tree is ended while the leader is still unreaped, and its
-                // exit is awaited before the reap. A wait on a reaped pid could
-                // name a later child that reuses the number.
-                group.signal();
-                let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut exit).await;
-                if read.is_none() {
-                    let _ = tokio::time::timeout(OUTPUT_AFTER_STOP, &mut drain).await;
-                }
-                let outcome = group.stop(child).await;
-                Err((reason, outcome))
-            }
+    let result = process::run_bounded_on_registered_stoppable_shared_for_task_with_registry(
+        registry,
+        &mut command,
+        resource,
+        task_id,
+        timeout,
+        MAX_OUTPUT_BYTES,
+        stop,
+        move |authority| {
+            let live = retained_trees::register_live(&trees, task_id, authority);
+            *register_slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(live);
+        },
+    )
+    .await;
+    // Dropping the registration settles the Task owner. A confirmed authority
+    // leaves the map; an unconfirmed one remains for Stop and poll rechecks.
+    drop(registration);
+    use crate::acp::v1::process::BoundedError;
+    match result {
+        Ok(run) => parse_output(
+            &String::from_utf8_lossy(&run.stdout),
+            &String::from_utf8_lossy(&run.stderr),
+            run.status.success(),
+            run.status.code(),
+        ),
+        Err(BoundedError::NotStarted(error)) => CodeRabbitReview::failed(format!(
+            "the CodeRabbit CLI could not be started with its processes owned: {error}"
+        )),
+        Err(BoundedError::Ended(reason)) => CodeRabbitReview::failed(format!(
+            "the CodeRabbit CLI started but could not complete setup: {reason}"
+        )),
+        Err(BoundedError::OutputTooLarge(limit)) => CodeRabbitReview::failed(format!(
+            "the CodeRabbit CLI output exceeded the {limit}-byte limit"
+        )),
+        Err(BoundedError::Read(reason)) => CodeRabbitReview::failed(format!(
+            "the CodeRabbit CLI output could not be read: {reason}"
+        )),
+        Err(BoundedError::ExitStatusUnavailable { reason, stdout, stderr }) => {
+            let mut partial = parse_output(
+                &String::from_utf8_lossy(&stdout),
+                &String::from_utf8_lossy(&stderr),
+                false,
+                None,
+            );
+            partial.failure = Some(format!(
+                "the CodeRabbit CLI process tree ended, but its exit status is unavailable: {reason}"
+            ));
+            partial
         }
-    };
-
-    match ended {
-        Ok(read) => {
-            let status = child.wait().await;
-            group.reaped();
-            // The group was signalled before the reap, but a member can survive
-            // it. A normal exit is confirmed only when the group is observed
-            // empty; otherwise the tree stays registered, as an unconfirmed stop
-            // does.
-            let outcome = group.confirm_after_reap().await;
-            settle_attempt(trees, task_id, &attempt, outcome);
-            if outcome == StopOutcome::Uncertain {
-                return CodeRabbitReview::failed(
-                    "the CodeRabbit CLI's processes could not be confirmed stopped, so the review \
-                     is not complete",
-                );
-            }
-            let stdout = String::from_utf8_lossy(&stdout);
-            let stderr = String::from_utf8_lossy(&stderr);
-            let mut review = match status {
-                Ok(status) => parse_output(&stdout, &stderr, status.success(), status.code()),
-                Err(e) => CodeRabbitReview::failed(format!(
-                    "the CodeRabbit CLI's exit status could not be read: {e}"
-                )),
-            };
-            match read {
-                Some((out_read, err_read)) => {
-                    if let Err(e) = out_read.and(err_read) {
-                        review.failure.get_or_insert_with(|| {
-                            format!("the CodeRabbit CLI's output could not be read: {e}")
-                        });
-                    }
-                }
-                None => {
-                    review.failure.get_or_insert_with(|| {
-                        format!(
-                            "the CodeRabbit CLI exited, but a process it started kept its \
-                             output open for {} seconds, so its output was not read to the end",
-                            OUTPUT_AFTER_STOP.as_secs()
-                        )
-                    });
-                }
-            }
-            review
+        Err(BoundedError::TimedOutWithOutput { stdout, stderr }) => {
+            let reason = format!("the CodeRabbit CLI did not finish within {} seconds", timeout.as_secs());
+            let mut partial = parse_output(
+                &String::from_utf8_lossy(&stdout),
+                &String::from_utf8_lossy(&stderr),
+                false,
+                None,
+            );
+            partial.failure = Some(match partial.failure {
+                Some(previous) => format!("{reason}; {previous}"),
+                None => reason,
+            });
+            partial
         }
-        Err((reason, outcome)) => {
-            settle_attempt(trees, task_id, &attempt, outcome);
-            match (reason, outcome) {
-                // An unconfirmed stop is never a completed stop: the tree may
-                // still run, so the run reports a failure whatever ended it.
-                // Nothing starts a replacement for it here.
-                (_, StopOutcome::Uncertain) => CodeRabbitReview::failed(
-                    "the CodeRabbit CLI's processes could not be confirmed stopped, so the review \
-                     is not complete",
+        Err(BoundedError::OutputDrainTimedOut { stdout, stderr }) => {
+            let mut partial = parse_output(
+                &String::from_utf8_lossy(&stdout),
+                &String::from_utf8_lossy(&stderr),
+                false,
+                None,
+            );
+            partial.failure = Some(match partial.failure {
+                Some(previous) => format!(
+                    "the CodeRabbit CLI kept its output open after its process tree ended; {previous}"
                 ),
-                (Stop::Cancelled, _) => CodeRabbitReview::default(),
-                (Stop::TimedOut, _) => {
-                    // Whatever it reported before stalling is still worth keeping.
-                    let stdout = String::from_utf8_lossy(&stdout);
-                    let stderr = String::from_utf8_lossy(&stderr);
-                    let mut review = parse_output(&stdout, &stderr, false, None);
-                    review.failure = Some(format!(
-                        "the CodeRabbit CLI did not finish within {} seconds and was stopped",
-                        timeout.as_secs()
-                    ));
-                    review
-                }
-            }
+                None => "the CodeRabbit CLI kept its output open after its process tree ended".into(),
+            });
+            partial
         }
-    }
-}
-
-/// Test seam: a run whose directory is registered here pauses at the start of its
-/// termination, after its tree is registered and locked. It reports that it has
-/// paused, then waits for the test to release it, or to drop the run.
-#[cfg(test)]
-pub(crate) static PAUSED_BEFORE_TERMINATION: std::sync::Mutex<
-    Vec<(
-        std::path::PathBuf,
-        tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
-> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-async fn pause_before_termination(command: &tokio::process::Command) {
-    let Some(dir) = command.as_std().get_current_dir() else {
-        return;
-    };
-    let paused = {
-        let mut registered = PAUSED_BEFORE_TERMINATION
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        registered
-            .iter()
-            .position(|(d, _, _)| d == dir)
-            .map(|index| registered.swap_remove(index))
-    };
-    if let Some((_, entered, release)) = paused {
-        let _ = entered.send(());
-        let _ = release.await;
+        Err(BoundedError::Cancelled) => CodeRabbitReview::default(),
+        Err(BoundedError::Unconfirmed(reason)) => CodeRabbitReview::failed(format!(
+            "the CodeRabbit CLI's processes could not be confirmed stopped, so the review is not complete: {reason}"
+        )),
+        Err(BoundedError::UnconfirmedWithOutput { reason, stdout, stderr }) => {
+            let mut partial = parse_output(
+                &String::from_utf8_lossy(&stdout),
+                &String::from_utf8_lossy(&stderr),
+                false,
+                None,
+            );
+            partial.failure = Some(format!(
+                "the CodeRabbit CLI's processes could not be confirmed stopped, so the review is not complete: {reason}"
+            ));
+            partial
+        }
+        Err(BoundedError::RecoveryRequired { hold_id, reason }) => {
+            CodeRabbitReview::failed(format!("the CodeRabbit CLI left resource recovery hold {hold_id}: {reason}"))
+        }
     }
 }
 
@@ -636,6 +506,8 @@ mod tests {
     struct Fixture {
         dir: tempfile::TempDir,
         _program: FakeProgram,
+        registry: RunRegistry,
+        recovery: Arc<crate::resource_recovery::ResourceRecovery>,
     }
 
     impl Fixture {
@@ -644,6 +516,15 @@ mod tests {
         async fn install(body: &str) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let here = dir.path();
+            for name in ["config", "data", "cache", "runtime"] {
+                std::fs::create_dir_all(here.join(name)).unwrap();
+            }
+            let storage = crate::config::Storage::with_paths(crate::config::paths::AppPaths::with_roots(
+                here.join("config"), here.join("data"), here.join("cache"), here.join("runtime"),
+            ));
+            let recovery = Arc::new(crate::resource_recovery::ResourceRecovery::open(storage).unwrap());
+            let registry = RunRegistry::new();
+            registry.configure_recovery(recovery.clone()).unwrap();
             let program = FakeProgram::install(
                 "coderabbit",
                 &format!(
@@ -658,6 +539,8 @@ mod tests {
             Fixture {
                 dir,
                 _program: program,
+                registry,
+                recovery,
             }
         }
 
@@ -693,13 +576,14 @@ mod tests {
             timeout: Duration,
         ) -> (CodeRabbitReview, RetainedTrees) {
             let trees = RetainedTrees::default();
-            let review = run_review(
+            let review = run_review_with_registry(
                 self.dir.path().to_str().unwrap(),
                 "abc123",
                 cancelled,
                 timeout,
                 &trees,
                 Uuid::nil(),
+                &self.registry,
             )
             .await;
             (review, trees)
@@ -972,8 +856,10 @@ mod tests {
             review_command(fixture.dir.path().to_str().unwrap(), "abc123"),
             stop,
             Duration::from_secs(2),
+            fixture.dir.path().to_str().unwrap(),
             &RetainedTrees::default(),
             Uuid::nil(),
+            &fixture.registry,
         )
         .await
     }
@@ -993,72 +879,16 @@ mod tests {
         assert!(!is_running(fixture.pid().await));
     }
 
-    /// An unconfirmed stop fails the review and hands back its tree, still
-    /// owned. The fault is injected at the first stop only; the processes are
-    /// really ended, and a later check is real except where it is injected too.
-    #[tokio::test]
-    async fn an_unconfirmed_stop_retains_its_tree_until_a_later_check_confirms_it() {
-        let fixture = Fixture::install("exec sleep 300").await;
-        FORCED_UNCONFIRMED_DIRS
-            .lock()
-            .unwrap()
-            .push(fixture.dir.path().to_path_buf());
-        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
-        let (review, trees) = fixture
-            .run_retaining(&mut cancelled, Duration::from_secs(2))
-            .await;
-
-        assert!(failure(&review).contains("could not be confirmed stopped"));
-        assert!(!is_running(fixture.pid().await));
-        let attempt = only_attempt(&trees);
-        assert!(!attempt.is_live(), "a review that ended keeps no live attempt");
-
-        attempt.tree.lock().await.owner.force_uncertain_outcomes(1);
-        assert_eq!(attempt.tree.lock().await.recheck().await, StopOutcome::Uncertain);
-        assert_eq!(attempt.tree.lock().await.recheck().await, StopOutcome::Confirmed);
-    }
-
-    /// A normal exit whose group is not observed empty after the reap is not a
-    /// completed review: it fails, and its tree is retained until a check
-    /// confirms the group empty. The unconfirmed outcome is injected at the
-    /// post-reap check, the only check this path makes.
-    #[tokio::test]
-    async fn a_normal_exit_whose_group_is_not_confirmed_empty_retains_its_tree() {
-        let fixture = Fixture::printing(&[DONE_NONE], "", 0).await;
-        FORCED_UNCONFIRMED_DIRS
-            .lock()
-            .unwrap()
-            .push(fixture.dir.path().to_path_buf());
-        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
-        let (review, trees) = fixture
-            .run_retaining(&mut cancelled, Duration::from_secs(60))
-            .await;
-
-        assert!(failure(&review).contains("could not be confirmed stopped"));
-        let attempt = only_attempt(&trees);
-        assert_eq!(attempt.tree.lock().await.recheck().await, StopOutcome::Confirmed);
-    }
-
-    /// A review whose future is dropped while its termination is in progress
-    /// leaves its tree registered, live and running: dropping the future does
-    /// not end the tree or discard its ownership. The registry's own check then
-    /// ends the tree and confirms it, and only then is the attempt removed.
-    /// The pause is injected at the start of the termination, after the tree is
-    /// registered and locked by the run.
+    /// Dropping a review leaves the shared authority registered. Recovery ends
+    /// the same process tree and removes the Task registration only after the
+    /// supervisor confirms it.
     #[tokio::test]
     async fn a_dropped_review_leaves_its_tree_registered_until_a_check_ends_it() {
-        let fixture = Fixture::install("exec sleep 300").await;
-        let dir = fixture.dir.path().to_path_buf();
-        let (entered, entered_rx) = tokio::sync::oneshot::channel();
-        let (_release, release) = tokio::sync::oneshot::channel::<()>();
-        PAUSED_BEFORE_TERMINATION
-            .lock()
-            .unwrap()
-            .push((dir.clone(), entered, release));
+        let fixture = Fixture::install("echo ready > \"$here/emitted\"\nexec sleep 300").await;
 
         let trees = RetainedTrees::default();
-        let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let working_dir = dir.to_str().unwrap().to_string();
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let working_dir = fixture.dir.path().to_str().unwrap().to_string();
         let run = tokio::spawn({
             let trees = trees.clone();
             async move {
@@ -1075,8 +905,7 @@ mod tests {
             }
         });
         let pid = fixture.pid().await;
-        cancel.send(true).expect("the run is still listening");
-        entered_rx.await.expect("the run paused in its termination");
+        fixture.wait_for_marker("emitted").await;
 
         run.abort();
         assert!(run.await.is_err_and(|e| e.is_cancelled()));
@@ -1084,26 +913,20 @@ mod tests {
         let mut attempts = retained_trees::attempts(&trees, Uuid::nil());
         assert_eq!(attempts.len(), 1, "the dropped run's tree stays registered");
         let attempt = attempts.remove(0);
-        assert!(attempt.is_live(), "no check has settled the dropped attempt");
-        assert!(is_running(pid), "dropping the review must not end its tree");
+        assert!(!attempt.is_live(), "dropping settles the live registration");
 
-        let mut tree = attempt
+        let tree = attempt
             .tree
             .clone()
             .try_lock_owned()
             .expect("nothing holds the attempt once the run is dropped");
-        assert_eq!(tree.recheck().await, StopOutcome::Confirmed);
+        tree.end(crate::process_tree::CONFIRM_WAIT)
+            .await
+            .expect("the shared supervisor confirms termination");
         drop(tree);
-        assert!(!is_running(pid), "the registry's check ended the tree");
+        assert!(!is_running(pid), "the recovery check ended the tree");
         retained_trees::remove(&trees, Uuid::nil(), &attempt);
         assert!(retained_trees::attempts(&trees, Uuid::nil()).is_empty());
-    }
-
-    /// The one attempt a run registered, which the test must find exactly once.
-    fn only_attempt(trees: &RetainedTrees) -> Arc<Attempt> {
-        let mut all = retained_trees::attempts(trees, Uuid::nil());
-        assert_eq!(all.len(), 1, "exactly one tree must be registered");
-        all.remove(0)
     }
 
     /// A confirmed stop retains nothing.
@@ -1277,7 +1100,7 @@ mod tests {
     /// process group, so only the run's own cleanup can reach it. It keeps the
     /// output pipe open and is recorded as `descendant`.
     const WITH_ESCAPED_DESCENDANT: &str =
-        "setsid sleep 300 &\necho $! > \"$here/descendant\"\nexec sleep 300";
+        "setsid sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec sleep 300' _ \"$here/descendant\" &\nexec sleep 300";
 
     /// Ends a process a test left running, when the test ends.
     struct Kill(u32);
@@ -1313,7 +1136,7 @@ mod tests {
     #[tokio::test]
     async fn a_completed_review_whose_escaped_descendant_holds_the_output_fails_within_a_bound() {
         let fixture = Fixture::install(&format!(
-            "setsid sleep 300 &\necho $! > \"$here/descendant\"\n\
+            "setsid sh -c 'printf \"%s\\n\" \"$$\" > \"$1\"; exec sleep 300' _ \"$here/descendant\" &\n\
              cat <<'EVENT'\n{DONE_NONE}\nEVENT\nexit 0"
         ))
         .await;
@@ -1328,6 +1151,49 @@ mod tests {
         let review = review.expect("an escaped descendant held the run open past its bound");
         assert!(failure(&review).contains("kept its output open"));
         assert!(review.findings.is_empty());
+
+        let resource = fixture.dir.path().to_str().unwrap();
+        let mut refused_command = tokio::process::Command::new("sh");
+        refused_command.args(["-c", "exit 0"]);
+        let refused = crate::acp::v1::process::run_bounded_with(
+            &mut refused_command,
+            Duration::from_millis(100),
+            1024,
+            std::future::pending(),
+            Some(resource),
+            &fixture.registry,
+            crate::process_tree::start,
+        )
+        .await;
+        assert!(matches!(refused, Err(crate::acp::v1::process::BoundedError::NotStarted(error)) if error.kind() == std::io::ErrorKind::Other));
+
+        std::process::Command::new("kill")
+            .args(["-KILL", &_escaped.0.to_string()])
+            .status()
+            .expect("end the escaped fixture and close its pipe");
+        let hold = fixture.recovery.unresolved().pop().expect("the durable resource hold remains after the escaped process exits");
+        assert!(hold.termination_confirmed, "only the managed process group was confirmed");
+        fixture.recovery.accept_residual_risk(
+            hold.id,
+            &hold.resource_path,
+            Uuid::new_v4(),
+        ).expect("explicit exact-hold resolution");
+        let mut admitted_command = tokio::process::Command::new("sh");
+        admitted_command.args(["-c", "exit 0"]);
+        assert!(
+            crate::acp::v1::process::run_bounded_with(
+                &mut admitted_command,
+                Duration::from_secs(5),
+                1024,
+                std::future::pending(),
+                Some(resource),
+                &fixture.registry,
+                crate::process_tree::start,
+            )
+            .await
+            .is_ok(),
+            "EOF from the escaped writer releases this resource"
+        );
     }
 
     /// A stop that arrives once the leader has exited, while an escaped

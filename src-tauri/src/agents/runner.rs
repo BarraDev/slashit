@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::coding_run::CodingRunEvent;
 use super::provider_lease::ProviderLease;
+use crate::acp::v1::process::{launch_supervised, LaunchFailure, Launched};
+use crate::process_tree::{start as start_tree, Exit, ProcessAuthority, TreeEnd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{broadcast, Mutex, RwLock};
+use uuid::Uuid;
 
 /// `(exit_success, exit_code)`, as [`ClaudeRunner::exit_status`] exposes it.
 type ExitStatusInfo = Option<(bool, Option<i32>)>;
@@ -279,6 +282,11 @@ const RESULT_ERRORS_LIMIT: usize = 400;
 /// quotes. Shorter than the others on purpose: on an error result it is
 /// usually an API message, but it is model-written text in general.
 const RESULT_TEXT_LIMIT: usize = 300;
+
+/// Bytes of stderr kept from the start of a run, and again from its end. The
+/// middle of a longer stream is discarded: stderr is diagnostic text, and the
+/// head and tail are what the failure checks and the failure reason read.
+const STDERR_KEPT_BYTES: usize = 32 * 1024;
 
 /// The most characters of the last stderr line a failure reason quotes.
 const STDERR_LINE_LIMIT: usize = 400;
@@ -704,19 +712,20 @@ const SETTINGS_FILE_FAILURE: &str =
 ///
 /// The argument list carries only the path. Any local user can read another
 /// process's argv through `/proc/<pid>/cmdline`, so the settings must not be
-/// there. On Windows the file lives in the user's temporary directory, whose
-/// default access control belongs to that user; no explicit DACL is set.
+/// there. The file lives in the private run directory ([`private_run_dir`]),
+/// not in the temporary directory and never in a user checkout.
 struct IsolatedSettingsFile(tempfile::TempPath);
 
 impl IsolatedSettingsFile {
     /// Writes the settings of an isolated run for `child_env`, `working_dir`
-    /// and `instruction_env` into a new file in the system temporary directory.
+    /// and `instruction_env` into a new file in the private run directory.
     fn create(
         child_env: &[(std::ffi::OsString, std::ffi::OsString)],
         working_dir: &std::path::Path,
         instruction_env: Option<(&str, &str)>,
     ) -> Result<Self, String> {
-        Self::create_in(&std::env::temp_dir(), child_env, working_dir, instruction_env)
+        let dir = private_run_dir().ok_or_else(|| SETTINGS_FILE_FAILURE.to_string())?;
+        Self::create_in(&dir, child_env, working_dir, instruction_env)
     }
 
     /// [`Self::create`] in `dir`. Fails closed: if the file cannot be created
@@ -780,6 +789,22 @@ fn prompt_file_dir_from(
     data_local_dir.map(|dir| dir.join("slashit").join("run"))
 }
 
+/// The owner-only directory for per-run files that hold credentials or
+/// instructions: the directory chosen by [`prompt_file_dir_from`], created with
+/// mode `0700`. `None` when no directory can be chosen or created.
+fn private_run_dir() -> Option<std::path::PathBuf> {
+    let dir = prompt_file_dir_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), dirs::data_local_dir())?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).ok()?;
+    Some(dir)
+}
+
 #[cfg(test)]
 mod prompt_file_location_tests {
     use super::prompt_file_dir_from;
@@ -802,21 +827,7 @@ impl AppendPromptFile {
     /// Writes `text` to a new owner-only file in the directory chosen by
     /// [`prompt_file_dir_from`].
     fn create(text: &str) -> Result<Self, String> {
-        let dir = prompt_file_dir_from(
-            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
-            dirs::data_local_dir(),
-        )
-        .ok_or_else(|| PROMPT_FILE_FAILURE.to_string())?;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&dir)
-            .map_err(|_| PROMPT_FILE_FAILURE.to_string())?;
+        let dir = private_run_dir().ok_or_else(|| PROMPT_FILE_FAILURE.to_string())?;
         Self::create_in(&dir, text)
     }
 
@@ -1032,7 +1043,12 @@ pub fn claude_args(
 
 /// Runs Claude Code CLI and streams events.
 pub struct ClaudeRunner {
-    child: Arc<Mutex<Child>>,
+    /// The provider's process owner. Its supervisor owns the child and the
+    /// files the run holds; every end of the tree and the exit report go
+    /// through it.
+    authority: ProcessAuthority,
+    /// Keeps the checkout resource marked active until this runner is dropped.
+    _resource_registration: Option<crate::acp::v1::process::ResourceRegistration>,
     event_tx: broadcast::Sender<CodingRunEvent>,
     /// The receiver created with the channel, handed to the first
     /// [`subscribe`](Self::subscribe). The reader starts inside `start`, so a
@@ -1075,9 +1091,12 @@ pub struct ClaudeRunner {
     /// `wait()`'s return value.
     exit_status: Arc<RwLock<ExitStatusInfo>>,
     /// The task writing the prompt to the child's stdin. Started at spawn;
-    /// [`Self::wait`] joins it once the child has exited, and [`Self::kill`]
-    /// and `Drop` abort it.
+    /// [`Self::wait`] joins it once the child has exited. Cancellation stops
+    /// further writes; the ProcessAuthority retains stdin until termination is
+    /// confirmed.
     prompt_writer: Mutex<Option<tauri::async_runtime::JoinHandle<Result<(), String>>>>,
+    prompt_stdin: Arc<Mutex<Option<tokio::process::ChildStdin>>>,
+    prompt_cancel: tokio::sync::watch::Sender<bool>,
     /// Set by the writer once the whole prompt is in the pipe, before it
     /// closes its end. A child cannot see EOF before this is set, so a child
     /// that has exited while it is still unset left without the whole
@@ -1086,12 +1105,6 @@ pub struct ClaudeRunner {
     /// Why the prompt did not reach the child, once [`Self::wait`] has found
     /// out. `None` until then, and after a run that received it.
     prompt_failure: Arc<RwLock<Option<String>>>,
-    /// The group leader's pid, for as long as the leader is unreaped and so
-    /// still names the group this runner spawned. [`Self::wait`] clears it
-    /// before it reaps, and `Drop` clears it. The stdout reader signals the
-    /// group only through this, under the lock, so it never signals a pid that
-    /// has been reaped and may be reissued. See [`Self::stop_for_mode_mismatch`].
-    leader_pid: Arc<std::sync::Mutex<Option<u32>>>,
     /// Why the run was stopped at its start: the CLI reported a permission
     /// mode other than the one the run asked for. Set by the stdout reader and
     /// reported by [`Self::wait`] in place of the exit outcome.
@@ -1101,37 +1114,22 @@ pub struct ClaudeRunner {
     /// Set by the stdout reader when the `init` event reports Auto. An Auto
     /// run that exits cleanly without it has not shown that Auto was active.
     auto_confirmed: Arc<AtomicBool>,
-    /// The `--settings` file of an isolated run. Held until the provider has
-    /// exited (see [`Self::wait`]), and deleted when this runner is dropped
-    /// whatever happened before that.
-    settings_file: std::sync::Mutex<Option<IsolatedSettingsFile>>,
-    /// The `--append-system-prompt-file` of the run, held and deleted like
-    /// `settings_file`.
-    prompt_file: std::sync::Mutex<Option<AppendPromptFile>>,
 }
 
 impl Drop for ClaudeRunner {
-    /// The writer is a detached task holding the pipe's write end. It ends
-    /// by itself when the child's end closes, but a process outside the
-    /// child's group can hold that end open, so it is not left to chance.
+    /// The authority owns the pipe until managed termination is confirmed.
     ///
-    /// A live child is signalled first, in the same order as [`Self::kill`],
-    /// so it never sees the prompt cut short by an EOF. `kill_on_drop` would
-    /// only signal it after this returns, and only the leader.
+    /// The reader task holds a clone of `authority` for as long as stdout is
+    /// open, so dropping this runner does not close the control channel. The
+    /// kill request is therefore explicit. See [`Self::kill`].
     fn drop(&mut self) {
-        // Cleared first, so the reader can no longer signal the group.
-        if let Ok(mut pid) = self.leader_pid.lock() {
-            *pid = None;
+        if let Some(registration) = self._resource_registration.as_ref() {
+            registration.request_end_once();
+        } else {
+            self.authority.request_kill();
         }
-        // Still unreaped while `id()` answers, so the group id is still the
-        // one this runner spawned (see `wait`).
-        #[cfg(unix)]
-        if let Some(pid) = self.child.try_lock().ok().and_then(|child| child.id()) {
-            crate::process_tree::kill_process_group(pid);
-        }
-        if let Some(writer) = self.prompt_writer.get_mut().take() {
-            writer.abort();
-        }
+        let _ = self.prompt_cancel.send(true);
+        self.prompt_writer.get_mut().take();
     }
 }
 
@@ -1143,7 +1141,20 @@ impl Drop for ClaudeRunner {
 #[derive(Debug)]
 pub struct LaunchError {
     message: String,
-    spawned: bool,
+    termination: LaunchTermination,
+}
+
+/// What is known about a provider process after a failed launch. Only
+/// `NoProcess` and `Ended` release the Task's ownership; `Unresolved` keeps it
+/// held for recovery. A failed launch is never read as "no process" by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchTermination {
+    /// No provider process was created.
+    NoProcess,
+    /// A process was created and is confirmed reaped, with its group ended.
+    Ended,
+    /// A process was created, or may have been, and its end is not confirmed.
+    Unresolved,
 }
 
 impl LaunchError {
@@ -1151,21 +1162,59 @@ impl LaunchError {
     pub fn before_spawn(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            spawned: false,
+            termination: LaunchTermination::NoProcess,
         }
     }
 
-    /// A failure after a process was spawned.
+    /// A failure after a process was spawned, whose end is not confirmed.
     pub fn after_spawn(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            spawned: true,
+            termination: LaunchTermination::Unresolved,
+        }
+    }
+
+    /// A failure after a process was spawned and confirmed ended.
+    pub fn ended_after_spawn(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            termination: LaunchTermination::Ended,
         }
     }
 
     /// Whether a provider process existed when the start failed.
     pub fn spawned(&self) -> bool {
-        self.spawned
+        self.termination != LaunchTermination::NoProcess
+    }
+
+    /// The termination evidence this failure carries.
+    pub fn termination(&self) -> LaunchTermination {
+        self.termination
+    }
+
+    /// Whether the failed launch still owns a provider process whose end is
+    /// unconfirmed, so the Task's ownership must stay held.
+    pub fn owner_remains(&self) -> bool {
+        self.termination == LaunchTermination::Unresolved
+    }
+}
+
+#[cfg(test)]
+mod launch_termination_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unresolved_launch_keeps_its_owner() {
+        assert!(!LaunchError::before_spawn("refused").owner_remains());
+        assert!(!LaunchError::ended_after_spawn("exited").owner_remains());
+        assert!(LaunchError::after_spawn("unknown").owner_remains());
+    }
+
+    #[test]
+    fn spawned_tracks_whether_a_process_may_exist() {
+        assert!(!LaunchError::before_spawn("refused").spawned());
+        assert!(LaunchError::ended_after_spawn("exited").spawned());
+        assert!(LaunchError::after_spawn("unknown").spawned());
     }
 }
 
@@ -1181,22 +1230,118 @@ impl From<LaunchError> for String {
     }
 }
 
+/// How long a termination may wait for its process tree to be confirmed ended.
+const TERMINATION_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ClaudeRunner {
     /// Start a Claude Code CLI run with the given config. Every run that can
     /// edit a Task Checkout passes its provider lease, so a later launch can
     /// tell whether this provider is still running. `lease` is `None` for a
     /// read-only run, and on platforms without leases. See
-    /// [`super::provider_lease`].
+    /// [`super::provider_lease`]. The process owner is registered by checkout
+    /// resource before any step that can fail, so an uncertain start remains
+    /// available for recheck and blocks another launch on that checkout.
     pub async fn start_leased(
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
     ) -> Result<Self, LaunchError> {
-        if matches!(&config.tools, ToolAccess::Full { permission_mode: Some(mode), .. } if mode == "auto") {
-            ensure_auto_supported()
-                .await
-                .map_err(LaunchError::before_spawn)?;
+        Self::start_leased_registered(config, lease, |_| {}).await
+    }
+
+    /// [`Self::start_leased`] with a Task-level registration for the exact same
+    /// shared process authority. Every start is also registered by checkout
+    /// resource here, including callers outside `TaskExecutor`.
+    pub async fn start_leased_registered(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        Self::start_leased_registered_with_task(config, lease, None, register).await
+    }
+
+    pub async fn start_leased_registered_for_task(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Uuid,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        Self::start_leased_registered_with_task(config, lease, Some(task_id), register).await
+    }
+
+    async fn start_leased_registered_with_task(
+        config: ClaudeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: Option<Uuid>,
+        register: impl FnOnce(ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        let resource = config.working_dir.clone();
+        let access = if matches!(&config.tools, ToolAccess::ReadOnly) {
+            crate::acp::v1::process::ResourceAccess::Shared
+        } else {
+            crate::acp::v1::process::ResourceAccess::Exclusive
+        };
+        let admission = match task_id {
+            Some(task_id) => crate::acp::v1::process::reserve_task_resource(task_id, &resource, access).await,
+            None => match access {
+                crate::acp::v1::process::ResourceAccess::Shared => {
+                    crate::acp::v1::process::reserve_shared_resource(&resource).await
+                }
+                crate::acp::v1::process::ResourceAccess::Exclusive => {
+                    crate::acp::v1::process::reserve_resource(&resource).await
+                }
+            },
         }
-        Self::start_leased_program("claude", config, lease).await
+        .map_err(|()| {
+            LaunchError::before_spawn(
+                "an earlier process on this Task Checkout is not confirmed ended; the run was not started",
+            )
+        })?;
+        if matches!(&config.tools, ToolAccess::Full { permission_mode: Some(mode), .. } if mode == "auto") {
+            if let Err(error) = ensure_auto_supported().await {
+                drop(admission);
+                return Err(LaunchError::before_spawn(error));
+            }
+        }
+        let resource_slot = Arc::new(std::sync::Mutex::new(None));
+        let register_resource = resource_slot.clone();
+        let result = Self::start_leased_program("claude", config, lease, move |authority| {
+            let registration = if let Some(task_id) = task_id {
+                crate::acp::v1::process::register_retained_task_on(
+                    task_id,
+                    &resource,
+                    authority.clone(),
+                    access,
+                )
+            } else {
+                match access {
+                    crate::acp::v1::process::ResourceAccess::Shared => {
+                        crate::acp::v1::process::register_retained_shared_on(&resource, authority.clone())
+                    }
+                    crate::acp::v1::process::ResourceAccess::Exclusive => {
+                        crate::acp::v1::process::register_retained_on(&resource, authority.clone())
+                    }
+                }
+            };
+            *register_resource.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(registration);
+            register(authority);
+        })
+        .await;
+        let resource_registration = resource_slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        let result = match result {
+            Ok(mut runner) => {
+                runner._resource_registration = resource_registration;
+                Ok(runner)
+            }
+            Err(error) => {
+                drop(resource_registration);
+                Err(error)
+            }
+        };
+        drop(admission);
+        result
     }
 
     /// Start `program` with the Claude Code CLI argument set, with no lease.
@@ -1217,7 +1362,7 @@ impl ClaudeRunner {
         program: impl AsRef<std::ffi::OsStr>,
         config: ClaudeRunConfig,
     ) -> Result<Self, LaunchError> {
-        Self::start_leased_program(program, config, None).await
+        Self::start_leased_program(program, config, None, |_| {}).await
     }
 
     /// [`Self::start_program`] with the provider's lease, if it has one.
@@ -1225,6 +1370,7 @@ impl ClaudeRunner {
         program: impl AsRef<std::ffi::OsStr>,
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
+        register: impl FnOnce(ProcessAuthority),
     ) -> Result<Self, LaunchError> {
         let mut cmd = Command::new(program);
 
@@ -1265,106 +1411,54 @@ impl ClaudeRunner {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
-        // The agent leads its own process group, so ending a run can end the
-        // whole tree it built. The agent is spawned with `Bash` allowed and
-        // routinely starts children of its own -- a dev server, a watcher, a
-        // test runner -- and without this, killing only the direct pid
-        // reparents those to init with the task's checkout still as their
-        // working directory, invisible to everything that tracks this run.
-        //
-        // Unix only. Windows has no process groups in this sense; a Job
-        // Object is the equivalent and is a separate piece of work, so this
-        // is `cfg`'d rather than faked.
-        #[cfg(unix)]
-        {
-            // `tokio::process::Command` re-exports the unix extension trait's
-            // method directly.
-            cmd.process_group(0);
-        }
-
-        // A backstop, not the way runs are ended. Cancellation is cooperative
-        // and kills explicitly, because only the code that owns the run can
-        // also record what happened to it. But nothing here is dropped while
-        // its process is meant to carry on — every caller waits and then kills
-        // — so a `ClaudeRunner` that goes away with a live child means
-        // something skipped its own cleanup: a panic unwinding past it, a
-        // future dropped by a path added later, the runtime shutting down.
-        // Without this, the default is to leave that agent running with
-        // nothing pointing at it.
-        cmd.kill_on_drop(true);
-
-        if let Some(lease) = &lease {
-            lease.inherit_into(&mut cmd);
-            // Before the spawn: a crash between the spawn and the group record
-            // must leave evidence that a provider may be running. A mark that
-            // cannot be written means nothing is spawned.
-            lease.mark_spawning().map_err(|e| {
-                LaunchError::before_spawn(format!("The provider's lease could not be marked before launch, so the provider was not started: {e}"))
-            })?;
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                // No child exists, so the mark no longer describes a provider. If
-                // it cannot be cleared it stays, which blocks absence.
-                if let Some(lease) = &lease {
-                    let _ = lease.clear_spawn_mark();
-                }
+        // The shared launch creates the child in its own process group (see
+        // `process_tree::start`), so ending the run ends the tools it started.
+        // The held files are read by the child, so they are deleted only once
+        // its tree is confirmed ended.
+        let held: Box<dyn Send> = Box::new((settings_file, prompt_file));
+        let launched = match launch_supervised(&mut cmd, lease.as_ref(), held, start_tree, register) {
+            Ok(launched) => launched,
+            Err(LaunchFailure::LeaseNotMarked(error)) => {
                 return Err(LaunchError::before_spawn(format!(
-                    "Failed to spawn claude: {}. Is claude CLI installed?",
-                    e
+                    "The provider's lease could not be marked before launch, so the provider was not started: {error}"
                 )));
             }
+            Err(LaunchFailure::NotCreated(error)) => {
+                return Err(LaunchError::before_spawn(format!(
+                    "Failed to spawn claude: {error}. Is claude CLI installed?"
+                )));
+            }
+            // The supervisor is ending the tree. Its confirmation decides whether
+            // the start is `Ended` or `Unresolved`, and so whether the Task stays held.
+            Err(LaunchFailure::Created { message, authority }) => {
+                return Err(if authority.end(TERMINATION_BOUND).await.is_ok() {
+                    LaunchError::ended_after_spawn(message)
+                } else {
+                    LaunchError::after_spawn(message)
+                });
+            }
         };
-        eprintln!("[claude-runner] spawned pid={:?}", child.id());
+        let Launched {
+            stdin,
+            stdout,
+            stderr,
+            authority,
+            ..
+        } = launched;
 
-        // Recorded before anything else can run. A run whose group cannot be
-        // recorded is not kept: `record_group` ends the provider's whole group
-        // while the lock is still held, and the child is dropped with it, so no
-        // provider runs that a later attempt could not account for.
-        if let Some(lease) = lease {
-            let pid = child.id().ok_or_else(|| {
-                LaunchError::after_spawn(
-                    "The provider exited before its process could be recorded.",
-                )
-            })?;
-            lease.record_group(pid).map_err(|e| {
-                LaunchError::after_spawn(format!(
-                    "The provider's lease could not be recorded, so the provider was ended: {e}"
-                ))
-            })?;
-        }
-
-        // Take stdout here, while the child is still ours alone, and hand it
-        // straight to the reader. Draining stdout then depends on nothing but
-        // the pipe itself: not on the child mutex, and so not on whoever is
-        // currently waiting for the process to exit.
-        let stdout = child.stdout.take();
-
-        // Stderr for the same reason, and it matters as much: a child that
-        // fills its stderr pipe blocks in `write()` and never exits, and
-        // `wait()` blocks until the leader exits before it reaps (see there).
-        // A drain that only started inside `wait()` would start too late for
-        // a child that had already filled the pipe, and one that started after
-        // the exit wait would never start at all.
-        let stderr = child.stderr.take();
-
-        // Piped above, so always present. Returning here drops the child,
-        // and `kill_on_drop` ends it.
-        let stdin = child.stdin.take().ok_or_else(|| {
-            LaunchError::after_spawn("Failed to open claude's stdin for the prompt")
-        })?;
+        let prompt_stdin = Arc::new(Mutex::new(Some(stdin)));
+        let _ = authority.retain_until_confirmed(Box::new(prompt_stdin.clone()));
+        let (prompt_cancel, prompt_cancel_rx) = tokio::sync::watch::channel(false);
 
         let (event_tx, first_subscriber) = broadcast::channel(512);
         let prompt_written = Arc::new(AtomicBool::new(false));
-        let leader_pid = child.id();
         // An Auto run is held to the mode it asked for; see `auto_mode_mismatch`.
         let expect_auto =
             matches!(&config.tools, ToolAccess::Full { permission_mode: Some(mode), .. } if mode == "auto");
 
         let runner = Self {
-            child: Arc::new(Mutex::new(child)),
+            authority,
+            _resource_registration: None,
             event_tx,
             first_subscriber: std::sync::Mutex::new(Some(first_subscriber)),
             session_id: Arc::new(Mutex::new(config.session_id)),
@@ -1377,21 +1471,20 @@ impl ClaudeRunner {
             raw_stderr: Arc::new(RwLock::new(String::new())),
             exit_status: Arc::new(RwLock::new(None)),
             prompt_writer: Mutex::new(None),
+            prompt_stdin: prompt_stdin.clone(),
+            prompt_cancel,
             prompt_written: prompt_written.clone(),
             prompt_failure: Arc::new(RwLock::new(None)),
-            leader_pid: Arc::new(std::sync::Mutex::new(leader_pid)),
             mode_mismatch: Arc::new(RwLock::new(None)),
             expect_auto,
             auto_confirmed: Arc::new(AtomicBool::new(false)),
-            settings_file: std::sync::Mutex::new(settings_file),
-            prompt_file: std::sync::Mutex::new(prompt_file),
         };
 
-        let handle = runner.start_reader(stdout);
+        let handle = runner.start_reader(Some(stdout));
         *runner.reader_handle.lock().await = Some(handle);
-        *runner.stderr_handle.lock().await = stderr.map(Self::start_stderr_drain);
+        *runner.stderr_handle.lock().await = Some(Self::start_stderr_drain(stderr));
         *runner.prompt_writer.lock().await =
-            Some(Self::start_prompt_writer(stdin, config.prompt, prompt_written));
+            Some(Self::start_prompt_writer(prompt_stdin, config.prompt, prompt_written, prompt_cancel_rx));
 
         Ok(runner)
     }
@@ -1404,29 +1497,60 @@ impl ClaudeRunner {
     /// had read everything. Rust ignores `SIGPIPE`, so that arrives as an
     /// error here rather than as a signal that ends this process.
     fn start_prompt_writer(
-        mut stdin: tokio::process::ChildStdin,
+        stdin: Arc<Mutex<Option<tokio::process::ChildStdin>>>,
         prompt: String,
         written: Arc<AtomicBool>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
         tauri::async_runtime::spawn(async move {
-            stdin
-                .write_all(prompt.as_bytes())
-                .await
-                .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?;
-            // A no-op on Unix, where `write_all` returns only once the bytes
-            // are in the pipe. On Windows, tokio's `ChildStdin` hands each
-            // write to the blocking pool and reports it done at once, so a
-            // failed write only surfaces here.
-            stdin
-                .flush()
-                .await
-                .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?;
+            let bytes = prompt.as_bytes();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                if *cancel.borrow() {
+                    return Err("Prompt delivery was cancelled before it completed".into());
+                }
+                let mut guard = stdin.lock().await;
+                let Some(pipe) = guard.as_mut() else {
+                    return Err("claude's stdin closed before the prompt was delivered".into());
+                };
+                let count = tokio::select! {
+                    changed = cancel.changed() => {
+                        let _ = changed;
+                        return Err("Prompt delivery was cancelled before it completed".into());
+                    }
+                    result = pipe.write(&bytes[offset..]) => result
+                        .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?,
+                };
+                if count == 0 {
+                    return Err("claude's stdin closed before the prompt was delivered".into());
+                }
+                offset += count;
+            }
+            // On Windows, tokio's `ChildStdin` hands writes to the blocking
+            // pool, so a failed write may surface here during flush.
+            let mut guard = stdin.lock().await;
+            let Some(pipe) = guard.as_mut() else {
+                return Err("claude's stdin closed before the prompt was delivered".into());
+            };
+            tokio::select! {
+                changed = cancel.changed() => {
+                    let _ = changed;
+                    return Err("Prompt delivery was cancelled before it completed".into());
+                }
+                result = pipe.flush() => result
+                    .map_err(|e| format!("Failed to write the prompt to claude's stdin: {e}"))?,
+            }
             // Before the close, so it is set by the time the child can see
             // EOF. See `finish_prompt_writer`.
             written.store(true, Ordering::SeqCst);
-            drop(stdin);
+            drop(guard);
+            stdin.lock().await.take();
             Ok(())
         })
+    }
+
+    async fn close_prompt_stdin(&self) {
+        self.prompt_stdin.lock().await.take();
     }
 
     /// Why the prompt did not reach the child, if it did not. Only known once
@@ -1442,17 +1566,13 @@ impl ClaudeRunner {
     /// Join the prompt writer once the child has exited, and say why the
     /// prompt did not arrive if it did not.
     ///
-    /// With the child gone, a writer that has not yet written everything
-    /// never will: whatever is left had no reader. It usually fails with
-    /// `EPIPE` by itself, but a descendant outside the child's process group
-    /// could still hold the read end open without reading it, and joining a
-    /// writer blocked on that would never return. So an unfinished writer
-    /// is aborted rather than awaited. One that has written everything only
-    /// has its close left to do, and is simply joined.
+    /// Once termination is confirmed, cancel an unfinished writer before
+    /// joining it. The authority releases its retained stdin only at that
+    /// point, so an unconfirmed process cannot see premature EOF.
     async fn finish_prompt_writer(&self) -> Option<String> {
         let writer = self.prompt_writer.lock().await.take()?;
         if !self.prompt_written.load(Ordering::SeqCst) {
-            writer.abort();
+            let _ = self.prompt_cancel.send(true);
         }
         match writer.await {
             Ok(Ok(())) => None,
@@ -1555,81 +1675,50 @@ impl ClaudeRunner {
         *self.exit_status.read().await
     }
 
-    /// End the run, and everything it started.
+    /// Whether the supervisor positively confirmed termination of the
+    /// managed process tree, independent of the provider's exit status.
+    pub async fn termination_confirmed(&self) -> bool {
+        matches!(
+            self.exit_report().await,
+            Ok(Exit {
+                group: TreeEnd::Confirmed,
+                ..
+            })
+        )
+    }
+
+    /// End the run, and everything it started, and confirm it.
     ///
-    /// The agent leads its own process group (see `start_program`), so the
-    /// signal goes to the group. Killing the direct pid alone leaves whatever
-    /// the agent had spawned running, reparented, with the task's checkout as
-    /// its working directory -- and nothing left pointing at it.
-    ///
-    /// The group signal is best-effort and the direct kill still runs: the
-    /// group may already be gone, and the child is the thing this owns.
-    ///
-    /// This covers the cancellation path, where [`wait`](Self::wait) was
-    /// never entered and the child -- so `child.id()` -- is still unreaped. A
-    /// run that *completes normally* takes a different path to the same
-    /// place: `wait()` does its own group cleanup before it reaps the child,
-    /// for the reason documented there, so by the time this runs on that path
-    /// there is nothing left for the group signal below to do.
-    ///
-    /// The prompt writer is aborted too, after the child is gone so that the
-    /// child never sees a truncated prompt end in EOF. Killing the group
-    /// normally ends the writer anyway, with `EPIPE`, but not if a process
-    /// outside the group holds the pipe's read end. It is aborted rather than
-    /// taken, so a later [`wait`](Self::wait) still joins it and reports the
-    /// run as failed.
+    /// Ends the process tree through its [`ProcessAuthority`], the same path
+    /// every other provider takes. `Ok` means the supervisor confirmed the tree
+    /// ended, and it is positive evidence only. The writer is cancelled first;
+    /// stdin is released only after confirmation. A later [`wait`](Self::wait)
+    /// still joins it and reports the run as failed.
     pub async fn kill(&self) -> Result<(), String> {
-        let killed = {
-            let mut child = self.child.lock().await;
-
-            // Before `child.kill()`, while the pid is still the leader's: the
-            // tree goes first, as on the mode-mismatch path. Windows has no
-            // process group, so `taskkill /T` walks the tree instead.
-            if let Some(pid) = child.id() {
-                #[cfg(unix)]
-                crate::process_tree::kill_process_group(pid);
-                #[cfg(windows)]
-                crate::process_tree::kill_process_tree(pid);
-                #[cfg(not(any(unix, windows)))]
-                let _ = pid;
-            }
-
-            // `child.kill()` reaps, so the pid can be reissued from here on.
-            if let Ok(mut pid) = self.leader_pid.lock() {
-                *pid = None;
-            }
-            child.kill().await.map_err(|e| format!("Failed to kill claude: {}", e))
-        };
-
-        // Taken only after the child lock is released: `wait()` holds that
-        // lock while it joins the writer.
-        if let Some(writer) = self.prompt_writer.lock().await.as_ref() {
-            writer.abort();
+        let _ = self.prompt_cancel.send(true);
+        let killed = self
+            .authority
+            .end(TERMINATION_BOUND)
+            .await
+            .map_err(|e| format!("Failed to kill claude: {e}"));
+        if killed.is_ok() {
+            self.close_prompt_stdin().await;
         }
-
         killed
     }
 
-    /// Stop a run whose `init` event reported the wrong permission mode.
-    ///
-    /// Called from the stdout reader, which cannot take the child mutex:
-    /// [`Self::wait`] holds it for the whole wait. So this signals the group by
-    /// pid, and only while `leader_pid` still holds it. `wait()` clears that
-    /// under the same lock before it reaps, so the pid is never signalled after
-    /// it may have been reissued. The run then ends, and `wait()` reports
-    /// [`Self::mode_mismatch`]. On Windows the process tree is killed instead,
-    /// because there is no process group to signal.
-    fn stop_for_mode_mismatch(leader_pid: &std::sync::Mutex<Option<u32>>) {
-        if let Ok(pid) = leader_pid.lock() {
-            if let Some(pid) = *pid {
-                #[cfg(unix)]
-                crate::process_tree::kill_process_group(pid);
-                #[cfg(windows)]
-                crate::process_tree::kill_process_tree(pid);
-                #[cfg(not(any(unix, windows)))]
-                let _ = pid;
-            }
-        }
+    /// The supervisor's report once the child has been reaped. `Err` only when
+    /// the report itself is a wait failure, or the supervisor is gone.
+    async fn exit_report(&self) -> Result<Exit, String> {
+        let mut report = self.authority.exit_receiver();
+        let settled = report
+            .wait_for(|report| report.is_some())
+            .await
+            .map_err(|_| "the process supervisor stopped before reporting the exit".to_string())?
+            .clone();
+        settled
+            .ok_or_else(|| "the process supervisor stopped before reporting the exit".to_string())?
+            .map_err(|reason| format!("Wait failed: {reason}"))
     }
 
     /// Wait for the process to complete and return exit status.
@@ -1642,43 +1731,23 @@ impl ClaudeRunner {
     /// small enough to sit whole in the pipe buffer counts as delivered once
     /// written, whether or not the child ever read it.
     pub async fn wait(&self) -> Result<bool, String> {
-        let mut child = self.child.lock().await;
-
-        // The leader may have started descendants of its own (see
-        // `start_program`'s `process_group`), and a normal exit is the one
-        // path that used to leave them running: the reap below is what makes
-        // `child.id()` answer `None`, and `kill()` -- the only place that
-        // otherwise signals the group -- has nothing left to signal *safely*
-        // once that happens, because the id it would cache can by then have
-        // been handed to an unrelated process. Cleaning the group up here,
-        // before that reap, is what keeps the id meaningful: waiting for the
-        // exit without reaping it first (`WNOWAIT`) learns the leader is done
-        // without letting the kernel forget it, so the group this signals is
-        // still provably the one this process spawned, whatever else it
-        // still contains.
-        #[cfg(unix)]
-        if let Some(pid) = child.id() {
-            crate::process_tree::wait_for_exit_without_reaping(pid).await;
-            crate::process_tree::kill_process_group(pid);
+        // The supervisor reaps the child and ends its tree (see `launch_supervised`).
+        // An exit whose tree it could not confirm ended is a failed run.
+        let Exit { status, group } = self.exit_report().await?;
+        if let TreeEnd::Unconfirmed(reason) = group {
+            let _ = self.prompt_cancel.send(true);
+            return Err(format!("The provider's process tree was not confirmed ended: {reason}"));
         }
+        self.close_prompt_stdin().await;
 
         // Stderr has been draining since spawn (see `start_program`), so a
         // child with a lot to say can still reach the exit waited for above.
         let stderr_handle = self.stderr_handle.lock().await.take();
 
-        // Cleared under the lock the reader signals through, before the reap:
-        // from here the pid can be reissued, so the reader must not signal it.
-        if let Ok(mut pid) = self.leader_pid.lock() {
-            *pid = None;
-        }
-        let status = child.wait().await.map_err(|e| format!("Wait failed: {}", e))?;
-
         // Recorded before either of the two `Err` returns below so a caller
         // that only wants the raw exit outcome (not this method's own blend
         // of exit status and the `result` event) can always read it once this
         // point is reached, regardless of which branch this takes next.
-        *self.exit_status.write().await = Some((status.success(), status.code()));
-
         // Recorded before the exit status is judged, like the exit status
         // itself, so a caller that judges by `exit_status()` can still tell
         // the prompt never arrived.
@@ -1692,28 +1761,17 @@ impl ClaudeRunner {
         };
         *self.raw_stderr.write().await = stderr_text.clone();
 
-        // The child has exited and nothing below needs it, so release it rather
-        // than hold it through the join. Draining can outlast the process when a
-        // descendant inherited the pipe; that join is still unbounded, and
-        // bounding it belongs with cancellation rather than here, but at least
-        // `kill()` is no longer queued behind a caller stuck waiting on output.
-        drop(child);
-
-        // The provider has exited, so the isolated run's settings file has no
-        // reader left. Deleting it here, not only when the runner is dropped,
-        // keeps the file's life to the run's own.
-        if let Ok(mut settings) = self.settings_file.lock() {
-            settings.take();
-        }
-        if let Ok(mut prompt) = self.prompt_file.lock() {
-            prompt.take();
-        }
 
         // Wait for the stdout reader to drain before callers read accumulated_output.
         // Without this, get_output() can race the reader and return partial/empty text.
         if let Some(handle) = self.reader_handle.lock().await.take() {
             let _ = handle.await;
         }
+
+        let status = status.ok_or_else(|| {
+            "The provider process tree was confirmed ended, but its leader exit status is unavailable.".to_string()
+        })?;
+        *self.exit_status.write().await = Some((status.success(), status.code()));
 
         // Before the exit status is judged. A run stopped for its mode died
         // because SlashIt stopped it, and the mode is the reason to report.
@@ -1763,6 +1821,14 @@ impl ClaudeRunner {
                 .to_string());
         }
 
+        // `-p` with stream-json always ends its stream with a `result` event.
+        // A clean exit without one is a truncated stream, not a finished run.
+        if self.result_event.read().await.is_none() {
+            return Err("Claude exited without a result event, so the stream ended before its \
+                        final answer. The run is not treated as completed."
+                .to_string());
+        }
+
         Ok(true)
     }
 
@@ -1771,13 +1837,39 @@ impl ClaudeRunner {
     /// Owns the pipe outright, like the stdout reader, so it keeps the pipe
     /// empty whether or not anyone has reached `wait()` yet.
     fn start_stderr_drain(
-        stderr: tokio::process::ChildStderr,
+        mut stderr: tokio::process::ChildStderr,
     ) -> tauri::async_runtime::JoinHandle<String> {
         tauri::async_runtime::spawn(async move {
-            let mut reader = tokio::io::BufReader::new(stderr);
-            let mut buf = String::new();
-            let _ = tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut buf).await;
-            buf
+            // Every byte is read, so the child never blocks on a full pipe.
+            // Only the first and last `STDERR_KEPT_BYTES` are retained.
+            let mut head = Vec::new();
+            let mut tail = std::collections::VecDeque::new();
+            let mut omitted = 0usize;
+            let mut chunk = [0u8; 8192];
+            loop {
+                let read = match tokio::io::AsyncReadExt::read(&mut stderr, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                for &byte in &chunk[..read] {
+                    if head.len() < STDERR_KEPT_BYTES {
+                        head.push(byte);
+                    } else {
+                        tail.push_back(byte);
+                        if tail.len() > STDERR_KEPT_BYTES {
+                            tail.pop_front();
+                            omitted += 1;
+                        }
+                    }
+                }
+            }
+            let mut text = String::from_utf8_lossy(&head).into_owned();
+            if omitted > 0 {
+                text.push_str(&format!("\n[... {omitted} bytes omitted ...]\n"));
+            }
+            let tail: Vec<u8> = tail.into();
+            text.push_str(&String::from_utf8_lossy(&tail));
+            text
         })
     }
 
@@ -1798,7 +1890,7 @@ impl ClaudeRunner {
         let result_event = self.result_event.clone();
         let result_is_error = self.result_is_error.clone();
         let raw_stdout = self.raw_stdout.clone();
-        let leader_pid = self.leader_pid.clone();
+        let authority = self.authority.clone();
         let mode_mismatch = self.mode_mismatch.clone();
         let expect_auto = self.expect_auto;
         let auto_confirmed = self.auto_confirmed.clone();
@@ -1832,7 +1924,7 @@ impl ClaudeRunner {
                                 match auto_mode_mismatch(&json) {
                                     Some(reason) => {
                                         *mode_mismatch.write().await = Some(reason);
-                                        Self::stop_for_mode_mismatch(&leader_pid);
+                                        authority.request_kill();
                                     }
                                     None => auto_confirmed.store(true, Ordering::SeqCst),
                                 }
@@ -2218,7 +2310,7 @@ mod lease_launch_tests {
         // A read-only lease makes the spawn mark fail, as a full disk would.
         let lease = ProviderLease::read_only_for_test(&path).unwrap();
 
-        let error = match ClaudeRunner::start_leased_program("/nonexistent/claude", config(), Some(lease)).await {
+        let error = match ClaudeRunner::start_leased_program("/nonexistent/claude", config(), Some(lease), |_| {}).await {
             Ok(_) => panic!("a provider must not start when its mark cannot be written"),
             Err(error) => error,
         };
@@ -2242,6 +2334,7 @@ mod lease_launch_tests {
             dir.path().join("no-such-claude"),
             config(),
             Some(lease),
+            |_| {},
         )
         .await
         {
@@ -2902,6 +2995,16 @@ mod launch_policy_tests {
         assert!(name.starts_with(SETTINGS_FILE_PREFIX) && name.ends_with(".json"), "{name}");
     }
 
+    /// The settings file is never written into the Task Checkout it configures,
+    /// so it cannot be committed or read as part of the checkout's content.
+    #[test]
+    fn isolated_settings_file_is_never_created_in_the_task_checkout() {
+        let checkout = tempfile::TempDir::new().unwrap();
+        let file = IsolatedSettingsFile::create(&[], checkout.path(), None).unwrap();
+        assert!(!file.path().starts_with(checkout.path()), "{:?} is inside the checkout", file.path());
+        // Negative control: the file is created under `working_dir` instead of `private_run_dir()`.
+    }
+
     #[test]
     fn isolated_settings_file_holds_exactly_the_settings_the_run_pins() {
         let child = provider_env(vec![(OsString::from("ANTHROPIC_BASE_URL"), OsString::from("https://gateway.test"))]);
@@ -3292,10 +3395,6 @@ mod tests {
     /// process has exited is waiting for an exit it is preventing.
     const STDERR_FLOOD: &str = "stderr_flood";
 
-    /// The `pad` in the `stderr_flood` fixture, plus its newline.
-    const STDERR_FLOOD_LINE: usize = 16 * 4 * 4 * 4 + 1;
-    const STDERR_FLOOD_LINES: usize = 2048;
-
     /// Announces itself and then stays alive until something ends it.
     ///
     /// `exec` on purpose: the process that waits is the same process the
@@ -3533,13 +3632,17 @@ mod tests {
         assert!(runner.get_output().await.contains(ANSWER));
     }
 
-    /// A clean exit with no `result` event has no authoritative answer, even
-    /// when assistant text was streamed.
+    /// A clean exit with no `result` event is a truncated stream, not a
+    /// completed run, even when assistant text was streamed. `wait` fails, so
+    /// every caller (Worker, reviewer, PR helpers) sees the run as failed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_run_without_a_result_event_has_no_authoritative_answer() {
+    async fn a_run_without_a_result_event_fails_even_on_a_clean_exit() {
         let fixture = Fixture::new("assistant_only");
         let runner = fixture.start().await;
-        assert_eq!(bounded("assistant only", &runner).await, Ok(true));
+        let error = bounded("assistant only", &runner)
+            .await
+            .expect_err("a stream that ends without its result event must fail the run");
+        assert!(error.contains("without a result event"), "{error}");
         assert!(runner.final_result_text().await.is_err());
     }
 
@@ -3769,16 +3872,18 @@ mod tests {
             .expect_err("the fixture exits non-zero");
         assert_eq!(error, "Exit code 4 — the flood is over");
 
-        // All of it, not just the tail the error line quotes: a drain that
-        // stopped early would still let the child exit once it had room.
+        // The drain read the whole flood, so the last line is there, and the
+        // retained text is bounded rather than the 2 MiB the child wrote.
         let output = runner.get_output().await;
         let (_, stderr) = output
             .split_once("\n--- STDERR ---\n")
             .expect("stderr should be appended to the accumulated output");
-        assert_eq!(
-            stderr.len(),
-            STDERR_FLOOD_LINE * STDERR_FLOOD_LINES + "the flood is over\n".len(),
-            "every byte the fixture wrote to stderr should have been collected"
+        assert!(stderr.ends_with("the flood is over\n"), "the drain reached the end of stderr");
+        assert!(stderr.contains("bytes omitted ...]"), "the middle of the flood is omitted");
+        assert!(
+            stderr.len() <= 2 * STDERR_KEPT_BYTES + 64,
+            "retained stderr is bounded, got {} bytes",
+            stderr.len()
         );
     }
 
@@ -4037,7 +4142,7 @@ mod tests {
     /// A background descendant the leader spawned, forked into the leader's
     /// own process group and never waited on. `descendant.pid` is written by
     /// the descendant itself, not the leader.
-    const DESCENDANT: &str = "descendant";
+    const DESCENDANT: &str = "descendant_then_exit";
 
     /// The same shape as [`BLOCKING`], but with a background descendant
     /// forked before the leader blocks. `BLOCKING`'s own fixture exits the
@@ -4205,10 +4310,18 @@ mod tests {
         );
         let path = settings_path_in(&argv);
         assert!(path.file_name().unwrap().to_string_lossy().starts_with(SETTINGS_FILE_PREFIX), "{path:?}");
-        assert!(!path.exists(), "{path:?} outlived its run");
+        // Released when the supervisor confirms the tree ended, which can land
+        // just after `wait` returns: the report is sent before the held files drop.
+        let started = std::time::Instant::now();
+        while path.exists() {
+            assert!(started.elapsed() < DEADLINE, "{path:?} outlived its confirmed-ended run");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
-    /// A runner dropped before its run ends still removes the settings file.
+    /// A runner dropped before its run ends still removes the settings file,
+    /// once its process tree is confirmed ended: the file is held until then,
+    /// because the child reads it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_dropped_before_its_run_ends_deletes_the_settings_file() {
         let fixture = Fixture::new(STDIN_ECHO);
@@ -4229,7 +4342,11 @@ mod tests {
         };
         let path = settings_path_in(&argv);
         drop(runner);
-        assert!(!path.exists(), "{path:?} outlived its runner");
+        let started = std::time::Instant::now();
+        while path.exists() {
+            assert!(started.elapsed() < DEADLINE, "{path:?} outlived its confirmed-ended runner");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn value_of_bytes<'a>(argv: &'a [Vec<u8>], flag: &[u8]) -> Option<&'a [u8]> {
@@ -4403,6 +4520,62 @@ mod tests {
 
         let error = bounded("wait after kill", &runner).await.expect_err("a killed run failed");
         assert!(!error.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_partial_prompt_keeps_stdin_open_while_termination_is_unconfirmed() {
+        let dir = TempDir::new().unwrap();
+        let gate = dir.path().join("begin-reading");
+        let reading = dir.path().join("reader-ready");
+        let eof = dir.path().join("stdin-eof");
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "while [ ! -e \"$GATE\" ]; do sleep 0.01; done; touch \"$READER_READY\"; cat >/dev/null; touch \"$EOF_MARKER\""])
+            .env("GATE", &gate)
+            .env("READER_READY", &reading)
+            .env("EOF_MARKER", &eof)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let (control, _controls) = tokio::sync::mpsc::unbounded_channel();
+        let (_exit_tx, exit_rx) = tokio::sync::watch::channel(None);
+        let authority = crate::process_tree::ProcessAuthority::new(control, exit_rx);
+        let retained = authority.retained_resources();
+        assert!(authority.retain_until_confirmed(Box::new(stdin.clone())));
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let writer = ClaudeRunner::start_prompt_writer(
+            stdin,
+            filler(UNBUFFERABLE_PROMPT),
+            Arc::new(AtomicBool::new(false)),
+            cancel_rx,
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!writer.inner().is_finished(), "the test prompt must be partially written and blocked");
+        cancel.send(true).unwrap();
+        assert!(writer.await.unwrap().is_err(), "cancellation stops further prompt delivery");
+        assert!(child.try_wait().unwrap().is_none(), "the provider remains alive while its termination is unconfirmed");
+        assert!(!eof.exists(), "cancelling the writer must not close the retained pipe");
+
+        std::fs::write(&gate, b"read").unwrap();
+        tokio::time::timeout(DEADLINE, async {
+            while !reading.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the provider entered its stdin reader");
+        assert!(!eof.exists(), "the live reader still has no EOF before ownership is confirmed");
+        crate::process_tree::ProcessAuthority::release_retained(&retained);
+        tokio::time::timeout(DEADLINE, async {
+            while !eof.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("confirmed cleanup releases stdin and the reader observes EOF");
+        child.wait().await.unwrap();
     }
 
     /// Kills whatever process it names when dropped, so a failed assertion

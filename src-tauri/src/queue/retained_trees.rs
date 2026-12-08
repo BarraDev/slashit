@@ -12,12 +12,20 @@
 //! Limits: the registry is in memory. Nothing here recovers a tree after the
 //! application process itself dies, and this module makes no claim about that.
 
-use crate::process_tree::UnconfirmedTree;
+use crate::process_tree::{Exit, ProcessAuthority, TreeEnd};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
+
+/// Whether the shared supervisor has reported a confirmed empty process tree.
+pub(crate) fn confirmed(authority: &ProcessAuthority) -> bool {
+    matches!(
+        &*authority.exit_receiver().borrow(),
+        Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))
+    )
+}
 
 /// One registered tree. Identity is the `Arc`: two attempts never compare
 /// equal, even when they belong to the same task.
@@ -27,7 +35,7 @@ pub(crate) struct Attempt {
     /// Whether a Stop was refused because of this tree, so the task settles once
     /// the tree is confirmed gone.
     stop_requested: AtomicBool,
-    pub(crate) tree: Arc<Mutex<UnconfirmedTree>>,
+    pub(crate) tree: Arc<Mutex<ProcessAuthority>>,
 }
 
 impl Attempt {
@@ -64,6 +72,36 @@ pub(crate) type Map = HashMap<Uuid, Vec<Arc<Attempt>>>;
 /// The executor's registry, shared with the review futures that register into it.
 pub(crate) type RetainedTrees = Arc<StdMutex<Map>>;
 
+/// Keeps a Task-keyed reference to the shared process authority live while its
+/// caller is running. Dropping the caller hands an unconfirmed authority to the
+/// registry; only a supervisor-confirmed end removes it.
+pub(crate) struct LiveRegistration {
+    trees: RetainedTrees,
+    task_id: Uuid,
+    attempt: Arc<Attempt>,
+    _authority: OwnedMutexGuard<ProcessAuthority>,
+}
+
+impl LiveRegistration {
+    #[cfg(test)]
+    pub(crate) fn attempt(&self) -> &Arc<Attempt> {
+        &self.attempt
+    }
+
+    pub(crate) fn authority(&self) -> ProcessAuthority {
+        self._authority.clone()
+    }
+}
+
+impl Drop for LiveRegistration {
+    fn drop(&mut self) {
+        self.attempt.settle();
+        if confirmed(&self._authority) {
+            remove(&self.trees, self.task_id, &self.attempt);
+        }
+    }
+}
+
 fn locked(trees: &RetainedTrees) -> MutexGuard<'_, Map> {
     trees.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -74,9 +112,9 @@ fn locked(trees: &RetainedTrees) -> MutexGuard<'_, Map> {
 pub(crate) fn register_live(
     trees: &RetainedTrees,
     task_id: Uuid,
-    tree: UnconfirmedTree,
-) -> (Arc<Attempt>, OwnedMutexGuard<UnconfirmedTree>) {
-    let tree = Arc::new(Mutex::new(tree));
+    authority: ProcessAuthority,
+) -> LiveRegistration {
+    let tree = Arc::new(Mutex::new(authority));
     let guard = tree
         .clone()
         .try_lock_owned()
@@ -91,17 +129,22 @@ pub(crate) fn register_live(
         .entry(task_id)
         .or_default()
         .push(attempt.clone());
-    (attempt, guard)
+    LiveRegistration {
+        trees: trees.clone(),
+        task_id,
+        attempt,
+        _authority: guard,
+    }
 }
 
 /// Registers `tree` as an attempt that no review owns any more.
 #[cfg(test)]
-pub(crate) fn retain(trees: &RetainedTrees, task_id: Uuid, tree: UnconfirmedTree) -> Arc<Attempt> {
+pub(crate) fn retain(trees: &RetainedTrees, task_id: Uuid, authority: ProcessAuthority) -> Arc<Attempt> {
     let attempt = Arc::new(Attempt {
         live: AtomicBool::new(false),
         reported: AtomicBool::new(false),
         stop_requested: AtomicBool::new(false),
-        tree: Arc::new(Mutex::new(tree)),
+        tree: Arc::new(Mutex::new(authority)),
     });
     locked(trees)
         .entry(task_id)

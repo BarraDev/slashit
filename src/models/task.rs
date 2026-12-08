@@ -1083,6 +1083,18 @@ pub struct PrKey {
     pub number: u32,
 }
 
+impl PrKey {
+    /// The key the backend's `pr_status::PrKey::new` builds: the repository is
+    /// lowercased, because GitHub names are case-insensitive, so a reference
+    /// spelled `Owner/Repo` matches the status the backend keeps.
+    pub fn new(repo: impl Into<String>, number: u32) -> Self {
+        Self {
+            repo: repo.into().to_ascii_lowercase(),
+            number,
+        }
+    }
+}
+
 /// What GitHub last said about one pull request, as the backend's
 /// `pr_status::PrStatusEntry` holds it. Mirrored by hand: both sides test
 /// against the same JSON literal.

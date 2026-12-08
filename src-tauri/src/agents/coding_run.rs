@@ -59,21 +59,38 @@ pub enum CodingRunner {
 }
 
 impl CodingRunner {
-    /// Start a Claude Code run. Every run that can edit a Task Checkout passes
-    /// its provider lease. See [`ClaudeRunner::start_leased`].
-    pub async fn start_claude(
+    pub async fn start_claude_for_task(
         config: ClaudeRunConfig,
         lease: Option<ProviderLease>,
+        task_id: uuid::Uuid,
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
     ) -> Result<Self, LaunchError> {
-        ClaudeRunner::start_leased(config, lease).await.map(Self::Claude)
+        ClaudeRunner::start_leased_registered_for_task(config, lease, task_id, register)
+            .await
+            .map(Self::Claude)
     }
 
-    /// Start an OpenCode run over ACP. See [`OpenCodeRunner::start`].
+    /// Start an OpenCode run over ACP. `register`
+    /// receives the process owner as soon as the process exists.
     pub async fn start_opencode(
         config: OpenCodeRunConfig,
         lease: Option<ProviderLease>,
-    ) -> Result<Self, String> {
-        OpenCodeRunner::start(config, lease).await.map(Self::OpenCode)
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        OpenCodeRunner::start_registered(config, lease, register)
+            .await
+            .map(Self::OpenCode)
+    }
+
+    pub async fn start_opencode_for_task(
+        config: OpenCodeRunConfig,
+        lease: Option<ProviderLease>,
+        task_id: uuid::Uuid,
+        register: impl FnOnce(crate::process_tree::ProcessAuthority),
+    ) -> Result<Self, LaunchError> {
+        OpenCodeRunner::start_registered_for_task(config, lease, task_id, register)
+            .await
+            .map(Self::OpenCode)
     }
 
     /// Subscribe to the run's events. See [`ClaudeRunner::subscribe`].
@@ -89,6 +106,14 @@ impl CodingRunner {
         match self {
             Self::Claude(runner) => runner.wait().await,
             Self::OpenCode(runner) => runner.wait().await,
+        }
+    }
+
+    /// Whether the managed process tree is positively confirmed ended.
+    pub async fn termination_confirmed(&self) -> bool {
+        match self {
+            Self::Claude(runner) => runner.termination_confirmed().await,
+            Self::OpenCode(runner) => runner.termination_confirmed(),
         }
     }
 

@@ -3162,9 +3162,11 @@ mod get_task {
             branch: "task-1".to_string(),
             pr_url: "https://github.com/o/r/pull/7".to_string(),
             remote_before: None,
+            push_destination: None,
             state: PublicationState::Published {},
             requested_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            settled_from_unknown: None,
         });
         let id = task.id;
         ctx.tasks.write().await.insert(id, task.clone());

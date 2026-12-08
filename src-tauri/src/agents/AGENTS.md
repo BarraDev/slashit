@@ -119,9 +119,9 @@ Code 2.1.330 accepts the flag; the oldest CLI that does is unknown.
   `wait()` reports a non-zero exit first, then the prompt failure, then a
   `result` error (see Failure reasons). `prompt_failure()` exposes it to
   callers that judge by `exit_status()`, like the PR helper.
-- `kill()` and dropping the runner abort the writer, so a cancelled run
-  never leaves it blocked on a pipe that a process outside the group still
-  holds open.
+- `kill()` and dropping the runner cancel further prompt delivery. The
+  authority retains the write end until managed termination is confirmed, so
+  an unconfirmed process cannot receive a truncated prompt through EOF.
 - A stand-in `claude` in a test must read its stdin to EOF before answering,
   as the real one does. One that exits 0 without reading can fail the run.
 

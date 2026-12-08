@@ -11,7 +11,7 @@ use super::connection::{
     AcpError, AgentEvent, Connection, EventStream, ResolutionReason, SessionRef,
 };
 use super::frame::{self, FrameError, Message};
-use super::process::{self, read_line_bounded, Control, LineRead, SpawnSpec};
+use super::process::{self, read_line_bounded, LineRead, SpawnSpec};
 use super::types::{
     PermissionDecision, PermissionOutcome, SessionUpdate, StopReason, ToolCallStatus,
 };
@@ -637,16 +637,17 @@ async fn a_burst_of_kill_requests_starts_one_leader_wait() {
         request_timeout: LONG,
         permission_timeout: LONG,
     };
-    let owned = process::spawn(&spec, None, Box::new(())).expect("spawn");
+    let owned = process::spawn(&spec, None, Box::new(()), |_| {}).expect("spawn");
     for _ in 0..50 {
-        owned.control.send(Control::Kill).expect("the supervisor is running");
+        owned.authority.request_kill();
     }
-    let mut exit = owned.exit.clone();
+    let mut exit = owned.authority.exit_receiver();
     exit.wait_for(Option::is_some).await.expect("the supervisor reports");
     let report = exit.borrow().clone();
     let exit = report.expect("a report").expect("the child was reaped");
-    assert_eq!(exit.status.signal(), Some(libc::SIGKILL), "{:?}", exit.status);
-    assert_eq!(exit.group, process::GroupEnd::Ended);
+    let status = exit.status.expect("the leader was reaped");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{:?}", status);
+    assert_eq!(exit.group, process::TreeEnd::Confirmed);
     assert_eq!(owned.leader_waits.load(Ordering::SeqCst), 1);
 }
 
@@ -704,25 +705,18 @@ async fn a_failed_connection_ends_the_processes_its_agent_started() {
 }
 
 /// Stands in for a run's configuration directory. When it is released, it
-/// reports whether the child recorded in the same lease has been reaped.
-///
-/// The check reads the recorded process id, not the lease lock. The lock is
-/// released only when every copy of the descriptor is closed, and a fork in
-/// another test thread can hold a copy for a moment after the child is gone.
-/// Reading the lock once at this point fails on a child that has ended, which
-/// is noise rather than a violation. A reaped leader answers `ESRCH`, while an
-/// unreaped zombie still answers, so this tells the two apart deterministically.
+/// reports whether the provider lease proves the process group is absent.
 #[cfg(unix)]
 struct ReleaseProbe {
     lease: PathBuf,
-    released: Option<tokio::sync::oneshot::Sender<bool>>,
+    released: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 #[cfg(unix)]
 impl Drop for ReleaseProbe {
     fn drop(&mut self) {
         if let Some(released) = self.released.take() {
-            let _ = released.send(leader_reaped(&self.lease));
+            let _ = released.send(crate::agents::provider_lease::prove_absent(&self.lease));
         }
     }
 }
@@ -730,20 +724,14 @@ impl Drop for ReleaseProbe {
 /// Whether the process recorded in `lease` has been reaped. An unreadable
 /// record, or one that holds no pid, is not evidence that the child ended.
 #[cfg(unix)]
-fn leader_reaped(lease: &Path) -> bool {
-    let Some(pid) = std::fs::read_to_string(lease)
-        .ok()
-        .and_then(|recorded| recorded.trim().parse::<i32>().ok())
-    else {
-        return false;
-    };
-    // Safety: signal 0 only tests whether the process exists.
-    let probed = unsafe { libc::kill(pid, 0) };
-    probed == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
 #[cfg(unix)]
-fn probe(dir: &Path) -> (PathBuf, ReleaseProbe, tokio::sync::oneshot::Receiver<bool>) {
+fn probe(
+    dir: &Path,
+) -> (
+    PathBuf,
+    ReleaseProbe,
+    tokio::sync::oneshot::Receiver<Result<(), String>>,
+) {
     let lease = dir.join("lease");
     let (released, ended) = tokio::sync::oneshot::channel();
     let probe = ReleaseProbe {
@@ -778,10 +766,7 @@ async fn a_held_resource_is_released_only_after_a_dropped_child_has_ended() {
         .await
         .expect("the held resource was never released")
         .expect("the held resource was dropped without a result");
-    assert!(
-        ended_when_released,
-        "the held resource was released while the child was still running"
-    );
+    assert!(ended_when_released.is_ok(), "the resource was released without proof: {ended_when_released:?}");
 }
 
 #[cfg(unix)]
@@ -799,10 +784,7 @@ async fn a_held_resource_is_released_only_after_a_shut_down_child_has_ended() {
         .await
         .expect("the held resource was never released")
         .expect("the held resource was dropped without a result");
-    assert!(
-        ended_when_released,
-        "the held resource was released while the child was still running"
-    );
+    assert!(ended_when_released.is_ok(), "the resource was released without proof: {ended_when_released:?}");
 }
 
 #[cfg(unix)]
@@ -825,8 +807,5 @@ async fn a_held_resource_is_released_only_after_a_child_that_failed_to_initializ
         .await
         .expect("the held resource was never released")
         .expect("the held resource was dropped without a result");
-    assert!(
-        ended_when_released,
-        "the held resource was released while the child was still running"
-    );
+    assert!(ended_when_released.is_ok(), "the resource was released without proof: {ended_when_released:?}");
 }
