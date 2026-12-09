@@ -828,10 +828,15 @@ owner's decision (`AGENTS.md`, Authorization).
 - Backend and harness tests
 - Frontend tests and build
 - Desktop acceptance / product shard 1, 2 and 3 (shard 2 also runs the harness suite)
-- Compile check (windows-latest and macos-latest)
+- Compile check (windows-latest)
 - IPC tests (windows-latest)
-- Updater transport tests (windows-latest and macos-latest)
-- Durable write tests (ubuntu-22.04, macos-latest, windows-latest)
+- Updater transport tests (windows-latest)
+- Durable write tests (ubuntu-22.04, windows-latest)
+
+The macOS compile, updater transport and durable write checks are not part of
+pull request CI. `macos-validation.yml` runs them weekly on the default branch
+and on demand, and a release requires a run on its exact commit
+([`releasing.md`](releasing.md#5-publish-the-draft)).
 
 **Advisory; may finish after the merge.**
 

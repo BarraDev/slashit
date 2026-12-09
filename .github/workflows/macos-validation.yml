@@ -1,0 +1,63 @@
+name: macOS validation
+
+# The macOS compile check, update feed transport tests and durable write tests.
+# They run weekly and on demand rather than on every pull request, and a release
+# is not validated until they pass on its exact commit (docs/releasing.md).
+#
+# One job with one checkout, so all three checks see the same revision. A failed
+# check does not skip the others, and any failure fails the run.
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag or full commit SHA to validate (empty uses the ref the run was started on)
+        type: string
+        required: false
+
+  # Mondays. A scheduled run uses the default branch.
+  schedule:
+    - cron: '17 6 * * 1'
+
+# No Rust cache: `ref` can name a revision other than the one the run was started
+# on, and what it builds must not be saved into that branch's cache.
+jobs:
+  macos:
+    name: macOS compile, updater transport and durable write checks
+    runs-on: macos-latest
+    steps:
+      # An empty `ref` checks out the event's own revision.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # With `ref` set, the commit GitHub lists for the run is not the one that
+      # was built, so the run records it here.
+      - name: Record the validated revision
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          echo "Validated revision: $revision" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust toolchain
+        id: toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Install trunk
+        uses: ./.github/actions/install-trunk
+
+      - name: Check (backend + CLI + IPC + attention rule + acceptance harness, including test code)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo check --tests -p slashit-ui -p slashit -p slashit-ipc -p slashit-durable-fs -p slashit-attention -p slashit-activity -p slashit-review-content -p slashit-acceptance
+
+      - name: Update feed transport tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo test -p slashit-ui --lib update_feed
+
+      - name: Durable write crate tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo test -p slashit-durable-fs -- --nocapture
