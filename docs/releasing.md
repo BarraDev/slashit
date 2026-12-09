@@ -15,9 +15,10 @@ installer accepts, and what "signed" does and does not mean here.
 2. Move the `[Unreleased]` section of `CHANGELOG.md` under the new version, and write its reference link (see [Version links](#version-links-in-changelogmd)).
 3. Commit, then tag `v<version>` and push the tag.
 4. Watch the run. The preflight job rejects a bad version in seconds.
-5. Download one artifact per platform, install it, launch it.
-6. Publish the draft release.
-7. If it is a stable release, confirm the updater endpoint resolves.
+5. Run **macOS validation** on the tagged commit and confirm which revision it ran.
+6. Download one artifact per platform, install it, launch it.
+7. Publish the draft release.
+8. If it is a stable release, confirm the updater endpoint resolves.
 
 ## 1. Bump the version
 
@@ -309,6 +310,32 @@ now makes that state unreachable, and the ref-based name means it cannot come
 back.
 
 ## 5. Publish the draft
+
+### Validate macOS on the tagged commit
+
+Pull request CI does not run the macOS checks, and the weekly run of
+`.github/workflows/macos-validation.yml` covers only the default branch. Release
+validation is not complete until that workflow has passed on the exact commit
+the tag names:
+
+```bash
+commit=$(git rev-parse 'v<version>^{commit}')
+gh workflow run macos-validation.yml --ref main -f ref="$commit"
+gh run list --workflow macos-validation.yml --event workflow_dispatch
+gh run view <run-id> --log | grep 'Validated revision: [0-9a-f]'
+echo "$commit"
+```
+
+- The revision the run printed (also shown in its summary) must equal `$commit`.
+  The branch and commit that GitHub lists for the run are those it was started
+  on, not what it built, so they are not evidence.
+- The run must conclude `success`. A failed, cancelled, skipped or still running
+  run does not count, and neither does a run of another revision, including the
+  weekly one.
+
+This does not replace launching the macOS installer below.
+
+### Check the installers
 
 Nothing in CI verifies that an installer installs or that the app launches, so
 that is the human's job:

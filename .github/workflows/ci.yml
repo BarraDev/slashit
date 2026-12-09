@@ -379,13 +379,16 @@ jobs:
   # on every pull request. Lint policy and bundling stay on the Linux job and
   # the release workflow respectively. The repository is public, so these
   # runners cost nothing.
+  #
+  # The macOS compile check, transport tests and durable write tests are not
+  # run per pull request; they are in macos-validation.yml (weekly and manual).
   cross-compile:
     name: Compile check (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, macos-latest]
+        platform: [windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -397,10 +400,9 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      # Runs the shared trunk installer on the platforms the release builds on,
-      # so a broken Windows or macOS install fails on a pull request rather than
-      # on the first tag. The installer checks the binary's version before it
-      # reports success.
+      # Runs the shared trunk installer on Windows, so a broken install fails on
+      # a pull request rather than on the first tag. The installer checks the
+      # binary's version before it reports success.
       - name: Install trunk
         uses: ./.github/actions/install-trunk
 
@@ -468,8 +470,9 @@ jobs:
   # connecting, an HTTPS redirect to plain HTTP is refused, and an HTTPS redirect
   # to another host is followed. The TLS tests trust a certificate generated per
   # run, so the platform's certificate verifier is not consulted. Only the
-  # `update_feed` tests run here, not the whole library, on the two non-Linux
-  # release platforms. The Linux test job runs the rest of the backend.
+  # `update_feed` tests run here, not the whole library, on Windows;
+  # macos-validation.yml runs them on macOS. The Linux test job runs the rest of
+  # the backend.
   #
   # On Windows the same built library test executable also runs the
   # `process_tree` tests: real Job Object runtime checks of the CodeRabbit run's
@@ -481,7 +484,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, macos-latest]
+        platform: [windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -587,8 +590,9 @@ jobs:
 
   # Durable replacement has a different implementation on each platform
   # (fsync, F_FULLFSYNC, a directory flush on Windows), so the crate that
-  # owns it runs its tests on all three. The crate is dependency-light on
-  # purpose, which keeps this job to a minute or two. It proves the call
+  # owns it runs its tests on all three: Linux and Windows here, macOS in
+  # macos-validation.yml. The crate is dependency-light on purpose, which keeps
+  # this job to a minute or two. It proves the call
   # sequence, the permission and failure semantics on each platform's real
   # filesystem; it cannot prove behavior across a power loss.
   durable-fs:
@@ -597,7 +601,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu-22.04, macos-latest, windows-latest]
+        platform: [ubuntu-22.04, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
