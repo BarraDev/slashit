@@ -7,7 +7,9 @@
 //! board. Seeding Tasks must never grow the page itself, at any window height,
 //! and the same must hold for both card densities and for the List
 //! presentation. These are measured as geometry, not as the presence of the
-//! right containers: a class can be right while the box it styles is not.
+//! right containers: a class can be right while the box it styles is not. The
+//! scrolling itself is then exercised: the board's horizontal scroll and the
+//! list's vertical scroll move their own boxes and never the page.
 
 use super::*;
 
@@ -15,7 +17,13 @@ use super::*;
 /// far taller than any window here, and the same count stays taller than a
 /// constrained column even as compact one-line cards, so an unbounded board
 /// has something to grow with and every scroll-ownership claim below is real.
-const SEEDED_TASKS: usize = 16;
+/// The List needs the same substance: sixteen rows fill a measured list box
+/// exactly (682px against 682px), leaving the scroll claims there empty, and
+/// the TaskList's own `overflow-x-auto` wrapper absorbs the rows' overflow
+/// before the list container ever sees it, so whatever clips the rows has to
+/// overflow for real; twice as many rows guarantee that at every window this
+/// journey visits.
+const SEEDED_TASKS: usize = 32;
 
 /// What the window reports about the boxes that carry the board. The page
 /// here is the application content area (`main`), because the shell is
@@ -51,7 +59,8 @@ const BOARD_GEOMETRY: &str = r#"
   };
 "#;
 
-/// What the same boxes look like when the List presentation is showing.
+/// What the same boxes look like when the List presentation is showing, plus
+/// every box between the rows and the list container that could clip them.
 const LIST_GEOMETRY: &str = r#"
   const rect = (node) => {
     if (!node) return null;
@@ -63,6 +72,23 @@ const LIST_GEOMETRY: &str = r#"
     scrollHeight: node.scrollHeight, clientHeight: node.clientHeight,
   } : null;
   const columns = document.querySelector('[data-testid="kanban-columns"]');
+  const table = document.querySelector('[data-testid="task-list"]');
+  // The rows' ancestor chain inside the list container, innermost first, as
+  // computed style names them. Whichever of these boxes the rows really
+  // overflow is the scroll owner, whatever the markup intended: the TaskList
+  // wraps its table in an `overflow-x-auto` div, which computes to a vertical
+  // clip too, and measured on this checkout that wrapper absorbs the rows'
+  // overflow at any row count (32 rows left the container itself at 682px of
+  // content in a 682px box).
+  const chain = [];
+  let node = table ? table.parentElement : null;
+  while (node && columns.contains(node)) {
+    const s = getComputedStyle(node);
+    if (s.overflowY === 'auto' || s.overflowY === 'scroll') {
+      chain.push({ tag: node.tagName, overflowY: s.overflowY, rect: rect(node), ...scroll(node) });
+    }
+    node = node.parentElement;
+  }
   return {
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
@@ -70,6 +96,7 @@ const LIST_GEOMETRY: &str = r#"
     main: { rect: rect(document.querySelector('main')), ...scroll(document.querySelector('main')) },
     layout: columns ? columns.getAttribute('data-layout') : null,
     columns: { rect: rect(columns), overflowY: columns ? getComputedStyle(columns).overflowY : null, ...scroll(columns) },
+    chain: chain,
     rows: document.querySelectorAll('[data-testid="task-list"] tbody tr').length,
   };
 "#;
@@ -223,6 +250,31 @@ async fn assert_board_bounded(driver: &WebDriver, when: &str) -> Result<()> {
              horizontal scrollbar is below the visible application: {g}"
         );
     }
+    // The measured overflow is not just a number: the columns' own box takes
+    // the scroll and really moves, while the page above it stays still.
+    let horizontal = page(
+        driver,
+        r#"
+          const columns = document.querySelector('[data-testid="kanban-columns"]');
+          const main = document.querySelector('main');
+          const mainBefore = main.scrollTop;
+          const before = columns.scrollLeft;
+          columns.scrollLeft = columns.scrollWidth;
+          const reached = columns.scrollLeft;
+          const moved = reached > before;
+          const pageStill = main.scrollTop === mainBefore;
+          columns.scrollLeft = 0;
+          return { moved: moved, pageStill: pageStill, from: before, reached: reached };
+        "#,
+        vec![],
+    )
+    .await?;
+    if horizontal["moved"] != json!(true) || horizontal["pageStill"] != json!(true) {
+        bail!(
+            "{when}: the board's horizontal scrolling did not move its own box or it moved \
+             the page (measured {horizontal:?}): {g}"
+        );
+    }
 
     // The card list of the seeded column scrolls inside the column: it
     // overflows, it clips (it is the scroll owner), and it really moves when
@@ -289,8 +341,10 @@ async fn assert_board_bounded(driver: &WebDriver, when: &str) -> Result<()> {
     Ok(())
 }
 
-/// The List's constraints: its box owns the vertical scrolling, the rows it
-/// holds exceed that box (so the claim is real), and the page never scrolls.
+/// The List's constraints, whatever box along the rows ends up owning the
+/// scroll: the page never scrolls, the list fits the window, its rows exceed
+/// the box that clips them (so the claim is real), and scrolling that box
+/// moves the rows without moving the page.
 async fn assert_list_bounded(driver: &WebDriver, when: &str) -> Result<()> {
     let g = page(driver, LIST_GEOMETRY, vec![]).await?;
     let inner = number(&g, "innerHeight", when)?;
@@ -324,20 +378,81 @@ async fn assert_list_bounded(driver: &WebDriver, when: &str) -> Result<()> {
     if overflow_y != "auto" && overflow_y != "scroll" {
         bail!("{when}: the list container does not clip its overflow (overflow-y is {overflow_y}); the rows would push the page taller: {g}");
     }
-    let list_scroll_height = size(&g, "columns", "scrollHeight", when)?;
-    let list_client_height = size(&g, "columns", "clientHeight", when)?;
-    if list_scroll_height <= list_client_height {
-        bail!(
-            "{when}: the seeded rows do not exceed the list ({list_scroll_height}px of rows in a \
-             {list_client_height}px box), so this measurement cannot prove where scrolling \
-             happens; the window is taller than this journey can hold: {g}"
-        );
-    }
     let columns_bottom = point(&g, "columns", "bottom", when)?;
     if columns_bottom > inner + 1.0 {
         bail!(
             "{when}: the list ends at y={columns_bottom} in a {inner}px window; the list's \
              scrollbar is below the visible application: {g}"
+        );
+    }
+    // The rows are not just clipped: some box between them and the container
+    // clips them AND the rows overflow it — the scroll owner. The TaskList's
+    // own `overflow-x-auto` wrapper absorbs that overflow before the container
+    // sees it, so the owner is named by measurement along the rows' ancestor
+    // chain, as the board's column list is.
+    let chain = g
+        .get("chain")
+        .and_then(Value::as_array)
+        .with_context(|| format!("{when}: no ancestor chain was reported for the list's rows: {g}"))?
+        .clone();
+    let owner = chain.iter().find(|box_node| {
+        let scroll_height = box_node.get("scrollHeight").and_then(Value::as_f64).unwrap_or(0.0);
+        let client_height = box_node.get("clientHeight").and_then(Value::as_f64).unwrap_or(0.0);
+        scroll_height > client_height
+    });
+    let owner = owner.with_context(|| {
+        format!(
+            "{when}: none of the boxes that clip the list's rows ({chain:?}) overflows them, \
+             so this measurement cannot prove where scrolling happens; the window is taller \
+             than this journey can hold: {g}"
+        )
+    })?;
+    let owner_bottom = owner
+        .get("rect")
+        .and_then(|r| r.get("bottom"))
+        .and_then(Value::as_f64)
+        .with_context(|| format!("{when}: the list's scrolling box reported no bottom edge: {g}"))?;
+    if owner_bottom > inner + 1.0 {
+        bail!(
+            "{when}: the list's scrolling box ends at y={owner_bottom} in a {inner}px window; \
+             its scrollbar is below the visible application: {g}"
+        );
+    }
+    // The rows are not just clipped: the box that clips them scrolls them,
+    // and the page above it stays still.
+    let scrolled = page(
+        driver,
+        r#"
+          const columns = document.querySelector('[data-testid="kanban-columns"]');
+          const table = document.querySelector('[data-testid="task-list"]');
+          let node = table ? table.parentElement : null;
+          let owner = null;
+          while (node && columns.contains(node)) {
+            const s = getComputedStyle(node);
+            if ((s.overflowY === 'auto' || s.overflowY === 'scroll') && node.scrollHeight > node.clientHeight) {
+              owner = node;
+              break;
+            }
+            node = node.parentElement;
+          }
+          if (!owner) return { moved: false, pageStill: true, missing: true };
+          const main = document.querySelector('main');
+          const mainBefore = main.scrollTop;
+          const before = owner.scrollTop;
+          owner.scrollTop = owner.scrollHeight;
+          const reached = owner.scrollTop;
+          const moved = reached > before;
+          const pageStill = main.scrollTop === mainBefore;
+          owner.scrollTop = 0;
+          return { moved: moved, pageStill: pageStill, from: before, reached: reached };
+        "#,
+        vec![],
+    )
+    .await?;
+    if scrolled["moved"] != json!(true) || scrolled["pageStill"] != json!(true) {
+        bail!(
+            "{when}: the list's rows did not scroll inside their own box or they moved the \
+             page (measured {scrolled:?}): {g}"
         );
     }
     Ok(())
