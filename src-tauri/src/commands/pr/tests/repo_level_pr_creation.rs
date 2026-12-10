@@ -857,10 +857,19 @@ async fn jj_bookmark_tip_is_read_without_an_export() {
             "task-branch",
         ],
     );
-    assert_ne!(moved, repo.task_sha, "the fixture must have moved the bookmark");
+    assert_ne!(
+        moved, repo.task_sha,
+        "the fixture must have moved the bookmark"
+    );
 
-    let tip = jj_bookmark_tip(repo.dir(), "task-branch").await.expect("the tip is read");
-    assert_eq!(tip.as_deref(), Some(moved.as_str()), "the tip is the bookmark, not Git's stale refs");
+    let tip = jj_bookmark_tip(repo.dir(), "task-branch")
+        .await
+        .expect("the tip is read");
+    assert_eq!(
+        tip.as_deref(),
+        Some(moved.as_str()),
+        "the tip is the bookmark, not Git's stale refs"
+    );
     let git_dir = format!("--git-dir={}", repo.git_dir().display());
     let refs = StdCommand::new("git")
         .args([&git_dir, "for-each-ref", "refs/heads/task-branch"])
@@ -874,7 +883,9 @@ async fn jj_bookmark_tip_is_read_without_an_export() {
 
     // A branch the repository does not have is `None`, not an error.
     assert_eq!(
-        jj_bookmark_tip(repo.dir(), "task-gone").await.expect("read"),
+        jj_bookmark_tip(repo.dir(), "task-gone")
+            .await
+            .expect("read"),
         None
     );
 }
@@ -892,17 +903,42 @@ async fn jj_bookmark_tip_refuses_a_conflicted_bookmark() {
     jj_as_test_user(&repo.workspace, &["new", "-r", &base, "-m", "left"]);
     let left = jj(
         &repo.workspace,
-        &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", "@"],
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-T",
+            "commit_id",
+            "-r",
+            "@",
+        ],
     );
     jj_as_test_user(&repo.workspace, &["new", "-r", &base, "-m", "right"]);
     let right = jj(
         &repo.workspace,
-        &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", "@"],
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-T",
+            "commit_id",
+            "-r",
+            "@",
+        ],
     );
-    assert_ne!(left, right, "the fixture must have made two sibling commits");
+    assert_ne!(
+        left, right,
+        "the fixture must have made two sibling commits"
+    );
     // The state the two concurrent sets both change the bookmark from.
-    let before = jj(&repo.workspace, &["op", "log", "--no-graph", "-n", "1", "-T", "self.id()"]);
-    jj_as_test_user(&repo.workspace, &["bookmark", "set", "task-branch", "-r", &left]);
+    let before = jj(
+        &repo.workspace,
+        &["op", "log", "--no-graph", "-n", "1", "-T", "self.id()"],
+    );
+    jj_as_test_user(
+        &repo.workspace,
+        &["bookmark", "set", "task-branch", "-r", &left],
+    );
     jj_as_test_user(
         &repo.workspace,
         &[
@@ -930,7 +966,11 @@ async fn jj_bookmark_tip_refuses_a_conflicted_bookmark() {
     );
     let mut named: Vec<&str> = listed.lines().collect();
     named.sort_unstable();
-    assert_eq!(named.len(), 2, "the fixture must have conflicted the bookmark: {listed}");
+    assert_eq!(
+        named.len(),
+        2,
+        "the fixture must have conflicted the bookmark: {listed}"
+    );
     assert!(
         named.contains(&left.as_str()) && named.contains(&right.as_str()),
         "the bookmark must name both commits: {listed}"
@@ -964,17 +1004,36 @@ impl ColocatedJj {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path().join("repo");
         let worktree = tmp.path().join("worker");
-        jj(tmp.path(), &["git", "init", "--colocate", root.to_str().unwrap()]);
+        jj(
+            tmp.path(),
+            &["git", "init", "--colocate", root.to_str().unwrap()],
+        );
         std::fs::write(root.join("taskfile.txt"), "task work").unwrap();
         jj_as_test_user(&root, &["commit", "-m", "task commit"]);
         jj(&root, &["bookmark", "create", branch, "-r", "@-"]);
         let task_sha = jj(
             &root,
-            &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", &jj_exact_bookmark_revset(branch)],
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-T",
+                "commit_id",
+                "-r",
+                &jj_exact_bookmark_revset(branch),
+            ],
         );
-        git(&root, &["worktree", "add", "-q", worktree.to_str().unwrap(), branch]);
+        git(
+            &root,
+            &["worktree", "add", "-q", worktree.to_str().unwrap(), branch],
+        );
         assert!(root.join(".git").is_dir(), "the fixture must be colocated");
-        ColocatedJj { _tmp: tmp, root, worktree, task_sha }
+        ColocatedJj {
+            _tmp: tmp,
+            root,
+            worktree,
+            task_sha,
+        }
     }
 
     fn dir(&self) -> &str {
@@ -983,14 +1042,25 @@ impl ColocatedJj {
 
     /// What a Worker does: commit through Git in its own checkout.
     fn worker_commits(&self, message: &str) -> String {
-        git(&self.worktree, &["commit", "-q", "--allow-empty", "-m", message]);
+        git(
+            &self.worktree,
+            &["commit", "-q", "--allow-empty", "-m", message],
+        );
         git(&self.worktree, &["rev-parse", "HEAD"])
     }
 
     fn bookmark(&self, branch: &str) -> String {
         jj(
             &self.root,
-            &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", &jj_exact_bookmark_revset(branch)],
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-T",
+                "commit_id",
+                "-r",
+                &jj_exact_bookmark_revset(branch),
+            ],
         )
     }
 }
@@ -1002,11 +1072,25 @@ async fn colocated_tip_follows_a_branch_a_git_worker_moved() {
     let repo = ColocatedJj::new("task-branch");
     let moved = repo.worker_commits("worker commit");
     assert_ne!(moved, repo.task_sha);
-    assert_eq!(repo.bookmark("task-branch"), repo.task_sha, "the fixture must leave jj's bookmark behind Git");
+    assert_eq!(
+        repo.bookmark("task-branch"),
+        repo.task_sha,
+        "the fixture must leave jj's bookmark behind Git"
+    );
 
-    let tip = branch_tip_read_only(repo.dir(), "task-branch").await.expect("the tip is read");
-    assert_eq!(tip.as_deref(), Some(moved.as_str()), "the tip is Git's commit, not the stale bookmark");
-    assert_eq!(repo.bookmark("task-branch"), repo.task_sha, "the read must not import the move into jj");
+    let tip = branch_tip_read_only(repo.dir(), "task-branch")
+        .await
+        .expect("the tip is read");
+    assert_eq!(
+        tip.as_deref(),
+        Some(moved.as_str()),
+        "the tip is Git's commit, not the stale bookmark"
+    );
+    assert_eq!(
+        repo.bookmark("task-branch"),
+        repo.task_sha,
+        "the read must not import the move into jj"
+    );
 }
 
 /// A read the bound stops leaves no process behind: the Git it waits on
@@ -1019,16 +1103,30 @@ async fn a_tip_read_past_its_bound_kills_the_git_it_waits_on() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pid_file = dir.path().join("pid");
     let hung_git = dir.path().join("git");
-    crate::test_helpers::write_executable(&hung_git, &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 300\n", pid_file.display()));
+    crate::test_helpers::write_executable(
+        &hung_git,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 300\n",
+            pid_file.display()
+        ),
+    );
 
     let began = std::time::Instant::now();
     let err = test_programs::scope(
         [("git", hung_git)],
-        branch_tip_read_bounded(repo.dir(), "task-branch", std::time::Duration::from_millis(1500)),
+        branch_tip_read_bounded(
+            repo.dir(),
+            "task-branch",
+            std::time::Duration::from_millis(1500),
+        ),
     )
     .await
     .expect_err("a read past its bound is refused");
-    assert!(began.elapsed() < std::time::Duration::from_secs(5), "took {:?}", began.elapsed());
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        began.elapsed()
+    );
     assert!(err.contains("stopped"), "{err}");
 
     let pid: i32 = std::fs::read_to_string(&pid_file)
@@ -1040,7 +1138,10 @@ async fn a_tip_read_past_its_bound_kills_the_git_it_waits_on() {
     while process_alive(pid) && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(!process_alive(pid), "the git the read waited on is still running");
+    assert!(
+        !process_alive(pid),
+        "the git the read waited on is still running"
+    );
 }
 
 /// Whether `pid` runs. A zombie, or one being removed, has stopped.
@@ -1050,7 +1151,12 @@ fn process_alive(pid: i32) -> bool {
         return false;
     }
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with(['Z', 'X', 'x']),
+        Ok(stat) => !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with(['Z', 'X', 'x']),
         Err(_) => false,
     }
 }
@@ -1062,10 +1168,14 @@ fn process_alive(pid: i32) -> bool {
 async fn colocated_read_agrees_with_the_export_that_precedes_an_approval() {
     let repo = ColocatedJj::new("task-branch");
     let moved = repo.worker_commits("worker commit");
-    let read = branch_tip_read_only(repo.dir(), "task-branch").await.expect("the tip is read");
+    let read = branch_tip_read_only(repo.dir(), "task-branch")
+        .await
+        .expect("the tip is read");
 
     jj(&repo.root, &["--ignore-working-copy", "git", "export"]);
-    let mutating = git_branch_tip(repo.dir(), "task-branch").await.expect("the tip is read");
+    let mutating = git_branch_tip(repo.dir(), "task-branch")
+        .await
+        .expect("the tip is read");
     assert_eq!(
         mutating.as_deref(),
         Some(moved.as_str()),
@@ -1084,14 +1194,35 @@ async fn colocated_tip_follows_a_branch_git_moved_backwards() {
     let repo = ColocatedJj::new("task-branch");
     let moved = repo.worker_commits("worker commit");
     // An ordinary jj command imports Git's move into the bookmark.
-    jj(&repo.root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
-    assert_eq!(repo.bookmark("task-branch"), moved, "the fixture must import the move into jj");
+    jj(
+        &repo.root,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+    );
+    assert_eq!(
+        repo.bookmark("task-branch"),
+        moved,
+        "the fixture must import the move into jj"
+    );
     git(&repo.worktree, &["reset", "-q", "--hard", &repo.task_sha]);
-    assert_ne!(repo.bookmark("task-branch"), repo.task_sha, "the bookmark must disagree with Git");
+    assert_ne!(
+        repo.bookmark("task-branch"),
+        repo.task_sha,
+        "the bookmark must disagree with Git"
+    );
 
-    let tip = branch_tip_read_only(repo.dir(), "task-branch").await.expect("the tip is read");
-    assert_eq!(tip.as_deref(), Some(repo.task_sha.as_str()), "Git's ref, not the bookmark");
-    assert_eq!(repo.bookmark("task-branch"), moved, "the read must not move the bookmark");
+    let tip = branch_tip_read_only(repo.dir(), "task-branch")
+        .await
+        .expect("the tip is read");
+    assert_eq!(
+        tip.as_deref(),
+        Some(repo.task_sha.as_str()),
+        "Git's ref, not the bookmark"
+    );
+    assert_eq!(
+        repo.bookmark("task-branch"),
+        moved,
+        "the read must not move the bookmark"
+    );
 }
 
 /// A conflicted bookmark in a colocated repository has no tip, even
@@ -1101,20 +1232,66 @@ async fn colocated_tip_refuses_a_conflicted_bookmark() {
     let repo = ColocatedJj::new("task-branch");
     let base = repo.task_sha.clone();
     jj_as_test_user(&repo.root, &["new", "-r", &base, "-m", "left"]);
-    let left = jj(&repo.root, &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", "@"]);
+    let left = jj(
+        &repo.root,
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-T",
+            "commit_id",
+            "-r",
+            "@",
+        ],
+    );
     jj_as_test_user(&repo.root, &["new", "-r", &base, "-m", "right"]);
-    let right = jj(&repo.root, &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", "@"]);
-    let before = jj(&repo.root, &["op", "log", "--no-graph", "-n", "1", "-T", "self.id()"]);
+    let right = jj(
+        &repo.root,
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-T",
+            "commit_id",
+            "-r",
+            "@",
+        ],
+    );
+    let before = jj(
+        &repo.root,
+        &["op", "log", "--no-graph", "-n", "1", "-T", "self.id()"],
+    );
     jj_as_test_user(&repo.root, &["bookmark", "set", "task-branch", "-r", &left]);
     jj_as_test_user(
         &repo.root,
-        &["--ignore-working-copy", "bookmark", "set", "task-branch", "-r", &right, "--at-op", &before],
+        &[
+            "--ignore-working-copy",
+            "bookmark",
+            "set",
+            "task-branch",
+            "-r",
+            &right,
+            "--at-op",
+            &before,
+        ],
     );
     let named = jj(
         &repo.root,
-        &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id ++ \"\\n\"", "-r", "bookmarks(exact:\"task-branch\")"],
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-T",
+            "commit_id ++ \"\\n\"",
+            "-r",
+            "bookmarks(exact:\"task-branch\")",
+        ],
     );
-    assert_eq!(named.lines().count(), 2, "the fixture must have conflicted the bookmark: {named}");
+    assert_eq!(
+        named.lines().count(),
+        2,
+        "the fixture must have conflicted the bookmark: {named}"
+    );
 
     let err = branch_tip_read_only(repo.dir(), "task-branch")
         .await
@@ -1127,7 +1304,9 @@ async fn colocated_tip_refuses_a_conflicted_bookmark() {
 #[tokio::test]
 async fn non_colocated_tip_is_the_jj_bookmark() {
     let repo = NonColocatedJj::new("task-branch");
-    let tip = branch_tip_read_only(repo.dir(), "task-branch").await.expect("the tip is read");
+    let tip = branch_tip_read_only(repo.dir(), "task-branch")
+        .await
+        .expect("the tip is read");
     assert_eq!(tip.as_deref(), Some(repo.task_sha.as_str()));
 }
 
@@ -1140,15 +1319,45 @@ async fn commit_ancestry_reads_the_store_of_a_non_colocated_jj_repository() {
     let approved = repo.task_sha.clone();
 
     jj_as_test_user(&repo.workspace, &["new", "-m", "descendant"]);
-    let descendant = jj(&repo.workspace, &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", "@"]);
-    assert_eq!(commit_is_ancestor_read_only(repo.dir(), &approved, &descendant).await, Ok(true));
+    let descendant = jj(
+        &repo.workspace,
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-T",
+            "commit_id",
+            "-r",
+            "@",
+        ],
+    );
+    assert_eq!(
+        commit_is_ancestor_read_only(repo.dir(), &approved, &descendant).await,
+        Ok(true)
+    );
 
     jj_as_test_user(&repo.workspace, &["new", "root()", "-m", "replacement"]);
-    let replacement = jj(&repo.workspace, &["--ignore-working-copy", "log", "--no-graph", "-T", "commit_id", "-r", "@"]);
-    assert_eq!(commit_is_ancestor_read_only(repo.dir(), &approved, &replacement).await, Ok(false));
+    let replacement = jj(
+        &repo.workspace,
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-T",
+            "commit_id",
+            "-r",
+            "@",
+        ],
+    );
+    assert_eq!(
+        commit_is_ancestor_read_only(repo.dir(), &approved, &replacement).await,
+        Ok(false)
+    );
 
     let absent = "0".repeat(40);
-    assert!(commit_is_ancestor_read_only(repo.dir(), &approved, &absent).await.is_err());
+    assert!(commit_is_ancestor_read_only(repo.dir(), &approved, &absent)
+        .await
+        .is_err());
 }
 
 /// CR1: a Git repository nested inside an unrelated jj workspace is read
@@ -1158,17 +1367,30 @@ async fn commit_ancestry_reads_the_store_of_a_non_colocated_jj_repository() {
 async fn nested_git_repository_is_read_as_git_not_the_outer_bookmark() {
     let repo = NonColocatedJj::new("task-branch");
     let inner = repo.workspace.join("inner");
-    git(&repo.workspace, &["init", "-q", "-b", "main", inner.to_str().unwrap()]);
+    git(
+        &repo.workspace,
+        &["init", "-q", "-b", "main", inner.to_str().unwrap()],
+    );
     git(&inner, &["commit", "-q", "--allow-empty", "-m", "initial"]);
     git(&inner, &["checkout", "-q", "-b", "task-branch"]);
-    git(&inner, &["commit", "-q", "--allow-empty", "-m", "inner task commit"]);
+    git(
+        &inner,
+        &["commit", "-q", "--allow-empty", "-m", "inner task commit"],
+    );
     let inner_sha = git(&inner, &["rev-parse", "HEAD"]);
-    assert_ne!(inner_sha, repo.task_sha, "the fixture must give the two branches different commits");
+    assert_ne!(
+        inner_sha, repo.task_sha,
+        "the fixture must give the two branches different commits"
+    );
 
     let tip = branch_tip_read_only(inner.to_str().unwrap(), "task-branch")
         .await
         .expect("the tip is read");
-    assert_eq!(tip.as_deref(), Some(inner_sha.as_str()), "the inner Git branch, not the outer bookmark");
+    assert_eq!(
+        tip.as_deref(),
+        Some(inner_sha.as_str()),
+        "the inner Git branch, not the outer bookmark"
+    );
 }
 
 #[tokio::test]
@@ -1799,11 +2021,7 @@ impl MockGh {
     /// instead when the space-joined arguments are exactly `args`.
     /// The repository's default branch is `main` unless an answer
     /// says otherwise.
-    fn setup_answering(
-        pr_url: &str,
-        state_json: &str,
-        answers: &[(String, String)],
-    ) -> Self {
+    fn setup_answering(pr_url: &str, state_json: &str, answers: &[(String, String)]) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let bin_dir = tmp.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -2095,13 +2313,9 @@ async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
         slashit_durable_fs::Stage::Replace,
         std::io::ErrorKind::Other,
     );
-    let refused = save_attested_review_plan(
-        &state.task.tasks,
-        &state.storage,
-        task_id,
-        attested.clone(),
-    )
-    .await;
+    let refused =
+        save_attested_review_plan(&state.task.tasks, &state.storage, task_id, attested.clone())
+            .await;
     drop(fault);
     assert!(refused.is_err(), "the failed write is reported");
     assert!(
@@ -2109,7 +2323,9 @@ async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
         "an unpublished write is not reported as recorded"
     );
     assert_eq!(
-        state.task.tasks.read().await[&task_id].pr_review_plan.as_ref(),
+        state.task.tasks.read().await[&task_id]
+            .pr_review_plan
+            .as_ref(),
         Some(&stored),
         "shared state keeps the previous plan"
     );
@@ -2119,18 +2335,16 @@ async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
         slashit_durable_fs::Stage::SyncDirectory,
         std::io::ErrorKind::Other,
     );
-    let unconfirmed = save_attested_review_plan(
-        &state.task.tasks,
-        &state.storage,
-        task_id,
-        attested.clone(),
-    )
-    .await;
+    let unconfirmed =
+        save_attested_review_plan(&state.task.tasks, &state.storage, task_id, attested.clone())
+            .await;
     drop(fault);
     let message = unconfirmed.expect_err("the unconfirmed write is reported");
     assert!(message.contains("is recorded"), "{message}");
     assert_eq!(
-        state.task.tasks.read().await[&task_id].pr_review_plan.as_ref(),
+        state.task.tasks.read().await[&task_id]
+            .pr_review_plan
+            .as_ref(),
         Some(&attested),
         "shared state follows the visible file"
     );
@@ -2194,8 +2408,7 @@ mod human_review_gate {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn generic_pr_creation_refuses_an_unapproved_human_review_task_without_side_effects(
-    ) {
+    async fn generic_pr_creation_refuses_an_unapproved_human_review_task_without_side_effects() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -2241,8 +2454,7 @@ mod human_review_gate {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn bulk_creation_refuses_the_unreviewed_task_and_still_delivers_the_eligible_one()
-    {
+    async fn bulk_creation_refuses_the_unreviewed_task_and_still_delivers_the_eligible_one() {
         let _guard = PATH_LOCK.lock().await;
         let unreviewed = RepoFixture::new();
         point_origin_at_github(&unreviewed);
@@ -2269,8 +2481,7 @@ mod human_review_gate {
         .await;
 
         let outcomes =
-            bulk_create_prs_inner(&state, &[refused_id.to_string(), done_id.to_string()])
-                .await;
+            bulk_create_prs_inner(&state, &[refused_id.to_string(), done_id.to_string()]).await;
 
         assert_eq!(outcomes.len(), 2);
         assert_eq!(
@@ -2331,8 +2542,7 @@ mod human_review_gate {
     /// was AiReview, so the check made after the owners are ended must
     /// refuse the request before anything is pushed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_review_that_moves_the_task_to_human_review_while_ended_is_refused_before_any_push(
-    ) {
+    async fn a_review_that_moves_the_task_to_human_review_while_ended_is_refused_before_any_push() {
         use crate::test_helpers::attach_test_executor;
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
@@ -2447,9 +2657,7 @@ mod human_review_gate {
 #[cfg(unix)]
 mod human_review_delivery {
     use super::*;
-    use crate::commands::human_review::{
-        approve_again, approve_shown, retry_delivery, PrDelivery,
-    };
+    use crate::commands::human_review::{approve_again, approve_shown, retry_delivery, PrDelivery};
 
     const PR_URL: &str = "https://github.com/testorg/testrepo/pull/7";
 
@@ -2654,7 +2862,10 @@ mod human_review_delivery {
             let reply = fx.ask("open_pr").await;
             assert!(!reply.ok);
             let error = reply.error.unwrap_or_default();
-            assert!(error.contains("not approved exactly this commit"), "{error}");
+            assert!(
+                error.contains("not approved exactly this commit"),
+                "{error}"
+            );
 
             // Asking for approval records a question, never an approval.
             let approval = fx.asked("approve").await;
@@ -2662,7 +2873,9 @@ mod human_review_delivery {
             fx.refused(approval, "does not authorize opening").await;
             fx.refused(Uuid::new_v4(), "no such request").await;
 
-            fx.person(approval, true).await.expect("approved by a person");
+            fx.person(approval, true)
+                .await
+                .expect("approved by a person");
             let id = fx.asked("open_pr").await;
             fx.refused(id, "has not authorized").await;
             fx.person(id, false).await.expect("refused by a person");
@@ -2765,7 +2978,9 @@ mod human_review_delivery {
             fx.state.task.tasks.write().await.insert(fx.task_id, loaded);
 
             fx.refused(id, "already used").await;
-            fx.person(id, true).await.expect("repeating a click is harmless");
+            fx.person(id, true)
+                .await
+                .expect("repeating a click is harmless");
             fx.refused(id, "already used").await;
             fx.nothing_was_published();
         }
@@ -2811,7 +3026,8 @@ mod human_review_delivery {
 
             // A request nobody decided in time cannot be decided.
             let next = fx.asked("open_pr").await;
-            fx.amend(move |t| t.agent_requests[1].expires_at = past).await;
+            fx.amend(move |t| t.agent_requests[1].expires_at = past)
+                .await;
             assert!(fx.person(next, true).await.is_err());
             fx.refused(next, "expired").await;
             fx.nothing_was_published();
@@ -2824,7 +3040,9 @@ mod human_review_delivery {
             let id = fx.asked("open_pr").await;
             let other = "89abcdef0123456789abcdef0123456789abcdef";
             assert!(
-                decide(&fx.state, fx.task_id, id, other, true).await.is_err(),
+                decide(&fx.state, fx.task_id, id, other, true)
+                    .await
+                    .is_err(),
                 "a decision names the commit that was shown"
             );
             fx.person(id, true).await.expect("authorized");
@@ -2930,14 +3148,20 @@ mod human_review_delivery {
             assert!(error.contains("saved but not confirmed durable"), "{error}");
             assert!(!error.contains("could not record it"), "{error}");
             assert_eq!(fx.saved().await.authoritative_pr_url(), Some(PR_URL));
-            assert!(matches!(used_outcome(&fx).await, UseOutcome::PrUnsettled { .. }));
+            assert!(matches!(
+                used_outcome(&fx).await,
+                UseOutcome::PrUnsettled { .. }
+            ));
             fx.refused(id, "already used").await;
         }
 
         #[tokio::test]
         async fn an_outcome_that_cannot_be_saved_still_reports_the_pull_request() {
             for (stage, says) in [
-                (slashit_durable_fs::Stage::Replace, "could not save this outcome"),
+                (
+                    slashit_durable_fs::Stage::Replace,
+                    "could not save this outcome",
+                ),
                 (
                     slashit_durable_fs::Stage::SyncDirectory,
                     "saved on the request, but not confirmed durable",
@@ -2967,7 +3191,11 @@ mod human_review_delivery {
                 fx.repo.checkout.to_str().unwrap(),
                 move || {
                     let mut tasks = state.task.tasks.try_write().expect("unlocked");
-                    tasks.get_mut(&task_id).unwrap().human_review.record_arrival();
+                    tasks
+                        .get_mut(&task_id)
+                        .unwrap()
+                        .human_review
+                        .record_arrival();
                 },
             );
             let error = fx.open(fx.task_id, id).await.error.unwrap_or_default();
@@ -2983,12 +3211,18 @@ mod human_review_delivery {
             crate::commands::pr::before_gate_hook::arm(
                 fx.repo.checkout.to_str().unwrap(),
                 move || {
-                    git(&checkout, &["remote", "set-url", "--push", "origin", "/nowhere"]);
+                    git(
+                        &checkout,
+                        &["remote", "set-url", "--push", "origin", "/nowhere"],
+                    );
                 },
             );
             let error = fx.open(fx.task_id, id).await.error.unwrap_or_default();
             assert!(error.contains("a push was started"), "{error}");
-            assert!(matches!(used_outcome(&fx).await, UseOutcome::Unconfirmed { .. }));
+            assert!(matches!(
+                used_outcome(&fx).await,
+                UseOutcome::Unconfirmed { .. }
+            ));
         }
 
         #[tokio::test]
@@ -3001,7 +3235,10 @@ mod human_review_delivery {
             let guard = unsynced();
             let error = fx.ask("open_pr").await.error.unwrap_or_default();
             drop(guard);
-            assert!(error.contains("is filed, but not confirmed durable"), "{error}");
+            assert!(
+                error.contains("is filed, but not confirmed durable"),
+                "{error}"
+            );
             let id = fx.asked("open_pr").await;
             assert_eq!(fx.task().await.agent_requests.len(), 1);
 
@@ -3142,8 +3379,7 @@ mod human_review_delivery {
     /// explicit publication admission is granted, and neither changes the
     /// Task's Human Review record or status.
     #[tokio::test(flavor = "multi_thread")]
-    async fn only_the_explicit_publication_admission_passes_an_unapproved_human_review_task(
-    ) {
+    async fn only_the_explicit_publication_admission_passes_an_unapproved_human_review_task() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -3245,20 +3481,33 @@ mod human_review_delivery {
         )
         .await;
         let pr_url = "https://github.com/BarraDev/slashit/pull/9001";
-        let before = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+        let before = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .cloned()
+            .unwrap();
 
         for project in state.project.projects.write().await.values_mut() {
             project.removed_at = Some(chrono::Utc::now());
         }
         match link_pr_to_task_reserved(&state, task_id, pr_url, None).await {
-            Err(PrLinkFailure::NotRecorded(message)) => assert_eq!(
-                message,
-                crate::domain::project::PROJECT_REMOVED_REFUSAL
-            ),
+            Err(PrLinkFailure::NotRecorded(message)) => {
+                assert_eq!(message, crate::domain::project::PROJECT_REMOVED_REFUSAL)
+            }
             Err(_) => panic!("a removed Project's link was not refused as NotRecorded"),
             Ok(()) => panic!("a removed Project's Task accepted a pull request link"),
         }
-        let after = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+        let after = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .cloned()
+            .unwrap();
         assert_eq!(
             serde_json::to_value(&after).unwrap(),
             serde_json::to_value(&before).unwrap(),
@@ -3284,8 +3533,7 @@ mod human_review_delivery {
         let _guard = PATH_LOCK.lock().await;
         let mock = MockGh::setup("unused", "{}");
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-sync-removed"), TaskStatus::Done).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-sync-removed"), TaskStatus::Done).await;
         for project in state.project.projects.write().await.values_mut() {
             project.removed_at = Some(chrono::Utc::now());
         }
@@ -3316,28 +3564,36 @@ mod human_review_delivery {
         let _guard = PATH_LOCK.lock().await;
         let mock = MockGh::setup("unused", "{}");
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-analyze-removed"), TaskStatus::HumanReview)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-analyze-removed"),
+            TaskStatus::HumanReview,
+        )
+        .await;
         {
             let mut tasks = state.task.tasks.write().await;
             let task = tasks.get_mut(&task_id).unwrap();
             task.pr_url = Some("https://github.com/testorg/testrepo/pull/19".into());
         }
-        let before = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+        let before = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .cloned()
+            .unwrap();
         for project in state.project.projects.write().await.values_mut() {
             project.removed_at = Some(chrono::Utc::now());
         }
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let refusal = analyze_pr_comments(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect_err("a removed Project's comments are not analyzed");
+        let refusal =
+            analyze_pr_comments(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect_err("a removed Project's comments are not analyzed");
 
         assert_eq!(refusal, crate::domain::project::PROJECT_REMOVED_REFUSAL);
         assert_eq!(mock.read_log(), "", "no GitHub call was made");
@@ -3368,9 +3624,13 @@ mod human_review_delivery {
         let _guard = PATH_LOCK.lock().await;
         let mock = MockGh::setup("unused", "{}");
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-discuss-removed"), TaskStatus::HumanReview)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-discuss-removed"),
+            TaskStatus::HumanReview,
+        )
+        .await;
         {
             let mut tasks = state.task.tasks.write().await;
             let task = tasks.get_mut(&task_id).unwrap();
@@ -3378,7 +3638,14 @@ mod human_review_delivery {
             // No worktree: the removal, not a missing checkout, must be the refusal.
             task.worktree_path = None;
         }
-        let before = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+        let before = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .cloned()
+            .unwrap();
         for project in state.project.projects.write().await.values_mut() {
             project.removed_at = Some(chrono::Utc::now());
         }
@@ -3440,14 +3707,24 @@ mod human_review_delivery {
         let moved = format!(r#"{{"headRefOid":"{}"}}"#, "b".repeat(40));
         let mock = MockGh::setup("unused", &moved);
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-save-instructions"), TaskStatus::HumanReview)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-save-instructions"),
+            TaskStatus::HumanReview,
+        )
+        .await;
         let (_, mut plan) = crate::test_helpers::create_test_pr_review_setup();
         plan.analyzed_head_oid = Some("a".repeat(40));
         plan.analyzed_at = Some(chrono::Utc::now());
-        state.task.tasks.write().await.get_mut(&task_id).unwrap().pr_review_plan =
-            Some(plan.clone());
+        state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&task_id)
+            .unwrap()
+            .pr_review_plan = Some(plan.clone());
         let app = tauri::test::mock_app();
         app.manage(state);
         let stored_plan = || async {
@@ -3492,9 +3769,13 @@ mod human_review_delivery {
         let _guard = PATH_LOCK.lock().await;
         let mock = MockGh::setup("unused", "{}");
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-address-removed"), TaskStatus::HumanReview)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-address-removed"),
+            TaskStatus::HumanReview,
+        )
+        .await;
         for project in state.project.projects.write().await.values_mut() {
             project.removed_at = Some(chrono::Utc::now());
         }
@@ -3546,13 +3827,10 @@ mod human_review_delivery {
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let refusal = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect_err("a removed Project's pull request state is not recorded");
+        let refusal =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect_err("a removed Project's pull request state is not recorded");
 
         assert!(
             refusal.contains(crate::domain::project::PROJECT_REMOVED_REFUSAL),
@@ -3578,8 +3856,7 @@ mod human_review_delivery {
     /// that is not approved, whether or not a commit was bound, and to
     /// nothing else. A locked task map is refused, not assumed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_push_gate_human_review_rule_refuses_only_an_unapproved_human_review_task()
-    {
+    async fn the_push_gate_human_review_rule_refuses_only_an_unapproved_human_review_task() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -3609,8 +3886,7 @@ mod human_review_delivery {
                 Some("0123456789abcdef0123456789abcdef01234567".to_string()),
                 chrono::Utc::now(),
             );
-        refuse_unapproved_human_review_now(&state, task_id)
-            .expect("an approved task passes");
+        refuse_unapproved_human_review_now(&state, task_id).expect("an approved task passes");
 
         state
             .task
@@ -3754,7 +4030,9 @@ mod human_review_delivery {
             "the external push was never sent"
         );
         assert!(
-            state.task.tasks.read().await[&task_id].pr_publication.is_none(),
+            state.task.tasks.read().await[&task_id]
+                .pr_publication
+                .is_none(),
             "the failed pre-push write did not publish a record"
         );
     }
@@ -4004,8 +4282,7 @@ mod human_review_delivery {
     /// The branch moving after the check cannot change what is published:
     /// the push names the approved object ID.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_branch_that_moves_during_delivery_still_publishes_only_the_approved_commit()
-    {
+    async fn a_branch_that_moves_during_delivery_still_publishes_only_the_approved_commit() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -4202,8 +4479,7 @@ mod human_review_delivery {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_approval_without_a_recorded_commit_is_not_published_for_a_task_with_a_branch(
-    ) {
+    async fn an_approval_without_a_recorded_commit_is_not_published_for_a_task_with_a_branch() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -4445,8 +4721,7 @@ mod human_review_delivery {
     /// approval it would describe is no longer current, and a task
     /// moved back into Human Review by hand would show it as one.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_delivery_refused_because_its_approval_was_withdrawn_leaves_no_error_behind()
-    {
+    async fn a_delivery_refused_because_its_approval_was_withdrawn_leaves_no_error_behind() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -4488,10 +4763,8 @@ mod human_review_delivery {
             ),
         );
 
-        let delivery = test_programs::scope(
-            [("git", fake_git.clone())],
-            retry_delivery(&state, task_id),
-        );
+        let delivery =
+            test_programs::scope([("git", fake_git.clone())], retry_delivery(&state, task_id));
         let withdraw = async {
             while !started.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4966,8 +5239,7 @@ mod human_review_delivery {
     /// Delivery refuses them until a person approves the new commit, and
     /// the earlier decision stays on the record.
     #[tokio::test(flavor = "multi_thread")]
-    async fn fixes_committed_after_an_earlier_approval_are_covered_only_by_a_new_approval()
-    {
+    async fn fixes_committed_after_an_earlier_approval_are_covered_only_by_a_new_approval() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -5041,8 +5313,7 @@ mod human_review_delivery {
     /// A task awaiting its decision is not published by any creation path
     /// while a pull request is open for its branch.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unapproved_review_with_an_open_pull_request_is_not_pushed_by_any_creation_path(
-    ) {
+    async fn an_unapproved_review_with_an_open_pull_request_is_not_pushed_by_any_creation_path() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -5093,8 +5364,8 @@ mod human_review_delivery {
     /// looked up, after the delivery has its reservation. The approved
     /// commit must not be published afterwards.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_approval_withdrawn_while_the_existing_pull_request_is_looked_up_publishes_nothing(
-    ) {
+    async fn an_approval_withdrawn_while_the_existing_pull_request_is_looked_up_publishes_nothing()
+    {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         point_origin_at_github(&repo);
@@ -5105,8 +5376,7 @@ mod human_review_delivery {
         let tmp = tempfile::tempdir().expect("tempdir");
         let started = tmp.path().join("started");
         let release = tmp.path().join("release");
-        let hold =
-            format!("touch {started:?}; while [ ! -f {release:?} ]; do sleep 0.02; done; ");
+        let hold = format!("touch {started:?}; while [ ! -f {release:?} ]; do sleep 0.02; done; ");
         let mock = MockGh::setup_answering(
             PR_URL,
             r#"{"state":"OPEN"}"#,
@@ -5498,9 +5768,7 @@ fn pr_of(branch: &str, json: &str) -> (String, String) {
 fn merged_into(branch: &str, base: &str) -> (String, String) {
     pr_of(
         branch,
-        &format!(
-            r#"[{{"state":"MERGED","baseRefName":"{base}","isCrossRepository":false}}]"#
-        ),
+        &format!(r#"[{{"state":"MERGED","baseRefName":"{base}","isCrossRepository":false}}]"#),
     )
 }
 
@@ -6031,8 +6299,7 @@ async fn an_unstacked_task_opens_its_pull_request_against_the_default_branch() {
             r#"{"state":"OPEN"}"#,
         );
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_origin_task(&state, &repo, origin.clone(), with_dependency).await;
+        let task_id = seed_origin_task(&state, &repo, origin.clone(), with_dependency).await;
 
         let result = create_pr_inner(&state, &task_id.to_string()).await;
 
@@ -6104,8 +6371,7 @@ async fn existing_pr_lookups(
 ) {
     let dir = tempfile::tempdir().expect("tempdir");
     let working_dir = dir.path().to_str().unwrap();
-    let mock =
-        MockGh::setup_answering("unused", "{}", &[any_pr_list_of("task-branch", json)]);
+    let mock = MockGh::setup_answering("unused", "{}", &[any_pr_list_of("task-branch", json)]);
     let lenient = find_existing_pr_for_branch(working_dir, "task-branch").await;
     let strict = find_existing_pr_for_branch_strict(working_dir, "task-branch").await;
     (lenient, strict, mock.read_log())
@@ -6121,7 +6387,11 @@ async fn the_lenient_existing_pr_lookup_refuses_an_empty_branch_before_asking_gh
     let result = find_existing_pr_for_branch(dir.path().to_str().unwrap(), " \t").await;
 
     assert_eq!(result, Err("Task branch is empty".to_string()));
-    assert!(!mock.read_log().contains("pr\nlist"), "{log}", log = mock.read_log());
+    assert!(
+        !mock.read_log().contains("pr\nlist"),
+        "{log}",
+        log = mock.read_log()
+    );
 }
 
 #[cfg(unix)]
@@ -6145,8 +6415,16 @@ async fn an_existing_pr_lookup_is_bounded_when_gh_stops_answering() {
     .expect_err("a timed-out lookup is not an empty PR list");
 
     assert!(error.contains("deadline"), "{error}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
-    assert!(mock.read_log().contains("pr\nlist"), "gh was not called: {}", mock.read_log());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        mock.read_log().contains("pr\nlist"),
+        "gh was not called: {}",
+        mock.read_log()
+    );
 }
 
 /// `gh pr list --head` matches the head branch by name only, so a
@@ -6216,8 +6494,7 @@ async fn the_existing_pr_lookups_prefer_the_tasks_own_pull_request_over_a_newer_
 async fn the_existing_pr_lookups_fail_on_a_pull_request_listed_without_its_fork_status() {
     let _guard = PATH_LOCK.lock().await;
     let (lenient, strict, log) =
-        existing_pr_lookups(r#"[{"url":"https://github.com/testorg/testrepo/pull/94"}]"#)
-            .await;
+        existing_pr_lookups(r#"[{"url":"https://github.com/testorg/testrepo/pull/94"}]"#).await;
 
     let strict = strict.expect_err("an entry of unknown origin must not be linked");
     assert!(strict.contains("isCrossRepository"), "{strict}\n{log}");
@@ -6232,8 +6509,7 @@ async fn the_existing_pr_lookups_fail_on_a_pull_request_listed_without_its_fork_
 #[tokio::test(flavor = "multi_thread")]
 async fn the_existing_pr_lookups_fail_on_a_full_list_of_fork_pull_requests() {
     let _guard = PATH_LOCK.lock().await;
-    let fork =
-        r#"{"url":"https://github.com/testorg/testrepo/pull/95","isCrossRepository":true}"#;
+    let fork = r#"{"url":"https://github.com/testorg/testrepo/pull/95","isCrossRepository":true}"#;
     let (lenient, strict, log) =
         existing_pr_lookups(&format!("[{}]", vec![fork; 30].join(","))).await;
 
@@ -6282,8 +6558,7 @@ async fn bulk_create_prs_applies_the_same_contract_as_create_pr() {
     )
     .await;
 
-    let outcomes =
-        bulk_create_prs_inner(&state, &[task_a.to_string(), task_b.to_string()]).await;
+    let outcomes = bulk_create_prs_inner(&state, &[task_a.to_string(), task_b.to_string()]).await;
 
     assert_eq!(outcomes.len(), 2);
     assert!(
@@ -6563,10 +6838,7 @@ mod stack_restack {
 
     /// [`merged_parent_answers`], with `listed` as the commits the
     /// REST API lists for the pull request.
-    fn merged_parent_answers_listing(
-        landed: &Landed,
-        listed: &[String],
-    ) -> Vec<(String, String)> {
+    fn merged_parent_answers_listing(landed: &Landed, listed: &[String]) -> Vec<(String, String)> {
         let view = format!(
             r#"{{"state":"MERGED","baseRefName":"main","headRefName":"task-parent","isCrossRepository":false,"mergeCommit":{{"oid":"{}"}}"#,
             landed.merge_commit,
@@ -6574,7 +6846,8 @@ mod stack_restack {
         vec![
             any_pr_list_of("task-parent", MERGED_PARENT),
             (
-                "pr view 7 --json state,baseRefName,headRefName,isCrossRepository,mergeCommit".to_string(),
+                "pr view 7 --json state,baseRefName,headRefName,isCrossRepository,mergeCommit"
+                    .to_string(),
                 format!("printf '%s' '{view}}}'"),
             ),
             (
@@ -6591,8 +6864,7 @@ mod stack_restack {
         landed: &Landed,
         base_commit: Option<&str>,
     ) -> Uuid {
-        let task_id =
-            seed_origin_task(state, &landed.repo, stacked_on_parent(), true).await;
+        let task_id = seed_origin_task(state, &landed.repo, stacked_on_parent(), true).await;
         let mut tasks = state.task.tasks.write().await;
         let task = tasks.get_mut(&task_id).unwrap();
         // Not Human Review: a pull request for a task awaiting a decision
@@ -6716,8 +6988,7 @@ mod stack_restack {
     /// the parent had more commits after the task forked, make no
     /// difference.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unpublished_task_is_restacked_onto_the_default_branch_its_parent_landed_on()
-    {
+    async fn an_unpublished_task_is_restacked_onto_the_default_branch_its_parent_landed_on() {
         let _guard = PATH_LOCK.lock().await;
         let cases = [
             ("squash, parent kept", Spec::new(Landing::Squash)),
@@ -6752,8 +7023,7 @@ mod stack_restack {
                 &merged_parent_answers(&landed),
             );
             let (state, _tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
             let parent_task_id = seed_task(
                 &state,
                 landed.repo.checkout.to_str().unwrap(),
@@ -6780,9 +7050,9 @@ mod stack_restack {
                     admitted_commit: landed.base_commit.clone(),
                     dependencies: vec![crate::domain::task::DependencyAdmission {
                         task_id: parent_task_id,
-                        requirement: crate::domain::task::DependencyRequirement::Commits(
-                            vec![landed.base_commit.clone()],
-                        ),
+                        requirement: crate::domain::task::DependencyRequirement::Commits(vec![
+                            landed.base_commit.clone(),
+                        ]),
                     }],
                 });
             }
@@ -6914,9 +7184,9 @@ mod stack_restack {
                 admitted_commit: landed.base_commit.clone(),
                 dependencies: vec![crate::domain::task::DependencyAdmission {
                     task_id: parent_task_id,
-                    requirement: crate::domain::task::DependencyRequirement::Commits(vec![
-                        landed.base_commit.clone(),
-                    ]),
+                    requirement: crate::domain::task::DependencyRequirement::Commits(vec![landed
+                        .base_commit
+                        .clone()]),
                 }],
             });
             task.status = TaskStatus::HumanReview;
@@ -7041,8 +7311,7 @@ mod stack_restack {
                 &merged_parent_answers(&landed),
             );
             let (state, _tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
             let parent_task_id = seed_task(
                 &state,
                 landed.repo.checkout.to_str().unwrap(),
@@ -7065,9 +7334,9 @@ mod stack_restack {
                 admitted_commit: landed.child_tip.clone(),
                 dependencies: vec![crate::domain::task::DependencyAdmission {
                     task_id: parent_task_id,
-                    requirement: crate::domain::task::DependencyRequirement::Commits(vec![
-                        landed.base_commit.clone(),
-                    ]),
+                    requirement: crate::domain::task::DependencyRequirement::Commits(vec![landed
+                        .base_commit
+                        .clone()]),
                 }],
             };
             {
@@ -7180,8 +7449,7 @@ mod stack_restack {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_required_non_parent_commit_missing_from_landed_base_refuses_without_mutation(
-    ) {
+    async fn a_required_non_parent_commit_missing_from_landed_base_refuses_without_mutation() {
         let _guard = PATH_LOCK.lock().await;
         let landed = land(Spec::new(Landing::Squash));
         let mock = MockGh::setup_answering(
@@ -7225,21 +7493,20 @@ mod stack_restack {
                 dependencies: vec![
                     crate::domain::task::DependencyAdmission {
                         task_id: parent_task_id,
-                        requirement: crate::domain::task::DependencyRequirement::Commits(
-                            vec![landed.base_commit.clone()],
-                        ),
+                        requirement: crate::domain::task::DependencyRequirement::Commits(vec![
+                            landed.base_commit.clone(),
+                        ]),
                     },
                     crate::domain::task::DependencyAdmission {
                         task_id: other_dependency_id,
-                        requirement: crate::domain::task::DependencyRequirement::Commits(
-                            vec![landed.pr_commits[0].clone()],
-                        ),
+                        requirement: crate::domain::task::DependencyRequirement::Commits(vec![
+                            landed.pr_commits[0].clone(),
+                        ]),
                     },
                 ],
             });
         }
-        let record_before =
-            serde_json::to_value(&state.task.tasks.read().await[&task_id]).unwrap();
+        let record_before = serde_json::to_value(&state.task.tasks.read().await[&task_id]).unwrap();
         let refs_before = git(
             &landed.repo.checkout,
             &["for-each-ref", "--format=%(refname) %(objectname)"],
@@ -7329,8 +7596,7 @@ mod stack_restack {
                 &merged_parent_answers(&landed),
             );
             let (state, _tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
 
             let error = create_pr_inner(&state, &task_id.to_string())
                 .await
@@ -7566,16 +7832,11 @@ mod stack_restack {
                 &merged_parent_answers(&landed),
             );
             let (state, _tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
             if dependent_task {
                 let project_id = state.task.tasks.read().await[&task_id].project_id;
-                let mut grandchild = create_test_task_full(
-                    "grandchild work",
-                    project_id,
-                    TaskStatus::InProgress,
-                    1,
-                );
+                let mut grandchild =
+                    create_test_task_full("grandchild work", project_id, TaskStatus::InProgress, 1);
                 grandchild.branch_name = Some("task-grandchild".to_string());
                 grandchild.branch_origin = Some(crate::domain::BranchOrigin::Stacked {
                     parent_branch: "task-branch".to_string(),
@@ -7964,8 +8225,7 @@ mod stack_restack {
     /// leaves the backup as it is. A `post-rewrite` hook locks the
     /// backup ref so that deleting it fails.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_backup_that_cannot_be_deleted_after_recording_does_not_hold_up_the_pull_request(
-    ) {
+    async fn a_backup_that_cannot_be_deleted_after_recording_does_not_hold_up_the_pull_request() {
         let _guard = PATH_LOCK.lock().await;
         let landed = land(Spec::new(Landing::Squash));
         let mock = MockGh::setup_answering(
@@ -8182,10 +8442,7 @@ mod stack_restack {
             Leftover::PartlyResolvedStop,
         ] {
             let landed = land(Spec {
-                parent_touches_a_second_file: matches!(
-                    leftover,
-                    Leftover::PartlyResolvedStop
-                ),
+                parent_touches_a_second_file: matches!(leftover, Leftover::PartlyResolvedStop),
                 ..Spec::new(Landing::Squash)
             });
             let mock = MockGh::setup_answering(
@@ -8194,8 +8451,7 @@ mod stack_restack {
                 &merged_parent_answers(&landed),
             );
             let (state, _tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
             let backup = backup_ref(task_id);
             let wt = &landed.worktree;
             let start_rebase = || {
@@ -8409,14 +8665,14 @@ mod stack_restack {
                                 std::fs::read_to_string(wt.join("m.txt")).unwrap(),
                                 "edited\n"
                             );
-                            assert_eq!(
-                                std::fs::read_to_string(wt.join("n.txt")).unwrap(),
-                                "new\n"
-                            );
+                            assert_eq!(std::fs::read_to_string(wt.join("n.txt")).unwrap(), "new\n");
                         }
                         _ => {}
                     }
-                    assert!(mid_operation(wt), "{leftover:?}: a rebase that is not provably SlashIt's is not aborted");
+                    assert!(
+                        mid_operation(wt),
+                        "{leftover:?}: a rebase that is not provably SlashIt's is not aborted"
+                    );
                     assert_eq!(
                         ref_at(&landed.repo.checkout, &backup).as_deref(),
                         Some(landed.child_tip.as_str()),
@@ -8653,11 +8909,9 @@ mod stack_restack {
                     seen = seen_file.display()
                 ),
             ));
-            let mock =
-                MockGh::setup_answering(CHILD_PR_URL, r#"{"state":"OPEN"}"#, &answers);
+            let mock = MockGh::setup_answering(CHILD_PR_URL, r#"{"state":"OPEN"}"#, &answers);
             let (state, tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
             state
                 .task
                 .tasks
@@ -8885,7 +9139,10 @@ mod stack_restack {
             let Err(refusal) = p.restack().await else {
                 panic!("an unresolved review fix must refuse the restack");
             };
-            assert!(refusal.contains("unresolved"), "the refusal must say why: {refusal}");
+            assert!(
+                refusal.contains("unresolved"),
+                "the refusal must say why: {refusal}"
+            );
             assert_eq!(p.remote_child(), before, "nothing was pushed");
         }
 
@@ -8973,11 +9230,9 @@ mod stack_restack {
                 format!("pr edit {CHILD_NUMBER} --base main"),
                 format!("printf main > {}", base_file.display()),
             ));
-            let mock =
-                MockGh::setup_answering(CHILD_PR_URL, r#"{"state":"OPEN"}"#, &answers);
+            let mock = MockGh::setup_answering(CHILD_PR_URL, r#"{"state":"OPEN"}"#, &answers);
             let (state, tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
             Pub {
                 landed,
                 state,
@@ -9102,8 +9357,7 @@ mod stack_restack {
         /// A merge-commit landing needs neither a rewrite nor a
         /// retarget for a branch with no pull request.
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_pushed_child_without_a_pull_request_after_a_merge_commit_needs_nothing()
-        {
+        async fn a_pushed_child_without_a_pull_request_after_a_merge_commit_needs_nothing() {
             let _guard = PATH_LOCK.lock().await;
             let p = pushed_without_pr(Spec::new(Landing::Merge)).await;
             assert_eq!(p.status().await.unwrap(), None);
@@ -9181,8 +9435,7 @@ mod stack_restack {
         /// The remote moved after approval: the exact lease refuses and
         /// the other actor's work is intact; the backup keeps the tip.
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_remote_that_moved_after_approval_is_not_overwritten_without_a_pull_request(
-        ) {
+        async fn a_remote_that_moved_after_approval_is_not_overwritten_without_a_pull_request() {
             let _guard = PATH_LOCK.lock().await;
             let p = pushed_without_pr(Spec::new(Landing::Squash)).await;
             let hub = p.landed.repo._tmp.path().join("hub");
@@ -9274,12 +9527,8 @@ mod stack_restack {
             let _guard = PATH_LOCK.lock().await;
             let p = published(Spec::new(Landing::Squash), "task-parent").await;
             let project_id = p.task().await.project_id;
-            let mut grandchild = create_test_task_full(
-                "grandchild work",
-                project_id,
-                TaskStatus::InProgress,
-                1,
-            );
+            let mut grandchild =
+                create_test_task_full("grandchild work", project_id, TaskStatus::InProgress, 1);
             grandchild.branch_name = Some("task-grandchild".to_string());
             grandchild.branch_origin = Some(crate::domain::BranchOrigin::Stacked {
                 parent_branch: "task-branch".to_string(),
@@ -9867,8 +10116,7 @@ mod stack_restack {
         /// that was not rewritten yet, and Discard works only where the
         /// branch needs no moving back.
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_task_without_a_worktree_recovers_only_where_nothing_has_to_be_checked_out(
-        ) {
+        async fn a_task_without_a_worktree_recovers_only_where_nothing_has_to_be_checked_out() {
             let _guard = PATH_LOCK.lock().await;
             // Recorded: Resume finishes it.
             let p = crashed_at(Spec::new(Landing::Squash), Stage::Recorded).await;
@@ -9915,8 +10163,7 @@ mod stack_restack {
                 .worktree_path = None;
             let err = p.restack().await.expect_err("no worktree");
             assert!(err.contains("no worktree"), "{err}");
-            assert_recovery_intact(&p, &p.landed.child_tip, "resume without a worktree")
-                .await;
+            assert_recovery_intact(&p, &p.landed.child_tip, "resume without a worktree").await;
             republish::discard(&p.state, p.task_id).await.unwrap();
             assert_unchanged(&p, "discarded without a worktree").await;
         }
@@ -9933,14 +10180,11 @@ mod stack_restack {
 
             let create = create_pr_inner(&p.state, &id).await.expect_err("create");
             assert!(create.contains("unfinished"), "{create}");
-            let helper = begin_pr_helper(
-                &p.state,
-                p.task_id,
-                crate::queue::PrHelperPurpose::Editing,
-            )
-            .await
-            .err()
-            .expect("helper");
+            let helper =
+                begin_pr_helper(&p.state, p.task_id, crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .err()
+                    .expect("helper");
             assert!(helper.contains("unfinished"), "{helper}");
             let reserve = reserve_task_for_pr_side_effect(&p.state, p.task_id)
                 .await
@@ -9966,13 +10210,11 @@ mod stack_restack {
                 TaskStatus::Done,
             )
             .await;
-            assert!(begin_pr_helper(
-                &p.state,
-                other,
-                crate::queue::PrHelperPurpose::Editing
-            )
-            .await
-            .is_ok());
+            assert!(
+                begin_pr_helper(&p.state, other, crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .is_ok()
+            );
             assert!(reserve_task_for_pr_side_effect(&p.state, other)
                 .await
                 .is_ok());
@@ -9985,13 +10227,9 @@ mod stack_restack {
             p.restack().await.unwrap();
             assert_restacked(&p, "resumed after the guards refused").await;
             assert!(
-                begin_pr_helper(
-                    &p.state,
-                    p.task_id,
-                    crate::queue::PrHelperPurpose::Editing
-                )
-                .await
-                .is_ok(),
+                begin_pr_helper(&p.state, p.task_id, crate::queue::PrHelperPurpose::Editing)
+                    .await
+                    .is_ok(),
                 "no longer pending"
             );
         }
@@ -10166,8 +10404,7 @@ mod stack_restack {
         /// bookmark follows it without a conflict. Skipped where no `jj`
         /// is installed.
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_published_restack_in_a_jj_colocated_repository_is_what_jj_sees_and_pushes(
-        ) {
+        async fn a_published_restack_in_a_jj_colocated_repository_is_what_jj_sees_and_pushes() {
             let _guard = PATH_LOCK.lock().await;
             let Some(jj_bin) = installed_jj() else {
                 eprintln!("skipped: no jj is installed");
@@ -10214,8 +10451,8 @@ mod stack_restack {
 
         /// The same for a pushed branch with no pull request.
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_no_pull_request_restack_in_a_jj_colocated_repository_is_what_jj_sees_and_pushes(
-        ) {
+        async fn a_no_pull_request_restack_in_a_jj_colocated_repository_is_what_jj_sees_and_pushes()
+        {
             let _guard = PATH_LOCK.lock().await;
             let Some(jj_bin) = installed_jj() else {
                 eprintln!("skipped: no jj is installed");
@@ -10285,8 +10522,7 @@ mod stack_restack {
                 )],
             );
             let (state, _tmp) = build_test_state().await;
-            let task_id =
-                seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+            let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
             state
                 .task
                 .tasks
@@ -10326,8 +10562,7 @@ mod pr_command_ownership {
     use crate::test_helpers::attach_test_executor;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn explicit_refresh_reports_partial_backfill_failure_after_processing_other_refs()
-    {
+    async fn explicit_refresh_reports_partial_backfill_failure_after_processing_other_refs() {
         use tauri::Manager;
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup(
@@ -10358,10 +10593,9 @@ mod pr_command_ownership {
         let lease = state.task_lifecycle_locks.try_acquire(id).await.unwrap();
         let app = tauri::test::mock_app();
         app.manage(state);
-        let error =
-            refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
-                .await
-                .expect_err("both required backfills are busy");
+        let error = refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
+            .await
+            .expect_err("both required backfills are busy");
         assert!(error.contains("#7") && error.contains("#8"), "{error}");
         let state = app.state::<crate::AppState>();
         for number in [7, 8, 9] {
@@ -10375,24 +10609,24 @@ mod pr_command_ownership {
                 "each answer was processed"
             );
         }
-        assert!(state.task.tasks.read().await[&id].external_refs.iter().all(
-            |r| !matches!(
+        assert!(state.task.tasks.read().await[&id]
+            .external_refs
+            .iter()
+            .all(|r| !matches!(
                 r,
                 ExternalRef::GithubPr {
                     merge_commit: Some(_),
                     ..
                 }
-            )
-        ));
+            )));
         drop(lease);
         let fault = slashit_durable_fs::fault::fail_at(
             slashit_durable_fs::Stage::SyncTemp,
             std::io::ErrorKind::Other,
         );
-        let error =
-            refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
-                .await
-                .expect_err("the first repair fails, but the next must still persist");
+        let error = refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
+            .await
+            .expect_err("the first repair fails, but the next must still persist");
         assert!(error.contains("#7") && !error.contains("#8"), "{error}");
         drop(fault);
         for task in [
@@ -10409,9 +10643,7 @@ mod pr_command_ownership {
                 .external_refs
                 .iter()
                 .filter_map(|r| match r {
-                    ExternalRef::GithubPr { merge_commit, .. } => {
-                        Some(merge_commit.clone())
-                    }
+                    ExternalRef::GithubPr { merge_commit, .. } => Some(merge_commit.clone()),
                     _ => None,
                 })
                 .collect();
@@ -10424,10 +10656,9 @@ mod pr_command_ownership {
                 ]
             );
         }
-        let entries =
-            refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
-                .await
-                .expect("idle retry repairs the remaining recorded merge");
+        let entries = refresh_pr_status(GuiMutation::untracked(), app.state(), id.to_string())
+            .await
+            .expect("idle retry repairs the remaining recorded merge");
         assert_eq!(entries.len(), 2);
         let task = state.task.tasks.read().await[&id].clone();
         assert_eq!(
@@ -10462,17 +10693,29 @@ mod pr_command_ownership {
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
         let id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
-        stamp_correction(&state, id, Some(crate::domain::publication::PublicationState::Published {})).await;
+        stamp_correction(
+            &state,
+            id,
+            Some(crate::domain::publication::PublicationState::Published {}),
+        )
+        .await;
         {
             let mut tasks = state.task.tasks.write().await;
-            tasks.get_mut(&id).unwrap().external_refs.push(ExternalRef::GithubPr {
-                url: CORRECTION_PR.to_string(),
-                number: 7,
-                repo: "testorg/testrepo".to_string(),
-                state: Some("CLOSED".to_string()),
-                merge_commit: None,
-            });
-            state.storage.save_project_tasks(tasks[&id].project_id, &[tasks[&id].clone()]).unwrap();
+            tasks
+                .get_mut(&id)
+                .unwrap()
+                .external_refs
+                .push(ExternalRef::GithubPr {
+                    url: CORRECTION_PR.to_string(),
+                    number: 7,
+                    repo: "testorg/testrepo".to_string(),
+                    state: Some("CLOSED".to_string()),
+                    merge_commit: None,
+                });
+            state
+                .storage
+                .save_project_tasks(tasks[&id].project_id, &[tasks[&id].clone()])
+                .unwrap();
         }
         let before = state.task.tasks.read().await[&id].clone();
         let app = tauri::test::mock_app();
@@ -10691,8 +10934,7 @@ mod pr_command_ownership {
         // transition uses) and confirm capacity actually returns --
         // proving the refusal above was a real admission decline, not
         // an unrelated failure that happened to also return `Err`.
-        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
-            Some(executor.as_ref());
+        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
         crate::lifecycle::end_active_ownership(running, holder_task)
             .await
             .expect("ending the fake execution must succeed");
@@ -10734,9 +10976,7 @@ mod pr_command_ownership {
         let second = executor
             .try_begin_pr_helper(task_id, crate::queue::PrHelperPurpose::Editing)
             .await
-            .expect(
-                "once the first flow ends, a new one for the same task must be admitted",
-            );
+            .expect("once the first flow ends, a new one for the same task must be admitted");
         drop(second);
     }
 
@@ -10811,10 +11051,7 @@ mod pr_command_ownership {
         assert_eq!(
             expect_refusal(
                 executor
-                    .try_begin_pr_helper(
-                        Uuid::new_v4(),
-                        crate::queue::PrHelperPurpose::Editing
-                    )
+                    .try_begin_pr_helper(Uuid::new_v4(), crate::queue::PrHelperPurpose::Editing)
                     .await
             ),
             crate::queue::PrHelperRefusal::NoCapacity,
@@ -10823,21 +11060,17 @@ mod pr_command_ownership {
 
         // The real ownership-ending call every lifecycle front door
         // makes before it commits its own new status.
-        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
-            Some(executor.as_ref());
+        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
         crate::lifecycle::end_active_ownership(running, task_id)
             .await
-            .expect(
-                "ending a live PR helper must succeed within the bounded shutdown window",
-            );
+            .expect("ending a live PR helper must succeed within the bounded shutdown window");
 
         wait_until(|| !pid_is_alive(leader_pid)).await;
         wait_until(|| !pid_is_alive(descendant_pid)).await;
 
         let outcome = handle.await.expect("the PR-helper task must not panic");
-        let err = outcome.expect_err(
-            "a cancelled run must report cancellation, not a fabricated success",
-        );
+        let err = outcome
+            .expect_err("a cancelled run must report cancellation, not a fabricated success");
         assert!(
             err.contains("cancelled"),
             "the error must say why, not just that it failed: {err}"
@@ -10913,11 +11146,8 @@ mod pr_command_ownership {
             let transcript = error
                 .rsplit_once(" (transcript: ")
                 .and_then(|(_, rest)| rest.strip_suffix(')'))
-                .unwrap_or_else(|| {
-                    panic!("can_edit={can_edit}: no transcript hint: {error}")
-                });
-            let logged =
-                std::fs::read_to_string(transcript).expect("the transcript exists");
+                .unwrap_or_else(|| panic!("can_edit={can_edit}: no transcript hint: {error}"));
+            let logged = std::fs::read_to_string(transcript).expect("the transcript exists");
             assert!(logged.contains("all done"), "{logged}");
             std::fs::remove_file(transcript).expect("remove the test transcript");
         }
@@ -10962,8 +11192,7 @@ mod pr_command_ownership {
         );
         assert_eq!(refusal, crate::queue::PrHelperRefusal::TaskAlreadyOwned);
 
-        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
-            Some(executor.as_ref());
+        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
         crate::lifecycle::end_active_ownership(running, task_id)
             .await
             .expect("end the first flow");
@@ -10978,8 +11207,7 @@ mod pr_command_ownership {
     /// `gh pr create` proceeds. Proven with a real disposable Git
     /// repository and a real fake `gh` (no network, no real PR).
     #[tokio::test(flavor = "multi_thread")]
-    async fn active_task_pr_creation_ends_a_live_owner_before_pushing_and_creating_the_pr()
-    {
+    async fn active_task_pr_creation_ends_a_live_owner_before_pushing_and_creating_the_pr() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         let task_sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
@@ -11057,8 +11285,8 @@ mod pr_command_ownership {
 
         let result = create_pr_inner(&state, &task_id.to_string()).await;
 
-        let err = result
-            .expect_err("an owner that cannot be ended in time must refuse PR creation");
+        let err =
+            result.expect_err("an owner that cannot be ended in time must refuse PR creation");
         assert!(
             err.contains("still finishing up"),
             "the refusal must be actionable, not generic: {err}"
@@ -11094,8 +11322,7 @@ mod pr_command_ownership {
         let _mock = MockGh::setup("unused", r#"{"state":"OPEN"}"#);
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
         let cleaned_up = executor
             .register_fake_running_execution_for_test(task_id)
             .await;
@@ -11140,8 +11367,7 @@ mod pr_command_ownership {
 
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
         {
             let mut tasks = state.task.tasks.write().await;
             tasks.get_mut(&task_id).unwrap().pr_url =
@@ -11158,13 +11384,10 @@ mod pr_command_ownership {
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let updated = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("refreshing records the observation");
+        let updated =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("refreshing records the observation");
 
         // G1/G2: an open answer with no head is not evidence that the
         // correction is delivered, so the run is not ended and the
@@ -11202,7 +11425,9 @@ mod pr_command_ownership {
 
     /// Whether the sentinel in `checkout` is still the text written at setup.
     fn sentinel_kept(checkout: &tempfile::TempDir) -> bool {
-        std::fs::read_to_string(checkout.path().join(SENTINEL_FILE)).ok().as_deref()
+        std::fs::read_to_string(checkout.path().join(SENTINEL_FILE))
+            .ok()
+            .as_deref()
             == Some(SENTINEL_TEXT)
     }
 
@@ -11297,8 +11522,14 @@ mod pr_command_ownership {
         let task_id = seed_task(&state, "/tmp", Some("task-branch"), status).await;
         stamp_correction_recorded(&state, task_id, publication, recorded).await;
         let checkout = sentinel_checkout();
-        state.task.tasks.write().await.get_mut(&task_id).unwrap().worktree_path =
-            Some(checkout.path().display().to_string());
+        state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&task_id)
+            .unwrap()
+            .worktree_path = Some(checkout.path().display().to_string());
         let owner = executor
             .register_fake_running_execution_for_test(task_id)
             .await;
@@ -11306,12 +11537,8 @@ mod pr_command_ownership {
 
         let app = tauri::test::mock_app();
         app.manage(state);
-        let result = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await;
+        let result =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string()).await;
         let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
         CorrectionRefresh {
             before,
@@ -11335,14 +11562,30 @@ mod pr_command_ownership {
             "{why}: the approval of the approved commit stays current"
         );
         assert!(!run.owner_ended, "{why}: the owner is not ended");
-        assert_eq!(after.branch_name, run.before.branch_name, "{why}: checkout branch");
-        assert_eq!(after.worktree_path, run.before.worktree_path, "{why}: checkout path");
-        assert!(sentinel_kept(&run.checkout), "{why}: the checkout's sentinel is kept");
+        assert_eq!(
+            after.branch_name, run.before.branch_name,
+            "{why}: checkout branch"
+        );
+        assert_eq!(
+            after.worktree_path, run.before.worktree_path,
+            "{why}: checkout path"
+        );
+        assert!(
+            sentinel_kept(&run.checkout),
+            "{why}: the checkout's sentinel is kept"
+        );
         assert_eq!(after.pr_url, run.before.pr_url, "{why}: link kept");
-        assert_eq!(after.human_review.entries, run.before.human_review.entries, "{why}");
+        assert_eq!(
+            after.human_review.entries, run.before.human_review.entries,
+            "{why}"
+        );
         assert_eq!(after.pr_publication, run.before.pr_publication, "{why}");
         assert_eq!(after.error_message, run.before.error_message, "{why}");
-        assert_eq!(recorded_pr_state(after).as_deref(), Some(state), "{why}: state recorded");
+        assert_eq!(
+            recorded_pr_state(after).as_deref(),
+            Some(state),
+            "{why}: state recorded"
+        );
     }
 
     #[cfg(unix)]
@@ -11375,7 +11618,12 @@ mod pr_command_ownership {
         .await;
         assert!(run.result.is_ok(), "{:?}", run.result);
         assert_correction_held(&run, "OPEN", "a different head");
-        let error = run.after.human_review.pr_error.as_deref().unwrap_or_default();
+        let error = run
+            .after
+            .human_review
+            .pr_error
+            .as_deref()
+            .unwrap_or_default();
         assert!(
             error.contains(OTHER_HEAD) && error.contains(APPROVED_HEAD),
             "the error names the observed and the approved commit: {error:?}"
@@ -11403,7 +11651,12 @@ mod pr_command_ownership {
         let run = refresh_correction(TaskStatus::HumanReview, None, &open_at(APPROVED_HEAD)).await;
         assert!(run.result.is_ok(), "{:?}", run.result);
         assert_correction_held(&run, "OPEN", "a missing publication record");
-        let error = run.after.human_review.pr_error.as_deref().unwrap_or_default();
+        let error = run
+            .after
+            .human_review
+            .pr_error
+            .as_deref()
+            .unwrap_or_default();
         assert!(
             error.contains("no publication record") && error.contains(APPROVED_HEAD),
             "the error names what is missing: {error:?}"
@@ -11417,7 +11670,9 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         for publication in [
             PublicationState::Pending {},
-            PublicationState::Unknown { reason: "remote not read".to_string() },
+            PublicationState::Unknown {
+                reason: "remote not read".to_string(),
+            },
         ] {
             let run = refresh_correction(
                 TaskStatus::HumanReview,
@@ -11468,8 +11723,16 @@ mod pr_command_ownership {
         )
         .await;
         assert!(run.result.is_ok(), "the refresh succeeds");
-        assert_eq!(run.after.status, TaskStatus::PrCreated, "the approved head moves it");
-        assert_eq!(recorded_pr_state(&run.after).as_deref(), Some("OPEN"), "reopened");
+        assert_eq!(
+            run.after.status,
+            TaskStatus::PrCreated,
+            "the approved head moves it"
+        );
+        assert_eq!(
+            recorded_pr_state(&run.after).as_deref(),
+            Some("OPEN"),
+            "reopened"
+        );
         assert_eq!(run.after.pr_publication, run.before.pr_publication);
 
         for (json, why) in [
@@ -11515,8 +11778,7 @@ mod pr_command_ownership {
         let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         stamp_correction_recorded(
             &state,
             task_id,
@@ -11524,7 +11786,9 @@ mod pr_command_ownership {
             Some("MERGED"),
         )
         .await;
-        let owner = executor.register_fake_running_execution_for_test(task_id).await;
+        let owner = executor
+            .register_fake_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
 
         link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None)
@@ -11532,9 +11796,16 @@ mod pr_command_ownership {
             .expect("the relink succeeds");
 
         let after = state.task.tasks.read().await[&task_id].clone();
-        assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "the owner is not ended");
+        assert!(
+            !owner.load(std::sync::atomic::Ordering::SeqCst),
+            "the owner is not ended"
+        );
         assert_eq!(after.status, before.status, "status kept");
-        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"), "MERGED is final");
+        assert_eq!(
+            recorded_pr_state(&after).as_deref(),
+            Some("MERGED"),
+            "MERGED is final"
+        );
     }
 
     /// A Task linked through another spelling of its pull request
@@ -11549,17 +11820,28 @@ mod pr_command_ownership {
         let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         stamp_correction(
             &state,
             task_id,
             Some(crate::domain::publication::PublicationState::Published {}),
         )
         .await;
-        let spelled = format!("{}/", CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo"));
-        state.task.tasks.write().await.get_mut(&task_id).unwrap().pr_url = Some(spelled.clone());
-        let owner = executor.register_fake_running_execution_for_test(task_id).await;
+        let spelled = format!(
+            "{}/",
+            CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo")
+        );
+        state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&task_id)
+            .unwrap()
+            .pr_url = Some(spelled.clone());
+        let owner = executor
+            .register_fake_running_execution_for_test(task_id)
+            .await;
 
         let app = tauri::test::mock_app();
         app.manage(state);
@@ -11569,7 +11851,10 @@ mod pr_command_ownership {
             .expect("the refresh succeeds");
 
         let after = state.task.tasks.read().await[&task_id].clone();
-        assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "held: owner not ended");
+        assert!(
+            !owner.load(std::sync::atomic::Ordering::SeqCst),
+            "held: owner not ended"
+        );
         assert_eq!(after.status, TaskStatus::HumanReview);
         assert_eq!(after.pr_url.as_deref(), Some(spelled.as_str()));
         let refs: Vec<&ExternalRef> = after
@@ -11578,9 +11863,11 @@ mod pr_command_ownership {
             .filter(|r| matches!(r, ExternalRef::GithubPr { .. }))
             .collect();
         assert_eq!(refs.len(), 1, "one reference");
-        assert!(matches!(refs[0], ExternalRef::GithubPr { url, state: Some(s), .. }
+        assert!(
+            matches!(refs[0], ExternalRef::GithubPr { url, state: Some(s), .. }
             if *url == spelled && s == "OPEN"),
-            "the reference takes the Task's spelling and records the reading");
+            "the reference takes the Task's spelling and records the reading"
+        );
 
         let cleared = crate::commands::task::remove_external_ref_serialized(
             &state.task.tasks,
@@ -11592,7 +11879,10 @@ mod pr_command_ownership {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(cleared.pr_url, None, "unlinking the reference clears the delivery it names");
+        assert_eq!(
+            cleared.pr_url, None,
+            "unlinking the reference clears the delivery it names"
+        );
         assert!(cleared.external_refs.is_empty());
     }
 
@@ -11611,8 +11901,7 @@ mod pr_command_ownership {
         let _mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
         let (state, _tmp) = build_test_state().await;
         let _executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         stamp_correction(
             &state,
             task_id,
@@ -11620,14 +11909,21 @@ mod pr_command_ownership {
         )
         .await;
         let before = state.task.tasks.read().await[&task_id].clone();
-        let spelled = format!("{}/", CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo"));
+        let spelled = format!(
+            "{}/",
+            CORRECTION_PR.replace("testorg/testrepo", "TestOrg/TestRepo")
+        );
 
         link_pr_to_task_reserved(&state, task_id, &spelled, None)
             .await
             .expect("the relink succeeds");
 
         let linked = state.task.tasks.read().await[&task_id].clone();
-        assert_eq!(linked.pr_url.as_deref(), Some(spelled.as_str()), "pr_url takes the spelling given");
+        assert_eq!(
+            linked.pr_url.as_deref(),
+            Some(spelled.as_str()),
+            "pr_url takes the spelling given"
+        );
         let urls: Vec<String> = linked
             .external_refs
             .iter()
@@ -11636,14 +11932,24 @@ mod pr_command_ownership {
                 _ => None,
             })
             .collect();
-        assert_eq!(urls, vec![spelled.clone()], "one reference, under the spelling the Task records");
-        assert_eq!(linked.human_review.entries, before.human_review.entries, "approval history kept");
+        assert_eq!(
+            urls,
+            vec![spelled.clone()],
+            "one reference, under the spelling the Task records"
+        );
+        assert_eq!(
+            linked.human_review.entries, before.human_review.entries,
+            "approval history kept"
+        );
         assert!(
             linked.human_review.is_approved()
                 && linked.human_review.approved_tip() == Some(APPROVED_HEAD),
             "the approval of the approved commit stays current"
         );
-        assert_eq!(linked.pr_publication, before.pr_publication, "publication record kept");
+        assert_eq!(
+            linked.pr_publication, before.pr_publication,
+            "publication record kept"
+        );
 
         let app = tauri::test::mock_app();
         app.manage(state);
@@ -11657,8 +11963,14 @@ mod pr_command_ownership {
         .await
         .expect("the unlink succeeds")
         .expect("the task is still there");
-        assert_eq!(cleared.pr_url, None, "unlinking clears the pr_url the reference named");
-        assert!(cleared.external_refs.is_empty(), "the one reference is removed");
+        assert_eq!(
+            cleared.pr_url, None,
+            "unlinking clears the pr_url the reference named"
+        );
+        assert!(
+            cleared.external_refs.is_empty(),
+            "the one reference is removed"
+        );
     }
 
     /// Check now asks the same question as the refresh: the answer's
@@ -11740,12 +12052,17 @@ mod pr_command_ownership {
             let _mock = MockGh::setup(CORRECTION_PR, &json);
             let (state, _tmp) = build_test_state().await;
             let executor = attach_test_executor(&state);
-            let task_id =
-                seed_task(&state, "/tmp", Some("task-branch"), status.clone()).await;
+            let task_id = seed_task(&state, "/tmp", Some("task-branch"), status.clone()).await;
             stamp_correction(&state, task_id, publication).await;
             let checkout = sentinel_checkout();
-            state.task.tasks.write().await.get_mut(&task_id).unwrap().worktree_path =
-                Some(checkout.path().display().to_string());
+            state
+                .task
+                .tasks
+                .write()
+                .await
+                .get_mut(&task_id)
+                .unwrap()
+                .worktree_path = Some(checkout.path().display().to_string());
             let owner = executor
                 .register_fake_running_execution_for_test(task_id)
                 .await;
@@ -11756,13 +12073,24 @@ mod pr_command_ownership {
             refresh_pr_status(GuiMutation::untracked(), app.state(), task_id.to_string())
                 .await
                 .expect("check now records the answer");
-            let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id]
-                .clone();
+            let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
             assert_eq!(after.status, status, "{why}");
-            assert!(!owner.load(Ordering::SeqCst), "{why}: the owner is not ended");
-            assert_eq!(after.branch_name, before.branch_name, "{why}: checkout branch");
-            assert_eq!(after.worktree_path, before.worktree_path, "{why}: checkout path");
-            assert!(sentinel_kept(&checkout), "{why}: the checkout's sentinel is kept");
+            assert!(
+                !owner.load(Ordering::SeqCst),
+                "{why}: the owner is not ended"
+            );
+            assert_eq!(
+                after.branch_name, before.branch_name,
+                "{why}: checkout branch"
+            );
+            assert_eq!(
+                after.worktree_path, before.worktree_path,
+                "{why}: checkout path"
+            );
+            assert!(
+                sentinel_kept(&checkout),
+                "{why}: the checkout's sentinel is kept"
+            );
             assert!(
                 after.human_review.is_approved()
                     && after.human_review.approved_tip() == Some(APPROVED_HEAD),
@@ -11776,13 +12104,18 @@ mod pr_command_ownership {
     /// The cache holds no reading, so the first one published is the
     /// refresh's own, and each test places its barrier around it.
     #[cfg(unix)]
-    async fn open_correction_fixture() -> (crate::AppState, Uuid, std::sync::Arc<crate::queue::TaskExecutor>, tempfile::TempDir, MockGh) {
+    async fn open_correction_fixture() -> (
+        crate::AppState,
+        Uuid,
+        std::sync::Arc<crate::queue::TaskExecutor>,
+        tempfile::TempDir,
+        MockGh,
+    ) {
         use crate::domain::publication::PublicationState;
         let mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
         let (state, tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         stamp_correction(&state, task_id, Some(PublicationState::Published {})).await;
         (state, task_id, executor, tmp, mock)
     }
@@ -11878,7 +12211,9 @@ mod pr_command_ownership {
     async fn check_now_across_barrier(superseding: Option<&str>) -> BarrierRun {
         use tauri::Manager;
         let (state, task_id, executor, _tmp, _mock) = open_correction_fixture().await;
-        let owner = executor.register_fake_running_execution_for_test(task_id).await;
+        let owner = executor
+            .register_fake_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
         let key = crate::pr_status::PrKey::new("testorg/testrepo", 9);
         let statuses = state.pr_statuses.clone();
@@ -11917,7 +12252,9 @@ mod pr_command_ownership {
     async fn refresh_task_pr_state_across_barrier(superseding: Option<&str>) -> BarrierRun {
         use tauri::Manager;
         let (state, task_id, executor, _tmp, _mock) = open_correction_fixture().await;
-        let owner = executor.register_fake_running_execution_for_test(task_id).await;
+        let owner = executor
+            .register_fake_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
         let key = crate::pr_status::PrKey::new("testorg/testrepo", 9);
         let statuses = state.pr_statuses.clone();
@@ -11969,13 +12306,36 @@ mod pr_command_ownership {
                 && run.after.human_review.approved_tip() == Some(APPROVED_HEAD),
             "the approval of the approved commit stays current"
         );
-        assert_eq!(run.after.human_review.entries, run.before.human_review.entries);
-        assert_eq!(run.after.worktree_path, run.before.worktree_path, "checkout path");
-        assert_eq!(run.after.branch_name, run.before.branch_name, "checkout branch");
-        assert_eq!(run.after.pr_publication, run.before.pr_publication, "publication record");
-        assert_eq!(run.after.external_refs, run.before.external_refs, "linked references");
-        assert_eq!(recorded_pr_state(&run.after), recorded_pr_state(&run.before), "nothing recorded");
-        assert_eq!(run.cached_head.as_deref(), Some(OTHER_HEAD), "the newer reading is kept");
+        assert_eq!(
+            run.after.human_review.entries,
+            run.before.human_review.entries
+        );
+        assert_eq!(
+            run.after.worktree_path, run.before.worktree_path,
+            "checkout path"
+        );
+        assert_eq!(
+            run.after.branch_name, run.before.branch_name,
+            "checkout branch"
+        );
+        assert_eq!(
+            run.after.pr_publication, run.before.pr_publication,
+            "publication record"
+        );
+        assert_eq!(
+            run.after.external_refs, run.before.external_refs,
+            "linked references"
+        );
+        assert_eq!(
+            recorded_pr_state(&run.after),
+            recorded_pr_state(&run.before),
+            "nothing recorded"
+        );
+        assert_eq!(
+            run.cached_head.as_deref(),
+            Some(OTHER_HEAD),
+            "the newer reading is kept"
+        );
     }
 
     /// Positive control for the test above: with no newer reading, the
@@ -11988,7 +12348,10 @@ mod pr_command_ownership {
         run.answer.expect("check now answers");
 
         assert_eq!(run.after.status, TaskStatus::PrCreated);
-        assert!(run.owner_ended, "the admitted answer ends the correction run");
+        assert!(
+            run.owner_ended,
+            "the admitted answer ends the correction run"
+        );
         assert_eq!(run.cached_head.as_deref(), Some(APPROVED_HEAD));
     }
 
@@ -12010,25 +12373,49 @@ mod pr_command_ownership {
                 && run.after.human_review.approved_tip() == Some(APPROVED_HEAD),
             "the approval of the approved commit stays current"
         );
-        assert_eq!(run.after.human_review.entries, run.before.human_review.entries);
-        assert_eq!(run.after.worktree_path, run.before.worktree_path, "checkout path");
-        assert_eq!(run.after.pr_publication, run.before.pr_publication, "publication record");
-        assert_eq!(run.after.external_refs, run.before.external_refs, "linked references");
-        assert_eq!(recorded_pr_state(&run.after), recorded_pr_state(&run.before), "nothing recorded");
-        assert_eq!(run.cached_head.as_deref(), Some(OTHER_HEAD), "the newer reading is kept");
+        assert_eq!(
+            run.after.human_review.entries,
+            run.before.human_review.entries
+        );
+        assert_eq!(
+            run.after.worktree_path, run.before.worktree_path,
+            "checkout path"
+        );
+        assert_eq!(
+            run.after.pr_publication, run.before.pr_publication,
+            "publication record"
+        );
+        assert_eq!(
+            run.after.external_refs, run.before.external_refs,
+            "linked references"
+        );
+        assert_eq!(
+            recorded_pr_state(&run.after),
+            recorded_pr_state(&run.before),
+            "nothing recorded"
+        );
+        assert_eq!(
+            run.cached_head.as_deref(),
+            Some(OTHER_HEAD),
+            "the newer reading is kept"
+        );
     }
 
     /// Positive control for the refresh: with no newer reading, the
     /// same barrier admits the answer and the approved correction moves.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_task_pr_state_moves_a_correction_across_the_same_barrier_without_a_newer_reading() {
+    async fn refresh_task_pr_state_moves_a_correction_across_the_same_barrier_without_a_newer_reading(
+    ) {
         let _guard = PATH_LOCK.lock().await;
         let run = refresh_task_pr_state_across_barrier(None).await;
         run.answer.expect("the refresh answers");
 
         assert_eq!(run.after.status, TaskStatus::PrCreated);
-        assert!(run.owner_ended, "the admitted answer ends the correction run");
+        assert!(
+            run.owner_ended,
+            "the admitted answer ends the correction run"
+        );
         assert_eq!(run.cached_head.as_deref(), Some(APPROVED_HEAD));
     }
 
@@ -12040,11 +12427,13 @@ mod pr_command_ownership {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn pr_link_refuses_an_answer_a_newer_reading_replaced_before_admission() {
-        use crate::pr_status::{PrKey, PrState, PrStatus, ChecksState};
+        use crate::pr_status::{ChecksState, PrKey, PrState, PrStatus};
         use std::sync::atomic::Ordering;
         let _guard = PATH_LOCK.lock().await;
         let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
-        let owner = executor.register_fake_running_execution_for_test(task_id).await;
+        let owner = executor
+            .register_fake_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
         let key = PrKey::new("testorg/testrepo", 9);
         let statuses = state.pr_statuses.clone();
@@ -12080,10 +12469,16 @@ mod pr_command_ownership {
                 drop(lease);
             },
         );
-        assert!(answer.is_err(), "a superseded answer is refused: {answer:?}");
+        assert!(
+            answer.is_err(),
+            "a superseded answer is refused: {answer:?}"
+        );
 
         let after = state.task.tasks.read().await[&task_id].clone();
-        assert!(!owner.load(Ordering::SeqCst), "the correction run is not ended");
+        assert!(
+            !owner.load(Ordering::SeqCst),
+            "the correction run is not ended"
+        );
         assert_eq!(after.status, TaskStatus::HumanReview);
         assert!(
             after.human_review.is_approved()
@@ -12091,9 +12486,16 @@ mod pr_command_ownership {
             "the approval of the approved commit stays current"
         );
         assert_eq!(after.human_review.entries, before.human_review.entries);
-        assert_eq!(after.pr_publication, before.pr_publication, "publication record");
+        assert_eq!(
+            after.pr_publication, before.pr_publication,
+            "publication record"
+        );
         assert_eq!(after.worktree_path, before.worktree_path, "checkout path");
-        assert_eq!(recorded_pr_state(&after), recorded_pr_state(&before), "nothing recorded");
+        assert_eq!(
+            recorded_pr_state(&after),
+            recorded_pr_state(&before),
+            "nothing recorded"
+        );
     }
 
     /// A first link whose read the cache refuses as superseded is not an
@@ -12108,13 +12510,13 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         {
             let mut tasks = state.task.tasks.write().await;
             let t = tasks.get_mut(&task_id).unwrap();
             t.human_review.record_arrival();
-            t.human_review.approve(Some(APPROVED_HEAD.to_string()), chrono::Utc::now());
+            t.human_review
+                .approve(Some(APPROVED_HEAD.to_string()), chrono::Utc::now());
         }
         let before = state.task.tasks.read().await[&task_id].clone();
         let newer = PrStatus {
@@ -12141,7 +12543,10 @@ mod pr_command_ownership {
         let after = state.task.tasks.read().await[&task_id].clone();
         assert_eq!(after.status, TaskStatus::HumanReview, "status kept");
         assert_eq!(after.pr_url, before.pr_url, "no link recorded");
-        assert_eq!(after.external_refs, before.external_refs, "no reference added");
+        assert_eq!(
+            after.external_refs, before.external_refs,
+            "no reference added"
+        );
     }
 
     /// A link changed while GitHub is read (here, relinked to another
@@ -12155,7 +12560,9 @@ mod pr_command_ownership {
         use crate::pr_status::PrKey;
         let _guard = PATH_LOCK.lock().await;
         let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
-        let owner = executor.register_fake_running_execution_for_test(task_id).await;
+        let owner = executor
+            .register_fake_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
         let key = PrKey::new("testorg/testrepo", 9);
         let statuses = state.pr_statuses.clone();
@@ -12179,8 +12586,7 @@ mod pr_command_ownership {
                 })
                 .await
                 .expect("the link has read the PR status before it waits for the lease");
-                tasks.write().await.get_mut(&task_id).unwrap().pr_url =
-                    Some(OTHER_PR.to_string());
+                tasks.write().await.get_mut(&task_id).unwrap().pr_url = Some(OTHER_PR.to_string());
                 drop(lease);
             },
         );
@@ -12190,12 +12596,25 @@ mod pr_command_ownership {
         );
 
         let after = state.task.tasks.read().await[&task_id].clone();
-        assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "the owner is not ended");
+        assert!(
+            !owner.load(std::sync::atomic::Ordering::SeqCst),
+            "the owner is not ended"
+        );
         assert_eq!(after.status, TaskStatus::HumanReview, "status kept");
-        assert_eq!(after.pr_url.as_deref(), Some(OTHER_PR), "the other link is kept");
+        assert_eq!(
+            after.pr_url.as_deref(),
+            Some(OTHER_PR),
+            "the other link is kept"
+        );
         assert_eq!(after.external_refs, before.external_refs, "references kept");
-        assert_eq!(after.human_review.entries, before.human_review.entries, "approval history");
-        assert_eq!(after.pr_publication, before.pr_publication, "publication record");
+        assert_eq!(
+            after.human_review.entries, before.human_review.entries,
+            "approval history"
+        );
+        assert_eq!(
+            after.pr_publication, before.pr_publication,
+            "publication record"
+        );
         assert_eq!(after.worktree_path, before.worktree_path, "checkout path");
     }
 
@@ -12211,9 +12630,13 @@ mod pr_command_ownership {
         let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
-        stamp_correction(&state, task_id, Some(crate::domain::publication::PublicationState::Published {})).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        stamp_correction(
+            &state,
+            task_id,
+            Some(crate::domain::publication::PublicationState::Published {}),
+        )
+        .await;
         let slashed = format!("{CORRECTION_PR}/");
         {
             let mut tasks = state.task.tasks.write().await;
@@ -12225,7 +12648,9 @@ mod pr_command_ownership {
                 }
             }
         }
-        let owner = executor.register_fake_running_execution_for_test(task_id).await;
+        let owner = executor
+            .register_fake_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
 
         link_pr_to_task_reserved(&state, task_id, CORRECTION_PR, None)
@@ -12233,15 +12658,24 @@ mod pr_command_ownership {
             .expect("recording the state of the linked pull request succeeds");
 
         let after = state.task.tasks.read().await[&task_id].clone();
-        assert!(!owner.load(std::sync::atomic::Ordering::SeqCst), "the owner is not ended");
+        assert!(
+            !owner.load(std::sync::atomic::Ordering::SeqCst),
+            "the owner is not ended"
+        );
         assert_eq!(after.status, TaskStatus::HumanReview, "status kept");
-        assert_eq!(after.pr_publication, before.pr_publication, "publication record");
+        assert_eq!(
+            after.pr_publication, before.pr_publication,
+            "publication record"
+        );
         let github_refs = after
             .external_refs
             .iter()
             .filter(|r| matches!(r, ExternalRef::GithubPr { .. }))
             .count();
-        assert_eq!(github_refs, 1, "the equivalent URL is not a second reference");
+        assert_eq!(
+            github_refs, 1,
+            "the equivalent URL is not a second reference"
+        );
     }
 
     /// PR link, a newer reading published while an admitted move waits
@@ -12251,7 +12685,9 @@ mod pr_command_ownership {
     async fn pr_link_keeps_an_admitted_move_when_a_newer_reading_lands_while_the_owner_ends() {
         let _guard = PATH_LOCK.lock().await;
         let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
-        let gated = executor.register_gated_running_execution_for_test(task_id).await;
+        let gated = executor
+            .register_gated_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
         let statuses = state.pr_statuses.clone();
 
@@ -12262,7 +12698,10 @@ mod pr_command_ownership {
         answer.expect("the link records the admitted move");
 
         let after = state.task.tasks.read().await[&task_id].clone();
-        assert!(gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended");
+        assert!(
+            gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the owner was ended"
+        );
         assert_admitted_move_kept(&after, &before, "pr link");
     }
 
@@ -12281,8 +12720,7 @@ mod pr_command_ownership {
         let mock = MockGh::setup(CORRECTION_PR, &open_at(APPROVED_HEAD));
         let (state, tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         stamp_correction(&state, task_id, Some(PublicationState::Published {})).await;
         (state, task_id, executor, tmp, mock)
     }
@@ -12320,7 +12758,10 @@ mod pr_command_ownership {
                 head_oid: Some(OTHER_HEAD.to_string()),
             },
         );
-        gated.release.send(true).expect("the owner is waiting for release");
+        gated
+            .release
+            .send(true)
+            .expect("the owner is waiting for release");
     }
 
     /// An admitted move to PR Created, with the approval, publication
@@ -12333,9 +12774,18 @@ mod pr_command_ownership {
                 && after.human_review.approved_tip() == Some(APPROVED_HEAD),
             "{why}: the approval of the approved commit stays current"
         );
-        assert_eq!(after.human_review.entries, before.human_review.entries, "{why}: approval history");
-        assert_eq!(after.pr_publication, before.pr_publication, "{why}: publication record");
-        assert_eq!(after.worktree_path, before.worktree_path, "{why}: checkout path");
+        assert_eq!(
+            after.human_review.entries, before.human_review.entries,
+            "{why}: approval history"
+        );
+        assert_eq!(
+            after.pr_publication, before.pr_publication,
+            "{why}: publication record"
+        );
+        assert_eq!(
+            after.worktree_path, before.worktree_path,
+            "{why}: checkout path"
+        );
     }
 
     #[cfg(unix)]
@@ -12344,7 +12794,9 @@ mod pr_command_ownership {
         use tauri::Manager;
         let _guard = PATH_LOCK.lock().await;
         let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
-        let gated = executor.register_gated_running_execution_for_test(task_id).await;
+        let gated = executor
+            .register_gated_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
         let app = tauri::test::mock_app();
         app.manage(state);
@@ -12359,17 +12811,23 @@ mod pr_command_ownership {
         // Admitted before the owner ended: the newer reading that landed
         // during the shutdown does not revoke the move.
         let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
-        assert!(gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended");
+        assert!(
+            gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the owner was ended"
+        );
         assert_admitted_move_kept(&after, &before, "check now");
     }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn refresh_task_pr_state_keeps_an_admitted_move_when_a_newer_reading_lands_while_the_owner_ends() {
+    async fn refresh_task_pr_state_keeps_an_admitted_move_when_a_newer_reading_lands_while_the_owner_ends(
+    ) {
         use tauri::Manager;
         let _guard = PATH_LOCK.lock().await;
         let (state, task_id, executor, _tmp, _mock) = correction_at_approved_head().await;
-        let gated = executor.register_gated_running_execution_for_test(task_id).await;
+        let gated = executor
+            .register_gated_running_execution_for_test(task_id)
+            .await;
         let before = state.task.tasks.read().await[&task_id].clone();
         let app = tauri::test::mock_app();
         app.manage(state);
@@ -12382,7 +12840,10 @@ mod pr_command_ownership {
         result.expect("refresh answers");
 
         let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
-        assert!(gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended");
+        assert!(
+            gated.cancel_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the owner was ended"
+        );
         assert_admitted_move_kept(&after, &before, "refresh_task_pr_state");
     }
 
@@ -12395,8 +12856,7 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup(CORRECTION_PR, &open_at(OTHER_HEAD));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         {
             let mut tasks = state.task.tasks.write().await;
             let t = tasks.get_mut(&task_id).unwrap();
@@ -12448,7 +12908,8 @@ mod pr_command_ownership {
             merge_commit: None,
         });
         if let Some(tip) = tip {
-            task.human_review.approve(Some(tip.to_string()), chrono::Utc::now());
+            task.human_review
+                .approve(Some(tip.to_string()), chrono::Utc::now());
         }
     }
 
@@ -12456,9 +12917,11 @@ mod pr_command_ownership {
         task.external_refs
             .iter()
             .find_map(|r| match r {
-                ExternalRef::GithubPr { state, merge_commit, .. } => {
-                    Some((state.clone(), merge_commit.clone()))
-                }
+                ExternalRef::GithubPr {
+                    state,
+                    merge_commit,
+                    ..
+                } => Some((state.clone(), merge_commit.clone())),
                 _ => None,
             })
             .unwrap_or((None, None))
@@ -12470,20 +12933,16 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let updated = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("a delivered merge refreshes")
-        .expect("the task is returned");
+        let updated =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("a delivered merge refreshes")
+                .expect("the task is returned");
 
         assert_eq!(updated.status, TaskStatus::Done);
         assert_eq!(
@@ -12503,8 +12962,7 @@ mod pr_command_ownership {
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
         let cleaned_up = executor
             .register_fake_running_execution_for_test(task_id)
@@ -12512,23 +12970,26 @@ mod pr_command_ownership {
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let updated = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("a held merge is recorded, not refused")
-        .expect("the task is returned");
+        let updated =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("a held merge is recorded, not refused")
+                .expect("the task is returned");
 
-        assert!(!cleaned_up.load(std::sync::atomic::Ordering::SeqCst), "no owner is ended");
+        assert!(
+            !cleaned_up.load(std::sync::atomic::Ordering::SeqCst),
+            "no owner is ended"
+        );
         assert_eq!(updated.status, TaskStatus::PrCreated);
         assert_eq!(
             recorded_merge(&updated),
             (Some("MERGED".to_string()), Some(MERGE_COMMIT.to_string())),
         );
         let message = updated.error_message.unwrap_or_default();
-        assert!(message.contains(MERGE_TIP) && message.contains(MERGE_OTHER), "{message}");
+        assert!(
+            message.contains(MERGE_TIP) && message.contains(MERGE_OTHER),
+            "{message}"
+        );
         assert_eq!(updated.human_review.approved_tip(), Some(MERGE_TIP));
     }
 
@@ -12539,21 +13000,22 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-republished-held"), TaskStatus::PrCreated)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-republished-held"),
+            TaskStatus::PrCreated,
+        )
+        .await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let first = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("the first merge observation is recorded")
-        .expect("the task is returned");
+        let first =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("the first merge observation is recorded")
+                .expect("the task is returned");
         let hold = first.merged_delivery_hold.clone().expect("Held is durable");
         assert_eq!(first.status, TaskStatus::PrCreated);
 
@@ -12577,17 +13039,17 @@ mod pr_command_ownership {
             task.error_message = Some("a later republish changed the display text".into());
         }
 
-        let second = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("reconciliation of the same merge succeeds")
-        .expect("the task is returned");
+        let second =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("reconciliation of the same merge succeeds")
+                .expect("the task is returned");
         assert_eq!(second.status, TaskStatus::PrCreated);
         assert_eq!(second.merged_delivery_hold, Some(hold));
-        assert!(second.error_message.unwrap_or_default().contains("merged head"));
+        assert!(second
+            .error_message
+            .unwrap_or_default()
+            .contains("merged head"));
     }
 
     /// A premature merge: no approval is current, so the merge is held.
@@ -12597,24 +13059,23 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
         approve_linked(&state, task_id, None).await;
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let updated = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("a held merge is recorded, not refused")
-        .expect("the task is returned");
+        let updated =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("a held merge is recorded, not refused")
+                .expect("the task is returned");
 
         assert_eq!(updated.status, TaskStatus::PrCreated);
         assert_eq!(recorded_merge(&updated).0.as_deref(), Some("MERGED"));
-        assert!(updated.error_message.unwrap_or_default().contains("no approval"));
+        assert!(updated
+            .error_message
+            .unwrap_or_default()
+            .contains("no approval"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -12625,9 +13086,13 @@ mod pr_command_ownership {
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-approval-lapse"), TaskStatus::PrCreated)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-approval-lapse"),
+            TaskStatus::PrCreated,
+        )
+        .await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
         let owner = executor
             .register_gated_running_execution_for_test(task_id)
@@ -12669,8 +13134,17 @@ mod pr_command_ownership {
             .expect("a lapse after classification records a hold")
             .expect("the refreshed task is returned");
         assert_eq!(updated.status, TaskStatus::PrCreated);
-        assert_eq!(updated.merged_delivery_hold.as_ref().map(|hold| hold.head_oid.as_str()), Some(MERGE_TIP));
-        assert!(updated.error_message.unwrap_or_default().contains("no approval"));
+        assert_eq!(
+            updated
+                .merged_delivery_hold
+                .as_ref()
+                .map(|hold| hold.head_oid.as_str()),
+            Some(MERGE_TIP)
+        );
+        assert!(updated
+            .error_message
+            .unwrap_or_default()
+            .contains("no approval"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -12699,12 +13173,7 @@ mod pr_command_ownership {
             .register_gated_running_execution_for_test(task_id)
             .await;
 
-        let mut linking = Box::pin(link_pr_to_task_reserved(
-            &state,
-            task_id,
-            MERGED_PR,
-            None,
-        ));
+        let mut linking = Box::pin(link_pr_to_task_reserved(&state, task_id, MERGED_PR, None));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::select! {
                 result = &mut linking => panic!("link returned before owner cleanup was released: {result:?}"),
@@ -12736,8 +13205,17 @@ mod pr_command_ownership {
         let task = tasks.get(&task_id).unwrap();
         assert_eq!(task.status, TaskStatus::InProgress);
         assert_eq!(task.pr_url.as_deref(), Some(MERGED_PR));
-        assert_eq!(task.merged_delivery_hold.as_ref().map(|hold| hold.head_oid.as_str()), Some(MERGE_TIP));
-        assert!(task.error_message.as_deref().unwrap_or_default().contains("no approval"));
+        assert_eq!(
+            task.merged_delivery_hold
+                .as_ref()
+                .map(|hold| hold.head_oid.as_str()),
+            Some(MERGE_TIP)
+        );
+        assert!(task
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no approval"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -12747,21 +13225,22 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-project-removal"), TaskStatus::PrCreated)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-project-removal"),
+            TaskStatus::PrCreated,
+        )
+        .await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let held = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("a mismatched merged head is recorded as Held")
-        .expect("the task is returned");
+        let held =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("a mismatched merged head is recorded as Held")
+                .expect("the task is returned");
         let before = held.clone();
         assert!(held.merged_delivery_hold.is_some());
 
@@ -12773,13 +13252,10 @@ mod pr_command_ownership {
             }
         }
 
-        let refusal = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect_err("a removed Project refuses Held reconciliation");
+        let refusal =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect_err("a removed Project refuses Held reconciliation");
         assert!(
             refusal.ends_with(crate::domain::project::PROJECT_REMOVED_REFUSAL),
             "{refusal}"
@@ -12787,7 +13263,10 @@ mod pr_command_ownership {
         let state = app.state::<crate::AppState>();
         let tasks = state.task.tasks.read().await;
         let after = tasks.get(&task_id).unwrap();
-        assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(&before).unwrap());
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -12797,34 +13276,40 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let gh = GatedGh::install(&merged_answer(Some(MERGE_OTHER)));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-project-removal-race"), TaskStatus::PrCreated)
-                .await;
+        let task_id = seed_task(
+            &state,
+            "/tmp",
+            Some("task-project-removal-race"),
+            TaskStatus::PrCreated,
+        )
+        .await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
-        let before = state.task.tasks.read().await.get(&task_id).cloned().unwrap();
+        let before = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .cloned()
+            .unwrap();
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let refresh = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        );
+        let refresh =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string());
         let remove_project = async {
             gh.asked().await;
             let state = app.state::<crate::AppState>();
             let project_id = state.task.tasks.read().await[&task_id].project_id;
-            let removed = crate::commands::project::remove_project_gated(&state, project_id)
-                .await;
+            let removed = crate::commands::project::remove_project_gated(&state, project_id).await;
             let during = state.task.tasks.read().await[&task_id].clone();
             gh.answer();
             removed.expect("normal Project removal completes while GitHub is paused");
             during
         };
         let (refusal, during) = tokio::join!(refresh, remove_project);
-        let refusal = refusal.expect_err(
-            "the merged GitHub answer is refused after Project removal",
-        );
+        let refusal =
+            refusal.expect_err("the merged GitHub answer is refused after Project removal");
         assert!(
             refusal.contains(crate::domain::project::PROJECT_REMOVED_REFUSAL),
             "{refusal}"
@@ -12837,7 +13322,10 @@ mod pr_command_ownership {
         let state = app.state::<crate::AppState>();
         let tasks = state.task.tasks.read().await;
         let after = tasks.get(&task_id).unwrap();
-        assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(&before).unwrap());
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
     }
 
     /// A merged answer without a full head is unavailable: nothing is
@@ -12848,19 +13336,15 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(None));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let refusal = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect_err("unavailable evidence is reported");
+        let refusal =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect_err("unavailable evidence is reported");
         assert!(refusal.contains("Refresh again"), "{refusal}");
 
         let state = app.state::<crate::AppState>();
@@ -12878,10 +13362,17 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_TIP)));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
-        state.task.tasks.write().await.get_mut(&task_id).unwrap().external_refs.clear();
+        state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&task_id)
+            .unwrap()
+            .external_refs
+            .clear();
 
         link_pr_to_task(&state, task_id, MERGED_PR)
             .await
@@ -12900,10 +13391,17 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(Some(MERGE_OTHER)));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
-        state.task.tasks.write().await.get_mut(&task_id).unwrap().external_refs.clear();
+        state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&task_id)
+            .unwrap()
+            .external_refs
+            .clear();
 
         link_pr_to_task(&state, task_id, MERGED_PR)
             .await
@@ -12914,7 +13412,10 @@ mod pr_command_ownership {
         assert_eq!(task.status, TaskStatus::InProgress);
         assert_eq!(recorded_merge(task).0.as_deref(), Some("MERGED"));
         let message = task.error_message.clone().unwrap_or_default();
-        assert!(message.contains(MERGE_TIP) && message.contains(MERGE_OTHER), "{message}");
+        assert!(
+            message.contains(MERGE_TIP) && message.contains(MERGE_OTHER),
+            "{message}"
+        );
     }
 
     /// Without a full merged head, linking records only the link: no merged
@@ -12924,10 +13425,17 @@ mod pr_command_ownership {
         let _guard = PATH_LOCK.lock().await;
         let _mock = MockGh::setup("unused", &merged_answer(None));
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::InProgress).await;
         approve_linked(&state, task_id, Some(MERGE_TIP)).await;
-        state.task.tasks.write().await.get_mut(&task_id).unwrap().external_refs.clear();
+        state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&task_id)
+            .unwrap()
+            .external_refs
+            .clear();
 
         link_pr_to_task(&state, task_id, MERGED_PR)
             .await
@@ -12937,8 +13445,12 @@ mod pr_command_ownership {
         let task = tasks.get(&task_id).unwrap();
         assert_eq!(task.pr_url.as_deref(), Some(MERGED_PR));
         assert_eq!(task.status, TaskStatus::InProgress);
-        assert_ne!(recorded_merge(task).0.as_deref(), Some("MERGED"), "no merged state");
-assert_eq!(recorded_merge(task).1, None, "no merge commit");
+        assert_ne!(
+            recorded_merge(task).0.as_deref(),
+            Some("MERGED"),
+            "no merged state"
+        );
+        assert_eq!(recorded_merge(task).1, None, "no merge commit");
     }
 
     // ──────────────────────────────────────────────
@@ -12953,11 +13465,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// review for exactly the commit it names, through the same
     /// staged write a real integration uses.
     #[cfg(unix)]
-    async fn pin_pending_integration(
-        state: &crate::AppState,
-        task_id: Uuid,
-        completes_task: bool,
-    ) {
+    async fn pin_pending_integration(state: &crate::AppState, task_id: Uuid, completes_task: bool) {
         use crate::domain::{IntegrationState, IntegrationStrategy, LocalIntegration};
         let record = LocalIntegration {
             state: IntegrationState::Pending,
@@ -12996,8 +13504,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         pin_pending_integration(&state, task_id, true).await;
         let before = state.task.tasks.read().await.get(&task_id).unwrap().clone();
 
@@ -13049,8 +13556,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::Done).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::Done).await;
         {
             let mut tasks = state.task.tasks.write().await;
             tasks
@@ -13107,18 +13613,16 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         pin_pending_integration(&state, task_id, false).await;
         let before = state.task.tasks.read().await.get(&task_id).unwrap().clone();
 
         let app = tauri::test::mock_app();
         app.manage(state);
-        let synced =
-            sync_existing_pr(GuiMutation::untracked(), app.state(), task_id.to_string())
-                .await
-                .expect("an existing pull request is a fact to sync, whatever the pin")
-                .expect("the pull request for the branch is found");
+        let synced = sync_existing_pr(GuiMutation::untracked(), app.state(), task_id.to_string())
+            .await
+            .expect("an existing pull request is a fact to sync, whatever the pin")
+            .expect("the pull request for the branch is found");
 
         assert_eq!(
             synced.status, before.status,
@@ -13153,17 +13657,15 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         pin_pending_integration(&state, task_id, false).await;
         let before = state.task.tasks.read().await.get(&task_id).unwrap().clone();
 
         let app = tauri::test::mock_app();
         app.manage(state);
-        let synced =
-            sync_existing_pr(GuiMutation::untracked(), app.state(), task_id.to_string())
-                .await
-                .expect("asking succeeds");
+        let synced = sync_existing_pr(GuiMutation::untracked(), app.state(), task_id.to_string())
+            .await
+            .expect("asking succeeds");
         assert!(synced.is_none(), "no pull request exists for the branch");
 
         // Nothing anywhere was written: no pull request, no metadata,
@@ -13272,8 +13774,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         pin_pending_integration(&state, task_id, true).await;
         let before = state.task.tasks.read().await.get(&task_id).unwrap().clone();
 
@@ -13326,8 +13827,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         pin_pending_integration(&state, task_id, false).await;
         let before = state.task.tasks.read().await.get(&task_id).unwrap().clone();
 
@@ -13379,8 +13879,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         pin_pending_integration(&state, task_id, false).await;
         let before = state.task.tasks.read().await.get(&task_id).unwrap().clone();
 
@@ -13433,8 +13932,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         let (state, _tmp) = build_test_state().await;
         let executor = attach_test_executor(&state);
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         pin_pending_integration(&state, task_id, false).await;
         let cleaned_up = executor
             .register_fake_running_execution_for_test(task_id)
@@ -13486,27 +13984,29 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             let mut tasks = state.task.tasks.write().await;
             let task = tasks.get_mut(&task_id).unwrap();
             task.pr_url = Some("https://github.com/testorg/testrepo/pull/18".to_string());
-            task.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
-                url: "https://github.com/testorg/testrepo/pull/18".to_string(),
-                number: 18,
-                repo: "testorg/testrepo".to_string(),
-                state: Some("MERGED".to_string()),
-                merge_commit: Some(merge.clone()),
-            });
+            task.external_refs
+                .push(crate::domain::task::ExternalRef::GithubPr {
+                    url: "https://github.com/testorg/testrepo/pull/18".to_string(),
+                    number: 18,
+                    repo: "testorg/testrepo".to_string(),
+                    state: Some("MERGED".to_string()),
+                    merge_commit: Some(merge.clone()),
+                });
         }
 
         let app = tauri::test::mock_app();
         app.manage(state);
-        let after = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("the refresh of a merged reference succeeds")
-        .expect("the task is there");
+        let after =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("the refresh of a merged reference succeeds")
+                .expect("the task is there");
 
-        assert_eq!(after.status, TaskStatus::PrCreated, "a merged task does not move");
+        assert_eq!(
+            after.status,
+            TaskStatus::PrCreated,
+            "a merged task does not move"
+        );
         assert!(
             after.external_refs.iter().any(|r| matches!(
                 r,
@@ -13529,8 +14029,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         let _guard = PATH_LOCK.lock().await;
         for (attempt, remote_answer) in ["OPEN", "CLOSED", "OPEN"].into_iter().enumerate() {
-            let mock =
-                MockGh::setup("unused", &format!(r#"{{"state":{remote_answer:?}}}"#));
+            let mock = MockGh::setup("unused", &format!(r#"{{"state":{remote_answer:?}}}"#));
             let _ = &mock;
 
             let (state, _tmp) = build_test_state().await;
@@ -13544,8 +14043,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             {
                 let mut tasks = state.task.tasks.write().await;
                 let task = tasks.get_mut(&task_id).unwrap();
-                task.pr_url =
-                    Some("https://github.com/testorg/testrepo/pull/18".to_string());
+                task.pr_url = Some("https://github.com/testorg/testrepo/pull/18".to_string());
                 // The ref the refresh updates; see the merged-answer test
                 // below.
                 task.external_refs
@@ -13562,14 +14060,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
             let app = tauri::test::mock_app();
             app.manage(state);
-            let after = refresh_task_pr_state(
-                GuiMutation::untracked(),
-                app.state(),
-                task_id.to_string(),
-            )
-            .await
-            .expect("a refreshed remote state is a fact to record, whatever the pin")
-            .expect("the task is there");
+            let after =
+                refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                    .await
+                    .expect("a refreshed remote state is a fact to record, whatever the pin")
+                    .expect("the task is there");
 
             assert_eq!(
                 after.status, pinned.status,
@@ -13604,13 +14099,14 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let commit = "0123456789abcdef0123456789abcdef01234567";
         let mock = MockGh::setup(
             "unused",
-            &format!(r#"{{"state":"MERGED","headRefOid":"1111111111111111111111111111111111111111","mergeCommit":{{"oid":"{commit}"}}}}"#),
+            &format!(
+                r#"{{"state":"MERGED","headRefOid":"1111111111111111111111111111111111111111","mergeCommit":{{"oid":"{commit}"}}}}"#
+            ),
         );
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         {
             let mut tasks = state.task.tasks.write().await;
             let task = tasks.get_mut(&task_id).unwrap();
@@ -13633,14 +14129,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         let app = tauri::test::mock_app();
         app.manage(state);
-        let after = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("recording the evidence does not depend on finishing the task")
-        .expect("the task is there");
+        let after =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("recording the evidence does not depend on finishing the task")
+                .expect("the task is there");
 
         assert_eq!(
             after.status, before.status,
@@ -13675,8 +14168,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _ = &mock;
 
         let (state, _tmp) = build_test_state().await;
-        let task_id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
+        let task_id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::HumanReview).await;
         {
             let mut tasks = state.task.tasks.write().await;
             let task = tasks.get_mut(&task_id).unwrap();
@@ -13698,14 +14190,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         let app = tauri::test::mock_app();
         app.manage(state);
-        let after = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        )
-        .await
-        .expect("the merge is a fact; the pin refuses only the finishing")
-        .expect("the task is there");
+        let after =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string())
+                .await
+                .expect("the merge is a fact; the pin refuses only the finishing")
+                .expect("the task is there");
 
         assert_eq!(after.status, before.status, "not a status change");
         assert_eq!(after.local_integration, before.local_integration);
@@ -13723,8 +14212,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             "the merged state was recorded, whatever git holds"
         );
         assert!(
-            after.external_refs.iter().any(|r| matches!(r, crate::domain::task::ExternalRef::GithubPr { merge_commit, .. }
-                if merge_commit.as_deref() == Some("0123456789abcdef0123456789abcdef01234567"))),
+            after.external_refs.iter().any(
+                |r| matches!(r, crate::domain::task::ExternalRef::GithubPr { merge_commit, .. }
+                if merge_commit.as_deref() == Some("0123456789abcdef0123456789abcdef01234567"))
+            ),
             "the merge commit was recorded with the merged state"
         );
         assert!(
@@ -13832,10 +14323,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         parse_pr_url_to_ref_with_state(url, state)
     }
 
-    fn parse_pr_url_to_ref_with_state(
-        url: &str,
-        state: &str,
-    ) -> crate::domain::task::ExternalRef {
+    fn parse_pr_url_to_ref_with_state(url: &str, state: &str) -> crate::domain::task::ExternalRef {
         match parse_pr_url_to_ref(url).expect("a pull request URL") {
             crate::domain::task::ExternalRef::GithubPr {
                 url, number, repo, ..
@@ -13891,11 +14379,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let app = tauri::test::mock_app();
         app.manage(state);
 
-        let refresh = refresh_task_pr_state(
-            GuiMutation::untracked(),
-            app.state(),
-            task_id.to_string(),
-        );
+        let refresh =
+            refresh_task_pr_state(GuiMutation::untracked(), app.state(), task_id.to_string());
         let driver = async {
             gh.asked().await;
             let st = app.state::<crate::AppState>();
@@ -13932,8 +14417,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             during
         };
         let (result, during) = tokio::join!(refresh, driver);
-        let after =
-            app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
+        let after = app.state::<crate::AppState>().task.tasks.read().await[&task_id].clone();
         Refreshed {
             result,
             during,
@@ -14173,8 +14657,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     #[tokio::test(flavor = "multi_thread")]
     async fn unlinking_clears_only_the_delivery_that_names_the_pull_request() {
         let (state, _tmp) = build_test_state().await;
-        let id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+        let id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
         {
             let mut tasks = state.task.tasks.write().await;
             let t = tasks.get_mut(&id).unwrap();
@@ -14204,8 +14687,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .unwrap();
         assert_eq!(on_disk.pr_url, None);
 
-        let legacy =
-            seed_task(&state, "/tmp", Some("task-legacy"), TaskStatus::PrCreated).await;
+        let legacy = seed_task(&state, "/tmp", Some("task-legacy"), TaskStatus::PrCreated).await;
         state
             .task
             .tasks
@@ -14239,8 +14721,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     async fn a_removal_never_removes_a_reference_that_moved_into_its_position() {
         use futures::FutureExt;
         let (state, _tmp) = build_test_state().await;
-        let id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+        let id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
         {
             let mut tasks = state.task.tasks.write().await;
             let t = tasks.get_mut(&id).unwrap();
@@ -14290,8 +14771,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         use futures::FutureExt;
         use tauri::Manager;
         let (state, _tmp) = build_test_state().await;
-        let id =
-            seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
+        let id = seed_task(&state, "/tmp", Some("task-branch"), TaskStatus::PrCreated).await;
         let lease = state.task_lifecycle_locks.acquire(id).await.unwrap();
         let app = tauri::test::mock_app();
         app.manage(state);
@@ -14336,8 +14816,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// the *rewritten* email, ownership would have been ended too
     /// late (or not by this function's own guard at all).
     #[tokio::test(flavor = "multi_thread")]
-    async fn recover_private_email_ends_a_live_owner_before_rewriting_the_branch_tip_author(
-    ) {
+    async fn recover_private_email_ends_a_live_owner_before_rewriting_the_branch_tip_author() {
         use tauri::Manager;
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
@@ -14592,9 +15071,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         )
         .await;
 
-        let err = result.expect_err(
-            "an owner that cannot be ended in time must refuse recovery outright",
-        );
+        let err = result
+            .expect_err("an owner that cannot be ended in time must refuse recovery outright");
         assert!(
             err.contains("still finishing up"),
             "the refusal must be actionable, not generic: {err}"
@@ -14774,8 +15252,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let state_for_task = state.clone();
         let apply_handle = tokio::spawn(async move {
             let task_uuid = task_id;
-            let working_dir =
-                resolve_task_workspace(&state_for_task.task.tasks, task_uuid).await?;
+            let working_dir = resolve_task_workspace(&state_for_task.task.tasks, task_uuid).await?;
             let task = {
                 let tasks = state_for_task.task.tasks.read().await;
                 tasks.get(&task_uuid).cloned().ok_or("Task not found")?
@@ -14827,8 +15304,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         // `PrHelperLease` has already been dropped, which only
         // happens after `address_pr_review`'s own `save_review_plan_
         // on_task` call has already run and returned.
-        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
-            Some(executor.as_ref());
+        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
         crate::lifecycle::end_active_ownership(running, task_id)
             .await
             .expect("ending the live PR helper must succeed within the bounded window");
@@ -14853,11 +15329,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         // Step 5/6: let the cancelled command's own future actually
         // settle, then read both in-memory and on-disk state.
-        let apply_result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), apply_handle)
-                .await
-                .expect("address_pr_review must settle promptly once its lease has dropped")
-                .expect("the command task must not panic");
+        let apply_result = tokio::time::timeout(std::time::Duration::from_secs(5), apply_handle)
+            .await
+            .expect("address_pr_review must settle promptly once its lease has dropped")
+            .expect("the command task must not panic");
         let result = apply_result.expect(
             "a per-item cancellation is reported as a failed item, not a hard command error",
         );
@@ -14967,8 +15442,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// is fixed, must rediscover the PR `gh pr list` now reports and
     /// must not call `gh pr create` a second time.
     #[tokio::test(flavor = "multi_thread")]
-    async fn create_pr_retries_after_a_local_link_failure_without_creating_a_duplicate_pr()
-    {
+    async fn create_pr_retries_after_a_local_link_failure_without_creating_a_duplicate_pr() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         let task_sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
@@ -15041,9 +15515,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         std::fs::remove_file(&blocker).expect("remove the persistence blocker");
 
         let second = create_pr_inner(&state, &task_id.to_string()).await;
-        let second_url = second.expect(
-            "the retry must rediscover the PR gh pr list now reports, not fail again",
-        );
+        let second_url = second
+            .expect("the retry must rediscover the PR gh pr list now reports, not fail again");
         assert_eq!(second_url, "https://github.com/testorg/testrepo/pull/501");
 
         assert_eq!(
@@ -15414,7 +15887,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                     .env("GIT_COMMITTER_EMAIL", "test@example.com")
                     .output()
                     .expect("run git");
-                assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
                 String::from_utf8_lossy(&out.stdout).trim().to_string()
             };
             run(&["commit", "-q", "--allow-empty", "-m", message]);
@@ -15427,7 +15904,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let repo_b = RepoFixture::new();
         let head_a = push_task_tip(&repo_a, "task tip of fixture a");
         let head_b = push_task_tip(&repo_b, "task tip of fixture b");
-        assert_ne!(head_a, head_b, "the two fixtures must differ to discriminate");
+        assert_ne!(
+            head_a, head_b,
+            "the two fixtures must differ to discriminate"
+        );
 
         let claude_a = EditingClaude::install(&repo_a.remote, "");
         let claude_b = EditingClaude::install(&repo_b.remote, "");
@@ -15441,8 +15921,16 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                 .expect("run the fake gh");
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
-        assert!(pr_view(&claude_a).contains(&head_a), "fixture a's shim: {}", pr_view(&claude_a));
-        assert!(pr_view(&claude_b).contains(&head_b), "fixture b's shim: {}", pr_view(&claude_b));
+        assert!(
+            pr_view(&claude_a).contains(&head_a),
+            "fixture a's shim: {}",
+            pr_view(&claude_a)
+        );
+        assert!(
+            pr_view(&claude_b).contains(&head_b),
+            "fixture b's shim: {}",
+            pr_view(&claude_b)
+        );
     }
 
     /// A fake `claude` on `PATH` that makes a fix: each run runs
@@ -15663,7 +16151,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let mut task = task.clone();
         // Only edits no commit holds yet need a scope record (`owes_a_commit`). A fix
         // with no effect has nothing to protect, and production re-runs it under its own record.
-        let owes_commit = plan.items.iter().any(|i| i.fix_done && i.fix_commit.is_none() && i.fix_effect.is_some());
+        let owes_commit = plan
+            .items
+            .iter()
+            .any(|i| i.fix_done && i.fix_commit.is_none() && i.fix_effect.is_some());
         if owes_commit && task.review_fix_residue.is_none() {
             task.review_fix_residue = Some(crate::domain::task::ReviewFixResidue {
                 attempt_id: Uuid::new_v4(),
@@ -15686,9 +16177,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// A residue ledger over a board that holds `task`, with storage in a
     /// fresh temporary directory, for apply helpers that have no AppState. The
     /// returned directory must outlive the ledger.
-    fn detached_ledger(
-        task: &Task,
-    ) -> (tempfile::TempDir, crate::review_fix_residue::Ledger) {
+    fn detached_ledger(task: &Task) -> (tempfile::TempDir, crate::review_fix_residue::Ledger) {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = crate::config::paths::AppPaths::with_roots(
             root.path().join("config"),
@@ -15818,8 +16307,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// the pull request and its replies do not move. This holds whether or
     /// not the Task already has a pull request.
     #[tokio::test(flavor = "multi_thread")]
-    async fn review_fixes_for_an_unapproved_human_review_task_are_committed_but_not_pushed()
-    {
+    async fn review_fixes_for_an_unapproved_human_review_task_are_committed_but_not_pushed() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         let worktree = task_checkout_for_review(&repo, false);
@@ -16003,8 +16491,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         );
         let error = result.push_error.as_deref().unwrap_or_default();
         assert!(
-            error.contains("could not be committed")
-                && error.contains("commits are refused here"),
+            error.contains("could not be committed") && error.contains("commits are refused here"),
             "the result must say the fixes were not committed, and why: {error:?}"
         );
     }
@@ -16019,7 +16506,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let repo = RepoFixture::new();
         let worktree = task_checkout_for_review(&repo, false);
         let tip = git(&worktree, &["rev-parse", "task-branch"]);
-        let claude = EditingClaude::install(&repo.remote,
+        let claude = EditingClaude::install(
+            &repo.remote,
             "git checkout -q -b conflicting main && printf 'other\\n' > taskfile.txt \
                      && git add -A && git commit -q -m conflicting && git checkout -q task-branch \
                      && git rebase -q conflicting; git checkout -q --ours -- taskfile.txt \
@@ -16038,8 +16526,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         );
         let error = result.push_error.as_deref().unwrap_or_default();
         assert!(
-            error.contains("could not be committed")
-                && error.contains("in the middle of a rebase"),
+            error.contains("could not be committed") && error.contains("in the middle of a rebase"),
             "{error:?}"
         );
         assert_eq!(
@@ -16165,12 +16652,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// Nothing may have left the checkout or reached the remote: the
     /// branch tip is `tip`, the remote has no `task-branch`, and the
     /// edit at `path` is still on disk, untouched.
-    fn assert_checkout_untouched(
-        repo: &RepoFixture,
-        worktree: &Path,
-        tip: &str,
-        path: &str,
-    ) {
+    fn assert_checkout_untouched(repo: &RepoFixture, worktree: &Path, tip: &str, path: &str) {
         assert_eq!(
             git(worktree, &["rev-parse", "task-branch"]),
             tip,
@@ -16189,8 +16671,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// Auto-push: the apply refuses before it runs a fix agent, and
     /// the checkout, the branch and the remote are as they were.
     #[tokio::test(flavor = "multi_thread")]
-    async fn unexplained_uncommitted_edits_block_an_apply_before_any_agent_commit_or_push()
-    {
+    async fn unexplained_uncommitted_edits_block_an_apply_before_any_agent_commit_or_push() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         let worktree = task_checkout_for_review(&repo, false);
@@ -16201,10 +16682,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         std::fs::write(worktree.join("leftover.txt"), "from a failed fix\n").unwrap();
         let tip = git(&worktree, &["rev-parse", "task-branch"]);
 
-        let error =
-            apply_observed(&task, plan.clone(), &worktree, no_jj, no_progress())
-                .await
-                .expect_err("unexplained edits refuse the apply");
+        let error = apply_observed(&task, plan.clone(), &worktree, no_jj, no_progress())
+            .await
+            .expect_err("unexplained edits refuse the apply");
 
         assert!(error.contains("none of this plan's fixes"), "{error}");
         assert_eq!(claude.runs(), 0, "no fix agent ran");
@@ -16238,8 +16718,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .await
             .expect("the analysis fingerprint matches the dirty checkout");
 
-        let outcome =
-            apply_observed(&task, plan, &worktree, no_jj, no_progress()).await;
+        let outcome = apply_observed(&task, plan, &worktree, no_jj, no_progress()).await;
 
         assert!(outcome.is_err(), "{outcome:?}");
         assert_eq!(claude.runs(), 0, "no fix agent ran");
@@ -16258,15 +16737,15 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         let worktree = task_checkout_for_review(&repo, false);
-        let claude = EditingClaude::install(&repo.remote,
+        let claude = EditingClaude::install(
+            &repo.remote,
             "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
         );
         let (state, tmp) = build_test_state().await;
         let no_jj = tmp.path().join("no-such-jj");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (result, _plan) =
-            apply(&task, with_item(plan, 2), &worktree, no_jj).await;
+        let (result, _plan) = apply(&task, with_item(plan, 2), &worktree, no_jj).await;
 
         assert_eq!(
             claude.runs(),
@@ -16303,24 +16782,29 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         );
 
         let ledger = crate::review_fix_residue::Ledger::of(&state);
-        let (result, _plan) = apply_observed_on(
-            &ledger,
-            &task,
-            plan,
-            &worktree,
-            no_jj,
-            no_progress(),
-        )
-        .await
-        .expect("the apply flow reports per step, not as a command error");
+        let (result, _plan) =
+            apply_observed_on(&ledger, &task, plan, &worktree, no_jj, no_progress())
+                .await
+                .expect("the apply flow reports per step, not as a command error");
         drop(fault);
 
         assert_eq!(claude.runs(), 1, "the fix agent ran");
         assert!(result.fixed_ids.is_empty(), "{result:?}");
         assert!(!result.pushed, "{result:?}");
-        assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), tip, "nothing was committed");
-        assert_eq!(repo.remote_has_branch("task-branch"), None, "nothing was pushed");
-        assert!(worktree.join("applied.txt").exists(), "the edit is kept in the checkout");
+        assert_eq!(
+            git(&worktree, &["rev-parse", "task-branch"]),
+            tip,
+            "nothing was committed"
+        );
+        assert_eq!(
+            repo.remote_has_branch("task-branch"),
+            None,
+            "nothing was pushed"
+        );
+        assert!(
+            worktree.join("applied.txt").exists(),
+            "the edit is kept in the checkout"
+        );
         let residue = ledger
             .tasks
             .read()
@@ -16348,15 +16832,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                 .unwrap()
                 .to_string();
             match edit {
-                "modify" => {
-                    std::fs::write(worktree.join(&tracked), "edited by hand\n").unwrap()
-                }
+                "modify" => std::fs::write(worktree.join(&tracked), "edited by hand\n").unwrap(),
                 _ => std::fs::remove_file(worktree.join(&tracked)).unwrap(),
             }
             let tip = git(&worktree, &["rev-parse", "task-branch"]);
 
-            let outcome =
-                apply_observed(&task, plan, &worktree, no_jj, no_progress()).await;
+            let outcome = apply_observed(&task, plan, &worktree, no_jj, no_progress()).await;
 
             let error = outcome.expect_err(label);
             assert!(
@@ -16395,7 +16876,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let no_jj = tmp.path().join("no-such-jj");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (first, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+        let (first, plan) =
+            apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
         assert!(!first.pushed, "{first:?}");
         assert!(
             worktree.join("review-fix-1.txt").exists(),
@@ -16443,10 +16925,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             }
         });
 
-        let (result, plan) =
-            apply_observed(&task, with_item(plan, 2), &worktree, no_jj, progress)
-                .await
-                .expect("the apply reports per step");
+        let (result, plan) = apply_observed(&task, with_item(plan, 2), &worktree, no_jj, progress)
+            .await
+            .expect("the apply reports per step");
 
         assert_eq!(claude.runs(), 1, "the second fix agent was not launched");
         assert_eq!(result.failed_ids, vec![2], "{result:?}");
@@ -16548,7 +17029,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         let worktree = task_checkout_for_review(&repo, false);
-        let claude = EditingClaude::install(&repo.remote,
+        let claude = EditingClaude::install(
+            &repo.remote,
             "if [ \"$n\" -eq 1 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
         );
         let (state, tmp) = build_test_state().await;
@@ -16700,7 +17182,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         let worktree = task_checkout_for_review(&repo, false);
-        let _claude = EditingClaude::install(&repo.remote,
+        let _claude = EditingClaude::install(
+            &repo.remote,
             "if [ \"$n\" -ge 2 ]; then printf 'partial\\n' > partial.txt; exit 1; fi",
         );
         let (state, tmp) = build_test_state().await;
@@ -16711,8 +17194,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert!(first.pushed, "{:?}", first.push_error);
         let tip = git(&worktree, &["rev-parse", "task-branch"]);
 
-        let (second, _plan) =
-            apply(&task, with_item(plan, 2), &worktree, no_jj).await;
+        let (second, _plan) = apply(&task, with_item(plan, 2), &worktree, no_jj).await;
 
         assert_eq!(second.failed_ids, vec![2], "{second:?}");
         assert!(second.fixed_ids.is_empty(), "{second:?}");
@@ -16794,8 +17276,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         );
         let error = result.push_error.as_deref().unwrap_or_default();
         assert!(
-            error.contains("a review fix failed")
-                && error.contains("not committed or pushed"),
+            error.contains("a review fix failed") && error.contains("not committed or pushed"),
             "{label}: the result must say why nothing was committed: {error:?}"
         );
     }
@@ -16850,7 +17331,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let no_jj = tmp.path().join("no-such-jj");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (first, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+        let (first, plan) =
+            apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
         assert!(!first.pushed, "{first:?}");
         assert!(
             plan.items[0].fix_done && plan.items[0].fix_uncommitted,
@@ -16916,19 +17398,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         // The Human drops fix A and applies again without cleaning up.
         let mut plan = plan;
         plan.items[0].approved = false;
-        let error = match apply_observed_on(
-            &ledger,
-            &task,
-            plan,
-            &worktree,
-            no_jj,
-            no_progress(),
-        )
-        .await
-        {
-            Err(error) => error,
-            Ok((second, _)) => panic!("the residue must refuse the apply: {second:?}"),
-        };
+        let error =
+            match apply_observed_on(&ledger, &task, plan, &worktree, no_jj, no_progress()).await {
+                Err(error) => error,
+                Ok((second, _)) => panic!("the residue must refuse the apply: {second:?}"),
+            };
         assert!(error.contains("none of this plan's fixes made"), "{error}");
         assert_eq!(
             claude.runs(),
@@ -16966,7 +17440,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (first, plan) =
             apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
         assert!(!first.pushed, "{first:?}");
-        assert!(worktree.join("review-fix-1.txt").exists(), "the first fix is owed a commit");
+        assert!(
+            worktree.join("review-fix-1.txt").exists(),
+            "the first fix is owed a commit"
+        );
         std::fs::remove_file(&hook).unwrap();
         let tip = git(&worktree, &["rev-parse", "task-branch"]);
 
@@ -16988,8 +17465,15 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert!(error.contains("none of this plan's fixes made"), "{error}");
         assert!(error.contains("Nothing was changed"), "{error}");
         assert_eq!(claude.runs(), 1, "no agent ran for the unrelated plan");
-        assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), tip, "the branch did not move");
-        assert!(worktree.join("review-fix-1.txt").exists(), "the other plan's edit stays in place");
+        assert_eq!(
+            git(&worktree, &["rev-parse", "task-branch"]),
+            tip,
+            "the branch did not move"
+        );
+        assert!(
+            worktree.join("review-fix-1.txt").exists(),
+            "the other plan's edit stays in place"
+        );
     }
 
     /// A fix that builds on a failed fix's residue is refused even when
@@ -17035,19 +17519,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         let mut plan = plan;
         plan.items[1].approved = false;
-        let error = match apply_observed_on(
-            &ledger,
-            &task,
-            plan,
-            &worktree,
-            no_jj,
-            no_progress(),
-        )
-        .await
-        {
-            Err(error) => error,
-            Ok((second, _)) => panic!("the residue must refuse the apply: {second:?}"),
-        };
+        let error =
+            match apply_observed_on(&ledger, &task, plan, &worktree, no_jj, no_progress()).await {
+                Err(error) => error,
+                Ok((second, _)) => panic!("the residue must refuse the apply: {second:?}"),
+            };
         assert!(error.contains("none of this plan's fixes made"), "{error}");
         assert_eq!(
             claude.runs(),
@@ -17082,7 +17558,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
         let plan = with_second_item(plan, Some(2));
 
-        let (first, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+        let (first, plan) =
+            apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
         assert!(!first.pushed, "{first:?}");
         assert_eq!(claude.runs(), 2, "A failed, then B ran: {first:?}");
 
@@ -17126,12 +17603,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert!(!first.pushed, "{first:?}");
         assert_eq!(claude.runs(), 1, "{first:?}");
 
-        let error =
-            match apply_observed(&task, plan, &worktree, no_jj, no_progress()).await
-            {
-                Err(error) => error,
-                Ok((second, _)) => panic!("the leftover must refuse the rerun: {second:?}"),
-            };
+        let error = match apply_observed(&task, plan, &worktree, no_jj, no_progress()).await {
+            Err(error) => error,
+            Ok((second, _)) => panic!("the leftover must refuse the rerun: {second:?}"),
+        };
         assert!(error.contains("none of this plan's fixes made"), "{error}");
         assert_eq!(claude.runs(), 1, "no fix agent runs again");
         assert_eq!(
@@ -17172,7 +17647,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                 "add files",
             ],
         );
-        let claude = EditingClaude::install_editing(&repo.remote, "rm -f old.txt; chmod +x run.sh", true);
+        let claude =
+            EditingClaude::install_editing(&repo.remote, "rm -f old.txt; chmod +x run.sh", true);
         let (state, tmp) = build_test_state().await;
         let no_jj = tmp.path().join("no-such-jj");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -17323,10 +17799,13 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let tip = git(&worktree, &["rev-parse", "task-branch"]);
         let pidfile = repo.checkout.parent().unwrap().join("blocked.pid");
-        let _claude = EditingClaude::install(&repo.remote, &format!(
-            "if [ \"$n\" -eq 2 ]; then printf 'partial\\n' > partial.txt; \
+        let _claude = EditingClaude::install(
+            &repo.remote,
+            &format!(
+                "if [ \"$n\" -eq 2 ]; then printf 'partial\\n' > partial.txt; \
                      printf '%s\\n' \"$$\" > {pidfile:?}; exec sleep 300; fi"
-        ));
+            ),
+        );
         let (state, tmp) = build_test_state().await;
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
         let options = AddressPrReviewOptions {
@@ -17348,18 +17827,16 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         ));
 
         let blocked =
-            wait_for_pid(|| std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok())
-                .await;
+            wait_for_pid(|| std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()).await;
         wait_until(|| worktree.join("partial.txt").exists()).await;
         cancel_tx
             .send(true)
             .expect("the apply flow is still listening");
-        let (result, plan) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), apply)
-                .await
-                .expect("a cancelled apply must settle promptly")
-                .expect("the apply task must not panic")
-                .expect("cancellation is reported per item, not as a command error");
+        let (result, plan) = tokio::time::timeout(std::time::Duration::from_secs(10), apply)
+            .await
+            .expect("a cancelled apply must settle promptly")
+            .expect("the apply task must not panic")
+            .expect("cancellation is reported per item, not as a command error");
 
         assert_eq!(result.fixed_ids, vec![1], "{result:?}");
         assert_withheld("cancelled", &repo, &worktree, &tip, &result, &plan);
@@ -17485,8 +17962,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(first.replies_posted, 0, "apply publishes no reply");
         reject_commits(&repo);
 
-        let (second, plan) =
-            apply(&task, with_item(plan, 2), &worktree, no_jj.clone()).await;
+        let (second, plan) = apply(&task, with_item(plan, 2), &worktree, no_jj.clone()).await;
 
         assert_eq!(second.fixed_ids, vec![2], "{second:?}");
         assert_eq!(second.replies_posted, 0, "{second:?}");
@@ -17548,8 +18024,16 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         .await
         .expect("the apply flow reports per step, not as a command error");
 
-        let record = ledger.tasks.read().await.get(&task.id).and_then(|t| t.review_fix_residue.clone());
-        assert!(record.is_none(), "a fix that changed nothing left {record:?} behind: {result:?}");
+        let record = ledger
+            .tasks
+            .read()
+            .await
+            .get(&task.id)
+            .and_then(|t| t.review_fix_residue.clone());
+        assert!(
+            record.is_none(),
+            "a fix that changed nothing left {record:?} behind: {result:?}"
+        );
     }
 
     /// A commit failure posts no reply claiming the fix is done: the
@@ -17564,8 +18048,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (state, tmp) = build_test_state().await;
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (result, plan) =
-            apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+        let (result, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
         assert_eq!(result.replies_posted, 0, "{result:?}");
         assert!(!result.pushed);
@@ -17608,8 +18091,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let text_a_fingerprint = text_a.fingerprint();
 
         // (2) The apply fixes and answers from A.
-        let (result, applied) =
-            apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+        let (result, applied) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
         assert_eq!(
             (result.fixed_ids.clone(), result.replies_posted),
             (vec![1], 0),
@@ -17625,9 +18107,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             updated_at: Some(now - chrono::Duration::seconds(100)),
             ..text_a
         };
-        assert!(
-            text_b.updated_at.unwrap() < result.applied_at - chrono::Duration::seconds(50)
-        );
+        assert!(text_b.updated_at.unwrap() < result.applied_at - chrono::Duration::seconds(50));
 
         // (5) The next analysis sees B.
         assert_eq!(
@@ -17663,8 +18143,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (state, tmp) = build_test_state().await;
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (result, plan) =
-            apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+        let (result, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
         assert_eq!(result.replies_posted, 0, "{result:?}");
         assert!(!result.pushed, "{:?}", result.push_error);
@@ -17712,7 +18191,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         std::fs::remove_file(hook).unwrap();
         let (second, plan) = apply(&task, plan, &worktree, no_jj).await;
         assert!(second.pushed, "{:?}", second.push_error);
-        assert_eq!(second.replies_posted, 0, "apply publishes no reply: {second:?}");
+        assert_eq!(
+            second.replies_posted, 0,
+            "apply publishes no reply: {second:?}"
+        );
         assert!(
             !plan.items[0].reply_posted && !plan.items[0].fix_uncommitted,
             "{:?}",
@@ -17769,8 +18251,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         tmp: &Path,
     ) -> (Task, PrReviewPlan) {
         let (task, plan) = task_with_one_fix(state, repo, worktree).await;
-        let (first, mut plan) =
-            apply(&task, plan, worktree, tmp.join("no-such-jj")).await;
+        let (first, mut plan) = apply(&task, plan, worktree, tmp.join("no-such-jj")).await;
         assert!(first.pushed && first.replies_posted == 0, "{first:?}");
         plan.backfill_lifecycle_from_last_apply();
         attest_delivered_fixes(&mut plan);
@@ -17781,8 +18262,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// tree that fix produced. Replies need it to say the fix was tested.
     fn attest_delivered_fixes(plan: &mut PrReviewPlan) {
         for item in plan.items.iter_mut() {
-            let (Some(comment_id), Some(effect)) =
-                (item.comment_id, item.fix_effect.as_ref())
+            let (Some(comment_id), Some(effect)) = (item.comment_id, item.fix_effect.as_ref())
             else {
                 continue;
             };
@@ -17802,10 +18282,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// apply, gets no reply: nothing is posted and the reason is named.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fix_reply_is_not_posted_without_applicable_test_evidence() {
-        for (case, mutate) in [
-            ("no evidence", None),
-            ("another tree", Some("other-tree")),
-        ] {
+        for (case, mutate) in [("no evidence", None), ("another tree", Some("other-tree"))] {
             let _guard = PATH_LOCK.lock().await;
             let repo = RepoFixture::new();
             let worktree = task_checkout_for_review(&repo, false);
@@ -17828,9 +18305,16 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
             assert_eq!(call_count(&log, "-X POST"), 0, "{case}: {synced:?}");
             assert_eq!(call_count(&log, "pr comment"), 0, "{case}: {synced:?}");
-            assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{case}: {synced:?}");
+            assert_eq!(
+                (synced.replied, synced.fix_pending),
+                (0, 1),
+                "{case}: {synced:?}"
+            );
             assert!(
-                synced.errors.iter().any(|e| e.contains("no passing test evidence")),
+                synced
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("no passing test evidence")),
                 "{case}: {synced:?}"
             );
             assert!(!plan.items[0].reply_posted, "{case}: {:?}", plan.items[0]);
@@ -17846,8 +18330,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
             e.source = TestEvidenceSource::Executed;
             e.attested_by = None;
@@ -17861,7 +18344,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
         assert_eq!(call_count(&log, "pr comment"), 0, "{synced:?}");
         assert!(
-            synced.errors.iter().any(|e| e.contains("no passing test evidence")),
+            synced
+                .errors
+                .iter()
+                .any(|e| e.contains("no passing test evidence")),
             "{synced:?}"
         );
         assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
@@ -17875,8 +18361,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         if let Some(e) = plan.items[0].fix_test_evidence.as_mut() {
             e.comment_id = 999_999;
         }
@@ -17953,8 +18438,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         attest_delivered_fixes(&mut plan);
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
@@ -17968,7 +18452,13 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
         assert_eq!(synced.replied, 0, "{synced:?}");
-        assert!(synced.errors.iter().any(|e| e.contains("pull request head is now")), "{synced:?}");
+        assert!(
+            synced
+                .errors
+                .iter()
+                .any(|e| e.contains("pull request head is now")),
+            "{synced:?}"
+        );
         assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
     }
 
@@ -17984,7 +18474,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (_task, mut plan) =
             delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let comment = plan.items[0].comment_id.unwrap();
-        let tree = plan.items[0].fix_effect.as_ref().unwrap().after_tree.clone();
+        let tree = plan.items[0]
+            .fix_effect
+            .as_ref()
+            .unwrap()
+            .after_tree
+            .clone();
         plan.items[0].fix_test_evidence = None;
         let at = chrono::Utc::now();
 
@@ -18023,14 +18518,31 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
 
         // A tree other than the one this fix produced is refused, and nothing changes.
-        let other = record_attestation(&mut plan, comment, "cargo test", "not-the-fix-tree", "reviewer", at);
+        let other = record_attestation(
+            &mut plan,
+            comment,
+            "cargo test",
+            "not-the-fix-tree",
+            "reviewer",
+            at,
+        );
         assert!(other.unwrap_err().contains("not run on the tree"));
         assert_eq!(plan.items[0].fix_test_evidence, Some(evidence.clone()));
 
         plan.items[0].fix_done = false;
-        assert!(record_attestation(&mut plan, comment, "cargo test", &tree, "reviewer", at).is_err());
-        assert!(record_attestation(&mut plan, 999_999, "cargo test", &tree, "reviewer", at).is_err());
-        assert_eq!(plan.items[0].fix_test_evidence.as_ref().map(|e| e.comment_id), Some(comment));
+        assert!(
+            record_attestation(&mut plan, comment, "cargo test", &tree, "reviewer", at).is_err()
+        );
+        assert!(
+            record_attestation(&mut plan, 999_999, "cargo test", &tree, "reviewer", at).is_err()
+        );
+        assert_eq!(
+            plan.items[0]
+                .fix_test_evidence
+                .as_ref()
+                .map(|e| e.comment_id),
+            Some(comment)
+        );
     }
 
     /// Approves every reply the plan would post, each with the text it
@@ -18081,8 +18593,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
 
@@ -18105,8 +18616,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "exit 1", "[]");
 
@@ -18144,12 +18654,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(
             &claude,
-            &log, &worktree,
+            &log,
+            &worktree,
             "echo 1",
             r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
         );
@@ -18174,25 +18684,33 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(
             &claude,
-            &log, &worktree,
+            &log,
+            &worktree,
             "echo 777",
             r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"I will investigate.","created_at":"2026-01-01T00:00:00Z"}]"#,
         );
 
         let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
-        assert_eq!((synced.replied, synced.held_uncertain), (0, 1), "{synced:?}");
+        assert_eq!(
+            (synced.replied, synced.held_uncertain),
+            (0, 1),
+            "{synced:?}"
+        );
         assert!(
             synced.errors.iter().any(|e| e.contains("comment 901")),
             "the existing reply is named: {:?}",
             synced.errors
         );
         assert_eq!(call_count(&log, "-X POST"), 0, "no duplicate POST");
-        assert_eq!(call_count(&log, "-X PATCH"), 0, "the existing reply is not rewritten");
+        assert_eq!(
+            call_count(&log, "-X PATCH"),
+            0,
+            "the existing reply is not rewritten"
+        );
         assert!(
             !plan.items[0].reply_posted && plan.items[0].reply_comment_id.is_none(),
             "{:?}",
@@ -18209,18 +18727,22 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(
             &claude,
-            &log, &worktree,
+            &log,
+            &worktree,
             "echo 777",
             r#"[{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"},{"id":902,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-02T00:00:00Z"}]"#,
         );
 
         let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
-        assert_eq!((synced.replied, synced.held_uncertain), (0, 1), "{synced:?}");
+        assert_eq!(
+            (synced.replied, synced.held_uncertain),
+            (0, 1),
+            "{synced:?}"
+        );
         assert_eq!(call_count(&log, "-X POST"), 0);
         assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
     }
@@ -18234,12 +18756,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(
             &claude,
-            &log, &worktree,
+            &log,
+            &worktree,
             "echo 777",
             r#"[{"id":5,"in_reply_to_id":7,"user":{"login":"someone-else"},"body":"x"}][{"id":901,"in_reply_to_id":1,"user":{"login":"slashit-fixture"},"body":"Fixed it.","created_at":"2026-01-01T00:00:00Z"}]"#,
         );
@@ -18247,7 +18769,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
         assert_eq!((synced.replied, synced.discovered), (0, 1), "{synced:?}");
         assert_eq!(call_count(&log, "-X POST"), 0);
-        assert_eq!(plan.items[0].reply_comment_id, Some(901), "{:?}", plan.items[0]);
+        assert_eq!(
+            plan.items[0].reply_comment_id,
+            Some(901),
+            "{:?}",
+            plan.items[0]
+        );
     }
 
     /// An unreadable thread stops the reply: nothing is posted on a
@@ -18259,8 +18786,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "not json");
 
@@ -18314,8 +18840,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                     "printf 'slashit-fixture'".to_string(),
                 ),
                 (
-                    "api --paginate repos/owner/repo/pulls/42/comments?per_page=100"
-                        .to_string(),
+                    "api --paginate repos/owner/repo/pulls/42/comments?per_page=100".to_string(),
                     format!("printf '{comments}'"),
                 ),
             ],
@@ -18351,8 +18876,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                     "printf 'slashit-fixture'".to_string(),
                 ),
                 (
-                    "api --paginate repos/owner/repo/pulls/42/comments?per_page=100"
-                        .to_string(),
+                    "api --paginate repos/owner/repo/pulls/42/comments?per_page=100".to_string(),
                     format!("printf '{comments}'"),
                 ),
             ],
@@ -18380,8 +18904,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                     "printf 'slashit-fixture'".to_string(),
                 ),
                 (
-                    "api --paginate repos/owner/repo/pulls/42/comments?per_page=100"
-                        .to_string(),
+                    "api --paginate repos/owner/repo/pulls/42/comments?per_page=100".to_string(),
                     format!("printf '{comments}'"),
                 ),
             ],
@@ -18390,7 +18913,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let own = discover_own_replies("owner/repo", "42", 99, "slashit-fixture")
             .await
             .expect("discovery reads the thread");
-        assert!(own.is_empty(), "a reply with no known author is not ours: {own:?}");
+        assert!(
+            own.is_empty(),
+            "a reply with no known author is not ours: {own:?}"
+        );
     }
 
     /// `gh api --paginate` prints one JSON array per page, back to back.
@@ -18433,9 +18959,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             )],
         );
 
-        assert!(discover_own_replies("owner/repo", "42", 99, "slashit-fixture")
-            .await
-            .is_err());
+        assert!(
+            discover_own_replies("owner/repo", "42", 99, "slashit-fixture")
+                .await
+                .is_err()
+        );
     }
 
     /// The exact approved text is required: other wording is `Differs`,
@@ -18448,7 +18976,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             body: body.to_string(),
             created: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
         };
-        assert_eq!(classify_existing_reply(&[], "Fixed it."), ExistingReply::Absent);
+        assert_eq!(
+            classify_existing_reply(&[], "Fixed it."),
+            ExistingReply::Absent
+        );
         assert_eq!(
             classify_existing_reply(&[reply(1, "I will investigate.", 10)], "Fixed it."),
             ExistingReply::Differs(vec![1]),
@@ -18490,8 +19021,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         // A legacy reply: posted before public drafts were recorded, its
         // GitHub id never tracked — the shape Sync resolves by discovery.
         plan.items[0].reply_posted = true;
@@ -18543,15 +19073,15 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         plan.items[0].reply_posted = true;
         plan.items[0].reply_comment_id = None;
         plan.items[0].pr_reply_text = None;
         let log = tmp.path().join("gh.log");
         sync_gh(
             &claude,
-            &log, &worktree,
+            &log,
+            &worktree,
             "exit 1",
             r#"[{"id":5,"in_reply_to_id":1,"user":{"login":"someone-else"},"body":"Done."}]"#,
         );
@@ -18596,8 +19126,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         gh_that_drops_the_fix_on(&claude, &repo, &log, "--paginate");
 
@@ -18606,7 +19135,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
         assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
         assert!(
-            synced.errors.iter().any(|e| e.contains("nothing was posted")),
+            synced
+                .errors
+                .iter()
+                .any(|e| e.contains("nothing was posted")),
             "{synced:?}"
         );
         assert!(
@@ -18625,8 +19157,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         plan.comments[0].kind = PrCommentKind::Conversation;
         let log = tmp.path().join("gh.log");
         gh_that_drops_the_fix_on(&claude, &repo, &log, "api user");
@@ -18657,8 +19188,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         plan.comments[0].kind = PrCommentKind::Conversation;
         plan.comments[0].url =
             Some("https://github.com/testorg/testrepo/pull/405#issuecomment-1".to_string());
@@ -18689,8 +19219,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 1", "[]");
 
@@ -18830,11 +19359,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     }
 
     /// A comment of `kind` numbered `id`, for the Sync identity tests.
-    fn sync_comment(
-        id: Option<u64>,
-        kind: PrCommentKind,
-        url: Option<&str>,
-    ) -> PrReviewComment {
+    fn sync_comment(id: Option<u64>, kind: PrCommentKind, url: Option<&str>) -> PrReviewComment {
         PrReviewComment {
             id,
             kind,
@@ -18922,13 +19447,19 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (state, tmp) = build_test_state().await;
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (result, plan) =
-            apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+        let (result, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
-        assert!(result.pushed && !plan.items[0].fix_uncommitted, "{result:?}");
+        assert!(
+            result.pushed && !plan.items[0].fix_uncommitted,
+            "{result:?}"
+        );
         assert_eq!(result.replies_posted, 0, "{result:?}");
         assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
-        assert_eq!(approve_all_owed(&plan).len(), 1, "the reply stays owed for review");
+        assert_eq!(
+            approve_all_owed(&plan).len(),
+            1,
+            "the reply stays owed for review"
+        );
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(call_count(&log, "-X POST"), 0, "{calls}");
         assert_eq!(call_count(&log, "pr comment"), 0, "{calls}");
@@ -19013,8 +19544,14 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .await
             .err()
             .expect("an unapproved comment is refused");
-        assert!(err.contains("has no approved fix in the stored review plan"), "{err}");
-        assert!(err.contains("Ticking Approve") && err.contains("Apply"), "{err}");
+        assert!(
+            err.contains("has no approved fix in the stored review plan"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Ticking Approve") && err.contains("Apply"),
+            "{err}"
+        );
         assert!(!err.contains("reload"), "{err}");
 
         assert!(gh_writes(&log).is_empty(), "{:?}", gh_writes(&log));
@@ -19047,7 +19584,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         .await
         .unwrap();
 
-        assert_eq!((result.replied, result.awaiting_approval), (0, 1), "{result:?}");
+        assert_eq!(
+            (result.replied, result.awaiting_approval),
+            (0, 1),
+            "{result:?}"
+        );
         assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
         assert!(gh_writes(&log).is_empty(), "{:?}", gh_writes(&log));
     }
@@ -19093,9 +19634,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             accept_possible_duplicate: false,
         }];
 
-        let (first, plan) = sync_pr_review_replies_inner(task.clone(), dir.clone(), plan, &approved)
-            .await
-            .unwrap();
+        let (first, plan) =
+            sync_pr_review_replies_inner(task.clone(), dir.clone(), plan, &approved)
+                .await
+                .unwrap();
         assert_eq!(first.replied, 0, "{first:?}");
         assert_eq!(first.errors.len(), 1, "{first:?}");
         assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
@@ -19109,7 +19651,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             "{:?}",
             plan.items[0]
         );
-        assert_eq!(call_count(&log, "-X POST"), 1, "{:?}", std::fs::read_to_string(&log));
+        assert_eq!(
+            call_count(&log, "-X POST"),
+            1,
+            "{:?}",
+            std::fs::read_to_string(&log)
+        );
     }
 
     /// R3: a PR-level reply whose POST failed may already be on GitHub.
@@ -19125,7 +19672,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -19138,20 +19689,36 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         write_executable(&claude.gh, &script);
         let dir = worktree.to_str().unwrap().to_string();
         let body = outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply");
-        let plain = vec![ApprovedPublicReply { comment_id: 1, body: body.clone(), accept_possible_duplicate: false }];
-        let accepted = vec![ApprovedPublicReply { comment_id: 1, body, accept_possible_duplicate: true }];
+        let plain = vec![ApprovedPublicReply {
+            comment_id: 1,
+            body: body.clone(),
+            accept_possible_duplicate: false,
+        }];
+        let accepted = vec![ApprovedPublicReply {
+            comment_id: 1,
+            body,
+            accept_possible_duplicate: true,
+        }];
 
         let (first, plan) = sync_pr_review_replies_inner(task.clone(), dir.clone(), plan, &plain)
             .await
             .unwrap();
         assert_eq!(first.errors.len(), 1, "{first:?}");
-        assert!(plan.items[0].reply_uncertain && !plan.items[0].reply_posted, "{:?}", plan.items[0]);
+        assert!(
+            plan.items[0].reply_uncertain && !plan.items[0].reply_posted,
+            "{:?}",
+            plan.items[0]
+        );
 
         let (held, plan) = sync_pr_review_replies_inner(task.clone(), dir.clone(), plan, &plain)
             .await
             .unwrap();
         assert_eq!((held.replied, held.held_uncertain), (0, 1), "{held:?}");
-        assert_eq!(call_count(&log, "pr comment"), 1, "not retried without acceptance");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            1,
+            "not retried without acceptance"
+        );
 
         let (retried, plan) = sync_pr_review_replies_inner(task.clone(), dir, plan, &accepted)
             .await
@@ -19162,7 +19729,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             "{:?}",
             plan.items[0]
         );
-        assert_eq!(call_count(&log, "pr comment"), 2, "accepted retry posts once");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            2,
+            "accepted retry posts once"
+        );
     }
 
     /// The plan snapshots that reached the store, in order.
@@ -19200,7 +19771,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     }
 
     fn last_stored(stored: &Stored) -> PrReviewPlan {
-        stored.lock().unwrap().last().cloned().expect("a stored snapshot")
+        stored
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a stored snapshot")
     }
 
     /// R3: a PR-level reply is recorded before its POST. A record that
@@ -19244,7 +19820,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .await
             .unwrap();
 
-        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the record was never saved");
+        assert!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the record was never saved"
+        );
         assert_eq!(result.replied, 0, "{result:?}");
         assert!(
             result
@@ -19299,7 +19878,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -19319,8 +19902,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let stored: Stored = Default::default();
         let reached = std::sync::Arc::new(tokio::sync::Notify::new());
         let mut interrupted = tokio::spawn({
-            let (task, dir, plan, plain) =
-                (task.clone(), dir.clone(), plan.clone(), plain.clone());
+            let (task, dir, plan, plain) = (task.clone(), dir.clone(), plan.clone(), plain.clone());
             let (stored, reached) = (stored.clone(), reached.clone());
             async move {
                 sync_pr_review_replies_persisting(task, dir, plan, &plain, move |p, _| {
@@ -19335,10 +19917,16 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .expect("the sync task does not panic");
         let (result, _, _) = outcome.expect("the refusal is reported as a result");
         assert!(
-            result.errors.iter().any(|e| e.contains("pull request head is now")),
+            result
+                .errors
+                .iter()
+                .any(|e| e.contains("pull request head is now")),
             "{result:?}"
         );
-        assert!(stored.lock().unwrap().is_empty(), "a refused head saves no record");
+        assert!(
+            stored.lock().unwrap().is_empty(),
+            "a refused head saves no record"
+        );
     }
 
     /// R3: a process that stops after the record and before the POST
@@ -19375,8 +19963,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         // Stopped at a known point, so the test does not race a timer.
         let reached = std::sync::Arc::new(tokio::sync::Notify::new());
         let interrupted = tokio::spawn({
-            let (task, dir, plan, plain) =
-                (task.clone(), dir.clone(), plan.clone(), plain.clone());
+            let (task, dir, plan, plain) = (task.clone(), dir.clone(), plan.clone(), plain.clone());
             let (stored, reached) = (stored.clone(), reached.clone());
             async move {
                 sync_pr_review_replies_persisting(task, dir, plan, &plain, move |p, _| {
@@ -19393,21 +19980,37 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(call_count(&log, "pr comment"), 0, "stopped before the POST");
 
         let saved = last_stored(&stored);
-        assert!(saved.items[0].reply_uncertain && !saved.items[0].reply_posted, "{:?}", saved.items[0]);
+        assert!(
+            saved.items[0].reply_uncertain && !saved.items[0].reply_posted,
+            "{:?}",
+            saved.items[0]
+        );
 
         let (held, restarted) =
             sync_pr_review_replies_inner(task.clone(), dir.clone(), saved.clone(), &plain)
                 .await
                 .unwrap();
         assert_eq!((held.replied, held.held_uncertain), (0, 1), "{held:?}");
-        assert_eq!(call_count(&log, "pr comment"), 0, "not retried without acceptance");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            0,
+            "not retried without acceptance"
+        );
 
-        let accepted = vec![ApprovedPublicReply { comment_id: 1, body, accept_possible_duplicate: true }];
+        let accepted = vec![ApprovedPublicReply {
+            comment_id: 1,
+            body,
+            accept_possible_duplicate: true,
+        }];
         let (retried, _) = sync_pr_review_replies_inner(task, dir, restarted, &accepted)
             .await
             .unwrap();
         assert_eq!(retried.replied, 1, "{retried:?}");
-        assert_eq!(call_count(&log, "pr comment"), 1, "the accepted retry posts once");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            1,
+            "the accepted retry posts once"
+        );
     }
 
     /// R3: a PR-level POST that may have landed. The record saved before
@@ -19424,7 +20027,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -19444,15 +20051,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         }];
         let stored: Stored = Default::default();
 
-        let (first, _, _) = sync_pr_review_replies_persisting(
-            task.clone(),
-            dir.clone(),
-            plan,
-            &plain,
-            |p, _| save_snapshot(stored.clone(), p),
-        )
-        .await
-        .unwrap();
+        let (first, _, _) =
+            sync_pr_review_replies_persisting(task.clone(), dir.clone(), plan, &plain, |p, _| {
+                save_snapshot(stored.clone(), p)
+            })
+            .await
+            .unwrap();
         assert_eq!(first.errors.len(), 1, "{first:?}");
 
         // Restart from the saved record, not from the plan Sync returned.
@@ -19474,20 +20078,47 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             accept_possible_duplicate: true,
         }];
         assert!(
-            sync_pr_review_replies_inner(task.clone(), dir.clone(), restarted.clone(), &edited).await.is_err(),
+            sync_pr_review_replies_inner(task.clone(), dir.clone(), restarted.clone(), &edited)
+                .await
+                .is_err(),
             "changed text must not reuse the earlier acceptance"
         );
-        let other_target = vec![ApprovedPublicReply { comment_id: 2, body: body.clone(), accept_possible_duplicate: true }];
+        let other_target = vec![ApprovedPublicReply {
+            comment_id: 2,
+            body: body.clone(),
+            accept_possible_duplicate: true,
+        }];
         assert!(
-            sync_pr_review_replies_inner(task.clone(), dir.clone(), restarted.clone(), &other_target).await.is_err(),
+            sync_pr_review_replies_inner(
+                task.clone(),
+                dir.clone(),
+                restarted.clone(),
+                &other_target
+            )
+            .await
+            .is_err(),
             "another comment must not reuse the earlier acceptance"
         );
-        assert_eq!(call_count(&log, "pr comment"), 1, "refused approvals post nothing");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            1,
+            "refused approvals post nothing"
+        );
 
-        let accepted = vec![ApprovedPublicReply { comment_id: 1, body, accept_possible_duplicate: true }];
-        let (retried, _) = sync_pr_review_replies_inner(task, dir, restarted, &accepted).await.unwrap();
+        let accepted = vec![ApprovedPublicReply {
+            comment_id: 1,
+            body,
+            accept_possible_duplicate: true,
+        }];
+        let (retried, _) = sync_pr_review_replies_inner(task, dir, restarted, &accepted)
+            .await
+            .unwrap();
         assert_eq!(retried.replied, 1, "{retried:?}");
-        assert_eq!(call_count(&log, "pr comment"), 2, "the accepted retry posts once");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            2,
+            "the accepted retry posts once"
+        );
     }
 
     /// R3: the POST succeeded but its outcome could not be saved. The
@@ -19522,15 +20153,12 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let stored: Stored = Default::default();
         let saves = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let (result, _, _) = sync_pr_review_replies_persisting(
-            task.clone(),
-            dir.clone(),
-            plan,
-            &plain,
-            |p, _| save_first_only(stored.clone(), saves.clone(), p),
-        )
-        .await
-        .unwrap();
+        let (result, _, _) =
+            sync_pr_review_replies_persisting(task.clone(), dir.clone(), plan, &plain, |p, _| {
+                save_first_only(stored.clone(), saves.clone(), p)
+            })
+            .await
+            .unwrap();
         assert_eq!(result.replied, 1, "{result:?}");
         assert!(
             result
@@ -19579,12 +20207,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         }];
         let stored: Stored = Default::default();
 
-        let (result, _, _) =
-            sync_pr_review_replies_persisting(task, dir, plan, &plain, |p, _| {
-                save_snapshot(stored.clone(), p)
-            })
-            .await
-            .unwrap();
+        let (result, _, _) = sync_pr_review_replies_persisting(task, dir, plan, &plain, |p, _| {
+            save_snapshot(stored.clone(), p)
+        })
+        .await
+        .unwrap();
         assert_eq!(result.replied, 1, "{result:?}");
         assert_eq!(
             stored.lock().unwrap().len(),
@@ -19619,7 +20246,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -19639,17 +20270,26 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                 .is_err(),
             "the bare reply is not what would be posted"
         );
-        assert_eq!(call_count(&log, "pr comment"), 0, "refused approval posts nothing");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            0,
+            "refused approval posts nothing"
+        );
 
         let full = vec![ApprovedPublicReply {
             comment_id: 1,
             body: outgoing_reply_text(&plan, &plan.items[0]).expect("a public reply"),
             accept_possible_duplicate: false,
         }];
-        let (result, _) = sync_pr_review_replies_inner(task, dir, plan, &full).await.unwrap();
+        let (result, _) = sync_pr_review_replies_inner(task, dir, plan, &full)
+            .await
+            .unwrap();
         assert_eq!(result.replied, 1, "{result:?}");
         let posted = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(posted.contains(&format!("Re {url}")), "the posted text names the comment: {posted}");
+        assert!(
+            posted.contains(&format!("Re {url}")),
+            "the posted text names the comment: {posted}"
+        );
     }
 
     /// The triage reasoning is internal: a fix with no public reply cannot
@@ -19666,7 +20306,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |p| {
                 p.items[0].pr_reply_text = None;
                 p.items[0].reasoning = "Internal triage reasoning.".to_string();
@@ -19684,11 +20328,21 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .await
             .unwrap_err();
         assert!(err.contains("no public reply"), "{err}");
-        assert_eq!(call_count(&log, "pr comment"), 0, "a refused approval posts nothing");
-        assert_eq!(call_count(&log, "-X POST"), 0, "a refused approval posts nothing");
+        assert_eq!(
+            call_count(&log, "pr comment"),
+            0,
+            "a refused approval posts nothing"
+        );
+        assert_eq!(
+            call_count(&log, "-X POST"),
+            0,
+            "a refused approval posts nothing"
+        );
         assert!(plan.items[0].fix_done && plan.items[0].fix_commit.is_some());
 
-        let (result, _) = sync_pr_review_replies_inner(task, dir, plan, &[]).await.unwrap();
+        let (result, _) = sync_pr_review_replies_inner(task, dir, plan, &[])
+            .await
+            .unwrap();
         assert_eq!(result.replied, 0, "{result:?}");
         assert_eq!(result.awaiting_approval, 1, "{result:?}");
     }
@@ -19890,10 +20544,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     }
 
     /// The Task's plan as the file holds it: what a restart would load.
-    async fn stored_plan_after_restart(
-        state: &crate::AppState,
-        task: &Task,
-    ) -> PrReviewPlan {
+    async fn stored_plan_after_restart(state: &crate::AppState, task: &Task) -> PrReviewPlan {
         state
             .storage
             .load_project_tasks(task.project_id)
@@ -19918,7 +20569,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -19929,10 +20584,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             std::io::ErrorKind::Other,
         );
         let approved = approve_without_duplicate_risk(&plan);
-        let (failed, updated) =
-            sync_persisting(&state, &task, &worktree, plan, &approved)
-                .await
-                .expect("sync reports per item");
+        let (failed, updated) = sync_persisting(&state, &task, &worktree, plan, &approved)
+            .await
+            .expect("sync reports per item");
         drop(fault);
 
         // The cleared record reached the file, not only memory.
@@ -19980,7 +20634,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -19995,10 +20653,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             std::io::ErrorKind::Other,
         );
         let approved = approve_without_duplicate_risk(&plan);
-        let (failed, updated) =
-            sync_persisting(&state, &task, &worktree, plan, &approved)
-                .await
-                .expect("sync reports per item");
+        let (failed, updated) = sync_persisting(&state, &task, &worktree, plan, &approved)
+            .await
+            .expect("sync reports per item");
         drop(fault);
 
         assert_eq!(call_count(&log, "pr comment"), 0, "{:?}", gh_writes(&log));
@@ -20020,7 +20677,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                 "{:?}",
                 held.pr_review_plan
             );
-            assert!(held.pr_reply_records.is_empty(), "{:?}", held.pr_reply_records);
+            assert!(
+                held.pr_reply_records.is_empty(),
+                "{:?}",
+                held.pr_reply_records
+            );
         }
         // The file was not replaced, so it holds no flag either.
         let on_disk = stored_plan_after_restart(&state, &task).await;
@@ -20039,7 +20700,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .into_iter()
             .find(|t| t.id == task.id)
             .unwrap();
-        assert!(persisted.pr_reply_records.is_empty(), "{:?}", persisted.pr_reply_records);
+        assert!(
+            persisted.pr_reply_records.is_empty(),
+            "{:?}",
+            persisted.pr_reply_records
+        );
 
         // Sync offers the reply and posts it once.
         let approved = approve_without_duplicate_risk(&stored);
@@ -20065,7 +20730,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -20084,7 +20753,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         assert_eq!(call_count(&log, "pr comment"), 1, "{:?}", gh_writes(&log));
         assert!(
-            first.errors.iter().any(|e| e.contains("recording it failed")),
+            first
+                .errors
+                .iter()
+                .any(|e| e.contains("recording it failed")),
             "the outcome is reported as unrecorded: {first:?}"
         );
 
@@ -20137,8 +20809,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         let approved = approve_without_duplicate_risk(&plan);
@@ -20155,7 +20826,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             .find(|r| r.comment_id == 1)
             .expect("a record for the threaded reply");
         assert_eq!(record.kind, Some(PrCommentKind::Inline), "{record:?}");
-        assert_eq!(record.state, reply_history::PrReplyState::Confirmed, "{record:?}");
+        assert_eq!(
+            record.state,
+            reply_history::PrReplyState::Confirmed,
+            "{record:?}"
+        );
         assert_eq!(record.reply_id, Some(777), "{record:?}");
         let stored = stored_plan_after_restart(&state, &task).await;
         assert!(
@@ -20174,8 +20849,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         let approved = approve_without_duplicate_risk(&plan);
@@ -20192,7 +20866,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         drop(fault);
 
         assert_eq!(synced.replied, 0, "{synced:?}");
-        assert_eq!(call_count(&log, "-X POST"), 0, "no POST without a saved record");
+        assert_eq!(
+            call_count(&log, "-X POST"),
+            0,
+            "no POST without a saved record"
+        );
         assert!(
             synced
                 .errors
@@ -20219,8 +20897,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         let approved = approve_without_duplicate_risk(&plan);
@@ -20237,7 +20914,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         drop(fault);
         assert_eq!(call_count(&log, "-X POST"), 1, "{first:?}");
         assert!(
-            first.errors.iter().any(|e| e.contains("recording it failed")),
+            first
+                .errors
+                .iter()
+                .any(|e| e.contains("recording it failed")),
             "{first:?}"
         );
 
@@ -20250,8 +20930,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         );
         let records = stored_records_after_restart(&state, &task).await;
         assert!(
-            records.iter().any(|r| r.comment_id == 1
-                && r.state == reply_history::PrReplyState::Uncertain),
+            records
+                .iter()
+                .any(|r| r.comment_id == 1 && r.state == reply_history::PrReplyState::Uncertain),
             "{records:?}"
         );
 
@@ -20303,12 +20984,14 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
-        plan.items[0].fix_effect.as_mut().expect("a fix effect").after_tree =
-            "0".repeat(40);
+        plan.items[0]
+            .fix_effect
+            .as_mut()
+            .expect("a fix effect")
+            .after_tree = "0".repeat(40);
 
         let (synced, plan) = sync_plan(&task, &worktree, plan).await.unwrap();
 
@@ -20317,7 +21000,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
         assert!(plan.items[0].fix_commit.is_none(), "{:?}", plan.items[0]);
         assert!(plan.items[0].fix_effect.is_none(), "{:?}", plan.items[0]);
-        assert!(plan.items[0].fix_test_evidence.is_none(), "{:?}", plan.items[0]);
+        assert!(
+            plan.items[0].fix_test_evidence.is_none(),
+            "{:?}",
+            plan.items[0]
+        );
         assert!(plan.items[0].fix_uncommitted, "{:?}", plan.items[0]);
         let stage = &synced.reply_stages[0];
         assert_eq!(stage.evidence, EvidenceStatus::Missing, "{stage:?}");
@@ -20341,8 +21028,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, mut plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, mut plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         let fix_tree = plan.items[0]
@@ -20400,8 +21086,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         let commit = plan.items[0].fix_commit.clone().expect("a fix commit");
@@ -20423,10 +21108,16 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             format!(r#"{{"headRefOid":"{}"}}"#, "0".repeat(40)),
         )
         .unwrap();
-        let (synced, _) = sync_plan(&published, &worktree, plan.clone()).await.unwrap();
+        let (synced, _) = sync_plan(&published, &worktree, plan.clone())
+            .await
+            .unwrap();
         assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
         assert_eq!(synced.replied, 0, "{synced:?}");
-        assert_eq!(synced.reply_stages[0].stage, ReplyStage::Published, "{synced:?}");
+        assert_eq!(
+            synced.reply_stages[0].stage,
+            ReplyStage::Published,
+            "{synced:?}"
+        );
 
         // Positive control: the fresh read finds the fix, so it verifies and posts once.
         std::fs::remove_file(tmp.path().join("pr_head.json")).unwrap();
@@ -20460,7 +21151,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// commit stays on the branch, but its change is gone from the tip.
     /// Returns the new tip.
     fn revert_fix_on_remote(repo: &RepoFixture) -> String {
-        let before_tree = git(&repo.remote, &["rev-parse", "refs/heads/task-branch~1^{tree}"]);
+        let before_tree = git(
+            &repo.remote,
+            &["rev-parse", "refs/heads/task-branch~1^{tree}"],
+        );
         let tip = git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]);
         let revert = git(
             &repo.remote,
@@ -20477,7 +21171,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                 "Revert the fix",
             ],
         );
-        git(&repo.remote, &["update-ref", "refs/heads/task-branch", revert.as_str()]);
+        git(
+            &repo.remote,
+            &["update-ref", "refs/heads/task-branch", revert.as_str()],
+        );
         revert
     }
 
@@ -20492,8 +21189,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let evidence = plan.items[0]
             .fix_test_evidence
             .clone()
@@ -20520,8 +21216,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
 
@@ -20561,8 +21256,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         let relisted = reanalyzed_delivered_fix(&state, &task, &plan).await;
@@ -20580,9 +21274,17 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(call_count(&log, "-X POST"), 0, "{synced:?}");
         assert_eq!(synced.replied, 0, "{synced:?}");
         assert_eq!(plan.items[0].fix_commit, commit, "{:?}", plan.items[0]);
-        assert_eq!(plan.items[0].fix_uncommitted, uncommitted, "{:?}", plan.items[0]);
+        assert_eq!(
+            plan.items[0].fix_uncommitted, uncommitted,
+            "{:?}",
+            plan.items[0]
+        );
         assert!(plan.items[0].fix_effect.is_some(), "{:?}", plan.items[0]);
-        assert!(plan.items[0].fix_test_evidence.is_some(), "{:?}", plan.items[0]);
+        assert!(
+            plan.items[0].fix_test_evidence.is_some(),
+            "{:?}",
+            plan.items[0]
+        );
     }
 
     /// Sync cancelled between adopting a threaded reply and its persist
@@ -20596,8 +21298,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
         let (state, tmp) = build_test_state().await;
-        let (task, plan) =
-            delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
+        let (task, plan) = delivered_unanswered_fix(&state, &repo, &worktree, tmp.path()).await;
         let log = tmp.path().join("gh.log");
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         let approved = approve_without_duplicate_risk(&plan);
@@ -20675,10 +21376,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(call_count(&log, "-X POST"), 1, "{:?}", gh_writes(&log));
 
         // The retry adopts the reply found on the thread: no second POST, and the record is Confirmed.
-        let (again, plan) =
-            sync_persisting(&state, &task, &worktree, after_cancel, &approved)
-                .await
-                .unwrap();
+        let (again, plan) = sync_persisting(&state, &task, &worktree, after_cancel, &approved)
+            .await
+            .unwrap();
         assert_eq!(again.replied, 0, "{again:?}");
         assert_eq!(call_count(&log, "-X POST"), 1, "{:?}", gh_writes(&log));
         assert!(
@@ -20821,7 +21521,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &claude,
             &state,
             &repo,
-            vec![sync_comment(Some(1), PrCommentKind::Conversation, Some(url))],
+            vec![sync_comment(
+                Some(1),
+                PrCommentKind::Conversation,
+                Some(url),
+            )],
             |_| {},
         )
         .await;
@@ -20830,14 +21534,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let mut stored = plan.clone();
         stored.items[0].reply_posted = false;
         stored.items[0].reply_uncertain = true;
-        save_review_plan_on_task(
-            &state.task.tasks,
-            &state.storage,
-            task.id,
-            stored.clone(),
-        )
-        .await
-        .unwrap();
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, stored.clone())
+            .await
+            .unwrap();
 
         // The comment is edited, and re-analysis carries the record over.
         let mut edited = stored.comments.clone();
@@ -20853,27 +21552,32 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         fresh.pr_reply_text = None;
         fresh.reply_comment_id = None;
         let mut items = vec![fresh];
-        let fixed_content =
-            carry_forward_reanalysis_lifecycle(&mut items, &stored, &edited);
+        let fixed_content = carry_forward_reanalysis_lifecycle(&mut items, &stored, &edited);
         let reanalyzed = PrReviewPlan {
             comments: edited,
             items,
             fixed_content,
             ..stored.clone()
         };
-        assert!(reanalyzed.items[0].reply_uncertain, "{:?}", reanalyzed.items[0]);
-        assert!(!reanalyzed.items[0].fix_done, "the edited wording needs its own fix");
+        assert!(
+            reanalyzed.items[0].reply_uncertain,
+            "{:?}",
+            reanalyzed.items[0]
+        );
+        assert!(
+            !reanalyzed.items[0].fix_done,
+            "the edited wording needs its own fix"
+        );
 
         // A new Apply of the edited comment makes its own fix; the record stays.
-        let (applied, applied_plan) = apply(
-            &task,
-            reanalyzed,
-            &worktree,
-            tmp.path().join("no-such-jj"),
-        )
-        .await;
+        let (applied, applied_plan) =
+            apply(&task, reanalyzed, &worktree, tmp.path().join("no-such-jj")).await;
         assert!(applied.pushed, "{applied:?}");
-        assert!(applied_plan.items[0].fix_done, "{:?}", applied_plan.items[0]);
+        assert!(
+            applied_plan.items[0].fix_done,
+            "{:?}",
+            applied_plan.items[0]
+        );
         assert!(
             applied_plan.items[0].reply_uncertain,
             "a new fix must not clear the uncertain reply: {:?}",
@@ -21064,10 +21768,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         )
         .await;
         let uncertain =
-            uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
+            uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan)
+                .await;
 
-        let gone =
-            reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
+        let gone = reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
         let relisted = reanalyze_saved(
             &state,
             &task,
@@ -21078,8 +21782,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             vec![triaged_again(&uncertain.items[0])],
         )
         .await;
-        let held =
-            sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
+        let held = sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
         assert_eq!(held.replied, 0, "{held:?}");
         assert_eq!(held.held_uncertain, 1, "{held:?}");
@@ -21108,7 +21811,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         )
         .await;
         let uncertain =
-            uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
+            uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan)
+                .await;
 
         let mut linked_406 = task.clone();
         linked_406.pr_url = Some(PR_406.to_string());
@@ -21132,8 +21836,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             vec![triaged_again(&uncertain.items[0])],
         )
         .await;
-        let held =
-            sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
+        let held = sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
         assert_eq!(held.replied, 0, "{held:?}");
         assert_eq!(held.held_uncertain, 1, "{held:?}");
@@ -21163,10 +21866,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         .await;
         replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
         let approved = approve_without_duplicate_risk(&plan);
-        let (posted, posted_plan) =
-            sync_persisting(&state, &task, &worktree, plan, &approved)
-                .await
-                .unwrap();
+        let (posted, posted_plan) = sync_persisting(&state, &task, &worktree, plan, &approved)
+            .await
+            .unwrap();
         assert_eq!(posted.replied, 1, "{posted:?}");
         save_review_plan_on_task(
             &state.task.tasks,
@@ -21177,9 +21879,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         .await
         .unwrap();
 
-        let gone =
-            reanalyze_saved(&state, &task, &posted_plan, None, PR_405, vec![], vec![])
-                .await;
+        let gone = reanalyze_saved(&state, &task, &posted_plan, None, PR_405, vec![], vec![]).await;
         let relisted = reanalyze_saved(
             &state,
             &task,
@@ -21190,8 +21890,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             vec![triaged_again(&posted_plan.items[0])],
         )
         .await;
-        let again =
-            sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
+        let again = sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
         assert_eq!(again.replied, 0, "{again:?}");
         assert_eq!(call_count(&log, "pr comment"), 1, "{:?}", gh_writes(&log));
@@ -21219,10 +21918,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         )
         .await;
         let uncertain =
-            uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan).await;
+            uncertain_pr_level_reply(&state, &claude, &repo.remote, &task, &worktree, &log, plan)
+                .await;
 
-        let gone =
-            reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
+        let gone = reanalyze_saved(&state, &task, &uncertain, None, PR_405, vec![], vec![]).await;
         let mut reworded = triaged_again(&uncertain.items[0]);
         reworded.pr_reply_text = Some("A different reply to the same comment.".to_string());
         let relisted = reanalyze_saved(
@@ -21235,8 +21934,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             vec![reworded],
         )
         .await;
-        let held =
-            sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
+        let held = sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
         assert_eq!(held.replied, 0, "{held:?}");
         assert_eq!(held.held_uncertain, 1, "{held:?}");
@@ -21285,8 +21983,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
 
         let stored = stored_plan_after_restart(&state, &task).await;
         assert!(stored.items[0].reply_uncertain, "{:?}", stored.items[0]);
-        let gone =
-            reanalyze_saved(&state, &task, &stored, None, PR_405, vec![], vec![]).await;
+        let gone = reanalyze_saved(&state, &task, &stored, None, PR_405, vec![], vec![]).await;
         let relisted = reanalyze_saved(
             &state,
             &task,
@@ -21297,8 +21994,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             vec![triaged_again(&stored.items[0])],
         )
         .await;
-        let held =
-            sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
+        let held = sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
         assert_eq!(held.replied, 0, "{held:?}");
         assert_eq!(held.held_uncertain, 1, "{held:?}");
@@ -21328,17 +22024,11 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         .await;
         let mut legacy = plan.clone();
         legacy.items[0].reply_uncertain = true;
-        save_review_plan_on_task(
-            &state.task.tasks,
-            &state.storage,
-            task.id,
-            legacy.clone(),
-        )
-        .await
-        .unwrap();
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, legacy.clone())
+            .await
+            .unwrap();
 
-        let gone =
-            reanalyze_saved(&state, &task, &legacy, None, PR_405, vec![], vec![]).await;
+        let gone = reanalyze_saved(&state, &task, &legacy, None, PR_405, vec![], vec![]).await;
         let relisted = reanalyze_saved(
             &state,
             &task,
@@ -21350,8 +22040,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         )
         .await;
         replacement_gh(&claude, &repo.remote, &log, 405, "echo 4242");
-        let held =
-            sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
+        let held = sync_after_relisted_apply(&state, &repo, &task, &worktree, relisted).await;
 
         assert_eq!(held.replied, 0, "{held:?}");
         assert_eq!(held.held_uncertain, 1, "{held:?}");
@@ -21525,8 +22214,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         );
 
         let (result, plan) =
-            apply_without_push(&task, plan, &worktree, tmp.path().join("no-such-jj"))
-                .await;
+            apply_without_push(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
         let tip = git(&worktree, &["rev-parse", "task-branch"]);
         assert_ne!(
@@ -21563,8 +22251,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (state, tmp) = build_test_state().await;
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (result, mut plan) =
-            apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+        let (result, mut plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
         let tip = git(&worktree, &["rev-parse", "task-branch"]);
         assert!(result.pushed && result.replies_posted == 0, "{result:?}");
@@ -21678,9 +22365,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         git(&worktree, &["commit", "-q", "-m", "notes"]);
         git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
         let hook = reject_commits(&repo);
-        let _claude = EditingClaude::install(&repo.remote, &format!(
-            "if [ \"$n\" -eq 1 ]; then {a_edit}; else {b_edit}; fi"
-        ));
+        let _claude = EditingClaude::install(
+            &repo.remote,
+            &format!("if [ \"$n\" -eq 1 ]; then {a_edit}; else {b_edit}; fi"),
+        );
         let (state, tmp) = build_test_state().await;
         let no_jj = tmp.path().join("no-such-jj");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
@@ -21856,12 +22544,14 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         std::fs::remove_file(hook).unwrap();
 
         // Item 2's agent changes nothing; item 1's commit is still pushed.
-        let (second, plan) =
-            apply(&task, with_item(plan, 2), &worktree, no_jj.clone()).await;
+        let (second, plan) = apply(&task, with_item(plan, 2), &worktree, no_jj.clone()).await;
         assert!(second.pushed, "{:?}", second.push_error);
         assert_eq!(second.push_error, None);
         assert!(second.failed_ids.is_empty(), "{second:?}");
-        assert_eq!(second.replies_posted, 0, "apply publishes no reply: {second:?}");
+        assert_eq!(
+            second.replies_posted, 0,
+            "apply publishes no reply: {second:?}"
+        );
         assert!(plan.items[1].fix_commit.is_none() && !plan.items[1].reply_posted);
 
         // Not stuck: the next apply runs item 2's agent again.
@@ -21948,16 +22638,13 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             ),
             (
                 "unrelated file",
-                Box::new(|w: &Path, _: &str| {
-                    std::fs::write(w.join("other.txt"), "x\n").unwrap()
-                }),
+                Box::new(|w: &Path, _: &str| std::fs::write(w.join("other.txt"), "x\n").unwrap()),
             ),
             (
                 "same file, other line",
                 Box::new(|w: &Path, _: &str| {
                     let t = std::fs::read_to_string(w.join("notes.txt")).unwrap();
-                    std::fs::write(w.join("notes.txt"), t.replace("eight", "EIGHT"))
-                        .unwrap();
+                    std::fs::write(w.join("notes.txt"), t.replace("eight", "EIGHT")).unwrap();
                 }),
             ),
         ] {
@@ -21995,8 +22682,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
                 "ambiguous: same line moved",
                 Box::new(|w: &Path, _: &str| {
                     let t = std::fs::read_to_string(w.join("notes.txt")).unwrap();
-                    std::fs::write(w.join("notes.txt"), format!("new first line\n{t}"))
-                        .unwrap();
+                    std::fs::write(w.join("notes.txt"), format!("new first line\n{t}")).unwrap();
                     std::fs::remove_file(w.join("review-fix-1.txt")).unwrap();
                 }),
             ),
@@ -22029,9 +22715,15 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (state, tmp) = build_test_state().await;
         let no_jj = tmp.path().join("no-such-jj");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
-        let (_first, plan) =
-            apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj.clone(), false)
-                .await;
+        let (_first, plan) = apply_on_board(
+            &state,
+            &task,
+            with_item(plan, 2),
+            &worktree,
+            no_jj.clone(),
+            false,
+        )
+        .await;
         // Item 2's edits (review-fix-2.txt) are discarded.
         std::fs::remove_file(worktree.join("review-fix-2.txt")).unwrap();
         git(&worktree, &["reset", "-q"]);
@@ -22194,8 +22886,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         );
         let (synced, plan) = sync(&task, &worktree, plan).await;
         assert_eq!((synced.replied, synced.fix_pending), (0, 1), "{synced:?}");
-        let (second, plan) =
-            apply_without_push(&task, plan, &worktree, no_jj.clone()).await;
+        let (second, plan) = apply_without_push(&task, plan, &worktree, no_jj.clone()).await;
         assert_eq!(second.replies_posted, 0, "{second:?}");
 
         std::fs::remove_file(hook).unwrap();
@@ -22228,8 +22919,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let no_jj = tmp.path().join("no-such-jj");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
-        let (first, plan) =
-            apply_without_push(&task, plan, &worktree, no_jj.clone()).await;
+        let (first, plan) = apply_without_push(&task, plan, &worktree, no_jj.clone()).await;
         assert!(!first.pushed && first.replies_posted == 0, "{first:?}");
         let unrelated = push_an_unrelated_commit(&worktree);
 
@@ -22253,8 +22943,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
 
         let (first, plan) =
-            apply_without_push(&task, plan, &worktree, tmp.path().join("no-such-jj"))
-                .await;
+            apply_without_push(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
         assert_eq!(first.replies_posted, 0);
         let fix = git(&worktree, &["rev-parse", "task-branch"]);
         // A different commit with the very same tree and parent.
@@ -22457,8 +23146,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
         plan.items[0].fix_done = true;
 
-        let (result, plan) =
-            apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+        let (result, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
 
         assert_eq!(claude.runs(), 1);
         assert_eq!(result.replies_posted, 0, "{result:?}");
@@ -22602,9 +23290,8 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         .await;
 
         let first_state = state.clone();
-        let first = tokio::spawn(async move {
-            create_pr_inner(&first_state, &task_id.to_string()).await
-        });
+        let first =
+            tokio::spawn(async move { create_pr_inner(&first_state, &task_id.to_string()).await });
         wait_until(|| gh.is_parked()).await;
         assert_eq!(
             repo.remote_has_branch("task-branch").as_deref(),
@@ -22626,8 +23313,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             "a PR helper must not start while the PR operation owns the task"
         );
         let second = create_pr_inner(&state, &task_id.to_string()).await;
-        let second_err =
-            second.expect_err("a second PR operation must be refused, not overlap");
+        let second_err = second.expect_err("a second PR operation must be refused, not overlap");
         assert!(
             second_err.contains("already in progress"),
             "the refusal must say why: {second_err}"
@@ -22671,8 +23357,7 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
     /// PR it had already opened is reported, not linked, and asking
     /// again rediscovers that same PR instead of opening a second.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_transition_during_a_pr_operation_is_bounded_and_the_retry_finds_the_same_pr()
-    {
+    async fn a_transition_during_a_pr_operation_is_bounded_and_the_retry_finds_the_same_pr() {
         let _guard = PATH_LOCK.lock().await;
         let repo = RepoFixture::new();
         repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
@@ -22691,25 +23376,24 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         .await;
 
         let first_state = state.clone();
-        let first = tokio::spawn(async move {
-            create_pr_inner(&first_state, &task_id.to_string()).await
-        });
+        let first =
+            tokio::spawn(async move { create_pr_inner(&first_state, &task_id.to_string()).await });
         wait_until(|| gh.is_parked()).await;
 
         // The same lease-then-end every status-changing front door
         // performs.
         let started = std::time::Instant::now();
         let refused = {
-            let _lease = state.task_lifecycle_locks.acquire(task_id).await.expect(
-                "the PR operation does not hold the lifecycle lease while it waits on gh",
-            );
+            let _lease =
+                state.task_lifecycle_locks.acquire(task_id).await.expect(
+                    "the PR operation does not hold the lifecycle lease while it waits on gh",
+                );
             let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
                 Some(executor.as_ref());
             crate::lifecycle::end_active_ownership(running, task_id).await
         };
         let waited = started.elapsed();
-        let reason =
-            refused.expect_err("an operation inside gh cannot be ended on the spot");
+        let reason = refused.expect_err("an operation inside gh cannot be ended on the spot");
         assert!(
             reason.contains("still finishing up"),
             "the refusal must be actionable: {reason}"
@@ -22771,7 +23455,9 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
             &format!(
                 r#"[{{"url":"{pr_url}","headRefName":"task-branch","isCrossRepository":false}}]"#
             ),
-            &format!(r#"{{"state":"MERGED","headRefOid":"{tip}","mergeCommit":{{"oid":"0123456789abcdef0123456789abcdef01234567"}}}}"#),
+            &format!(
+                r#"{{"state":"MERGED","headRefOid":"{tip}","mergeCommit":{{"oid":"0123456789abcdef0123456789abcdef01234567"}}}}"#
+            ),
             false,
         );
 
@@ -22801,7 +23487,10 @@ assert_eq!(recorded_merge(task).1, None, "no merge commit");
         assert_eq!(task.status, TaskStatus::InProgress);
         assert_eq!(task.pr_url.as_deref(), Some(pr_url));
         assert!(
-            task.error_message.as_deref().unwrap_or_default().contains("no approval"),
+            task.error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no approval"),
             "{:?}",
             task.error_message
         );
@@ -22825,8 +23514,8 @@ fn the_existing_pr_lookup_verifies_the_head_branch_it_was_asked_for() {
     );
     assert_eq!(delivery_pr_url(b"[]", "task-branch"), Ok(None));
 
-    let other = delivery_pr_url(own("task-other").as_bytes(), "task-branch")
-        .expect_err("another head");
+    let other =
+        delivery_pr_url(own("task-other").as_bytes(), "task-branch").expect_err("another head");
     assert!(other.contains("whose head is task-other"), "{other}");
     let unnamed = format!(r#"[{{"url":"{url}","isCrossRepository":false}}]"#);
     let unnamed = delivery_pr_url(unnamed.as_bytes(), "task-branch").expect_err("no head");
@@ -23070,7 +23759,10 @@ esac"#
         assert!(error.contains("still unsettled"), "{error}");
         assert_eq!(repo.remote_has_branch(BRANCH), None, "no second push");
         assert_eq!(gh.creates(), 0, "no PR creation request");
-        assert_eq!(in_memory(&state, task_id).await.pr_publication, Some(pending.clone()));
+        assert_eq!(
+            in_memory(&state, task_id).await.pr_publication,
+            Some(pending.clone())
+        );
         assert_eq!(on_disk(&state, task_id).await.pr_publication, Some(pending));
     }
 
@@ -23119,8 +23811,7 @@ esac"#
     /// nor a failure. Nothing is opened; pushing the same commit again
     /// is safe, so the next attempt delivers it once.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_push_whose_remote_cannot_be_read_back_is_unknown_and_a_retry_delivers_once()
-    {
+    async fn a_push_whose_remote_cannot_be_read_back_is_unknown_and_a_retry_delivers_once() {
         let (repo, sha, gh, state, _tmp, task_id, bin) = setup().await;
         let real = real_git(&gh);
         let git = git_standing_in(
@@ -23250,8 +23941,7 @@ esac"#
     /// and the retry finds the pull request rather than opening a
     /// second one.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unknown_creation_is_recorded_and_a_retry_does_not_open_a_second_pull_request(
-    ) {
+    async fn an_unknown_creation_is_recorded_and_a_retry_does_not_open_a_second_pull_request() {
         let (_repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
         gh.set("create_mode", "lost");
         gh.set("list_fails_after_create", "");
@@ -23331,8 +24021,7 @@ esac"#
     /// pull request. Pushes go to a push URL that differs from the
     /// fetch URL, and the read-back follows the push URL.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unknown_approved_delivery_is_recorded_and_its_retry_opens_no_second_pull_request(
-    ) {
+    async fn an_unknown_approved_delivery_is_recorded_and_its_retry_opens_no_second_pull_request() {
         use crate::commands::human_review::{approve_shown, retry_delivery, PrDelivery};
         let repo = RepoFixture::new();
         git(
@@ -23463,8 +24152,7 @@ esac"#
     /// is cancelled before the push, the remote already holds the
     /// commit, and no pull request is opened.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_cancelled_operation_opens_no_pull_request_for_a_commit_already_on_the_remote(
-    ) {
+    async fn a_cancelled_operation_opens_no_pull_request_for_a_commit_already_on_the_remote() {
         let (repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
         git(&repo.checkout, &["push", "-q", "origin", BRANCH]);
         let executor = crate::test_helpers::attach_test_executor(&state);
@@ -23774,8 +24462,7 @@ esac"#
     /// stops the delivery there: no pull request is opened, and once the
     /// board accepts writes again the delivery completes once.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_record_that_cannot_be_written_stops_the_delivery_before_a_pull_request_is_opened(
-    ) {
+    async fn a_record_that_cannot_be_written_stops_the_delivery_before_a_pull_request_is_opened() {
         let (repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
         let blocker = state.storage.paths().config_dir().join("tasks");
         gh.set("block_after_push", blocker.to_str().unwrap());
@@ -24413,16 +25100,10 @@ esac"#
         let working = tempfile::tempdir().expect("tempdir");
         let cwd = working.path().to_str().unwrap();
 
-        let not_started = test_programs::scope(
-            [("gh", missing)],
-            run_gh_pr_create(&["pr", "create"], cwd),
-        )
-        .await;
-        let failed = test_programs::scope(
-            [("gh", failing)],
-            run_gh_pr_create(&["pr", "create"], cwd),
-        )
-        .await;
+        let not_started =
+            test_programs::scope([("gh", missing)], run_gh_pr_create(&["pr", "create"], cwd)).await;
+        let failed =
+            test_programs::scope([("gh", failing)], run_gh_pr_create(&["pr", "create"], cwd)).await;
 
         assert!(
             matches!(not_started, Err(GhCreateError::NotSpawned(ref e)) if e.starts_with("Failed to run gh:")),
@@ -24466,12 +25147,7 @@ esac"#
     /// is on GitHub as `url`: it says so when asked where pushes go, and
     /// sends the pushes and reads that name `origin` or `url` to the
     /// fixture's real remote.
-    fn git_with_origin_on_github(
-        dir: &Path,
-        real: &Path,
-        remote: &Path,
-        url: &str,
-    ) -> PathBuf {
+    fn git_with_origin_on_github(dir: &Path, real: &Path, remote: &Path, url: &str) -> PathBuf {
         let (real, remote) = (real.display(), remote.display());
         let script = format!(
             r#"#!/bin/sh
@@ -24638,7 +25314,8 @@ exec {real} "$@"
         use super::*;
         use crate::commands::pr::unconfirmed::after_lookup_hook;
 
-        const GH_REPO: &str = r#"{"nameWithOwner":"testorg/testrepo","url":"https://github.com/testorg/testrepo"}"#;
+        const GH_REPO: &str =
+            r#"{"nameWithOwner":"testorg/testrepo","url":"https://github.com/testorg/testrepo"}"#;
         const ORIGIN: &str = "git@github.com:testorg/testrepo.git";
 
         /// A task whose request to open a pull request was sent and never
@@ -24855,12 +25532,10 @@ exec {real} "$@"
 ];
             for (name, url, json, expected) in cases {
                 let s = stuck().await;
-                let json =
-                    json.replace("@main", &git(&s.repo.checkout, &["rev-parse", "main"]));
+                let json = json.replace("@main", &git(&s.repo.checkout, &["rev-parse", "main"]));
                 s.gh.set("pr_view", &json);
                 let outcome = s.link(&url).await.unwrap_or_else(|e| panic!("{name}: {e}"));
-                let UnconfirmedOutcome::NotThisPullRequest { reason } = outcome.result
-                else {
+                let UnconfirmedOutcome::NotThisPullRequest { reason } = outcome.result else {
                     panic!("{name}: {:?}", outcome.result);
                 };
                 assert!(reason.contains(expected), "{name}: {reason}");
@@ -24873,8 +25548,7 @@ exec {real} "$@"
         /// agree with the pull request's. When origin cannot be judged
         /// the pull request is not linked.
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_pull_request_is_not_linked_when_origin_and_gh_disagree_or_cannot_be_judged(
-        ) {
+        async fn a_pull_request_is_not_linked_when_origin_and_gh_disagree_or_cannot_be_judged() {
             for (name, origin, expected) in [
                 (
                     "a fork as origin",
@@ -24897,13 +25571,10 @@ exec {real} "$@"
                         )
                         .await
                     }
-                    None => {
-                        unconfirmed::resolve(&s.state, s.task_id, token, resolution).await
-                    }
+                    None => unconfirmed::resolve(&s.state, s.task_id, token, resolution).await,
                 }
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
-                let UnconfirmedOutcome::NotThisPullRequest { reason } = outcome.result
-                else {
+                let UnconfirmedOutcome::NotThisPullRequest { reason } = outcome.result else {
                     panic!("{name}: {:?}", outcome.result);
                 };
                 assert!(reason.contains(expected), "{name}: {reason}");
@@ -24942,8 +25613,8 @@ exec {real} "$@"
         /// and says so on the timeline. It pushes nothing and opens
         /// nothing.
         #[tokio::test(flavor = "multi_thread")]
-        async fn a_confirmed_discard_removes_the_record_and_is_recorded_without_any_remote_effect(
-        ) {
+        async fn a_confirmed_discard_removes_the_record_and_is_recorded_without_any_remote_effect()
+        {
             let s = stuck().await;
             s.gh.unset("list_hides_created");
             // Nothing exists on GitHub, as the person says.
@@ -25207,8 +25878,7 @@ exec {real} "$@"
                 &s.state.storage,
                 other,
                 &move |staged| {
-                    staged.get_mut(&other).unwrap().pr_create_unconfirmed =
-                        Some(seeded.clone());
+                    staged.get_mut(&other).unwrap().pr_create_unconfirmed = Some(seeded.clone());
                 },
             )
             .await
@@ -25319,24 +25989,21 @@ exec {real} "$@"
             let ender = std::sync::Arc::new(std::sync::Mutex::new(None));
             {
                 let ender = ender.clone();
-                after_lookup_hook::arm(
-                    s.repo.checkout.to_str().unwrap(),
-                    move |reservation| {
-                        *ender.lock().unwrap() = Some(tokio::spawn(async move {
-                            let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
-                                Some(executor.as_ref());
-                            crate::lifecycle::end_active_ownership(running, task_id).await
-                        }));
-                        tokio::task::block_in_place(|| {
-                            for _ in 0..400 {
-                                if reservation.as_ref().is_some_and(|r| r.is_cancelled()) {
-                                    return;
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(25));
+                after_lookup_hook::arm(s.repo.checkout.to_str().unwrap(), move |reservation| {
+                    *ender.lock().unwrap() = Some(tokio::spawn(async move {
+                        let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
+                            Some(executor.as_ref());
+                        crate::lifecycle::end_active_ownership(running, task_id).await
+                    }));
+                    tokio::task::block_in_place(|| {
+                        for _ in 0..400 {
+                            if reservation.as_ref().is_some_and(|r| r.is_cancelled()) {
+                                return;
                             }
-                        });
-                    },
-                );
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    });
+                });
             }
 
             let error = s.discard().await.expect_err("ended by a transition");
@@ -25384,8 +26051,7 @@ exec {real} "$@"
             let token = s.token().await;
 
             let outcome = {
-                let _fault =
-                    fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
+                let _fault = fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
                 s.resolve(token, confirm()).await.expect("published")
             };
 
@@ -25687,8 +26353,7 @@ exec {real} "$@"
             );
             s.gh.set("repo_view", "{}");
             assert_eq!(
-                unconfirmed::repository_gh_works_in(s.repo.checkout.to_str().unwrap())
-                    .await,
+                unconfirmed::repository_gh_works_in(s.repo.checkout.to_str().unwrap()).await,
                 None
             );
         }
@@ -25706,24 +26371,20 @@ exec {real} "$@"
                     pr_url: "https://github.com/o/r/pull/1".into()
                 }
             );
-            let confirm: UnconfirmedResolution = serde_json::from_str(
-                r#"{"kind":"confirm_no_pull_request","acknowledged":true}"#,
-            )
-            .unwrap();
+            let confirm: UnconfirmedResolution =
+                serde_json::from_str(r#"{"kind":"confirm_no_pull_request","acknowledged":true}"#)
+                    .unwrap();
             assert_eq!(
                 confirm,
                 UnconfirmedResolution::ConfirmNoPullRequest { acknowledged: true }
             );
             assert_eq!(
-                serde_json::to_value(UnconfirmedOutcome::Discarded { durable: false })
-                    .unwrap(),
+                serde_json::to_value(UnconfirmedOutcome::Discarded { durable: false }).unwrap(),
                 serde_json::json!({"outcome":"discarded","durable":false})
             );
             assert_eq!(
-                serde_json::to_value(UnconfirmedOutcome::PullRequestFound {
-                    url: "u".into()
-                })
-                .unwrap(),
+                serde_json::to_value(UnconfirmedOutcome::PullRequestFound { url: "u".into() })
+                    .unwrap(),
                 serde_json::json!({"outcome":"pull_request_found","url":"u"})
             );
         }
@@ -25736,11 +26397,8 @@ exec {real} "$@"
     ) -> Result<String, String> {
         match git {
             Some(git) => {
-                test_programs::scope(
-                    [("git", git)],
-                    create_pr_inner(state, &task_id.to_string()),
-                )
-                .await
+                test_programs::scope([("git", git)], create_pr_inner(state, &task_id.to_string()))
+                    .await
             }
             None => create_pr_inner(state, &task_id.to_string()).await,
         }
