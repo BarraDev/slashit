@@ -1,7 +1,7 @@
 # Corrections after a pull request exists
 
-Status: design contract, not yet implemented. The implementation Tasks are
-listed at the end. Until they land, [product-model.md](product-model.md#approval-coverage)
+Status: design contract, partly implemented. The implementation Tasks are
+listed at the end. Until they all land, [product-model.md](product-model.md#approval-coverage)
 describes the behavior that ships.
 
 ## Problem

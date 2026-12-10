@@ -11290,6 +11290,22 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
         TaskExecutor::is_task_running(self, task_id).await
     }
 
+    async fn has_live_agent_run(&self, task_id: Uuid) -> bool {
+        let coding = self
+            .running_handles
+            .read()
+            .await
+            .get(&task_id)
+            .is_some_and(|r| !r.handle.is_finished());
+        coding
+            || self
+                .reviewing_handles
+                .read()
+                .await
+                .get(&task_id)
+                .is_some_and(|r| !r.handle.is_finished())
+    }
+
     /// The queue is also what owns `running_handles`/`reviewing_handles`/
     /// `pr_helper_handles`, so it is what a lifecycle-changing status
     /// transition (or an irreversible PR side effect -- see

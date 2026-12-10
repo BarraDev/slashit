@@ -1473,6 +1473,21 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
         return IpcResponse::error(refusal);
     }
 
+    // Same as the desktop `update_task_status`: moving a published Task back to
+    // Human Review reopens its review, with the same refusals.
+    if let Some(task) = ctx.tasks.read().await.get(&task_uuid).cloned() {
+        let running = ctx
+            .executor
+            .get()
+            .map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
+        let deliveries = ctx.app.as_ref().map(|app| &app.state().task.deliveries);
+        if let Some(refusal) =
+            crate::lifecycle::reopen_move_refusal(&task, &new_status, running, deliveries).await
+        {
+            return IpcResponse::error(refusal);
+        }
+    }
+
     // Same as the desktop `update_task_status`: a move into In Progress is
     // refused while new work is paused for disk space, before anything else.
     if let Err(e) = ctx.start_guard.check_move(&old_status, &new_status).await {
@@ -1500,7 +1515,10 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
             .read()
             .await
             .get(&task_uuid)
-            .and_then(|t| crate::lifecycle::queue_move_refusal(t, &new_status));
+            .and_then(|t| {
+                crate::lifecycle::queue_move_refusal(t, &new_status)
+                    .or_else(|| t.reopen_move_record_refusal(&new_status))
+            });
         if let Some(refusal) = recorded {
             return IpcResponse::error(refusal);
         }
@@ -2592,6 +2610,46 @@ mod human_review_close {
             .find(|t| t.id == task_id)
             .expect("the task is on disk");
         assert_eq!(on_disk.status, TaskStatus::HumanReview);
+    }
+
+    /// A move from PR Created to Human Review from the command line reopens the
+    /// review as the desktop does, and is refused for the same reasons.
+    #[tokio::test]
+    async fn cli_move_from_pr_created_to_human_review_reopens_the_review() {
+        use crate::domain::publication::{PrPublication, PublicationState};
+        let (_tmp, ctx) = test_ctx().await;
+        let (task_id, project_id) = seed(&ctx, TaskStatus::PrCreated).await;
+        let tip = "a".repeat(40);
+        let url = "https://github.com/BarraDev/example/pull/1".to_string();
+        let mut publication =
+            PrPublication::pending(Uuid::new_v4(), tip.clone(), "b".into(), url.clone(), None, chrono::Utc::now());
+        {
+            let mut tasks = ctx.tasks.write().await;
+            let task = tasks.get_mut(&task_id).unwrap();
+            task.human_review.approve(Some(tip.clone()), chrono::Utc::now());
+            task.pr_url = Some(url);
+            task.pr_publication = Some(publication.clone());
+        }
+
+        let refused = move_to(&ctx, task_id, "human_review").await;
+        assert!(!refused.ok, "{refused:?}");
+        assert!(refused.error.unwrap_or_default().contains("unsettled"));
+        assert_eq!(ctx.tasks.read().await[&task_id].status, TaskStatus::PrCreated);
+
+        publication.state = PublicationState::Published {};
+        ctx.tasks.write().await.get_mut(&task_id).unwrap().pr_publication = Some(publication);
+        let answer = move_to(&ctx, task_id, "human_review").await;
+        assert!(answer.ok, "{answer:?}");
+        let on_disk = ctx
+            .storage
+            .load_project_tasks(project_id)
+            .expect("read the board back")
+            .into_iter()
+            .find(|t| t.id == task_id)
+            .expect("the task is on disk");
+        assert_eq!(on_disk.status, TaskStatus::HumanReview);
+        assert!(on_disk.human_review.current_decision().is_none());
+        assert_eq!(on_disk.human_review.entries[0].approved_tip.as_deref(), Some(tip.as_str()));
     }
 
     /// A queue request from the command line is refused for a Task in Human

@@ -137,6 +137,13 @@ pub struct TerminalizeCtx<'a> {
 pub trait ExecutionOwnership: Send + Sync {
     async fn is_task_running(&self, task_id: Uuid) -> bool;
 
+    /// Whether a coding run or an AI review is live, leaving out pull request
+    /// helpers. Defaulted to [`Self::is_task_running`] for implementors with
+    /// no helpers of their own.
+    async fn has_live_agent_run(&self, task_id: Uuid) -> bool {
+        self.is_task_running(task_id).await
+    }
+
     /// End whatever execution or AI review/fix ownership currently exists
     /// for `task_id`, killing and reaping the underlying process before
     /// returning -- the same bounded shutdown [`crate::queue::TaskExecutor::
@@ -1011,6 +1018,48 @@ pub fn queue_move_refusal(task: &Task, target: &TaskStatus) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Why the review of a published Task may not be reopened, or `None`. The one
+/// check behind `reopen_task_review` and every manual move from PR Created to
+/// Human Review, made under the Task's lifecycle lease before anything is ended
+/// or written. A live coding run or AI review refuses; a pull request helper
+/// does not, because it is ended like for any other move.
+pub async fn reopen_review_refusal(
+    task: &Task,
+    running: Option<&dyn ExecutionOwnership>,
+    deliveries: Option<&crate::commands::human_review::DeliveriesInFlight>,
+) -> Option<String> {
+    if let Some(refusal) = task.reopen_review_record_refusal() {
+        return Some(refusal);
+    }
+    if deliveries.is_some_and(|d| d.contains(task.id)) {
+        return Some(
+            "A delivery of this task is still in progress, so the review was not reopened. \
+             Wait for it to finish."
+                .to_string(),
+        );
+    }
+    if let Some(owner) = running {
+        if owner.has_live_agent_run(task.id).await {
+            return Some("An agent is still running for this task. Stop the run first.".to_string());
+        }
+    }
+    None
+}
+
+/// [`reopen_review_refusal`] for a status move to `target`. A move that does
+/// not reopen a review is never refused here.
+pub async fn reopen_move_refusal(
+    task: &Task,
+    target: &TaskStatus,
+    running: Option<&dyn ExecutionOwnership>,
+    deliveries: Option<&crate::commands::human_review::DeliveriesInFlight>,
+) -> Option<String> {
+    if task.status != TaskStatus::PrCreated || *target != TaskStatus::HumanReview {
+        return None;
+    }
+    reopen_review_refusal(task, running, deliveries).await
 }
 
 /// Whether a status move asks for the column a Task already holds, and that
