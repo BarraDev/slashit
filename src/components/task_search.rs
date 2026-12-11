@@ -135,58 +135,174 @@ pub fn status_text(
     Some(text)
 }
 
-/// The search box with its clear button and result line. Escape in the box
-/// clears it, as the button does.
+/// Whether a key press is the platform's Find shortcut: Ctrl+F, or Cmd+F on
+/// macOS, with no other modifier.
+pub fn is_find_shortcut(key: &str, ctrl: bool, meta: bool, alt: bool, shift: bool, macos: bool) -> bool {
+    let primary = if macos { meta && !ctrl } else { ctrl && !meta };
+    primary && !alt && !shift && key.eq_ignore_ascii_case("f")
+}
+
+const TOGGLE_ID: &str = "task-search-toggle";
+const FOCUS_RING: &str = "outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60";
+
+fn focus_by_id(id: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|el| wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el).ok())
+    {
+        let _ = el.focus();
+    }
+}
+
+/// The compact search button of the Tasks toolbar. The search starts closed.
 #[component]
-pub fn TaskSearch(query: RwSignal<String>, status: Signal<Option<String>>) -> impl IntoView {
+pub fn TaskSearchToggle(open: RwSignal<bool>, query: RwSignal<String>) -> impl IntoView {
+    let keys = if crate::components::conversation_composer::is_macos() { "Meta+F" } else { "Control+F" };
+    let title = if keys == "Meta+F" { "Search tasks (\u{2318}F)" } else { "Search tasks (Ctrl+F)" };
+    view! {
+        <button
+            type="button"
+            id=TOGGLE_ID
+            data-testid="task-search-toggle"
+            aria-label="Search tasks"
+            aria-expanded=move || open.get().to_string()
+            aria-controls="task-search-row"
+            aria-keyshortcuts=keys
+            title=title
+            class=format!("w-9 h-9 p-0 flex items-center justify-center rounded-lg bg-white/5 border border-white/10 text-white/60 hover:text-white/90 {FOCUS_RING}")
+            on:click=move |_| {
+                if open.get_untracked() {
+                    query.set(String::new());
+                    open.set(false);
+                } else {
+                    open.set(true);
+                }
+            }
+        >
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35M17 10.5a6.5 6.5 0 11-13 0 6.5 6.5 0 0113 0z" />
+            </svg>
+        </button>
+    }
+}
+
+/// The search row: a box with its clear and close buttons, and the result
+/// line. It exists only while the search is open, on a row of its own so a
+/// narrow window cannot crowd the toolbar. Closing, by button or Escape, also
+/// clears the query so no Task stays hidden. Ctrl+F (Cmd+F on macOS) opens it
+/// and focuses the box.
+#[component]
+pub fn TaskSearch(
+    open: RwSignal<bool>,
+    query: RwSignal<String>,
+    status: Signal<Option<String>>,
+) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
+    let focus_input = move || {
+        if let Some(input) = input.get_untracked() {
+            let _ = input.focus();
+            input.select();
+        }
+    };
     let clear = move || {
         query.set(String::new());
         if let Some(input) = input.get_untracked() {
             let _ = input.focus();
         }
     };
+    let close = move || {
+        query.set(String::new());
+        open.set(false);
+        focus_by_id(TOGGLE_ID);
+    };
+    Effect::new(move |_| {
+        if open.get() {
+            if let Some(input) = input.get() {
+                let _ = input.focus();
+            }
+        }
+    });
+    let keys = StoredValue::new_local(Some(window_event_listener(leptos::ev::keydown, move |e| {
+        if e.default_prevented()
+            || !is_find_shortcut(
+                &e.key(),
+                e.ctrl_key(),
+                e.meta_key(),
+                e.alt_key(),
+                e.shift_key(),
+                crate::components::conversation_composer::is_macos(),
+            )
+        {
+            return;
+        }
+        e.prevent_default();
+        if open.get_untracked() {
+            focus_input();
+        } else {
+            open.set(true);
+        }
+    })));
+    on_cleanup(move || {
+        if let Some(handle) = keys.try_update_value(|h| h.take()).flatten() {
+            handle.remove();
+        }
+    });
     let on_keydown = move |e: web_sys::KeyboardEvent| {
-        if e.key() == "Escape" && !e.is_composing() && !query.with_untracked(String::is_empty) {
+        if e.key() == "Escape" && !e.is_composing() {
             e.prevent_default();
-            clear();
+            close();
         }
     };
     view! {
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mb-3 flex-shrink-0">
-            <div class="relative w-full max-w-sm min-w-0">
-                <input
-                    node_ref=input
-                    type="text"
-                    role="searchbox"
-                    data-testid="task-search"
-                    aria-label="Search tasks"
-                    placeholder="Search title, description, ID or PR"
-                    autocomplete="off"
-                    spellcheck="false"
-                    class="w-full pl-3 pr-8 py-1.5 rounded-lg bg-white/5 border border-white/10 text-sm text-white/90 placeholder:text-white/30 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60"
-                    prop:value=move || query.get()
-                    on:input=move |e| query.set(event_target_value(&e))
-                    on:keydown=on_keydown
-                />
-                {move || (!query.with(String::is_empty)).then(|| view! {
+        <Show when=move || open.get()>
+            <div id="task-search-row" class="flex flex-wrap items-center gap-x-3 gap-y-1 mb-3 flex-shrink-0">
+                <div class="flex items-center gap-2 w-full max-w-sm min-w-0">
+                    <div class="relative flex-1 min-w-0">
+                        <input
+                            node_ref=input
+                            type="text"
+                            role="searchbox"
+                            data-testid="task-search"
+                            aria-label="Search tasks"
+                            placeholder="Search title, description, ID or PR"
+                            autocomplete="off"
+                            spellcheck="false"
+                            class=format!("w-full pl-3 pr-8 py-1.5 rounded-lg bg-white/5 border border-white/10 text-sm text-white/90 placeholder:text-white/30 {FOCUS_RING}")
+                            prop:value=move || query.get()
+                            on:input=move |e| query.set(event_target_value(&e))
+                            on:keydown=on_keydown
+                        />
+                        {move || (!query.with(String::is_empty)).then(|| view! {
+                            <button
+                                type="button"
+                                data-testid="task-search-clear"
+                                class=format!("absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 p-0 flex items-center justify-center leading-none rounded bg-transparent border-0 shadow-none text-white/50 hover:text-white/90 {FOCUS_RING}")
+                                aria-label="Clear search"
+                                title="Clear search"
+                                on:click=move |_| clear()
+                            >
+                                "\u{00d7}"
+                            </button>
+                        })}
+                    </div>
                     <button
                         type="button"
-                        data-testid="task-search-clear"
-                        class="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 p-0 flex items-center justify-center leading-none rounded bg-transparent border-0 shadow-none text-white/50 hover:text-white/90 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60"
-                        aria-label="Clear search"
-                        title="Clear search (Esc)"
-                        on:click=move |_| clear()
+                        data-testid="task-search-close"
+                        aria-label="Close search"
+                        title="Close search (Esc)"
+                        class=format!("flex-shrink-0 px-2 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs text-white/60 hover:text-white/90 {FOCUS_RING}")
+                        on:click=move |_| close()
                     >
-                        "\u{00d7}"
+                        "Close"
                     </button>
-                })}
+                </div>
+                // Present while open, so a screen reader hears its text change.
+                <p role="status" data-testid="task-search-status" class="text-xs text-white/60 min-w-0 break-words">
+                    {move || status.get()}
+                </p>
             </div>
-            // Always present, so a screen reader hears its text change.
-            <p role="status" data-testid="task-search-status" class="text-xs text-white/60 min-w-0 break-words">
-                {move || status.get()}
-            </p>
-        </div>
+        </Show>
     }
 }
 
@@ -330,5 +446,18 @@ mod tests {
             status_text("x", 2, 3, 1).as_deref(),
             Some("2 of 3 tasks match. 1 selected hidden by the search.")
         );
+    }
+
+    #[test]
+    fn find_is_ctrl_f_or_cmd_f_on_macos_alone() {
+        assert!(is_find_shortcut("f", true, false, false, false, false));
+        assert!(is_find_shortcut("F", true, false, false, false, false));
+        assert!(is_find_shortcut("f", false, true, false, false, true));
+        assert!(!is_find_shortcut("f", false, true, false, false, false));
+        assert!(!is_find_shortcut("f", true, false, false, false, true));
+        assert!(!is_find_shortcut("f", true, false, true, false, false));
+        assert!(!is_find_shortcut("f", true, false, false, true, false));
+        assert!(!is_find_shortcut("g", true, false, false, false, false));
+        assert!(!is_find_shortcut("f", false, false, false, false, false));
     }
 }

@@ -11,6 +11,9 @@ use super::*;
 
 const SEARCH: &str = "[data-testid=\"task-search\"]";
 const CLEAR: &str = "[data-testid=\"task-search-clear\"]";
+const TOGGLE: &str = "[data-testid=\"task-search-toggle\"]";
+const CLOSE: &str = "[data-testid=\"task-search-close\"]";
+const CONTROL: &str = "\u{e009}";
 const DRAWER: &str = "[data-testid=\"task-drawer\"]";
 const ESCAPE: &str = "\u{e00c}";
 
@@ -20,13 +23,15 @@ const text = (selector) => [...document.querySelectorAll(selector)].map((n) => n
 const input = document.querySelector('[data-testid="task-search"]');
 const status = document.querySelector('[data-testid="task-search-status"]');
 const columns = document.querySelector('[data-testid="kanban-columns"]');
-if (!input || !status || !columns) return null;
+if (!columns) return null;
 const list = columns.getAttribute('data-layout') === 'list';
 return {
   layout: columns.getAttribute('data-layout'),
-  query: input.value,
-  focused: document.activeElement === input,
-  status: status.textContent.trim(),
+  open: !!input,
+  query: input ? input.value : '',
+  focused: !!input && document.activeElement === input,
+  toggleFocused: document.activeElement === document.querySelector('[data-testid="task-search-toggle"]'),
+  status: status ? status.textContent.trim() : '',
   titles: text(list ? '[data-testid="task-row-title"]' : '[data-testid="task-title"]').sort(),
   text: columns.textContent,
 };
@@ -58,8 +63,21 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
     open_board(driver, &alpha).await?;
 
     let everything = ["Alpha needle", "Alpha other"];
-    await_page(driver, "every task", |p| {
-        p.titles == everything && p.status.is_empty()
+    // The search starts collapsed behind its toolbar button.
+    await_page(driver, "every task with the search collapsed", |p| {
+        p.titles == everything && !p.open
+    })
+    .await?;
+
+    // Ctrl+F opens it and focuses the box; Escape closes it and returns to the button.
+    shortcut_find(driver).await?;
+    await_page(driver, "the search opened and focused by Ctrl+F", |p| {
+        p.open && p.focused && p.query.is_empty()
+    })
+    .await?;
+    ui::visible(driver, SEARCH).await?.send_keys(ESCAPE).await?;
+    await_page(driver, "the search closed by Escape", |p| {
+        !p.open && p.toggle_focused && p.titles == everything
     })
     .await?;
 
@@ -114,6 +132,20 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
         .await?;
     }
 
+    // Closing the search clears the query, so no Task stays hidden, and the
+    // button reopens an empty box.
+    type_query(driver, "needle").await?;
+    press(driver, CLOSE).await?;
+    await_page(driver, "every task after closing", |p| {
+        !p.open && p.toggle_focused && p.titles == everything
+    })
+    .await?;
+    press(driver, TOGGLE).await?;
+    await_page(driver, "an empty box after reopening", |p| {
+        p.open && p.query.is_empty() && p.focused
+    })
+    .await?;
+
     // No match is said as such, in both views, and Escape clears it.
     type_query(driver, "zzz-nothing").await?;
     for layout in ["board", "list"] {
@@ -128,7 +160,7 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
     }
     ui::visible(driver, SEARCH).await?.send_keys(ESCAPE).await?;
     await_page(driver, "every task after Escape", |p| {
-        p.query.is_empty() && p.titles == everything
+        !p.open && p.query.is_empty() && p.titles == everything
     })
     .await?;
 
@@ -150,7 +182,7 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
     // Another Project starts with no query and searches only its own Tasks.
     select(driver, &beta).await?;
     await_page(driver, "the other project unsearched", |p| {
-        p.query.is_empty() && p.titles == ["Beta needle"]
+        !p.open && p.query.is_empty() && p.titles == ["Beta needle"]
     })
     .await?;
     type_query(driver, "alpha").await?;
@@ -183,8 +215,10 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
 #[derive(Debug, Default)]
 struct Page {
     layout: String,
+    open: bool,
     query: String,
     focused: bool,
+    toggle_focused: bool,
     status: String,
     titles: Vec<String>,
     text: String,
@@ -201,8 +235,11 @@ async fn await_page(driver: &WebDriver, what: &str, accept: impl Fn(&Page) -> bo
                 .unwrap_or_default()
                 .to_string()
         };
+        let flag = |key: &str| found.get(key).and_then(Value::as_bool).unwrap_or(false);
         let shown = Page {
             layout: text("layout"),
+            open: flag("open"),
+            toggle_focused: flag("toggleFocused"),
             query: text("query"),
             focused: found
                 .get("focused")
@@ -231,8 +268,24 @@ async fn await_page(driver: &WebDriver, what: &str, accept: impl Fn(&Page) -> bo
     }
 }
 
-/// Replace the query by typing, as a person would.
+/// Press Ctrl+F, as a person would.
+async fn shortcut_find(driver: &WebDriver) -> Result<()> {
+    driver
+        .action_chain()
+        .key_down(CONTROL.chars().next().expect("a key"))
+        .key_down('f')
+        .key_up('f')
+        .key_up(CONTROL.chars().next().expect("a key"))
+        .perform()
+        .await
+        .context("could not press Ctrl+F")
+}
+
+/// Replace the query by typing, as a person would, opening the search first.
 async fn type_query(driver: &WebDriver, query: &str) -> Result<()> {
+    if driver.find(By::Css(SEARCH)).await.is_err() {
+        press(driver, TOGGLE).await?;
+    }
     let input = ui::visible(driver, SEARCH).await?;
     input
         .clear()
@@ -275,7 +328,7 @@ async fn assert_fits(driver: &WebDriver, layout: &str) -> Result<()> {
         driver,
         r#"
           const board = document.querySelector('[data-testid="kanban-board"]').getBoundingClientRect();
-          const inside = ['task-search', 'task-search-clear', 'task-search-status'].map((id) => {
+          const inside = ['task-search-toggle', 'task-search', 'task-search-clear', 'task-search-close', 'task-search-status'].map((id) => {
             const r = document.querySelector(`[data-testid="${id}"]`).getBoundingClientRect();
             return r.width > 0 && r.left >= board.left - 1 && r.right <= board.right + 1
               && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1;
@@ -289,7 +342,7 @@ async fn assert_fits(driver: &WebDriver, layout: &str) -> Result<()> {
         vec![],
     )
     .await?;
-    let fits = measured["inside"] == json!([true, true, true])
+    let fits = measured["inside"] == json!([true, true, true, true, true])
         && measured["pageWidth"].as_f64() <= measured["width"].as_f64();
     if !fits {
         bail!("the search does not fit the narrow {layout}: {measured}");

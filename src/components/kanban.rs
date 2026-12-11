@@ -13,7 +13,7 @@ use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, Pen
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
 use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
 use crate::components::task_list::TaskList;
-use crate::components::task_search::{self, TaskSearch};
+use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
 use crate::components::task_live::{activity_from_event, changes_task_record, ActivityUpdate, LiveRuns};
 use crate::models::AgentEvent;
@@ -354,6 +354,8 @@ pub fn Kanban(
     // What is typed in the search box, shared by the Board and the List. It
     // lasts as long as this board, which is remade for each Project.
     let search = RwSignal::new(String::new());
+    // The search starts closed; closing it clears the query.
+    let search_open = RwSignal::new(false);
     let shown_tasks = Memo::new(move |_| {
         search.with(|query| tasks_signal.with(|all| task_search::filter(all, query)))
     });
@@ -723,6 +725,7 @@ pub fn Kanban(
                     </div>
                 </div>
                 <div class="flex items-center gap-3">
+                <TaskSearchToggle open=search_open query=search />
                 <BoardPrefsToggle prefs=board_prefs />
                 <button
                     data-testid="new-task-button"
@@ -737,7 +740,7 @@ pub fn Kanban(
                 </div>
             </div>
 
-            <TaskSearch query=search status=search_status />
+            <TaskSearch open=search_open query=search status=search_status />
 
             // Kanban columns. On the board they fill the height left below the
             // header and each scrolls on its own; as a list they stack and the
