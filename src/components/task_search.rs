@@ -36,6 +36,15 @@ pub fn filter(tasks: &[Task], query: &str) -> Vec<Task> {
         .collect()
 }
 
+/// The one Task an Enter in the search box opens: the only match of an active
+/// (non-blank) query. None for no match, several, or no query.
+pub fn sole_match<'a>(shown: &'a [Task], query: &str) -> Option<&'a Task> {
+    match shown {
+        [only] if !query.trim().is_empty() => Some(only),
+        _ => None,
+    }
+}
+
 /// The ID with or without hyphens, whole or from its start, optionally written
 /// as the Task's branch name (`task-<id>`).
 fn matches_id(task: &Task, query: &str) -> bool {
@@ -197,6 +206,10 @@ pub fn TaskSearch(
     open: RwSignal<bool>,
     query: RwSignal<String>,
     status: Signal<Option<String>>,
+    /// The Tasks the query shows, as the Board and the List show them.
+    shown: Signal<Vec<Task>>,
+    /// Opens a Task's drawer.
+    on_open: Callback<Task>,
 ) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
     let focus_input = move || {
@@ -249,9 +262,27 @@ pub fn TaskSearch(
         }
     });
     let on_keydown = move |e: web_sys::KeyboardEvent| {
-        if e.key() == "Escape" && !e.is_composing() {
-            e.prevent_default();
-            close();
+        if e.is_composing() {
+            return;
+        }
+        match e.key().as_str() {
+            "Escape" => {
+                e.prevent_default();
+                close();
+            }
+            "Enter" => {
+                e.prevent_default();
+                if e.repeat() {
+                    return;
+                }
+                let opened = query.with_untracked(|q| {
+                    shown.with_untracked(|shown| sole_match(shown, q).cloned())
+                });
+                if let Some(task) = opened {
+                    on_open.run(task);
+                }
+            }
+            _ => {}
         }
     };
     view! {
@@ -446,6 +477,16 @@ mod tests {
             status_text("x", 2, 3, 1).as_deref(),
             Some("2 of 3 tasks match. 1 selected hidden by the search.")
         );
+    }
+
+    #[test]
+    fn enter_opens_only_the_single_match_of_an_active_query() {
+        let one = plain();
+        let two = task(serde_json::json!({ "id": Uuid::from_u128(2) }));
+        assert_eq!(sole_match(&[], "x"), None);
+        assert_eq!(sole_match(std::slice::from_ref(&one), "login"), Some(&one));
+        assert_eq!(sole_match(&[one.clone(), two], "login"), None);
+        assert_eq!(sole_match(std::slice::from_ref(&one), "  "), None);
     }
 
     #[test]

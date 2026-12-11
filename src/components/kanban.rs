@@ -740,7 +740,7 @@ pub fn Kanban(
                 </div>
             </div>
 
-            <TaskSearch open=search_open query=search status=search_status />
+            <TaskSearch open=search_open query=search status=search_status shown=Signal::derive(move || shown_tasks.get()) on_open=on_task_click />
 
             // Kanban columns. On the board they fill the height left below the
             // header and each scrolls on its own; as a list they stack and the
