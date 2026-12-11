@@ -30,6 +30,7 @@ return {
   open: !!input,
   query: input ? input.value : '',
   focused: !!input && document.activeElement === input,
+  drawer: !!document.querySelector('[data-testid="task-drawer"]'),
   toggleFocused: document.activeElement === document.querySelector('[data-testid="task-search-toggle"]'),
   status: status ? status.textContent.trim() : '',
   titles: text(list ? '[data-testid="task-row-title"]' : '[data-testid="task-title"]').sort(),
@@ -122,13 +123,23 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
         if shown.as_deref() != Some(needle.as_str()) {
             bail!("the {layout} result opened {shown:?}, not {needle}");
         }
-        drawer
-            .send_keys(ESCAPE)
-            .await
-            .context("could not close the drawer")?;
-        await_page(driver, "the query kept behind the drawer", |p| {
-            p.query == "needle"
-        })
+        // The open drawer owns the keyboard: Ctrl+F leaves the search alone,
+        // so the next Escape closes the drawer, not the search behind it.
+        shortcut_find(driver).await?;
+        press_key(driver, ESCAPE).await?;
+        await_page(
+            driver,
+            "the drawer closed and the query kept behind it",
+            |p| !p.drawer && p.open && p.query == "needle",
+        )
+        .await?;
+        // With the drawer gone, Ctrl+F reaches the search again.
+        shortcut_find(driver).await?;
+        await_page(
+            driver,
+            "the search focused by Ctrl+F after the drawer",
+            |p| p.focused && p.query == "needle",
+        )
         .await?;
     }
 
@@ -218,6 +229,7 @@ struct Page {
     open: bool,
     query: String,
     focused: bool,
+    drawer: bool,
     toggle_focused: bool,
     status: String,
     titles: Vec<String>,
@@ -239,6 +251,7 @@ async fn await_page(driver: &WebDriver, what: &str, accept: impl Fn(&Page) -> bo
         let shown = Page {
             layout: text("layout"),
             open: flag("open"),
+            drawer: flag("drawer"),
             toggle_focused: flag("toggleFocused"),
             query: text("query"),
             focused: found
@@ -279,6 +292,18 @@ async fn shortcut_find(driver: &WebDriver) -> Result<()> {
         .perform()
         .await
         .context("could not press Ctrl+F")
+}
+
+/// Press one key wherever the focus is, as a person would.
+async fn press_key(driver: &WebDriver, key: &str) -> Result<()> {
+    let key = key.chars().next().expect("a key");
+    driver
+        .action_chain()
+        .key_down(key)
+        .key_up(key)
+        .perform()
+        .await
+        .with_context(|| format!("could not press {key:?}"))
 }
 
 /// Replace the query by typing, as a person would, opening the search first.

@@ -96,13 +96,21 @@ fn parse_pr_query(query: &str) -> Option<LinkedPr> {
     if query.contains("/pull/") {
         return parse_pr_url(query);
     }
-    let query = query.strip_prefix("pr").map_or(query, str::trim_start);
+    // "pr" is a marker only before a bare number: `project#12` names a repository.
+    let query = match query.strip_prefix("pr").map(str::trim_start) {
+        Some(rest) if is_pr_number(rest.strip_prefix('#').unwrap_or(rest)) => rest,
+        _ => query,
+    };
     let (repo, number) = query.split_once('#').unwrap_or(("", query));
     let repo = repo.trim();
     Some(LinkedPr {
         repo: (!repo.is_empty()).then(|| repo.to_string()),
         number: number.parse().ok()?,
     })
+}
+
+fn is_pr_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn matches_pull_request(task: &Task, query: &str) -> bool {
@@ -154,6 +162,16 @@ pub fn is_find_shortcut(key: &str, ctrl: bool, meta: bool, alt: bool, shift: boo
 const TOGGLE_ID: &str = "task-search-toggle";
 const FOCUS_RING: &str = "outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60";
 
+/// Whether a modal dialog is on the page. Every modal marks itself with
+/// `aria-modal="true"`, and while one is open it owns the keyboard: the find
+/// shortcut must not open the search behind it.
+fn modal_is_open() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector("[aria-modal=\"true\"]").ok().flatten())
+        .is_some()
+}
+
 fn focus_by_id(id: &str) {
     if let Some(el) = web_sys::window()
         .and_then(|w| w.document())
@@ -200,7 +218,7 @@ pub fn TaskSearchToggle(open: RwSignal<bool>, query: RwSignal<String>) -> impl I
 /// line. It exists only while the search is open, on a row of its own so a
 /// narrow window cannot crowd the toolbar. Closing, by button or Escape, also
 /// clears the query so no Task stays hidden. Ctrl+F (Cmd+F on macOS) opens it
-/// and focuses the box.
+/// and focuses the box, unless a modal dialog such as the Task drawer is open.
 #[component]
 pub fn TaskSearch(
     open: RwSignal<bool>,
@@ -246,6 +264,7 @@ pub fn TaskSearch(
                 e.shift_key(),
                 crate::components::conversation_composer::is_macos(),
             )
+            || modal_is_open()
         {
             return;
         }
@@ -434,6 +453,20 @@ mod tests {
             ] {
                 assert!(!matches(&linked, query), "{query}");
             }
+        }
+    }
+
+    #[test]
+    fn a_repository_starting_with_pr_keeps_its_name() {
+        let linked = task(serde_json::json!({ "external_refs": [{
+            "ref_type": "github_pr", "url": "https://github.com/prod/project/pull/12",
+            "number": 12, "repo": "prod/project", "state": "open"
+        }] }));
+        for query in ["project#12", "prod/project#12", "pr12", "PR #12", "pr#12"] {
+            assert!(matches(&linked, query), "{query}");
+        }
+        for query in ["oject#12", "d/project#12", "prod/widgets#12"] {
+            assert!(!matches(&linked, query), "{query}");
         }
     }
 
