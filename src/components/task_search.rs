@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The Tasks page's search, shared by the Board and the List. It narrows what
+//! the loaded Tasks show and nothing else: counts in the header, selection,
+//! ordering and drag positions still read every Task of the Project.
+
+use leptos::prelude::*;
+
+use crate::models::task::ExternalRef;
+use crate::models::Task;
+
+/// The fewest characters of a Task ID that count as naming it. Shorter hex
+/// fragments such as "a" or "42" would match IDs at random.
+const MIN_ID_PREFIX: usize = 4;
+
+/// Whether `task` matches what was typed. A blank query matches every Task.
+/// Case is ignored. A query matches a title or description containing it, the
+/// start of the Task ID, or one of the Task's pull requests.
+pub fn matches(task: &Task, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || task.title.to_lowercase().contains(&query)
+        || task
+            .description
+            .as_ref()
+            .is_some_and(|d| d.to_lowercase().contains(&query))
+        || matches_id(task, &query)
+        || matches_pull_request(task, &query)
+}
+
+/// The Tasks that match, in the order they came in.
+pub fn filter(tasks: &[Task], query: &str) -> Vec<Task> {
+    tasks
+        .iter()
+        .filter(|t| matches(t, query))
+        .cloned()
+        .collect()
+}
+
+/// The ID with or without hyphens, whole or from its start, optionally written
+/// as the Task's branch name (`task-<id>`).
+fn matches_id(task: &Task, query: &str) -> bool {
+    let id = query.strip_prefix("task-").unwrap_or(query);
+    if id.len() < MIN_ID_PREFIX {
+        return false;
+    }
+    task.id.hyphenated().to_string().starts_with(id) || task.id.simple().to_string().starts_with(id)
+}
+
+/// A pull request the Task is linked to.
+struct LinkedPr {
+    /// `owner/name`, lowercase, when it is known.
+    repo: Option<String>,
+    number: u32,
+}
+
+fn linked_prs(task: &Task) -> impl Iterator<Item = LinkedPr> + '_ {
+    let from_url = task
+        .pr_url
+        .as_deref()
+        .and_then(|url| parse_pr_url(&url.to_lowercase()));
+    let from_refs = task.external_refs.iter().filter_map(|r| match r {
+        ExternalRef::GithubPr { number, repo, .. } => Some(LinkedPr {
+            repo: (!repo.is_empty()).then(|| repo.to_lowercase()),
+            number: *number,
+        }),
+        _ => None,
+    });
+    from_url.into_iter().chain(from_refs)
+}
+
+/// `…/owner/name/pull/12`, with anything after the number ignored.
+fn parse_pr_url(url: &str) -> Option<LinkedPr> {
+    let (before, after) = url.split_once("/pull/")?;
+    let number = after.split(['/', '?', '#']).next()?.parse().ok()?;
+    let mut parts = before.rsplit('/');
+    let (name, owner) = (parts.next()?, parts.next()?);
+    Some(LinkedPr {
+        repo: Some(format!("{owner}/{name}")),
+        number,
+    })
+}
+
+/// Reads a query as a pull request: `12`, `#12`, `PR #12`, `name#12`,
+/// `owner/name#12` or its URL. The number must be exact, so `12` does not find
+/// pull request 120.
+fn parse_pr_query(query: &str) -> Option<LinkedPr> {
+    if query.contains("/pull/") {
+        return parse_pr_url(query);
+    }
+    let query = query.strip_prefix("pr").map_or(query, str::trim_start);
+    let (repo, number) = query.split_once('#').unwrap_or(("", query));
+    let repo = repo.trim();
+    Some(LinkedPr {
+        repo: (!repo.is_empty()).then(|| repo.to_string()),
+        number: number.parse().ok()?,
+    })
+}
+
+fn matches_pull_request(task: &Task, query: &str) -> bool {
+    let Some(wanted) = parse_pr_query(query) else {
+        return false;
+    };
+    linked_prs(task).any(|pr| {
+        pr.number == wanted.number
+            && wanted.repo.as_ref().is_none_or(|wanted| {
+                pr.repo
+                    .as_ref()
+                    .is_some_and(|repo| repo == wanted || repo.ends_with(&format!("/{wanted}")))
+            })
+    })
+}
+
+/// What the search says about its result, if there is anything to say.
+/// `hidden_selected` counts selected Tasks the search is not showing: bulk
+/// actions still apply to them.
+pub fn status_text(
+    query: &str,
+    shown: usize,
+    total: usize,
+    hidden_selected: usize,
+) -> Option<String> {
+    if query.trim().is_empty() || total == 0 {
+        return None;
+    }
+    let mut text = if shown == 0 {
+        format!("No tasks match \u{201c}{}\u{201d}.", query.trim())
+    } else {
+        format!("{shown} of {total} tasks match.")
+    };
+    if hidden_selected > 0 {
+        text.push_str(&format!(
+            " {hidden_selected} selected hidden by the search."
+        ));
+    }
+    Some(text)
+}
+
+/// The search box with its clear button and result line. Escape in the box
+/// clears it, as the button does.
+#[component]
+pub fn TaskSearch(query: RwSignal<String>, status: Signal<Option<String>>) -> impl IntoView {
+    let input = NodeRef::<leptos::html::Input>::new();
+    let clear = move || {
+        query.set(String::new());
+        if let Some(input) = input.get_untracked() {
+            let _ = input.focus();
+        }
+    };
+    let on_keydown = move |e: web_sys::KeyboardEvent| {
+        if e.key() == "Escape" && !e.is_composing() && !query.with_untracked(String::is_empty) {
+            e.prevent_default();
+            clear();
+        }
+    };
+    view! {
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mb-3 flex-shrink-0">
+            <div class="relative w-full max-w-sm min-w-0">
+                <input
+                    node_ref=input
+                    type="text"
+                    role="searchbox"
+                    data-testid="task-search"
+                    aria-label="Search tasks"
+                    placeholder="Search title, description, ID or PR"
+                    autocomplete="off"
+                    spellcheck="false"
+                    class="w-full pl-3 pr-8 py-1.5 rounded-lg bg-white/5 border border-white/10 text-sm text-white/90 placeholder:text-white/30 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60"
+                    prop:value=move || query.get()
+                    on:input=move |e| query.set(event_target_value(&e))
+                    on:keydown=on_keydown
+                />
+                {move || (!query.with(String::is_empty)).then(|| view! {
+                    <button
+                        type="button"
+                        data-testid="task-search-clear"
+                        class="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 p-0 flex items-center justify-center leading-none rounded bg-transparent border-0 shadow-none text-white/50 hover:text-white/90 outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60"
+                        aria-label="Clear search"
+                        title="Clear search (Esc)"
+                        on:click=move |_| clear()
+                    >
+                        "\u{00d7}"
+                    </button>
+                })}
+            </div>
+            // Always present, so a screen reader hears its text change.
+            <p role="status" data-testid="task-search-status" class="text-xs text-white/60 min-w-0 break-words">
+                {move || status.get()}
+            </p>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    const ID: &str = "c7cfc6dc-dda7-4cba-acdc-c4781556b7a5";
+
+    fn task(extra: serde_json::Value) -> Task {
+        let mut value = serde_json::json!({
+            "id": ID, "project_id": Uuid::from_u128(99),
+            "title": "Fix the Login Form", "description": "Users see a BLANK screen", "status": "backlog",
+            "model": "m", "planning_mode": false, "dependencies": [], "workspace_id": null,
+            "jj_change_id": null, "category": "feature", "priority": "medium", "complexity": "moderate",
+            "impact": "medium", "security_severity": "none", "phase": "idle",
+            "phase_progress": 0, "overall_progress": 0, "subtasks": [], "sequence_number": 1,
+            "position": 0, "github_issue_url": null, "gitlab_issue_url": null, "linear_ticket_id": null,
+            "pr_url": null, "qa_signoff": null, "human_review": { "arrivals": 0, "entries": [] },
+            "stuck_since": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        });
+        for (key, field) in extra.as_object().expect("an object") {
+            value[key] = field.clone();
+        }
+        serde_json::from_value(value).expect("a task")
+    }
+
+    fn plain() -> Task {
+        task(serde_json::json!({}))
+    }
+
+    #[test]
+    fn a_blank_query_matches_every_task() {
+        for query in ["", "   "] {
+            assert!(matches(&plain(), query));
+        }
+    }
+
+    #[test]
+    fn titles_and_descriptions_match_ignoring_case() {
+        assert!(matches(&plain(), "login form"));
+        assert!(matches(&plain(), " FIX THE "));
+        assert!(matches(&plain(), "blank SCREEN"));
+        assert!(!matches(&plain(), "logout"));
+        assert!(!matches(
+            &task(serde_json::json!({ "description": null })),
+            "blank"
+        ));
+    }
+
+    #[test]
+    fn a_task_id_matches_whole_or_from_its_start() {
+        for query in [
+            ID,
+            "c7cfc6dc",
+            "C7CF",
+            "c7cfc6dc-dda7",
+            "c7cfc6dcdda74cba",
+            "task-c7cfc6dc",
+        ] {
+            assert!(matches(&plain(), query), "{query}");
+        }
+        for query in ["c7c", "dda7", "ffffffff", "task-"] {
+            assert!(!matches(&plain(), query), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_linked_pull_request_matches_by_number_repository_or_url() {
+        let by_url =
+            task(serde_json::json!({ "pr_url": "https://github.com/Octo/Widgets/pull/128" }));
+        let by_ref = task(serde_json::json!({ "external_refs": [{
+            "ref_type": "github_pr", "url": "https://github.com/Octo/Widgets/pull/128",
+            "number": 128, "repo": "Octo/Widgets", "state": "open"
+        }] }));
+        for linked in [by_url, by_ref] {
+            for query in [
+                "128",
+                "#128",
+                "PR #128",
+                "pr128",
+                "widgets#128",
+                "octo/widgets#128",
+                "https://github.com/octo/widgets/pull/128",
+                "https://github.com/Octo/Widgets/pull/128/files",
+                "github.com/octo/widgets/pull/128",
+            ] {
+                assert!(matches(&linked, query), "{query}");
+            }
+            for query in [
+                "12",
+                "#1280",
+                "gadgets#128",
+                "gets#128",
+                "https://github.com/other/widgets/pull/128",
+            ] {
+                assert!(!matches(&linked, query), "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_issue_number_is_not_a_pull_request() {
+        let issue = task(serde_json::json!({ "external_refs": [{
+            "ref_type": "github_issue", "url": "https://github.com/o/r/issues/179",
+            "number": 179, "repo": "o/r", "state": "open"
+        }] }));
+        assert!(!matches(&issue, "#179"));
+    }
+
+    #[test]
+    fn filtering_keeps_the_order_and_a_cleared_query_restores_every_task() {
+        let first = task(serde_json::json!({ "title": "alpha one" }));
+        let second = task(
+            serde_json::json!({ "title": "beta", "id": Uuid::from_u128(2), "description": null }),
+        );
+        let third = task(serde_json::json!({ "title": "alpha two", "id": Uuid::from_u128(3) }));
+        let all = vec![first.clone(), second, third.clone()];
+        assert_eq!(filter(&all, "alpha"), vec![first, third]);
+        assert!(filter(&all, "nothing like this").is_empty());
+        assert_eq!(filter(&all, ""), all);
+    }
+
+    #[test]
+    fn the_status_line_tells_an_empty_project_from_a_search_with_no_match() {
+        assert_eq!(status_text("", 0, 0, 0), None);
+        assert_eq!(status_text("  ", 3, 3, 0), None);
+        // A Project with no Tasks is empty, not unmatched.
+        assert_eq!(status_text("x", 0, 0, 0), None);
+        assert_eq!(
+            status_text("x", 0, 3, 0).as_deref(),
+            Some("No tasks match \u{201c}x\u{201d}.")
+        );
+        assert_eq!(
+            status_text("x", 2, 3, 0).as_deref(),
+            Some("2 of 3 tasks match.")
+        );
+        assert_eq!(
+            status_text("x", 2, 3, 1).as_deref(),
+            Some("2 of 3 tasks match. 1 selected hidden by the search.")
+        );
+    }
+}
