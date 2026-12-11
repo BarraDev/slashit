@@ -1001,6 +1001,64 @@ impl Task {
             .or_else(|| self.integration_unfinished_refusal())
     }
 
+    /// Why the review of this published Task may not be reopened, as far as
+    /// the Task's own record can tell, or `None`. A live run and an in-flight
+    /// delivery are process facts, checked by
+    /// `lifecycle::reopen_review_refusal`, which includes this.
+    pub fn reopen_review_record_refusal(&self) -> Option<String> {
+        self.queue_entry_refusal()
+            .or_else(|| {
+                self.pr_publication
+                    .as_ref()
+                    .is_some_and(|p| p.needs_reconciliation())
+                    .then(|| {
+                        "A publication to the pull request is unsettled, so the review was not \
+                         reopened. Publish again to settle it first."
+                            .to_string()
+                    })
+            })
+            .or_else(|| {
+                self.pull_request_recorded_finished().then(|| {
+                    "The pull request is recorded as merged or closed, so a correction cannot \
+                     reach it. Create a follow-up Task instead."
+                        .to_string()
+                })
+            })
+    }
+
+    /// [`Self::reopen_review_record_refusal`] for a status move to `target`.
+    /// Only a move from PR Created to Human Review reopens a review.
+    pub fn reopen_move_record_refusal(&self, target: &TaskStatus) -> Option<String> {
+        (self.status == TaskStatus::PrCreated && *target == TaskStatus::HumanReview)
+            .then(|| self.reopen_review_record_refusal())
+            .flatten()
+    }
+
+    /// Whether the pull request the Task is delivered through is recorded as
+    /// merged or closed.
+    fn pull_request_recorded_finished(&self) -> bool {
+        let Some(delivered) = self.authoritative_pr_url() else {
+            return false;
+        };
+        self.external_refs.iter().any(|reference| {
+            matches!(
+                reference,
+                ExternalRef::GithubPr { url, state: Some(state), .. }
+                    if crate::pr_status::same_pr_url(url, delivered)
+                        && (state.eq_ignore_ascii_case("MERGED")
+                            || state.eq_ignore_ascii_case("CLOSED"))
+            )
+        })
+    }
+
+    /// Open a new Human Review arrival with no decision for delivered work.
+    /// The earlier approval stays in the history, and the delivery error and AI
+    /// review outcome, which described what was delivered, are cleared.
+    pub fn retire_delivered_review(&mut self) {
+        self.human_review.record_arrival();
+        self.qa_signoff = None;
+    }
+
     /// Why this Task's dependencies may not change in its current state, or
     /// `None`.
     ///
@@ -1292,11 +1350,21 @@ impl Task {
             {
                 self.human_review.withdraw_approval();
             }
+            // Coming back from PR Created reopens the review: the delivered
+            // approval is retired into history rather than staying current.
+            let reopens = *from == TaskStatus::PrCreated && self.status == TaskStatus::HumanReview;
+            if reopens {
+                self.retire_delivered_review();
+            }
             let kind = ActivityKind::Moved {
                 from: from.column(),
                 to: self.status.column(),
             };
             self.record_activity(kind);
+            if reopens {
+                let arrival = self.human_review.arrivals;
+                self.record_activity(ActivityKind::ReadyForReview { arrival });
+            }
         }
     }
 
@@ -3979,6 +4047,47 @@ mod tests {
         let json = serde_json::to_string(&task).unwrap();
         let loaded: Task = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.activity, task.activity);
+    }
+
+    #[test]
+    fn reopening_review_of_a_published_task_retires_the_approval_into_history() {
+        let tip = "1".repeat(40);
+        let mut task = startable_task();
+        task.human_review.record_arrival();
+        task.human_review.approve(Some(tip.clone()), chrono::Utc::now());
+        task.human_review.pr_error = Some("an earlier delivery failed".into());
+        task.qa_signoff = Some(QaSignoff {
+            status: QaStatus::Approved,
+            issues_found: Vec::new(),
+            timestamp: chrono::Utc::now(),
+            session_id: Uuid::new_v4(),
+        });
+        task.branch_name = Some("task-branch".into());
+        task.worktree_path = Some("/tmp/checkout".into());
+        task.pr_url = Some("https://github.com/BarraDev/slashit/pull/9".into());
+        task.status = TaskStatus::PrCreated;
+        let arrival = task.human_review.arrivals;
+
+        task.status = TaskStatus::HumanReview;
+        task.record_move(&TaskStatus::PrCreated);
+
+        assert_eq!(task.human_review.arrivals, arrival + 1);
+        assert!(task.human_review.current_decision().is_none());
+        assert_eq!(task.human_review.entries.len(), 1, "history is not rewritten");
+        assert_eq!(task.human_review.entries[0].approved_tip.as_deref(), Some(tip.as_str()));
+        assert_eq!(task.human_review.pr_error, None);
+        assert!(task.qa_signoff.is_none());
+        assert_eq!(task.branch_name.as_deref(), Some("task-branch"));
+        assert_eq!(task.worktree_path.as_deref(), Some("/tmp/checkout"));
+        assert!(task.pr_url.is_some());
+        let kinds: Vec<_> = task.activity.iter().map(|e| e.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ActivityKind::Moved { from: ActivityColumn::PrCreated, to: ActivityColumn::HumanReview },
+                ActivityKind::ReadyForReview { arrival: arrival + 1 },
+            ]
+        );
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::commands::pr::{
 use crate::commands::task::renumber_column;
 use crate::domain::task::HumanReviewDecision;
 use crate::domain::{Task, TaskStatus};
+use crate::lifecycle::{CommitTaskError, RecordWriteError};
 
 /// The longest feedback a change request may carry, in characters. It goes
 /// into the next run's prompt whole.
@@ -435,6 +436,109 @@ pub(crate) async fn approval_status(state: &crate::AppState, task_id: Uuid) -> R
     Ok(ApprovalStatus { branch_tip, rewritten, reason: Some(refusal.to_string()), ..none(coverage) })
 }
 
+/// Review a published task again: from PR Created, or from Human Review with an
+/// approval and a pull request, to Human Review with a new arrival and no
+/// decision. The earlier approval stays in the history; the branch, checkout
+/// and pull request are kept. Nothing is published.
+#[tauri::command]
+pub async fn reopen_task_review(
+    _gui: GuiMutation,
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+) -> Result<Task, String> {
+    let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
+    reopen_review(&state, task_id).await
+}
+
+/// Whether the task holds delivered work whose review can be reopened.
+fn is_reopenable(task: &Task) -> bool {
+    match task.status {
+        TaskStatus::PrCreated => true,
+        TaskStatus::HumanReview => {
+            task.human_review.is_approved() && task.authoritative_pr_url().is_some()
+        }
+        _ => false,
+    }
+}
+
+pub(crate) async fn reopen_review(state: &crate::AppState, task_id: Uuid) -> Result<Task, String> {
+    let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
+
+    let task = current(state, task_id).await.ok_or("Task not found")?;
+    if !is_reopenable(&task) {
+        return Err(
+            "Only a task in PR Created, or an approved task in Human Review that has a pull \
+             request, can be reviewed again."
+                .to_string(),
+        );
+    }
+    let running = crate::commands::task::executor_of(state);
+    if let Some(refusal) =
+        crate::lifecycle::reopen_review_refusal(&task, running, Some(&state.task.deliveries)).await
+    {
+        return Err(refusal);
+    }
+    crate::lifecycle::end_active_ownership(running, task_id).await?;
+    // Ending a pull request helper can leave residue or an unsettled
+    // publication, so the record is checked again before the write.
+    let stopped = current(state, task_id).await.ok_or("Task not found")?;
+    if let Some(refusal) = stopped.reopen_review_record_refusal() {
+        return Err(refusal);
+    }
+
+    let project_id = task.project_id;
+    let arrival_before = stopped.human_review.arrivals;
+    let amend = move |staged: &mut HashMap<Uuid, Task>| {
+        let Some(t) = staged.get_mut(&task_id) else { return };
+        if !is_reopenable(t) {
+            return;
+        }
+        if t.status == TaskStatus::PrCreated {
+            t.status = TaskStatus::HumanReview;
+            t.record_move(&TaskStatus::PrCreated);
+            renumber_column(staged, project_id, task_id, &TaskStatus::HumanReview, i32::MAX);
+        } else {
+            t.retire_delivered_review();
+        }
+    };
+    let reopened =
+        |t: &Task| t.status == TaskStatus::HumanReview && t.human_review.arrivals > arrival_before;
+    let written =
+        crate::lifecycle::commit_task_typed(&state.task.tasks, &state.storage, task_id, &amend)
+            .await;
+    let task = match written {
+        Ok(task) => task.ok_or("Task not found")?,
+        Err(
+            CommitTaskError::Refused(e) | CommitTaskError::Write(RecordWriteError::NotPublished(e)),
+        ) => {
+            return Err(format!("The review was not reopened: {e}"));
+        }
+        // The board file already holds the write and memory adopted it, so the
+        // answer says what is now in place, not that nothing happened.
+        Err(CommitTaskError::Write(RecordWriteError::PublishedNotDurable(e))) => {
+            let now = current(state, task_id).await;
+            if !now.as_ref().is_some_and(reopened) {
+                return Err(format!(
+                    "The task changed while its review was being reopened, so the review was not \
+                     reopened. Saving the board could not be confirmed on disk: {e}"
+                ));
+            }
+            crate::lifecycle::supersede_pending_stop(running, task_id);
+            return Err(format!(
+                "The review was reopened and the task is in Human Review, but the change could not \
+                 be confirmed on disk: {e}. Do not reopen it again; if the task is back in its \
+                 earlier state after the next start, this change was lost."
+            ));
+        }
+    };
+    if !reopened(&task) {
+        return Err("The task changed while its review was being reopened, so nothing was changed.".to_string());
+    }
+    crate::lifecycle::supersede_pending_stop(running, task_id);
+    Ok(task)
+}
+
 /// Approve the Task branch as it is now, after it moved past the commit that
 /// was approved. `tip` is the commit the person was shown.
 ///
@@ -469,7 +573,11 @@ pub(crate) async fn approve_again(
         || task.external_refs.iter().any(|r| r.is_pr())
         || state.task.deliveries.contains(task.id)
     {
-        return Err("This task has a pull request, or one is being opened, so its approval is not renewed.".to_string());
+        return Err(
+            "This task has a pull request, or one is being opened, so its approval is not \
+             renewed. Choose Review again to review the branch as it is now."
+                .to_string(),
+        );
     }
     if task.integrating_current_approval() {
         return Err(
@@ -1649,6 +1757,329 @@ mod tests {
             assert_eq!(disk.overall_progress, 90);
             assert!(!disk.completed_locally());
         }
+    }
+
+    const PUBLISHED_URL: &str = "https://github.com/BarraDev/example/pull/1";
+
+    /// A Task in PR Created that delivered its current approval, on disk.
+    async fn published_project() -> Local {
+        let local = local_project().await;
+        local.approve().await;
+        let task_id = local.task_id;
+        let amend = move |staged: &mut HashMap<Uuid, Task>| {
+            let t = staged.get_mut(&task_id).unwrap();
+            t.pr_url = Some(PUBLISHED_URL.to_string());
+            t.human_review.pr_error = Some("an earlier delivery failed".to_string());
+            t.qa_signoff = Some(QaSignoff {
+                status: QaStatus::Approved,
+                issues_found: Vec::new(),
+                timestamp: chrono::Utc::now(),
+                session_id: Uuid::new_v4(),
+            });
+            let from = t.status.clone();
+            t.status = TaskStatus::PrCreated;
+            t.record_move(&from);
+        };
+        crate::lifecycle::record(&local.state.task.tasks, &local.state.storage, task_id, &amend)
+            .await
+            .unwrap();
+        local
+    }
+
+    async fn edit(local: &Local, change: impl Fn(&mut Task) + Send + Sync) {
+        let task_id = local.task_id;
+        let amend = move |staged: &mut HashMap<Uuid, Task>| change(staged.get_mut(&task_id).unwrap());
+        crate::lifecycle::record(&local.state.task.tasks, &local.state.storage, task_id, &amend)
+            .await
+            .unwrap();
+    }
+
+    fn as_value(task: &Task) -> serde_json::Value {
+        serde_json::to_value(task).unwrap()
+    }
+
+    /// Moves back to Human Review by the command, the status move and the drag,
+    /// and asserts each is refused with `why` and changes nothing.
+    async fn every_reopen_refuses(local: Local, why: &str) -> Local {
+        use tauri::Manager;
+        let before = as_value(&local.on_disk());
+        let in_memory = as_value(&current(&local.state, local.task_id).await.unwrap());
+        let (task_id, project_id) = (local.task_id, local.project_id);
+
+        let refused = reopen_review(&local.state, task_id).await.expect_err("command");
+        assert!(refused.contains(why), "{refused}");
+        let refused = crate::commands::task::set_task_status(&local.state, task_id, TaskStatus::HumanReview, None)
+            .await
+            .expect_err("status move");
+        assert!(refused.contains(why), "{refused}");
+
+        let Local { _tmp, state, repo, branch, worktree, .. } = local;
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let refused = crate::commands::task::reorder_task(
+            GuiMutation::untracked(), app.state(), task_id.to_string(), Some(TaskStatus::HumanReview), 0, None, None,
+        )
+        .await
+        .expect_err("drag");
+        assert!(refused.contains(why), "{refused}");
+
+        let state = app.state::<crate::AppState>().inner();
+        assert_eq!(as_value(&on_disk(state, project_id, task_id)), before, "nothing was written");
+        assert_eq!(as_value(&current(state, task_id).await.unwrap()), in_memory);
+        // The same state, for further cases.
+        let state = crate::AppState::clone(state);
+        Local { _tmp, state, repo, project_id, task_id, branch, worktree }
+    }
+
+    #[tokio::test]
+    async fn reopening_review_is_refused_while_a_publication_is_unsettled() {
+        use crate::domain::publication::{PrPublication, PublicationState};
+        let local = published_project().await;
+        let record = PrPublication::pending(
+            Uuid::new_v4(),
+            local.tip(),
+            local.branch.clone(),
+            PUBLISHED_URL.to_string(),
+            None,
+            chrono::Utc::now(),
+        );
+        let pending = record.clone();
+        edit(&local, move |t| t.pr_publication = Some(pending.clone())).await;
+        let local = every_reopen_refuses(local, "unsettled").await;
+
+        let unknown = record.clone();
+        edit(&local, move |t| {
+            let mut p = unknown.clone();
+            p.state = PublicationState::Unknown { reason: "no answer".to_string() };
+            t.pr_publication = Some(p);
+        })
+        .await;
+        let local = every_reopen_refuses(local, "unsettled").await;
+
+        // Once settled the same task reopens, and keeps the record.
+        edit(&local, move |t| {
+            let mut p = record.clone();
+            p.state = PublicationState::Published {};
+            t.pr_publication = Some(p);
+        })
+        .await;
+        let task = reopen_review(&local.state, local.task_id).await.expect("settled");
+        assert_eq!(task.status, TaskStatus::HumanReview);
+        assert!(task.pr_publication.is_some());
+    }
+
+    #[tokio::test]
+    async fn reopening_review_is_refused_for_a_merged_pull_request_and_during_a_delivery() {
+        let local = published_project().await;
+        let guard = local.state.task.deliveries.start(local.task_id);
+        let local = every_reopen_refuses(local, "delivery").await;
+        drop(guard);
+
+        edit(&local, |t| {
+            t.external_refs = vec![crate::domain::ExternalRef::GithubPr {
+                url: PUBLISHED_URL.to_string(),
+                number: 1,
+                repo: "BarraDev/example".to_string(),
+                state: Some("MERGED".to_string()),
+                merge_commit: None,
+            }];
+        })
+        .await;
+        every_reopen_refuses(local, "merged or closed").await;
+    }
+
+    #[tokio::test]
+    async fn reopening_review_by_drag_matches_the_command() {
+        use tauri::Manager;
+        let by_command = published_project().await;
+        let by_drag = published_project().await;
+        let approved = by_command.tip();
+
+        let command = reopen_review(&by_command.state, by_command.task_id).await.expect("reopened");
+
+        let app = tauri::test::mock_app();
+        let (task_id, project_id) = (by_drag.task_id, by_drag.project_id);
+        app.manage(by_drag.state.clone());
+        let drag = crate::commands::task::reorder_task(
+            GuiMutation::untracked(), app.state(), task_id.to_string(), Some(TaskStatus::HumanReview), 0, None, None,
+        )
+        .await
+        .expect("dragged")
+        .expect("the task");
+
+        let shape = |t: &Task| {
+            (
+                t.status.clone(),
+                t.human_review.arrivals,
+                t.human_review.entries.len(),
+                t.human_review.is_approved(),
+                t.human_review.pr_error.clone(),
+                t.qa_signoff.is_none(),
+                t.pr_url.clone(),
+                t.activity.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(shape(&command), shape(&drag));
+        assert_eq!(command.status, TaskStatus::HumanReview);
+        assert!(command.human_review.current_decision().is_none());
+        assert_eq!(command.human_review.entries[0].approved_tip.as_deref(), Some(approved.as_str()));
+        assert!(command.worktree_path.is_some() && command.branch_name.is_some());
+        // What a restart reads back is the new, undecided arrival.
+        assert_eq!(shape(&by_command.on_disk()), shape(&command));
+        assert_eq!(shape(&on_disk(&by_drag.state, project_id, task_id)), shape(&drag));
+    }
+
+    /// A reopen whose board write did not publish says so and leaves the task as
+    /// it was, in memory and on disk.
+    #[tokio::test]
+    async fn a_reopen_that_is_not_written_says_so_and_changes_nothing() {
+        let local = published_project().await;
+        let before = as_value(&local.on_disk());
+        let in_memory = as_value(&current(&local.state, local.task_id).await.unwrap());
+
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::Replace,
+            std::io::ErrorKind::Other,
+        );
+        let refused = reopen_review(&local.state, local.task_id)
+            .await
+            .expect_err("not written");
+        drop(fault);
+
+        assert!(
+            refused.starts_with("The review was not reopened: "),
+            "{refused}"
+        );
+        assert_eq!(as_value(&local.on_disk()), before, "nothing was written");
+        assert_eq!(
+            as_value(&current(&local.state, local.task_id).await.unwrap()),
+            in_memory
+        );
+
+        // Nothing happened, so the same reopen still goes through.
+        let task = reopen_review(&local.state, local.task_id)
+            .await
+            .expect("reopened");
+        assert_eq!(task.status, TaskStatus::HumanReview);
+    }
+
+    /// A reopen that replaced the board file but could not confirm it durable is
+    /// in place: it is not reported as "not reopened", it adds exactly one
+    /// arrival, and asking again adds nothing.
+    #[tokio::test]
+    async fn a_reopen_written_but_not_confirmed_durable_reports_it_is_in_place() {
+        let local = published_project().await;
+        let before = current(&local.state, local.task_id).await.unwrap();
+
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+        );
+        let failed = reopen_review(&local.state, local.task_id)
+            .await
+            .expect_err("unconfirmed");
+        drop(fault);
+
+        assert!(!failed.contains("not reopened"), "{failed}");
+        assert!(
+            failed.starts_with("The review was reopened and the task is in Human Review"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("could not be confirmed on disk"),
+            "{failed}"
+        );
+        // The storage error is kept, not replaced.
+        assert!(
+            failed.contains("the new content is in place but not confirmed durable"),
+            "{failed}"
+        );
+
+        let adopted = current(&local.state, local.task_id).await.unwrap();
+        let disk = local.on_disk();
+        for task in [&adopted, &disk] {
+            assert_eq!(task.status, TaskStatus::HumanReview);
+            assert_eq!(task.human_review.arrivals, before.human_review.arrivals + 1);
+            assert!(task.human_review.current_decision().is_none());
+            assert_eq!(
+                task.human_review.entries.len(),
+                before.human_review.entries.len()
+            );
+            assert_eq!(task.pr_url, before.pr_url);
+            assert_eq!(task.branch_name, before.branch_name);
+            assert_eq!(task.worktree_path, before.worktree_path);
+        }
+
+        // Asking again is refused and adds no arrival and no approval entry.
+        let refused = reopen_review(&local.state, local.task_id)
+            .await
+            .expect_err("already reopened");
+        assert!(refused.contains("reviewed again"), "{refused}");
+        let after = current(&local.state, local.task_id).await.unwrap();
+        assert_eq!(as_value(&after), as_value(&adopted));
+        assert_eq!(as_value(&local.on_disk()), as_value(&disk));
+    }
+
+    /// The recovery refusal that guards every lifecycle transition still holds.
+    #[tokio::test]
+    async fn a_reopen_is_refused_while_worker_recovery_is_required() {
+        let local = published_project().await;
+        let task_id = local.task_id;
+        edit(&local, move |t| {
+            t.worker_handoff = Some(crate::domain::WorkerHandoff {
+                review_mode: Default::default(),
+                task_id,
+                project_id: t.project_id,
+                repository_id: None,
+                run: Some(1),
+                branch: None,
+                start_head: None,
+                stage: crate::domain::WorkerHandoffStage::RecoveryRequired {
+                    reason: "the run was stopped before its outcome was recorded".into(),
+                    observed_commit: None,
+                },
+                acceptance: None,
+                review_mode_unproven: false,
+                reviewer_model: None,
+            });
+        })
+        .await;
+        let before = as_value(&local.on_disk());
+        let refused = reopen_review(&local.state, task_id)
+            .await
+            .expect_err("recovery required");
+        assert!(!refused.contains("is in Human Review"), "{refused}");
+        assert_eq!(as_value(&local.on_disk()), before, "nothing was written");
+        assert_eq!(
+            current(&local.state, task_id).await.unwrap().status,
+            TaskStatus::PrCreated
+        );
+    }
+
+    /// The recovery after a branch moved outside a Run: review it again, and the
+    /// new approval is its own history entry for the new commit.
+    #[tokio::test]
+    async fn a_published_task_approved_in_human_review_is_reviewed_again_at_a_new_commit() {
+        let local = published_project().await;
+        let approved = local.tip();
+        // As after a refused publication: back in Human Review, still approved.
+        edit(&local, |t| t.status = TaskStatus::HumanReview).await;
+        let later = local.advance();
+
+        let refused = approve_again(&local.state, local.task_id, &later).await.expect_err("has a pull request");
+        assert!(refused.contains("Choose Review again"), "{refused}");
+
+        let reopened = reopen_review(&local.state, local.task_id).await.expect("reopened");
+        assert!(reopened.human_review.current_decision().is_none());
+        local.approve().await;
+        let task = local.on_disk();
+        let tips: Vec<_> = task.human_review.entries.iter().map(|e| e.approved_tip.clone()).collect();
+        assert_eq!(tips, vec![Some(approved), Some(later)]);
+
+        // Reopened and undecided, there is no approval left to retire.
+        edit(&local, |t| t.human_review.record_arrival()).await;
+        let refused = reopen_review(&local.state, local.task_id).await.expect_err("nothing delivered here");
+        assert!(refused.contains("reviewed again"), "{refused}");
     }
 
     fn completions(task: &Task) -> usize {

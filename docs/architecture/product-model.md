@@ -335,12 +335,23 @@ pull request exists, the approval is not renewed; the pull request's review and
 merge decide later changes. A Task without a recorded GitHub pull request is
 judged by its branch alone.
 
+**Reviewing a published Task again** keeps the delivered approval in the history
+and starts a new Human Review with no decision. The `reopen_task_review` command
+does it from PR Created, or from Human Review with a current approval and a pull
+request; so does any manual move from PR Created to Human Review. It clears the
+earlier AI review outcome and delivery error, and keeps the branch, Task
+Checkout and pull request. It is used when the branch moved without a SlashIt
+run, and publishes nothing. It is refused, changing nothing, while a publication
+is unsettled, a delivery or an agent run is live, the pull request is recorded
+merged or closed, or the Task could not be queued (unfinished cleanup, restack,
+recovery or integration). The drawer does not offer the command yet.
+
 ### Corrections after a pull request exists
 
-Status: design, not yet implemented. Until the implementation Tasks in
+Status: partly implemented. Until the remaining implementation Tasks in
 [post-pr-corrections.md](post-pr-corrections.md#implementation-tasks) land,
-the behavior above is what ships: a Task in PR Created cannot be sent back for
-correction, and its approval is not renewed. The full contract, its
+a published Task can be reviewed again (above) but changes cannot be requested
+from PR Created, and an approval is not renewed within its arrival. The full contract, its
 transitions, failure cases and tests are in that document; this section
 states the product decisions both documents share.
 

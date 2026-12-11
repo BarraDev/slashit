@@ -581,6 +581,7 @@ pub fn run() {
             discard_local_integration,
             create_approved_task_pr,
             request_task_changes,
+            reopen_task_review,
             get_attention_summary,
             get_storage_usage,
             refresh_storage_usage,

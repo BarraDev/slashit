@@ -137,6 +137,13 @@ pub struct TerminalizeCtx<'a> {
 pub trait ExecutionOwnership: Send + Sync {
     async fn is_task_running(&self, task_id: Uuid) -> bool;
 
+    /// Whether a coding run or an AI review is live, leaving out pull request
+    /// helpers. Defaulted to [`Self::is_task_running`] for implementors with
+    /// no helpers of their own.
+    async fn has_live_agent_run(&self, task_id: Uuid) -> bool {
+        self.is_task_running(task_id).await
+    }
+
     /// End whatever execution or AI review/fix ownership currently exists
     /// for `task_id`, killing and reaping the underlying process before
     /// returning -- the same bounded shutdown [`crate::queue::TaskExecutor::
@@ -612,6 +619,39 @@ pub async fn commit_task(
     task_id: Uuid,
     amend: Amend<'_>,
 ) -> Result<Option<Task>, String> {
+    commit_task_typed(tasks, storage, task_id, amend)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Why [`commit_task_typed`] did not commit cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitTaskError {
+    /// Refused before the write; nothing was staged or written.
+    Refused(String),
+    /// The write ran: it did not publish, or it published (and memory adopted
+    /// it) without confirming durability.
+    Write(RecordWriteError),
+}
+
+impl std::fmt::Display for CommitTaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) => f.write_str(message),
+            Self::Write(error) => error.fmt(f),
+        }
+    }
+}
+
+/// [`commit_task`] with the board's publication state retained as typed data,
+/// for a caller whose answer must tell "nothing changed" apart from "changed
+/// but not confirmed durable".
+pub async fn commit_task_typed(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    amend: Amend<'_>,
+) -> Result<Option<Task>, CommitTaskError> {
     if !tasks.read().await.contains_key(&task_id) {
         return Ok(None);
     }
@@ -625,10 +665,12 @@ pub async fn commit_task(
         // The caller's intent is opaque, so fail closed for every command that
         // uses this lifecycle transition boundary. Same-status recovery writes
         // use `record_typed` directly.
-        return Err(refusal);
+        return Err(CommitTaskError::Refused(refusal));
     }
 
-    record(tasks, storage, task_id, amend).await?;
+    record_typed(tasks, storage, task_id, amend)
+        .await
+        .map_err(CommitTaskError::Write)?;
 
     Ok(tasks.read().await.get(&task_id).cloned())
 }
@@ -1011,6 +1053,48 @@ pub fn queue_move_refusal(task: &Task, target: &TaskStatus) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Why the review of a published Task may not be reopened, or `None`. The one
+/// check behind `reopen_task_review` and every manual move from PR Created to
+/// Human Review, made under the Task's lifecycle lease before anything is ended
+/// or written. A live coding run or AI review refuses; a pull request helper
+/// does not, because it is ended like for any other move.
+pub async fn reopen_review_refusal(
+    task: &Task,
+    running: Option<&dyn ExecutionOwnership>,
+    deliveries: Option<&crate::commands::human_review::DeliveriesInFlight>,
+) -> Option<String> {
+    if let Some(refusal) = task.reopen_review_record_refusal() {
+        return Some(refusal);
+    }
+    if deliveries.is_some_and(|d| d.contains(task.id)) {
+        return Some(
+            "A delivery of this task is still in progress, so the review was not reopened. \
+             Wait for it to finish."
+                .to_string(),
+        );
+    }
+    if let Some(owner) = running {
+        if owner.has_live_agent_run(task.id).await {
+            return Some("An agent is still running for this task. Stop the run first.".to_string());
+        }
+    }
+    None
+}
+
+/// [`reopen_review_refusal`] for a status move to `target`. A move that does
+/// not reopen a review is never refused here.
+pub async fn reopen_move_refusal(
+    task: &Task,
+    target: &TaskStatus,
+    running: Option<&dyn ExecutionOwnership>,
+    deliveries: Option<&crate::commands::human_review::DeliveriesInFlight>,
+) -> Option<String> {
+    if task.status != TaskStatus::PrCreated || *target != TaskStatus::HumanReview {
+        return None;
+    }
+    reopen_review_refusal(task, running, deliveries).await
 }
 
 /// Whether a status move asks for the column a Task already holds, and that

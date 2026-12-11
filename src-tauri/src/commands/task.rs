@@ -203,6 +203,22 @@ pub async fn update_task_status(
     set_task_status(&state, task_id, status, close_without_merge).await
 }
 
+/// Refuses a status move that would reopen the review of a published Task, for
+/// the reasons `reopen_task_review` refuses. The caller holds the Task's lease.
+async fn refuse_reopen_move(
+    state: &crate::AppState,
+    task_id: Uuid,
+    target: &TaskStatus,
+) -> Result<(), String> {
+    let Some(task) = state.task.tasks.read().await.get(&task_id).cloned() else {
+        return Ok(());
+    };
+    match crate::lifecycle::reopen_move_refusal(&task, target, executor_of(state), Some(&state.task.deliveries)).await {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// The executor's ownership handle, where one exists yet.
 pub(crate) fn executor_of(state: &crate::AppState) -> Option<&dyn crate::lifecycle::ExecutionOwnership> {
     state.executor.get().map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership)
@@ -267,6 +283,8 @@ pub(crate) async fn set_task_status(
         }
     };
 
+    refuse_reopen_move(state, task_id, &status).await?;
+
     // A request for the column a queued Task already holds is answered with the
     // Task as it is. Nothing is reset, withdrawn or recorded, and nothing is
     // written, so the error and recovery evidence it carries survives.
@@ -308,14 +326,18 @@ pub(crate) async fn set_task_status(
             .map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
         crate::lifecycle::end_active_ownership(running, task_id).await?;
         // Ending the owner can leave a Worker in recovery, so a move into
-        // Queue is checked again under the lease before the write.
+        // Queue or back into review is checked again under the lease before
+        // the write.
         let recorded = state
             .task
             .tasks
             .read()
             .await
             .get(&task_id)
-            .and_then(|t| crate::lifecycle::queue_move_refusal(t, &status));
+            .and_then(|t| {
+                crate::lifecycle::queue_move_refusal(t, &status)
+                    .or_else(|| t.reopen_move_record_refusal(&status))
+            });
         if let Some(refusal) = recorded {
             return Err(refusal);
         }
@@ -1109,6 +1131,8 @@ pub async fn reorder_task(
         }
     }
 
+    refuse_reopen_move(&state, task_id, &target_status).await?;
+
     // Same as `update_task_status`: refused before anything is ended or
     // written while new work is paused for disk space.
     state.start_guard.check_move(&old_status, &target_status).await?;
@@ -1174,7 +1198,10 @@ pub async fn reorder_task(
             .read()
             .await
             .get(&task_id)
-            .and_then(|t| crate::lifecycle::queue_move_refusal(t, &target_status));
+            .and_then(|t| {
+                crate::lifecycle::queue_move_refusal(t, &target_status)
+                    .or_else(|| t.reopen_move_record_refusal(&target_status))
+            });
         if let Some(refusal) = recorded {
             return Err(refusal);
         }
@@ -2727,6 +2754,27 @@ mod lifecycle_ownership {
             executor.is_task_running(task_id).await,
             "the running execution must still be tracked as owning the task"
         );
+    }
+
+    #[tokio::test]
+    async fn a_live_run_refuses_reopening_a_review_and_is_not_ended() {
+        let (_tmp, state) = test_state().await;
+        let executor = attach_test_executor(&state);
+        let task_id = seed(&state, TaskStatus::PrCreated).await;
+        let cleaned_up = executor.register_fake_running_execution_for_test(task_id).await;
+
+        let refused = set_task_status(&state, task_id, TaskStatus::HumanReview, None)
+            .await
+            .expect_err("a run is live");
+        assert!(refused.contains("still running"), "{refused}");
+        let refused = crate::commands::human_review::reopen_review(&state, task_id)
+            .await
+            .expect_err("a run is live");
+        assert!(refused.contains("still running"), "{refused}");
+
+        assert!(!cleaned_up.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(executor.is_task_running(task_id).await);
+        assert_eq!(state.task.tasks.read().await[&task_id].status, TaskStatus::PrCreated);
     }
 
     #[tokio::test]
