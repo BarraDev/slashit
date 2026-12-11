@@ -619,6 +619,39 @@ pub async fn commit_task(
     task_id: Uuid,
     amend: Amend<'_>,
 ) -> Result<Option<Task>, String> {
+    commit_task_typed(tasks, storage, task_id, amend)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Why [`commit_task_typed`] did not commit cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitTaskError {
+    /// Refused before the write; nothing was staged or written.
+    Refused(String),
+    /// The write ran: it did not publish, or it published (and memory adopted
+    /// it) without confirming durability.
+    Write(RecordWriteError),
+}
+
+impl std::fmt::Display for CommitTaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(message) => f.write_str(message),
+            Self::Write(error) => error.fmt(f),
+        }
+    }
+}
+
+/// [`commit_task`] with the board's publication state retained as typed data,
+/// for a caller whose answer must tell "nothing changed" apart from "changed
+/// but not confirmed durable".
+pub async fn commit_task_typed(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    amend: Amend<'_>,
+) -> Result<Option<Task>, CommitTaskError> {
     if !tasks.read().await.contains_key(&task_id) {
         return Ok(None);
     }
@@ -632,10 +665,12 @@ pub async fn commit_task(
         // The caller's intent is opaque, so fail closed for every command that
         // uses this lifecycle transition boundary. Same-status recovery writes
         // use `record_typed` directly.
-        return Err(refusal);
+        return Err(CommitTaskError::Refused(refusal));
     }
 
-    record(tasks, storage, task_id, amend).await?;
+    record_typed(tasks, storage, task_id, amend)
+        .await
+        .map_err(CommitTaskError::Write)?;
 
     Ok(tasks.read().await.get(&task_id).cloned())
 }

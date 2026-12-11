@@ -21,6 +21,7 @@ use crate::commands::pr::{
 use crate::commands::task::renumber_column;
 use crate::domain::task::HumanReviewDecision;
 use crate::domain::{Task, TaskStatus};
+use crate::lifecycle::{CommitTaskError, RecordWriteError};
 
 /// The longest feedback a change request may carry, in characters. It goes
 /// into the next run's prompt whole.
@@ -501,11 +502,37 @@ pub(crate) async fn reopen_review(state: &crate::AppState, task_id: Uuid) -> Res
             t.retire_delivered_review();
         }
     };
-    let task = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend)
-        .await
-        .map_err(|e| format!("The review was not reopened: {e}"))?
-        .ok_or("Task not found")?;
-    if task.status != TaskStatus::HumanReview || task.human_review.arrivals <= arrival_before {
+    let reopened =
+        |t: &Task| t.status == TaskStatus::HumanReview && t.human_review.arrivals > arrival_before;
+    let written =
+        crate::lifecycle::commit_task_typed(&state.task.tasks, &state.storage, task_id, &amend)
+            .await;
+    let task = match written {
+        Ok(task) => task.ok_or("Task not found")?,
+        Err(
+            CommitTaskError::Refused(e) | CommitTaskError::Write(RecordWriteError::NotPublished(e)),
+        ) => {
+            return Err(format!("The review was not reopened: {e}"));
+        }
+        // The board file already holds the write and memory adopted it, so the
+        // answer says what is now in place, not that nothing happened.
+        Err(CommitTaskError::Write(RecordWriteError::PublishedNotDurable(e))) => {
+            let now = current(state, task_id).await;
+            if !now.as_ref().is_some_and(reopened) {
+                return Err(format!(
+                    "The task changed while its review was being reopened, so the review was not \
+                     reopened. Saving the board could not be confirmed on disk: {e}"
+                ));
+            }
+            crate::lifecycle::supersede_pending_stop(running, task_id);
+            return Err(format!(
+                "The review was reopened and the task is in Human Review, but the change could not \
+                 be confirmed on disk: {e}. Do not reopen it again; if the task is back in its \
+                 earlier state after the next start, this change was lost."
+            ));
+        }
+    };
+    if !reopened(&task) {
         return Err("The task changed while its review was being reopened, so nothing was changed.".to_string());
     }
     crate::lifecycle::supersede_pending_stop(running, task_id);
@@ -1900,6 +1927,133 @@ mod tests {
         // What a restart reads back is the new, undecided arrival.
         assert_eq!(shape(&by_command.on_disk()), shape(&command));
         assert_eq!(shape(&on_disk(&by_drag.state, project_id, task_id)), shape(&drag));
+    }
+
+    /// A reopen whose board write did not publish says so and leaves the task as
+    /// it was, in memory and on disk.
+    #[tokio::test]
+    async fn a_reopen_that_is_not_written_says_so_and_changes_nothing() {
+        let local = published_project().await;
+        let before = as_value(&local.on_disk());
+        let in_memory = as_value(&current(&local.state, local.task_id).await.unwrap());
+
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::Replace,
+            std::io::ErrorKind::Other,
+        );
+        let refused = reopen_review(&local.state, local.task_id)
+            .await
+            .expect_err("not written");
+        drop(fault);
+
+        assert!(
+            refused.starts_with("The review was not reopened: "),
+            "{refused}"
+        );
+        assert_eq!(as_value(&local.on_disk()), before, "nothing was written");
+        assert_eq!(
+            as_value(&current(&local.state, local.task_id).await.unwrap()),
+            in_memory
+        );
+
+        // Nothing happened, so the same reopen still goes through.
+        let task = reopen_review(&local.state, local.task_id)
+            .await
+            .expect("reopened");
+        assert_eq!(task.status, TaskStatus::HumanReview);
+    }
+
+    /// A reopen that replaced the board file but could not confirm it durable is
+    /// in place: it is not reported as "not reopened", it adds exactly one
+    /// arrival, and asking again adds nothing.
+    #[tokio::test]
+    async fn a_reopen_written_but_not_confirmed_durable_reports_it_is_in_place() {
+        let local = published_project().await;
+        let before = current(&local.state, local.task_id).await.unwrap();
+
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+        );
+        let failed = reopen_review(&local.state, local.task_id)
+            .await
+            .expect_err("unconfirmed");
+        drop(fault);
+
+        assert!(!failed.contains("not reopened"), "{failed}");
+        assert!(
+            failed.starts_with("The review was reopened and the task is in Human Review"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("could not be confirmed on disk"),
+            "{failed}"
+        );
+        // The storage error is kept, not replaced.
+        assert!(
+            failed.contains("the new content is in place but not confirmed durable"),
+            "{failed}"
+        );
+
+        let adopted = current(&local.state, local.task_id).await.unwrap();
+        let disk = local.on_disk();
+        for task in [&adopted, &disk] {
+            assert_eq!(task.status, TaskStatus::HumanReview);
+            assert_eq!(task.human_review.arrivals, before.human_review.arrivals + 1);
+            assert!(task.human_review.current_decision().is_none());
+            assert_eq!(
+                task.human_review.entries.len(),
+                before.human_review.entries.len()
+            );
+            assert_eq!(task.pr_url, before.pr_url);
+            assert_eq!(task.branch_name, before.branch_name);
+            assert_eq!(task.worktree_path, before.worktree_path);
+        }
+
+        // Asking again is refused and adds no arrival and no approval entry.
+        let refused = reopen_review(&local.state, local.task_id)
+            .await
+            .expect_err("already reopened");
+        assert!(refused.contains("reviewed again"), "{refused}");
+        let after = current(&local.state, local.task_id).await.unwrap();
+        assert_eq!(as_value(&after), as_value(&adopted));
+        assert_eq!(as_value(&local.on_disk()), as_value(&disk));
+    }
+
+    /// The recovery refusal that guards every lifecycle transition still holds.
+    #[tokio::test]
+    async fn a_reopen_is_refused_while_worker_recovery_is_required() {
+        let local = published_project().await;
+        let task_id = local.task_id;
+        edit(&local, move |t| {
+            t.worker_handoff = Some(crate::domain::WorkerHandoff {
+                review_mode: Default::default(),
+                task_id,
+                project_id: t.project_id,
+                repository_id: None,
+                run: Some(1),
+                branch: None,
+                start_head: None,
+                stage: crate::domain::WorkerHandoffStage::RecoveryRequired {
+                    reason: "the run was stopped before its outcome was recorded".into(),
+                    observed_commit: None,
+                },
+                acceptance: None,
+                review_mode_unproven: false,
+                reviewer_model: None,
+            });
+        })
+        .await;
+        let before = as_value(&local.on_disk());
+        let refused = reopen_review(&local.state, task_id)
+            .await
+            .expect_err("recovery required");
+        assert!(!refused.contains("is in Human Review"), "{refused}");
+        assert_eq!(as_value(&local.on_disk()), before, "nothing was written");
+        assert_eq!(
+            current(&local.state, task_id).await.unwrap().status,
+            TaskStatus::PrCreated
+        );
     }
 
     /// The recovery after a branch moved outside a Run: review it again, and the
