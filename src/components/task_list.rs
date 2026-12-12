@@ -20,7 +20,10 @@ const CELL: &str = "px-3 py-2 align-middle border-b border-white/[0.06]";
 /// read live, so a switch changes the columns in place.
 #[component]
 pub fn TaskList(
-    tasks: ReadSignal<Vec<Task>>,
+    /// The Tasks to show: those the search matches.
+    tasks: Signal<Vec<Task>>,
+    /// How many Tasks the Project has, searched or not.
+    total: Signal<usize>,
     on_task_click: Callback<Task>,
     set_show_context_menu: WriteSignal<bool>,
     set_context_menu_pos: WriteSignal<(i32, i32)>,
@@ -81,7 +84,8 @@ pub fn TaskList(
                 </tbody>
             </table>
         </div>
-        {move || rows.with(Vec::is_empty).then(|| view! {
+        // A search that matches nothing is reported by the search itself.
+        {move || (total.get() == 0).then(|| view! {
             <p class="px-3 py-6 text-sm text-white/60">"No tasks yet."</p>
         })}
     }

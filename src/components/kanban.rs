@@ -13,6 +13,7 @@ use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, Pen
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
 use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
 use crate::components::task_list::TaskList;
+use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
 use crate::components::task_live::{activity_from_event, changes_task_record, ActivityUpdate, LiveRuns};
 use crate::models::AgentEvent;
@@ -350,6 +351,30 @@ pub fn Kanban(
     let board_prefs = BoardPrefs::load();
     provide_context(board_prefs);
 
+    // What is typed in the search box, shared by the Board and the List. It
+    // lasts as long as this board, which is remade for each Project.
+    let search = RwSignal::new(String::new());
+    // The search starts closed; closing it clears the query.
+    let search_open = RwSignal::new(false);
+    let shown_tasks = Memo::new(move |_| {
+        search.with(|query| tasks_signal.with(|all| task_search::filter(all, query)))
+    });
+    let search_status = Signal::derive(move || {
+        search.with(|query| {
+            shown_tasks.with(|shown| {
+                let hidden_selected = selected_tasks_signal.with(|selected| {
+                    tasks_signal.with(|all| {
+                        selected
+                            .iter()
+                            .filter(|id| all.iter().any(|t| t.id == **id) && !shown.iter().any(|t| t.id == **id))
+                            .count()
+                    })
+                });
+                task_search::status_text(query, shown.len(), tasks_signal.with(Vec::len), hidden_selected)
+            })
+        })
+    });
+
     // A Task the Issues page asked to open. Only the board of its Project takes it.
     if let Some(OpenTaskRequest(request)) = use_context::<OpenTaskRequest>() {
         let board_project = project_id.clone();
@@ -622,8 +647,16 @@ pub fn Kanban(
     // Each press of the header shows the next task that needs you.
     let last_shown = StoredValue::new(None::<Uuid>);
     let on_needs_you = move |_| {
-        let order: Vec<Uuid> = needs_you.with_untracked(|n| n.iter().map(|(id, _)| *id).collect());
+        // Only cards the search shows can be pointed at.
+        let order: Vec<Uuid> = shown_tasks.with_untracked(|shown| {
+            needs_you.with_untracked(|n| {
+                n.iter().map(|(id, _)| *id).filter(|id| shown.iter().any(|t| t.id == *id)).collect()
+            })
+        });
         let Some(next) = next_after(&order, last_shown.get_value()) else {
+            if needs_you.with_untracked(|n| !n.is_empty()) {
+                toast::info("The search hides the tasks that need you.".to_string());
+            }
             return;
         };
         last_shown.set_value(Some(next));
@@ -692,6 +725,7 @@ pub fn Kanban(
                     </div>
                 </div>
                 <div class="flex items-center gap-3">
+                <TaskSearchToggle open=search_open query=search />
                 <BoardPrefsToggle prefs=board_prefs />
                 <button
                     data-testid="new-task-button"
@@ -705,6 +739,8 @@ pub fn Kanban(
                 </button>
                 </div>
             </div>
+
+            <TaskSearch open=search_open query=search status=search_status shown=Signal::derive(move || shown_tasks.get()) on_open=on_task_click />
 
             // Kanban columns. On the board they fill the height left below the
             // header and each scrolls on its own; as a list they stack and the
@@ -720,7 +756,8 @@ pub fn Kanban(
             >
                 {move || (board_prefs.layout.get() == BoardLayout::List).then(|| view! {
                     <TaskList
-                        tasks=tasks_signal
+                        tasks=shown_tasks.into()
+                        total=Signal::derive(move || tasks_signal.with(Vec::len))
                         on_task_click=on_task_click
                         set_show_context_menu=set_show_context_menu
                         set_context_menu_pos=set_context_menu_pos
@@ -737,6 +774,7 @@ pub fn Kanban(
                             status=status
                             column=column.clone()
                             tasks=tasks.into()
+                            shown=shown_tasks.into()
                             dragged_task=dragged_task.into()
                             set_dragged_task=set_dragged_task
                             drag_over_column=drag_over.into()
@@ -2840,7 +2878,10 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
 fn KanbanColumn(
     status: TaskStatus,
     column: ColumnData,
+    /// Every Task of the Project: drop positions are counted over these.
     tasks: Signal<Vec<Task>>,
+    /// The Tasks the search shows: the cards, count and select-all use these.
+    shown: Signal<Vec<Task>>,
     dragged_task: Signal<Option<(String, TaskStatus)>>,
     set_dragged_task: WriteSignal<Option<(String, TaskStatus)>>,
     drag_over_column: Signal<Option<TaskStatus>>,
@@ -2871,7 +2912,6 @@ fn KanbanColumn(
 ) -> impl IntoView {
     let status_drop = status.clone();
     let status_tasks = status.clone();
-    let status_count = status.clone();
     let column_clone = column.clone();
     let tasks_signal = tasks;
 
@@ -2992,7 +3032,7 @@ fn KanbanColumn(
     let get_column_tasks = {
         let status_tasks = status_tasks.clone();
         move || {
-            let mut tasks_list: Vec<Task> = tasks.get();
+            let mut tasks_list: Vec<Task> = shown.get();
             tasks_list = tasks_list.iter()
                 .filter(|t| t.status == status_tasks.clone())
                 .cloned()
@@ -3060,10 +3100,12 @@ fn KanbanColumn(
         selected_count > 0 && selected_count < column_task_ids.len()
     });
 
-    let task_count = move || {
-        let tasks = tasks.get();
-        tasks.iter().filter(|t| t.status == status_count.clone()).count()
-    };
+    let task_count = move || column_tasks.with(Vec::len);
+    // Empty because of the search, not because the column has no Tasks.
+    let all_hidden_status = status.clone();
+    let all_hidden = Memo::new(move |_| {
+        column_is_empty.get() && tasks.with(|all| all.iter().any(|t| t.status == all_hidden_status))
+    });
 
     let status_for_drag = status.clone();
     let status_for_class = status.clone();
@@ -3161,7 +3203,9 @@ fn KanbanColumn(
                                     <svg class="w-6 h-6 text-white/15 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
                                     </svg>
-                                    <p class="text-xs text-white/25 text-center px-4">{empty_msg}</p>
+                                    <p class="text-xs text-white/25 text-center px-4">
+                                        {move || if all_hidden.get() { "No matching tasks" } else { empty_msg }}
+                                    </p>
                                 </div>
                             }.into_any()
                         } else {
@@ -3194,8 +3238,12 @@ fn KanbanColumn(
                                                     .or_else(|| previous.cloned())
                                                     .unwrap_or_else(|| task.clone())
                                             });
+                                            // The next card of the whole column, so a drop
+                                            // below a card lands right after it even when
+                                            // the search hides what follows.
+                                            let status = column_status.clone();
                                             let next_task_id = Signal::derive(move || {
-                                                column_tasks.with(|tasks| next_card_id(tasks, task_id))
+                                                tasks.with(|all| next_in_column(all, &status, task_id))
                                             });
                                             // Drag state belongs to the row, not to the card built
                                             // from the current record.
@@ -3265,8 +3313,10 @@ fn KanbanColumn(
     }
 }
 
-/// The task shown after `id` in a column, if there is one.
-fn next_card_id(column: &[Task], id: Uuid) -> Option<String> {
+/// The task after `id` among all the tasks of a status, in position order.
+fn next_in_column(all: &[Task], status: &TaskStatus, id: Uuid) -> Option<String> {
+    let mut column: Vec<&Task> = all.iter().filter(|t| t.status == *status).collect();
+    column.sort_by_key(|t| t.position);
     let at = column.iter().position(|task| task.id == id)?;
     column.get(at + 1).map(|task| task.id.to_string())
 }
@@ -3963,7 +4013,7 @@ mod tests {
     use crate::models::task::{PrCommentKind, PrReviewComment};
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
     use super::{is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
-    use super::next_card_id;
+    use super::next_in_column;
     use crate::models::task::{
         FixEffect, FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
     };
@@ -4670,9 +4720,12 @@ mod tests {
     #[test]
     fn the_next_card_is_the_task_after_it_in_the_column() {
         let column = [column_task(1, "a"), column_task(2, "b"), column_task(3, "c")];
-        assert_eq!(next_card_id(&column, Uuid::from_u128(1)), Some(Uuid::from_u128(2).to_string()));
-        assert_eq!(next_card_id(&column, Uuid::from_u128(3)), None);
-        assert_eq!(next_card_id(&column, Uuid::from_u128(9)), None);
+        let status = column[0].status.clone();
+        let next = |id| next_in_column(&column, &status, Uuid::from_u128(id));
+        assert_eq!(next(1), Some(Uuid::from_u128(2).to_string()));
+        assert_eq!(next(3), None);
+        assert_eq!(next(9), None);
+        assert_eq!(next_in_column(&column, &TaskStatus::Done, Uuid::from_u128(1)), None);
     }
 
     #[test]
