@@ -95,7 +95,7 @@ fn no_workspace_refusal(branch: Option<&str>) -> String {
 /// the operations a finished task -- which by construction no longer has a
 /// worktree -- still needs. The directory here identifies a repository; it is
 /// never a place work happens.
-async fn resolve_repository_dir(state: &crate::AppState, task_id: Uuid) -> Result<String, String> {
+pub(crate) async fn resolve_repository_dir(state: &crate::AppState, task_id: Uuid) -> Result<String, String> {
     let project_id = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_id).ok_or("Task not found")?.project_id
@@ -7872,6 +7872,11 @@ async fn create_pr_reserved(
     // restack below replays it and publishes a rewritten tip, but the approval
     // keeps naming this one, and it is what the later re-check compares.
     let admitted_tip = publish_tip.clone();
+    // A recovered candidate is published only with the ancestry its recovery
+    // verified: the integrated target plus the Task's own delta.
+    if let Some(tip) = publish_tip.as_deref() {
+        crate::commands::candidate_recovery::verify_outgoing_ancestry(state, task_uuid, &working_dir, tip).await?;
+    }
     if exact.is_some_and(|a| publish_tip.as_deref() != Some(a.commit.as_str())) {
         return Err(NOT_THE_AUTHORIZED_COMMIT.to_string());
     }

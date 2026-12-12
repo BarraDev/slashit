@@ -852,6 +852,9 @@ async fn record_approval(
 
     let task = current(state, task_id).await.ok_or("Task not found")?;
     check_reviewable(&task, "approved")?;
+    if let Some(refusal) = task.candidate_recovery_refusal() {
+        return Err(refusal);
+    }
     match task.human_review.current_decision().map(|e| e.decision) {
         // Asked twice, recorded once.
         Some(HumanReviewDecision::Approved) => return Ok(task),

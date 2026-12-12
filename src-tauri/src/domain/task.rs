@@ -276,6 +276,17 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_republish: Option<PendingRepublish>,
 
+    /// The latest recovery of this Task's unapproved, unpublished candidate
+    /// onto a verified base, finished or still under way (see
+    /// `commands::candidate_recovery`). `None` for a Task never recovered,
+    /// which is what every earlier record loads as.
+    ///
+    /// While the recovery is unfinished this record is the only durable
+    /// statement that the branch, the preserved original-candidate reference
+    /// and the Task's metadata may disagree on purpose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_recovery: Option<CandidateRecovery>,
+
     /// A pull request SlashIt asked GitHub to open for this task and has not
     /// confirmed either way (see [`UnconfirmedPrCreate`]). `None` when no such
     /// request is outstanding, which is what every earlier record loads as.
@@ -972,12 +983,36 @@ impl Task {
     /// resuming or discarding it ambiguous. An agent run, an AI review or
     /// fix, a pull request helper, and pull request creation all ask this
     /// first. Reading the task, and Resume and Discard themselves, do not.
+    ///
+    /// An unfinished candidate recovery (see [`CandidateRecovery`]) holds the
+    /// Task the same way: it also rewrites the branch, and it is finished or
+    /// rolled back only by its own Apply and Rollback.
     pub fn republish_pending_refusal(&self) -> Option<String> {
-        self.pending_republish.as_ref().map(|_| {
-            "A restack of this task's published branch is unfinished, so nothing else may change \
-             its branch or checkout until it is resumed or discarded. Resume or discard it in the \
-             task's pull request section."
-                .to_string()
+        self.pending_republish
+            .as_ref()
+            .map(|_| {
+                "A restack of this task's published branch is unfinished, so nothing else may change \
+                 its branch or checkout until it is resumed or discarded. Resume or discard it in the \
+                 task's pull request section."
+                    .to_string()
+            })
+            .or_else(|| self.candidate_recovery_refusal())
+    }
+
+    /// Why nothing else may change this Task while its candidate recovery is
+    /// unfinished, or `None` when there is none or it is settled.
+    pub fn candidate_recovery_refusal(&self) -> Option<String> {
+        let recovery = self.candidate_recovery.as_ref().filter(|r| r.is_unfinished())?;
+        Some(match &recovery.hold {
+            Some(hold) => format!(
+                "A recovery of this Task's candidate is on hold ({hold}). The original candidate {} \
+                 is kept in {}; nothing else may change the branch or the Task until the recovery is \
+                 applied again or rolled back.",
+                recovery.original_tip, recovery.original_ref
+            ),
+            None => "A recovery of this Task's candidate is unfinished, so nothing else may change \
+                     its branch or checkout until it is applied again or rolled back."
+                .to_string(),
         })
     }
 
@@ -1161,6 +1196,7 @@ impl Task {
             base_commit: None,
             branch_origin: None,
             pending_republish: None,
+            candidate_recovery: None,
             pr_create_unconfirmed: None,
             pr_publication: None,
             merged_delivery_hold: None,
@@ -1552,6 +1588,90 @@ pub struct UnconfirmedPrCreate {
     pub commit: String,
     /// When the request was about to be sent.
     pub started_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// How far a candidate recovery got. Each phase is written durably before the
+/// step after it begins, so what the branch and the references hold can be
+/// compared with it after a restart.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateRecoveryPhase {
+    /// The intent is on disk. The original-candidate reference, the replay and
+    /// the branch may or may not have happened; the references say which.
+    Intent,
+    /// The branch holds the verified recovered commit (`recovered_tip`); the
+    /// Task's base, origin and Human Review arrival are not yet updated.
+    Replayed,
+    /// Finished: base, origin and a new Human Review arrival are recorded.
+    Recovered,
+    /// A rollback was started and has not finished.
+    RollingBack,
+    /// The original candidate and metadata were restored.
+    RolledBack,
+}
+
+/// One recovery of an unapproved, unpublished Task candidate onto a verified
+/// base, as recorded on [`Task::candidate_recovery`].
+///
+/// It keeps the original candidate, base and origin so the recovery can be
+/// rolled back before approval, and names the two references that keep the
+/// original and the recovered commit reachable. The Task, its Run, Checkout
+/// owner, dependencies, checkout admission and review entries are never
+/// changed by it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateRecovery {
+    pub id: Uuid,
+    pub phase: CandidateRecoveryPhase,
+    /// Why the recovery cannot continue by itself, when it cannot. Both
+    /// candidates are kept while it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
+    pub branch: String,
+    /// The candidate before the recovery.
+    pub original_tip: String,
+    pub original_base_commit: Option<String>,
+    pub original_branch_origin: Option<BranchOrigin>,
+    /// The Task's structured dependency, whose squash integration was verified.
+    pub dependency: Uuid,
+    pub target_branch: String,
+    /// The commit of the integrated default branch the candidate is replayed onto.
+    pub target_oid: String,
+    /// The tree the replay must produce, computed by the preview's merge.
+    pub expected_tree: String,
+    /// How many commits the Task's own delta has.
+    pub commits: u32,
+    /// The paths the Task's own delta changes, sorted.
+    pub paths: Vec<String>,
+    /// Keeps `original_tip` reachable. Never deleted by SlashIt.
+    pub original_ref: String,
+    /// Keeps `recovered_tip` reachable once there is one.
+    pub recovered_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_tip: Option<String>,
+    /// [`HumanReviewRecord::arrivals`] when the recovery began.
+    pub arrival_before: u32,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl CandidateRecovery {
+    /// Whether the recovery began and has neither finished nor been rolled back.
+    pub fn is_unfinished(&self) -> bool {
+        matches!(
+            self.phase,
+            CandidateRecoveryPhase::Intent
+                | CandidateRecoveryPhase::Replayed
+                | CandidateRecoveryPhase::RollingBack
+        )
+    }
+
+    /// Whether the Task's branch is the recovered commit, as far as the
+    /// record says: the recovery finished.
+    pub fn is_recovered(&self) -> bool {
+        self.phase == CandidateRecoveryPhase::Recovered
+    }
 }
 
 /// What a task's branch currently starts from, as recorded on
