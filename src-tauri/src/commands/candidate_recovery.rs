@@ -764,9 +764,8 @@ async fn hold(state: &crate::AppState, task_id: Uuid, rec: &CandidateRecovery, w
     })
     .await;
     format!(
-        "The recovery is on hold and nothing was guessed: {why}. The original candidate {} is kept in {}; \
-         the recovered candidate, if there is one, is the branch's tip or {}. Apply again after fixing it, \
-         or roll the recovery back.",
+        "The recovery is on hold and nothing was guessed: {why}. The Task records original candidate {} and expected reference {}; \
+         verify the refs and registered Checkout before retrying Apply or Rollback. The recovered candidate, if there is one, is the branch's tip or {}.",
         rec.original_tip, rec.original_ref, rec.recovered_ref
     )
 }
@@ -1022,19 +1021,125 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
     #[cfg(test)]
     crash_after(Stage::AfterRollbackIntent)?;
 
-    // The original candidate must still be where it was kept.
+    // Normally Apply kept the candidate before moving the branch. If Rollback
+    // was the first operation after the durable Intent write, the reference
+    // may not exist yet. Reconstruct it only when the Task metadata, exact
+    // branch tip, and clean registered Checkout prove Apply never moved it.
     match restack::exact_ref(&ctx.repo, &rec.original_ref).await {
         Ok(Some(held)) if held == rec.original_tip => {}
-        Ok(held) => {
+        Ok(Some(held)) => {
             return Err(hold(
                 state,
                 task_id,
                 &rec,
-                format!("{} holds {}, not the original candidate", rec.original_ref, held.as_deref().unwrap_or("nothing")),
+                format!(
+                    "{} holds {held}, not the recorded original candidate",
+                    rec.original_ref
+                ),
             )
             .await)
         }
         Err(e) => return Err(hold(state, task_id, &rec, e).await),
+        Ok(None) => {
+            let pre_replay = matches!(
+                rec.phase,
+                CandidateRecoveryPhase::Intent | CandidateRecoveryPhase::RollingBack
+            ) && rec.recovered_tip.is_none()
+                && task.branch_name.as_deref() == Some(rec.branch.as_str())
+                && task.base_commit == rec.original_base_commit
+                && task.branch_origin == rec.original_branch_origin
+                && task.dependencies.contains(&rec.dependency)
+                && task.human_review.arrivals == rec.arrival_before
+                && task.human_review.current_decision().is_none()
+                && !task.human_review.is_approved();
+            if !pre_replay {
+                return Err(hold(
+                    state,
+                    task_id,
+                    &rec,
+                    format!(
+                        "{} is missing and the persisted Task state no longer proves an untouched pre-replay candidate; verify the branch, Checkout, base, origin, dependency and review history before recovery",
+                        rec.original_ref
+                    ),
+                )
+                .await);
+            }
+            match restack::has_commit(&ctx.repo, &rec.original_tip).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(hold(
+                        state,
+                        task_id,
+                        &rec,
+                        format!("the recorded original candidate {} is absent; no reference was reconstructed", rec.original_tip),
+                    )
+                    .await)
+                }
+                Err(e) => {
+                    return Err(hold(state, task_id, &rec, format!("the recorded original candidate cannot be verified: {e}")).await)
+                }
+            }
+            let branch_ref = format!("refs/heads/{}", rec.branch);
+            match restack::exact_ref(&ctx.repo, &branch_ref).await {
+                Ok(Some(tip)) if tip == rec.original_tip => {}
+                Ok(tip) => {
+                    return Err(hold(
+                        state,
+                        task_id,
+                        &rec,
+                        format!(
+                            "{} is at {}, not the recorded original candidate {}; restore a verified Checkout before retrying rollback",
+                            branch_ref,
+                            tip.as_deref().unwrap_or("nothing"),
+                            rec.original_tip
+                        ),
+                    )
+                    .await)
+                }
+                Err(e) => return Err(hold(state, task_id, &rec, e).await),
+            }
+            if let Err(e) = require_idle_checkout(&ctx, &rec, &rec.original_tip).await {
+                return Err(hold(
+                    state,
+                    task_id,
+                    &rec,
+                    format!(
+                        "the missing original reference cannot be reconstructed until the registered Checkout is verified clean at {}: {e}",
+                        rec.original_tip
+                    ),
+                )
+                .await);
+            }
+            match restack::exact_ref(&ctx.repo, &rec.recovered_ref).await {
+                Ok(None) => {}
+                Ok(Some(recovered)) => {
+                    return Err(hold(
+                        state,
+                        task_id,
+                        &rec,
+                        format!(
+                            "{} already exists at {recovered} while the original reference is missing; inspect both candidates before retrying",
+                            rec.recovered_ref
+                        ),
+                    )
+                    .await)
+                }
+                Err(e) => return Err(hold(state, task_id, &rec, e).await),
+            }
+            if let Err(e) =
+                restack::ensure_ref_at(&ctx.repo, &rec.original_ref, &rec.original_tip).await
+            {
+                return Err(hold(
+                    state,
+                    task_id,
+                    &rec,
+                    format!(
+                        "the verified original-candidate reference could not be reconstructed: {e}"
+                    ),
+                )
+                .await);
+            }
+        }
     }
     let branch_ref = format!("refs/heads/{}", rec.branch);
     let tip = match restack::exact_ref(&ctx.repo, &branch_ref).await {

@@ -424,3 +424,154 @@ async fn approval_of_a_task_with_an_unfinished_recovery_is_refused() {
     assert!(t.candidate_recovery_refusal().is_some());
     assert!(t.human_review.entries.iter().all(|e| e.decision != HumanReviewDecision::Approved));
 }
+
+#[tokio::test]
+async fn rollback_recovers_after_intent_before_original_ref_creation() {
+    let f = fixture().await;
+    let before = f.task().await;
+
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterIntent)));
+    let err = apply(&f.state, f.task_id, &f.expected())
+        .await
+        .expect_err("injected crash after durable intent");
+    CRASH_AFTER.with(|c| c.set(None));
+    assert!(err.contains("injected crash"), "{err}");
+
+    let intent = f.task().await.candidate_recovery.expect("durable intent");
+    assert_eq!(intent.phase, CandidateRecoveryPhase::Intent);
+    assert_eq!(intent.original_tip, f.candidate);
+    assert_eq!(
+        restack::exact_ref(&f.repo, &intent.original_ref)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.tip(), f.candidate);
+    assert_eq!(f.task().await.base_commit, before.base_commit);
+    assert_eq!(f.task().await.branch_origin, before.branch_origin);
+
+    // Interrupt Rollback after it records its own intent but before it can
+    // reconstruct the original-candidate ref.
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterRollbackIntent)));
+    let err = rollback(&f.state, f.task_id)
+        .await
+        .expect_err("injected rollback crash");
+    CRASH_AFTER.with(|c| c.set(None));
+    assert!(err.contains("injected crash"), "{err}");
+    let rolling_back = f
+        .task()
+        .await
+        .candidate_recovery
+        .expect("durable rollback intent");
+    assert_eq!(rolling_back.phase, CandidateRecoveryPhase::RollingBack);
+    assert_eq!(
+        restack::exact_ref(&f.repo, &rolling_back.original_ref)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let outcome = rollback(&f.state, f.task_id)
+        .await
+        .unwrap_or_else(|e| panic!("safe recovery should resume: {e}"));
+    assert!(outcome.resumed);
+    assert_eq!(outcome.recovery.phase, CandidateRecoveryPhase::RolledBack);
+    let restored = f.task().await;
+    assert_eq!(f.tip(), f.candidate);
+    assert_eq!(
+        restack::exact_ref(&f.repo, &rolling_back.original_ref)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(f.candidate.as_str())
+    );
+    assert_eq!(restored.base_commit, before.base_commit);
+    assert_eq!(restored.branch_origin, before.branch_origin);
+    assert_eq!(restored.dependencies, before.dependencies);
+    assert_eq!(restored.human_review, before.human_review);
+    assert_eq!(restored.worktree_path, before.worktree_path);
+
+    let repeated = rollback(&f.state, f.task_id).await.unwrap();
+    assert!(repeated.already_done, "repeated rollback is idempotent");
+}
+
+#[tokio::test]
+async fn rollback_refuses_to_recreate_missing_original_ref_when_checkout_is_ambiguous() {
+    let f = fixture().await;
+    let before = f.task().await;
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterIntent)));
+    apply(&f.state, f.task_id, &f.expected())
+        .await
+        .expect_err("injected crash after intent");
+    CRASH_AFTER.with(|c| c.set(None));
+
+    let intent = f.task().await.candidate_recovery.expect("durable intent");
+    assert_eq!(
+        restack::exact_ref(&f.repo, &intent.original_ref)
+            .await
+            .unwrap(),
+        None
+    );
+    let branch_ref = format!("refs/heads/{}", f.branch);
+    git(&f.repo, &["update-ref", &branch_ref, &f.base, &f.candidate]);
+    let checkout_head = git(&f.worktree, &["rev-parse", "HEAD"]);
+    let checkout_status = git(
+        &f.worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    );
+
+    let err = rollback(&f.state, f.task_id)
+        .await
+        .expect_err("ambiguous Checkout must be held");
+    assert!(
+        err.contains("on hold") && err.contains("verify the refs and registered Checkout"),
+        "{err}"
+    );
+    let held = f.task().await;
+    let recovery = held.candidate_recovery.expect("explicit recovery hold");
+    assert_eq!(recovery.phase, CandidateRecoveryPhase::RollingBack);
+    assert!(recovery.hold.is_some());
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery.original_ref)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        f.tip(),
+        f.base,
+        "rollback must not move an unexpected branch tip"
+    );
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), checkout_head);
+    assert_eq!(
+        git(
+            &f.worktree,
+            &["status", "--porcelain", "--untracked-files=all"]
+        ),
+        checkout_status
+    );
+    assert_eq!(held.base_commit, before.base_commit);
+    assert_eq!(held.branch_origin, before.branch_origin);
+    assert_eq!(held.dependencies, before.dependencies);
+    assert_eq!(held.human_review, before.human_review);
+
+    let repeated = rollback(&f.state, f.task_id)
+        .await
+        .expect_err("repeated ambiguous rollback remains refused");
+    assert!(repeated.contains("on hold"), "{repeated}");
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery.original_ref)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.tip(), f.base);
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), checkout_head);
+    assert_eq!(
+        git(
+            &f.worktree,
+            &["status", "--porcelain", "--untracked-files=all"]
+        ),
+        checkout_status
+    );
+}
