@@ -973,6 +973,28 @@ impl Task {
             .then(|| HUMAN_REVIEW_DELIVERY_REFUSAL.to_string())
     }
 
+    /// Why a Task whose candidate was recovered may not be delivered right
+    /// now, or `None`.
+    ///
+    /// A recovered candidate is published only as the exact commit a current
+    /// approval names, because only that commit is checked against the
+    /// ancestry the recovery verified. Unlike
+    /// [`Self::unapproved_human_review_delivery_refusal`] this holds in every
+    /// column: moving the Task out of Human Review does not let its branch be
+    /// pushed by name.
+    pub fn unapproved_recovered_delivery_refusal(&self) -> Option<String> {
+        let recovered = self
+            .candidate_recovery
+            .as_ref()
+            .is_some_and(CandidateRecovery::is_recovered);
+        (recovered && self.human_review.approved_tip().is_none()).then(|| {
+            "This task's candidate was recovered onto a new base, so it is published only as a \
+             commit a person approved after the recovery. Review it in Human Review and approve \
+             it, then try again."
+                .to_string()
+        })
+    }
+
     /// Why nothing but the restack's own recovery may change this task's
     /// branch or checkout right now, or `None`.
     ///
@@ -1006,8 +1028,8 @@ impl Task {
         Some(match &recovery.hold {
             Some(hold) => format!(
                 "A recovery of this Task's candidate is on hold ({hold}). The original candidate {} \
-                 is kept in {}; nothing else may change the branch or the Task until the recovery is \
-                 applied again or rolled back.",
+                 is expected to be kept in {}, which this hold has not verified; nothing else may \
+                 change the branch or the Task until the recovery is applied again or rolled back.",
                 recovery.original_tip, recovery.original_ref
             ),
             None => "A recovery of this Task's candidate is unfinished, so nothing else may change \
@@ -1649,6 +1671,14 @@ pub struct CandidateRecovery {
     pub recovered_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered_tip: Option<String>,
+    /// The reflog action (`slashit-restack/<uuid>`) the replay's rebase runs
+    /// under, recorded durably before the rebase starts. With `branch`,
+    /// `original_base_commit` (the fork point), `original_tip` and
+    /// `target_oid` (onto), it identifies that rebase, so a retry after an
+    /// interruption inside it can prove a rebase left in progress is this
+    /// recovery's own and undo it through the guarded path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_marker: Option<String>,
     /// [`HumanReviewRecord::arrivals`] when the recovery began.
     pub arrival_before: u32,
     pub started_at: chrono::DateTime<chrono::Utc>,

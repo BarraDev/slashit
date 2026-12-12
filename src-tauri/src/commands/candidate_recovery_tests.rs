@@ -50,6 +50,13 @@ struct Fixture {
 /// then `main` takes the dependency as a squash (`M1`, same `dep.txt`) and
 /// `origin/main` is `M1`.
 async fn fixture() -> Fixture {
+    fixture_with(false).await
+}
+
+/// [`fixture`], with `main_moved`: `main` also changes `README.md` and adds
+/// `main.txt` after the squash, so the recovered candidate's tree differs
+/// from the original's outside the Task's own paths.
+async fn fixture_with(main_moved: bool) -> Fixture {
     let tmp = tempfile::TempDir::new().unwrap();
     let paths = std::sync::Arc::new(crate::config::paths::AppPaths::with_roots(
         tmp.path().join("config"),
@@ -62,6 +69,11 @@ async fn fixture() -> Fixture {
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // A real, empty push remote: recovery asks it whether the Task branch
+    // was published.
+    let origin = tmp.path().join("origin.git");
+    git(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
     let m0 = commit(&repo, "README.md", "base\n", "init");
     git(&repo, &["checkout", "-q", "-b", "dependency-work"]);
     let d1 = commit(&repo, "dep.txt", "dependency\n", "dependency work");
@@ -76,7 +88,11 @@ async fn fixture() -> Fixture {
     let candidate = git(&worktree, &["rev-parse", "HEAD"]);
 
     // The squash: the same dependency content under a new commit.
-    let m1 = commit(&repo, "dep.txt", "dependency\n", "Dependency (squash)");
+    let mut m1 = commit(&repo, "dep.txt", "dependency\n", "Dependency (squash)");
+    if main_moved {
+        std::fs::write(repo.join("README.md"), "base\nmain\n").unwrap();
+        m1 = commit(&repo, "main.txt", "main\n", "main moves on");
+    }
     git(&repo, &["update-ref", "refs/remotes/origin/main", &m1]);
     git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
 
@@ -140,6 +156,15 @@ async fn fixture() -> Fixture {
     state.storage.save_project_tasks(project_id, &[task, dependency]).expect("seed board");
 
     Fixture { _tmp: tmp, state, repo, worktree, task_id, dependency_id, branch, candidate, base: d1, target: m1 }
+}
+
+/// The Task's "ready for review" milestones for `arrival`, with their times.
+fn arrival_milestones(t: &Task, arrival: u32) -> Vec<chrono::DateTime<chrono::Utc>> {
+    t.activity
+        .iter()
+        .filter(|e| matches!(e.kind, ActivityKind::ReadyForReview { arrival: a } if a == arrival))
+        .map(|e| e.at)
+        .collect()
 }
 
 impl Fixture {
@@ -216,6 +241,8 @@ async fn apply_recovers_exactly_the_task_delta_into_a_new_unapproved_arrival() {
     assert_eq!(t.human_review.arrivals, before.human_review.arrivals + 1);
     assert!(t.human_review.current_decision().is_none());
     assert!(t.human_review.latest_approved_tip().is_none());
+    // The new arrival is on the timeline, stamped with the recovery's finish.
+    assert_eq!(arrival_milestones(&t, t.human_review.arrivals), vec![rec.finished_at.unwrap()]);
 
     // The original is preserved; the branch and Checkout hold the replay.
     let recovered = f.tip();
@@ -225,6 +252,8 @@ async fn apply_recovers_exactly_the_task_delta_into_a_new_unapproved_arrival() {
     assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), recovered);
     assert_eq!(rec.recovered_tip.as_deref(), Some(recovered.as_str()));
     assert_eq!(git(&f.repo, &["rev-parse", &format!("{recovered}^{{tree}}")]), rec.expected_tree);
+    // The transient replay backup is retired, so it cannot block a later recovery.
+    assert_eq!(git(&f.repo, &["for-each-ref", &restack::backup_ref(f.task_id)]), "");
     // Outgoing comparison: target is an ancestor and only the Task delta is above it.
     assert_eq!(git(&f.repo, &["rev-list", "--count", &format!("{}..{recovered}", f.target)]), "2");
     assert_eq!(git(&f.repo, &["diff", "--name-only", &f.target, &recovered]), "a.txt\nb.txt");
@@ -241,6 +270,7 @@ async fn apply_recovers_exactly_the_task_delta_into_a_new_unapproved_arrival() {
     let again = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
     assert!(again.already_done);
     assert_eq!(f.task().await.human_review.arrivals, before.human_review.arrivals + 1);
+    assert_eq!(f.task().await.activity, t.activity, "a retry records no second milestone");
     assert_eq!(f.tip(), recovered);
 }
 
@@ -312,6 +342,24 @@ async fn apply_refuses_a_conflicting_replay() {
     f.assert_refused_without_change(&e, "conflicts").await;
 }
 
+/// A Task commit that conflicts with the target and a later one that undoes
+/// it merge cleanly as a whole, but the rebase stops at the first: preview
+/// replays commit by commit and refuses.
+#[tokio::test]
+async fn preview_refuses_a_conflict_hidden_in_an_intermediate_commit() {
+    let f = fixture().await;
+    commit(&f.worktree, "README.md", "task\n", "task edits README");
+    commit(&f.worktree, "README.md", "base\n", "task reverts README");
+    let m2 = commit(&f.repo, "README.md", "main\n", "main edits README");
+    git(&f.repo, &["update-ref", "refs/remotes/origin/main", &m2]);
+    let (task, refs) = (f.task().await, f.refs());
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+    assert_eq!(p.conflicts, vec!["README.md"]);
+    assert!(!p.can_apply && p.state != PreviewState::Ready);
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), serde_json::to_value(task).unwrap());
+    assert_eq!(f.refs(), refs);
+}
+
 #[tokio::test]
 async fn an_interruption_at_any_step_resumes_or_holds_and_never_repeats_the_replay() {
     for stage in [Stage::AfterIntent, Stage::AfterPreserved, Stage::AfterReplay, Stage::AfterReplayRecorded, Stage::AfterRecovered] {
@@ -333,6 +381,7 @@ async fn an_interruption_at_any_step_resumes_or_holds_and_never_repeats_the_repl
         let t = f.task().await;
         assert_eq!(t.candidate_recovery.as_ref().unwrap().phase, CandidateRecoveryPhase::Recovered, "{stage:?}");
         assert_eq!(t.human_review.arrivals, arrivals + 1, "{stage:?}: exactly one arrival");
+        assert_eq!(arrival_milestones(&t, arrivals + 1).len(), 1, "{stage:?}: exactly one milestone");
         assert_eq!(git(&f.repo, &["rev-list", "--count", &format!("{}..{}", f.target, f.tip())]), "2");
         assert_eq!(git(&f.repo, &["rev-parse", &t.candidate_recovery.unwrap().original_ref]), f.candidate);
     }
@@ -355,15 +404,72 @@ async fn an_unknown_branch_state_after_an_interruption_holds_and_keeps_both_refs
     assert_eq!(t.human_review.arrivals, 1, "no arrival while held");
 }
 
+/// Hold a recovery: interrupted after its intent, then the branch was moved
+/// to something that is neither the candidate nor its replay.
+async fn held_fixture() -> Fixture {
+    let f = fixture().await;
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterIntent)));
+    apply(&f.state, f.task_id, &f.expected()).await.expect_err("crash");
+    CRASH_AFTER.with(|c| c.set(None));
+    git(&f.worktree, &["reset", "-q", "--hard", &f.base]);
+    let err = apply(&f.state, f.task_id, &f.expected()).await.unwrap_err();
+    assert!(err.contains("on hold"), "{err}");
+    f
+}
+
+#[tokio::test]
+async fn preview_of_a_persistent_hold_reports_it_and_does_not_offer_apply() {
+    let f = held_fixture().await;
+    let (task, refs) = (f.task().await, f.refs());
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+    assert_eq!(p.state, PreviewState::Held);
+    assert!(!p.can_apply);
+    let reason = task.candidate_recovery.as_ref().unwrap().hold.clone().unwrap();
+    assert!(p.refusals[0].contains("on hold") && p.refusals[0].contains(&reason), "{:?}", p.refusals);
+    assert!(p.refusals.iter().any(|r| r.contains("neither the original candidate")), "{:?}", p.refusals);
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), serde_json::to_value(task).unwrap());
+    assert_eq!(f.refs(), refs);
+    // Apply agrees with the preview: it still holds.
+    assert!(apply(&f.state, f.task_id, &f.expected()).await.unwrap_err().contains("on hold"));
+}
+
+#[tokio::test]
+async fn a_resolved_hold_is_offered_for_retry_and_apply_then_recovers() {
+    let f = held_fixture().await;
+    // The cause is resolved: the branch is back at the original candidate.
+    git(&f.worktree, &["reset", "-q", "--hard", &f.candidate]);
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+    assert_eq!(p.state, PreviewState::Held, "the earlier hold is still reported");
+    assert!(p.recovery.as_ref().unwrap().hold.is_some());
+    assert!(p.can_apply && p.refusals.is_empty(), "{:?}", p.refusals);
+
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(out.resumed);
+    let rec = f.task().await.candidate_recovery.unwrap();
+    assert_eq!(rec.phase, CandidateRecoveryPhase::Recovered);
+    assert!(rec.hold.is_none());
+    assert_eq!(preview(&f.state, f.task_id, None).await.unwrap().state, PreviewState::Recovered);
+}
+
 #[tokio::test]
 async fn rollback_restores_the_original_and_keeps_the_recovered_candidate_auditable() {
     let f = fixture().await;
+    // Unrelated history: the current arrival's own milestone.
+    let current = f.task().await.human_review.arrivals;
+    f.mutate(move |t| {
+        t.record_activity(ActivityKind::ReadyForReview { arrival: current });
+    })
+    .await;
     let before = f.task().await;
     apply(&f.state, f.task_id, &f.expected()).await.unwrap();
     let rec = f.task().await.candidate_recovery.unwrap();
     let recovered = f.tip();
+    assert_eq!(arrival_milestones(&f.task().await, current + 1).len(), 1);
+    // A transient backup left at the original candidate is retired by the rollback too.
+    git(&f.repo, &["update-ref", &restack::backup_ref(f.task_id), &f.candidate, ""]);
 
     let out = rollback(&f.state, f.task_id).await.unwrap();
+    assert_eq!(git(&f.repo, &["for-each-ref", &restack::backup_ref(f.task_id)]), "");
     assert_eq!(out.recovery.phase, CandidateRecoveryPhase::RolledBack);
     let t = f.task().await;
     assert_eq!(f.tip(), f.candidate);
@@ -372,12 +478,39 @@ async fn rollback_restores_the_original_and_keeps_the_recovered_candidate_audita
     assert_eq!(t.branch_origin, before.branch_origin);
     assert_eq!(t.dependencies, before.dependencies);
     assert_eq!(t.human_review, before.human_review);
+    // Only the reverted arrival's milestone is withdrawn; the rest stays.
+    let after: Vec<_> = t.activity.iter().filter(|e| !matches!(e.kind, ActivityKind::Moved { .. })).collect();
+    let kept: Vec<_> = before.activity.iter().filter(|e| !matches!(e.kind, ActivityKind::Moved { .. })).collect();
+    assert_eq!(after, kept);
+    assert!(arrival_milestones(&t, current + 1).is_empty());
+    assert_eq!(arrival_milestones(&t, current).len(), 1);
     assert_eq!(git(&f.repo, &["rev-parse", &rec.recovered_ref]), recovered);
     assert!(rollback(&f.state, f.task_id).await.unwrap().already_done);
+    assert_eq!(f.task().await.activity, t.activity);
 
-    // A rolled-back Task can be recovered again.
+    // A rolled-back Task can be recovered again, and that arrival is on the
+    // timeline: the withdrawn milestone does not suppress it.
     apply(&f.state, f.task_id, &f.expected()).await.unwrap();
-    assert_eq!(f.task().await.human_review.arrivals, before.human_review.arrivals + 1);
+    let t = f.task().await;
+    assert_eq!(t.human_review.arrivals, before.human_review.arrivals + 1);
+    let again = t.candidate_recovery.as_ref().unwrap().finished_at.unwrap();
+    assert_eq!(arrival_milestones(&t, current + 1), vec![again]);
+}
+
+#[tokio::test]
+async fn rollback_keeps_a_milestone_for_the_same_arrival_that_the_recovery_did_not_record() {
+    let f = fixture().await;
+    let next = f.task().await.human_review.arrivals + 1;
+    let earlier = chrono::Utc::now() - chrono::Duration::hours(1);
+    f.mutate(move |t| {
+        t.record_activity_at(earlier, ActivityKind::ReadyForReview { arrival: next });
+    })
+    .await;
+    apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    // Once-only per arrival: the recovery added no second one.
+    assert_eq!(arrival_milestones(&f.task().await, next), vec![earlier]);
+    rollback(&f.state, f.task_id).await.unwrap();
+    assert_eq!(arrival_milestones(&f.task().await, next), vec![earlier]);
 }
 
 #[tokio::test]
@@ -395,7 +528,123 @@ async fn an_interrupted_rollback_resumes() {
         assert_eq!(f.tip(), f.candidate);
         assert_eq!(t.base_commit, before.base_commit);
         assert_eq!(t.human_review.arrivals, before.human_review.arrivals);
+        assert!(arrival_milestones(&t, before.human_review.arrivals + 1).is_empty(), "{stage:?}");
     }
+}
+
+/// A rollback "killed" inside `move_branch_back`, after the branch ref went
+/// back to the original candidate and before the index and files followed:
+/// the Checkout's HEAD is the original, its index and files the recovered
+/// candidate's. Returns the fixture and the recovered candidate.
+async fn interrupted_between_ref_and_files() -> (Fixture, String) {
+    let f = fixture_with(true).await;
+    apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    let recovered = f.tip();
+    assert_ne!(
+        git(&f.repo, &["rev-parse", &format!("{recovered}^{{tree}}")]),
+        git(&f.repo, &["rev-parse", &format!("{}^{{tree}}", f.candidate)]),
+        "the fixture must make the two candidates' files differ"
+    );
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterRollbackIntent)));
+    rollback(&f.state, f.task_id).await.expect_err("crash");
+    CRASH_AFTER.with(|c| c.set(None));
+    // Exactly the first step of `move_branch_back`, the ref compare-and-swap.
+    git(&f.repo, &["update-ref", &format!("refs/heads/{}", f.branch), &f.candidate, &recovered]);
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), f.candidate);
+    assert!(f.worktree.join("main.txt").exists());
+    (f, recovered)
+}
+
+impl Fixture {
+    async fn assert_rolled_back_clean(&self) {
+        let t = self.task().await;
+        assert_eq!(t.candidate_recovery.as_ref().unwrap().phase, CandidateRecoveryPhase::RolledBack);
+        assert_eq!(self.tip(), self.candidate);
+        assert_eq!(git(&self.worktree, &["rev-parse", "HEAD"]), self.candidate);
+        assert_eq!(git(&self.worktree, &["status", "--porcelain", "--untracked-files=all"]), "");
+        assert!(!self.worktree.join("main.txt").exists());
+        assert_eq!(std::fs::read_to_string(self.worktree.join("README.md")).unwrap(), "base\n");
+    }
+    async fn assert_held_unchanged(&self, err: &str, wanted: &str, path: &str, body: Option<&str>) {
+        assert!(err.contains(wanted), "{err}");
+        let rec = self.task().await.candidate_recovery.unwrap();
+        assert_eq!(rec.phase, CandidateRecoveryPhase::RollingBack);
+        assert!(rec.hold.is_some());
+        assert_eq!(self.tip(), self.candidate);
+        assert_eq!(std::fs::read_to_string(self.worktree.join(path)).ok().as_deref(), body);
+    }
+}
+
+#[tokio::test]
+async fn a_rollback_interrupted_between_the_branch_ref_and_the_files_resumes() {
+    let (f, recovered) = interrupted_between_ref_and_files().await;
+    let out = rollback(&f.state, f.task_id).await.unwrap();
+    assert!(out.resumed);
+    f.assert_rolled_back_clean().await;
+    let rec = f.task().await.candidate_recovery.unwrap();
+    assert_eq!(git(&f.repo, &["rev-parse", &rec.recovered_ref]), recovered);
+    // Repeating it changes nothing.
+    assert!(rollback(&f.state, f.task_id).await.unwrap().already_done);
+    f.assert_rolled_back_clean().await;
+}
+
+#[tokio::test]
+async fn a_rollback_interrupted_while_the_files_followed_resumes() {
+    // Some files already have the original's version, others still the
+    // recovered candidate's; the index is still the recovered candidate's.
+    let (f, _) = interrupted_between_ref_and_files().await;
+    std::fs::write(f.worktree.join("README.md"), "base\n").unwrap();
+    rollback(&f.state, f.task_id).await.unwrap();
+    f.assert_rolled_back_clean().await;
+
+    let (f, _) = interrupted_between_ref_and_files().await;
+    std::fs::remove_file(f.worktree.join("main.txt")).unwrap();
+    rollback(&f.state, f.task_id).await.unwrap();
+    f.assert_rolled_back_clean().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_restore_with_external_changes_is_held_and_left_alone() {
+    // An edit to a file both candidates share.
+    let (f, _) = interrupted_between_ref_and_files().await;
+    std::fs::write(f.worktree.join("a.txt"), "edited\n").unwrap();
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    f.assert_held_unchanged(&err, "neither the recovered candidate", "a.txt", Some("edited\n")).await;
+    // Repeated, it still holds; once the edit is gone, it finishes.
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    f.assert_held_unchanged(&err, "neither the recovered candidate", "a.txt", Some("edited\n")).await;
+    std::fs::write(f.worktree.join("a.txt"), "a\n").unwrap();
+    rollback(&f.state, f.task_id).await.unwrap();
+    f.assert_rolled_back_clean().await;
+
+    // An edit to a file the restore would change.
+    let (f, _) = interrupted_between_ref_and_files().await;
+    std::fs::write(f.worktree.join("main.txt"), "mine\n").unwrap();
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    f.assert_held_unchanged(&err, "main.txt", "main.txt", Some("mine\n")).await;
+
+    // An untracked file.
+    let (f, _) = interrupted_between_ref_and_files().await;
+    std::fs::write(f.worktree.join("notes.txt"), "notes\n").unwrap();
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    f.assert_held_unchanged(&err, "notes.txt", "notes.txt", Some("notes\n")).await;
+
+    // An unrelated staged change: the index is no longer the recovered candidate's.
+    let (f, recovered) = interrupted_between_ref_and_files().await;
+    std::fs::write(f.worktree.join("staged.txt"), "staged\n").unwrap();
+    git(&f.worktree, &["add", "staged.txt"]);
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    f.assert_held_unchanged(&err, "index is not the recovered candidate", "staged.txt", Some("staged\n")).await;
+    assert_eq!(git(&f.worktree, &["diff", "--cached", "--name-only", &recovered]), "staged.txt");
+}
+
+#[tokio::test]
+async fn an_interrupted_restore_without_this_recoverys_candidate_is_held() {
+    let (f, recovered) = interrupted_between_ref_and_files().await;
+    let rec = f.task().await.candidate_recovery.unwrap();
+    git(&f.repo, &["update-ref", "-d", &rec.recovered_ref, &recovered]);
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    f.assert_held_unchanged(&err, "is missing", "main.txt", Some("main\n")).await;
 }
 
 #[tokio::test]
@@ -420,8 +669,15 @@ async fn approval_of_a_task_with_an_unfinished_recovery_is_refused() {
     CRASH_AFTER.with(|c| c.set(Some(Stage::AfterReplayRecorded)));
     apply(&f.state, f.task_id, &f.expected()).await.expect_err("crash");
     CRASH_AFTER.with(|c| c.set(None));
+    let before = f.task().await;
+    let refusal = before.candidate_recovery_refusal().expect("recovery is unfinished");
+    let recovered = f.tip();
+    let err = crate::commands::human_review::approve(&f.state, f.task_id, false, Some(&recovered))
+        .await
+        .expect_err("approval must be refused");
+    assert_eq!(err, refusal);
     let t = f.task().await;
-    assert!(t.candidate_recovery_refusal().is_some());
+    assert_eq!(t.human_review.entries.len(), before.human_review.entries.len());
     assert!(t.human_review.entries.iter().all(|e| e.decision != HumanReviewDecision::Approved));
 }
 
@@ -574,4 +830,371 @@ async fn rollback_refuses_to_recreate_missing_original_ref_when_checkout_is_ambi
         ),
         checkout_status
     );
+}
+
+#[tokio::test]
+async fn an_unfinished_recovery_keeps_the_task_in_human_review() {
+    let f = fixture().await;
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterReplayRecorded)));
+    apply(&f.state, f.task_id, &f.expected()).await.expect_err("crash");
+    CRASH_AFTER.with(|c| c.set(None));
+    let before = serde_json::to_value(f.task().await).unwrap();
+    for target in [TaskStatus::Backlog, TaskStatus::InProgress] {
+        let err = crate::commands::task::set_task_status(&f.state, f.task_id, target, None)
+            .await
+            .expect_err("a move out of Human Review must be refused");
+        assert!(err.contains("recovery"), "{err}");
+    }
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert_eq!(f.task().await.status, TaskStatus::HumanReview);
+}
+
+#[tokio::test]
+async fn a_task_branch_already_on_the_push_remote_is_not_rewritten() {
+    let f = fixture().await;
+    // Pushed by hand, with no pull request or publication record.
+    git(&f.repo, &["push", "-q", "origin", &format!("refs/heads/{0}:refs/heads/{0}", f.branch)]);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("a pushed branch must be refused");
+    assert!(err.contains("push remote"), "{err}");
+    assert_eq!(f.tip(), f.candidate);
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+#[tokio::test]
+async fn rollback_refuses_when_the_branch_was_pushed_after_recovery() {
+    let f = fixture().await;
+    apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    let recovered = f.tip();
+    git(&f.repo, &["push", "-q", "origin", &format!("refs/heads/{0}:refs/heads/{0}", f.branch)]);
+    let err = rollback(&f.state, f.task_id).await.expect_err("a pushed branch must be refused");
+    assert!(err.contains("push remote"), "{err}");
+    assert_eq!(f.tip(), recovered);
+    assert!(f.task().await.candidate_recovery.unwrap().is_recovered());
+}
+
+#[tokio::test]
+async fn an_unreachable_push_remote_is_a_refusal_not_an_absence() {
+    let f = fixture().await;
+    let missing = f._tmp.path().join("gone.git");
+    git(&f.repo, &["remote", "set-url", "--push", "origin", missing.to_str().unwrap()]);
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("an unanswered query must be refused");
+    assert!(err.contains("could not be checked"), "{err}");
+    assert_eq!(f.tip(), f.candidate);
+    assert!(f.task().await.candidate_recovery.is_none());
+}
+
+/// An independent clone with the Task's branch at the same commit is not the
+/// Task Checkout: Preview, Apply and Rollback refuse it before any ref write.
+#[tokio::test]
+async fn a_checkout_outside_the_project_repository_is_refused() {
+    let f = fixture().await;
+    let clone = f._tmp.path().join("clone");
+    git(f._tmp.path(), &["clone", "-q", f.repo.to_str().unwrap(), clone.to_str().unwrap()]);
+    git(&clone, &["checkout", "-q", "-b", &f.branch, &f.candidate]);
+    let real = f.task().await.worktree_path;
+    let elsewhere = clone.to_str().unwrap().to_string();
+    f.mutate(move |t| t.worktree_path = Some(elsewhere.clone())).await;
+
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+    assert!(!p.can_apply);
+    assert!(p.refusals.iter().any(|r| r.contains("not a registered worktree")), "{:?}", p.refusals);
+    f.assert_refused_without_change(&f.expected(), "not a registered worktree").await;
+
+    // Rollback, after a real recovery, refuses the same substitution.
+    f.mutate(move |t| t.worktree_path = real.clone()).await;
+    apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    let (refs, tip) = (f.refs(), f.tip());
+    let elsewhere = clone.to_str().unwrap().to_string();
+    f.mutate(move |t| t.worktree_path = Some(elsewhere.clone())).await;
+    let err = rollback(&f.state, f.task_id).await.expect_err("must refuse");
+    assert!(err.contains("not a registered worktree"), "{err}");
+    assert_eq!(f.refs(), refs);
+    assert_eq!(f.tip(), tip);
+}
+
+/// Arm a board write that replaces the file but cannot confirm it durable,
+/// after `skip` such writes have gone through.
+fn unconfirmed_after(skip: u32) -> slashit_durable_fs::fault::FaultGuard {
+    slashit_durable_fs::fault::fail_after(slashit_durable_fs::Stage::SyncDirectory, std::io::ErrorKind::Other, skip)
+}
+
+#[tokio::test]
+async fn an_unconfirmed_intent_moves_no_git_until_it_is_confirmed_durable() {
+    let f = fixture().await;
+    let (refs, arrivals) = (f.refs(), f.task().await.human_review.arrivals);
+
+    let fault = unconfirmed_after(0);
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("unconfirmed intent");
+    drop(fault);
+    assert!(err.contains("durability is unconfirmed") && err.contains("No Git change"), "{err}");
+    assert_eq!(f.task().await.candidate_recovery.unwrap().phase, CandidateRecoveryPhase::Intent, "memory follows the file");
+    assert_eq!((f.refs(), f.tip()), (refs.clone(), f.candidate.clone()));
+
+    // The resumed Apply cannot confirm the intent either: still no Git change.
+    let fault = unconfirmed_after(0);
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("still unconfirmed");
+    drop(fault);
+    assert!(err.contains("could not be confirmed durable") && err.contains("no Git change"), "{err}");
+    assert_eq!((f.refs(), f.tip()), (refs, f.candidate.clone()));
+
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(out.resumed && !out.already_done);
+    let t = f.task().await;
+    assert_eq!(t.candidate_recovery.unwrap().phase, CandidateRecoveryPhase::Recovered);
+    assert_eq!(t.human_review.arrivals, arrivals + 1);
+    assert_eq!(git(&f.repo, &["rev-list", "--count", &format!("{}..{}", f.target, f.tip())]), "2");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_recovery_is_not_reported_done_until_confirmed_durable() {
+    let f = fixture().await;
+    let arrivals = f.task().await.human_review.arrivals;
+
+    // Intent, the replay's marker and Replayed are confirmed; the Recovered
+    // write is not.
+    let fault = unconfirmed_after(3);
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("unconfirmed recovery");
+    drop(fault);
+    assert!(err.contains("durability is unconfirmed") && err.contains("apply again to confirm"), "{err}");
+    assert_eq!(f.task().await.candidate_recovery.unwrap().phase, CandidateRecoveryPhase::Recovered);
+    let recovered = f.tip();
+
+    let fault = unconfirmed_after(0);
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("an idempotent retry must confirm");
+    drop(fault);
+    assert!(err.contains("could not be confirmed durable"), "{err}");
+
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(out.already_done);
+    assert_eq!(f.task().await.human_review.arrivals, arrivals + 1, "no duplicate arrival");
+    assert_eq!(f.tip(), recovered, "no second replay");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_rollback_is_confirmed_before_git_moves_or_it_reports_done() {
+    let f = fixture().await;
+    let before = f.task().await;
+    apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    let recovered = f.tip();
+
+    // The RollingBack write is unconfirmed: the branch stays where it is,
+    // and the resumed rollback moves nothing until it is confirmed.
+    let fault = unconfirmed_after(0);
+    let err = rollback(&f.state, f.task_id).await.expect_err("unconfirmed rollback intent");
+    drop(fault);
+    assert!(err.contains("durability is unconfirmed") && err.contains("No Git change"), "{err}");
+    assert_eq!(f.tip(), recovered);
+    let fault = unconfirmed_after(0);
+    let err = rollback(&f.state, f.task_id).await.expect_err("still unconfirmed");
+    drop(fault);
+    assert!(err.contains("could not be confirmed durable"), "{err}");
+    assert_eq!(f.tip(), recovered);
+
+    // The confirmation succeeds, the RolledBack write is unconfirmed.
+    let fault = unconfirmed_after(1);
+    let err = rollback(&f.state, f.task_id).await.expect_err("unconfirmed rolled back");
+    drop(fault);
+    assert!(err.contains("durability is unconfirmed") && err.contains("roll back again to confirm"), "{err}");
+    assert_eq!(f.task().await.candidate_recovery.unwrap().phase, CandidateRecoveryPhase::RolledBack);
+    assert_eq!(f.tip(), f.candidate);
+
+    let fault = unconfirmed_after(0);
+    let err = rollback(&f.state, f.task_id).await.expect_err("an idempotent retry must confirm");
+    drop(fault);
+    assert!(err.contains("could not be confirmed durable"), "{err}");
+
+    assert!(rollback(&f.state, f.task_id).await.unwrap().already_done);
+    let t = f.task().await;
+    assert_eq!(f.tip(), f.candidate);
+    assert_eq!(t.base_commit, before.base_commit);
+    assert_eq!(t.human_review.arrivals, before.human_review.arrivals);
+}
+
+/// Interrupt Apply after it recorded its replay's marker and kept the backup,
+/// then leave that replay's rebase stopped on a conflict in the Checkout,
+/// under the recorded marker, as a process that died before undoing the stop
+/// would. The fixture's replay is clean, so the stop comes from a commit put
+/// first in the todo list that conflicts with the target on `dep.txt`.
+async fn interrupted_inside_the_rebase() -> Fixture {
+    let f = fixture().await;
+    let m0 = git(&f.repo, &["rev-parse", "main~1"]);
+    git(&f.repo, &["checkout", "-q", "-b", "side", &m0]);
+    commit(&f.repo, "dep.txt", "other\n", "side dep");
+    let conflicting = commit(&f.repo, "dep.txt", "other 2\n", "side dep edit");
+    git(&f.repo, &["checkout", "-q", "main"]);
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterReplayMarked)));
+    apply(&f.state, f.task_id, &f.expected()).await.expect_err("crash");
+    CRASH_AFTER.with(|c| c.set(None));
+    let marker = f.task().await.candidate_recovery.unwrap().replay_marker.expect("the marker is recorded first");
+    let out = std::process::Command::new("git")
+        .args(["-c", "core.logAllRefUpdates=always", "-c", "rerere.enabled=false", "rebase", "-i", "--merge"])
+        .args(["--no-autostash", "--no-fork-point", "--onto", &f.target, &f.base, &f.branch])
+        .current_dir(&f.worktree)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .env("GIT_REFLOG_ACTION", &marker)
+        .env("GIT_SEQUENCE_EDITOR", format!("sed -i -e '1i pick {conflicting}'"))
+        .output()
+        .expect("run git rebase");
+    assert!(!out.status.success(), "the rebase must stop on the conflict");
+    assert_eq!(git(&f.worktree, &["diff", "--name-only", "--diff-filter=U"]), "dep.txt");
+    assert!(restack::interrupted_rebase_of(&f.worktree, &f.branch).await.unwrap().is_some(), "the rebase is stopped");
+    assert_eq!(f.tip(), f.candidate, "a stopped rebase never moves the branch");
+    f
+}
+
+#[tokio::test]
+async fn an_interruption_inside_the_recorded_rebase_is_undone_and_the_replay_resumes() {
+    let f = interrupted_inside_the_rebase().await;
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(out.resumed);
+    let t = f.task().await;
+    let rec = t.candidate_recovery.unwrap();
+    assert_eq!(rec.phase, CandidateRecoveryPhase::Recovered);
+    assert_eq!(t.human_review.arrivals, 2, "exactly one arrival");
+    assert!(restack::interrupted_rebase_of(&f.worktree, &f.branch).await.unwrap().is_none());
+    assert_eq!(git(&f.repo, &["rev-list", "--count", &format!("{}..{}", f.target, f.tip())]), "2");
+    assert_eq!(rec.recovered_tip.as_deref(), Some(f.tip().as_str()));
+    assert_eq!(git(&f.repo, &["rev-parse", &rec.original_ref]), f.candidate);
+}
+
+#[tokio::test]
+async fn an_interrupted_rebase_resolved_by_hand_is_held_and_left_alone() {
+    let f = interrupted_inside_the_rebase().await;
+    // The conflict resolved by hand while the rebase was stopped.
+    std::fs::write(f.worktree.join("dep.txt"), "resolved\n").unwrap();
+    git(&f.worktree, &["add", "dep.txt"]);
+    let head = git(&f.worktree, &["rev-parse", "HEAD"]);
+    let err = apply(&f.state, f.task_id, &f.expected()).await.unwrap_err();
+    assert!(err.contains("on hold"), "{err}");
+    let t = f.task().await;
+    let rec = t.candidate_recovery.unwrap();
+    assert!(rec.hold.is_some());
+    assert_eq!(rec.phase, CandidateRecoveryPhase::Intent);
+    assert_eq!(t.human_review.arrivals, 1, "no arrival while held");
+    assert!(restack::interrupted_rebase_of(&f.worktree, &f.branch).await.unwrap().is_some(), "the rebase is kept");
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read_to_string(f.worktree.join("dep.txt")).unwrap(), "resolved\n", "the resolution is kept");
+    assert_eq!(f.tip(), f.candidate);
+    assert_eq!(git(&f.repo, &["rev-parse", &restack::backup_ref(f.task_id)]), f.candidate);
+}
+
+#[tokio::test]
+async fn a_rebase_in_progress_without_a_recorded_replay_is_held() {
+    let f = interrupted_inside_the_rebase().await;
+    f.mutate(|t| t.candidate_recovery.as_mut().unwrap().replay_marker = None).await;
+    let err = apply(&f.state, f.task_id, &f.expected()).await.unwrap_err();
+    assert!(err.contains("recorded no replay of its own"), "{err}");
+    assert!(restack::interrupted_rebase_of(&f.worktree, &f.branch).await.unwrap().is_some(), "the rebase is kept");
+    assert_eq!(f.tip(), f.candidate);
+}
+
+/// Recover the fixture's candidate, returning the recovered commit.
+async fn recovered_fixture() -> (Fixture, String) {
+    let f = fixture().await;
+    apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    let recovered = f.tip();
+    (f, recovered)
+}
+
+impl Fixture {
+    async fn approve_tip(&self, tip: &str) {
+        let tip = tip.to_string();
+        self.mutate(move |t| t.human_review.approve(Some(tip.clone()), chrono::Utc::now())).await;
+    }
+    async fn outgoing(&self, tip: &str) -> Result<(), String> {
+        verify_outgoing_ancestry(&self.state, self.task_id, self.repo.to_str().unwrap(), tip).await
+    }
+}
+
+/// Delivery of a recovered Task needs a pinned approval in every column, so
+/// moving it out of Human Review cannot skip the ancestry check.
+#[tokio::test]
+async fn a_recovered_task_without_an_approval_is_refused_delivery_in_any_column() {
+    let (f, recovered) = recovered_fixture().await;
+    for status in [TaskStatus::HumanReview, TaskStatus::InProgress, TaskStatus::Backlog, TaskStatus::Done] {
+        let target = status.clone();
+        f.mutate(move |t| t.status = target.clone()).await;
+        let refusal = f.task().await.unapproved_recovered_delivery_refusal();
+        assert!(refusal.is_some_and(|r| r.contains("recovered")), "{status:?}");
+    }
+    f.approve_tip(&recovered).await;
+    assert!(f.task().await.unapproved_recovered_delivery_refusal().is_none());
+    // A Task never recovered keeps the delivery it had.
+    f.mutate(|t| t.candidate_recovery = None).await;
+    f.mutate(|t| t.human_review = Default::default()).await;
+    assert!(f.task().await.unapproved_recovered_delivery_refusal().is_none());
+}
+
+#[tokio::test]
+async fn outgoing_ancestry_accepts_the_exact_recovered_tip() {
+    let (f, recovered) = recovered_fixture().await;
+    f.outgoing(&recovered).await.unwrap();
+    f.approve_tip(&recovered).await;
+    f.outgoing(&recovered).await.unwrap();
+}
+
+#[tokio::test]
+async fn outgoing_ancestry_accepts_follow_ups_only_with_a_fresh_approval_of_that_tip() {
+    let (f, recovered) = recovered_fixture().await;
+    commit(&f.worktree, "a.txt", "a\nfixed\n", "review fix");
+    let tip = commit(&f.worktree, "c.txt", "c\n", "follow-up");
+
+    let err = f.outgoing(&tip).await.unwrap_err();
+    assert!(err.contains("no Human approval"), "{err}");
+    // An approval of another commit does not cover the follow-ups.
+    f.approve_tip(&recovered).await;
+    let err = f.outgoing(&tip).await.unwrap_err();
+    assert!(err.contains("no Human approval"), "{err}");
+
+    f.approve_tip(&tip).await;
+    f.outgoing(&tip).await.unwrap();
+}
+
+#[tokio::test]
+async fn outgoing_ancestry_refuses_follow_ups_that_merge_back_inherited_history() {
+    let (f, _) = recovered_fixture().await;
+    // The squashed dependency's own commit, merged back above the recovered candidate.
+    git(&f.worktree, &["merge", "-q", "--no-ff", "-m", "bring back the dependency", &f.base]);
+    let tip = git(&f.worktree, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&f.repo, &["diff", "--name-only", &f.target, &tip]), "a.txt\nb.txt", "the final tree looks clean");
+    f.approve_tip(&tip).await;
+    let err = f.outgoing(&tip).await.unwrap_err();
+    assert!(err.contains("is a merge"), "{err}");
+
+    // The original candidate merged back is refused the same way.
+    let (f, _) = recovered_fixture().await;
+    git(&f.worktree, &["merge", "-q", "--no-ff", "-s", "ours", "-m", "bring back the original", &f.candidate]);
+    let tip = git(&f.worktree, &["rev-parse", "HEAD"]);
+    f.approve_tip(&tip).await;
+    let err = f.outgoing(&tip).await.unwrap_err();
+    assert!(err.contains("outgoing ancestry"), "{err}");
+}
+
+#[tokio::test]
+async fn outgoing_ancestry_refuses_a_follow_up_that_repeats_a_dependency_commit() {
+    let (f, _) = recovered_fixture().await;
+    git(&f.worktree, &["rm", "-q", "dep.txt"]);
+    git(&f.worktree, &["commit", "-q", "-m", "drop the dependency"]);
+    // The same patch as the squashed dependency's original commit.
+    let tip = commit(&f.worktree, "dep.txt", "dependency\n", "dependency work");
+    assert_eq!(git(&f.repo, &["diff", "--name-only", &f.target, &tip]), "a.txt\nb.txt", "the final tree looks clean");
+    f.approve_tip(&tip).await;
+    let err = f.outgoing(&tip).await.unwrap_err();
+    assert!(err.contains("repeats a commit"), "{err}");
+}
+
+#[tokio::test]
+async fn outgoing_ancestry_refuses_intermediate_commits_with_changes_the_diff_hides() {
+    let (f, _) = recovered_fixture().await;
+    commit(&f.worktree, "unrelated.txt", "unrelated\n", "unrelated change");
+    git(&f.worktree, &["rm", "-q", "unrelated.txt"]);
+    git(&f.worktree, &["commit", "-q", "-m", "hide it again"]);
+    let tip = commit(&f.worktree, "c.txt", "c\n", "follow-up");
+    assert_eq!(git(&f.repo, &["diff", "--name-only", &f.target, &tip]), "a.txt\nb.txt\nc.txt");
+    f.approve_tip(&tip).await;
+    let err = f.outgoing(&tip).await.unwrap_err();
+    assert!(err.contains("changes unrelated.txt"), "{err}");
 }

@@ -1061,6 +1061,27 @@ pub async fn recover_private_email_and_create_pr(
         );
     }
 
+    // A recovered candidate is published only as a descendant of the commit
+    // its recovery verified. A rewritten author is a sibling of that commit,
+    // not a descendant, so the publication check would refuse it after the
+    // branch had already changed. Refuse here instead, before anything moves.
+    let recovered = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_uuid)
+        .and_then(|t| t.candidate_recovery.as_ref())
+        .is_some_and(crate::domain::task::CandidateRecovery::is_recovered);
+    if recovered {
+        return Err(
+            "This task's candidate was recovered onto a new base, so its author cannot be \
+             rewritten here and nothing was changed or pushed. Fix the author on the branch, \
+             then review it in Human Review and approve it again to continue."
+                .to_string(),
+        );
+    }
+
     refuse_if_pr_operation_cancelled(&reservation, "rewriting the branch tip author")?;
     run_cmd("git", &["config", "user.email", email], &working_dir)
         .await
@@ -7277,6 +7298,24 @@ fn refuse_unapproved_human_review_now(
     }
 }
 
+/// The rule of [`Task::unapproved_recovered_delivery_refusal`], read again
+/// just before git is spawned: an approval of a recovered Task withdrawn after
+/// admission stops the push in any column.
+fn refuse_unapproved_recovered_now(state: &crate::AppState, task_id: Uuid) -> Result<(), String> {
+    let tasks = state.task.tasks.try_read().map_err(|_| {
+        "The task's approval could not be read just before the push, so nothing was pushed. \
+         Try again."
+            .to_string()
+    })?;
+    match tasks
+        .get(&task_id)
+        .and_then(Task::unapproved_recovered_delivery_refusal)
+    {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// Where the remote branch of a pull request stands relative to an approved
 /// commit.
 #[derive(Debug, PartialEq, Eq)]
@@ -7873,7 +7912,14 @@ async fn create_pr_reserved(
     // keeps naming this one, and it is what the later re-check compares.
     let admitted_tip = publish_tip.clone();
     // A recovered candidate is published only with the ancestry its recovery
-    // verified: the integrated target plus the Task's own delta.
+    // verified: the integrated target plus the Task's own delta. That check
+    // needs a pinned commit, so a recovered Task with no current approval is
+    // refused in any column rather than pushed by branch name.
+    if publish_tip.is_none() {
+        if let Some(refusal) = pr_source.unapproved_recovered_delivery_refusal() {
+            return Err(refusal);
+        }
+    }
     if let Some(tip) = publish_tip.as_deref() {
         crate::commands::candidate_recovery::verify_outgoing_ancestry(state, task_uuid, &working_dir, tip).await?;
     }
@@ -8014,6 +8060,7 @@ async fn create_pr_reserved(
             if approval_required {
                 refuse_unless_still_approved_now(state, task_uuid)?;
             }
+            refuse_unapproved_recovered_now(state, task_uuid)?;
             refuse_if_pr_operation_cancelled(&reservation, "pushing the branch")?;
             push_started.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(authorized) = exact {
@@ -9832,7 +9879,7 @@ async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<
 /// Read from `origin`'s push URL, which is where [`push_branch_pinned_gated`]
 /// sends the branch, rather than its fetch URL: the two can differ, and only
 /// the first says what the push did. Nothing is fetched and no ref moves.
-async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
+pub(crate) async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
     let git_dir = jj_git_dir_arg(working_dir).await?;
     let mut get_url: Vec<&str> = git_dir.iter().map(String::as_str).collect();
