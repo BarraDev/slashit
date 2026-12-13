@@ -1075,9 +1075,7 @@ pub async fn recover_private_email_and_create_pr(
         .is_some_and(crate::domain::task::CandidateRecovery::is_recovered);
     if recovered {
         return Err(
-            "This task's candidate was recovered onto a new base, so its author cannot be \
-             rewritten here and nothing was changed or pushed. Fix the author on the branch, \
-             then review it in Human Review and approve it again to continue."
+            "This task's candidate was recovered onto a new base, so author repair is not supported for recovered candidates. No branch or commit was changed or pushed. A supported author-repair flow must preserve recovered ancestry before this candidate can be published."
                 .to_string(),
         );
     }

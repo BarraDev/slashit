@@ -322,6 +322,9 @@ pub enum TerminalizeRefusal {
     /// An AI Review fix left edits in the Task Checkout that no one has
     /// resolved. Removing the checkout would delete them.
     ReviewFixUnresolved,
+    /// A recovered candidate has no exact-candidate Human approval. Finishing
+    /// the Task would otherwise bypass the approval required for publication.
+    RecoveredCandidateUnapproved,
     /// The task records an unfinished local integration, in whatever status it
     /// happens to be. Only a delete asks this: the record is durable evidence
     /// of a Git operation that may already have moved its target branch, and
@@ -365,6 +368,9 @@ impl std::fmt::Display for TerminalizeRefusal {
             ),
             Self::ReviewFixUnresolved => f.write_str(
                 "An AI Review fix left unresolved edits; the Task Checkout was kept for inspection",
+            ),
+            Self::RecoveredCandidateUnapproved => f.write_str(
+                "the recovered candidate has not been approved; review and approve that exact candidate before finishing the Task",
             ),
             Self::DeleteBlockedByIntegration => f.write_str(DELETE_BLOCKED_BY_INTEGRATION_REASON),
         }
@@ -1761,6 +1767,9 @@ pub async fn terminalize_leased(
         // and its backup are exactly as found.
         if task.republish_pending_refusal().is_some() {
             return Err(TerminalizeRefusal::RepublishPending);
+        }
+        if task.unapproved_recovered_delivery_refusal().is_some() {
+            return Err(TerminalizeRefusal::RecoveredCandidateUnapproved);
         }
         if task.worker_recovery_refusal().is_some() {
             return Err(TerminalizeRefusal::WorkerRecoveryRequired);

@@ -719,108 +719,6 @@ pub async fn move_branch_back(dir: &Path, branch: &str, from: &str, to: &str) ->
     verify_restored(dir, branch, to).await
 }
 
-/// `git <args>` in `dir` with `envs`, for a NUL-separated listing.
-async fn entries_with(dir: &Path, args: &[&str], envs: &[(&str, String)]) -> Result<Vec<String>, String> {
-    let output = run_unless_fetch(dir, args, envs)
-        .await
-        .map_err(|e| format!("Failed to run git: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .split('\0')
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_string)
-        .collect())
-}
-
-/// The worktree paths that differ from the index named by `envs` (the
-/// worktree's own index when empty): modified or deleted tracked files and
-/// untracked files outside the ignore rules. With `also`, untracked files at
-/// those paths count even when ignored.
-async fn differing_from_index(dir: &Path, envs: &[(&str, String)], also: &[String]) -> Result<Vec<String>, String> {
-    let mut paths = entries_with(dir, &["diff-files", "--name-only", "-z"], envs).await?;
-    paths.extend(entries_with(dir, &["ls-files", "--others", "--exclude-standard", "-z"], envs).await?);
-    if !also.is_empty() {
-        let mut args = vec!["--literal-pathspecs", "ls-files", "--others", "-z", "--"];
-        args.extend(also.iter().map(String::as_str));
-        paths.extend(entries_with(dir, &args, envs).await?);
-    }
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
-}
-
-/// Finish a [`move_branch_back`] that was interrupted after the branch ref
-/// moved to `to` but before the index and files followed from `from`.
-///
-/// It proceeds only when the state can be only that: HEAD is on
-/// `refs/heads/<branch>` at `to` with nothing in progress, the index is
-/// exactly `from`'s tree (Git writes the index last, so a partial restore
-/// still has it), and every worktree path holds either `from`'s or `to`'s
-/// version of itself. A path that matches neither (an edit, a staged change,
-/// or an untracked file the restore would overwrite) refuses with the paths,
-/// and nothing is changed.
-pub async fn finish_branch_restore(dir: &Path, branch: &str, from: &str, to: &str) -> Result<(), String> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let state = worktree_state(dir).await?;
-    if state.head_ref.as_deref() != Some(branch_ref.as_str()) || state.head != to {
-        return Err(format!("the Checkout's HEAD is not {branch_ref} at {to}"));
-    }
-    if let Some(operation) = state.in_progress {
-        return Err(format!("the Checkout is in the middle of a {operation}"));
-    }
-    git(dir, &["update-index", "-q", "--refresh"]).await?;
-    let index_tree = git(dir, &["write-tree"])
-        .await
-        .map_err(|e| format!("the Checkout's index cannot be read as a tree ({e})"))?;
-    let from_tree = git(dir, &["rev-parse", "--verify", &format!("{from}^{{tree}}")]).await?;
-    if index_tree != from_tree {
-        return Err(format!("the Checkout's index is not the recovered candidate {from}, so its changes are not this rollback's"));
-    }
-    let scratch = git_path(dir, "slashit-restore-index").await?;
-    let _ = std::fs::remove_file(&scratch);
-    let result = async {
-        let envs = [("GIT_INDEX_FILE", scratch.to_string_lossy().into_owned())];
-        git_with(dir, &["read-tree", to], &envs).await?;
-        git_with(dir, &["update-index", "-q", "--refresh"], &envs).await?;
-        let not_from = differing_from_index(dir, &[], &[]).await?;
-        let not_to = differing_from_index(dir, &envs, &not_from).await?;
-        let not_from = differing_from_index(dir, &[], &not_to).await?;
-        let neither: Vec<&String> = not_from.iter().filter(|p| not_to.binary_search(p).is_ok()).collect();
-        if !neither.is_empty() {
-            let shown: Vec<&str> = neither.iter().take(10).map(|p| p.as_str()).collect();
-            return Err(format!(
-                "the Checkout holds changes that are neither the recovered candidate {from} nor the original {to}: {}{}",
-                shown.join(", "),
-                if neither.len() > shown.len() { ", …" } else { "" }
-            ));
-        }
-        Ok(())
-    }
-    .await;
-    let _ = std::fs::remove_file(&scratch);
-    result?;
-    // Every path is `from`'s or `to`'s own version, so resetting to `to`
-    // loses nothing that is not one of the two candidates.
-    git(dir, &["read-tree", "--reset", "-u", "--no-recurse-submodules", to])
-        .await
-        .map_err(|e| format!("{branch_ref} is back at {to}, but the worktree could not follow: {e}"))?;
-    verify_restored(dir, branch, to).await
-}
-
-async fn git_with(dir: &Path, args: &[&str], envs: &[(&str, String)]) -> Result<String, String> {
-    let ran = run(dir, args, envs).await?;
-    if ran.code != Some(0) {
-        return Err(format!("git {} failed: {}", args.first().unwrap_or(&""), ran.stderr));
-    }
-    Ok(ran.stdout)
-}
-
 /// Create the backup ref at `tip`, failing if it already exists.
 pub async fn create_backup(dir: &Path, backup: &str, tip: &str) -> Result<(), String> {
     git(dir, &["update-ref", backup, tip, ""])
@@ -1035,6 +933,29 @@ impl<'a> Restack<'a> {
     pub async fn replay(&self) -> Result<String, RestackFailure> {
         let rebased = self.rebase().await?;
         self.settle(rebased).await
+    }
+
+    /// Replay without automatically restoring Checkout files on failure.
+    /// Candidate recovery uses this when external writers cannot be excluded;
+    /// a failed or interrupted replay stays preserved for explicit recovery.
+    pub async fn replay_preserving_failure(&self) -> Result<String, RestackFailure> {
+        let rebased = self.rebase().await?;
+        if rebased.code != Some(0) {
+            let conflicted = git(self.worktree, &["diff", "--name-only", "--diff-filter=U"])
+                .await
+                .unwrap_or_default();
+            let why = if conflicted.is_empty() {
+                format!("git rebase failed: {}", rebased.stderr)
+            } else {
+                format!("it stopped on a conflict in {}", conflicted.lines().collect::<Vec<_>>().join(", "))
+            };
+            return Err(RestackFailure::NotRestored(format!(
+                "{why}; the Checkout was preserved and no automatic abort or reset was attempted"
+            )));
+        }
+        self.verify()
+            .await
+            .map_err(|why| RestackFailure::NotRestored(format!("the rebased branch did not verify: {why}; the Checkout was preserved")))
     }
 
     /// Run the rebase. An `Err` is a rebase that never started, already

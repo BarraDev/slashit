@@ -38,17 +38,19 @@
 //!   Nothing is guessed after an interruption. The branch, the references
 //!   and the record are compared: a branch that is exactly the verified
 //!   replay of the recorded candidate is adopted; a rebase left in progress
-//!   that is provably the recorded replay (its marker, candidate, target and
-//!   backup match, and nothing was changed in the Checkout since it stopped)
-//!   is undone and the replay runs again; anything else puts the
-//!   recovery on an explicit hold that keeps both candidates, and the Task
+//!   is kept on an explicit hold rather than aborted because an application
+//!   lease cannot exclude external Checkout writers; anything else also puts
+//!   the recovery on an explicit hold that keeps both candidates, and the Task
 //!   refuses every other change until Apply or Rollback settles it
 //!   ([`crate::domain::Task::republish_pending_refusal`]).
-//! - [`rollback`] restores the original candidate, base, origin and review
+//! - [`rollback`] restores the original branch tip, base, origin and review
 //!   arrival count from the record, before any decision was made on the
-//!   recovered candidate and before anything was published. After approval or
-//!   publication recovery is forward-only and rollback refuses. The
-//!   recovered commit stays reachable from its own reference.
+//!   recovered candidate and before anything was published. It does not write
+//!   Checkout files: Git has no atomic compare-and-restore that excludes an
+//!   external editor. The index and files are preserved and may appear as
+//!   staged changes after the branch moves back. After approval or publication
+//!   recovery is forward-only and rollback refuses. The recovered commit stays
+//!   reachable from its own reference.
 //!
 //! The approval of a Task is never copied: the new arrival has no decision,
 //! so the recovered commit needs a fresh approval of exactly that commit
@@ -120,6 +122,10 @@ pub struct Preview {
     pub intended_paths: Vec<String>,
     /// The paths the replayed result changes relative to the target.
     pub result_paths: Vec<String>,
+    /// Commits that would become empty when replayed onto the target. Apply
+    /// refuses these because Git would omit them and the recorded history
+    /// would no longer match the approved recovery candidate.
+    pub empty_replay_commits: Vec<String>,
     pub conflicts: Vec<String>,
     pub result_tree: Option<String>,
     pub commits: u32,
@@ -147,6 +153,7 @@ impl Preview {
             ancestry_mismatch: false,
             intended_paths: Vec::new(),
             result_paths: Vec::new(),
+            empty_replay_commits: Vec::new(),
             conflicts: Vec::new(),
             result_tree: None,
             commits: 0,
@@ -168,6 +175,10 @@ pub struct Outcome {
     pub already_done: bool,
     /// The operation continued one an interruption left unfinished.
     pub resumed: bool,
+    /// Additional operator guidance when a successful state transition leaves
+    /// preserved Checkout content for inspection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Everything Apply acts on, observed together.
@@ -428,9 +439,15 @@ async fn verify_dependency(
 /// parent; its result becomes an unreferenced commit (`git commit-tree`) that
 /// the next step merges onto, because Git before 2.45 does not take a bare
 /// tree there. No reference, index or checkout is touched.
-async fn merge_preview(repo: &Path, base: &str, target: &str, tip: &str) -> Result<(Option<String>, Vec<String>), String> {
+async fn merge_preview(
+    repo: &Path,
+    base: &str,
+    target: &str,
+    tip: &str,
+) -> Result<(Option<String>, Vec<String>, Vec<String>), String> {
     let mut onto = target.to_string();
     let mut tree = None;
+    let mut empty_commits = Vec::new();
     for commit in restack::commits_in(repo, base, tip).await? {
         let merge_base = format!("--merge-base={commit}^");
         let (code, out, err) = restack::git_ran(
@@ -440,9 +457,14 @@ async fn merge_preview(repo: &Path, base: &str, target: &str, tip: &str) -> Resu
         .await?;
         let step = match code {
             Some(0) => out.lines().next().map(str::to_string).ok_or("git merge-tree wrote no tree")?,
-            Some(1) => return Ok((None, out.lines().skip(1).filter(|l| !l.is_empty()).map(str::to_string).collect())),
+            Some(1) => {
+                return Ok((None, out.lines().skip(1).filter(|l| !l.is_empty()).map(str::to_string).collect(), empty_commits));
+            }
             _ => return Err(format!("git merge-tree failed: {err}")),
         };
+        if tree_of(repo, &onto).await? == step {
+            empty_commits.push(commit);
+        }
         onto = restack::git_text(
             repo,
             &[
@@ -462,7 +484,27 @@ async fn merge_preview(repo: &Path, base: &str, target: &str, tip: &str) -> Resu
         .await?;
         tree = Some(step);
     }
-    Ok((tree, Vec::new()))
+    Ok((tree, Vec::new(), empty_commits))
+}
+
+/// Paths touched by more than one commit. Until recovery has a way to prove
+/// line-level history integrity, refuse repeated paths so a later commit
+/// cannot hide an earlier change from the final PR diff.
+async fn repeated_history_paths(repo: &Path, base: &str, tip: &str) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut repeated = std::collections::BTreeSet::new();
+    for commit in restack::commits_in(repo, base, tip).await? {
+        let paths = restack::git_entries(
+            repo,
+            &["diff-tree", "--no-commit-id", "--name-only", "-z", "-r", "--no-renames", commit.as_str()],
+        ).await?;
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                repeated.insert(path);
+            }
+        }
+    }
+    Ok(repeated.into_iter().collect())
 }
 
 /// Observe everything a recovery depends on and nothing else; never writes.
@@ -580,9 +622,23 @@ async fn observe_git(
     }
 
     p.intended_paths = diff_names(&repo, &base, &tip).await?;
+    let repeated_paths = repeated_history_paths(&repo, &base, &tip).await?;
+    if !repeated_paths.is_empty() {
+        p.refusals.push(format!(
+            "More than one candidate commit changes {}; recovery cannot prove that intermediate edits are visible in the final diff, so preserve this candidate and use a separately reviewed recovery path.",
+            repeated_paths.join(", ")
+        ));
+    }
     p.commits = restack::commits_in(&repo, &base, &tip).await?.len() as u32;
-    let (tree, conflicts) = merge_preview(&repo, &base, &target, &tip).await?;
+    let (tree, conflicts, empty_commits) = merge_preview(&repo, &base, &target, &tip).await?;
     p.conflicts = conflicts;
+    p.empty_replay_commits = empty_commits;
+    if !p.empty_replay_commits.is_empty() {
+        p.refusals.push(format!(
+            "Replaying would make commit(s) {} empty, which Apply cannot preserve; no candidate was changed.",
+            p.empty_replay_commits.join(", ")
+        ));
+    }
     if !p.conflicts.is_empty() {
         p.refusals.push(format!("Replaying the candidate onto {target} conflicts in {}.", p.conflicts.join(", ")));
     }
@@ -651,8 +707,16 @@ pub async fn preview(state: &crate::AppState, task_id: Uuid, target_branch: Opti
                 }
             },
             CandidateRecoveryPhase::RollingBack => {
-                p.state = PreviewState::InProgress;
-                p.refusals.push("A rollback is unfinished; run rollback again to finish it.".to_string());
+                if let Some(reason) = recovery.hold.as_ref() {
+                    p.state = PreviewState::Held;
+                    p.refusals = held_recovery_refusals(state, &task, recovery).await;
+                    if !p.refusals.is_empty() {
+                        p.refusals.insert(0, format!("The rollback is on hold: {reason}."));
+                    }
+                } else {
+                    p.state = PreviewState::InProgress;
+                    p.refusals.push("A rollback is unfinished; run rollback again to finish it.".to_string());
+                }
                 return Ok(p);
             }
             CandidateRecoveryPhase::RolledBack => {}
@@ -854,7 +918,9 @@ pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) 
             confirm_durable(state, task_id, rec.id, rec.phase).await.map_err(|e| {
                 format!("The recovery is recorded as finished, but that record could not be confirmed durable ({e}); apply again to confirm it.")
             })?;
-            return Ok(Outcome { task_id, recovery: rec, already_done: true, resumed: false });
+            let ctx = Ctx::of(state, &task, &rec).await?;
+            retire_own_backup(&ctx.repo, task_id, &rec, "The recovery is recorded as finished").await?;
+            return Ok(Outcome { task_id, recovery: rec, already_done: true, resumed: false, notice: None });
         }
         Some(rec) if rec.phase == CandidateRecoveryPhase::RollingBack => {
             return Err("A rollback of this recovery is unfinished; run rollback again to finish it.".to_string());
@@ -867,14 +933,22 @@ pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) 
                 .await
                 .map_err(|e| format!("The recovery was not continued, and nothing was changed: {e}"))?;
             if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
-                return Err(format!("The recovery was not continued, and nothing was changed: {refusal}"));
+                return Err(hold(
+                    state,
+                    task_id,
+                    &rec,
+                    format!(
+                        "{refusal} Do not delete or rewrite the remote branch. Preserve the local references and reconcile through the existing PR or a separately reviewed candidate."
+                    ),
+                )
+                .await);
             }
             // No Git step runs on a recorded phase that is not confirmed durable.
             confirm_durable(state, task_id, rec.id, rec.phase).await.map_err(|e| {
                 format!("The recovery was not continued, and no Git change was made: its recorded state could not be confirmed durable ({e}).")
             })?;
             let done = advance(state, task_id, &ctx, rec).await?;
-            return Ok(Outcome { task_id, recovery: done, already_done: false, resumed: true });
+            return Ok(Outcome { task_id, recovery: done, already_done: false, resumed: true, notice: None });
         }
         _ => {}
     }
@@ -943,7 +1017,7 @@ pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) 
 
     let ctx = Ctx { repo: plan.repo, worktree: plan.worktree };
     let done = advance(state, task_id, &ctx, rec).await?;
-    Ok(Outcome { task_id, recovery: done, already_done: false, resumed: false })
+    Ok(Outcome { task_id, recovery: done, already_done: false, resumed: false, notice: None })
 }
 
 /// Where a recovery's Git work happens.
@@ -1047,6 +1121,19 @@ async fn require_idle_checkout(ctx: &Ctx, rec: &CandidateRecovery, at: &str) -> 
     Ok(())
 }
 
+/// Move only the registered branch reference with compare-and-swap. Never
+/// rewrite index or worktree files: the lifecycle lease cannot exclude an
+/// external editor, and checking before a destructive restore is not atomic.
+async fn move_branch_ref_back(ctx: &Ctx, rec: &CandidateRecovery, from: &str, to: &str) -> Result<(), String> {
+    let branch_ref = format!("refs/heads/{}", rec.branch);
+    let (code, _, err) = restack::git_ran(&ctx.repo, &["update-ref", &branch_ref, to, from]).await?;
+    if code == Some(0) {
+        Ok(())
+    } else {
+        Err(format!("could not move {branch_ref} from {from} back to {to}: {err}"))
+    }
+}
+
 /// Carry a recovery in `Intent` or `Replayed` to `Recovered`.
 async fn advance(
     state: &crate::AppState,
@@ -1068,6 +1155,9 @@ async fn advance(
             Err(e) => return Err(hold(state, task_id, &rec, e).await),
         };
         let recovered = if tip == rec.original_tip {
+            if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
+                return Err(hold(state, task_id, &rec, refusal).await);
+            }
             replay(state, task_id, ctx, &rec).await?
         } else if is_the_replay(&ctx.repo, &rec, &tip).await.unwrap_or(false) {
             // The branch was moved by an earlier run of this very replay and
@@ -1087,6 +1177,17 @@ async fn advance(
 
         if let Err(e) = restack::ensure_ref_at(&ctx.repo, &rec.recovered_ref, &recovered).await {
             return Err(hold(state, task_id, &rec, format!("the recovered-candidate reference cannot be kept: {e}")).await);
+        }
+        if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
+            return Err(hold(
+                state,
+                task_id,
+                &rec,
+                format!(
+                    "{refusal} The original and recovered candidates remain referenced locally. Do not delete or rewrite the remote branch; reconcile through the existing PR or a separately reviewed candidate."
+                ),
+            )
+            .await);
         }
         let (id, tip) = (rec.id, recovered.clone());
         write(state, task_id, move |t| match t.candidate_recovery.as_mut() {
@@ -1205,12 +1306,11 @@ async fn replay(state: &crate::AppState, task_id: Uuid, ctx: &Ctx, rec: &Candida
         return Err(hold(state, task_id, rec, "the record has no base commit".to_string()).await);
     };
     let backup = restack::backup_ref(task_id);
-    // An interruption inside the rebase leaves it in progress, with the
-    // branch still at the original candidate. Undo it only when it is
-    // provably this recovery's own replay; anything else stays on hold.
+    // An interrupted rebase stays intact. Git's abort may rewrite Checkout
+    // files, and the lifecycle lease cannot exclude external editors.
     match restack::interrupted_rebase_of(&ctx.worktree, &rec.branch).await {
         Ok(Some(rebase)) => {
-            if let Err(e) = undo_interrupted_replay(ctx, rec, &base, &backup, &rebase).await {
+            if let Err(e) = refuse_interrupted_replay(ctx, rec, &backup, &rebase).await {
                 return Err(hold(state, task_id, rec, e).await);
             }
         }
@@ -1251,30 +1351,9 @@ async fn replay(state: &crate::AppState, task_id: Uuid, ctx: &Ctx, rec: &Candida
     }
     #[cfg(test)]
     crash_after(Stage::AfterReplayMarked)?;
-    let new_tip = match replayed.replay().await {
+    let new_tip = match replayed.replay_preserving_failure().await {
         Ok(tip) => tip,
-        Err(RestackFailure::Restored(what)) => {
-            // Verified back at the original candidate: nothing changed, so the
-            // intent is withdrawn rather than left holding the Task.
-            let id = rec.id;
-            let withdrawn = write(state, task_id, move |t| {
-                if t.candidate_recovery.as_ref().is_some_and(|r| r.id == id && r.phase == CandidateRecoveryPhase::Intent) {
-                    t.candidate_recovery = None;
-                    return true;
-                }
-                false
-            })
-            .await;
-            let record = match withdrawn {
-                Ok(()) => "Nothing was changed.".to_string(),
-                Err(e) if e.is_published() => format!("The recovery intent was withdrawn, but {e}."),
-                Err(e) => format!(
-                    "The recovery intent is still recorded ({e}); apply again to continue it or roll back to withdraw it."
-                ),
-            };
-            return Err(format!("The replay failed and the branch is back at {}: {what}. {record}", rec.original_tip));
-        }
-        Err(RestackFailure::NotRestored(what)) | Err(RestackFailure::BranchMoved(what)) => {
+        Err(RestackFailure::Restored(what)) | Err(RestackFailure::NotRestored(what)) | Err(RestackFailure::BranchMoved(what)) => {
             return Err(hold(state, task_id, rec, what).await)
         }
     };
@@ -1285,35 +1364,19 @@ async fn replay(state: &crate::AppState, task_id: Uuid, ctx: &Ctx, rec: &Candida
                 Ok(tree) => format!("the replay produced tree {tree}, not the previewed {}", rec.expected_tree),
                 Err(e) => e,
             };
-            let failure = replayed.roll_back(what.clone()).await;
-            match failure {
-                RestackFailure::Restored(_) => Err(format!(
-                    "The replay did not produce the previewed tree ({what}); the branch is back at {}.",
-                    rec.original_tip
-                )),
-                RestackFailure::NotRestored(more) | RestackFailure::BranchMoved(more) => {
-                    Err(hold(state, task_id, rec, format!("{what}; {more}")).await)
-                }
-            }
+            // Preserve both refs and the Checkout. Automatic rollback can
+            // overwrite edits made by an external Checkout writer while the
+            // replay was active. The recorded recovery hold is the safe path.
+            Err(hold(state, task_id, rec, what).await)
         }
     }
 }
 
-/// Undo the rebase of the recorded replay that an interruption left in
-/// progress in the Task Checkout, so the replay can run again. It is undone
-/// only while it is provably this recovery's own: the record names its reflog
-/// marker, it rebases `refs/heads/<branch>` from the original candidate onto
-/// the target, the backup ref still holds the original candidate, and nothing
-/// was staged or resolved since the stop
-/// ([`restack::staged_resolutions_in_the_stop`]). The undo itself is the
-/// restack's guarded rollback, which also requires the branch at the original
-/// candidate, `HEAD` moved only under the marker and the worktree holding
-/// nothing beyond the stop, and never writes the branch. Anything else is
-/// refused with the reason, and nothing is changed.
-async fn undo_interrupted_replay(
+/// Preserve an interrupted rebase without aborting it. A proven rebase identity
+/// does not prove that an external editor has not changed its Checkout files.
+async fn refuse_interrupted_replay(
     ctx: &Ctx,
     rec: &CandidateRecovery,
-    base: &str,
     backup: &str,
     rebase: &restack::InterruptedRebase,
 ) -> Result<(), String> {
@@ -1337,14 +1400,14 @@ async fn undo_interrupted_replay(
         }
     }
     if let Some(why) = restack::staged_resolutions_in_the_stop(&ctx.worktree).await? {
-        return Err(format!("{in_progress}, and the Checkout holds changes SlashIt did not make ({why})"));
+        return Err(format!(
+            "{in_progress}, and the Checkout holds changes SlashIt did not make ({why}); it was not aborted. Preserve the Checkout and save needed files before choosing a recovery."
+        ));
     }
-    let interrupted =
-        restack::Restack::with_marker(&ctx.worktree, &rec.branch, base, &rec.original_tip, &rec.target_oid, backup, marker);
-    match interrupted.roll_back(format!("{in_progress}, left by an interrupted replay")).await {
-        RestackFailure::Restored(_) => Ok(()),
-        RestackFailure::NotRestored(why) | RestackFailure::BranchMoved(why) => Err(why),
-    }
+    let _recorded_marker = marker;
+    Err(format!(
+        "{in_progress} matches the recorded replay's original candidate and target, but its ownership cannot be confirmed from those values alone. Automatic abort is unavailable because Checkout restoration cannot be made atomic against external edits. Preserve the Checkout and both candidate references; inspect and save its contents before choosing a recovery."
+    ))
 }
 
 /// Restore the original candidate, base, origin and arrival count, before any
@@ -1359,7 +1422,15 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
         confirm_durable(state, task_id, rec.id, rec.phase).await.map_err(|e| {
             format!("The rollback is recorded as finished, but that record could not be confirmed durable ({e}); roll back again to confirm it.")
         })?;
-        return Ok(Outcome { task_id, recovery: rec, already_done: true, resumed: false });
+        let ctx = Ctx::of(state, &task, &rec).await?;
+        retire_own_backup(&ctx.repo, task_id, &rec, "The rollback is recorded as finished").await?;
+        return Ok(Outcome {
+            task_id,
+            recovery: rec,
+            already_done: true,
+            resumed: false,
+            notice: Some(rollback_checkout_notice()),
+        });
     }
     let published = task.pr_url.is_some()
         || task.external_refs.iter().any(|r| r.is_pr())
@@ -1382,7 +1453,20 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
     let resumed = rec.phase == CandidateRecoveryPhase::RollingBack;
     let ctx = Ctx::of(state, &task, &rec).await.map_err(|e| format!("Nothing was rolled back: {e}"))?;
     if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
-        return Err(format!("Nothing was rolled back: {refusal}"));
+        if rec.is_unfinished() {
+            return Err(hold(
+                state,
+                task_id,
+                &rec,
+                format!(
+                    "{refusal} Nothing on the remote was changed. Preserve the original and recovered references; reconcile forward through the existing PR or a separately reviewed candidate."
+                ),
+            )
+            .await);
+        }
+        return Err(format!(
+            "Nothing was rolled back: {refusal} Preserve the local recovery references and reconcile forward through the existing PR or a separately reviewed candidate."
+        ));
     }
     if !resumed {
         let id = rec.id;
@@ -1547,16 +1631,15 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
         if let Err(e) = require_idle_checkout(&ctx, &rec, &tip).await {
             return Err(hold(state, task_id, &rec, e).await);
         }
-        if let Err(e) = restack::move_branch_back(&ctx.worktree, &rec.branch, &tip, &rec.original_tip).await {
+        if let Err(e) = move_branch_ref_back(&ctx, &rec, &tip, &rec.original_tip).await {
             return Err(hold(state, task_id, &rec, e).await);
         }
     } else if let Err(dirty) = require_idle_checkout(&ctx, &rec, &tip).await {
-        // An interruption between moving the branch back and the files
-        // following it leaves the recovered candidate's files over the
-        // original candidate. Finish that restore only when it is provably
-        // this rollback's; anything else stays on hold.
+        // A previous version could be interrupted after moving the branch ref
+        // but while restoring files. Confirm that this is the recorded
+        // rollback, then leave every file and index entry untouched.
         if let Err(e) = finish_interrupted_restore(&ctx, &rec).await {
-            return Err(hold(state, task_id, &rec, format!("{dirty}, and it is not an interrupted restore of this rollback: {e}. Save or discard those changes, then roll back again")).await);
+            return Err(hold(state, task_id, &rec, format!("{dirty}, and it is not a recorded reference-only rollback: {e}. Preserve and inspect the Checkout before retrying")).await);
         }
     }
     #[cfg(test)]
@@ -1603,14 +1686,22 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
         }
     })?;
     retire_own_backup(&ctx.repo, task_id, &rec, "The recovery is rolled back and recorded").await?;
-    Ok(Outcome { task_id, recovery: task_of(state, task_id).await?.candidate_recovery.unwrap_or(rec), already_done: false, resumed })
+    Ok(Outcome {
+        task_id,
+        recovery: task_of(state, task_id).await?.candidate_recovery.unwrap_or(rec),
+        already_done: false,
+        resumed,
+        notice: Some(rollback_checkout_notice()),
+    })
 }
 
-/// Complete a rollback interrupted after the branch ref was moved back to the
-/// original candidate but before the index and files followed. The candidate
-/// they still hold must be this recovery's own: its kept recovered-candidate
-/// reference, which a rollback writes before it moves the branch, agreeing
-/// with the record (or, before the record has one, being its verified replay).
+fn rollback_checkout_notice() -> String {
+    "The branch reference and Task metadata were rolled back. Checkout files and index were intentionally left untouched to avoid overwriting external edits; inspect the preserved changes before another Run, commit, or Checkout cleanup.".to_string()
+}
+
+/// Complete a rollback interrupted after the branch ref was moved back. The
+/// recovered-candidate reference must prove which candidate this rollback
+/// began from. This confirmation never writes the Checkout index or files.
 async fn finish_interrupted_restore(ctx: &Ctx, rec: &CandidateRecovery) -> Result<(), String> {
     if rec.phase != CandidateRecoveryPhase::RollingBack {
         return Err("no rollback of this recovery has moved the branch".to_string());
@@ -1627,15 +1718,20 @@ async fn finish_interrupted_restore(ctx: &Ctx, rec: &CandidateRecovery) -> Resul
         None if is_the_replay(&ctx.repo, rec, &recovered).await? => {}
         None => return Err(format!("{} holds {recovered}, which is not this recovery's verified replay", rec.recovered_ref)),
     }
-    restack::finish_branch_restore(&ctx.worktree, &rec.branch, &recovered, &rec.original_tip).await?;
-    require_idle_checkout(ctx, rec, &rec.original_tip).await
+    let state = restack::worktree_state(&ctx.worktree).await?;
+    let branch_ref = format!("refs/heads/{}", rec.branch);
+    if state.head_ref.as_deref() != Some(branch_ref.as_str()) || state.head != rec.original_tip {
+        return Err(format!("the registered Checkout is not on {branch_ref} at the original candidate {}", rec.original_tip));
+    }
+    if let Some(operation) = state.in_progress {
+        return Err(format!("the registered Checkout is in the middle of a {operation}; no files were changed"));
+    }
+    Ok(())
 }
 
-/// Before a recovered candidate is published, prove its complete outgoing
-/// ancestry is the recovered Task delta on the verified target and nothing
-/// inherited: the target is an ancestor, and the commits and paths above it
-/// are exactly the ones the recovery verified, plus only follow-up commits
-/// that pass [`verify_follow_ups`]. A Task without a finished recovery is not
+/// Before a recovered candidate is published, prove its outgoing ancestry is
+/// exactly the recovered Task delta. Recovered candidates cannot include
+/// descendant follow-up commits. A Task without a finished recovery is not
 /// affected.
 pub async fn verify_outgoing_ancestry(
     state: &crate::AppState,
@@ -1651,90 +1747,23 @@ pub async fn verify_outgoing_ancestry(
     let refuse = |why: String| {
         format!("The recovered candidate's outgoing ancestry is not the verified Task delta, so nothing was published: {why}.")
     };
-    if !restack::is_ancestor(repo, &rec.target_oid, tip).await.map_err(&refuse)? {
-        return Err(refuse(format!("{tip} does not contain the verified base {}", rec.target_oid)));
-    }
     let Some(recovered) = rec.recovered_tip.as_deref() else {
         return Err(refuse("the recovery records no recovered commit".to_string()));
     };
-    if tip == recovered {
-        let commits = restack::commits_in(repo, &rec.target_oid, tip).await.map_err(&refuse)?;
-        if commits.len() as u32 != rec.commits {
-            return Err(refuse(format!("{} commits are outgoing, the Task's delta has {}", commits.len(), rec.commits)));
-        }
-        let mut expected = rec.paths.clone();
-        expected.sort();
-        if diff_names(repo, &rec.target_oid, tip).await.map_err(&refuse)? != expected {
-            return Err(refuse("the outgoing paths differ from the Task's own delta".to_string()));
-        }
-    } else if !restack::is_ancestor(repo, recovered, tip).await.map_err(&refuse)? {
-        return Err(refuse(format!("{tip} does not build on the recovered candidate {recovered}")));
-    } else {
-        verify_follow_ups(repo, &task, rec, recovered, tip).await.map_err(&refuse)?;
+    if tip != recovered {
+        return Err(refuse(format!("{tip} is not the exact recovered candidate {recovered}; recovered candidates cannot include follow-up commits")));
     }
-    Ok(())
-}
-
-/// The commits above the recovered candidate (`recovered..tip`) may be
-/// published only as follow-ups a person approved after the recovery, and
-/// only when each one is the Task's own new work: the approval current now
-/// names exactly `tip` and was made in an arrival after the recovery began;
-/// the range is a single line of non-merge commits on the recovered
-/// candidate, so no historical commit is merged back in; no commit in it is
-/// reachable from, or the same patch as a commit of, the original candidate's
-/// history (the dependency's squashed commits and anything else it
-/// inherited); and every path any of its commits changes is in the outgoing
-/// diff the person approved, so an intermediate change that a later commit
-/// undoes cannot travel in history without appearing in that diff.
-async fn verify_follow_ups(
-    repo: &Path,
-    task: &Task,
-    rec: &CandidateRecovery,
-    recovered: &str,
-    tip: &str,
-) -> Result<(), String> {
-    let fresh = task.human_review.current_decision().is_some_and(|e| {
-        e.decision == crate::domain::task::HumanReviewDecision::Approved
-            && e.approved_tip.as_deref() == Some(tip)
-            && e.arrival > rec.arrival_before
-    });
-    if !fresh {
-        return Err(format!(
-            "{tip} adds commits above the recovered candidate {recovered}, and no Human approval made after the recovery names exactly {tip}"
-        ));
+    if !restack::is_ancestor(repo, &rec.target_oid, tip).await.map_err(&refuse)? {
+        return Err(refuse(format!("{tip} does not contain the verified base {}", rec.target_oid)));
     }
-    let merges = restack::merges_between(repo, recovered, tip).await?;
-    if let Some(merge) = merges.first() {
-        return Err(format!("{merge} above the recovered candidate is a merge and may bring back historical commits"));
+    let commits = restack::commits_in(repo, &rec.target_oid, tip).await.map_err(&refuse)?;
+    if commits.len() as u32 != rec.commits {
+        return Err(refuse(format!("{} commits are outgoing, the Task's delta has {}", commits.len(), rec.commits)));
     }
-    let follow_ups = restack::commits_in(repo, recovered, tip).await?;
-    let new = restack::git_text(
-        repo,
-        &["rev-list", "--count", tip, &format!("^{recovered}"), &format!("^{}", rec.original_tip)],
-    )
-    .await?;
-    if new.trim() != follow_ups.len().to_string() {
-        return Err(format!("{tip} carries commits of the original candidate's history above the recovered candidate"));
-    }
-    let cherry = restack::git_text(repo, &["cherry", &rec.original_tip, tip, recovered]).await?;
-    if let Some(line) = cherry.lines().find(|l| l.starts_with('-')) {
-        let commit = line.trim_start_matches('-').trim();
-        return Err(format!(
-            "{commit} above the recovered candidate repeats a commit of the original candidate's history"
-        ));
-    }
-    let outgoing = diff_names(repo, &rec.target_oid, tip).await?;
-    for commit in &follow_ups {
-        let touched = restack::git_entries(
-            repo,
-            &["diff-tree", "--no-commit-id", "--name-only", "-z", "-r", "--no-renames", "--no-ext-diff", commit],
-        )
-        .await?;
-        if let Some(path) = touched.iter().find(|p| outgoing.binary_search(p).is_err()) {
-            return Err(format!(
-                "{commit} above the recovered candidate changes {path}, which the outgoing diff does not show"
-            ));
-        }
+    let mut expected = rec.paths.clone();
+    expected.sort();
+    if diff_names(repo, &rec.target_oid, tip).await.map_err(&refuse)? != expected {
+        return Err(refuse("the outgoing paths differ from the Task's own delta".to_string()));
     }
     Ok(())
 }

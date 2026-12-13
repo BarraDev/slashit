@@ -5141,6 +5141,7 @@ impl TaskExecutor {
             Err(
                 refusal @ (crate::lifecycle::TerminalizeRefusal::RepositoryUnresolved(_)
                 | crate::lifecycle::TerminalizeRefusal::RepublishPending
+                | crate::lifecycle::TerminalizeRefusal::RecoveredCandidateUnapproved
                 | crate::lifecycle::TerminalizeRefusal::IntegrationUnfinished
                 | crate::lifecycle::TerminalizeRefusal::ReviewFixUnresolved),
             ) => {

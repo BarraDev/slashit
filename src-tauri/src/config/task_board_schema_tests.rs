@@ -25,7 +25,7 @@ use crate::domain::agent_request::{
 };
 use crate::domain::conversation::ExistingCheckoutEvidence;
 use crate::domain::task::{
-    ApprovedExecution, BranchOrigin, CheckoutAdmission, DependencyAdmission,
+    ApprovedExecution, BranchOrigin, CandidateRecovery, CandidateRecoveryPhase, CheckoutAdmission, DependencyAdmission,
     DependencyRequirement, ExecutedApproval, ExternalRef, FixEffect, FixedContent,
     HumanReviewDecision, NewAttemptDecision, PendingRepublish, PrCommentKind, PrReviewApplyResult,
     PrReviewComment, PrReviewDecision, PrReviewItem, PrReviewPlan, QaSignoff, QaStatus,
@@ -218,6 +218,28 @@ fn full_task(project_id: Uuid) -> Task {
     });
     task.base_commit = Some(commit('d'));
     task.branch_origin = Some(BranchOrigin::DefaultBase { branch: Some("main".into()) });
+    task.candidate_recovery = Some(CandidateRecovery {
+        id: Uuid::new_v4(),
+        phase: CandidateRecoveryPhase::RollingBack,
+        hold: Some("recovery fixture hold".into()),
+        branch: "task/full".into(),
+        original_tip: commit('a'),
+        original_base_commit: Some(commit('b')),
+        original_branch_origin: Some(BranchOrigin::Stacked { parent_branch: "parent".into() }),
+        dependency: Uuid::new_v4(),
+        target_branch: "main".into(),
+        target_oid: commit('c'),
+        expected_tree: commit('d'),
+        commits: 2,
+        paths: vec!["a.rs".into(), "b.rs".into()],
+        original_ref: "refs/slashit/candidate-recovery/task/original".into(),
+        recovered_ref: "refs/slashit/candidate-recovery/task/recovered".into(),
+        recovered_tip: Some(commit('e')),
+        replay_marker: Some("slashit-restack/recovery".into()),
+        arrival_before: 4,
+        started_at: at(16),
+        finished_at: Some(at(17)),
+    });
     task.pr_reply_records = vec![crate::domain::pr_reply_history::PrReplyRecord {
         host: "github.com".into(),
         repository: "barradev/slashit".into(),
