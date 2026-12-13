@@ -617,6 +617,52 @@ async fn resuming_a_recovery_in_a_detached_checkout_refuses_and_keeps_the_candid
     }
 }
 
+/// A recovery interrupted after the replay was recorded (`Replayed`), then the
+/// Checkout was detached at the recovered commit: resuming refuses without
+/// moving a ref, the index, the worktree or any approval state, keeps both
+/// candidates, and finishes once the branch is checked out again.
+#[tokio::test]
+async fn resuming_a_replayed_recovery_in_a_detached_checkout_refuses_without_mutation() {
+    let f = fixture().await;
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterReplayRecorded)));
+    apply(&f.state, f.task_id, &f.expected()).await.expect_err("crash");
+    CRASH_AFTER.with(|c| c.set(None));
+    let rec = f.task().await.candidate_recovery.unwrap();
+    assert!(rec.phase == CandidateRecoveryPhase::Replayed, "persisted Replayed state");
+    let recovered = rec.recovered_tip.clone().expect("replay recorded");
+    assert_eq!(f.tip(), recovered);
+    git(&f.worktree, &["checkout", "-q", "--detach", &recovered]);
+    let refs = f.refs();
+    let head = git(&f.worktree, &["rev-parse", "HEAD"]);
+    let status = git(&f.worktree, &["status", "--porcelain"]);
+    let tree = git(&f.worktree, &["write-tree"]);
+    let before = f.task().await;
+
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("detached resume must be refused");
+    assert!(err.contains("does not have") || err.contains("on hold"), "{err}");
+    assert_eq!(f.refs(), refs, "no reference moved");
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&f.worktree, &["status", "--porcelain"]), status);
+    assert_eq!(git(&f.worktree, &["write-tree"]), tree, "index untouched");
+    assert_eq!(git(&f.repo, &["rev-parse", &rec.original_ref]), f.candidate, "the original is preserved");
+    let after = f.task().await;
+    let after_rec = after.candidate_recovery.clone().unwrap();
+    assert!(after_rec.phase == CandidateRecoveryPhase::Replayed && !after_rec.is_recovered());
+    assert_eq!(after_rec.recovered_tip.as_deref(), Some(recovered.as_str()));
+    assert_eq!(after.human_review.arrivals, before.human_review.arrivals, "no arrival");
+    assert_eq!(after.human_review.entries.len(), before.human_review.entries.len());
+    assert!(after.human_review.entries.iter().all(|e| e.decision != HumanReviewDecision::Approved));
+    assert_eq!(after.base_commit, before.base_commit);
+    assert_eq!(after.branch_origin, before.branch_origin);
+
+    git(&f.worktree, &["checkout", "-q", &f.branch]);
+    apply(&f.state, f.task_id, &f.expected()).await.expect("resumes once the branch is checked out");
+    let t = f.task().await;
+    assert!(t.candidate_recovery.as_ref().unwrap().is_recovered());
+    assert_eq!(t.human_review.arrivals, 2);
+    assert_eq!(f.tip(), recovered);
+}
+
 /// Git configuration that names another push destination, or several, makes
 /// the remote the recovery reads back a guess: every check refuses.
 #[tokio::test]
