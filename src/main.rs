@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #![allow(unused_variables)]
+// Host tests render the whole Board card to HTML; its view type is deeply nested.
+#![recursion_limit = "512"]
 
 mod app;
 

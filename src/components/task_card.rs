@@ -80,17 +80,20 @@ pub(crate) enum CardProgress {
 }
 
 /// Progress belongs to active execution only. An inactive Task shows no
-/// percentage at all; a running one shows its measured progress when it has
-/// some, and otherwise an indeterminate bar.
+/// percentage at all. A running one shows a percentage only when it is backed
+/// by measurement: a Worker reports it while Planning or Coding. The QA Review
+/// and QA Fixing phases carry a fixed phase estimate (80% at hand-off) rather
+/// than measured progress, and an auxiliary run such as PR-comment analysis on
+/// a Complete Task reports none of its own, so those show an indeterminate bar.
 ///
-/// "Running" means any run the card's badge reports as working, including an
-/// auxiliary run such as PR-comment analysis on a Complete Task. That is real
-/// execution, so its progress region stays visible. Only the lifecycle phase
+/// "Running" means any run the card's badge reports as working, so an
+/// auxiliary run keeps its progress region visible. Only the lifecycle phase
 /// dot is gated on the phase (see `phase_pulses`).
-pub(crate) fn card_progress(run: Option<RunBadge>, progress: u8) -> CardProgress {
+pub(crate) fn card_progress(run: Option<RunBadge>, phase: &TaskPhase, progress: u8) -> CardProgress {
+    let measured = matches!(phase, TaskPhase::Planning | TaskPhase::Coding);
     match run {
         None => CardProgress::Hidden,
-        Some(_) if progress > 0 => CardProgress::Measured(progress),
+        Some(_) if measured && progress > 0 => CardProgress::Measured(progress),
         Some(_) => CardProgress::Indeterminate,
     }
 }
@@ -163,6 +166,7 @@ pub fn TaskCard(
         {move || if compact.get() {
             view! { <CompactTaskCardContent task=task.clone() badge=run_badge attention=attention /> }.into_any()
         } else {
+            let progress_phase = task.phase.clone();
             view! {
                 <div class="contents">
             // Running indicator (subtle glow bar at top)
@@ -212,7 +216,7 @@ pub fn TaskCard(
             }))}
 
             // Progress only while the Task is being worked on; an idle Task has none.
-            {move || match card_progress(run_badge.get(), overall_progress) {
+            {move || match card_progress(run_badge.get(), &progress_phase, overall_progress) {
                 CardProgress::Hidden => None,
                 CardProgress::Measured(progress) => Some(view! {
                     <div data-testid="task-progress"><CompactProgressBar progress=progress /></div>
@@ -712,40 +716,46 @@ mod compact_card_tests {
 
     #[test]
     fn an_idle_task_shows_no_progress_even_with_a_recorded_percentage() {
-        assert_eq!(card_progress(None, 0), CardProgress::Hidden);
-        assert_eq!(card_progress(None, 40), CardProgress::Hidden);
-        assert_eq!(card_progress(None, 100), CardProgress::Hidden);
+        for phase in [TaskPhase::Idle, TaskPhase::Coding, TaskPhase::QaReview, TaskPhase::Complete] {
+            for progress in [0, 40, 100] {
+                assert_eq!(card_progress(None, &phase, progress), CardProgress::Hidden);
+            }
+        }
     }
 
     #[test]
-    fn a_running_task_shows_measured_progress_when_it_has_some() {
-        assert_eq!(card_progress(Some(RunBadge::Working), 40), CardProgress::Measured(40));
-        assert_eq!(card_progress(Some(RunBadge::Starting), 5), CardProgress::Measured(5));
+    fn a_worker_reported_percentage_is_shown_while_planning_or_coding() {
+        for phase in [TaskPhase::Planning, TaskPhase::Coding] {
+            assert_eq!(card_progress(Some(RunBadge::Working), &phase, 40), CardProgress::Measured(40));
+            assert_eq!(card_progress(Some(RunBadge::Starting), &phase, 5), CardProgress::Measured(5));
+        }
     }
 
     #[test]
     fn a_running_task_without_measured_progress_is_indeterminate() {
-        assert_eq!(card_progress(Some(RunBadge::Working), 0), CardProgress::Indeterminate);
-        assert_eq!(card_progress(Some(RunBadge::Stopping), 0), CardProgress::Indeterminate);
+        assert_eq!(card_progress(Some(RunBadge::Working), &TaskPhase::Coding, 0), CardProgress::Indeterminate);
+        assert_eq!(card_progress(Some(RunBadge::Stopping), &TaskPhase::Coding, 0), CardProgress::Indeterminate);
+    }
+
+    #[test]
+    fn the_fixed_qa_review_estimate_is_not_shown_as_measured_progress() {
+        for phase in [TaskPhase::QaReview, TaskPhase::QaFixing] {
+            assert_eq!(card_progress(Some(RunBadge::Working), &phase, 80), CardProgress::Indeterminate);
+        }
     }
 
     #[test]
     fn a_complete_task_with_an_auxiliary_run_keeps_its_lifecycle_dot_still_and_its_run_working() {
-        // PR-comment analysis projects to Working on a Complete Task: the run's
-        // Working badge pulses and its progress stays visible, but the lifecycle
-        // dot is the Task's own state and must not pulse.
         assert!(!phase_pulses(&TaskPhase::Complete, Some(RunBadge::Working)));
         assert!(run_pulses(Some(RunBadge::Working)));
-        assert_eq!(card_progress(Some(RunBadge::Working), 40), CardProgress::Measured(40));
-        assert_eq!(card_progress(Some(RunBadge::Working), 0), CardProgress::Indeterminate);
+        assert_eq!(card_progress(Some(RunBadge::Working), &TaskPhase::Complete, 100), CardProgress::Indeterminate);
     }
 
     #[test]
-    fn an_inactive_task_shows_a_still_lifecycle_dot_and_no_progress_with_or_without_a_run() {
+    fn an_inactive_task_shows_a_still_lifecycle_dot_with_or_without_a_run() {
         for phase in [TaskPhase::Idle, TaskPhase::Complete, TaskPhase::Failed] {
             assert!(!phase_pulses(&phase, None));
             assert!(!phase_pulses(&phase, Some(RunBadge::Working)));
-            assert_eq!(card_progress(None, 40), CardProgress::Hidden);
         }
     }
 
@@ -774,5 +784,47 @@ mod compact_card_tests {
             assert_eq!(CompactCardLine::of(&task).priority, label);
             assert_eq!(priority_style(&task.priority).0, label);
         }
+    }
+
+    /// Renders the real `TaskCard` to HTML on the host.
+    fn render_card(phase: &str, run: Option<AgentStatus>) -> String {
+        use leptos::tachys::view::RenderHtml;
+        let owner = leptos::reactive::owner::Owner::new();
+        owner.with(|| {
+            let mut task = task("Reply to review", "done", "high");
+            task.phase = serde_json::from_value(serde_json::json!(phase)).unwrap();
+            task.overall_progress = 100;
+            let run = Signal::stored(run);
+            view! { <TaskCard task=task run=Some(run) compact=false /> }.to_html()
+        })
+    }
+
+    #[test]
+    fn a_rendered_complete_card_keeps_its_dot_still_while_the_auxiliary_run_stays_working() {
+        let html = render_card("complete", Some(AgentStatus::Running));
+        // The auxiliary operation's own badge is visible and pulses.
+        assert!(html.contains("data-testid=\"task-run-badge\""), "{html}");
+        assert!(html.contains("data-run=\"working\""), "{html}");
+        assert!(html.contains("px-1.5 py-0.5 text-[10px] font-medium rounded-md bg-blue-500/20 text-blue-300 animate-pulse"), "{html}");
+        // The lifecycle dot is static and no percentage is claimed.
+        assert!(html.contains("Complete"), "{html}");
+        assert!(html.contains("w-1.5 h-1.5 rounded-full bg-current\""), "{html}");
+        assert!(!html.contains("w-1.5 h-1.5 rounded-full bg-current animate-pulse"), "{html}");
+        assert!(!html.contains("100%"), "{html}");
+    }
+
+    #[test]
+    fn a_rendered_complete_card_with_no_run_shows_no_run_badge_or_progress() {
+        let html = render_card("complete", None);
+        assert!(!html.contains("task-run-badge"), "{html}");
+        assert!(!html.contains("task-progress"), "{html}");
+        assert!(!html.contains("animate-pulse"), "{html}");
+    }
+
+    #[test]
+    fn a_rendered_qa_review_card_shows_no_fixed_estimate_percentage() {
+        let html = render_card("qa_review", Some(AgentStatus::Running));
+        assert!(!html.contains("100%"), "{html}");
+        assert!(html.contains("data-progress=\"indeterminate\""), "{html}");
     }
 }
