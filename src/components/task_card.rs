@@ -82,6 +82,11 @@ pub(crate) enum CardProgress {
 /// Progress belongs to active execution only. An inactive Task shows no
 /// percentage at all; a running one shows its measured progress when it has
 /// some, and otherwise an indeterminate bar.
+///
+/// "Running" means any run the card's badge reports as working, including an
+/// auxiliary run such as PR-comment analysis on a Complete Task. That is real
+/// execution, so its progress region stays visible. Only the lifecycle phase
+/// dot is gated on the phase (see `phase_pulses`).
 pub(crate) fn card_progress(run: Option<RunBadge>, progress: u8) -> CardProgress {
     match run {
         None => CardProgress::Hidden,
@@ -102,8 +107,9 @@ pub fn TaskCard(
     /// working only from this, never from the task's status.
     #[prop(default = None)]
     run: Option<Signal<Option<AgentStatus>>>,
-    /// Show only the title, priority, and what needs the user and the run's state, on one line. Read live, so a
-    /// density switch changes this card in place rather than rebuilding it.
+    /// Show only the title, priority, and what needs the user and the run's
+    /// state, on one line. Read live, so a density switch changes this card in
+    /// place rather than rebuilding it.
     #[prop(into)]
     compact: Signal<bool>,
 ) -> impl IntoView {
