@@ -14906,6 +14906,97 @@ mod pr_command_ownership {
         );
     }
 
+    /// A recovered candidate's author cannot be rewritten, and that is
+    /// refused before the task is reserved, before any `jj git export`, and
+    /// before the repository's email, the branch or the remote is touched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recover_private_email_refuses_a_recovered_candidate_before_any_mutation() {
+        use crate::domain::task::{CandidateRecovery, CandidateRecoveryPhase};
+        use tauri::Manager;
+        let _guard = PATH_LOCK.lock().await;
+        let repo = RepoFixture::new();
+        let task_sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+        let mock = MockGh::setup(
+            "https://github.com/testorg/testrepo/pull/80",
+            r#"{"state":"OPEN"}"#,
+        );
+        let (state, _tmp) = build_test_state().await;
+        let executor = attach_test_executor(&state);
+        let task_id = seed_task(
+            &state,
+            repo.checkout.to_str().unwrap(),
+            Some("task-branch"),
+            TaskStatus::InProgress,
+        )
+        .await;
+        {
+            let mut tasks = state.task.tasks.write().await;
+            let task = tasks.get_mut(&task_id).unwrap();
+            task.worktree_path = Some(repo.checkout.to_str().unwrap().to_string());
+            task.candidate_recovery = Some(CandidateRecovery {
+                id: Uuid::new_v4(),
+                phase: CandidateRecoveryPhase::Recovered,
+                hold: None,
+                branch: "task-branch".to_string(),
+                original_tip: task_sha.clone(),
+                original_base_commit: None,
+                original_branch_origin: None,
+                dependency: Uuid::new_v4(),
+                target_branch: "main".to_string(),
+                target_oid: task_sha.clone(),
+                expected_tree: String::new(),
+                commits: 1,
+                paths: Vec::new(),
+                original_ref: "refs/slashit/candidate-recovery/x/y/original".to_string(),
+                recovered_ref: "refs/slashit/candidate-recovery/x/y/recovered".to_string(),
+                recovered_tip: Some(task_sha.clone()),
+                replay_marker: None,
+                arrival_before: 0,
+                started_at: chrono::Utc::now(),
+                finished_at: Some(chrono::Utc::now()),
+            });
+        }
+        let owner_ended = executor
+            .register_fake_running_execution_with_probe_for_test(task_id, || {})
+            .await;
+        let local_email = |dir: &std::path::Path| {
+            StdCommand::new("git")
+                .args(["config", "--local", "--get", "user.email"])
+                .current_dir(dir)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap()
+        };
+        let email_before = local_email(&repo.checkout);
+
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let err = recover_private_email_and_create_pr(
+            GuiMutation::untracked(),
+            app.state(),
+            task_id.to_string(),
+            "recovered+12345@users.noreply.github.com".to_string(),
+        )
+        .await
+        .expect_err("author repair must be refused for a recovered candidate");
+
+        assert!(err.contains("author repair is not supported"), "{err}");
+        assert!(
+            !owner_ended.load(std::sync::atomic::Ordering::SeqCst),
+            "the refusal must come before the task's owner is ended"
+        );
+        assert_eq!(
+            git(&repo.checkout, &["rev-parse", "refs/heads/task-branch"]),
+            task_sha
+        );
+        assert_eq!(
+            local_email(&repo.checkout),
+            email_before,
+            "the repository's author email must not have been changed"
+        );
+        assert!(!mock.read_log().contains("pr\ncreate"), "{}", mock.read_log());
+    }
+
     /// Recovery supplies the whole identity of the commit it rewrites
     /// rather than borrowing a committer name from the machine. The
     /// checkout's own `user.name` is set empty, which shadows any

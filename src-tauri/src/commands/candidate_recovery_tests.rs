@@ -558,6 +558,108 @@ async fn preview_and_apply_refuse_a_detached_task_checkout() {
     assert_eq!(f.tip(), f.candidate);
 }
 
+/// A filesystem that cannot synchronize the board's directory confirms no
+/// record as durable, so recovery starts nothing and continues nothing on it.
+#[tokio::test]
+async fn an_unsyncable_board_directory_is_never_reported_as_durable() {
+    use slashit_durable_fs::{fault, Stage as FsStage};
+    let f = fixture().await;
+    let refs = f.refs();
+    {
+        let _fault = fault::fail_every(FsStage::SyncDirectory, std::io::ErrorKind::Unsupported);
+        let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("unconfirmable durability must not succeed");
+        assert!(err.contains("cannot synchronize directories") && err.contains("No Git change"), "{err}");
+        assert_eq!(f.tip(), f.candidate);
+        assert_eq!(f.refs(), refs, "no reference moved");
+
+        // Resuming does not move Git on such a filesystem either.
+        let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("resume must not run on an unconfirmable board");
+        assert!(err.contains("cannot synchronize directories"), "{err}");
+        assert_eq!(f.refs(), refs);
+        assert_eq!(f.tip(), f.candidate);
+    }
+    apply(&f.state, f.task_id, &f.expected()).await.expect("a filesystem that can answer resumes");
+    assert!(f.task().await.candidate_recovery.unwrap().is_recovered());
+}
+
+/// A recovery interrupted before the replay, then the Checkout was detached:
+/// resuming refuses without moving a ref or the record, keeps the candidate,
+/// and continues once the branch is checked out again.
+#[tokio::test]
+async fn resuming_a_recovery_in_a_detached_checkout_refuses_and_keeps_the_candidate() {
+    for stage in [Stage::AfterIntent, Stage::AfterPreserved] {
+        let f = fixture().await;
+        CRASH_AFTER.with(|c| c.set(Some(stage)));
+        apply(&f.state, f.task_id, &f.expected()).await.expect_err("crash");
+        CRASH_AFTER.with(|c| c.set(None));
+        git(&f.worktree, &["checkout", "-q", "--detach", &f.candidate]);
+        let before = serde_json::to_value(f.task().await).unwrap();
+
+        let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("detached resume must be refused");
+        assert!(err.contains("does not have") || err.contains("on hold"), "{stage:?}: {err}");
+        assert_eq!(f.tip(), f.candidate, "{stage:?}: the candidate is untouched");
+        let rec = f.task().await.candidate_recovery.unwrap();
+        assert_eq!(git(&f.repo, &["rev-parse", &rec.original_ref]), f.candidate, "{stage:?}: the original is preserved");
+        assert!(rec.recovered_tip.is_none() && !f.refs().contains("/recovered"), "{stage:?}: nothing was replayed");
+        let after = f.task().await;
+        assert_eq!(after.human_review.arrivals, 1, "{stage:?}: no arrival");
+        assert_eq!(after.base_commit.as_deref(), Some(f.base.as_str()), "{stage:?}");
+        if after.candidate_recovery.as_ref().unwrap().hold.is_none() {
+            assert_eq!(serde_json::to_value(after).unwrap(), before, "{stage:?}: nothing was recorded");
+        }
+
+        // The actionable fix: check the branch out again, then resume.
+        git(&f.worktree, &["checkout", "-q", &f.branch]);
+        apply(&f.state, f.task_id, &f.expected()).await.unwrap_or_else(|e| panic!("{stage:?}: {e}"));
+        let t = f.task().await;
+        assert!(t.candidate_recovery.as_ref().unwrap().is_recovered(), "{stage:?}");
+        assert_eq!(t.human_review.arrivals, 2, "{stage:?}");
+    }
+}
+
+/// Git configuration that names another push destination, or several, makes
+/// the remote the recovery reads back a guess: every check refuses.
+#[tokio::test]
+async fn an_ambiguous_push_destination_is_refused_before_any_mutation() {
+    let configs: [(&str, Vec<String>); 4] = [
+        ("remote.pushDefault", vec!["config".into(), "remote.pushDefault".into(), "elsewhere".into()]),
+        ("branch pushRemote", vec!["config".into(), "branch.BRANCH.pushRemote".into(), "elsewhere".into()]),
+        ("two push URLs", vec!["config".into(), "--add".into(), "remote.origin.pushurl".into(), "/nonexistent/one.git".into()]),
+        ("pushInsteadOf-free second url", vec!["remote".into(), "set-url".into(), "--add".into(), "--push".into(), "origin".into(), "/nonexistent/two.git".into()]),
+    ];
+    for (name, args) in configs {
+        let f = fixture().await;
+        let args: Vec<String> = args.into_iter().map(|a| a.replace("BRANCH", &f.branch)).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if name == "two push URLs" {
+            // The first push URL must exist so only the second makes it ambiguous.
+            git(&f.repo, &["config", "remote.origin.pushurl", f.origin.to_str().unwrap()]);
+        }
+        if name.starts_with("pushInsteadOf") {
+            git(&f.repo, &["remote", "set-url", "--push", "origin", f.origin.to_str().unwrap()]);
+        }
+        git(&f.repo, &args);
+        let (refs, before) = (f.refs(), serde_json::to_value(f.task().await).unwrap());
+
+        let p = preview(&f.state, f.task_id, None).await.unwrap();
+        assert!(!p.can_apply, "{name}");
+        let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err(name);
+        assert!(err.contains("could not be checked") && err.contains("ambiguous"), "{name}: {err}");
+        assert_eq!(f.tip(), f.candidate, "{name}");
+        assert_eq!(f.refs(), refs, "{name}");
+        assert_eq!(serde_json::to_value(f.task().await).unwrap(), before, "{name}");
+    }
+}
+
+/// A push remote named `origin` that matches the configuration is still read.
+#[tokio::test]
+async fn a_push_configuration_naming_origin_is_not_ambiguous() {
+    let f = fixture().await;
+    git(&f.repo, &["config", "remote.pushDefault", "origin"]);
+    git(&f.repo, &["config", &format!("branch.{}.pushRemote", f.branch), "origin"]);
+    apply(&f.state, f.task_id, &f.expected()).await.expect("origin-only configuration recovers");
+}
+
 #[tokio::test]
 async fn an_interruption_at_any_step_resumes_or_holds_and_never_repeats_the_replay() {
     for stage in [Stage::AfterIntent, Stage::AfterPreserved, Stage::AfterReplay, Stage::AfterReplayRecorded, Stage::AfterRecovered] {
@@ -1187,7 +1289,7 @@ async fn an_unconfirmed_recovery_is_not_reported_done_until_confirmed_durable() 
 
     // Intent, the replay's marker and Replayed are confirmed; the Recovered
     // write is not.
-    let fault = unconfirmed_after(3);
+    let fault = unconfirmed_after(6);
     let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("unconfirmed recovery");
     drop(fault);
     assert!(err.contains("durability is unconfirmed") && err.contains("apply again to confirm"), "{err}");
@@ -1226,7 +1328,7 @@ async fn an_unconfirmed_rollback_is_confirmed_before_git_moves_or_it_reports_don
     assert_eq!(f.tip(), recovered);
 
     // The confirmation succeeds, the RolledBack write is unconfirmed.
-    let fault = unconfirmed_after(1);
+    let fault = unconfirmed_after(2);
     let err = rollback(&f.state, f.task_id).await.expect_err("unconfirmed rolled back");
     drop(fault);
     assert!(err.contains("durability is unconfirmed") && err.contains("roll back again to confirm"), "{err}");

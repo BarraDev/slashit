@@ -1001,6 +1001,26 @@ pub async fn recover_private_email_and_create_pr(
 ) -> Result<String, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
 
+    // A recovered candidate is published only as a descendant of the commit
+    // its recovery verified. A rewritten author is a sibling of that commit,
+    // not a descendant, so the publication check would refuse it after the
+    // branch had already changed. Refuse before anything is reserved, exported
+    // or written: the reservation ends active owners and the export moves refs.
+    let recovered = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_uuid)
+        .and_then(|t| t.candidate_recovery.as_ref())
+        .is_some_and(crate::domain::task::CandidateRecovery::is_recovered);
+    if recovered {
+        return Err(
+            "This task's candidate was recovered onto a new base, so author repair is not supported for recovered candidates. No branch or commit was changed or pushed. A supported author-repair flow must preserve recovered ancestry before this candidate can be published."
+                .to_string(),
+        );
+    }
+
     // This function's own first irreversible side effect is
     // `rewrite_branch_tip_author` below, rewriting the branch's tip commit,
     // so the task is reserved for this flow before it: any active owner is
@@ -1057,25 +1077,6 @@ pub async fn recover_private_email_and_create_pr(
         return Err(
             "The task's branch changed since you approved it, so its author was not rewritten and \
              nothing was pushed. Review the branch as it is and approve it again to continue."
-                .to_string(),
-        );
-    }
-
-    // A recovered candidate is published only as a descendant of the commit
-    // its recovery verified. A rewritten author is a sibling of that commit,
-    // not a descendant, so the publication check would refuse it after the
-    // branch had already changed. Refuse here instead, before anything moves.
-    let recovered = state
-        .task
-        .tasks
-        .read()
-        .await
-        .get(&task_uuid)
-        .and_then(|t| t.candidate_recovery.as_ref())
-        .is_some_and(crate::domain::task::CandidateRecovery::is_recovered);
-    if recovered {
-        return Err(
-            "This task's candidate was recovered onto a new base, so author repair is not supported for recovered candidates. No branch or commit was changed or pushed. A supported author-repair flow must preserve recovered ancestry before this candidate can be published."
                 .to_string(),
         );
     }
@@ -9871,6 +9872,32 @@ async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<
     }))
 }
 
+/// Refuse when Git configuration names a push destination other than the
+/// `origin` the publication push is addressed to: a branch-level `pushRemote`
+/// or `remote.pushDefault` that differs says the person means to push
+/// elsewhere, and the remote read back must not be a guess about which.
+async fn refuse_ambiguous_push_destination(
+    working_dir: &str,
+    git_dir: &Option<String>,
+    branch: &str,
+) -> Result<(), String> {
+    let mut args: Vec<&str> = git_dir.iter().map(String::as_str).collect();
+    args.extend(["config", "--list", "-z"]);
+    let listing = run_cmd_exact("git", &args, working_dir)
+        .await
+        .map_err(|e| format!("could not read the Git push configuration: {}", redact_urls_in(&e)))?;
+    let branch_key = format!("branch.{branch}.pushremote");
+    for entry in listing.split('\0').filter(|e| !e.is_empty()) {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if (key == branch_key || key == "remote.pushdefault") && value != "origin" {
+            return Err(format!(
+                "Git configuration sends pushes to '{value}' ({key}), not origin, so where a push would go is ambiguous"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The commit `branch` is at on the remote a push to `origin` writes to,
 /// read from that remote itself; `None` when it has no such branch.
 ///
@@ -9880,14 +9907,21 @@ async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<
 pub(crate) async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
     let git_dir = jj_git_dir_arg(working_dir).await?;
+    refuse_ambiguous_push_destination(working_dir, &git_dir, branch).await?;
     let mut get_url: Vec<&str> = git_dir.iter().map(String::as_str).collect();
-    get_url.extend(["remote", "get-url", "--push", "origin"]);
-    let url = run_cmd("git", &get_url, working_dir).await.map_err(|e| {
+    get_url.extend(["remote", "get-url", "--push", "--all", "origin"]);
+    let urls = run_cmd("git", &get_url, working_dir).await.map_err(|e| {
         format!(
             "could not find where origin's pushes go: {}",
             redact_urls_in(&e)
         )
     })?;
+    // `git push origin` writes to every push URL, so a single one is the only
+    // destination whose branch this can read back.
+    let mut urls = urls.lines().map(str::trim).filter(|u| !u.is_empty());
+    let (Some(url), None) = (urls.next().map(str::to_string), urls.next()) else {
+        return Err("origin has no single push URL, so where a push would go is ambiguous".to_string());
+    };
     let refname = format!("refs/heads/{branch}");
     let mut ls_remote: Vec<&str> = git_dir.iter().map(String::as_str).collect();
     ls_remote.extend(["ls-remote", "--heads", "--", url.as_str(), refname.as_str()]);

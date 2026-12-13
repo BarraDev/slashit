@@ -841,6 +841,22 @@ impl std::fmt::Display for WriteFailure {
     }
 }
 
+/// Whether the directory that holds the Task board can be synchronized here.
+/// A board write on a filesystem that cannot is visible but unconfirmed
+/// (`DirectorySync::Unsupported`), and recovery orders its Git steps after
+/// recorded intent, so it neither starts nor continues on such a filesystem
+/// rather than counting that write as durable.
+fn board_directory_is_durable(state: &crate::AppState, project_id: Uuid) -> Result<(), String> {
+    match state.storage.board_directory_sync(project_id) {
+        Ok(slashit_durable_fs::DirectorySync::Synced) => Ok(()),
+        Ok(slashit_durable_fs::DirectorySync::Unsupported) => Err(
+            "The filesystem holding the Task board cannot synchronize directories, so a recovery record cannot be confirmed durable; no recovery step was taken."
+                .to_string(),
+        ),
+        Err(e) => Err(format!("The Task board's directory could not be synchronized, so durability cannot be confirmed: {e}")),
+    }
+}
+
 /// Run `change` on the Task in one durable write; `false` from it, or a Task
 /// that is gone, writes nothing and is an error. A write that replaced the
 /// board but could not confirm it durable is reported as such, never as
@@ -857,8 +873,14 @@ where
         }
         changed
     };
+    let project_id = state.task.tasks.read().await.get(&task_id).map(|t| t.project_id);
     match crate::lifecycle::record_typed_if_changed(&state.task.tasks, &state.storage, task_id, &revise).await {
-        Ok(true) => Ok(()),
+        // The board save itself reports success on a filesystem that cannot
+        // synchronize directories; that is not a confirmed durable record.
+        Ok(true) => match project_id.map(|p| board_directory_is_durable(state, p)) {
+            Some(Err(e)) => Err(WriteFailure::PublishedNotDurable(e)),
+            _ => Ok(()),
+        },
         Ok(false) => Err(WriteFailure::Changed),
         // A refused change writes nothing, whatever the save would have said.
         Err(_) if !applied.load(Ordering::SeqCst) => Err(WriteFailure::Changed),
