@@ -1502,6 +1502,154 @@ async fn changes_scope(driver: &WebDriver, agent: &FakeAgent, repository: &GitFi
     if !heading.contains(&later[..12]) || !heading.contains("not approved") {
         bail!("the board's Diff does not name the approved commit and the uncommitted edits: {heading}");
     }
+    check_diff_viewer_controls(driver).await
+}
+
+const DIFF_MAXIMIZE: &str = "[data-testid=\"diff-maximize\"]";
+const DIFF_TALLER: &str = "[data-testid=\"diff-taller\"]";
+const DIFF_SHORTER: &str = "[data-testid=\"diff-shorter\"]";
+const DIFF_WRAP: &str = "[data-testid=\"diff-wrap\"]";
+const DIFF_LINES: &str = "[data-testid=\"diff-lines\"]";
+
+/// The state of the diff viewer open in the modal: its box, its file list's
+/// selection, and the height limit its file list sits under.
+const DIFF_VIEWER_STATE: &str = r#"
+    const viewer = document.querySelector('[data-testid="diff-viewer"]');
+    const pane = document.querySelector('[data-testid="diff-files"]');
+    const box = viewer.getBoundingClientRect();
+    const current = document.querySelector('[data-testid="diff-file-nav-item"][aria-current="true"]');
+    return {
+        current: current ? current.dataset.path : null,
+        viewerWidth: box.width,
+        viewerHeight: box.height,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        paneMaxHeight: parseFloat(getComputedStyle(pane.parentElement).maxHeight),
+        pressed: document.querySelector('[data-testid="diff-maximize"]').getAttribute('aria-pressed'),
+    };
+"#;
+
+/// The old and new gutter cells of one added line and one removed line.
+const DIFF_GUTTERS: &str = r#"
+    const cells = (row) => row ? [...row.children].slice(0, 2).map((c) => c.textContent.trim()) : null;
+    return {
+        added: cells(document.querySelector('[data-line-kind="addition"]')),
+        removed: cells(document.querySelector('[data-line-kind="deletion"]')),
+    };
+"#;
+
+async fn diff_viewer_state(driver: &WebDriver) -> Result<Value> {
+    Ok(driver.execute(DIFF_VIEWER_STATE, vec![]).await?.json().clone())
+}
+
+fn number_at(state: &Value, key: &str) -> Result<f64> {
+    state
+        .get(key)
+        .and_then(Value::as_f64)
+        .with_context(|| format!("the diff viewer reports no {key}: {state}"))
+}
+
+fn same_file(before: &Value, after: &Value) -> Result<()> {
+    if before.get("current") != after.get("current") {
+        bail!("the viewer moved from file {:?} to {:?}", before.get("current"), after.get("current"));
+    }
+    Ok(())
+}
+
+fn fills_window(state: &Value) -> Result<()> {
+    let (width, height) = (number_at(state, "viewerWidth")?, number_at(state, "viewerHeight")?);
+    let (inner_width, inner_height) = (number_at(state, "innerWidth")?, number_at(state, "innerHeight")?);
+    if width < inner_width - 40.0 || height < inner_height - 40.0 {
+        bail!("the maximized viewer is {width}x{height} in a {inner_width}x{inner_height} window");
+    }
+    Ok(())
+}
+
+/// The board's Diff viewer: gutters tell the old and new sides apart, resize
+/// and maximize keep the file the reader is on, and wrapping switches on. The
+/// window is then made small, and maximizing still fills it.
+async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
+    let gutters = driver.execute(DIFF_GUTTERS, vec![]).await?.json().clone();
+    let digits = |cell: Option<&Value>| cell.and_then(Value::as_str).is_some_and(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    let empty = |cell: Option<&Value>| cell.and_then(Value::as_str) == Some("");
+    let added = gutters.get("added").and_then(Value::as_array).map(Vec::as_slice);
+    let removed = gutters.get("removed").and_then(Value::as_array).map(Vec::as_slice);
+    // The board's Diff holds only added files here, so a removed line is
+    // checked only when one is shown; the host tests cover the old side.
+    let Some(added) = added else {
+        bail!("the diff has no added line to read gutters from: {gutters}");
+    };
+    if !(empty(added.first()) && digits(added.get(1))) {
+        bail!("an added line does not show only its new line number: {added:?}");
+    }
+    if let Some(removed) = removed {
+        if !(digits(removed.first()) && empty(removed.get(1))) {
+            bail!("a removed line does not show only its old line number: {removed:?}");
+        }
+    }
+
+    let start = diff_viewer_state(driver).await?;
+    click(driver, DIFF_MAXIMIZE, "Maximize").await?;
+    let maximized = diff_viewer_state(driver).await?;
+    if maximized.get("pressed").and_then(Value::as_str) != Some("true") {
+        bail!("Maximize does not report that the viewer is maximized: {maximized}");
+    }
+    fills_window(&maximized)?;
+    same_file(&start, &maximized)?;
+    if attribute(driver, DIFF_TALLER, "disabled").await?.is_none() {
+        bail!("Taller is still offered while the viewer is maximized");
+    }
+    click(driver, DIFF_MAXIMIZE, "Restore").await?;
+    let restored = diff_viewer_state(driver).await?;
+    if restored.get("pressed").and_then(Value::as_str) != Some("false") {
+        bail!("Restore does not report that the viewer is back in the modal: {restored}");
+    }
+    if number_at(&restored, "viewerHeight")? >= number_at(&restored, "innerHeight")? - 40.0 {
+        bail!("the restored viewer still fills the window: {restored}");
+    }
+    same_file(&start, &restored)?;
+
+    // Taller and shorter change the file list's limit, one step at a time.
+    click(driver, DIFF_TALLER, "Taller").await?;
+    let taller = diff_viewer_state(driver).await?;
+    click(driver, DIFF_SHORTER, "Shorter").await?;
+    click(driver, DIFF_SHORTER, "Shorter").await?;
+    let shorter = diff_viewer_state(driver).await?;
+    if attribute(driver, DIFF_SHORTER, "disabled").await?.is_none() {
+        bail!("Shorter is still offered at its shortest size");
+    }
+    let (short, default, tall) = (
+        number_at(&shorter, "paneMaxHeight")?,
+        number_at(&start, "paneMaxHeight")?,
+        number_at(&taller, "paneMaxHeight")?,
+    );
+    if !(short < default && default < tall) {
+        bail!("the size steps do not order shorter {short}px, default {default}px, taller {tall}px");
+    }
+    same_file(&start, &shorter)?;
+    same_file(&start, &taller)?;
+
+    // Wrapping is a switch on the diff's own lines.
+    click(driver, DIFF_WRAP, "Wrap").await?;
+    let wrapped = attribute(driver, DIFF_LINES, "class").await?.unwrap_or_default();
+    if !wrapped.contains("whitespace-pre-wrap") {
+        bail!("Wrap does not wrap the diff's lines: {wrapped}");
+    }
+    click(driver, DIFF_WRAP, "No wrap").await?;
+    let unwrapped = attribute(driver, DIFF_LINES, "class").await?.unwrap_or_default();
+    if unwrapped.contains("whitespace-pre-wrap") {
+        bail!("No wrap leaves the diff's lines wrapped: {unwrapped}");
+    }
+
+    // A small window: maximizing still fills it, and the file is unchanged.
+    driver.set_window_rect(0, 0, 900, 600).await.context("could not size the window small")?;
+    click(driver, DIFF_MAXIMIZE, "Maximize in a small window").await?;
+    let small = diff_viewer_state(driver).await?;
+    fills_window(&small)?;
+    same_file(&start, &small)?;
+    click(driver, DIFF_MAXIMIZE, "Restore in a small window").await?;
+    let small_restored = diff_viewer_state(driver).await?;
+    same_file(&start, &small_restored)?;
     Ok(())
 }
 

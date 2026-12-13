@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use std::collections::HashMap;
+use std::ops::Range;
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -25,7 +26,16 @@ struct DiffFile {
 #[derive(Clone, Debug)]
 struct DiffLine {
     kind: LineKind,
-    content: String,
+    /// Line number on the old side, for deletions and context lines.
+    old_no: Option<usize>,
+    /// Line number on the new side, for additions and context lines.
+    new_no: Option<usize>,
+    /// The line without its `+`/`-`/space marker (the whole line for headers
+    /// and notes).
+    text: String,
+    /// The bytes of `text` that differ from the paired line on the other side
+    /// of the change. `None` when the whole line changed or nothing paired.
+    changed: Option<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,7 +43,23 @@ enum LineKind {
     Addition,
     Deletion,
     Context,
+    /// A hunk header, or a file's `---`/`+++` header.
     Header,
+    /// Anything else git prints: `index`/mode lines before a hunk, and the
+    /// `\ No newline at end of file` marker.
+    Note,
+}
+
+impl LineKind {
+    fn name(&self) -> &'static str {
+        match self {
+            LineKind::Addition => "addition",
+            LineKind::Deletion => "deletion",
+            LineKind::Context => "context",
+            LineKind::Header => "header",
+            LineKind::Note => "note",
+        }
+    }
 }
 
 fn parse_diff(raw: &str) -> Vec<DiffFile> {
@@ -64,34 +90,113 @@ fn parse_diff(raw: &str) -> Vec<DiffFile> {
                 deletions: 0,
                 lines: Vec::new(),
             };
-            for line in block.iter().skip(1) {
-                if line.starts_with("@@") || line.starts_with("+++") || line.starts_with("---") {
-                    file.lines.push(DiffLine {
-                        kind: LineKind::Header,
-                        content: line.to_string(),
-                    });
-                } else if line.starts_with('+') {
-                    file.additions += 1;
-                    file.lines.push(DiffLine {
-                        kind: LineKind::Addition,
-                        content: line.to_string(),
-                    });
-                } else if line.starts_with('-') {
-                    file.deletions += 1;
-                    file.lines.push(DiffLine {
-                        kind: LineKind::Deletion,
-                        content: line.to_string(),
-                    });
-                } else {
-                    file.lines.push(DiffLine {
-                        kind: LineKind::Context,
-                        content: line.to_string(),
-                    });
-                }
-            }
+            parse_body(&block[1..], &mut file);
+            mark_changed_pairs(&mut file.lines);
             file
         })
         .collect()
+}
+
+/// The old and new line numbers a hunk header (`@@ -a[,b] +c[,d] @@`) starts at.
+fn parse_hunk_start(line: &str) -> Option<(usize, usize)> {
+    let mut parts = line.split_whitespace().skip(1);
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let start = |range: &str| range.split(',').next()?.parse::<usize>().ok();
+    Some((start(old)?, start(new)?))
+}
+
+/// Classify a file's body lines and count its additions and deletions. Inside
+/// a hunk every `+`/`-` line is content, so a removed line such as `-- note`
+/// (rendered `--- note`) counts as a deletion, not as a file header.
+fn parse_body(body: &[&str], file: &mut DiffFile) {
+    let mut in_hunk = false;
+    // The next old and new line numbers, from the current hunk header.
+    let mut next: Option<(usize, usize)> = None;
+    for &line in body {
+        let mut entry = DiffLine {
+            kind: LineKind::Note,
+            old_no: None,
+            new_no: None,
+            text: line.to_string(),
+            changed: None,
+        };
+        if line.starts_with("@@") {
+            in_hunk = true;
+            next = parse_hunk_start(line);
+            entry.kind = LineKind::Header;
+        } else if !in_hunk {
+            if line.starts_with("+++") || line.starts_with("---") {
+                entry.kind = LineKind::Header;
+            }
+        } else if let Some(text) = line.strip_prefix('+') {
+            file.additions += 1;
+            entry.kind = LineKind::Addition;
+            entry.text = text.to_string();
+            entry.new_no = next.map(|(_, new)| new);
+            next = next.map(|(old, new)| (old, new + 1));
+        } else if let Some(text) = line.strip_prefix('-') {
+            file.deletions += 1;
+            entry.kind = LineKind::Deletion;
+            entry.text = text.to_string();
+            entry.old_no = next.map(|(old, _)| old);
+            next = next.map(|(old, new)| (old + 1, new));
+        } else if !line.starts_with('\\') {
+            entry.kind = LineKind::Context;
+            entry.text = line.strip_prefix(' ').unwrap_or(line).to_string();
+            entry.old_no = next.map(|(old, _)| old);
+            entry.new_no = next.map(|(_, new)| new);
+            next = next.map(|(old, new)| (old + 1, new + 1));
+        }
+        file.lines.push(entry);
+    }
+}
+
+/// Pair each run of deleted lines with the run of added lines right after it,
+/// line by line, and mark the text that differs within each pair.
+fn mark_changed_pairs(lines: &mut [DiffLine]) {
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != LineKind::Deletion {
+            i += 1;
+            continue;
+        }
+        let removed = i;
+        while i < lines.len() && lines[i].kind == LineKind::Deletion {
+            i += 1;
+        }
+        let added = i;
+        while i < lines.len() && lines[i].kind == LineKind::Addition {
+            i += 1;
+        }
+        for k in 0..(added - removed).min(i - added) {
+            let (old_span, new_span) = changed_span(&lines[removed + k].text, &lines[added + k].text);
+            for (idx, span) in [(removed + k, old_span), (added + k, new_span)] {
+                let whole = 0..lines[idx].text.len();
+                if !span.is_empty() && span != whole {
+                    lines[idx].changed = Some(span);
+                }
+            }
+        }
+    }
+}
+
+/// The byte ranges that differ between two lines: whatever they share at the
+/// start and at the end is left unmarked, and the middle is marked on each side.
+fn changed_span(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    let shorter = old_chars.len().min(new_chars.len());
+    let prefix = (0..shorter).take_while(|&i| old_chars[i] == new_chars[i]).count();
+    let suffix = (0..shorter - prefix)
+        .take_while(|&i| old_chars[old_chars.len() - 1 - i] == new_chars[new_chars.len() - 1 - i])
+        .count();
+    let span = |chars: &[char]| {
+        let start: usize = chars[..prefix].iter().map(|c| c.len_utf8()).sum();
+        let middle: usize = chars[prefix..chars.len() - suffix].iter().map(|c| c.len_utf8()).sum();
+        start..start + middle
+    };
+    (span(&old_chars), span(&new_chars))
 }
 
 /// One file block's display path, derived from git's actual output contract
@@ -375,6 +480,72 @@ pub struct DiffViewMemory {
     pub anchor: Option<DiffAnchor>,
     /// Files the reader collapsed (`true`) or expanded (`false`), by path.
     pub collapsed: HashMap<String, bool>,
+    /// How the reader sized the viewer and whether it wraps long lines.
+    pub layout: ViewLayout,
+}
+
+/// The viewer's size and wrapping, as the reader set them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewLayout {
+    pub maximized: bool,
+    /// Steps from the viewer's default height: `-1` shorter, `1` taller.
+    pub height_step: i8,
+    pub wrap: bool,
+}
+
+/// The height the file list and diff share at a given step from the default.
+fn height_class(step: i8, default: &'static str) -> &'static str {
+    match step {
+        -1 => "max-h-[35vh]",
+        1 => "max-h-[calc(100vh-10rem)]",
+        _ => default,
+    }
+}
+
+/// The text inside a changed line split around its changed range, when the
+/// range still falls on character boundaries of `text`.
+fn split_around(text: &str, changed: Range<usize>) -> Option<(&str, &str, &str)> {
+    let before = text.get(..changed.start)?;
+    let middle = text.get(changed.start..changed.end)?;
+    let after = text.get(changed.end..)?;
+    Some((before, middle, after))
+}
+
+/// One diff line: its gutters, its marker and its text, with the changed
+/// part of the text marked.
+fn render_line(line: &DiffLine) -> AnyView {
+    let (row, marker, mark) = match line.kind {
+        LineKind::Addition => ("bg-emerald-500/10 text-emerald-300 border-emerald-500/70", "+", "bg-emerald-400/30 rounded-sm"),
+        LineKind::Deletion => ("bg-red-500/10 text-red-300 border-red-500/70", "-", "bg-red-400/30 rounded-sm"),
+        LineKind::Context => ("text-white/50 border-transparent", "", ""),
+        LineKind::Header => ("bg-blue-500/10 text-blue-300 border-transparent", "", ""),
+        LineKind::Note => ("text-white/35 border-transparent italic", "", ""),
+    };
+    let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+    let text = match line.changed.clone().and_then(|c| split_around(&line.text, c)) {
+        Some((before, middle, after)) => {
+            let (before, middle, after) = (before.to_string(), middle.to_string(), after.to_string());
+            view! {
+                <span>{before}</span>
+                <span class=mark data-changed="true">{middle}</span>
+                <span>{after}</span>
+            }
+            .into_any()
+        }
+        None => line.text.clone().into_any(),
+    };
+    view! {
+        <div
+            class=format!("flex min-h-[1.25rem] border-l-2 {row}")
+            data-line-kind=line.kind.name()
+        >
+            <span data-testid="diff-line-old" class="w-12 shrink-0 select-none pr-2 text-right text-white/25">{number(line.old_no)}</span>
+            <span data-testid="diff-line-new" class="w-12 shrink-0 select-none pr-2 text-right text-white/25">{number(line.new_no)}</span>
+            <span class="w-4 shrink-0 select-none text-center">{marker}</span>
+            <span class="flex-1 min-w-0 pr-3">{text}</span>
+        </div>
+    }
+    .into_any()
 }
 
 /// How far short of a section's top a scroll position may be and still count
@@ -492,6 +663,21 @@ pub fn DiffViewer(
 
     let memory = memory.unwrap_or_else(|| StoredValue::new(DiffViewMemory::default()));
     let paths = StoredValue::new(files.iter().map(|f| f.path.clone()).collect::<Vec<_>>());
+
+    // How the reader sized the viewer and whether it wraps. The signals drive
+    // this rendering; the memory keeps the choice across a refresh.
+    let layout = memory.with_value(|m| m.layout);
+    let maximized = RwSignal::new(layout.maximized);
+    let height_step = RwSignal::new(layout.height_step.clamp(-1, 1));
+    let wrap = RwSignal::new(layout.wrap);
+    Effect::new(move |_| {
+        let now = ViewLayout {
+            maximized: maximized.get(),
+            height_step: height_step.get(),
+            wrap: wrap.get(),
+        };
+        memory.try_update_value(|m| m.layout = now);
+    });
 
     let default_collapsed = read_default_collapsed();
     let file_signals: Vec<RwSignal<bool>> = files
@@ -649,7 +835,16 @@ pub fn DiffViewer(
     });
 
     view! {
-        <div class="diff-viewer flex flex-col gap-3 min-h-0">
+        // Maximizing is a fixed overlay on this same element, so the file
+        // list, the scroll position and the selection stay mounted.
+        <div
+            data-testid="diff-viewer"
+            class=move || if maximized.get() {
+                "diff-viewer fixed inset-4 z-50 flex flex-col gap-3 min-h-0 p-4 rounded-2xl bg-[#0e0e16] border border-white/[0.08] shadow-2xl"
+            } else {
+                "diff-viewer flex flex-col gap-3 min-h-0"
+            }
+        >
             // Summary header — compact, with global actions
             <div class="rounded-lg bg-white/[0.03] border border-white/[0.06]">
                 <div class="flex items-center gap-3 px-3 py-2 flex-wrap">
@@ -659,7 +854,7 @@ pub fn DiffViewer(
                     <span class="text-sm text-emerald-400 font-mono">{"+"}{total_additions}</span>
                     <span class="text-sm text-red-400 font-mono">{"-"}{total_deletions}</span>
 
-                    <div class="ml-auto flex items-center gap-1">
+                    <div class="ml-auto flex items-center gap-1 flex-wrap">
                         <button
                             class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors"
                             on:click=expand_all
@@ -670,6 +865,38 @@ pub fn DiffViewer(
                             on:click=collapse_all
                             title="Collapse all files"
                         >"Collapse all"</button>
+                        <button
+                            data-testid="diff-shorter"
+                            class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
+                            on:click=move |_| height_step.update(|s| *s = (*s - 1).max(-1))
+                            disabled=move || maximized.get() || height_step.get() == -1
+                            title="Show less of the diff at once"
+                        >"Shorter"</button>
+                        <button
+                            data-testid="diff-taller"
+                            class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
+                            on:click=move |_| height_step.update(|s| *s = (*s + 1).min(1))
+                            disabled=move || maximized.get() || height_step.get() == 1
+                            title="Show more of the diff at once"
+                        >"Taller"</button>
+                        <button
+                            data-testid="diff-maximize"
+                            class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors"
+                            aria-pressed=move || if maximized.get() { "true" } else { "false" }
+                            on:click=move |_| maximized.update(|m| *m = !*m)
+                            title="Use the whole window for the diff"
+                        >
+                            {move || if maximized.get() { "Restore" } else { "Maximize" }}
+                        </button>
+                        <button
+                            data-testid="diff-wrap"
+                            class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors"
+                            aria-pressed=move || if wrap.get() { "true" } else { "false" }
+                            on:click=move |_| wrap.update(|w| *w = !*w)
+                            title="Wrap long lines instead of scrolling sideways"
+                        >
+                            {move || if wrap.get() { "No wrap" } else { "Wrap" }}
+                        </button>
                         {has_stat.then(|| view! {
                             <button
                                 class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors"
@@ -693,7 +920,11 @@ pub fn DiffViewer(
                 })}
             </div>
 
-            <div class=format!("flex gap-3 min-h-0 {height}")>
+            <div class=move || if maximized.get() {
+                "flex flex-1 gap-3 min-h-0".to_string()
+            } else {
+                format!("flex gap-3 min-h-0 {}", height_class(height_step.get(), height))
+            }>
                 {nav}
 
                 // File sections. Each header sticks to the top of the pane
@@ -731,21 +962,16 @@ pub fn DiffViewer(
 
                                     <Show when=move || !collapsed.get()>
                                         <div class="overflow-x-auto">
-                                            <pre class="text-xs font-mono leading-5 p-0 m-0">
-                                                {file.lines.iter().map(|line| {
-                                                    let (bg, text_color) = match line.kind {
-                                                        LineKind::Addition => ("bg-emerald-500/10", "text-emerald-300"),
-                                                        LineKind::Deletion => ("bg-red-500/10", "text-red-300"),
-                                                        LineKind::Header => ("bg-blue-500/10", "text-blue-300"),
-                                                        LineKind::Context => ("", "text-white/50"),
-                                                    };
-                                                    let content = line.content.clone();
-                                                    view! {
-                                                        <div class=format!("px-3 min-h-[1.25rem] {} {}", bg, text_color)>
-                                                            {content}
-                                                        </div>
-                                                    }
-                                                }).collect_view()}
+                                            // Unwrapped lines widen the block, so the wrapper scrolls sideways.
+                                            <pre
+                                                data-testid="diff-lines"
+                                                class=move || if wrap.get() {
+                                                    "text-xs font-mono leading-5 p-0 m-0 whitespace-pre-wrap break-all"
+                                                } else {
+                                                    "text-xs font-mono leading-5 p-0 m-0 whitespace-pre min-w-max"
+                                                }
+                                            >
+                                                {file.lines.iter().map(render_line).collect_view()}
                                             </pre>
                                         </div>
                                     </Show>
@@ -1055,6 +1281,142 @@ mod tests {
     fn the_file_list_names_a_file_and_its_directory() {
         assert_eq!(split_path("src/components/diff_viewer.rs"), ("diff_viewer.rs", "src/components"));
         assert_eq!(split_path("README.md"), ("README.md", ""));
+    }
+
+    fn body_lines(raw: &str) -> Vec<super::DiffLine> {
+        let files = parse_diff(raw);
+        assert_eq!(files.len(), 1);
+        files.into_iter().next().unwrap().lines
+    }
+
+    #[test]
+    fn each_side_of_a_hunk_is_numbered_from_its_own_start() {
+        // Real `git diff` shape: `-old line` is old line 11 only, the two
+        // additions are new lines 11 and 12, and context carries both.
+        let raw = "diff --git a/f.rs b/f.rs\nindex 1..2 100644\n--- a/f.rs\n+++ b/f.rs\n@@ -10,3 +10,4 @@ fn x()\n keep\n-old line\n+new line\n+added\n keep two\n";
+        let numbered: Vec<_> = body_lines(raw)
+            .iter()
+            .filter(|l| matches!(l.kind, super::LineKind::Context | super::LineKind::Addition | super::LineKind::Deletion))
+            .map(|l| (l.kind.name(), l.old_no, l.new_no))
+            .collect();
+        assert_eq!(
+            numbered,
+            vec![
+                ("context", Some(10), Some(10)),
+                ("deletion", Some(11), None),
+                ("addition", None, Some(11)),
+                ("addition", None, Some(12)),
+                ("context", Some(12), Some(13)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removed_line_that_reads_like_a_file_header_is_still_a_deletion_inside_a_hunk() {
+        // Removing the line `-- note` shows as `--- note`, inside the hunk.
+        let raw = "diff --git a/n.txt b/n.txt\nindex 1..2 100644\n--- a/n.txt\n+++ b/n.txt\n@@ -1,2 +1 @@\n--- note\n keep\n";
+        let files = parse_diff(raw);
+        assert_eq!(files[0].deletions, 1);
+        assert_eq!(files[0].additions, 0);
+        let deleted = files[0].lines.iter().find(|l| l.kind == super::LineKind::Deletion).unwrap();
+        assert_eq!(deleted.text, "-- note");
+        assert_eq!(deleted.old_no, Some(1));
+    }
+
+    #[test]
+    fn the_no_newline_marker_has_no_line_numbers() {
+        let raw = "diff --git a/n.txt b/n.txt\nindex 1..2 100644\n--- a/n.txt\n+++ b/n.txt\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n";
+        let lines = body_lines(raw);
+        let note = lines.iter().find(|l| l.kind == super::LineKind::Note && l.text.starts_with('\\')).unwrap();
+        assert_eq!((note.old_no, note.new_no), (None, None));
+    }
+
+    #[test]
+    fn a_hunk_header_gives_both_starts_and_nothing_else() {
+        assert_eq!(super::parse_hunk_start("@@ -0,0 +1 @@"), Some((0, 1)));
+        assert_eq!(super::parse_hunk_start("@@ -120,7 +131,9 @@ fn main()"), Some((120, 131)));
+        assert_eq!(super::parse_hunk_start("@@ nonsense"), None);
+    }
+
+    #[test]
+    fn a_paired_deletion_and_addition_mark_only_the_text_that_differs() {
+        let raw = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-alpha beta\n+alpha gamma\n";
+        let lines = body_lines(raw);
+        let removed = lines.iter().find(|l| l.kind == super::LineKind::Deletion).unwrap();
+        let added = lines.iter().find(|l| l.kind == super::LineKind::Addition).unwrap();
+        assert_eq!(&removed.text[removed.changed.clone().unwrap()], "bet");
+        assert_eq!(&added.text[added.changed.clone().unwrap()], "gamm");
+    }
+
+    #[test]
+    fn a_pair_that_differs_throughout_is_not_marked_and_unpaired_lines_are_not_marked() {
+        let raw = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1 @@\n-abc\n-second\n+xyz\n";
+        let lines = body_lines(raw);
+        let removed: Vec<_> = lines.iter().filter(|l| l.kind == super::LineKind::Deletion).collect();
+        let added = lines.iter().find(|l| l.kind == super::LineKind::Addition).unwrap();
+        assert!(removed[0].changed.is_none(), "a wholly changed line is not highlighted");
+        assert!(added.changed.is_none());
+        assert!(removed[1].changed.is_none(), "a deletion with no addition to pair with is not highlighted");
+    }
+
+    #[test]
+    fn changed_text_is_found_on_character_boundaries() {
+        let (old, new) = super::changed_span("let x = 1;", "let x = 22;");
+        assert_eq!((old, new), (8..9, 8..10));
+        // `é` is two bytes: the marked span must start after it, not inside it.
+        assert_eq!(super::changed_span("é1x", "é2x"), (2..3, 2..3));
+        assert_eq!(super::changed_span("same", "same"), (4..4, 4..4));
+    }
+
+    #[test]
+    fn a_changed_range_that_is_not_on_character_boundaries_renders_plainly() {
+        assert_eq!(super::split_around("é1x", 1..3), None);
+        assert_eq!(super::split_around("é1x", 2..3), Some(("é", "1", "x")));
+    }
+
+    #[test]
+    fn the_viewer_steps_between_shorter_default_and_taller() {
+        assert_eq!(super::height_class(-1, "max-h-[70vh]"), "max-h-[35vh]");
+        assert_eq!(super::height_class(0, "max-h-[40vh]"), "max-h-[40vh]");
+        assert_eq!(super::height_class(1, "max-h-[70vh]"), "max-h-[calc(100vh-10rem)]");
+    }
+
+    /// Latency of parsing and pairing a large patch, the work done once per
+    /// rendering of the viewer. Measurement only; run with
+    /// `cargo test --release -p slashit-frontend large_patch_parse_latency -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, not a behavior check"]
+    fn large_patch_parse_latency() {
+        const FILES: usize = 50;
+        const CHANGED_PAIRS: usize = 250;
+        const CONTEXT: usize = 250;
+        let mut raw = String::new();
+        for f in 0..FILES {
+            raw.push_str(&format!(
+                "diff --git a/src/file_{f}.rs b/src/file_{f}.rs\nindex 1..2 100644\n--- a/src/file_{f}.rs\n+++ b/src/file_{f}.rs\n@@ -1,{n} +1,{n} @@\n",
+                n = CHANGED_PAIRS * 2 + CONTEXT
+            ));
+            for l in 0..CONTEXT {
+                raw.push_str(&format!(" context line {l} of file {f}\n"));
+            }
+            for l in 0..CHANGED_PAIRS {
+                raw.push_str(&format!("-let value_{l} = {l} * 2; // before\n+let value_{l} = {l} * 3; // after\n"));
+            }
+        }
+        let runs = 5;
+        let mut best = std::time::Duration::MAX;
+        let mut lines = 0;
+        for _ in 0..runs {
+            let started = std::time::Instant::now();
+            let files = parse_diff(&raw);
+            let elapsed = started.elapsed();
+            lines = files.iter().map(|f| f.lines.len()).sum();
+            best = best.min(elapsed);
+        }
+        println!(
+            "large patch: {} bytes, {FILES} files, {lines} rendered lines; best parse of {runs} runs: {best:?}",
+            raw.len()
+        );
     }
 }
 
