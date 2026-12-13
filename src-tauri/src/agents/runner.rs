@@ -4521,7 +4521,10 @@ mod tests {
             let error = bounded(&format!("ignored prompt {attempt}"), &runner)
                 .await
                 .expect_err("an undelivered prompt must not be reported as success");
-            assert!(error.contains("prompt"), "attempt {attempt}: {error}");
+            assert!(
+                error.to_ascii_lowercase().contains("prompt"),
+                "attempt {attempt}: {error}"
+            );
             assert_eq!(runner.exit_status().await, Some((true, Some(0))), "attempt {attempt}");
             assert_eq!(runner.prompt_failure().await, Some(error), "attempt {attempt}");
         }
