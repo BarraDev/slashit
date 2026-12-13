@@ -850,22 +850,6 @@ impl<'a> Restack<'a> {
         backup: &'a str,
     ) -> Self {
         let marker = format!("{REFLOG_ACTION_PREFIX}{}", Uuid::new_v4());
-        Self::with_marker(worktree, branch, fork_point, old_tip, onto, backup, marker)
-    }
-
-    /// The restack an earlier process started under `marker` (see
-    /// [`Restack::marker`]), for undoing a rebase of it that an interruption
-    /// left in progress, through the same checks as its own rollback
-    /// ([`Restack::roll_back`]).
-    pub fn with_marker(
-        worktree: &'a Path,
-        branch: &'a str,
-        fork_point: &'a str,
-        old_tip: &'a str,
-        onto: &'a str,
-        backup: &'a str,
-        marker: String,
-    ) -> Self {
         Restack {
             worktree,
             branch,
@@ -879,9 +863,9 @@ impl<'a> Restack<'a> {
         }
     }
 
-    /// The reflog action this restack's rebase runs under. A caller that
-    /// records it durably before [`Restack::replay`] can undo an interrupted
-    /// rebase of it later with [`Restack::with_marker`].
+    /// The reflog action this restack's rebase runs under. A caller can
+    /// record it durably before [`Restack::replay`] to identify an interrupted
+    /// rebase of it later.
     pub fn marker(&self) -> &str {
         &self.marker
     }

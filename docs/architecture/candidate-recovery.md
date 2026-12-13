@@ -65,8 +65,9 @@ resumes only from a state it can verify; it never guesses.
 - Interrupted after the replay finished: a branch that is exactly the verified
   replay is adopted and the remaining steps run.
 - A **detached** Checkout (or a different branch checked out) is refused with
-  "does not have ... checked out": no reference, branch or Task record moves and
-  both candidates stay referenced. Check the Task branch out again, then repeat
+  "does not have ... checked out": no branch or Task record moves and both
+  candidates stay referenced. The original-candidate reference is created before
+  that check, so it may exist after the refusal. Check the Task branch out again, then repeat
   Apply. A recovery already on hold for that reason is retried the same way.
 - A rebase left **in progress** is neither continued nor aborted by SlashIt:
   an application lease cannot exclude external writers to the Checkout. Apply
@@ -87,15 +88,19 @@ branch change until Apply or Rollback settles it.
   Windows volume that refuses the directory flush) is reported as unconfirmed,
   not as durable: the Apply or Rollback write that records intent returns an
   unconfirmed-durability error before any Git step, and a repeat refuses until the
-  filesystem can answer. Preview does not probe the filesystem.
+  filesystem can answer. The confirmation is a best-effort probe of the board
+  directory made after the save, not a result of the save itself; because it
+  fails closed, Rollback can never complete on a filesystem that cannot
+  synchronize directories. Preview does not probe the filesystem.
   Guarantees per platform are in `crates/slashit-durable-fs/src/lib.rs`
   (Linux/Unix `fsync` of file and directory; macOS `F_FULLFSYNC` for files;
   Windows `FlushFileBuffers` on a backup-semantics directory handle, which
   Microsoft does not document). Shared persistence semantics are unchanged.
 - **Push destination.** Publication pushes to `origin`. Preview and Apply read
-  the Task branch back from `origin`'s push URL and refuse when
-  `branch.<name>.pushRemote` or `remote.pushDefault` names anything but
-  `origin`, or when `origin` has more than one push URL.
+  the Task branch back from `origin`'s push URL and refuse when `origin` has
+  more than one push URL. The push names `origin` and an explicit refspec, so
+  `branch.<name>.pushRemote`, `remote.pushDefault`, `remote.origin.push` and
+  `push.default` do not change where or what it writes and are not consulted.
 - **Author repair.** The private-email author repair rewrites the tip commit,
   which would no longer be the approved recovered commit. For a recovered
   candidate it is refused before the Task is reserved or any ref is exported or

@@ -1403,9 +1403,9 @@ async fn refuse_interrupted_replay(
     rebase: &restack::InterruptedRebase,
 ) -> Result<(), String> {
     let in_progress = format!("a rebase of {} is in progress in the Task Checkout", rec.branch);
-    let Some(marker) = rec.replay_marker.clone() else {
+    if rec.replay_marker.is_none() {
         return Err(format!("{in_progress}, and this recovery recorded no replay of its own"));
-    };
+    }
     if rebase.orig_head != rec.original_tip || rebase.onto != rec.target_oid {
         return Err(format!(
             "{in_progress} from {} onto {}, not this recovery's replay of {} onto {}",
@@ -1426,7 +1426,6 @@ async fn refuse_interrupted_replay(
             "{in_progress}, and the Checkout holds changes SlashIt did not make ({why}); it was not aborted. Preserve the Checkout and save needed files before choosing a recovery."
         ));
     }
-    let _recorded_marker = marker;
     Err(format!(
         "{in_progress} matches the recorded replay's original candidate and target, but its ownership cannot be confirmed from those values alone. Automatic abort is unavailable because Checkout restoration cannot be made atomic against external edits. Preserve the Checkout and both candidate references; inspect and save its contents before choosing a recovery."
     ))

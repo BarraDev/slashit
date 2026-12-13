@@ -9872,42 +9872,18 @@ async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<
     }))
 }
 
-/// Refuse when Git configuration names a push destination other than the
-/// `origin` the publication push is addressed to: a branch-level `pushRemote`
-/// or `remote.pushDefault` that differs says the person means to push
-/// elsewhere, and the remote read back must not be a guess about which.
-async fn refuse_ambiguous_push_destination(
-    working_dir: &str,
-    git_dir: &Option<String>,
-    branch: &str,
-) -> Result<(), String> {
-    let mut args: Vec<&str> = git_dir.iter().map(String::as_str).collect();
-    args.extend(["config", "--list", "-z"]);
-    let listing = run_cmd_exact("git", &args, working_dir)
-        .await
-        .map_err(|e| format!("could not read the Git push configuration: {}", redact_urls_in(&e)))?;
-    let branch_key = format!("branch.{branch}.pushremote");
-    for entry in listing.split('\0').filter(|e| !e.is_empty()) {
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if (key == branch_key || key == "remote.pushdefault") && value != "origin" {
-            return Err(format!(
-                "Git configuration sends pushes to '{value}' ({key}), not origin, so where a push would go is ambiguous"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// The commit `branch` is at on the remote a push to `origin` writes to,
 /// read from that remote itself; `None` when it has no such branch.
 ///
 /// Read from `origin`'s push URL, which is where [`push_branch_pinned_gated`]
 /// sends the branch, rather than its fetch URL: the two can differ, and only
-/// the first says what the push did. Nothing is fetched and no ref moves.
+/// the first says what the push did. The push names `origin` and an explicit
+/// refspec, so `branch.<x>.pushRemote`, `remote.pushDefault`, `remote.origin.push`
+/// and `push.default` do not change where or what it writes. Nothing is
+/// fetched and no ref moves.
 pub(crate) async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
     let git_dir = jj_git_dir_arg(working_dir).await?;
-    refuse_ambiguous_push_destination(working_dir, &git_dir, branch).await?;
     let mut get_url: Vec<&str> = git_dir.iter().map(String::as_str).collect();
     get_url.extend(["remote", "get-url", "--push", "--all", "origin"]);
     let urls = run_cmd("git", &get_url, working_dir).await.map_err(|e| {
@@ -13056,6 +13032,49 @@ mod tests {
             ]
         });
         assert_eq!(closed_task_issues(&same, &task_issues), vec![7]);
+    }
+
+    /// `pushed_branch_head` reads where `git push origin <refspec>` writes:
+    /// `pushRemote`, `pushDefault` and `remote.origin.push` do not move it.
+    #[tokio::test]
+    async fn pushed_branch_head_ignores_settings_an_explicit_push_ignores() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (origin, fork, work) = (root.join("origin.git"), root.join("fork.git"), root.join("work"));
+        for bare in [&origin, &fork] {
+            std::fs::create_dir(bare).unwrap();
+            git(bare, &["init", "--bare", "-q"]);
+        }
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "task-x"]);
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "T"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&work, &["push", "-q", "origin", "task-x"]);
+        git(&work, &["remote", "add", "fork", fork.to_str().unwrap()]);
+        git(&work, &["config", "branch.task-x.pushRemote", "fork"]);
+        git(&work, &["config", "remote.pushDefault", "fork"]);
+        git(&work, &["config", "remote.origin.push", "refs/heads/other:refs/heads/other"]);
+        git(&work, &["config", "push.default", "nothing"]);
+        let wd = work.to_str().unwrap();
+
+        assert_eq!(pushed_branch_head(wd, "task-x").await.unwrap(), Some(head));
+
+        git(&work, &["remote", "set-url", "--add", "--push", "origin", origin.to_str().unwrap()]);
+        git(&work, &["remote", "set-url", "--add", "--push", "origin", fork.to_str().unwrap()]);
+        let err = pushed_branch_head(wd, "task-x").await.unwrap_err();
+        assert!(err.contains("single push URL"), "{err}");
     }
 
     /// The search repository is the one `gh` names in the working directory.
