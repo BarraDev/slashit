@@ -126,17 +126,14 @@ pub fn TaskCard(
     // success: the amber chip is the card's signal, not a green "Approved".
     let pr_not_created = attention_idle == Some(AttentionReason::PrNotCreated);
     let task_status_in_review = task.status == TaskStatus::HumanReview;
-    let badge = move || {
-        let attention = if delivering() { attention_delivering } else { attention_idle };
-        project_run(run.and_then(|run| run.get()).as_ref(), attention)
-    };
+    // "Needs you" as the card shows it: the delivery state wins while a PR is opened.
+    let attention = Signal::derive(move || if delivering() { attention_delivering } else { attention_idle });
+    let badge = move || project_run(run.and_then(|run| run.get()).as_ref(), attention.get());
 
     // The run's label as a signal, so the detailed phase row and the progress
     // region follow a run starting or stopping without rebuilding the card.
     let run_badge = Signal::derive(badge);
     let overall_progress = task.overall_progress;
-    // "Needs you" as the card shows it: the delivery state wins while a PR is opened.
-    let attention = Signal::derive(move || if delivering() { attention_delivering } else { attention_idle });
 
     let card_class = move || {
         if compact.get() {
@@ -187,9 +184,8 @@ pub fn TaskCard(
             // Needs you: first thing after the title, so it reads even when
             // the column's own colour is off-screen.
             {move || {
-                let delivering = delivering();
-                let reason = if delivering { attention_delivering } else { attention_idle };
-                let show_delivering = delivering && task_status_in_review;
+                let reason = attention.get();
+                let show_delivering = delivering() && task_status_in_review;
                 (reason.is_some() || show_delivering).then(|| view! {
                     <div class="flex flex-wrap items-center gap-1.5 mb-2">
                         {reason.map(|reason| view! { <AttentionChip reason=reason /> })}
@@ -230,7 +226,7 @@ pub fn TaskCard(
                     phase=task.phase.clone()
                     pulse=Signal::derive({
                         let phase = task.phase.clone();
-                        move || card_indicators(&phase, run_badge.get()).lifecycle_pulses
+                        move || phase_pulses(&phase, run_badge.get())
                     })
                 />
                 <div class="flex items-center gap-2 text-[10px]">
@@ -451,24 +447,6 @@ pub(crate) fn run_pulses(badge: Option<RunBadge>) -> bool {
 /// its own Working badge.
 pub(crate) fn phase_pulses(phase: &TaskPhase, badge: Option<RunBadge>) -> bool {
     phase_is_active(phase) && run_pulses(badge)
-}
-
-/// Everything a Board card's indicators decide from one lifecycle phase and one
-/// run state. The lifecycle dot and the run's own indicators are separate
-/// answers: a Complete Task can have an auxiliary run working on it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct CardIndicators {
-    /// Whether the lifecycle phase dot pulses. The run's own Working badge is
-    /// decided by `run_pulses` and is never gated on the phase.
-    pub lifecycle_pulses: bool,
-}
-
-/// The indicators a Board card shows. `TaskCard` reads its signals from this
-/// one function, so the card and its tests decide from the same answer.
-pub(crate) fn card_indicators(phase: &TaskPhase, run: Option<RunBadge>) -> CardIndicators {
-    CardIndicators {
-        lifecycle_pulses: phase_pulses(phase, run),
-    }
 }
 
 /// Whether a lifecycle phase is one the Task is actively moving through.
@@ -756,8 +734,7 @@ mod compact_card_tests {
         // PR-comment analysis projects to Working on a Complete Task: the run's
         // Working badge pulses and its progress stays visible, but the lifecycle
         // dot is the Task's own state and must not pulse.
-        let indicators = card_indicators(&TaskPhase::Complete, Some(RunBadge::Working));
-        assert_eq!(indicators, CardIndicators { lifecycle_pulses: false });
+        assert!(!phase_pulses(&TaskPhase::Complete, Some(RunBadge::Working)));
         assert!(run_pulses(Some(RunBadge::Working)));
         assert_eq!(card_progress(Some(RunBadge::Working), 40), CardProgress::Measured(40));
         assert_eq!(card_progress(Some(RunBadge::Working), 0), CardProgress::Indeterminate);
@@ -766,8 +743,8 @@ mod compact_card_tests {
     #[test]
     fn an_inactive_task_shows_a_still_lifecycle_dot_and_no_progress_with_or_without_a_run() {
         for phase in [TaskPhase::Idle, TaskPhase::Complete, TaskPhase::Failed] {
-            assert!(!card_indicators(&phase, None).lifecycle_pulses);
-            assert!(!card_indicators(&phase, Some(RunBadge::Working)).lifecycle_pulses);
+            assert!(!phase_pulses(&phase, None));
+            assert!(!phase_pulses(&phase, Some(RunBadge::Working)));
             assert_eq!(card_progress(None, 40), CardProgress::Hidden);
         }
     }
@@ -775,7 +752,7 @@ mod compact_card_tests {
     #[test]
     fn an_active_phase_pulses_only_while_its_run_is_working() {
         for phase in [TaskPhase::Planning, TaskPhase::Coding, TaskPhase::QaReview, TaskPhase::QaFixing] {
-            assert!(card_indicators(&phase, Some(RunBadge::Working)).lifecycle_pulses);
+            assert!(phase_pulses(&phase, Some(RunBadge::Working)));
             assert!(!phase_pulses(&phase, Some(RunBadge::Starting)));
             assert!(!phase_pulses(&phase, Some(RunBadge::Stopping)));
             assert!(!phase_pulses(&phase, None));
