@@ -218,11 +218,14 @@ pub fn TaskCard(
                 CardProgress::Indeterminate => Some(view! { <IndeterminateProgressBar /> }.into_any()),
             }}
 
-            // Phase + subtasks inline. Only a working run pulses.
+            // Phase + subtasks inline. Only an active phase with a working run pulses.
             <div class="flex items-center justify-between mt-2.5">
                 <CompactPhaseIndicator
                     phase=task.phase.clone()
-                    pulse=Signal::derive(move || run_pulses(run_badge.get()))
+                    pulse=Signal::derive({
+                        let phase = task.phase.clone();
+                        move || phase_pulses(&phase, run_badge.get())
+                    })
                 />
                 <div class="flex items-center gap-2 text-[10px]">
                     {(!task.subtasks.is_empty()).then(|| {
@@ -433,6 +436,23 @@ fn CompactTaskCardContent(
 /// starting or stopping one is shown still.
 pub(crate) fn run_pulses(badge: Option<RunBadge>) -> bool {
     badge == Some(RunBadge::Working)
+}
+
+/// Whether a Board card's lifecycle phase dot pulses. The phase is the Task's
+/// lifecycle, so it pulses only while the Task is in an active phase and its
+/// run is working. A complete, failed, or idle Task stays still even when a
+/// run is working on it, such as an auxiliary PR-comment analysis, which has
+/// its own Working badge.
+pub(crate) fn phase_pulses(phase: &TaskPhase, badge: Option<RunBadge>) -> bool {
+    phase_is_active(phase) && run_pulses(badge)
+}
+
+/// Whether a lifecycle phase is one the Task is actively moving through.
+pub(crate) fn phase_is_active(phase: &TaskPhase) -> bool {
+    matches!(
+        phase,
+        TaskPhase::Planning | TaskPhase::Coding | TaskPhase::QaReview | TaskPhase::QaFixing
+    )
 }
 
 /// A run's state as a label. Only a working run pulses; a stopping or
@@ -705,6 +725,32 @@ mod compact_card_tests {
     fn a_running_task_without_measured_progress_is_indeterminate() {
         assert_eq!(card_progress(Some(RunBadge::Working), 0), CardProgress::Indeterminate);
         assert_eq!(card_progress(Some(RunBadge::Stopping), 0), CardProgress::Indeterminate);
+    }
+
+    #[test]
+    fn a_complete_phase_stays_still_while_an_auxiliary_operation_is_working() {
+        // PR-comment analysis projects to Working on a Complete Task. The
+        // Working badge still pulses, but the lifecycle dot must not.
+        assert!(run_pulses(Some(RunBadge::Working)));
+        assert!(!phase_pulses(&TaskPhase::Complete, Some(RunBadge::Working)));
+    }
+
+    #[test]
+    fn an_inactive_phase_stays_still_with_or_without_a_run() {
+        for phase in [TaskPhase::Idle, TaskPhase::Complete, TaskPhase::Failed] {
+            assert!(!phase_pulses(&phase, Some(RunBadge::Working)));
+            assert!(!phase_pulses(&phase, None));
+        }
+    }
+
+    #[test]
+    fn an_active_phase_pulses_only_while_its_run_is_working() {
+        for phase in [TaskPhase::Planning, TaskPhase::Coding, TaskPhase::QaReview, TaskPhase::QaFixing] {
+            assert!(phase_pulses(&phase, Some(RunBadge::Working)));
+            assert!(!phase_pulses(&phase, Some(RunBadge::Starting)));
+            assert!(!phase_pulses(&phase, Some(RunBadge::Stopping)));
+            assert!(!phase_pulses(&phase, None));
+        }
     }
 
     #[test]
