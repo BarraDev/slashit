@@ -102,7 +102,7 @@ pub fn TaskCard(
     /// working only from this, never from the task's status.
     #[prop(default = None)]
     run: Option<Signal<Option<AgentStatus>>>,
-    /// Show only the title, status and priority, on one line. Read live, so a
+    /// Show only the title, priority, and what needs the user and the run's state, on one line. Read live, so a
     /// density switch changes this card in place rather than rebuilding it.
     #[prop(into)]
     compact: Signal<bool>,
@@ -222,7 +222,7 @@ pub fn TaskCard(
             <div class="flex items-center justify-between mt-2.5">
                 <CompactPhaseIndicator
                     phase=task.phase.clone()
-                    pulse=Signal::derive(move || run_badge.get() == Some(RunBadge::Working))
+                    pulse=Signal::derive(move || run_pulses(run_badge.get()))
                 />
                 <div class="flex items-center gap-2 text-[10px]">
                     {(!task.subtasks.is_empty()).then(|| {
@@ -375,6 +375,11 @@ pub fn TaskCard(
                         </span>
                     }
                 })}
+                {task.worktree_path.as_ref().map(|_| {
+                    view! {
+                        <span class="px-1.5 py-0.5 rounded-md bg-green-500/10 text-[10px] text-green-400">"WT"</span>
+                    }
+                })}
             </div>
                 </div>
             }.into_any()
@@ -424,11 +429,17 @@ fn CompactTaskCardContent(
     }
 }
 
+/// Whether a Board card's run indicators pulse. Only a working run pulses; a
+/// starting or stopping one is shown still.
+pub(crate) fn run_pulses(badge: Option<RunBadge>) -> bool {
+    badge == Some(RunBadge::Working)
+}
+
 /// A run's state as a label. Only a working run pulses; a stopping or
 /// starting one is shown still.
 #[component]
 fn RunBadgeLabel(badge: RunBadge) -> impl IntoView {
-    let pulse = if badge == RunBadge::Working { " animate-pulse" } else { "" };
+    let pulse = if run_pulses(Some(badge)) { " animate-pulse" } else { "" };
     view! {
         <span
             data-testid="task-run-badge"
@@ -694,6 +705,14 @@ mod compact_card_tests {
     fn a_running_task_without_measured_progress_is_indeterminate() {
         assert_eq!(card_progress(Some(RunBadge::Working), 0), CardProgress::Indeterminate);
         assert_eq!(card_progress(Some(RunBadge::Stopping), 0), CardProgress::Indeterminate);
+    }
+
+    #[test]
+    fn only_a_working_run_pulses() {
+        assert!(run_pulses(Some(RunBadge::Working)));
+        assert!(!run_pulses(Some(RunBadge::Starting)));
+        assert!(!run_pulses(Some(RunBadge::Stopping)));
+        assert!(!run_pulses(None));
     }
 
     #[test]
