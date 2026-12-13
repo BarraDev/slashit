@@ -68,6 +68,28 @@ mod short_id_tests {
     }
 }
 
+/// What a Board card's progress region shows.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CardProgress {
+    /// Nothing: the Task is not being worked on, so it has no progress to show.
+    Hidden,
+    /// The Task reports its own progress while it runs.
+    Measured(u8),
+    /// The Task is running but has reported no progress yet.
+    Indeterminate,
+}
+
+/// Progress belongs to active execution only. An inactive Task shows no
+/// percentage at all; a running one shows its measured progress when it has
+/// some, and otherwise an indeterminate bar.
+pub(crate) fn card_progress(run: Option<RunBadge>, progress: u8) -> CardProgress {
+    match run {
+        None => CardProgress::Hidden,
+        Some(_) if progress > 0 => CardProgress::Measured(progress),
+        Some(_) => CardProgress::Indeterminate,
+    }
+}
+
 /// Compact task card designed to fit well within Kanban columns
 /// Inspired by Auto Claude's clean, modern design
 #[component]
@@ -103,9 +125,16 @@ pub fn TaskCard(
         project_run(run.and_then(|run| run.get()).as_ref(), attention)
     };
 
+    // The run's label as a signal, so the detailed phase row and the progress
+    // region follow a run starting or stopping without rebuilding the card.
+    let run_badge = Signal::derive(badge);
+    let overall_progress = task.overall_progress;
+    // "Needs you" as the card shows it: the delivery state wins while a PR is opened.
+    let attention = Signal::derive(move || if delivering() { attention_delivering } else { attention_idle });
+
     let card_class = move || {
         if compact.get() {
-            return "flex items-center gap-2 rounded-lg px-2.5 py-1.5 pr-8 bg-[#12121a] border border-white/[0.06] cursor-pointer".to_string();
+            return "flex flex-col gap-1 rounded-lg px-2.5 py-1.5 pr-8 bg-[#12121a] border border-white/[0.06] cursor-pointer".to_string();
         }
         let mut classes = vec![
             "relative rounded-xl p-3.5 transition-all duration-200 cursor-pointer".to_string(),
@@ -129,7 +158,7 @@ pub fn TaskCard(
             class=card_class
         >
         {move || if compact.get() {
-            view! { <CompactTaskCardContent task=task.clone() /> }.into_any()
+            view! { <CompactTaskCardContent task=task.clone() badge=run_badge attention=attention /> }.into_any()
         } else {
             view! {
                 <div class="contents">
@@ -167,15 +196,7 @@ pub fn TaskCard(
             <div class="flex items-center gap-1.5 mb-2.5">
                 <CategoryBadge category=task.category.clone() />
                 <PriorityBadge priority=task.priority.clone() />
-                {move || badge().map(|badge| view! {
-                    <span
-                        data-testid="task-run-badge"
-                        data-run=badge.label().to_lowercase()
-                        class="px-1.5 py-0.5 text-[10px] font-medium rounded-md bg-blue-500/20 text-blue-300 animate-pulse"
-                    >
-                        {badge.label()}
-                    </span>
-                })}
+                {move || badge().map(|badge| view! { <RunBadgeLabel badge=badge /> })}
             </div>
 
             // What the agent is doing right now, in one line.
@@ -188,14 +209,21 @@ pub fn TaskCard(
                 }
             }))}
 
-            // Progress bar - clean design
-            <div data-testid="task-progress">
-                <CompactProgressBar progress=task.overall_progress />
-            </div>
+            // Progress only while the Task is being worked on; an idle Task has none.
+            {move || match card_progress(run_badge.get(), overall_progress) {
+                CardProgress::Hidden => None,
+                CardProgress::Measured(progress) => Some(view! {
+                    <div data-testid="task-progress"><CompactProgressBar progress=progress /></div>
+                }.into_any()),
+                CardProgress::Indeterminate => Some(view! { <IndeterminateProgressBar /> }.into_any()),
+            }}
 
-            // Phase + subtasks inline
+            // Phase + subtasks inline. Only a working run pulses.
             <div class="flex items-center justify-between mt-2.5">
-                <CompactPhaseIndicator phase=task.phase.clone() />
+                <CompactPhaseIndicator
+                    phase=task.phase.clone()
+                    pulse=Signal::derive(move || run_badge.get() == Some(RunBadge::Working))
+                />
                 <div class="flex items-center gap-2 text-[10px]">
                     {(!task.subtasks.is_empty()).then(|| {
                         let completed = task.subtasks.iter().filter(|s| s.completed).count();
@@ -347,11 +375,6 @@ pub fn TaskCard(
                         </span>
                     }
                 })}
-                {task.worktree_path.as_ref().map(|_| {
-                    view! {
-                        <span class="px-1.5 py-0.5 rounded-md bg-green-500/10 text-[10px] text-green-400">"WT"</span>
-                    }
-                })}
             </div>
                 </div>
             }.into_any()
@@ -360,12 +383,11 @@ pub fn TaskCard(
     }
 }
 
-/// What a compact card shows: the title, the status (named as the board
-/// names its column) and the priority, and nothing else.
+/// What a compact card shows: the title, and the priority as its metadata.
+/// The column already names the status, so the card does not repeat it.
 #[derive(Debug, PartialEq, Eq)]
 struct CompactCardLine {
     title: String,
-    status: &'static str,
     priority: &'static str,
 }
 
@@ -373,24 +395,64 @@ impl CompactCardLine {
     fn of(task: &Task) -> Self {
         Self {
             title: task.title.clone(),
-            status: crate::components::kanban::column_title(&task.status),
             priority: priority_style(&task.priority).0,
         }
     }
 }
 
-/// The one-line card's content: title, status and priority, and nothing else.
-/// The card's root (which carries the menu's right padding) is the caller's.
+/// The compact card's content: a title region on its own line, then one
+/// metadata line with the essentials (priority, what needs the user, and the
+/// run's state). The card's root, which carries the menu's right padding, is
+/// the caller's.
 #[component]
-fn CompactTaskCardContent(task: Task) -> impl IntoView {
+fn CompactTaskCardContent(
+    task: Task,
+    badge: Signal<Option<RunBadge>>,
+    attention: Signal<Option<AttentionReason>>,
+) -> impl IntoView {
     let line = CompactCardLine::of(&task);
     let full_title = line.title.clone();
     view! {
-        <span data-testid="task-title" title=full_title class="flex-1 min-w-0 truncate text-[12px] font-medium text-white/90">
+        <span data-testid="task-title" title=full_title class="block min-w-0 truncate text-[12px] font-medium text-white/90">
             {line.title}
         </span>
-        <span data-testid="task-card-status" class="flex-shrink-0 text-[10px] text-white/45">{line.status}</span>
-        <span class="flex-shrink-0"><PriorityBadge priority=task.priority.clone() /></span>
+        <span class="flex items-center gap-1.5 min-w-0">
+            <PriorityBadge priority=task.priority.clone() />
+            {move || attention.get().map(|reason| view! { <AttentionChip reason=reason /> })}
+            {move || badge.get().map(|badge| view! { <RunBadgeLabel badge=badge /> })}
+        </span>
+    }
+}
+
+/// A run's state as a label. Only a working run pulses; a stopping or
+/// starting one is shown still.
+#[component]
+fn RunBadgeLabel(badge: RunBadge) -> impl IntoView {
+    let pulse = if badge == RunBadge::Working { " animate-pulse" } else { "" };
+    view! {
+        <span
+            data-testid="task-run-badge"
+            data-run=badge.label().to_lowercase()
+            class=format!("px-1.5 py-0.5 text-[10px] font-medium rounded-md bg-blue-500/20 text-blue-300{pulse}")
+        >
+            {badge.label()}
+        </span>
+    }
+}
+
+/// Activity with no measured progress yet: a bar that moves, with no percentage.
+#[component]
+fn IndeterminateProgressBar() -> impl IntoView {
+    view! {
+        <div
+            data-testid="task-progress"
+            data-progress="indeterminate"
+            role="progressbar"
+            aria-label="Task in progress"
+            class="relative h-1.5 bg-white/[0.06] rounded-full overflow-hidden"
+        >
+            <div class="absolute top-0 left-0 h-full w-1/3 rounded-full bg-gradient-to-r from-blue-600 to-blue-500 animate-pulse"></div>
+        </div>
     }
 }
 
@@ -564,7 +626,12 @@ pub fn ProgressBar(progress: u8) -> impl IntoView {
 
 /// Compact phase indicator for task cards - cleaner design
 #[component]
-pub(crate) fn CompactPhaseIndicator(phase: TaskPhase) -> impl IntoView {
+pub(crate) fn CompactPhaseIndicator(
+    phase: TaskPhase,
+    /// Whether the dot pulses. The List keeps the pulse; a Board card pulses only while working.
+    #[prop(default = Signal::stored(true), into)]
+    pulse: Signal<bool>,
+) -> impl IntoView {
     let (label, color_class, bg_class) = match phase {
         TaskPhase::Idle => ("Idle", "text-white/40", "bg-white/[0.04]"),
         TaskPhase::Planning => ("Planning", "text-yellow-400", "bg-yellow-500/10"),
@@ -577,7 +644,7 @@ pub(crate) fn CompactPhaseIndicator(phase: TaskPhase) -> impl IntoView {
 
     view! {
         <div class=format!("flex items-center gap-1.5 px-2 py-0.5 rounded-md {} {}", bg_class, color_class)>
-            <span class="w-1.5 h-1.5 rounded-full bg-current animate-pulse"></span>
+            <span class=move || if pulse.get() { "w-1.5 h-1.5 rounded-full bg-current animate-pulse" } else { "w-1.5 h-1.5 rounded-full bg-current" }></span>
             <span class="text-[10px] font-medium">{label}</span>
         </div>
     }
@@ -605,27 +672,28 @@ mod compact_card_tests {
     }
 
     #[test]
-    fn a_compact_card_shows_the_title_the_column_status_and_the_priority() {
+    fn a_compact_card_shows_the_title_and_the_priority_and_not_the_column_status() {
         let line = CompactCardLine::of(&task("Tidy the board", "in_progress", "high"));
-        assert_eq!(
-            line,
-            CompactCardLine { title: "Tidy the board".into(), status: "In Progress", priority: "High" }
-        );
+        assert_eq!(line, CompactCardLine { title: "Tidy the board".into(), priority: "High" });
     }
 
     #[test]
-    fn a_compact_card_names_the_status_as_the_board_titles_its_column() {
-        for (status, title) in [
-            ("backlog", "Backlog"),
-            ("queue", "Queue"),
-            ("ai_review", "AI Review"),
-            ("human_review", "Human Review"),
-            ("pr_created", "PR Open"),
-            ("done", "Done"),
-            ("error", "Error"),
-        ] {
-            assert_eq!(CompactCardLine::of(&task("t", status, "low")).status, title);
-        }
+    fn an_idle_task_shows_no_progress_even_with_a_recorded_percentage() {
+        assert_eq!(card_progress(None, 0), CardProgress::Hidden);
+        assert_eq!(card_progress(None, 40), CardProgress::Hidden);
+        assert_eq!(card_progress(None, 100), CardProgress::Hidden);
+    }
+
+    #[test]
+    fn a_running_task_shows_measured_progress_when_it_has_some() {
+        assert_eq!(card_progress(Some(RunBadge::Working), 40), CardProgress::Measured(40));
+        assert_eq!(card_progress(Some(RunBadge::Starting), 5), CardProgress::Measured(5));
+    }
+
+    #[test]
+    fn a_running_task_without_measured_progress_is_indeterminate() {
+        assert_eq!(card_progress(Some(RunBadge::Working), 0), CardProgress::Indeterminate);
+        assert_eq!(card_progress(Some(RunBadge::Stopping), 0), CardProgress::Indeterminate);
     }
 
     #[test]
