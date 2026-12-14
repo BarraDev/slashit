@@ -1565,6 +1565,50 @@ async fn diff_viewer_state(driver: &WebDriver) -> Result<Value> {
     Ok(driver.execute(DIFF_VIEWER_STATE, vec![]).await?.json().clone())
 }
 
+/// Places the file list at the middle of its overflow, then waits until the
+/// offset and the selected file have settled before reading them. The reader's
+/// position is captured only when the list sits at the offset that was set and
+/// two consecutive reads agree, so a reactive re-render that resets the list or
+/// the selection is not mistaken for the starting point. Returns the offset and
+/// the viewer's state. Fails with the last reading once `RENDER_DEADLINE` passes.
+async fn settle_reading_position(driver: &WebDriver) -> Result<(f64, Value)> {
+    let scroll = driver.execute(DIFF_SCROLL_TO_MIDDLE, vec![]).await?.json().clone();
+    if number_at(&scroll, "room")? <= 0.0 {
+        bail!("the file list cannot scroll, so its reading position is not tested: {scroll}");
+    }
+    let target = number_at(&scroll, "top")?;
+    if target <= 0.0 {
+        bail!("the reader's starting offset in the file list is not past the top: {scroll}");
+    }
+    let started = Instant::now();
+    let mut previous: Option<(f64, Value)> = None;
+    loop {
+        let top = driver
+            .execute(DIFF_SCROLL_TOP, vec![])
+            .await?
+            .json()
+            .as_f64()
+            .context("the file list reports no scroll offset")?;
+        let state = diff_viewer_state(driver).await?;
+        let selected = state.get("current").is_some_and(|c| !c.is_null());
+        let reading = (top, state);
+        let stable = previous.as_ref().is_some_and(|(prev_top, prev_state)| {
+            (prev_top - top).abs() <= 1.0 && prev_state.get("current") == reading.1.get("current")
+        });
+        if selected && (top - target).abs() <= 1.0 && stable {
+            return Ok((target, reading.1));
+        }
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!(
+                "the reading position did not settle at {target}px: the file list is at {top}px with selection {:?}",
+                reading.1.get("current")
+            );
+        }
+        previous = Some(reading);
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 fn number_at(state: &Value, key: &str) -> Result<f64> {
     state
         .get(key)
@@ -1627,15 +1671,7 @@ async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
 
     // The reader is placed in the middle of the file list first, so the file
     // and offset they were on are what every later check compares against.
-    let scroll = driver.execute(DIFF_SCROLL_TO_MIDDLE, vec![]).await?.json().clone();
-    if number_at(&scroll, "room")? <= 0.0 {
-        bail!("the file list cannot scroll, so its reading position is not tested: {scroll}");
-    }
-    let offset = number_at(&scroll, "top")?;
-    if offset <= 0.0 {
-        bail!("the reader's starting offset in the file list is not past the top: {scroll}");
-    }
-    let start = diff_viewer_state(driver).await?;
+    let (offset, start) = settle_reading_position(driver).await?;
     click(driver, DIFF_MAXIMIZE, "Maximize").await?;
     let maximized = diff_viewer_state(driver).await?;
     if maximized.get("pressed").and_then(Value::as_str) != Some("true") {
