@@ -592,7 +592,9 @@ fn ProjectRow(
                     maxlength="120"
                     prop:value=move || draft.get()
                     on:input=move |e| draft.set(event_target_value(&e))
-                    disabled=move || saving.get() || removing.get()
+                    // Read-only, not disabled: disabling the focused field drops keyboard focus
+                    // when the rail reloads. Typing is still blocked while a request is in flight.
+                    readonly=move || saving.get() || removing.get()
                     class="flex-1 min-w-0 px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-sm text-white/90 focus:outline-none focus:border-blue-400"
                 />
                 <button
