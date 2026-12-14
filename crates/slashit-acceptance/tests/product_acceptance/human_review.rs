@@ -1570,7 +1570,9 @@ async fn diff_viewer_state(driver: &WebDriver) -> Result<Value> {
 /// position is captured only when the list sits at the offset that was set and
 /// two consecutive reads agree, so a reactive re-render that resets the list or
 /// the selection is not mistaken for the starting point. Returns the offset and
-/// the viewer's state. Fails with the last reading once `RENDER_DEADLINE` passes.
+/// the viewer's state. The selected file must be exactly `REVIEW_FIXTURE_FILE`
+/// and the offset must be nonzero. Fails with the last reading once
+/// `RENDER_DEADLINE` passes.
 async fn settle_reading_position(driver: &WebDriver) -> Result<(f64, Value)> {
     let scroll = driver.execute(DIFF_SCROLL_TO_MIDDLE, vec![]).await?.json().clone();
     if number_at(&scroll, "room")? <= 0.0 {
@@ -1580,6 +1582,7 @@ async fn settle_reading_position(driver: &WebDriver) -> Result<(f64, Value)> {
     if target <= 0.0 {
         bail!("the reader's starting offset in the file list is not past the top: {scroll}");
     }
+    let expected = json!(REVIEW_FIXTURE_FILE);
     let started = Instant::now();
     let mut previous: Option<(f64, Value)> = None;
     loop {
@@ -1590,12 +1593,12 @@ async fn settle_reading_position(driver: &WebDriver) -> Result<(f64, Value)> {
             .as_f64()
             .context("the file list reports no scroll offset")?;
         let state = diff_viewer_state(driver).await?;
-        let selected = state.get("current").is_some_and(|c| !c.is_null());
+        let on_fixture = state.get("current") == Some(&expected);
         let reading = (top, state);
         let stable = previous.as_ref().is_some_and(|(prev_top, prev_state)| {
             (prev_top - top).abs() <= 1.0 && prev_state.get("current") == reading.1.get("current")
         });
-        if selected && (top - target).abs() <= 1.0 && stable {
+        if on_fixture && top > 0.0 && (top - target).abs() <= 1.0 && stable {
             return Ok((target, reading.1));
         }
         if started.elapsed() > RENDER_DEADLINE {
