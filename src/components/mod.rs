@@ -11,6 +11,7 @@ pub mod kanban;
 pub mod new_work_pause;
 pub mod task_card;
 pub mod board_prefs;
+pub mod done_window;
 pub mod task_list;
 pub mod task_search;
 pub mod task_sort;

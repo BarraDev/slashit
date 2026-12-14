@@ -7,6 +7,7 @@ use leptos::prelude::*;
 
 const LAYOUT_KEY: &str = "slashit_tasks_layout";
 const DENSITY_KEY: &str = "slashit_tasks_card_density";
+const SHOW_ALL_DONE_KEY: &str = "slashit_tasks_show_all_done";
 
 /// Columns side by side, or the same columns stacked as one list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,11 +99,22 @@ pub fn save_density(store: &impl PrefStore, density: CardDensity) {
     store.set(DENSITY_KEY, density.as_str());
 }
 
+/// Off by default: Done Tasks older than a day are hidden until this is on.
+pub fn load_show_all_done(store: &impl PrefStore) -> bool {
+    store.get(SHOW_ALL_DONE_KEY).as_deref() == Some("true")
+}
+
+pub fn save_show_all_done(store: &impl PrefStore, show_all: bool) {
+    store.set(SHOW_ALL_DONE_KEY, if show_all { "true" } else { "false" });
+}
+
 /// The board's current presentation, shared with its columns and cards.
 #[derive(Clone, Copy)]
 pub struct BoardPrefs {
     pub layout: RwSignal<BoardLayout>,
     pub density: RwSignal<CardDensity>,
+    /// Whether Done Tasks older than a day are shown too.
+    pub show_all_done: RwSignal<bool>,
 }
 
 impl BoardPrefs {
@@ -111,7 +123,13 @@ impl BoardPrefs {
         Self {
             layout: RwSignal::new(load_layout(&LocalPrefStore)),
             density: RwSignal::new(load_density(&LocalPrefStore)),
+            show_all_done: RwSignal::new(load_show_all_done(&LocalPrefStore)),
         }
+    }
+
+    pub fn set_show_all_done(self, show_all: bool) {
+        self.show_all_done.set(show_all);
+        save_show_all_done(&LocalPrefStore, show_all);
     }
 
     pub fn set_layout(self, layout: BoardLayout) {
@@ -177,6 +195,26 @@ pub fn BoardPrefsToggle(prefs: BoardPrefs) -> impl IntoView {
                     "Compact"
                 </button>
             </div>
+            <div role="group" aria-label="Done tasks shown" class="flex items-center gap-0.5 p-0.5 rounded-lg bg-white/5">
+                <button
+                    type="button"
+                    data-testid="tasks-done-recent"
+                    aria-pressed=move || (!prefs.show_all_done.get()).to_string()
+                    class=move || segment(!prefs.show_all_done.get())
+                    on:click=move |_| prefs.set_show_all_done(false)
+                >
+                    "Recent done"
+                </button>
+                <button
+                    type="button"
+                    data-testid="tasks-done-all"
+                    aria-pressed=move || prefs.show_all_done.get().to_string()
+                    class=move || segment(prefs.show_all_done.get())
+                    on:click=move |_| prefs.set_show_all_done(true)
+                >
+                    "Show all"
+                </button>
+            </div>
         </div>
     }
 }
@@ -222,6 +260,19 @@ mod tests {
         assert_eq!(load_density(&store), CardDensity::Compact);
         save_density(&store, CardDensity::Detailed);
         assert_eq!(load_density(&store), CardDensity::Detailed);
+    }
+
+    #[test]
+    fn done_tasks_are_recent_only_until_show_all_is_saved() {
+        let store = MemoryStore::default();
+        assert!(!load_show_all_done(&store));
+        save_show_all_done(&store, true);
+        assert!(load_show_all_done(&store));
+        // The choice survives being switched back, and a stray value reads as off.
+        save_show_all_done(&store, false);
+        assert!(!load_show_all_done(&store));
+        store.set(SHOW_ALL_DONE_KEY, "yes");
+        assert!(!load_show_all_done(&store));
     }
 
     #[test]

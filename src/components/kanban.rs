@@ -12,6 +12,7 @@ use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
 use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
+use crate::components::done_window;
 use crate::components::task_list::TaskList;
 use crate::components::task_sort::{compare_tasks, TaskSort, TaskSortControls};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
@@ -360,8 +361,22 @@ pub fn Kanban(
     // How the Board and the List order their Tasks. Presentation only: it
     // lasts as long as this board, like the search, and survives a view switch.
     let task_sort = RwSignal::new(TaskSort::default());
+    // The Tasks the Board and the List show: the search's matches, less older
+    // Done Tasks unless Show all is on.
     let shown_tasks = Memo::new(move |_| {
-        search.with(|query| tasks_signal.with(|all| task_search::filter(all, query)))
+        let now = chrono::Utc::now();
+        let show_all = board_prefs.show_all_done.get();
+        search.with(|query| tasks_signal.with(|all| done_window::visible_tasks(all, query, show_all, now)))
+    });
+    // Older Done Tasks the search matches but the window hides. Zero when
+    // Show all is on, since nothing is hidden then.
+    let hidden_done = Memo::new(move |_| {
+        if board_prefs.show_all_done.get() {
+            return 0;
+        }
+        search.with(|query| {
+            tasks_signal.with(|all| done_window::hidden_matches(all, query, chrono::Utc::now()))
+        })
     });
     let search_status = Signal::derive(move || {
         search.with(|query| {
@@ -374,7 +389,13 @@ pub fn Kanban(
                             .count()
                     })
                 });
-                task_search::status_text(query, shown.len(), tasks_signal.with(Vec::len), hidden_selected)
+                task_search::status_text(
+                    query,
+                    shown.len(),
+                    tasks_signal.with(Vec::len),
+                    hidden_selected,
+                    hidden_done.get(),
+                )
             })
         })
     });
@@ -745,7 +766,15 @@ pub fn Kanban(
                 </div>
             </div>
 
-            <TaskSearch open=search_open query=search status=search_status shown=Signal::derive(move || shown_tasks.get()) on_open=on_task_click />
+            <TaskSearch
+                open=search_open
+                query=search
+                status=search_status
+                shown=Signal::derive(move || shown_tasks.get())
+                hidden_done=Signal::derive(move || hidden_done.get())
+                on_show_all=Callback::new(move |_| board_prefs.set_show_all_done(true))
+                on_open=on_task_click
+            />
 
             // Kanban columns. On the board they fill the height left below the
             // header and each scrolls on its own; as a list they stack and the
@@ -781,6 +810,7 @@ pub fn Kanban(
                             column=column.clone()
                             tasks=tasks.into()
                             shown=shown_tasks.into()
+                            query=search.into()
                             sort=task_sort.into()
                             dragged_task=dragged_task.into()
                             set_dragged_task=set_dragged_task
@@ -2889,6 +2919,8 @@ fn KanbanColumn(
     tasks: Signal<Vec<Task>>,
     /// The Tasks the search shows: the cards, count and select-all use these.
     shown: Signal<Vec<Task>>,
+    /// The search box's text, to tell an older Done Task it matches.
+    query: Signal<String>,
     /// How the column orders its cards. Drops still land by saved position.
     sort: Signal<TaskSort>,
     dragged_task: Signal<Option<(String, TaskStatus)>>,
@@ -3090,6 +3122,22 @@ fn KanbanColumn(
     let all_hidden = Memo::new(move |_| {
         column_is_empty.get() && tasks.with(|all| all.iter().any(|t| t.status == all_hidden_status))
     });
+    // The column is empty only because the recent-Done window hides an older
+    // Done Task the search matches. Show all clears it, since the column then has cards.
+    let window_status = status.clone();
+    let window_hidden = Memo::new(move |_| {
+        let now = chrono::Utc::now();
+        column_is_empty.get()
+            && query.with(|query| {
+                tasks.with(|all| {
+                    all.iter().any(|t| {
+                        t.status == window_status
+                            && done_window::is_older_done(t, now)
+                            && task_search::matches(t, query)
+                    })
+                })
+            })
+    });
 
     let status_for_drag = status.clone();
     let status_for_class = status.clone();
@@ -3188,7 +3236,7 @@ fn KanbanColumn(
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
                                     </svg>
                                     <p class="text-xs text-white/25 text-center px-4">
-                                        {move || if all_hidden.get() { "No matching tasks" } else { empty_msg }}
+                                        {move || if window_hidden.get() { "Older tasks are hidden" } else if all_hidden.get() { "No matching tasks" } else { empty_msg }}
                                     </p>
                                 </div>
                             }.into_any()
@@ -4013,7 +4061,7 @@ mod tests {
     use crate::models::task::{PrCommentKind, PrReviewComment};
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
     use super::{drop_target_position, is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
-    use crate::components::task_search;
+    use crate::components::done_window;
     use crate::components::task_sort::{compare_tasks, SortDirection, SortField, TaskSort};
     use super::{next_in_column, COLUMNS};
     use crate::models::task::{
@@ -4788,7 +4836,7 @@ mod tests {
     /// The List's rows under a search and a sort, as the List renders them: the
     /// search narrows the Tasks, then the List orders what is left.
     fn shown_rows(all: &[Task], query: &str, sort: TaskSort) -> Vec<u128> {
-        let mut rows = task_search::filter(all, query);
+        let mut rows = done_window::visible_tasks(all, query, true, chrono::Utc::now());
         rows.sort_by(|a, b| compare_tasks(a, b, sort, true));
         rows.iter().map(|t| t.id.as_u128()).collect()
     }
@@ -4796,7 +4844,7 @@ mod tests {
     /// Each Board column's cards under a search and a sort, as the columns
     /// render them.
     fn shown_columns(all: &[Task], query: &str, sort: TaskSort) -> Vec<(TaskStatus, Vec<u128>)> {
-        let shown = task_search::filter(all, query);
+        let shown = done_window::visible_tasks(all, query, true, chrono::Utc::now());
         COLUMNS
             .iter()
             .map(|column| {

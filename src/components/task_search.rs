@@ -27,15 +27,6 @@ pub fn matches(task: &Task, query: &str) -> bool {
         || matches_pull_request(task, &query)
 }
 
-/// The Tasks that match, in the order they came in.
-pub fn filter(tasks: &[Task], query: &str) -> Vec<Task> {
-    tasks
-        .iter()
-        .filter(|t| matches(t, query))
-        .cloned()
-        .collect()
-}
-
 /// The one Task an Enter in the search box opens: the only match of an active
 /// (non-blank) query. None for no match, several, or no query.
 pub fn sole_match<'a>(shown: &'a [Task], query: &str) -> Option<&'a Task> {
@@ -129,24 +120,32 @@ fn matches_pull_request(task: &Task, query: &str) -> bool {
 
 /// What the search says about its result, if there is anything to say.
 /// `hidden_selected` counts selected Tasks the search is not showing: bulk
-/// actions still apply to them.
+/// actions still apply to them. `hidden_done` counts older Done Tasks the query
+/// matches that the recent-Done window hides.
 pub fn status_text(
     query: &str,
     shown: usize,
     total: usize,
     hidden_selected: usize,
+    hidden_done: usize,
 ) -> Option<String> {
     if query.trim().is_empty() || total == 0 {
         return None;
     }
-    let mut text = if shown == 0 {
-        format!("No tasks match \u{201c}{}\u{201d}.", query.trim())
-    } else {
-        format!("{shown} of {total} tasks match.")
+    let mut text = match (shown, hidden_done) {
+        (0, 0) => format!("No tasks match \u{201c}{}\u{201d}.", query.trim()),
+        (0, _) => format!("No recent tasks match \u{201c}{}\u{201d}.", query.trim()),
+        _ => format!("{shown} of {total} tasks match."),
     };
     if hidden_selected > 0 {
         text.push_str(&format!(
             " {hidden_selected} selected hidden by the search."
+        ));
+    }
+    if hidden_done > 0 {
+        let (noun, verb) = if hidden_done == 1 { ("task", "matches") } else { ("tasks", "match") };
+        text.push_str(&format!(
+            " {hidden_done} older done {noun} also {verb}, hidden by the 24-hour window."
         ));
     }
     Some(text)
@@ -226,6 +225,10 @@ pub fn TaskSearch(
     status: Signal<Option<String>>,
     /// The Tasks the query shows, as the Board and the List show them.
     shown: Signal<Vec<Task>>,
+    /// Older Done Tasks the query matches but the recent window hides.
+    hidden_done: Signal<usize>,
+    /// Includes the older Done Tasks, keeping the query.
+    on_show_all: Callback<()>,
     /// Opens a Task's drawer.
     on_open: Callback<Task>,
 ) -> impl IntoView {
@@ -247,6 +250,7 @@ pub fn TaskSearch(
         open.set(false);
         focus_by_id(TOGGLE_ID);
     };
+    let any_hidden = Signal::derive(move || hidden_done.get() > 0);
     Effect::new(move |_| {
         if open.get() {
             if let Some(input) = input.get() {
@@ -351,6 +355,16 @@ pub fn TaskSearch(
                 <p role="status" data-testid="task-search-status" class="text-xs text-white/60 min-w-0 break-words">
                     {move || status.get()}
                 </p>
+                <Show when=move || any_hidden.get()>
+                    <button
+                        type="button"
+                        data-testid="task-search-show-all-done"
+                        class=format!("flex-shrink-0 px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-xs text-white/70 hover:text-white/90 {FOCUS_RING}")
+                        on:click=move |_| on_show_all.run(())
+                    >
+                        "Show all"
+                    </button>
+                </Show>
             </div>
         </Show>
     }
@@ -480,35 +494,39 @@ mod tests {
     }
 
     #[test]
-    fn filtering_keeps_the_order_and_a_cleared_query_restores_every_task() {
-        let first = task(serde_json::json!({ "title": "alpha one" }));
-        let second = task(
-            serde_json::json!({ "title": "beta", "id": Uuid::from_u128(2), "description": null }),
-        );
-        let third = task(serde_json::json!({ "title": "alpha two", "id": Uuid::from_u128(3) }));
-        let all = vec![first.clone(), second, third.clone()];
-        assert_eq!(filter(&all, "alpha"), vec![first, third]);
-        assert!(filter(&all, "nothing like this").is_empty());
-        assert_eq!(filter(&all, ""), all);
-    }
-
-    #[test]
     fn the_status_line_tells_an_empty_project_from_a_search_with_no_match() {
-        assert_eq!(status_text("", 0, 0, 0), None);
-        assert_eq!(status_text("  ", 3, 3, 0), None);
+        assert_eq!(status_text("", 0, 0, 0, 0), None);
+        assert_eq!(status_text("  ", 3, 3, 0, 0), None);
         // A Project with no Tasks is empty, not unmatched.
-        assert_eq!(status_text("x", 0, 0, 0), None);
+        assert_eq!(status_text("x", 0, 0, 0, 0), None);
         assert_eq!(
-            status_text("x", 0, 3, 0).as_deref(),
+            status_text("x", 0, 3, 0, 0).as_deref(),
             Some("No tasks match \u{201c}x\u{201d}.")
         );
         assert_eq!(
-            status_text("x", 2, 3, 0).as_deref(),
+            status_text("x", 2, 3, 0, 0).as_deref(),
             Some("2 of 3 tasks match.")
         );
         assert_eq!(
-            status_text("x", 2, 3, 1).as_deref(),
+            status_text("x", 2, 3, 1, 0).as_deref(),
             Some("2 of 3 tasks match. 1 selected hidden by the search.")
+        );
+    }
+
+    #[test]
+    fn the_status_line_discloses_older_done_matches_the_window_hides() {
+        assert_eq!(
+            status_text("x", 2, 5, 0, 1).as_deref(),
+            Some("2 of 5 tasks match. 1 older done task also matches, hidden by the 24-hour window.")
+        );
+        assert_eq!(
+            status_text("x", 2, 5, 0, 2).as_deref(),
+            Some("2 of 5 tasks match. 2 older done tasks also match, hidden by the 24-hour window.")
+        );
+        // Only hidden matches: the line says the recent Tasks match nothing, not that none match.
+        assert_eq!(
+            status_text("x", 0, 5, 0, 1).as_deref(),
+            Some("No recent tasks match \u{201c}x\u{201d}. 1 older done task also matches, hidden by the 24-hour window.")
         );
     }
 
