@@ -63,10 +63,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::task::{ActivityKind, CandidateRecovery, CandidateRecoveryPhase, DependencyRequirement};
+use crate::domain::task::{
+    ActivityKind, CandidateRecovery, CandidateRecoveryPhase, DependencyRequirement,
+};
 use crate::domain::{BranchOrigin, Task, TaskStatus};
-use crate::worktree::restack::{self, RestackFailure};
 use crate::lifecycle::{RecordFailure, RecordWriteError};
+use crate::worktree::restack::{self, RestackFailure};
 
 /// The identities a person saw in the preview, which Apply must be given
 /// back unchanged.
@@ -256,7 +258,9 @@ async fn task_refusals(state: &crate::AppState, task: &Task) -> Vec<String> {
         );
     }
     if task.pr_url.is_some() || task.external_refs.iter().any(|r| r.is_pr()) {
-        why.push("The Task has a pull request: recovery is forward-only after publication.".to_string());
+        why.push(
+            "The Task has a pull request: recovery is forward-only after publication.".to_string(),
+        );
     }
     if task.pr_publication.is_some()
         || task.pr_create_unconfirmed.is_some()
@@ -272,7 +276,13 @@ async fn task_refusals(state: &crate::AppState, task: &Task) -> Vec<String> {
     if task.cleanup_in_flight {
         why.push("An earlier cleanup of this Task's checkout is unfinished.".to_string());
     }
-    for refusal in [task.worker_recovery_refusal(), task.review_fix_residue_refusal()].into_iter().flatten() {
+    for refusal in [
+        task.worker_recovery_refusal(),
+        task.review_fix_residue_refusal(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         why.push(refusal);
     }
     if task.branch_name.is_none() || task.worktree_path.is_none() {
@@ -284,7 +294,9 @@ async fn task_refusals(state: &crate::AppState, task: &Task) -> Vec<String> {
             task.dependencies.len()
         ));
     }
-    if let Err(removed) = crate::commands::project::refuse_if_task_project_removed(state, task.id).await {
+    if let Err(removed) =
+        crate::commands::project::refuse_if_task_project_removed(state, task.id).await
+    {
         why.push(removed);
     }
     if let Some(executor) = state.executor.get() {
@@ -326,24 +338,42 @@ async fn push_remote_refusal(dir: &Path, branch: &str) -> Option<String> {
 }
 
 async fn diff_names(repo: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
-    let mut names =
-        restack::git_entries(repo, &["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", a, b]).await?;
+    let mut names = restack::git_entries(
+        repo,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            a,
+            b,
+        ],
+    )
+    .await?;
     names.sort();
     Ok(names)
 }
 
 async fn tree_of(repo: &Path, commit: &str) -> Result<String, String> {
-    restack::git_text(repo, &["rev-parse", "--verify", &format!("{commit}^{{tree}}")]).await
+    restack::git_text(
+        repo,
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+    )
+    .await
 }
 
 /// The default branch of `origin` as the repository records it, without
 /// asking the network.
 async fn origin_default_branch(repo: &Path) -> Result<String, String> {
-    let (code, out, _) = restack::git_ran(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).await?;
+    let (code, out, _) =
+        restack::git_ran(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).await?;
     out.strip_prefix("refs/remotes/origin/")
         .filter(|_| code == Some(0))
         .map(str::to_string)
-        .ok_or_else(|| "the default branch of origin is not recorded; name the target branch".to_string())
+        .ok_or_else(|| {
+            "the default branch of origin is not recorded; name the target branch".to_string()
+        })
 }
 
 /// How the dependency's integration into `target` was verified, or why it
@@ -359,12 +389,17 @@ async fn verify_dependency(
     base: &str,
     target: &str,
 ) -> Result<(String, String), String> {
-    let dep = task_of(state, dependency).await.map_err(|_| "the dependency is not on the board".to_string())?;
+    let dep = task_of(state, dependency)
+        .await
+        .map_err(|_| "the dependency is not on the board".to_string())?;
     if dep.project_id != task.project_id {
         return Err("the dependency belongs to another Project".to_string());
     }
     if dep.status != TaskStatus::Done {
-        return Err(format!("the dependency \"{}\" is not completed ({:?})", dep.title, dep.status));
+        return Err(format!(
+            "the dependency \"{}\" is not completed ({:?})",
+            dep.title, dep.status
+        ));
     }
     let approved = dep
         .human_review
@@ -373,21 +408,35 @@ async fn verify_dependency(
         .ok_or("the dependency has no recorded approved candidate")?
         .to_string();
     if !restack::has_commit(repo, &approved).await? {
-        return Err(format!("the dependency's approved candidate {approved} is not in the repository"));
+        return Err(format!(
+            "the dependency's approved candidate {approved} is not in the repository"
+        ));
     }
-    let dep_base = full_oid(&dep.base_commit).ok_or("the dependency has no recorded base commit")?.to_string();
-    if !restack::has_commit(repo, &dep_base).await? || !restack::is_ancestor(repo, &dep_base, &approved).await? {
-        return Err("the dependency's recorded base is not an ancestor of its approved candidate".into());
+    let dep_base = full_oid(&dep.base_commit)
+        .ok_or("the dependency has no recorded base commit")?
+        .to_string();
+    if !restack::has_commit(repo, &dep_base).await?
+        || !restack::is_ancestor(repo, &dep_base, &approved).await?
+    {
+        return Err(
+            "the dependency's recorded base is not an ancestor of its approved candidate".into(),
+        );
     }
 
     // The Task's base must belong to the dependency's work.
     let mut tied = false;
     if let Some(admission) = task.checkout_admission.as_ref() {
-        if let Some(entry) = admission.dependencies.iter().find(|d| d.task_id == dependency) {
+        if let Some(entry) = admission
+            .dependencies
+            .iter()
+            .find(|d| d.task_id == dependency)
+        {
             if let DependencyRequirement::Commits(commits) = &entry.requirement {
                 let mut all = !commits.is_empty();
                 for commit in commits {
-                    if !restack::has_commit(repo, commit).await? || !restack::is_ancestor(repo, commit, base).await? {
+                    if !restack::has_commit(repo, commit).await?
+                        || !restack::is_ancestor(repo, commit, base).await?
+                    {
                         all = false;
                         break;
                     }
@@ -415,7 +464,10 @@ async fn verify_dependency(
         return Err("the dependency's approved candidate changes nothing, so its integration cannot be shown".into());
     }
     let differing = diff_names(repo, &approved, target).await?;
-    if let Some(path) = dep_paths.iter().find(|p| differing.binary_search(p).is_ok()) {
+    if let Some(path) = dep_paths
+        .iter()
+        .find(|p| differing.binary_search(p).is_ok())
+    {
         return Err(format!(
             "the target does not hold the dependency's approved candidate {approved} at {path} (and possibly \
              other paths), so its integration is not verified"
@@ -452,13 +504,33 @@ async fn merge_preview(
         let merge_base = format!("--merge-base={commit}^");
         let (code, out, err) = restack::git_ran(
             repo,
-            &["merge-tree", "--write-tree", "--name-only", "--no-messages", &merge_base, &onto, &commit],
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                &merge_base,
+                &onto,
+                &commit,
+            ],
         )
         .await?;
         let step = match code {
-            Some(0) => out.lines().next().map(str::to_string).ok_or("git merge-tree wrote no tree")?,
+            Some(0) => out
+                .lines()
+                .next()
+                .map(str::to_string)
+                .ok_or("git merge-tree wrote no tree")?,
             Some(1) => {
-                return Ok((None, out.lines().skip(1).filter(|l| !l.is_empty()).map(str::to_string).collect(), empty_commits));
+                return Ok((
+                    None,
+                    out.lines()
+                        .skip(1)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    empty_commits,
+                ));
             }
             _ => return Err(format!("git merge-tree failed: {err}")),
         };
@@ -496,8 +568,17 @@ async fn repeated_history_paths(repo: &Path, base: &str, tip: &str) -> Result<Ve
     for commit in restack::commits_in(repo, base, tip).await? {
         let paths = restack::git_entries(
             repo,
-            &["diff-tree", "--no-commit-id", "--name-only", "-z", "-r", "--no-renames", commit.as_str()],
-        ).await?;
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-z",
+                "-r",
+                "--no-renames",
+                commit.as_str(),
+            ],
+        )
+        .await?;
         for path in paths {
             if !seen.insert(path.clone()) {
                 repeated.insert(path);
@@ -521,7 +602,8 @@ async fn observe(
     p.dependency = task.dependencies.first().copied();
     p.refusals = task_refusals(state, &task).await;
 
-    let (Some(branch), Some(worktree)) = (task.branch_name.clone(), task.worktree_path.clone()) else {
+    let (Some(branch), Some(worktree)) = (task.branch_name.clone(), task.worktree_path.clone())
+    else {
         return Ok((p, None));
     };
     let git_facts = observe_git(state, &task, &branch, &worktree, requested_target, &mut p).await;
@@ -567,28 +649,47 @@ async fn observe_git(
     // The Checkout must be this Task's, on its branch, clean and idle.
     let checkout = restack::worktree_state(&worktree).await?;
     if checkout.head_ref.as_deref() != Some(branch_ref.as_str()) || checkout.head != tip {
-        p.refusals.push(format!("The Task Checkout does not have {branch} checked out at {tip}."));
+        p.refusals.push(format!(
+            "The Task Checkout does not have {branch} checked out at {tip}."
+        ));
     }
     if let Some(operation) = checkout.in_progress {
-        p.refusals.push(format!("The Task Checkout is in the middle of a {operation}."));
+        p.refusals.push(format!(
+            "The Task Checkout is in the middle of a {operation}."
+        ));
     }
     if !checkout.uncommitted.is_empty() {
-        p.refusals.push(format!("The Task Checkout has uncommitted changes ({}).", checkout.uncommitted.join("; ")));
+        p.refusals.push(format!(
+            "The Task Checkout has uncommitted changes ({}).",
+            checkout.uncommitted.join("; ")
+        ));
     }
-    for other in restack::branches_containing(&repo, &tip).await?.into_iter().filter(|b| b != &branch_ref) {
-        p.refusals.push(format!("Branch {other} contains the candidate, so the owner of the branch is not certain."));
+    for other in restack::branches_containing(&repo, &tip)
+        .await?
+        .into_iter()
+        .filter(|b| b != &branch_ref)
+    {
+        p.refusals.push(format!(
+            "Branch {other} contains the candidate, so the owner of the branch is not certain."
+        ));
     }
 
     let Some(base) = full_oid(&task.base_commit).map(str::to_string) else {
-        p.refusals.push("The Task has no recorded base commit.".to_string());
+        p.refusals
+            .push("The Task has no recorded base commit.".to_string());
         return Ok(None);
     };
-    if !restack::has_commit(&repo, &base).await? || !restack::is_ancestor(&repo, &base, &tip).await? {
-        p.refusals.push("The candidate no longer contains the Task's recorded base commit.".to_string());
+    if !restack::has_commit(&repo, &base).await?
+        || !restack::is_ancestor(&repo, &base, &tip).await?
+    {
+        p.refusals
+            .push("The candidate no longer contains the Task's recorded base commit.".to_string());
         return Ok(None);
     }
     if let Some(merge) = restack::merges_between(&repo, &base, &tip).await?.first() {
-        p.refusals.push(format!("The candidate has a merge commit of its own ({merge}), which a replay would flatten."));
+        p.refusals.push(format!(
+            "The candidate has a merge commit of its own ({merge}), which a replay would flatten."
+        ));
     }
 
     let target_branch = match requested_target {
@@ -599,7 +700,9 @@ async fn observe_git(
     p.target_branch = Some(target_branch.clone());
     let tracking = format!("refs/remotes/origin/{target_branch}");
     let Some(target) = restack::exact_ref(&repo, &tracking).await? else {
-        p.refusals.push(format!("{tracking} does not exist; fetch {target_branch} from origin first."));
+        p.refusals.push(format!(
+            "{tracking} does not exist; fetch {target_branch} from origin first."
+        ));
         return Ok(None);
     };
     p.target = Some(target.clone());
@@ -617,7 +720,9 @@ async fn observe_git(
                 p.dependency_title = Some(title);
                 p.dependency_integration = Some(how);
             }
-            Err(why) => p.refusals.push(format!("Dependency integration is not verified: {why}.")),
+            Err(why) => p
+                .refusals
+                .push(format!("Dependency integration is not verified: {why}.")),
         }
     }
 
@@ -640,7 +745,10 @@ async fn observe_git(
         ));
     }
     if !p.conflicts.is_empty() {
-        p.refusals.push(format!("Replaying the candidate onto {target} conflicts in {}.", p.conflicts.join(", ")));
+        p.refusals.push(format!(
+            "Replaying the candidate onto {target} conflicts in {}.",
+            p.conflicts.join(", ")
+        ));
     }
     if let Some(tree) = tree.as_ref() {
         p.result_paths = diff_names(&repo, &target, tree).await?;
@@ -680,7 +788,11 @@ async fn observe_git(
 }
 
 /// Read what [`apply`] would do. Writes no Task, branch or reference.
-pub async fn preview(state: &crate::AppState, task_id: Uuid, target_branch: Option<&str>) -> Result<Preview, String> {
+pub async fn preview(
+    state: &crate::AppState,
+    task_id: Uuid,
+    target_branch: Option<&str>,
+) -> Result<Preview, String> {
     let task = task_of(state, task_id).await?;
     if let Some(recovery) = task.candidate_recovery.as_ref() {
         let mut p = Preview::new(task_id);
@@ -690,32 +802,38 @@ pub async fn preview(state: &crate::AppState, task_id: Uuid, target_branch: Opti
                 p.state = PreviewState::Recovered;
                 return Ok(p);
             }
-            CandidateRecoveryPhase::Intent | CandidateRecoveryPhase::Replayed => match recovery.hold.as_ref() {
-                None => {
-                    p.state = PreviewState::InProgress;
-                    p.can_apply = true;
-                    return Ok(p);
-                }
-                Some(reason) => {
-                    p.state = PreviewState::Held;
-                    p.refusals = held_recovery_refusals(state, &task, recovery).await;
-                    if !p.refusals.is_empty() {
-                        p.refusals.insert(0, format!("The recovery is on hold: {reason}."));
+            CandidateRecoveryPhase::Intent | CandidateRecoveryPhase::Replayed => {
+                match recovery.hold.as_ref() {
+                    None => {
+                        p.state = PreviewState::InProgress;
+                        p.can_apply = true;
+                        return Ok(p);
                     }
-                    p.can_apply = p.refusals.is_empty();
-                    return Ok(p);
+                    Some(reason) => {
+                        p.state = PreviewState::Held;
+                        p.refusals = held_recovery_refusals(state, &task, recovery).await;
+                        if !p.refusals.is_empty() {
+                            p.refusals
+                                .insert(0, format!("The recovery is on hold: {reason}."));
+                        }
+                        p.can_apply = p.refusals.is_empty();
+                        return Ok(p);
+                    }
                 }
-            },
+            }
             CandidateRecoveryPhase::RollingBack => {
                 if let Some(reason) = recovery.hold.as_ref() {
                     p.state = PreviewState::Held;
                     p.refusals = held_recovery_refusals(state, &task, recovery).await;
                     if !p.refusals.is_empty() {
-                        p.refusals.insert(0, format!("The rollback is on hold: {reason}."));
+                        p.refusals
+                            .insert(0, format!("The rollback is on hold: {reason}."));
                     }
                 } else {
                     p.state = PreviewState::InProgress;
-                    p.refusals.push("A rollback is unfinished; run rollback again to finish it.".to_string());
+                    p.refusals.push(
+                        "A rollback is unfinished; run rollback again to finish it.".to_string(),
+                    );
                 }
                 return Ok(p);
             }
@@ -729,7 +847,11 @@ pub async fn preview(state: &crate::AppState, task_id: Uuid, target_branch: Opti
 /// without writing: the preconditions [`advance`] checks before it records
 /// anything. Empty means the cause of the hold is resolved and a retry may
 /// continue; Apply revalidates all of it again under the Task's lease.
-async fn held_recovery_refusals(state: &crate::AppState, task: &Task, rec: &CandidateRecovery) -> Vec<String> {
+async fn held_recovery_refusals(
+    state: &crate::AppState,
+    task: &Task,
+    rec: &CandidateRecovery,
+) -> Vec<String> {
     let ctx = match Ctx::of(state, task, rec).await {
         Ok(ctx) => ctx,
         Err(e) => return vec![format!("The recovery cannot continue: {e}.")],
@@ -738,14 +860,27 @@ async fn held_recovery_refusals(state: &crate::AppState, task: &Task, rec: &Cand
     if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
         why.push(refusal);
     }
-    let mut keep = |refname: &str, oid: &str, what: &str, held: Result<Option<String>, String>| match held {
-        Ok(Some(held)) if held != oid => why.push(format!("{refname} holds {held}, not the {what} {oid}.")),
-        Ok(_) => {}
-        Err(e) => why.push(format!("{refname} cannot be read: {e}.")),
-    };
-    keep(&rec.original_ref, &rec.original_tip, "original candidate", restack::exact_ref(&ctx.repo, &rec.original_ref).await);
+    let mut keep =
+        |refname: &str, oid: &str, what: &str, held: Result<Option<String>, String>| match held {
+            Ok(Some(held)) if held != oid => {
+                why.push(format!("{refname} holds {held}, not the {what} {oid}."))
+            }
+            Ok(_) => {}
+            Err(e) => why.push(format!("{refname} cannot be read: {e}.")),
+        };
+    keep(
+        &rec.original_ref,
+        &rec.original_tip,
+        "original candidate",
+        restack::exact_ref(&ctx.repo, &rec.original_ref).await,
+    );
     if let Some(recovered) = rec.recovered_tip.as_deref() {
-        keep(&rec.recovered_ref, recovered, "recovered candidate", restack::exact_ref(&ctx.repo, &rec.recovered_ref).await);
+        keep(
+            &rec.recovered_ref,
+            recovered,
+            "recovered candidate",
+            restack::exact_ref(&ctx.repo, &rec.recovered_ref).await,
+        );
     }
     let branch_ref = format!("refs/heads/{}", rec.branch);
     let tip = match restack::exact_ref(&ctx.repo, &branch_ref).await {
@@ -769,9 +904,9 @@ async fn held_recovery_refusals(state: &crate::AppState, task: &Task, rec: &Cand
             }
             let backup = restack::backup_ref(task.id);
             match restack::exact_ref(&ctx.repo, &backup).await {
-                Ok(Some(held)) if held != rec.original_tip => {
-                    why.push(format!("{backup} holds {held}, which this recovery does not own."))
-                }
+                Ok(Some(held)) if held != rec.original_tip => why.push(format!(
+                    "{backup} holds {held}, which this recovery does not own."
+                )),
                 Ok(_) => {}
                 Err(e) => why.push(format!("{backup} cannot be read: {e}.")),
             }
@@ -783,7 +918,9 @@ async fn held_recovery_refusals(state: &crate::AppState, task: &Task, rec: &Cand
         }
         _ => match rec.recovered_tip.as_deref() {
             Some(recovered) if recovered == tip => {}
-            Some(recovered) => why.push(format!("{branch_ref} is at {tip} but the recovered candidate is {recovered}.")),
+            Some(recovered) => why.push(format!(
+                "{branch_ref} is at {tip} but the recovered candidate is {recovered}."
+            )),
             None => why.push("The record has no recovered candidate.".to_string()),
         },
     }
@@ -792,19 +929,30 @@ async fn held_recovery_refusals(state: &crate::AppState, task: &Task, rec: &Cand
 
 fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 async fn reserve(
     state: &crate::AppState,
     task_id: Uuid,
-) -> Result<(crate::lifecycle::LifecycleLease, Option<crate::queue::PrHelperLease>), String> {
+) -> Result<
+    (
+        crate::lifecycle::LifecycleLease,
+        Option<crate::queue::PrHelperLease>,
+    ),
+    String,
+> {
     let lease = crate::commands::project::lease_active_task(state, task_id).await?;
     let Some(executor) = state.executor.get() else {
         return Ok((lease, None));
     };
     if executor.is_task_running(task_id).await {
-        return Err("A Worker, review or helper currently owns the Task; nothing was changed.".to_string());
+        return Err(
+            "A Worker, review or helper currently owns the Task; nothing was changed.".to_string(),
+        );
     }
     let reservation = executor.begin_republish_under_lease(task_id).await?;
     Ok((lease, Some(reservation)))
@@ -834,9 +982,14 @@ impl std::fmt::Display for WriteFailure {
         match self {
             Self::NotPublished(e) => write!(f, "the Task could not be saved: {e}"),
             Self::PublishedNotDurable(e) => {
-                write!(f, "the change is in place but its durability is unconfirmed: {e}")
+                write!(
+                    f,
+                    "the change is in place but its durability is unconfirmed: {e}"
+                )
             }
-            Self::Changed => f.write_str("the Task changed while the recovery was running, so nothing was recorded"),
+            Self::Changed => f.write_str(
+                "the Task changed while the recovery was running, so nothing was recorded",
+            ),
         }
     }
 }
@@ -888,7 +1041,12 @@ async fn confirm_durable(
     id: Uuid,
     phase: CandidateRecoveryPhase,
 ) -> Result<(), WriteFailure> {
-    write(state, task_id, move |t| t.candidate_recovery.as_ref().is_some_and(|r| r.id == id && r.phase == phase)).await
+    write(state, task_id, move |t| {
+        t.candidate_recovery
+            .as_ref()
+            .is_some_and(|r| r.id == id && r.phase == phase)
+    })
+    .await
 }
 
 fn matches_expected(rec: &CandidateRecovery, e: &Expected) -> bool {
@@ -903,23 +1061,34 @@ fn plan_mismatch(plan: &Plan, e: &Expected) -> Vec<String> {
     let mut why = Vec::new();
     let mut check = |name: &str, expected: &str, now: &str| {
         if expected != now {
-            why.push(format!("{name} changed since the preview: expected {expected}, now {now}"));
+            why.push(format!(
+                "{name} changed since the preview: expected {expected}, now {now}"
+            ));
         }
     };
     check("the candidate", &e.candidate, &plan.candidate);
     check("the recorded base", &e.base, &plan.base);
     check("the target branch", &e.target_branch, &plan.target_branch);
     check("the target revision", &e.target, &plan.target);
-    check("the dependency", &e.dependency.to_string(), &plan.dependency.to_string());
+    check(
+        "the dependency",
+        &e.dependency.to_string(),
+        &plan.dependency.to_string(),
+    );
     why
 }
 
 /// Recover the candidate, or continue a recovery an interruption left
 /// unfinished. See the module documentation.
-pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) -> Result<Outcome, String> {
+pub async fn apply(
+    state: &crate::AppState,
+    task_id: Uuid,
+    expected: &Expected,
+) -> Result<Outcome, String> {
     let (_lease, _reservation) = reserve(state, task_id).await?;
     let task = task_of(state, task_id).await?;
-    let mismatch_message = "A recovery is recorded for different identities than the ones given; nothing was changed.";
+    let mismatch_message =
+        "A recovery is recorded for different identities than the ones given; nothing was changed.";
     match task.candidate_recovery.clone() {
         Some(rec) if rec.is_recovered() => {
             if !matches_expected(&rec, expected) {
@@ -929,19 +1098,34 @@ pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) 
                 format!("The recovery is recorded as finished, but that record could not be confirmed durable ({e}); apply again to confirm it.")
             })?;
             let ctx = Ctx::of(state, &task, &rec).await?;
-            retire_own_backup(&ctx.repo, task_id, &rec, "The recovery is recorded as finished").await?;
-            return Ok(Outcome { task_id, recovery: rec, already_done: true, resumed: false, notice: None });
+            retire_own_backup(
+                &ctx.repo,
+                task_id,
+                &rec,
+                "The recovery is recorded as finished",
+            )
+            .await?;
+            return Ok(Outcome {
+                task_id,
+                recovery: rec,
+                already_done: true,
+                resumed: false,
+                notice: None,
+            });
         }
         Some(rec) if rec.phase == CandidateRecoveryPhase::RollingBack => {
-            return Err("A rollback of this recovery is unfinished; run rollback again to finish it.".to_string());
+            return Err(
+                "A rollback of this recovery is unfinished; run rollback again to finish it."
+                    .to_string(),
+            );
         }
         Some(rec) if rec.is_unfinished() => {
             if !matches_expected(&rec, expected) {
                 return Err(mismatch_message.to_string());
             }
-            let ctx = Ctx::of(state, &task, &rec)
-                .await
-                .map_err(|e| format!("The recovery was not continued, and nothing was changed: {e}"))?;
+            let ctx = Ctx::of(state, &task, &rec).await.map_err(|e| {
+                format!("The recovery was not continued, and nothing was changed: {e}")
+            })?;
             if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
                 return Err(hold(
                     state,
@@ -958,14 +1142,23 @@ pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) 
                 format!("The recovery was not continued, and no Git change was made: its recorded state could not be confirmed durable ({e}).")
             })?;
             let done = advance(state, task_id, &ctx, rec).await?;
-            return Ok(Outcome { task_id, recovery: done, already_done: false, resumed: true, notice: None });
+            return Ok(Outcome {
+                task_id,
+                recovery: done,
+                already_done: false,
+                resumed: true,
+                notice: None,
+            });
         }
         _ => {}
     }
 
     let (preview, plan) = observe(state, task_id, Some(&expected.target_branch)).await?;
     let Some(plan) = plan.filter(|_| preview.refusals.is_empty()) else {
-        return Err(format!("The candidate was not recovered, and nothing was changed: {}", preview.refusals.join(" ")));
+        return Err(format!(
+            "The candidate was not recovered, and nothing was changed: {}",
+            preview.refusals.join(" ")
+        ));
     };
     let mismatch = plan_mismatch(&plan, expected);
     if !mismatch.is_empty() {
@@ -998,7 +1191,12 @@ pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) 
         started_at: chrono::Utc::now(),
         finished_at: None,
     };
-    let (branch, base, origin, intent) = (plan.branch.clone(), plan.base.clone(), plan.origin.clone(), rec.clone());
+    let (branch, base, origin, intent) = (
+        plan.branch.clone(),
+        plan.base.clone(),
+        plan.origin.clone(),
+        rec.clone(),
+    );
     write(state, task_id, move |t| {
         let free = t.candidate_recovery.as_ref().is_none_or(|r| r.phase == CandidateRecoveryPhase::RolledBack);
         if free
@@ -1025,9 +1223,18 @@ pub async fn apply(state: &crate::AppState, task_id: Uuid, expected: &Expected) 
     #[cfg(test)]
     crash_after(Stage::AfterIntent)?;
 
-    let ctx = Ctx { repo: plan.repo, worktree: plan.worktree };
+    let ctx = Ctx {
+        repo: plan.repo,
+        worktree: plan.worktree,
+    };
     let done = advance(state, task_id, &ctx, rec).await?;
-    Ok(Outcome { task_id, recovery: done, already_done: false, resumed: false, notice: None })
+    Ok(Outcome {
+        task_id,
+        recovery: done,
+        already_done: false,
+        resumed: false,
+        notice: None,
+    })
 }
 
 /// Where a recovery's Git work happens.
@@ -1037,12 +1244,24 @@ struct Ctx {
 }
 
 impl Ctx {
-    async fn of(state: &crate::AppState, task: &Task, _rec: &CandidateRecovery) -> Result<Self, String> {
-        let worktree = task.worktree_path.as_deref().map(PathBuf::from).filter(|p| p.is_dir());
+    async fn of(
+        state: &crate::AppState,
+        task: &Task,
+        _rec: &CandidateRecovery,
+    ) -> Result<Self, String> {
+        let worktree = task
+            .worktree_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
         let worktree = worktree.ok_or("the Task Checkout does not exist on disk")?;
-        let repo = PathBuf::from(crate::commands::pr::resolve_repository_dir(state, task.id).await?);
+        let repo =
+            PathBuf::from(crate::commands::pr::resolve_repository_dir(state, task.id).await?);
         checkout_of_repository(&repo, &worktree).await?;
-        Ok(Ctx { repo: worktree.clone(), worktree })
+        Ok(Ctx {
+            repo: worktree.clone(),
+            worktree,
+        })
     }
 }
 
@@ -1052,7 +1271,11 @@ impl Ctx {
 /// independent clone with the same branch and commit is not the Task Checkout.
 async fn checkout_of_repository(repo: &Path, worktree: &Path) -> Result<(), String> {
     async fn common_dir(dir: &Path) -> Result<PathBuf, String> {
-        let common = restack::git_text(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?;
+        let common = restack::git_text(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?;
         PathBuf::from(common.trim())
             .canonicalize()
             .map_err(|e| format!("cannot resolve the git directory of {}: {e}", dir.display()))
@@ -1067,9 +1290,12 @@ async fn checkout_of_repository(repo: &Path, worktree: &Path) -> Result<(), Stri
     if common_dir(repo).await? != common_dir(worktree).await? {
         return Err(not_ours());
     }
-    let wanted = worktree
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve the Task Checkout {}: {e}", worktree.display()))?;
+    let wanted = worktree.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve the Task Checkout {}: {e}",
+            worktree.display()
+        )
+    })?;
     let listed = restack::git_text(repo, &["worktree", "list", "--porcelain"]).await?;
     let linked = listed
         .lines()
@@ -1083,14 +1309,21 @@ async fn checkout_of_repository(repo: &Path, worktree: &Path) -> Result<(), Stri
 }
 
 /// Put the recovery on an explicit hold that keeps both candidates, and say so.
-async fn hold(state: &crate::AppState, task_id: Uuid, rec: &CandidateRecovery, why: String) -> String {
+async fn hold(
+    state: &crate::AppState,
+    task_id: Uuid,
+    rec: &CandidateRecovery,
+    why: String,
+) -> String {
     let (id, reason) = (rec.id, why.clone());
-    let recorded = write(state, task_id, move |t| match t.candidate_recovery.as_mut() {
-        Some(r) if r.id == id && r.is_unfinished() => {
-            r.hold = Some(reason.clone());
-            true
+    let recorded = write(state, task_id, move |t| {
+        match t.candidate_recovery.as_mut() {
+            Some(r) if r.id == id && r.is_unfinished() => {
+                r.hold = Some(reason.clone());
+                true
+            }
+            _ => false,
         }
-        _ => false,
     })
     .await;
     let state_of_hold = match recorded {
@@ -1110,23 +1343,37 @@ async fn is_the_replay(repo: &Path, rec: &CandidateRecovery, tip: &str) -> Resul
     let Some(base) = full_oid(&rec.original_base_commit) else {
         return Ok(false);
     };
-    if !restack::is_ancestor(repo, &rec.target_oid, tip).await? || tree_of(repo, tip).await? != rec.expected_tree {
+    if !restack::is_ancestor(repo, &rec.target_oid, tip).await?
+        || tree_of(repo, tip).await? != rec.expected_tree
+    {
         return Ok(false);
     }
-    Ok(restack::replay_matches_exactly(repo, base, &rec.original_tip, &rec.target_oid, tip).await.is_ok())
+    Ok(
+        restack::replay_matches_exactly(repo, base, &rec.original_tip, &rec.target_oid, tip)
+            .await
+            .is_ok(),
+    )
 }
 
 async fn require_idle_checkout(ctx: &Ctx, rec: &CandidateRecovery, at: &str) -> Result<(), String> {
     let branch_ref = format!("refs/heads/{}", rec.branch);
     let ws = restack::worktree_state(&ctx.worktree).await?;
     if ws.head_ref.as_deref() != Some(branch_ref.as_str()) || ws.head != at {
-        return Err(format!("the Task Checkout does not have {} checked out at {at}", rec.branch));
+        return Err(format!(
+            "the Task Checkout does not have {} checked out at {at}",
+            rec.branch
+        ));
     }
     if let Some(operation) = ws.in_progress {
-        return Err(format!("the Task Checkout is in the middle of a {operation}"));
+        return Err(format!(
+            "the Task Checkout is in the middle of a {operation}"
+        ));
     }
     if !ws.uncommitted.is_empty() {
-        return Err(format!("the Task Checkout has uncommitted changes ({})", ws.uncommitted.join("; ")));
+        return Err(format!(
+            "the Task Checkout has uncommitted changes ({})",
+            ws.uncommitted.join("; ")
+        ));
     }
     Ok(())
 }
@@ -1134,13 +1381,21 @@ async fn require_idle_checkout(ctx: &Ctx, rec: &CandidateRecovery, at: &str) -> 
 /// Move only the registered branch reference with compare-and-swap. Never
 /// rewrite index or worktree files: the lifecycle lease cannot exclude an
 /// external editor, and checking before a destructive restore is not atomic.
-async fn move_branch_ref_back(ctx: &Ctx, rec: &CandidateRecovery, from: &str, to: &str) -> Result<(), String> {
+async fn move_branch_ref_back(
+    ctx: &Ctx,
+    rec: &CandidateRecovery,
+    from: &str,
+    to: &str,
+) -> Result<(), String> {
     let branch_ref = format!("refs/heads/{}", rec.branch);
-    let (code, _, err) = restack::git_ran(&ctx.repo, &["update-ref", &branch_ref, to, from]).await?;
+    let (code, _, err) =
+        restack::git_ran(&ctx.repo, &["update-ref", &branch_ref, to, from]).await?;
     if code == Some(0) {
         Ok(())
     } else {
-        Err(format!("could not move {branch_ref} from {from} back to {to}: {err}"))
+        Err(format!(
+            "could not move {branch_ref} from {from} back to {to}: {err}"
+        ))
     }
 }
 
@@ -1153,15 +1408,25 @@ async fn advance(
 ) -> Result<CandidateRecovery, String> {
     let branch_ref = format!("refs/heads/{}", rec.branch);
     if rec.phase == CandidateRecoveryPhase::Intent {
-        if let Err(e) = restack::ensure_ref_at(&ctx.repo, &rec.original_ref, &rec.original_tip).await {
-            return Err(hold(state, task_id, &rec, format!("the original-candidate reference cannot be kept: {e}")).await);
+        if let Err(e) =
+            restack::ensure_ref_at(&ctx.repo, &rec.original_ref, &rec.original_tip).await
+        {
+            return Err(hold(
+                state,
+                task_id,
+                &rec,
+                format!("the original-candidate reference cannot be kept: {e}"),
+            )
+            .await);
         }
         #[cfg(test)]
         crash_after(Stage::AfterPreserved)?;
 
         let tip = match restack::exact_ref(&ctx.repo, &branch_ref).await {
             Ok(Some(tip)) => tip,
-            Ok(None) => return Err(hold(state, task_id, &rec, format!("{branch_ref} is missing")).await),
+            Ok(None) => {
+                return Err(hold(state, task_id, &rec, format!("{branch_ref} is missing")).await)
+            }
             Err(e) => return Err(hold(state, task_id, &rec, e).await),
         };
         let recovered = if tip == rec.original_tip {
@@ -1186,7 +1451,13 @@ async fn advance(
         crash_after(Stage::AfterReplay)?;
 
         if let Err(e) = restack::ensure_ref_at(&ctx.repo, &rec.recovered_ref, &recovered).await {
-            return Err(hold(state, task_id, &rec, format!("the recovered-candidate reference cannot be kept: {e}")).await);
+            return Err(hold(
+                state,
+                task_id,
+                &rec,
+                format!("the recovered-candidate reference cannot be kept: {e}"),
+            )
+            .await);
         }
         if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
             return Err(hold(
@@ -1224,7 +1495,13 @@ async fn advance(
     }
 
     let Some(recovered) = rec.recovered_tip.clone() else {
-        return Err(hold(state, task_id, &rec, "the record has no recovered candidate".to_string()).await);
+        return Err(hold(
+            state,
+            task_id,
+            &rec,
+            "the record has no recovered candidate".to_string(),
+        )
+        .await);
     };
     match restack::exact_ref(&ctx.repo, &branch_ref).await {
         Ok(Some(tip)) if tip == recovered => {}
@@ -1233,14 +1510,23 @@ async fn advance(
                 state,
                 task_id,
                 &rec,
-                format!("{branch_ref} is at {} but the recovered candidate is {recovered}", tip.as_deref().unwrap_or("nothing")),
+                format!(
+                    "{branch_ref} is at {} but the recovered candidate is {recovered}",
+                    tip.as_deref().unwrap_or("nothing")
+                ),
             )
             .await)
         }
         Err(e) => return Err(hold(state, task_id, &rec, e).await),
     }
     if let Err(e) = restack::ensure_ref_at(&ctx.repo, &rec.recovered_ref, &recovered).await {
-        return Err(hold(state, task_id, &rec, format!("the recovered-candidate reference cannot be kept: {e}")).await);
+        return Err(hold(
+            state,
+            task_id,
+            &rec,
+            format!("the recovered-candidate reference cannot be kept: {e}"),
+        )
+        .await);
     }
     // The branch ref alone does not show the Checkout is on it: a detached or
     // dirty Checkout must not be reported as recovered.
@@ -1288,8 +1574,17 @@ async fn advance(
     })?;
     #[cfg(test)]
     crash_after(Stage::AfterRecovered)?;
-    retire_own_backup(&ctx.repo, task_id, &rec, "The candidate is recovered and recorded").await?;
-    Ok(task_of(state, task_id).await?.candidate_recovery.unwrap_or(rec))
+    retire_own_backup(
+        &ctx.repo,
+        task_id,
+        &rec,
+        "The candidate is recovered and recorded",
+    )
+    .await?;
+    Ok(task_of(state, task_id)
+        .await?
+        .candidate_recovery
+        .unwrap_or(rec))
 }
 
 /// Delete the transient replay backup once the recovery has settled, but only
@@ -1297,12 +1592,22 @@ async fn advance(
 /// replay leaves it behind, and the next recovery of this Task would refuse to
 /// start over a backup it does not own. `original_ref` and `recovered_ref`
 /// stay: they are the audit and rollback references.
-async fn retire_own_backup(repo: &Path, task_id: Uuid, rec: &CandidateRecovery, done: &str) -> Result<(), String> {
+async fn retire_own_backup(
+    repo: &Path,
+    task_id: Uuid,
+    rec: &CandidateRecovery,
+    done: &str,
+) -> Result<(), String> {
     let backup = restack::backup_ref(task_id);
     let held = match restack::exact_ref(repo, &backup).await {
         Ok(Some(held)) if held == rec.original_tip => held,
         Ok(_) => return Ok(()),
-        Err(e) => return Err(format!("{done}, but {backup} could not be read ({e}); remove it if it holds {}.", rec.original_tip)),
+        Err(e) => {
+            return Err(format!(
+                "{done}, but {backup} could not be read ({e}); remove it if it holds {}.",
+                rec.original_tip
+            ))
+        }
     };
     restack::retire_backup(repo, &backup, &held).await.map_err(|e| {
         format!("{done}, but the transient backup could not be removed ({e}); run `git update-ref -d {backup} {held}` before recovering this Task again.")
@@ -1311,9 +1616,20 @@ async fn retire_own_backup(repo: &Path, task_id: Uuid, rec: &CandidateRecovery, 
 
 /// Replay the Task's commits onto the target and verify the result against
 /// the previewed tree. Returns the recovered tip.
-async fn replay(state: &crate::AppState, task_id: Uuid, ctx: &Ctx, rec: &CandidateRecovery) -> Result<String, String> {
+async fn replay(
+    state: &crate::AppState,
+    task_id: Uuid,
+    ctx: &Ctx,
+    rec: &CandidateRecovery,
+) -> Result<String, String> {
     let Some(base) = full_oid(&rec.original_base_commit).map(str::to_string) else {
-        return Err(hold(state, task_id, rec, "the record has no base commit".to_string()).await);
+        return Err(hold(
+            state,
+            task_id,
+            rec,
+            "the record has no base commit".to_string(),
+        )
+        .await);
     };
     let backup = restack::backup_ref(task_id);
     // An interrupted rebase stays intact. Git's abort may rewrite Checkout
@@ -1338,12 +1654,25 @@ async fn replay(state: &crate::AppState, task_id: Uuid, ctx: &Ctx, rec: &Candida
             }
         }
         Ok(Some(held)) => {
-            return Err(hold(state, task_id, rec, format!("{backup} holds {held}, which this recovery does not own")).await)
+            return Err(hold(
+                state,
+                task_id,
+                rec,
+                format!("{backup} holds {held}, which this recovery does not own"),
+            )
+            .await)
         }
         Ok(None) => {}
         Err(e) => return Err(hold(state, task_id, rec, e).await),
     }
-    let replayed = restack::Restack::new(&ctx.worktree, &rec.branch, &base, &rec.original_tip, &rec.target_oid, &backup);
+    let replayed = restack::Restack::new(
+        &ctx.worktree,
+        &rec.branch,
+        &base,
+        &rec.original_tip,
+        &rec.target_oid,
+        &backup,
+    );
     // The rebase's identity is durable before it starts, so a retry after an
     // interruption inside it can tell this rebase from anybody else's.
     let (id, marker) = (rec.id, replayed.marker().to_string());
@@ -1363,7 +1692,9 @@ async fn replay(state: &crate::AppState, task_id: Uuid, ctx: &Ctx, rec: &Candida
     crash_after(Stage::AfterReplayMarked)?;
     let new_tip = match replayed.replay_preserving_failure().await {
         Ok(tip) => tip,
-        Err(RestackFailure::Restored(what)) | Err(RestackFailure::NotRestored(what)) | Err(RestackFailure::BranchMoved(what)) => {
+        Err(RestackFailure::Restored(what))
+        | Err(RestackFailure::NotRestored(what))
+        | Err(RestackFailure::BranchMoved(what)) => {
             return Err(hold(state, task_id, rec, what).await)
         }
     };
@@ -1371,7 +1702,10 @@ async fn replay(state: &crate::AppState, task_id: Uuid, ctx: &Ctx, rec: &Candida
         Ok(tree) if tree == rec.expected_tree => Ok(new_tip),
         other => {
             let what = match other {
-                Ok(tree) => format!("the replay produced tree {tree}, not the previewed {}", rec.expected_tree),
+                Ok(tree) => format!(
+                    "the replay produced tree {tree}, not the previewed {}",
+                    rec.expected_tree
+                ),
                 Err(e) => e,
             };
             // Preserve both refs and the Checkout. Automatic rollback can
@@ -1390,9 +1724,14 @@ async fn refuse_interrupted_replay(
     backup: &str,
     rebase: &restack::InterruptedRebase,
 ) -> Result<(), String> {
-    let in_progress = format!("a rebase of {} is in progress in the Task Checkout", rec.branch);
+    let in_progress = format!(
+        "a rebase of {} is in progress in the Task Checkout",
+        rec.branch
+    );
     if rec.replay_marker.is_none() {
-        return Err(format!("{in_progress}, and this recovery recorded no replay of its own"));
+        return Err(format!(
+            "{in_progress}, and this recovery recorded no replay of its own"
+        ));
     }
     if rebase.orig_head != rec.original_tip || rebase.onto != rec.target_oid {
         return Err(format!(
@@ -1432,7 +1771,13 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
             format!("The rollback is recorded as finished, but that record could not be confirmed durable ({e}); roll back again to confirm it.")
         })?;
         let ctx = Ctx::of(state, &task, &rec).await?;
-        retire_own_backup(&ctx.repo, task_id, &rec, "The rollback is recorded as finished").await?;
+        retire_own_backup(
+            &ctx.repo,
+            task_id,
+            &rec,
+            "The rollback is recorded as finished",
+        )
+        .await?;
         return Ok(Outcome {
             task_id,
             recovery: rec,
@@ -1453,14 +1798,22 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
     if task.status != TaskStatus::HumanReview {
         return Err("Only a Task in Human Review can have its recovery rolled back.".to_string());
     }
-    if task.human_review.entries.iter().any(|e| e.arrival > rec.arrival_before) || task.human_review.is_approved() {
+    if task
+        .human_review
+        .entries
+        .iter()
+        .any(|e| e.arrival > rec.arrival_before)
+        || task.human_review.is_approved()
+    {
         return Err(
             "A Human Review decision was made after the recovery, so it is forward-only: nothing was rolled back."
                 .to_string(),
         );
     }
     let resumed = rec.phase == CandidateRecoveryPhase::RollingBack;
-    let ctx = Ctx::of(state, &task, &rec).await.map_err(|e| format!("Nothing was rolled back: {e}"))?;
+    let ctx = Ctx::of(state, &task, &rec)
+        .await
+        .map_err(|e| format!("Nothing was rolled back: {e}"))?;
     if let Some(refusal) = push_remote_refusal(&ctx.repo, &rec.branch).await {
         if rec.is_unfinished() {
             return Err(hold(
@@ -1626,16 +1979,33 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
     let branch_ref = format!("refs/heads/{}", rec.branch);
     let tip = match restack::exact_ref(&ctx.repo, &branch_ref).await {
         Ok(Some(tip)) => tip,
-        Ok(None) => return Err(hold(state, task_id, &rec, format!("{branch_ref} is missing")).await),
+        Ok(None) => {
+            return Err(hold(state, task_id, &rec, format!("{branch_ref} is missing")).await)
+        }
         Err(e) => return Err(hold(state, task_id, &rec, e).await),
     };
     if tip != rec.original_tip {
-        let known = rec.recovered_tip.as_deref() == Some(tip.as_str()) || is_the_replay(&ctx.repo, &rec, &tip).await.unwrap_or(false);
+        let known = rec.recovered_tip.as_deref() == Some(tip.as_str())
+            || is_the_replay(&ctx.repo, &rec, &tip).await.unwrap_or(false);
         if !known {
-            return Err(hold(state, task_id, &rec, format!("{branch_ref} is at {tip}, which is not a recovered candidate of this recovery")).await);
+            return Err(hold(
+                state,
+                task_id,
+                &rec,
+                format!(
+                    "{branch_ref} is at {tip}, which is not a recovered candidate of this recovery"
+                ),
+            )
+            .await);
         }
         if let Err(e) = restack::ensure_ref_at(&ctx.repo, &rec.recovered_ref, &tip).await {
-            return Err(hold(state, task_id, &rec, format!("the recovered candidate cannot be kept: {e}")).await);
+            return Err(hold(
+                state,
+                task_id,
+                &rec,
+                format!("the recovered candidate cannot be kept: {e}"),
+            )
+            .await);
         }
         if let Err(e) = require_idle_checkout(&ctx, &rec, &tip).await {
             return Err(hold(state, task_id, &rec, e).await);
@@ -1694,10 +2064,19 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
             format!("The branch is back at the original candidate but the Task's metadata was not restored ({e}); roll back again to continue.")
         }
     })?;
-    retire_own_backup(&ctx.repo, task_id, &rec, "The recovery is rolled back and recorded").await?;
+    retire_own_backup(
+        &ctx.repo,
+        task_id,
+        &rec,
+        "The recovery is rolled back and recorded",
+    )
+    .await?;
     Ok(Outcome {
         task_id,
-        recovery: task_of(state, task_id).await?.candidate_recovery.unwrap_or(rec),
+        recovery: task_of(state, task_id)
+            .await?
+            .candidate_recovery
+            .unwrap_or(rec),
         already_done: false,
         resumed,
         notice: Some(rollback_checkout_notice()),
@@ -1717,23 +2096,41 @@ async fn finish_interrupted_restore(ctx: &Ctx, rec: &CandidateRecovery) -> Resul
     }
     let recovered = match restack::exact_ref(&ctx.repo, &rec.recovered_ref).await? {
         Some(held) => held,
-        None => return Err(format!("{} is missing, so no recovered candidate was moved away from", rec.recovered_ref)),
+        None => {
+            return Err(format!(
+                "{} is missing, so no recovered candidate was moved away from",
+                rec.recovered_ref
+            ))
+        }
     };
     match rec.recovered_tip.as_deref() {
         Some(recorded) if recorded != recovered => {
-            return Err(format!("{} holds {recovered}, not the recorded recovered candidate {recorded}", rec.recovered_ref))
+            return Err(format!(
+                "{} holds {recovered}, not the recorded recovered candidate {recorded}",
+                rec.recovered_ref
+            ))
         }
         Some(_) => {}
         None if is_the_replay(&ctx.repo, rec, &recovered).await? => {}
-        None => return Err(format!("{} holds {recovered}, which is not this recovery's verified replay", rec.recovered_ref)),
+        None => {
+            return Err(format!(
+                "{} holds {recovered}, which is not this recovery's verified replay",
+                rec.recovered_ref
+            ))
+        }
     }
     let state = restack::worktree_state(&ctx.worktree).await?;
     let branch_ref = format!("refs/heads/{}", rec.branch);
     if state.head_ref.as_deref() != Some(branch_ref.as_str()) || state.head != rec.original_tip {
-        return Err(format!("the registered Checkout is not on {branch_ref} at the original candidate {}", rec.original_tip));
+        return Err(format!(
+            "the registered Checkout is not on {branch_ref} at the original candidate {}",
+            rec.original_tip
+        ));
     }
     if let Some(operation) = state.in_progress {
-        return Err(format!("the registered Checkout is in the middle of a {operation}; no files were changed"));
+        return Err(format!(
+            "the registered Checkout is in the middle of a {operation}; no files were changed"
+        ));
     }
     Ok(())
 }
@@ -1749,7 +2146,11 @@ pub async fn verify_outgoing_ancestry(
     tip: &str,
 ) -> Result<(), String> {
     let task = task_of(state, task_id).await?;
-    let Some(rec) = task.candidate_recovery.as_ref().filter(|r| r.is_recovered()) else {
+    let Some(rec) = task
+        .candidate_recovery
+        .as_ref()
+        .filter(|r| r.is_recovered())
+    else {
         return Ok(());
     };
     let repo = Path::new(repo);
@@ -1757,22 +2158,42 @@ pub async fn verify_outgoing_ancestry(
         format!("The recovered candidate's outgoing ancestry is not the verified Task delta, so nothing was published: {why}.")
     };
     let Some(recovered) = rec.recovered_tip.as_deref() else {
-        return Err(refuse("the recovery records no recovered commit".to_string()));
+        return Err(refuse(
+            "the recovery records no recovered commit".to_string(),
+        ));
     };
     if tip != recovered {
         return Err(refuse(format!("{tip} is not the exact recovered candidate {recovered}; recovered candidates cannot include follow-up commits")));
     }
-    if !restack::is_ancestor(repo, &rec.target_oid, tip).await.map_err(&refuse)? {
-        return Err(refuse(format!("{tip} does not contain the verified base {}", rec.target_oid)));
+    if !restack::is_ancestor(repo, &rec.target_oid, tip)
+        .await
+        .map_err(&refuse)?
+    {
+        return Err(refuse(format!(
+            "{tip} does not contain the verified base {}",
+            rec.target_oid
+        )));
     }
-    let commits = restack::commits_in(repo, &rec.target_oid, tip).await.map_err(&refuse)?;
+    let commits = restack::commits_in(repo, &rec.target_oid, tip)
+        .await
+        .map_err(&refuse)?;
     if commits.len() as u32 != rec.commits {
-        return Err(refuse(format!("{} commits are outgoing, the Task's delta has {}", commits.len(), rec.commits)));
+        return Err(refuse(format!(
+            "{} commits are outgoing, the Task's delta has {}",
+            commits.len(),
+            rec.commits
+        )));
     }
     let mut expected = rec.paths.clone();
     expected.sort();
-    if diff_names(repo, &rec.target_oid, tip).await.map_err(&refuse)? != expected {
-        return Err(refuse("the outgoing paths differ from the Task's own delta".to_string()));
+    if diff_names(repo, &rec.target_oid, tip)
+        .await
+        .map_err(&refuse)?
+        != expected
+    {
+        return Err(refuse(
+            "the outgoing paths differ from the Task's own delta".to_string(),
+        ));
     }
     Ok(())
 }

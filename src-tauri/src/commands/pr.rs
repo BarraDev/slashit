@@ -9889,7 +9889,10 @@ async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<
 /// refspec, so `branch.<x>.pushRemote`, `remote.pushDefault`, `remote.origin.push`
 /// and `push.default` do not change where or what it writes. Nothing is
 /// fetched and no ref moves.
-pub(crate) async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
+pub(crate) async fn pushed_branch_head(
+    working_dir: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
     let git_dir = jj_git_dir_arg(working_dir).await?;
     let mut get_url: Vec<&str> = git_dir.iter().map(String::as_str).collect();
@@ -9904,7 +9907,9 @@ pub(crate) async fn pushed_branch_head(working_dir: &str, branch: &str) -> Resul
     // destination whose branch this can read back.
     let mut urls = urls.lines().map(str::trim).filter(|u| !u.is_empty());
     let (Some(url), None) = (urls.next().map(str::to_string), urls.next()) else {
-        return Err("origin has no single push URL, so where a push would go is ambiguous".to_string());
+        return Err(
+            "origin has no single push URL, so where a push would go is ambiguous".to_string(),
+        );
     };
     let refname = format!("refs/heads/{branch}");
     let mut ls_remote: Vec<&str> = git_dir.iter().map(String::as_str).collect();
@@ -9919,6 +9924,30 @@ pub(crate) async fn pushed_branch_head(working_dir: &str, branch: &str) -> Resul
         let (oid, name) = line.split_once(char::is_whitespace)?;
         (name.trim() == refname).then(|| oid.to_string())
     }))
+}
+
+/// The value `git config --get` prints for a key, run with `args`. Exit status
+/// 1 is Git's answer for a key that is not set (`Ok(None)`); any other failure
+/// (unreadable or invalid configuration, a spawn error) is an error, because the
+/// push destination it would have named is then unknown.
+async fn git_config_value(args: &[String], working_dir: &str) -> Result<Option<String>, String> {
+    let output = crate::host_process::tokio_command(program("git"))
+        .args(args)
+        .current_dir(working_dir)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("could not read the git configuration: {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "could not read the git configuration: {}",
+            redact_urls_in(String::from_utf8_lossy(&output.stderr).trim())
+        )),
+    }
 }
 
 /// Where `branch` is on any destination a push of it could have reached: every
@@ -9937,37 +9966,57 @@ pub(crate) async fn branch_head_on_any_push_destination(
     let branch = checked_task_branch(branch)?;
     let git_dir = jj_git_dir_arg(working_dir).await?;
     let git = |args: &[&str]| -> Vec<String> {
-        git_dir.iter().cloned().chain(args.iter().map(|a| a.to_string())).collect()
+        git_dir
+            .iter()
+            .cloned()
+            .chain(args.iter().map(|a| a.to_string()))
+            .collect()
     };
     let run = |args: Vec<String>| async move {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         run_cmd("git", &args, working_dir).await
     };
-    let listed = run(git(&["remote"])).await.map_err(|e| format!("could not list remotes: {}", redact_urls_in(&e)))?;
-    let mut remotes: Vec<String> = listed.lines().map(str::trim).filter(|r| !r.is_empty()).map(String::from).collect();
+    let listed = run(git(&["remote"]))
+        .await
+        .map_err(|e| format!("could not list remotes: {}", redact_urls_in(&e)))?;
+    let mut remotes: Vec<String> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(String::from)
+        .collect();
     if !remotes.iter().any(|r| r == "origin") {
         return Err("the repository has no remote named origin".to_string());
     }
     // Configured push destinations that name a URL rather than a remote.
     let mut destinations: Vec<String> = Vec::new();
-    for key in [format!("branch.{branch}.pushRemote"), "remote.pushDefault".to_string()] {
-        // Exit status 1 is "not set"; any other failure is not an answer.
-        if let Ok(value) = run(git(&["config", "--get", &key])).await {
-            let value = value.trim();
-            if !value.is_empty() {
-                if remotes.iter().any(|r| r == value) {
-                    continue;
-                }
-                destinations.push(value.to_string());
+    for key in [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".to_string(),
+    ] {
+        if let Some(value) = git_config_value(&git(&["config", "--get", &key]), working_dir).await?
+        {
+            if !value.is_empty() && !remotes.contains(&value) {
+                destinations.push(value);
             }
         }
     }
     remotes.sort();
     for remote in &remotes {
-        let urls = run(git(&["remote", "get-url", "--push", "--all", remote])).await.map_err(|e| {
-            format!("could not find where {remote}'s pushes go: {}", redact_urls_in(&e))
-        })?;
-        destinations.extend(urls.lines().map(str::trim).filter(|u| !u.is_empty()).map(String::from));
+        let urls = run(git(&["remote", "get-url", "--push", "--all", remote]))
+            .await
+            .map_err(|e| {
+                format!(
+                    "could not find where {remote}'s pushes go: {}",
+                    redact_urls_in(&e)
+                )
+            })?;
+        destinations.extend(
+            urls.lines()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(String::from),
+        );
     }
     destinations.sort();
     destinations.dedup();
@@ -9985,7 +10034,10 @@ pub(crate) async fn branch_head_on_any_push_destination(
             }
             Err(e) => {
                 unreadable.get_or_insert_with(|| {
-                    format!("could not read {branch} back from a push destination: {}", redact_urls_in(&e))
+                    format!(
+                        "could not read {branch} back from a push destination: {}",
+                        redact_urls_in(&e)
+                    )
                 });
             }
         }
