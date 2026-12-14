@@ -1426,9 +1426,14 @@ async fn changes_scope(driver: &WebDriver, agent: &FakeAgent, repository: &GitFi
     // commit, the branch's tip now, and says stale, so it never keeps
     // reading as if the current branch were approved. This is the assertion
     // a hidden stale indicator fails.
+    // The commit adds enough lines that this Task's Diff overflows its file
+    // list, so the reading position has somewhere to be.
+    let long: String = (1..=REVIEW_FIXTURE_LINES).map(|n| format!("line {n} of the review fixture\n")).collect();
+    std::fs::write(executed.worktree_path.join(REVIEW_FIXTURE_FILE), long)?;
+    git(&executed.worktree_path, &["add", REVIEW_FIXTURE_FILE])?;
     git(
         &executed.worktree_path,
-        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-q", "-m", "moved after the approval"],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "moved after the approval"],
     )?;
     let later = repository.branch_tip(&branch)?.context("the task branch is missing")?;
     let stale_line = await_text(
@@ -1511,13 +1516,19 @@ const DIFF_SHORTER: &str = "[data-testid=\"diff-shorter\"]";
 const DIFF_WRAP: &str = "[data-testid=\"diff-wrap\"]";
 const DIFF_LINES: &str = "[data-testid=\"diff-lines\"]";
 
-/// Scrolls the file list to a middle offset when it can scroll, and returns
-/// where it is. The reading position is compared before and after a layout
-/// change, so the offset is not left at the top by accident.
+/// The file the review journey adds to its commit. It is long enough that the
+/// Diff overflows its file list, which the reading-position check needs.
+const REVIEW_FIXTURE_FILE: &str = "long-review.txt";
+const REVIEW_FIXTURE_LINES: usize = 400;
+
+/// Moves the file list to the middle of its overflow. Reports how far it can
+/// scroll (`room`) and where it landed (`top`); the caller requires both to be
+/// positive, so a fixture that does not overflow fails instead of passing.
 const DIFF_SCROLL_TO_MIDDLE: &str = r#"
     const pane = document.querySelector('[data-testid="diff-files"]');
-    pane.scrollTop = Math.floor((pane.scrollHeight - pane.clientHeight) / 2);
-    return pane.scrollTop;
+    const room = pane.scrollHeight - pane.clientHeight;
+    pane.scrollTop = Math.floor(room / 2);
+    return { room, top: pane.scrollTop };
 "#;
 const DIFF_SCROLL_TOP: &str = r#"
     return document.querySelector('[data-testid="diff-files"]').scrollTop;
@@ -1569,11 +1580,13 @@ fn same_file(before: &Value, after: &Value) -> Result<()> {
 }
 
 /// The file list is still at the offset the reader left it at, to within a pixel.
-async fn same_offset(driver: &WebDriver, before: &Value, change: &str) -> Result<()> {
-    let after = driver.execute(DIFF_SCROLL_TOP, vec![]).await?.json().clone();
-    let (Some(before), Some(after)) = (before.as_f64(), after.as_f64()) else {
-        bail!("the file list reports no scroll offset: {before} then {after}");
-    };
+async fn same_offset(driver: &WebDriver, before: f64, change: &str) -> Result<()> {
+    let after = driver
+        .execute(DIFF_SCROLL_TOP, vec![])
+        .await?
+        .json()
+        .as_f64()
+        .context("the file list reports no scroll offset")?;
     if (before - after).abs() > 1.0 {
         bail!("{change} moved the reading position from {before}px to {after}px");
     }
@@ -1612,8 +1625,17 @@ async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
         }
     }
 
+    // The reader is placed in the middle of the file list first, so the file
+    // and offset they were on are what every later check compares against.
+    let scroll = driver.execute(DIFF_SCROLL_TO_MIDDLE, vec![]).await?.json().clone();
+    if number_at(&scroll, "room")? <= 0.0 {
+        bail!("the file list cannot scroll, so its reading position is not tested: {scroll}");
+    }
+    let offset = number_at(&scroll, "top")?;
+    if offset <= 0.0 {
+        bail!("the reader's starting offset in the file list is not past the top: {scroll}");
+    }
     let start = diff_viewer_state(driver).await?;
-    let offset = driver.execute(DIFF_SCROLL_TO_MIDDLE, vec![]).await?.json().clone();
     click(driver, DIFF_MAXIMIZE, "Maximize").await?;
     let maximized = diff_viewer_state(driver).await?;
     if maximized.get("pressed").and_then(Value::as_str) != Some("true") {
@@ -1633,14 +1655,16 @@ async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
         bail!("the restored viewer still fills the window: {restored}");
     }
     same_file(&start, &restored)?;
-    same_offset(driver, &offset, "Maximize and Restore").await?;
+    same_offset(driver, offset, "Maximize and Restore").await?;
 
     // Taller and shorter change the file list's limit, one step at a time.
     click(driver, DIFF_TALLER, "Taller").await?;
     let taller = diff_viewer_state(driver).await?;
+    same_offset(driver, offset, "Taller").await?;
     click(driver, DIFF_SHORTER, "Shorter").await?;
     click(driver, DIFF_SHORTER, "Shorter").await?;
     let shorter = diff_viewer_state(driver).await?;
+    same_offset(driver, offset, "Shorter").await?;
     if attribute(driver, DIFF_SHORTER, "disabled").await?.is_none() {
         bail!("Shorter is still offered at its shortest size");
     }
@@ -1676,7 +1700,7 @@ async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
     click(driver, DIFF_MAXIMIZE, "Restore in a small window").await?;
     let small_restored = diff_viewer_state(driver).await?;
     same_file(&start, &small_restored)?;
-    same_offset(driver, &offset, "a small window's Restore").await?;
+    same_offset(driver, offset, "a small window's Restore").await?;
     Ok(())
 }
 
