@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The Tasks page's List: one Task per row of a table, in board order, with its
-//! Status and Priority in columns of their own. Detailed adds the category,
+//! The Tasks page's List: one Task per row of a table, in the chosen sort order
+//! (board order by default), with its Status and Priority in columns of their
+//! own. Detailed adds the category,
 //! phase and progress; Compact keeps the title, status and priority. A row's
 //! menu is the board card's menu, opened the same way.
 
@@ -8,7 +9,8 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use crate::components::attention::{delivery_in_flight, AttentionChip};
 use crate::components::board_prefs::{BoardPrefs, CardDensity};
-use crate::components::kanban::{column_order, column_title, menu_anchor};
+use crate::components::kanban::{column_title, menu_anchor};
+use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_card::{CategoryBadge, CompactPhaseIndicator, CompactProgressBar, PriorityBadge};
 use crate::components::task_context_menu::MoreVerticalIcon;
 use crate::models::Task;
@@ -24,6 +26,8 @@ pub fn TaskList(
     tasks: Signal<Vec<Task>>,
     /// How many Tasks the Project has, searched or not.
     total: Signal<usize>,
+    /// How the rows are ordered.
+    sort: Signal<TaskSort>,
     on_task_click: Callback<Task>,
     set_show_context_menu: WriteSignal<bool>,
     set_context_menu_pos: WriteSignal<(i32, i32)>,
@@ -34,8 +38,9 @@ pub fn TaskList(
         Signal::derive(move || prefs.is_some_and(|p| p.density.get() == CardDensity::Compact))
     };
     let rows = Memo::new(move |_| {
+        let sort = sort.get();
         let mut rows = tasks.get();
-        rows.sort_by_key(|t| (column_order(&t.status), t.position));
+        rows.sort_by(|a, b| compare_tasks(a, b, sort, true));
         rows
     });
     view! {
