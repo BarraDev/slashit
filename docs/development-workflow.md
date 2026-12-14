@@ -140,6 +140,46 @@ Rules:
   bookmarks either. The operation log (`jj op log`) already records every
   prior state, and extra bookmarks clutter the shared repository.
 
+### Coordinate parallel deliveries
+
+Before dispatching independent Tasks in parallel, keep a concise coordination
+matrix with each Task's actual base, owned files and responsibilities, shared
+interfaces or persistence contracts, dependencies, and intended integration
+order. Read the saved Task scopes and inspect current candidates; do not infer
+ownership from titles alone. File overlap is a review signal, not proof of a
+conflict: decide whether the changes touch the same behavior, structural
+boundary, or tests before serializing work.
+
+The coordinating Workhorse owns routine authorized Task setup, admission,
+execution monitoring, independent validation, and delivery preparation. Use
+the supported CLI or IPC operation rather than asking the Human to click
+through routine controls. To start one specific eligible queued Task, use
+`slashit move <task-id> in_progress`; the backend routes this to exact-Task
+queue promotion and enforces its lifecycle, capacity, and start guards. A
+backend refusal is a real blocker and must be reported, not bypassed. This
+does not authorize changing persisted state directly, approving, publishing,
+or integrating a candidate. Stagger resource-intensive validation when
+memory or storage pressure makes concurrent builds unsafe; do not leave an
+eligible independent Task waiting for Human initiation when Workhorse can
+safely admit it.
+
+Coordinate modularization with feature work before dispatch. Extract a boundary
+first when it simplifies an upcoming implementation; integrate the feature
+first when extraction would disturb an active candidate; run both in parallel
+only when their behavior and structural ownership are independent. Keep
+mechanical moves separate from feature changes.
+
+Before starting a new Task, refresh remote `main` and verify the base SlashIt
+will assign. Do not silently use stale local `main`. For active or completed
+candidates, compare their actual base and changed files with current `main` and
+recently integrated work; do not automatically restack, rebase, or rewrite a
+candidate when the base advances. Before recommending integration, refresh
+remote `main` and PR head, inspect semantic compatibility as well as merge
+conflicts, and identify which exact-candidate validation remains applicable.
+Use the supported SlashIt recovery and reconciliation workflow whenever a
+candidate identity must change, and obtain fresh approval for that exact
+candidate.
+
 ## 5. JJ workspace lifecycle
 
 ### Preflight
