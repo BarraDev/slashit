@@ -1976,6 +1976,9 @@ async fn an_unreadable_configured_push_destination_is_not_read_as_unpublished() 
 /// `config --get branch.*.pushRemote` query with `status` (when given) after
 /// logging every invocation. Only that one query is touched; remote
 /// enumeration and everything else reach the real Git unchanged.
+/// Unix-only: the stand-in is a `sh` script, so this test and its Windows
+/// counterpart gap (no portable executable shim) are gated with `cfg(unix)`.
+#[cfg(unix)]
 fn git_shim(dir: &Path, status: Option<i32>) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let log = dir.join("git-shim.log");
@@ -2014,6 +2017,7 @@ fn git_shim(dir: &Path, status: Option<i32>) -> (PathBuf, PathBuf) {
 /// The control run answers the same query as a genuinely unset key (real Git,
 /// status 1) and recovery proceeds.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_failing_push_configuration_query_refuses_instead_of_reading_as_unset() {
     use crate::commands::pr::test_programs;
     let f = fixture().await;
