@@ -77,7 +77,11 @@ are supported; anything else is a hold.
   attempt got; check with `git for-each-ref refs/slashit/candidate-recovery/`
   rather than assuming it. The original candidate is also the commit the Task
   record names (`original_tip`). Check the Task branch out again at the
-  recorded tip, then repeat Apply or Rollback.
+  recorded tip, then repeat Apply or Rollback. Do this only when **no rebase is
+  active** in the Checkout (`git status` reports no rebase, and neither
+  `rebase-merge` nor `rebase-apply` exists in the Checkout's Git directory). If
+  a rebase is active, do not check out the tip and do not retry: stop and follow
+  the manual inspection procedure in the next bullet.
 - A rebase left **in progress** is not supported. SlashIt neither continues nor
   aborts it, because the lifecycle lease cannot exclude external writers to the
   Checkout. Apply and Rollback refuse and keep the recovery on an explicit hold.
