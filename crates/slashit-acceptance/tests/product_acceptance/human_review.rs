@@ -1511,6 +1511,18 @@ const DIFF_SHORTER: &str = "[data-testid=\"diff-shorter\"]";
 const DIFF_WRAP: &str = "[data-testid=\"diff-wrap\"]";
 const DIFF_LINES: &str = "[data-testid=\"diff-lines\"]";
 
+/// Scrolls the file list to a middle offset when it can scroll, and returns
+/// where it is. The reading position is compared before and after a layout
+/// change, so the offset is not left at the top by accident.
+const DIFF_SCROLL_TO_MIDDLE: &str = r#"
+    const pane = document.querySelector('[data-testid="diff-files"]');
+    pane.scrollTop = Math.floor((pane.scrollHeight - pane.clientHeight) / 2);
+    return pane.scrollTop;
+"#;
+const DIFF_SCROLL_TOP: &str = r#"
+    return document.querySelector('[data-testid="diff-files"]').scrollTop;
+"#;
+
 /// The state of the diff viewer open in the modal: its box, its file list's
 /// selection, and the height limit its file list sits under.
 const DIFF_VIEWER_STATE: &str = r#"
@@ -1556,6 +1568,18 @@ fn same_file(before: &Value, after: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The file list is still at the offset the reader left it at, to within a pixel.
+async fn same_offset(driver: &WebDriver, before: &Value, change: &str) -> Result<()> {
+    let after = driver.execute(DIFF_SCROLL_TOP, vec![]).await?.json().clone();
+    let (Some(before), Some(after)) = (before.as_f64(), after.as_f64()) else {
+        bail!("the file list reports no scroll offset: {before} then {after}");
+    };
+    if (before - after).abs() > 1.0 {
+        bail!("{change} moved the reading position from {before}px to {after}px");
+    }
+    Ok(())
+}
+
 fn fills_window(state: &Value) -> Result<()> {
     let (width, height) = (number_at(state, "viewerWidth")?, number_at(state, "viewerHeight")?);
     let (inner_width, inner_height) = (number_at(state, "innerWidth")?, number_at(state, "innerHeight")?);
@@ -1589,6 +1613,7 @@ async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
     }
 
     let start = diff_viewer_state(driver).await?;
+    let offset = driver.execute(DIFF_SCROLL_TO_MIDDLE, vec![]).await?.json().clone();
     click(driver, DIFF_MAXIMIZE, "Maximize").await?;
     let maximized = diff_viewer_state(driver).await?;
     if maximized.get("pressed").and_then(Value::as_str) != Some("true") {
@@ -1608,6 +1633,7 @@ async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
         bail!("the restored viewer still fills the window: {restored}");
     }
     same_file(&start, &restored)?;
+    same_offset(driver, &offset, "Maximize and Restore").await?;
 
     // Taller and shorter change the file list's limit, one step at a time.
     click(driver, DIFF_TALLER, "Taller").await?;
@@ -1650,6 +1676,7 @@ async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
     click(driver, DIFF_MAXIMIZE, "Restore in a small window").await?;
     let small_restored = diff_viewer_state(driver).await?;
     same_file(&start, &small_restored)?;
+    same_offset(driver, &offset, "a small window's Restore").await?;
     Ok(())
 }
 

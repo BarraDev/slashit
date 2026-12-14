@@ -33,9 +33,10 @@ struct DiffLine {
     /// The line without its `+`/`-`/space marker (the whole line for headers
     /// and notes).
     text: String,
-    /// The bytes of `text` that differ from the paired line on the other side
-    /// of the change. `None` when the whole line changed or nothing paired.
-    changed: Option<Range<usize>>,
+    /// The disjoint byte ranges of `text` that differ from the paired line on
+    /// the other side of the change, in order. Empty when the whole line
+    /// changed or nothing paired.
+    changed: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,7 +120,7 @@ fn parse_body(body: &[&str], file: &mut DiffFile) {
             old_no: None,
             new_no: None,
             text: line.to_string(),
-            changed: None,
+            changed: Vec::new(),
         };
         if line.starts_with("@@") {
             in_hunk = true;
@@ -170,20 +171,109 @@ fn mark_changed_pairs(lines: &mut [DiffLine]) {
             i += 1;
         }
         for k in 0..(added - removed).min(i - added) {
-            let (old_span, new_span) = changed_span(&lines[removed + k].text, &lines[added + k].text);
-            for (idx, span) in [(removed + k, old_span), (added + k, new_span)] {
-                let whole = 0..lines[idx].text.len();
-                if !span.is_empty() && span != whole {
-                    lines[idx].changed = Some(span);
-                }
-            }
+            let (old_spans, new_spans) = changed_spans(&lines[removed + k].text, &lines[added + k].text);
+            lines[removed + k].changed = old_spans;
+            lines[added + k].changed = new_spans;
         }
     }
 }
 
-/// The byte ranges that differ between two lines: whatever they share at the
-/// start and at the end is left unmarked, and the middle is marked on each side.
-fn changed_span(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
+/// The most token pairs `changed_spans` compares exactly. Longer lines fall
+/// back to one span, which keeps the table small on minified or generated
+/// lines.
+const MAX_TOKEN_CELLS: usize = 160_000;
+
+/// Split a line into word tokens (runs of letters, digits and `_`) and single
+/// other characters, as byte ranges.
+fn tokens(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut prev_word = false;
+    for (at, c) in text.char_indices() {
+        let word = c.is_alphanumeric() || c == '_';
+        let end = at + c.len_utf8();
+        match out.last_mut() {
+            Some(last) if word && prev_word => last.end = end,
+            _ => out.push(at..end),
+        }
+        prev_word = word;
+    }
+    out
+}
+
+/// The byte ranges that differ between two lines, as a list of disjoint spans
+/// on each side. Tokens are matched in order (longest common subsequence), so
+/// text shared between two changed spans stays unmarked. A side whose changed
+/// text is the whole line gets no spans: nothing is highlighted within a line
+/// that changed throughout.
+fn changed_spans(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (old_spans, new_spans) = token_spans(old, new);
+    (unless_whole(old_spans, old), unless_whole(new_spans, new))
+}
+
+/// No spans when they cover the whole text: a line that changed throughout
+/// is shown as a whole, not as one highlighted block.
+fn unless_whole(spans: Vec<Range<usize>>, text: &str) -> Vec<Range<usize>> {
+    if spans.len() == 1 && spans[0] == (0..text.len()) {
+        Vec::new()
+    } else {
+        spans
+    }
+}
+
+/// The changed token ranges on each side, before the whole-line rule.
+fn token_spans(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (a, b) = (tokens(old), tokens(new));
+    if a.len().saturating_mul(b.len()) > MAX_TOKEN_CELLS {
+        let keep = |s: Range<usize>| if s.is_empty() { Vec::new() } else { vec![s] };
+        let (o, n) = prefix_suffix_span(old, new);
+        return (keep(o), keep(n));
+    }
+    let same = |i: usize, j: usize| old[a[i].clone()] == new[b[j].clone()];
+    // lcs[i][j]: the longest common subsequence of a[i..] and b[j..].
+    let (n, m) = (a.len(), b.len());
+    let width = m + 1;
+    let mut lcs = vec![0u32; (n + 1) * width];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i * width + j] = if same(i, j) {
+                lcs[(i + 1) * width + j + 1] + 1
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let (mut old_marks, mut new_marks) = (Vec::new(), Vec::new());
+    while i < n || j < m {
+        if i < n && j < m && same(i, j) {
+            i += 1;
+            j += 1;
+        } else if j >= m || (i < n && lcs[(i + 1) * width + j] >= lcs[i * width + j + 1]) {
+            old_marks.push(a[i].clone());
+            i += 1;
+        } else {
+            new_marks.push(b[j].clone());
+            j += 1;
+        }
+    }
+    (merge_adjacent(old_marks), merge_adjacent(new_marks))
+}
+
+/// Join ranges that touch each other into one.
+fn merge_adjacent(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if last.end == r.start => last.end = r.end,
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// One span on each side: what the two lines share at the start and at the
+/// end is left unmarked, and the middle is marked.
+fn prefix_suffix_span(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
     let old_chars: Vec<char> = old.chars().collect();
     let new_chars: Vec<char> = new.chars().collect();
     let shorter = old_chars.len().min(new_chars.len());
@@ -502,13 +592,25 @@ fn height_class(step: i8, default: &'static str) -> &'static str {
     }
 }
 
-/// The text inside a changed line split around its changed range, when the
-/// range still falls on character boundaries of `text`.
-fn split_around(text: &str, changed: Range<usize>) -> Option<(&str, &str, &str)> {
-    let before = text.get(..changed.start)?;
-    let middle = text.get(changed.start..changed.end)?;
-    let after = text.get(changed.end..)?;
-    Some((before, middle, after))
+/// The text cut into pieces, each flagged when it is changed. Ranges that do
+/// not fall on character boundaries of `text` leave the whole text unmarked.
+fn segments(text: &str, changed: &[Range<usize>]) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for range in changed {
+        let (Some(before), Some(middle)) = (text.get(at..range.start), text.get(range.clone())) else {
+            return vec![(text.to_string(), false)];
+        };
+        if !before.is_empty() {
+            out.push((before.to_string(), false));
+        }
+        out.push((middle.to_string(), true));
+        at = range.end;
+    }
+    if let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty()) {
+        out.push((rest.to_string(), false));
+    }
+    out
 }
 
 /// One diff line: its gutters, its marker and its text, with the changed
@@ -522,18 +624,16 @@ fn render_line(line: &DiffLine) -> AnyView {
         LineKind::Note => ("text-white/35 border-transparent italic", "", ""),
     };
     let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
-    let text = match line.changed.clone().and_then(|c| split_around(&line.text, c)) {
-        Some((before, middle, after)) => {
-            let (before, middle, after) = (before.to_string(), middle.to_string(), after.to_string());
-            view! {
-                <span>{before}</span>
-                <span class=mark data-changed="true">{middle}</span>
-                <span>{after}</span>
+    let text = segments(&line.text, &line.changed)
+        .into_iter()
+        .map(|(piece, changed)| {
+            if changed {
+                view! { <span class=mark data-changed="true">{piece}</span> }.into_any()
+            } else {
+                piece.into_any()
             }
-            .into_any()
-        }
-        None => line.text.clone().into_any(),
-    };
+        })
+        .collect_view();
     view! {
         <div
             class=format!("flex min-h-[1.25rem] border-l-2 {row}")
@@ -670,14 +770,6 @@ pub fn DiffViewer(
     let maximized = RwSignal::new(layout.maximized);
     let height_step = RwSignal::new(layout.height_step.clamp(-1, 1));
     let wrap = RwSignal::new(layout.wrap);
-    Effect::new(move |_| {
-        let now = ViewLayout {
-            maximized: maximized.get(),
-            height_step: height_step.get(),
-            wrap: wrap.get(),
-        };
-        memory.try_update_value(|m| m.layout = now);
-    });
 
     let default_collapsed = read_default_collapsed();
     let file_signals: Vec<RwSignal<bool>> = files
@@ -718,6 +810,8 @@ pub fn DiffViewer(
     let current = RwSignal::new(None::<usize>);
     // The file last jumped to or restored, until the reader scrolls elsewhere.
     let chosen = StoredValue::new(None::<usize>);
+    // Set while a change of size or wrapping is being laid out and restored.
+    let relayout = StoredValue::new(false);
     let on_scroll = move |_| {
         let Some(el) = pane.try_get_untracked().flatten() else { return };
         let tops = section_tops(&el);
@@ -728,35 +822,64 @@ pub fn DiffViewer(
             chosen.try_set_value(None);
         }
         current.try_set(idx);
-        let anchor = idx.and_then(|idx| paths.try_with_value(|p| anchor_at(p, &tops, idx, top)).flatten());
-        memory.try_update_value(|m| m.anchor = anchor);
+        // A layout change clamps the scroll position and fires a scroll; that
+        // clamped place is not the reader's, so the remembered one is kept.
+        if !relayout.try_get_value().unwrap_or(false) {
+            let anchor = idx.and_then(|idx| paths.try_with_value(|p| anchor_at(p, &tops, idx, top)).flatten());
+            memory.try_update_value(|m| m.anchor = anchor);
+        }
     };
-    // Back to where the reader was, once the sections are laid out.
+    // Back to the remembered reading position: the file and the offset into
+    // it. Wrapping and resizing move the sections, so this runs again after
+    // each layout change, not only when the viewer first appears.
+    let restore_reading = move || {
+        let Some(el) = pane.try_get_untracked().flatten() else { return };
+        let tops = section_tops(&el);
+        let anchor = memory.try_with_value(|m| m.anchor.clone()).flatten();
+        let end = f64::from(el.scroll_height());
+        let restored = anchor.and_then(|anchor| {
+            paths
+                .try_with_value(|p| {
+                    let idx = p.iter().position(|path| *path == anchor.path)?;
+                    Some((idx, restored_scroll_top(&anchor, p, &tops, end)?))
+                })
+                .flatten()
+        });
+        if let Some((idx, top)) = restored {
+            chosen.try_set_value(Some(idx));
+            el.set_scroll_top(top.round() as i32);
+        }
+        let picked = chosen.try_get_value().flatten();
+        let idx = current_in_view(&tops, f64::from(el.scroll_top()), f64::from(el.client_height()), end, picked);
+        current.try_set(idx);
+    };
     Effect::new(move |_| {
         if pane.get().is_none() {
             return;
         }
-        request_animation_frame(move || {
-            let Some(el) = pane.try_get_untracked().flatten() else { return };
-            let tops = section_tops(&el);
-            let anchor = memory.try_with_value(|m| m.anchor.clone()).flatten();
-            let end = f64::from(el.scroll_height());
-            let restored = anchor.and_then(|anchor| {
-                paths
-                    .try_with_value(|p| {
-                        let idx = p.iter().position(|path| *path == anchor.path)?;
-                        Some((idx, restored_scroll_top(&anchor, p, &tops, end)?))
-                    })
-                    .flatten()
+        request_animation_frame(restore_reading);
+    });
+    // Sizing and wrapping are remembered, and a change to them keeps the
+    // reader on the same file and offset.
+    Effect::new(move |previous: Option<ViewLayout>| {
+        let now = ViewLayout {
+            maximized: maximized.get(),
+            height_step: height_step.get(),
+            wrap: wrap.get(),
+        };
+        memory.try_update_value(|m| m.layout = now);
+        if previous.is_some_and(|before| before != now) {
+            relayout.try_set_value(true);
+            request_animation_frame(move || {
+                restore_reading();
+                // Two frames: the clamped scroll event is dispatched before
+                // the frame's callbacks run, so the flag must outlive them.
+                request_animation_frame(move || {
+                    relayout.try_set_value(false);
+                });
             });
-            if let Some((idx, top)) = restored {
-                chosen.try_set_value(Some(idx));
-                el.set_scroll_top(top.round() as i32);
-            }
-            let picked = chosen.try_get_value().flatten();
-            let idx = current_in_view(&tops, f64::from(el.scroll_top()), f64::from(el.client_height()), end, picked);
-            current.try_set(idx);
-        });
+        }
+        now
     });
     // Open a file and bring its header to the top of the pane.
     let jump = move |idx: usize, collapsed: RwSignal<bool>| {
@@ -1344,8 +1467,60 @@ mod tests {
         let lines = body_lines(raw);
         let removed = lines.iter().find(|l| l.kind == super::LineKind::Deletion).unwrap();
         let added = lines.iter().find(|l| l.kind == super::LineKind::Addition).unwrap();
-        assert_eq!(&removed.text[removed.changed.clone().unwrap()], "bet");
-        assert_eq!(&added.text[added.changed.clone().unwrap()], "gamm");
+        assert_eq!(marked(&removed.text, &removed.changed), vec!["beta"]);
+        assert_eq!(marked(&added.text, &added.changed), vec!["gamma"]);
+    }
+
+    /// The marked pieces of `text`, in order.
+    fn marked(text: &str, changed: &[std::ops::Range<usize>]) -> Vec<String> {
+        super::segments(text, changed)
+            .into_iter()
+            .filter(|(_, changed)| *changed)
+            .map(|(piece, _)| piece)
+            .collect()
+    }
+
+    #[test]
+    fn several_disjoint_edits_are_each_marked_and_the_text_between_them_is_not() {
+        let raw = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-alpha keep beta keep gamma\n+ONE keep TWO keep three\n";
+        let lines = body_lines(raw);
+        let removed = lines.iter().find(|l| l.kind == super::LineKind::Deletion).unwrap();
+        let added = lines.iter().find(|l| l.kind == super::LineKind::Addition).unwrap();
+        assert_eq!(marked(&removed.text, &removed.changed), vec!["alpha", "beta", "gamma"]);
+        assert_eq!(marked(&added.text, &added.changed), vec!["ONE", "TWO", "three"]);
+        let plain: String = super::segments(&removed.text, &removed.changed)
+            .into_iter()
+            .filter(|(_, changed)| !*changed)
+            .map(|(piece, _)| piece)
+            .collect();
+        assert_eq!(plain, " keep  keep ", "unchanged text stays unmarked, between and around the edits");
+    }
+
+    #[test]
+    fn an_edit_inside_a_word_marks_the_word_and_a_number_change_marks_the_number() {
+        let (old, new) = super::changed_spans("let x = 1;", "let x = 22;");
+        assert_eq!((old, new), (vec![8..9], vec![8..10]));
+        // Words are whole tokens: a change inside `count` marks `count`.
+        let (old, _) = super::changed_spans("count = 1 + 2", "counts = 1 + 2");
+        assert_eq!(old, vec![0..5]);
+    }
+
+    #[test]
+    fn a_line_changed_throughout_or_only_by_insertion_is_marked_correctly() {
+        let (old, new) = super::changed_spans("abc", "xyz");
+        assert!(old.is_empty() && new.is_empty(), "a wholly changed line is not highlighted");
+        let (old, new) = super::changed_spans("a", "a b");
+        assert!(old.is_empty(), "nothing removed from the old side");
+        assert_eq!(new, vec![1..3]);
+    }
+
+    #[test]
+    fn a_very_long_pair_falls_back_to_one_span_without_building_a_large_table() {
+        let old: String = (0..2000).map(|i| format!("w{i} ")).collect();
+        let new = format!("{old}tail");
+        let (old_spans, new_spans) = super::changed_spans(&old, &new);
+        assert!(old_spans.is_empty());
+        assert_eq!(new_spans, vec![old.len()..new.len()]);
     }
 
     #[test]
@@ -1354,24 +1529,26 @@ mod tests {
         let lines = body_lines(raw);
         let removed: Vec<_> = lines.iter().filter(|l| l.kind == super::LineKind::Deletion).collect();
         let added = lines.iter().find(|l| l.kind == super::LineKind::Addition).unwrap();
-        assert!(removed[0].changed.is_none(), "a wholly changed line is not highlighted");
-        assert!(added.changed.is_none());
-        assert!(removed[1].changed.is_none(), "a deletion with no addition to pair with is not highlighted");
+        assert!(removed[0].changed.is_empty(), "a wholly changed line is not highlighted");
+        assert!(added.changed.is_empty());
+        assert!(removed[1].changed.is_empty(), "a deletion with no addition to pair with is not highlighted");
     }
 
     #[test]
     fn changed_text_is_found_on_character_boundaries() {
-        let (old, new) = super::changed_span("let x = 1;", "let x = 22;");
-        assert_eq!((old, new), (8..9, 8..10));
         // `é` is two bytes: the marked span must start after it, not inside it.
-        assert_eq!(super::changed_span("é1x", "é2x"), (2..3, 2..3));
-        assert_eq!(super::changed_span("same", "same"), (4..4, 4..4));
+        let (old, new) = super::changed_spans("é 1 x", "é 2 x");
+        assert_eq!((old, new), (vec![3..4], vec![3..4]));
+        assert_eq!(marked("é 1 x", &[3..4]), vec!["1"]);
     }
 
     #[test]
     fn a_changed_range_that_is_not_on_character_boundaries_renders_plainly() {
-        assert_eq!(super::split_around("é1x", 1..3), None);
-        assert_eq!(super::split_around("é1x", 2..3), Some(("é", "1", "x")));
+        assert_eq!(super::segments("é1x", &[1..3]), vec![("é1x".to_string(), false)]);
+        assert_eq!(
+            super::segments("é1x", &[2..3]),
+            vec![("é".to_string(), false), ("1".to_string(), true), ("x".to_string(), false)]
+        );
     }
 
     #[test]
