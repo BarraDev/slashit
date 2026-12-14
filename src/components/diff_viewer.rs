@@ -81,6 +81,7 @@ fn parse_diff(raw: &str) -> Vec<DiffFile> {
         }
     }
 
+    let mut budget = PATCH_TOKEN_BUDGET;
     blocks
         .into_iter()
         .map(|block| {
@@ -92,7 +93,7 @@ fn parse_diff(raw: &str) -> Vec<DiffFile> {
                 lines: Vec::new(),
             };
             parse_body(&block[1..], &mut file);
-            mark_changed_pairs(&mut file.lines);
+            mark_changed_pairs(&mut file.lines, &mut budget);
             file
         })
         .collect()
@@ -154,29 +155,47 @@ fn parse_body(body: &[&str], file: &mut DiffFile) {
 }
 
 /// Pair each run of deleted lines with the run of added lines right after it,
-/// line by line, and mark the text that differs within each pair.
-fn mark_changed_pairs(lines: &mut [DiffLine]) {
+/// line by line, and mark the text that differs within each pair. Only runs of
+/// the same length are paired: with unequal runs it is unclear which added line
+/// replaces which deleted one, so none of them is marked. A `\ No newline`
+/// note between or inside runs is skipped, not a boundary. `budget` is what is
+/// left of the patch-wide token-table work.
+fn mark_changed_pairs(lines: &mut [DiffLine], budget: &mut usize) {
+    let is_note = |l: &DiffLine| l.kind == LineKind::Note && l.text.starts_with('\\');
+    // The indices of the consecutive `kind` lines from `at`, notes skipped.
+    let run = |lines: &[DiffLine], at: &mut usize, kind: LineKind| {
+        let mut found = Vec::new();
+        while *at < lines.len() && (lines[*at].kind == kind || is_note(&lines[*at])) {
+            if lines[*at].kind == kind {
+                found.push(*at);
+            }
+            *at += 1;
+        }
+        found
+    };
     let mut i = 0;
     while i < lines.len() {
         if lines[i].kind != LineKind::Deletion {
             i += 1;
             continue;
         }
-        let removed = i;
-        while i < lines.len() && lines[i].kind == LineKind::Deletion {
-            i += 1;
+        let removed = run(lines, &mut i, LineKind::Deletion);
+        let added = run(lines, &mut i, LineKind::Addition);
+        if removed.len() != added.len() {
+            continue;
         }
-        let added = i;
-        while i < lines.len() && lines[i].kind == LineKind::Addition {
-            i += 1;
-        }
-        for k in 0..(added - removed).min(i - added) {
-            let (old_spans, new_spans) = changed_spans(&lines[removed + k].text, &lines[added + k].text);
-            lines[removed + k].changed = old_spans;
-            lines[added + k].changed = new_spans;
+        for (&r, &a) in removed.iter().zip(&added) {
+            let (old_spans, new_spans) = changed_spans(&lines[r].text, &lines[a].text, budget);
+            lines[r].changed = old_spans;
+            lines[a].changed = new_spans;
         }
     }
 }
+
+/// The token-table cells the whole patch may spend on exact comparison. A pair
+/// that would exceed what is left uses the cheap prefix/suffix span instead,
+/// so first render stays bounded however many pairs a patch has.
+const PATCH_TOKEN_BUDGET: usize = 2_000_000;
 
 /// The most token pairs `changed_spans` compares exactly. Longer lines fall
 /// back to one span, which keeps the table small on minified or generated
@@ -205,8 +224,8 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 /// text shared between two changed spans stays unmarked. A side whose changed
 /// text is the whole line gets no spans: nothing is highlighted within a line
 /// that changed throughout.
-fn changed_spans(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-    let (old_spans, new_spans) = token_spans(old, new);
+fn changed_spans(old: &str, new: &str, budget: &mut usize) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (old_spans, new_spans) = token_spans(old, new, budget);
     (unless_whole(old_spans, old), unless_whole(new_spans, new))
 }
 
@@ -221,13 +240,15 @@ fn unless_whole(spans: Vec<Range<usize>>, text: &str) -> Vec<Range<usize>> {
 }
 
 /// The changed token ranges on each side, before the whole-line rule.
-fn token_spans(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+fn token_spans(old: &str, new: &str, budget: &mut usize) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let (a, b) = (tokens(old), tokens(new));
-    if a.len().saturating_mul(b.len()) > MAX_TOKEN_CELLS {
+    let cells = a.len().saturating_mul(b.len());
+    if cells > MAX_TOKEN_CELLS || cells > *budget {
         let keep = |s: Range<usize>| if s.is_empty() { Vec::new() } else { vec![s] };
         let (o, n) = prefix_suffix_span(old, new);
         return (keep(o), keep(n));
     }
+    *budget -= cells;
     let same = |i: usize, j: usize| old[a[i].clone()] == new[b[j].clone()];
     // lcs[i][j]: the longest common subsequence of a[i..] and b[j..].
     let (n, m) = (a.len(), b.len());
@@ -562,6 +583,18 @@ pub struct DiffAnchor {
     pub offset: f64,
 }
 
+/// The diff line at the top of the pane before a layout change, so wrapping or
+/// resizing, which move every line, can put the same line back.
+#[derive(Clone, Debug, PartialEq)]
+struct RowAnchor {
+    path: String,
+    /// The line's position among its file's lines.
+    row: usize,
+    /// How far the line's top is below the pane's top (negative when partly
+    /// scrolled past).
+    below_top: f64,
+}
+
 /// What a reader set up in a diff, held by whoever outlives one rendering of
 /// it. The Task drawer keeps one across reloads of the Task's changes, so a
 /// refresh does not send the reader back to the first file.
@@ -587,7 +620,7 @@ pub struct ViewLayout {
 fn height_class(step: i8, default: &'static str) -> &'static str {
     match step {
         -1 => "max-h-[35vh]",
-        1 => "max-h-[calc(100vh-10rem)]",
+        1 => "max-h-[calc(100vh-4rem)]",
         _ => default,
     }
 }
@@ -722,6 +755,56 @@ fn section_tops(pane: &web_sys::Element) -> Vec<f64> {
         .collect()
 }
 
+/// The first diff line of the file at the top of the pane that is not scrolled
+/// out of view, found by bisecting the file's lines (they are in order).
+fn top_row(pane: &web_sys::Element) -> Option<RowAnchor> {
+    let scroll_top = f64::from(pane.scroll_top());
+    let tops = section_tops(pane);
+    let paths = pane_paths(pane);
+    let idx = current_file(&tops, scroll_top)?;
+    let section = pane.query_selector_all(":scope > [data-diff-file]").ok()?.item(idx as u32)?;
+    let rows = section.dyn_into::<web_sys::Element>().ok()?.query_selector_all("[data-line-kind]").ok()?;
+    let row_at = |i: u32| rows.item(i)?.dyn_into::<web_sys::HtmlElement>().ok();
+    let (mut lo, mut hi) = (0, rows.length());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let row = row_at(mid)?;
+        if f64::from(row.offset_top() + row.offset_height()) > scroll_top {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let row = row_at(lo.min(rows.length().checked_sub(1)?))?;
+    Some(RowAnchor {
+        path: paths.get(idx)?.clone(),
+        row: lo.min(rows.length() - 1) as usize,
+        below_top: f64::from(row.offset_top()) - scroll_top,
+    })
+}
+
+/// The file sections' paths, in order.
+fn pane_paths(pane: &web_sys::Element) -> Vec<String> {
+    let Ok(nodes) = pane.query_selector_all(":scope > [data-diff-file]") else {
+        return Vec::new();
+    };
+    (0..nodes.length())
+        .filter_map(|i| nodes.item(i))
+        .filter_map(|node| node.dyn_into::<web_sys::Element>().ok())
+        .map(|el| el.get_attribute("data-diff-file").unwrap_or_default())
+        .collect()
+}
+
+/// The saved line's file index and its current top within the pane, `None`
+/// when the file or line is no longer rendered (a collapsed file).
+fn row_offset(pane: &web_sys::Element, saved: &RowAnchor) -> Option<(usize, f64)> {
+    let idx = pane_paths(pane).iter().position(|p| *p == saved.path)?;
+    let section = pane.query_selector_all(":scope > [data-diff-file]").ok()?.item(idx as u32)?;
+    let rows = section.dyn_into::<web_sys::Element>().ok()?.query_selector_all("[data-line-kind]").ok()?;
+    let row = rows.item(saved.row as u32)?.dyn_into::<web_sys::HtmlElement>().ok()?;
+    Some((idx, f64::from(row.offset_top())))
+}
+
 /// A path's file name and the directory it is in, for the file list.
 fn split_path(path: &str) -> (&str, &str) {
     match path.rsplit_once('/') {
@@ -810,9 +893,21 @@ pub fn DiffViewer(
     let current = RwSignal::new(None::<usize>);
     // The file last jumped to or restored, until the reader scrolls elsewhere.
     let chosen = StoredValue::new(None::<usize>);
-    // Set while a change of size or wrapping is being laid out and restored.
-    let relayout = StoredValue::new(false);
+    // How many changes of size or wrapping are still being laid out and
+    // restored; each holds the guard until its own cleanup runs.
+    let relayout = StoredValue::new(0_u32);
+    // The line the reader was at before the first layout change since they
+    // last scrolled. Kept across further changes, so a position a larger pane
+    // clamped is still the one restored.
+    let row_saved = StoredValue::new(None::<RowAnchor>);
     let on_scroll = move |_| {
+        // A layout change clamps the scroll position and fires a scroll; that
+        // is not the reader moving, so neither the selection nor the
+        // remembered place follows it.
+        if relayout.try_get_value().unwrap_or(0) > 0 {
+            return;
+        }
+        row_saved.try_set_value(None);
         let Some(el) = pane.try_get_untracked().flatten() else { return };
         let tops = section_tops(&el);
         let top = f64::from(el.scroll_top());
@@ -822,12 +917,27 @@ pub fn DiffViewer(
             chosen.try_set_value(None);
         }
         current.try_set(idx);
-        // A layout change clamps the scroll position and fires a scroll; that
-        // clamped place is not the reader's, so the remembered one is kept.
-        if !relayout.try_get_value().unwrap_or(false) {
-            let anchor = idx.and_then(|idx| paths.try_with_value(|p| anchor_at(p, &tops, idx, top)).flatten());
-            memory.try_update_value(|m| m.anchor = anchor);
+        let anchor = idx.and_then(|idx| paths.try_with_value(|p| anchor_at(p, &tops, idx, top)).flatten());
+        memory.try_update_value(|m| m.anchor = anchor);
+    };
+    // Note the line at the top of the pane; called just before a layout change.
+    let save_row = move || {
+        if row_saved.try_get_value().flatten().is_some() {
+            return;
         }
+        let Some(el) = pane.try_get_untracked().flatten() else { return };
+        row_saved.try_set_value(top_row(&el));
+    };
+    // Put the saved line back at the same place below the pane's top. The file
+    // stays the selected one even when the browser clamps the scroll.
+    let restore_row = move || {
+        let Some(el) = pane.try_get_untracked().flatten() else { return false };
+        let Some(saved) = row_saved.try_get_value().flatten() else { return false };
+        let Some((idx, row_top)) = row_offset(&el, &saved) else { return false };
+        el.set_scroll_top((row_top - saved.below_top).round() as i32);
+        chosen.try_set_value(Some(idx));
+        current.try_set(Some(idx));
+        true
     };
     // Back to the remembered reading position: the file and the offset into
     // it. Wrapping and resizing move the sections, so this runs again after
@@ -869,13 +979,15 @@ pub fn DiffViewer(
         };
         memory.try_update_value(|m| m.layout = now);
         if previous.is_some_and(|before| before != now) {
-            relayout.try_set_value(true);
+            relayout.try_update_value(|n| *n += 1);
             request_animation_frame(move || {
-                restore_reading();
+                if !restore_row() {
+                    restore_reading();
+                }
                 // Two frames: the clamped scroll event is dispatched before
-                // the frame's callbacks run, so the flag must outlive them.
+                // the frame's callbacks run, so the guard must outlive them.
                 request_animation_frame(move || {
-                    relayout.try_set_value(false);
+                    relayout.try_update_value(|n| *n = n.saturating_sub(1));
                 });
             });
         }
@@ -884,6 +996,7 @@ pub fn DiffViewer(
     // Open a file and bring its header to the top of the pane.
     let jump = move |idx: usize, collapsed: RwSignal<bool>| {
         collapsed.set(false);
+        row_saved.set_value(None);
         chosen.set_value(Some(idx));
         current.set(Some(idx));
         request_animation_frame(move || {
@@ -962,6 +1075,16 @@ pub fn DiffViewer(
         // list, the scroll position and the selection stay mounted.
         <div
             data-testid="diff-viewer"
+            // Escape leaves the maximized view and nothing more: the Task
+            // drawer around it would otherwise close, taking an open
+            // confirmation with it.
+            on:keydown=move |e: leptos::ev::KeyboardEvent| {
+                if e.key() == "Escape" && maximized.get_untracked() {
+                    e.stop_propagation();
+                    save_row();
+                    maximized.set(false);
+                }
+            }
             class=move || if maximized.get() {
                 "diff-viewer fixed inset-4 z-50 flex flex-col gap-3 min-h-0 p-4 rounded-2xl bg-[#0e0e16] border border-white/[0.08] shadow-2xl"
             } else {
@@ -991,14 +1114,14 @@ pub fn DiffViewer(
                         <button
                             data-testid="diff-shorter"
                             class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
-                            on:click=move |_| height_step.update(|s| *s = (*s - 1).max(-1))
+                            on:click=move |_| { save_row(); height_step.update(|s| *s = (*s - 1).max(-1)) }
                             disabled=move || maximized.get() || height_step.get() == -1
                             title="Show less of the diff at once"
                         >"Shorter"</button>
                         <button
                             data-testid="diff-taller"
                             class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors disabled:opacity-30 disabled:hover:bg-transparent"
-                            on:click=move |_| height_step.update(|s| *s = (*s + 1).min(1))
+                            on:click=move |_| { save_row(); height_step.update(|s| *s = (*s + 1).min(1)) }
                             disabled=move || maximized.get() || height_step.get() == 1
                             title="Show more of the diff at once"
                         >"Taller"</button>
@@ -1006,7 +1129,7 @@ pub fn DiffViewer(
                             data-testid="diff-maximize"
                             class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors"
                             aria-pressed=move || if maximized.get() { "true" } else { "false" }
-                            on:click=move |_| maximized.update(|m| *m = !*m)
+                            on:click=move |_| { save_row(); maximized.update(|m| *m = !*m) }
                             title="Use the whole window for the diff"
                         >
                             {move || if maximized.get() { "Restore" } else { "Maximize" }}
@@ -1015,7 +1138,7 @@ pub fn DiffViewer(
                             data-testid="diff-wrap"
                             class="px-2 py-1 text-xs text-white/60 hover:text-white/90 hover:bg-white/[0.06] rounded transition-colors"
                             aria-pressed=move || if wrap.get() { "true" } else { "false" }
-                            on:click=move |_| wrap.update(|w| *w = !*w)
+                            on:click=move |_| { save_row(); wrap.update(|w| *w = !*w) }
                             title="Wrap long lines instead of scrolling sideways"
                         >
                             {move || if wrap.get() { "No wrap" } else { "Wrap" }}
@@ -1406,6 +1529,10 @@ mod tests {
         assert_eq!(split_path("README.md"), ("README.md", ""));
     }
 
+    fn spans(old: &str, new: &str) -> (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>) {
+        super::changed_spans(old, new, &mut super::PATCH_TOKEN_BUDGET.clone())
+    }
+
     fn body_lines(raw: &str) -> Vec<super::DiffLine> {
         let files = parse_diff(raw);
         assert_eq!(files.len(), 1);
@@ -1498,18 +1625,18 @@ mod tests {
 
     #[test]
     fn an_edit_inside_a_word_marks_the_word_and_a_number_change_marks_the_number() {
-        let (old, new) = super::changed_spans("let x = 1;", "let x = 22;");
+        let (old, new) = spans("let x = 1;", "let x = 22;");
         assert_eq!((old, new), (vec![8..9], vec![8..10]));
         // Words are whole tokens: a change inside `count` marks `count`.
-        let (old, _) = super::changed_spans("count = 1 + 2", "counts = 1 + 2");
+        let (old, _) = spans("count = 1 + 2", "counts = 1 + 2");
         assert_eq!(old, vec![0..5]);
     }
 
     #[test]
     fn a_line_changed_throughout_or_only_by_insertion_is_marked_correctly() {
-        let (old, new) = super::changed_spans("abc", "xyz");
+        let (old, new) = spans("abc", "xyz");
         assert!(old.is_empty() && new.is_empty(), "a wholly changed line is not highlighted");
-        let (old, new) = super::changed_spans("a", "a b");
+        let (old, new) = spans("a", "a b");
         assert!(old.is_empty(), "nothing removed from the old side");
         assert_eq!(new, vec![1..3]);
     }
@@ -1518,7 +1645,7 @@ mod tests {
     fn a_very_long_pair_falls_back_to_one_span_without_building_a_large_table() {
         let old: String = (0..2000).map(|i| format!("w{i} ")).collect();
         let new = format!("{old}tail");
-        let (old_spans, new_spans) = super::changed_spans(&old, &new);
+        let (old_spans, new_spans) = spans(&old, &new);
         assert!(old_spans.is_empty());
         assert_eq!(new_spans, vec![old.len()..new.len()]);
     }
@@ -1534,10 +1661,66 @@ mod tests {
         assert!(removed[1].changed.is_empty(), "a deletion with no addition to pair with is not highlighted");
     }
 
+    fn pair_marks(raw: &str) -> Vec<(&'static str, Vec<String>)> {
+        body_lines(raw)
+            .iter()
+            .filter(|l| matches!(l.kind, super::LineKind::Addition | super::LineKind::Deletion))
+            .map(|l| (l.kind.name(), marked(&l.text, &l.changed)))
+            .collect()
+    }
+
+    #[test]
+    fn a_no_newline_note_does_not_break_replacement_pairing() {
+        let raw = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-alpha beta\n\\ No newline at end of file\n+alpha gamma\n";
+        assert_eq!(
+            pair_marks(raw),
+            vec![("deletion", vec!["beta".to_string()]), ("addition", vec!["gamma".to_string()])]
+        );
+        let lines = body_lines(raw);
+        assert_eq!(lines.iter().filter(|l| l.kind == super::LineKind::Note && l.text.starts_with('\\')).count(), 1);
+    }
+
+    #[test]
+    fn a_context_line_still_ends_a_replacement_run() {
+        let raw = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n-alpha beta\n keep\n+alpha gamma\n";
+        assert!(pair_marks(raw).iter().all(|(_, m)| m.is_empty()));
+    }
+
+    #[test]
+    fn unequal_runs_are_not_paired_by_position() {
+        // `timeout` moved to the second added line; pairing by index would
+        // mark the wrong line against `retries`.
+        let raw = "diff --git a/f.rs b/f.rs\nindex 1..2 100644\n--- a/f.rs\n+++ b/f.rs\n@@ -1 +1,2 @@\n-let timeout = 100;\n+let retries = 3;\n+let timeout = 200;\n";
+        assert!(pair_marks(raw).iter().all(|(_, m)| m.is_empty()));
+    }
+
+    #[test]
+    fn equal_runs_pair_each_line_with_its_own_replacement() {
+        let raw = "diff --git a/f.rs b/f.rs\nindex 1..2 100644\n--- a/f.rs\n+++ b/f.rs\n@@ -1,2 +1,2 @@\n-a = 1;\n-b = 2;\n+a = 5;\n+b = 6;\n";
+        let got: Vec<_> = pair_marks(raw).into_iter().map(|(_, m)| m).collect();
+        assert_eq!(got, vec![vec!["1"], vec!["2"], vec!["5"], vec!["6"]]);
+    }
+
+    #[test]
+    fn exact_comparison_stops_once_the_patch_budget_is_spent() {
+        // Two lines of 320 tokens each: about 100_000 cells per pair, so a
+        // budget of 150_000 covers the first pair only.
+        let line = |tag: &str| (0..80).map(|i| format!("x{i} {tag}{i} ")).collect::<String>();
+        let (old, new) = (line("a"), line("b"));
+        let mut budget = 150_000;
+        let (exact, _) = super::changed_spans(&old, &new, &mut budget);
+        let left = budget;
+        assert!(left < 150_000, "the exact comparison spent cells");
+        assert!(exact.len() > 1, "exact comparison keeps shared words unmarked");
+        let (cheap, _) = super::changed_spans(&old, &new, &mut budget);
+        assert!(cheap.len() <= 1, "the fallback marks one span");
+        assert_eq!(budget, left, "the fallback spends no cells");
+    }
+
     #[test]
     fn changed_text_is_found_on_character_boundaries() {
         // `é` is two bytes: the marked span must start after it, not inside it.
-        let (old, new) = super::changed_spans("é 1 x", "é 2 x");
+        let (old, new) = spans("é 1 x", "é 2 x");
         assert_eq!((old, new), (vec![3..4], vec![3..4]));
         assert_eq!(marked("é 1 x", &[3..4]), vec!["1"]);
     }
@@ -1555,7 +1738,12 @@ mod tests {
     fn the_viewer_steps_between_shorter_default_and_taller() {
         assert_eq!(super::height_class(-1, "max-h-[70vh]"), "max-h-[35vh]");
         assert_eq!(super::height_class(0, "max-h-[40vh]"), "max-h-[40vh]");
-        assert_eq!(super::height_class(1, "max-h-[70vh]"), "max-h-[calc(100vh-10rem)]");
+        // Taller is a real change from every caller's default, including the
+        // Task drawer's own `calc(100vh-10rem)`.
+        for default in ["max-h-[70vh]", "max-h-[40vh]", "max-h-[calc(100vh-10rem)]"] {
+            assert_ne!(super::height_class(1, default), default);
+            assert_ne!(super::height_class(-1, default), default);
+        }
     }
 
     /// Latency of parsing and pairing a large patch, the work done once per
@@ -1594,6 +1782,24 @@ mod tests {
             "large patch: {} bytes, {FILES} files, {lines} rendered lines; best parse of {runs} runs: {best:?}",
             raw.len()
         );
+    }
+
+    /// First-render parse cost of the worst case the per-pair limit allows:
+    /// many replacement pairs of about 399 punctuation tokens each, with the
+    /// patch-wide budget in force. Measurement only; run as above.
+    #[test]
+    #[ignore = "measurement, not a behavior check"]
+    fn many_long_pairs_parse_latency() {
+        for pairs in [100usize, 1000] {
+            let side = |c: &str| format!("{}\n", c.repeat(399));
+            let mut raw = format!("diff --git a/p.txt b/p.txt\nindex 1..2 100644\n--- a/p.txt\n+++ b/p.txt\n@@ -1,{pairs} +1,{pairs} @@\n");
+            for _ in 0..pairs {
+                raw.push_str(&format!("-{}+{}", side(";"), side(",")));
+            }
+            let started = std::time::Instant::now();
+            let files = parse_diff(&raw);
+            println!("{pairs} pairs of 399 tokens: {} lines in {:?}", files[0].lines.len(), started.elapsed());
+        }
     }
 }
 
