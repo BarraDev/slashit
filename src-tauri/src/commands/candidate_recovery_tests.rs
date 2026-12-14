@@ -1972,30 +1972,102 @@ async fn an_unreadable_configured_push_destination_is_not_read_as_unpublished() 
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
 }
 
+/// A `git` stand-in that runs the real Git, but answers the
+/// `config --get branch.*.pushRemote` query with `status` (when given) after
+/// logging every invocation. Only that one query is touched; remote
+/// enumeration and everything else reach the real Git unchanged.
+fn git_shim(dir: &Path, status: Option<i32>) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join("git-shim.log");
+    let script = dir.join("git-shim.sh");
+    let real = String::from_utf8(
+        std::process::Command::new("which")
+            .arg("git")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let intercept = match status {
+        Some(code) => format!("echo 'injected config failure' >&2; exit {code}"),
+        None => String::new(),
+    };
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\n\
+             case \" $* \" in\n *' config --get branch.'*'.pushRemote '*) {intercept} ;;\nesac\n\
+             exec {real} \"$@\"\n",
+            log = log.display(),
+            real = real.trim(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, log)
+}
+
 /// A configuration query that fails for a reason other than "key not set"
-/// (here an invalid value that makes `git config` exit 128 through an
-/// unreadable include) leaves the push destination unknown: Preview and Apply
-/// refuse, and nothing changes.
+/// leaves the push destination unknown: Preview and Apply refuse for that
+/// reason, and nothing changes. Only the `branch.<x>.pushRemote` query is made
+/// to fail (status 128); remote enumeration succeeds and the query is reached.
+/// The control run answers the same query as a genuinely unset key (real Git,
+/// status 1) and recovery proceeds.
 #[tokio::test]
 async fn a_failing_push_configuration_query_refuses_instead_of_reading_as_unset() {
+    use crate::commands::pr::test_programs;
     let f = fixture().await;
     let before = serde_json::to_value(f.task().await).unwrap();
     let refs = f.refs();
-    // An invalid line makes every `git config` query fail with status 128,
-    // which is not the "key not set" answer (status 1).
-    let config = f.repo.join(".git").join("config");
-    let good = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, format!("{good}[broken\n")).unwrap();
-    let p = preview(&f.state, f.task_id, None).await;
-    let applied = apply(&f.state, f.task_id, &f.expected()).await;
-    std::fs::write(&config, &good).unwrap();
+    let index = git(&f.worktree, &["ls-files", "-s"]);
+    let status = git(&f.worktree, &["status", "--porcelain"]);
+    let dir = f._tmp.path().join("shim");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (script, log) = git_shim(&dir, Some(128));
+    let (p, applied) = test_programs::scope([("git", script)], async {
+        (
+            preview(&f.state, f.task_id, None).await,
+            apply(&f.state, f.task_id, &f.expected()).await,
+        )
+    })
+    .await;
+    let logged = std::fs::read_to_string(&log).unwrap();
     assert!(
-        p.map(|p| !p.can_apply).unwrap_or(true),
-        "preview must not allow apply"
+        logged.lines().any(|l| l.trim() == "remote"),
+        "remotes must have been enumerated: {logged}"
     );
-    assert!(applied.is_err(), "an unreadable configuration must refuse");
+    assert!(
+        logged.contains(&format!("config --get branch.{}.pushRemote", f.branch)),
+        "the configuration query must have been reached: {logged}"
+    );
+    let reason = "could not read the git configuration";
+    match p {
+        Ok(p) => {
+            assert!(!p.can_apply, "preview must not allow apply");
+            assert!(
+                p.refusals.iter().any(|r| r.contains(reason)),
+                "{:?}",
+                p.refusals
+            );
+        }
+        Err(e) => assert!(e.contains(reason), "{e}"),
+    }
+    let err = applied.expect_err("an unreadable configuration must refuse");
+    assert!(err.contains(reason), "{err}");
     assert_eq!((f.refs(), f.tip()), (refs, f.candidate.clone()));
+    assert_eq!(git(&f.worktree, &["ls-files", "-s"]), index);
+    assert_eq!(git(&f.worktree, &["status", "--porcelain"]), status);
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+
+    // Positive control: the same query answered as "not set" does not refuse.
+    let (script, log) = git_shim(&dir, None);
+    let p = test_programs::scope([("git", script)], preview(&f.state, f.task_id, None))
+        .await
+        .expect("an unset key is not an error");
+    assert!(p.can_apply, "{:?}", p.refusals);
+    assert!(std::fs::read_to_string(&log)
+        .unwrap()
+        .contains(&format!("config --get branch.{}.pushRemote", f.branch)));
 }
 
 #[tokio::test]

@@ -128,7 +128,7 @@ fn program(cmd: &str) -> std::ffi::OsString {
 }
 
 #[cfg(test)]
-mod test_programs {
+pub(crate) mod test_programs {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -142,7 +142,7 @@ mod test_programs {
 
     /// Runs `future` with each `(name, path)` in `overrides` started in place
     /// of the program `name`. Only this task sees the overrides.
-    pub(super) async fn scope<F: std::future::Future>(
+    pub(crate) async fn scope<F: std::future::Future>(
         overrides: impl IntoIterator<Item = (&'static str, PathBuf)>,
         future: F,
     ) -> F::Output {
