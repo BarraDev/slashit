@@ -1426,9 +1426,14 @@ async fn changes_scope(driver: &WebDriver, agent: &FakeAgent, repository: &GitFi
     // commit, the branch's tip now, and says stale, so it never keeps
     // reading as if the current branch were approved. This is the assertion
     // a hidden stale indicator fails.
+    // The commit adds enough lines that this Task's Diff overflows its file
+    // list, so the reading position has somewhere to be.
+    let long: String = (1..=REVIEW_FIXTURE_LINES).map(|n| format!("line {n} of the review fixture {FILLER}\n")).collect();
+    std::fs::write(executed.worktree_path.join(REVIEW_FIXTURE_FILE), long)?;
+    git(&executed.worktree_path, &["add", REVIEW_FIXTURE_FILE])?;
     git(
         &executed.worktree_path,
-        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-q", "-m", "moved after the approval"],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "moved after the approval"],
     )?;
     let later = repository.branch_tip(&branch)?.context("the task branch is missing")?;
     let stale_line = await_text(
@@ -1501,6 +1506,308 @@ async fn changes_scope(driver: &WebDriver, agent: &FakeAgent, repository: &GitFi
     let heading = await_text(driver, "h2", |t| t.contains("commit"), "the board's Diff title").await?;
     if !heading.contains(&later[..12]) || !heading.contains("not approved") {
         bail!("the board's Diff does not name the approved commit and the uncommitted edits: {heading}");
+    }
+    check_diff_viewer_controls(driver).await
+}
+
+const DIFF_MAXIMIZE: &str = "[data-testid=\"diff-maximize\"]";
+const DIFF_TALLER: &str = "[data-testid=\"diff-taller\"]";
+const DIFF_SHORTER: &str = "[data-testid=\"diff-shorter\"]";
+const DIFF_WRAP: &str = "[data-testid=\"diff-wrap\"]";
+const DIFF_LINES: &str = "[data-testid=\"diff-lines\"]";
+
+/// The file the review journey adds to its commit. It is long enough that the
+/// Diff overflows its file list, which the reading-position check needs.
+const REVIEW_FIXTURE_FILE: &str = "long-review.txt";
+const REVIEW_FIXTURE_LINES: usize = 400;
+/// Long enough that a line wraps in the modal, so wrapping changes every
+/// line's height and the reading-position checks see the lines move.
+const FILLER: &str = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris";
+
+/// Moves the file list to the middle of its overflow. Reports how far it can
+/// scroll (`room`) and where it landed (`top`); the caller requires both to be
+/// positive, so a fixture that does not overflow fails instead of passing.
+const DIFF_SCROLL_TO_MIDDLE: &str = r#"
+    const pane = document.querySelector('[data-testid="diff-files"]');
+    const room = pane.scrollHeight - pane.clientHeight;
+    pane.scrollTop = Math.floor(room / 2);
+    return { room, top: pane.scrollTop };
+"#;
+const DIFF_PANE_HEIGHT: &str = r#"
+    return document.querySelector('[data-testid="diff-files"]').scrollHeight;
+"#;
+const DIFF_SCROLL_TOP: &str = r#"
+    return document.querySelector('[data-testid="diff-files"]').scrollTop;
+"#;
+
+/// The state of the diff viewer open in the modal: its box, its file list's
+/// selection, and the height limit its file list sits under.
+const DIFF_VIEWER_STATE: &str = r#"
+    const viewer = document.querySelector('[data-testid="diff-viewer"]');
+    const pane = document.querySelector('[data-testid="diff-files"]');
+    const box = viewer.getBoundingClientRect();
+    const current = document.querySelector('[data-testid="diff-file-nav-item"][aria-current="true"]');
+    return {
+        current: current ? current.dataset.path : null,
+        viewerWidth: box.width,
+        viewerHeight: box.height,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        paneMaxHeight: parseFloat(getComputedStyle(pane.parentElement).maxHeight),
+        pressed: document.querySelector('[data-testid="diff-maximize"]').getAttribute('aria-pressed'),
+    };
+"#;
+
+/// The text of the first diff line not scrolled past the top of the file list,
+/// and how far its top is below the list's top. Which line the reader is at,
+/// as opposed to which pixel offset.
+const DIFF_TOP_LINE: &str = r#"
+    const pane = document.querySelector('[data-testid="diff-files"]');
+    const top = pane.getBoundingClientRect().top;
+    for (const row of pane.querySelectorAll('[data-line-kind="addition"]')) {
+        const box = row.getBoundingClientRect();
+        if (box.bottom > top + 1) return { text: row.textContent.trim(), below: box.top - top };
+    }
+    return null;
+"#;
+
+/// The old and new gutter cells of one added line and one removed line.
+const DIFF_GUTTERS: &str = r#"
+    const cells = (row) => row ? [...row.children].slice(0, 2).map((c) => c.textContent.trim()) : null;
+    return {
+        added: cells(document.querySelector('[data-line-kind="addition"]')),
+        removed: cells(document.querySelector('[data-line-kind="deletion"]')),
+    };
+"#;
+
+async fn diff_viewer_state(driver: &WebDriver) -> Result<Value> {
+    Ok(driver.execute(DIFF_VIEWER_STATE, vec![]).await?.json().clone())
+}
+
+/// Places the file list at the middle of its overflow, then waits until the
+/// offset and the selected file have settled before reading them. The reader's
+/// position is captured only when the list sits at the offset that was set and
+/// two consecutive reads agree, so a reactive re-render that resets the list or
+/// the selection is not mistaken for the starting point. Returns the offset and
+/// the viewer's state. The selected file must be exactly `REVIEW_FIXTURE_FILE`
+/// and the offset must be nonzero. Fails with the last reading once
+/// `RENDER_DEADLINE` passes.
+async fn settle_reading_position(driver: &WebDriver) -> Result<(f64, Value)> {
+    let scroll = driver.execute(DIFF_SCROLL_TO_MIDDLE, vec![]).await?.json().clone();
+    if number_at(&scroll, "room")? <= 0.0 {
+        bail!("the file list cannot scroll, so its reading position is not tested: {scroll}");
+    }
+    let target = number_at(&scroll, "top")?;
+    if target <= 0.0 {
+        bail!("the reader's starting offset in the file list is not past the top: {scroll}");
+    }
+    let expected = json!(REVIEW_FIXTURE_FILE);
+    let started = Instant::now();
+    let mut previous: Option<(f64, Value)> = None;
+    loop {
+        let top = driver
+            .execute(DIFF_SCROLL_TOP, vec![])
+            .await?
+            .json()
+            .as_f64()
+            .context("the file list reports no scroll offset")?;
+        let state = diff_viewer_state(driver).await?;
+        let on_fixture = state.get("current") == Some(&expected);
+        let reading = (top, state);
+        let stable = previous.as_ref().is_some_and(|(prev_top, prev_state)| {
+            (prev_top - top).abs() <= 1.0 && prev_state.get("current") == reading.1.get("current")
+        });
+        if on_fixture && top > 0.0 && (top - target).abs() <= 1.0 && stable {
+            return Ok((target, reading.1));
+        }
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!(
+                "the reading position did not settle at {target}px: the file list is at {top}px with selection {:?}",
+                reading.1.get("current")
+            );
+        }
+        previous = Some(reading);
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+fn number_at(state: &Value, key: &str) -> Result<f64> {
+    state
+        .get(key)
+        .and_then(Value::as_f64)
+        .with_context(|| format!("the diff viewer reports no {key}: {state}"))
+}
+
+fn same_file(before: &Value, after: &Value) -> Result<()> {
+    if before.get("current") != after.get("current") {
+        bail!("the viewer moved from file {:?} to {:?}", before.get("current"), after.get("current"));
+    }
+    Ok(())
+}
+
+/// The line at the top of the file list is `before`, at the same distance from
+/// the list's top, in the layout just chosen.
+/// Layout settles over a frame or two, so this waits for it.
+async fn same_line(driver: &WebDriver, before: &Value, change: &str) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let now = driver.execute(DIFF_TOP_LINE, vec![]).await?.json().clone();
+        let below = |v: &Value| v.get("below").and_then(Value::as_f64);
+        let near = matches!((below(&now), below(before)), (Some(a), Some(b)) if (a - b).abs() <= 2.0);
+        if now.get("text") == before.get("text") && near {
+            return Ok(());
+        }
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!("{change} moved the reader from line {before} to {now}");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The file list is still at the offset the reader left it at, to within a pixel.
+async fn same_offset(driver: &WebDriver, before: f64, change: &str) -> Result<()> {
+    let after = driver
+        .execute(DIFF_SCROLL_TOP, vec![])
+        .await?
+        .json()
+        .as_f64()
+        .context("the file list reports no scroll offset")?;
+    if (before - after).abs() > 1.0 {
+        bail!("{change} moved the reading position from {before}px to {after}px");
+    }
+    Ok(())
+}
+
+fn fills_window(state: &Value) -> Result<()> {
+    let (width, height) = (number_at(state, "viewerWidth")?, number_at(state, "viewerHeight")?);
+    let (inner_width, inner_height) = (number_at(state, "innerWidth")?, number_at(state, "innerHeight")?);
+    if width < inner_width - 40.0 || height < inner_height - 40.0 {
+        bail!("the maximized viewer is {width}x{height} in a {inner_width}x{inner_height} window");
+    }
+    Ok(())
+}
+
+/// The board's Diff viewer: gutters tell the old and new sides apart, resize
+/// and maximize keep the file the reader is on, and wrapping switches on. The
+/// window is then made small, and maximizing still fills it.
+async fn check_diff_viewer_controls(driver: &WebDriver) -> Result<()> {
+    let gutters = driver.execute(DIFF_GUTTERS, vec![]).await?.json().clone();
+    let digits = |cell: Option<&Value>| cell.and_then(Value::as_str).is_some_and(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    let empty = |cell: Option<&Value>| cell.and_then(Value::as_str) == Some("");
+    let added = gutters.get("added").and_then(Value::as_array).map(Vec::as_slice);
+    let removed = gutters.get("removed").and_then(Value::as_array).map(Vec::as_slice);
+    // The board's Diff holds only added files here, so a removed line is
+    // checked only when one is shown; the host tests cover the old side.
+    let Some(added) = added else {
+        bail!("the diff has no added line to read gutters from: {gutters}");
+    };
+    if !(empty(added.first()) && digits(added.get(1))) {
+        bail!("an added line does not show only its new line number: {added:?}");
+    }
+    if let Some(removed) = removed {
+        if !(digits(removed.first()) && empty(removed.get(1))) {
+            bail!("a removed line does not show only its old line number: {removed:?}");
+        }
+    }
+
+    // The reader is placed in the middle of the file list first, so the file
+    // and offset they were on are what every later check compares against.
+    let (offset, start) = settle_reading_position(driver).await?;
+    let line = driver.execute(DIFF_TOP_LINE, vec![]).await?.json().clone();
+    if line.is_null() {
+        bail!("the file list shows no added line to track the reading position by");
+    }
+    click(driver, DIFF_MAXIMIZE, "Maximize").await?;
+    same_line(driver, &line, "Maximize").await?;
+    let maximized = diff_viewer_state(driver).await?;
+    if maximized.get("pressed").and_then(Value::as_str) != Some("true") {
+        bail!("Maximize does not report that the viewer is maximized: {maximized}");
+    }
+    fills_window(&maximized)?;
+    same_file(&start, &maximized)?;
+    if attribute(driver, DIFF_TALLER, "disabled").await?.is_none() {
+        bail!("Taller is still offered while the viewer is maximized");
+    }
+    click(driver, DIFF_MAXIMIZE, "Restore").await?;
+    same_line(driver, &line, "Restore").await?;
+    let restored = diff_viewer_state(driver).await?;
+    if restored.get("pressed").and_then(Value::as_str) != Some("false") {
+        bail!("Restore does not report that the viewer is back in the modal: {restored}");
+    }
+    if number_at(&restored, "viewerHeight")? >= number_at(&restored, "innerHeight")? - 40.0 {
+        bail!("the restored viewer still fills the window: {restored}");
+    }
+    same_file(&start, &restored)?;
+    same_offset(driver, offset, "Maximize and Restore").await?;
+
+    // Taller and shorter change the file list's limit, one step at a time.
+    click(driver, DIFF_TALLER, "Taller").await?;
+    let taller = diff_viewer_state(driver).await?;
+    same_offset(driver, offset, "Taller").await?;
+    click(driver, DIFF_SHORTER, "Shorter").await?;
+    click(driver, DIFF_SHORTER, "Shorter").await?;
+    let shorter = diff_viewer_state(driver).await?;
+    same_offset(driver, offset, "Shorter").await?;
+    if attribute(driver, DIFF_SHORTER, "disabled").await?.is_none() {
+        bail!("Shorter is still offered at its shortest size");
+    }
+    let (short, default, tall) = (
+        number_at(&shorter, "paneMaxHeight")?,
+        number_at(&start, "paneMaxHeight")?,
+        number_at(&taller, "paneMaxHeight")?,
+    );
+    if !(short < default && default < tall) {
+        bail!("the size steps do not order shorter {short}px, default {default}px, taller {tall}px");
+    }
+    same_file(&start, &shorter)?;
+    same_file(&start, &taller)?;
+
+    // Wrapping is a switch on the diff's own lines.
+    let unwrapped_height = driver.execute(DIFF_PANE_HEIGHT, vec![]).await?.json().as_f64().unwrap_or(0.0);
+    click(driver, DIFF_WRAP, "Wrap").await?;
+    let wrapped = attribute(driver, DIFF_LINES, "class").await?.unwrap_or_default();
+    if !wrapped.contains("whitespace-pre-wrap") {
+        bail!("Wrap does not wrap the diff's lines: {wrapped}");
+    }
+    // Wrapping must reflow the text, not only switch a class, and keep the
+    // reader on the same line.
+    same_line(driver, &line, "Wrap").await?;
+    let wrapped_height = driver.execute(DIFF_PANE_HEIGHT, vec![]).await?.json().as_f64().unwrap_or(0.0);
+    if wrapped_height <= unwrapped_height {
+        bail!("Wrap did not reflow the lines: the diff is {wrapped_height}px tall, {unwrapped_height}px before");
+    }
+    click(driver, DIFF_WRAP, "No wrap").await?;
+    same_line(driver, &line, "No wrap").await?;
+    let unwrapped = attribute(driver, DIFF_LINES, "class").await?.unwrap_or_default();
+    if unwrapped.contains("whitespace-pre-wrap") {
+        bail!("No wrap leaves the diff's lines wrapped: {unwrapped}");
+    }
+
+    // A small window: maximizing still fills it, and the file is unchanged.
+    driver.set_window_rect(0, 0, 900, 600).await.context("could not size the window small")?;
+    click(driver, DIFF_MAXIMIZE, "Maximize in a small window").await?;
+    let small = diff_viewer_state(driver).await?;
+    fills_window(&small)?;
+    same_file(&start, &small)?;
+    click(driver, DIFF_MAXIMIZE, "Restore in a small window").await?;
+    let small_restored = diff_viewer_state(driver).await?;
+    same_file(&start, &small_restored)?;
+    same_offset(driver, offset, "a small window's Restore").await?;
+
+    // Escape leaves the maximized view and does not close what is around it.
+    click(driver, DIFF_MAXIMIZE, "Maximize before Escape").await?;
+    driver.action_chain().send_keys(Key::Escape).perform().await.context("could not press Escape")?;
+    let started = Instant::now();
+    loop {
+        let state = diff_viewer_state(driver).await.context("Escape closed the diff viewer instead of restoring it")?;
+        if state.get("pressed").and_then(Value::as_str) == Some("false") {
+            same_file(&start, &state)?;
+            break;
+        }
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!("Escape did not restore the maximized viewer: {state}");
+        }
+        tokio::time::sleep(POLL).await;
     }
     Ok(())
 }
