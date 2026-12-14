@@ -4013,8 +4013,9 @@ mod tests {
     use crate::models::task::{PrCommentKind, PrReviewComment};
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
     use super::{drop_target_position, is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
-    use crate::components::task_sort::{SortDirection, SortField, TaskSort};
-    use super::next_in_column;
+    use crate::components::task_search;
+    use crate::components::task_sort::{compare_tasks, SortDirection, SortField, TaskSort};
+    use super::{next_in_column, COLUMNS};
     use crate::models::task::{
         FixEffect, FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
     };
@@ -4763,6 +4764,85 @@ mod tests {
         let all = ranked_column();
         let low = Uuid::from_u128(2);
         assert_eq!(next_in_column(&all, &TaskStatus::Backlog, low, by_priority()), None);
+    }
+
+    /// A Task with a status, priority, title and saved position, for the view
+    /// switch tests below.
+    fn view_task(id: u128, status: &str, priority: &str, position: i32, title: &str) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(id), "project_id": Uuid::from_u128(99),
+            "title": title, "description": null, "status": status, "model": "m",
+            "planning_mode": false, "dependencies": [], "workspace_id": null, "jj_change_id": null,
+            "category": "feature", "priority": priority, "complexity": "moderate",
+            "impact": "medium", "security_severity": "none", "phase": "idle",
+            "phase_progress": 0, "overall_progress": 0, "subtasks": [], "sequence_number": 1,
+            "position": position,
+            "github_issue_url": null, "gitlab_issue_url": null, "linear_ticket_id": null,
+            "pr_url": null, "qa_signoff": null, "human_review": { "arrivals": 0, "entries": [] },
+            "stuck_since": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    /// The List's rows under a search and a sort, as the List renders them: the
+    /// search narrows the Tasks, then the List orders what is left.
+    fn shown_rows(all: &[Task], query: &str, sort: TaskSort) -> Vec<u128> {
+        let mut rows = task_search::filter(all, query);
+        rows.sort_by(|a, b| compare_tasks(a, b, sort, true));
+        rows.iter().map(|t| t.id.as_u128()).collect()
+    }
+
+    /// Each Board column's cards under a search and a sort, as the columns
+    /// render them.
+    fn shown_columns(all: &[Task], query: &str, sort: TaskSort) -> Vec<(TaskStatus, Vec<u128>)> {
+        let shown = task_search::filter(all, query);
+        COLUMNS
+            .iter()
+            .map(|column| {
+                let mut cards: Vec<Task> = shown.iter().filter(|t| t.status == column.status).cloned().collect();
+                cards.sort_by(|a, b| compare_tasks(a, b, sort, false));
+                (column.status.clone(), cards.iter().map(|t| t.id.as_u128()).collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_search_and_a_sort_hold_across_a_board_and_list_switch() {
+        let all = vec![
+            view_task(1, "backlog", "high", 0, "fix login"),
+            view_task(2, "queue", "urgent", 0, "fix logout"),
+            view_task(3, "backlog", "urgent", 1, "add docs"),
+            view_task(4, "done", "low", 0, "fix search"),
+            view_task(5, "backlog", "high", 2, "fix tooltip"),
+            view_task(6, "queue", "high", 0, "fix login page"),
+        ];
+        let saved: Vec<(u128, i32)> = all.iter().map(|t| (t.id.as_u128(), t.position)).collect();
+        let sort = TaskSort { field: SortField::Priority, direction: SortDirection::Ascending };
+        let query = "fix";
+
+        // On the Board: the search hides "add docs" and each column is ordered by priority.
+        let board = shown_columns(&all, query, sort);
+        let column = |status: &TaskStatus| board.iter().find(|(s, _)| s == status).unwrap().1.clone();
+        assert_eq!(column(&TaskStatus::Backlog), vec![1, 5]);
+        assert_eq!(column(&TaskStatus::Queue), vec![2, 6]);
+        assert_eq!(column(&TaskStatus::Done), vec![4]);
+
+        // Switching to the List keeps the search and the sort: urgent first, then
+        // high by column and position, then low.
+        assert_eq!(shown_rows(&all, query, sort), vec![2, 1, 5, 6, 4]);
+
+        // Switching back to the Board shows the same columns, and the switch
+        // leaves the saved positions alone.
+        assert_eq!(shown_columns(&all, query, sort), board);
+        assert_eq!(shown_rows(&all, query, sort), vec![2, 1, 5, 6, 4]);
+        let after: Vec<(u128, i32)> = all.iter().map(|t| (t.id.as_u128(), t.position)).collect();
+        assert_eq!(after, saved);
+
+        // A descending sort reverses priority and keeps the tie-breakers.
+        let descending = TaskSort { field: SortField::Priority, direction: SortDirection::Descending };
+        assert_eq!(shown_rows(&all, query, descending), vec![4, 1, 5, 6, 2]);
+        assert_eq!(shown_columns(&all, query, descending)[0].1, vec![1, 5]);
     }
 
     fn column_task(id: u128, title: &str) -> Task {
