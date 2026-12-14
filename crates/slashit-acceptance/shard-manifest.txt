@@ -129,3 +129,4 @@
 3	project_rail::a_workspace_name_typed_during_its_rename_survives_the_reply
 3	project_rail::a_workspace_root_typed_during_its_save_survives_the_reply
 3	task_search::one_search_narrows_the_board_and_the_list_alike
+3	task_sort::priority_sort_and_search_hold_across_board_and_list_switches

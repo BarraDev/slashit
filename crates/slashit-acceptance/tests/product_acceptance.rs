@@ -125,6 +125,8 @@ mod worker_recovery;
 mod board_viewport;
 #[path = "product_acceptance/task_search.rs"]
 mod task_search;
+#[path = "product_acceptance/task_sort.rs"]
+mod task_sort;
 
 /// How long the board gets to render the finished task.
 const RENDER_DEADLINE: Duration = Duration::from_secs(30);

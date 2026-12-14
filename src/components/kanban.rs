@@ -13,6 +13,7 @@ use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, Pen
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
 use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
 use crate::components::task_list::TaskList;
+use crate::components::task_sort::{compare_tasks, TaskSort, TaskSortControls};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
 use crate::components::task_live::{activity_from_event, changes_task_record, ActivityUpdate, LiveRuns};
@@ -356,6 +357,9 @@ pub fn Kanban(
     let search = RwSignal::new(String::new());
     // The search starts closed; closing it clears the query.
     let search_open = RwSignal::new(false);
+    // How the Board and the List order their Tasks. Presentation only: it
+    // lasts as long as this board, like the search, and survives a view switch.
+    let task_sort = RwSignal::new(TaskSort::default());
     let shown_tasks = Memo::new(move |_| {
         search.with(|query| tasks_signal.with(|all| task_search::filter(all, query)))
     });
@@ -726,6 +730,7 @@ pub fn Kanban(
                 </div>
                 <div class="flex items-center gap-3">
                 <TaskSearchToggle open=search_open query=search />
+                <TaskSortControls sort=task_sort />
                 <BoardPrefsToggle prefs=board_prefs />
                 <button
                     data-testid="new-task-button"
@@ -758,6 +763,7 @@ pub fn Kanban(
                     <TaskList
                         tasks=shown_tasks.into()
                         total=Signal::derive(move || tasks_signal.with(Vec::len))
+                        sort=task_sort.into()
                         on_task_click=on_task_click
                         set_show_context_menu=set_show_context_menu
                         set_context_menu_pos=set_context_menu_pos
@@ -775,6 +781,7 @@ pub fn Kanban(
                             column=column.clone()
                             tasks=tasks.into()
                             shown=shown_tasks.into()
+                            sort=task_sort.into()
                             dragged_task=dragged_task.into()
                             set_dragged_task=set_dragged_task
                             drag_over_column=drag_over.into()
@@ -2882,6 +2889,8 @@ fn KanbanColumn(
     tasks: Signal<Vec<Task>>,
     /// The Tasks the search shows: the cards, count and select-all use these.
     shown: Signal<Vec<Task>>,
+    /// How the column orders its cards. Drops still land by saved position.
+    sort: Signal<TaskSort>,
     dragged_task: Signal<Option<(String, TaskStatus)>>,
     set_dragged_task: WriteSignal<Option<(String, TaskStatus)>>,
     drag_over_column: Signal<Option<TaskStatus>>,
@@ -2930,33 +2939,8 @@ fn KanbanColumn(
             let tasks_snapshot = tasks.get();
             
             // Calculate the target position based on drop location
-            let target_position = if let Some((_, before_task_id)) = drop_position {
-                // Get tasks in the target column sorted by position
-                let mut column_tasks: Vec<&Task> = tasks_snapshot
-                    .iter()
-                    .filter(|t| t.status == new_status && t.id.to_string() != task_id)
-                    .collect();
-                column_tasks.sort_by_key(|t| t.position);
-                
-                if let Some(before_id) = before_task_id {
-                    // Find the position of the task we're dropping before
-                    column_tasks
-                        .iter()
-                        .position(|t| t.id.to_string() == before_id)
-                        .map(|idx| idx as i32)
-                        .unwrap_or(column_tasks.len() as i32)
-                } else {
-                    // Dropping at the end
-                    column_tasks.len() as i32
-                }
-            } else {
-                // Default to end of column
-                let column_count = tasks_snapshot
-                    .iter()
-                    .filter(|t| t.status == new_status && t.id.to_string() != task_id)
-                    .count();
-                column_count as i32
-            };
+            let before_task_id = drop_position.as_ref().and_then(|(_, before)| before.as_deref());
+            let target_position = drop_target_position(&tasks_snapshot, &new_status, &task_id, before_task_id);
             
             // Determine if this is a same-column reorder or cross-column move
             let is_same_column = current_status == new_status;
@@ -3032,13 +3016,13 @@ fn KanbanColumn(
     let get_column_tasks = {
         let status_tasks = status_tasks.clone();
         move || {
+            let sort = sort.get();
             let mut tasks_list: Vec<Task> = shown.get();
             tasks_list = tasks_list.iter()
                 .filter(|t| t.status == status_tasks.clone())
                 .cloned()
                 .collect();
-            // Sort by position
-            tasks_list.sort_by_key(|t| t.position);
+            tasks_list.sort_by(|a, b| compare_tasks(a, b, sort, false));
             tasks_list
         }
     };
@@ -3243,7 +3227,8 @@ fn KanbanColumn(
                                             // the search hides what follows.
                                             let status = column_status.clone();
                                             let next_task_id = Signal::derive(move || {
-                                                tasks.with(|all| next_in_column(all, &status, task_id))
+                                                let sort = sort.get();
+                                                tasks.with(|all| next_in_column(all, &status, task_id, sort))
                                             });
                                             // Drag state belongs to the row, not to the card built
                                             // from the current record.
@@ -3313,10 +3298,25 @@ fn KanbanColumn(
     }
 }
 
-/// The task after `id` among all the tasks of a status, in position order.
-fn next_in_column(all: &[Task], status: &TaskStatus, id: Uuid) -> Option<String> {
-    let mut column: Vec<&Task> = all.iter().filter(|t| t.status == *status).collect();
+/// The saved position a drop lands at: before the card it was dropped on, or at
+/// the end of the column. Counted in saved position order, the order the server
+/// reorders by, whatever order the column shows.
+fn drop_target_position(all: &[Task], status: &TaskStatus, dragged: &str, before: Option<&str>) -> i32 {
+    let mut column: Vec<&Task> = all
+        .iter()
+        .filter(|t| t.status == *status && t.id.to_string() != dragged)
+        .collect();
     column.sort_by_key(|t| t.position);
+    before
+        .and_then(|before_id| column.iter().position(|t| t.id.to_string() == before_id))
+        .unwrap_or(column.len()) as i32
+}
+
+/// The task after `id` among all the tasks of a status, in the order the
+/// column shows them under `sort`. Every task counts, shown or searched out.
+fn next_in_column(all: &[Task], status: &TaskStatus, id: Uuid, sort: TaskSort) -> Option<String> {
+    let mut column: Vec<&Task> = all.iter().filter(|t| t.status == *status).collect();
+    column.sort_by(|a, b| compare_tasks(a, b, sort, false));
     let at = column.iter().position(|task| task.id == id)?;
     column.get(at + 1).map(|task| task.id.to_string())
 }
@@ -4012,8 +4012,10 @@ mod tests {
     use super::comment_copy_text;
     use crate::models::task::{PrCommentKind, PrReviewComment};
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
-    use super::{is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
-    use super::next_in_column;
+    use super::{drop_target_position, is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
+    use crate::components::task_search;
+    use crate::components::task_sort::{compare_tasks, SortDirection, SortField, TaskSort};
+    use super::{next_in_column, COLUMNS};
     use crate::models::task::{
         FixEffect, FixTestEvidence, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
     };
@@ -4700,6 +4702,149 @@ mod tests {
         assert_eq!(plan.approved_fix_ids(), vec![7]);
     }
 
+    /// A backlog Task at a saved position, with a priority.
+    fn ranked_task(id: u128, position: i32, priority: &str) -> Task {
+        let mut task = column_task(id, "ranked");
+        task.position = position;
+        task.priority = serde_json::from_value(serde_json::json!(priority)).unwrap();
+        task
+    }
+
+    /// Backlog Tasks: A is the most urgent and sits last by position; B is the
+    /// lowest and sits first; C is high and sits in the middle.
+    fn ranked_column() -> Vec<Task> {
+        vec![ranked_task(1, 2, "urgent"), ranked_task(2, 0, "low"), ranked_task(3, 1, "high")]
+    }
+
+    fn by_priority() -> TaskSort {
+        TaskSort { field: SortField::Priority, direction: SortDirection::Ascending }
+    }
+
+    #[test]
+    fn a_drop_before_a_card_counts_saved_positions_whatever_the_column_shows() {
+        let all = ranked_column();
+        let urgent = Uuid::from_u128(1).to_string();
+        let high = Uuid::from_u128(3).to_string();
+        // The column shows urgent, high, low. High is second in saved order too
+        // (position 1, after low at 0), so a drop before it lands at index 1.
+        assert_eq!(drop_target_position(&all, &TaskStatus::Backlog, &urgent, Some(&high)), 1);
+        // The end of the column is the count of the other Tasks.
+        assert_eq!(drop_target_position(&all, &TaskStatus::Backlog, &urgent, None), 2);
+    }
+
+    #[test]
+    fn a_drop_on_an_unknown_card_lands_at_the_end() {
+        let all = ranked_column();
+        let urgent = Uuid::from_u128(1).to_string();
+        let gone = Uuid::from_u128(77).to_string();
+        assert_eq!(drop_target_position(&all, &TaskStatus::Backlog, &urgent, Some(&gone)), 2);
+    }
+
+    #[test]
+    fn the_card_after_follows_the_displayed_order_under_a_priority_sort() {
+        let all = ranked_column();
+        // Displayed by priority: urgent (1), high (3), low (2).
+        assert_eq!(
+            next_in_column(&all, &TaskStatus::Backlog, Uuid::from_u128(1), by_priority()),
+            Some(Uuid::from_u128(3).to_string())
+        );
+        // In board order the card after urgent is the one at the next position.
+        assert_eq!(
+            next_in_column(&all, &TaskStatus::Backlog, Uuid::from_u128(1), TaskSort::default()),
+            None
+        );
+        assert_eq!(
+            next_in_column(&all, &TaskStatus::Backlog, Uuid::from_u128(2), TaskSort::default()),
+            Some(Uuid::from_u128(3).to_string())
+        );
+    }
+
+    #[test]
+    fn the_card_after_the_last_displayed_card_is_none() {
+        let all = ranked_column();
+        let low = Uuid::from_u128(2);
+        assert_eq!(next_in_column(&all, &TaskStatus::Backlog, low, by_priority()), None);
+    }
+
+    /// A Task with a status, priority, title and saved position, for the view
+    /// switch tests below.
+    fn view_task(id: u128, status: &str, priority: &str, position: i32, title: &str) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(id), "project_id": Uuid::from_u128(99),
+            "title": title, "description": null, "status": status, "model": "m",
+            "planning_mode": false, "dependencies": [], "workspace_id": null, "jj_change_id": null,
+            "category": "feature", "priority": priority, "complexity": "moderate",
+            "impact": "medium", "security_severity": "none", "phase": "idle",
+            "phase_progress": 0, "overall_progress": 0, "subtasks": [], "sequence_number": 1,
+            "position": position,
+            "github_issue_url": null, "gitlab_issue_url": null, "linear_ticket_id": null,
+            "pr_url": null, "qa_signoff": null, "human_review": { "arrivals": 0, "entries": [] },
+            "stuck_since": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    /// The List's rows under a search and a sort, as the List renders them: the
+    /// search narrows the Tasks, then the List orders what is left.
+    fn shown_rows(all: &[Task], query: &str, sort: TaskSort) -> Vec<u128> {
+        let mut rows = task_search::filter(all, query);
+        rows.sort_by(|a, b| compare_tasks(a, b, sort, true));
+        rows.iter().map(|t| t.id.as_u128()).collect()
+    }
+
+    /// Each Board column's cards under a search and a sort, as the columns
+    /// render them.
+    fn shown_columns(all: &[Task], query: &str, sort: TaskSort) -> Vec<(TaskStatus, Vec<u128>)> {
+        let shown = task_search::filter(all, query);
+        COLUMNS
+            .iter()
+            .map(|column| {
+                let mut cards: Vec<Task> = shown.iter().filter(|t| t.status == column.status).cloned().collect();
+                cards.sort_by(|a, b| compare_tasks(a, b, sort, false));
+                (column.status.clone(), cards.iter().map(|t| t.id.as_u128()).collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_search_and_a_sort_hold_across_a_board_and_list_switch() {
+        let all = vec![
+            view_task(1, "backlog", "high", 0, "fix login"),
+            view_task(2, "queue", "urgent", 0, "fix logout"),
+            view_task(3, "backlog", "urgent", 1, "add docs"),
+            view_task(4, "done", "low", 0, "fix search"),
+            view_task(5, "backlog", "high", 2, "fix tooltip"),
+            view_task(6, "queue", "high", 0, "fix login page"),
+        ];
+        let saved: Vec<(u128, i32)> = all.iter().map(|t| (t.id.as_u128(), t.position)).collect();
+        let sort = TaskSort { field: SortField::Priority, direction: SortDirection::Ascending };
+        let query = "fix";
+
+        // On the Board: the search hides "add docs" and each column is ordered by priority.
+        let board = shown_columns(&all, query, sort);
+        let column = |status: &TaskStatus| board.iter().find(|(s, _)| s == status).unwrap().1.clone();
+        assert_eq!(column(&TaskStatus::Backlog), vec![1, 5]);
+        assert_eq!(column(&TaskStatus::Queue), vec![2, 6]);
+        assert_eq!(column(&TaskStatus::Done), vec![4]);
+
+        // Switching to the List keeps the search and the sort: urgent first, then
+        // high by column and position, then low.
+        assert_eq!(shown_rows(&all, query, sort), vec![2, 1, 5, 6, 4]);
+
+        // Switching back to the Board shows the same columns, and the switch
+        // leaves the saved positions alone.
+        assert_eq!(shown_columns(&all, query, sort), board);
+        assert_eq!(shown_rows(&all, query, sort), vec![2, 1, 5, 6, 4]);
+        let after: Vec<(u128, i32)> = all.iter().map(|t| (t.id.as_u128(), t.position)).collect();
+        assert_eq!(after, saved);
+
+        // A descending sort reverses priority and keeps the tie-breakers.
+        let descending = TaskSort { field: SortField::Priority, direction: SortDirection::Descending };
+        assert_eq!(shown_rows(&all, query, descending), vec![4, 1, 5, 6, 2]);
+        assert_eq!(shown_columns(&all, query, descending)[0].1, vec![1, 5]);
+    }
+
     fn column_task(id: u128, title: &str) -> Task {
         serde_json::from_value(serde_json::json!({
             "id": Uuid::from_u128(id), "project_id": Uuid::from_u128(99),
@@ -4721,11 +4866,11 @@ mod tests {
     fn the_next_card_is_the_task_after_it_in_the_column() {
         let column = [column_task(1, "a"), column_task(2, "b"), column_task(3, "c")];
         let status = column[0].status.clone();
-        let next = |id| next_in_column(&column, &status, Uuid::from_u128(id));
+        let next = |id| next_in_column(&column, &status, Uuid::from_u128(id), TaskSort::default());
         assert_eq!(next(1), Some(Uuid::from_u128(2).to_string()));
         assert_eq!(next(3), None);
         assert_eq!(next(9), None);
-        assert_eq!(next_in_column(&column, &TaskStatus::Done, Uuid::from_u128(1)), None);
+        assert_eq!(next_in_column(&column, &TaskStatus::Done, Uuid::from_u128(1), TaskSort::default()), None);
     }
 
     #[test]
