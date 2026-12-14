@@ -1001,33 +1001,15 @@ pub async fn recover_private_email_and_create_pr(
 ) -> Result<String, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
 
-    // A recovered candidate is published only as a descendant of the commit
-    // its recovery verified. A rewritten author is a sibling of that commit,
-    // not a descendant, so the publication check would refuse it after the
-    // branch had already changed. Refuse before anything is reserved, exported
-    // or written: the reservation ends active owners and the export moves refs.
-    let recovered = state
-        .task
-        .tasks
-        .read()
-        .await
-        .get(&task_uuid)
-        .and_then(|t| t.candidate_recovery.as_ref())
-        .is_some_and(crate::domain::task::CandidateRecovery::is_recovered);
-    if recovered {
-        return Err(
-            "This task's candidate was recovered onto a new base, so author repair is not supported for recovered candidates. No branch or commit was changed or pushed. A supported author-repair flow must preserve recovered ancestry before this candidate can be published."
-                .to_string(),
-        );
-    }
-
     // This function's own first irreversible side effect is
     // `rewrite_branch_tip_author` below, rewriting the branch's tip commit,
     // so the task is reserved for this flow before it: any active owner is
     // ended, and no new one can start until the push, `gh pr create` and the
     // durable link that follow have finished. The same reservation is handed
     // on to `create_pr_reserved` rather than taken a second time.
-    let reservation = reserve_task_for_pr_side_effect(&state, task_uuid).await?;
+    // A recovered candidate's author cannot be rewritten; that is decided in
+    // the same lease that admits the reservation, before any owner is ended.
+    let reservation = reserve_task_admitted_as(&state, task_uuid, PrSideEffectAdmission::AuthorRepair).await?;
 
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
     let branch = {
@@ -7005,6 +6987,11 @@ enum PrSideEffectAdmission {
     /// Generic pull request creation, bulk and private-email recovery, and the
     /// approved delivery: a Task in Human Review needs a current approval.
     RequiresApproval,
+    /// Private-email author repair: admitted like [`Self::RequiresApproval`],
+    /// and additionally refused for a recovered candidate, whose approved
+    /// commit a rewritten author would turn into a sibling the publication
+    /// ancestry proof cannot accept.
+    AuthorRepair,
     /// An explicit publication of one confirmed commit to an existing pull
     /// request. It neither needs nor records an approval, and it never creates
     /// a pull request.
@@ -7021,7 +7008,10 @@ async fn reserve_task_admitted_as(
     task_id: Uuid,
     admission: PrSideEffectAdmission,
 ) -> Result<Option<crate::queue::PrHelperLease>, String> {
-    let approval_required = admission == PrSideEffectAdmission::RequiresApproval;
+    let approval_required = matches!(
+        admission,
+        PrSideEffectAdmission::RequiresApproval | PrSideEffectAdmission::AuthorRepair
+    );
     let _lease = state.task_lifecycle_locks.acquire(task_id).await?;
     // Under the lease, which removal holds for every Task of the Project, so
     // a removal cannot commit between this check and the reservation.
@@ -7039,6 +7029,24 @@ async fn reserve_task_admitted_as(
         .and_then(Task::integration_unfinished_refusal)
     {
         return Err(refusal);
+    }
+    // Decided under the lease, before any owner is ended or any export or
+    // ref write can run: a check made before the lease can be stale once a
+    // recovery and its approval finish while this waits for it.
+    if admission == PrSideEffectAdmission::AuthorRepair
+        && state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .and_then(|t| t.candidate_recovery.as_ref())
+            .is_some_and(crate::domain::task::CandidateRecovery::is_recovered)
+    {
+        return Err(
+            "This task's candidate was recovered onto a new base, so author repair is not supported for recovered candidates. No branch or commit was changed or pushed. A supported author-repair flow must preserve recovered ancestry before this candidate can be published."
+                .to_string(),
+        );
     }
     // A push or pull request would publish a branch whose Worker commit a
     // person has not yet inspected. Decided under the lease, before any owner
@@ -9911,6 +9919,81 @@ pub(crate) async fn pushed_branch_head(working_dir: &str, branch: &str) -> Resul
         let (oid, name) = line.split_once(char::is_whitespace)?;
         (name.trim() == refname).then(|| oid.to_string())
     }))
+}
+
+/// Where `branch` is on any destination a push of it could have reached: every
+/// configured remote's push URLs, plus the `branch.<x>.pushRemote` and
+/// `remote.pushDefault` values (a remote name, or a URL). Unlike
+/// [`pushed_branch_head`], which answers for the explicit-`origin` push the
+/// application makes, this is the check for a branch a person may have pushed
+/// from a terminal. `Ok(Some(oid))` is the first publication found, `Ok(None)`
+/// means every destination was read and none has the branch, and `Err` means at
+/// least one could not be read, which is not evidence of absence. `origin` must
+/// exist. Nothing is fetched and no ref moves.
+pub(crate) async fn branch_head_on_any_push_destination(
+    working_dir: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let branch = checked_task_branch(branch)?;
+    let git_dir = jj_git_dir_arg(working_dir).await?;
+    let git = |args: &[&str]| -> Vec<String> {
+        git_dir.iter().cloned().chain(args.iter().map(|a| a.to_string())).collect()
+    };
+    let run = |args: Vec<String>| async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_cmd("git", &args, working_dir).await
+    };
+    let listed = run(git(&["remote"])).await.map_err(|e| format!("could not list remotes: {}", redact_urls_in(&e)))?;
+    let mut remotes: Vec<String> = listed.lines().map(str::trim).filter(|r| !r.is_empty()).map(String::from).collect();
+    if !remotes.iter().any(|r| r == "origin") {
+        return Err("the repository has no remote named origin".to_string());
+    }
+    // Configured push destinations that name a URL rather than a remote.
+    let mut destinations: Vec<String> = Vec::new();
+    for key in [format!("branch.{branch}.pushRemote"), "remote.pushDefault".to_string()] {
+        // Exit status 1 is "not set"; any other failure is not an answer.
+        if let Ok(value) = run(git(&["config", "--get", &key])).await {
+            let value = value.trim();
+            if !value.is_empty() {
+                if remotes.iter().any(|r| r == value) {
+                    continue;
+                }
+                destinations.push(value.to_string());
+            }
+        }
+    }
+    remotes.sort();
+    for remote in &remotes {
+        let urls = run(git(&["remote", "get-url", "--push", "--all", remote])).await.map_err(|e| {
+            format!("could not find where {remote}'s pushes go: {}", redact_urls_in(&e))
+        })?;
+        destinations.extend(urls.lines().map(str::trim).filter(|u| !u.is_empty()).map(String::from));
+    }
+    destinations.sort();
+    destinations.dedup();
+    let refname = format!("refs/heads/{branch}");
+    let mut unreadable = None;
+    for url in &destinations {
+        match run(git(&["ls-remote", "--heads", "--", url, &refname])).await {
+            Ok(listed) => {
+                if let Some(oid) = listed.lines().find_map(|line| {
+                    let (oid, name) = line.split_once(char::is_whitespace)?;
+                    (name.trim() == refname).then(|| oid.to_string())
+                }) {
+                    return Ok(Some(oid));
+                }
+            }
+            Err(e) => {
+                unreadable.get_or_insert_with(|| {
+                    format!("could not read {branch} back from a push destination: {}", redact_urls_in(&e))
+                });
+            }
+        }
+    }
+    match unreadable {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// The `(owner, repository)` a git remote URL names on a GitHub-style host,

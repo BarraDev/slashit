@@ -1946,6 +1946,18 @@ impl Storage {
     /// cannot open it; an outside process (an editor, a second instance, a
     /// restore) can, and only a cross-process lock would close it.
     pub fn save_project_tasks(&self, project_id: Uuid, tasks: &[Task]) -> Result<()> {
+        self.save_project_tasks_committed(project_id, tasks).map(|_| ())
+    }
+
+    /// [`Self::save_project_tasks`] keeping the durable-fs result, so a caller
+    /// that must order a dependent step after a confirmed-durable board can
+    /// read [`slashit_durable_fs::Committed::is_fully_durable`], which covers
+    /// every directory entry the write created, not only the final directory.
+    pub fn save_project_tasks_committed(
+        &self,
+        project_id: Uuid,
+        tasks: &[Task],
+    ) -> Result<slashit_durable_fs::Committed> {
         let path = self.tasks_path(project_id);
         let legacy = self.legacy_tasks_path(project_id);
         self.ensure_board_replaceable(project_id, &path, &legacy)?;
@@ -1984,7 +1996,7 @@ impl Storage {
             }
         }
 
-        Ok(())
+        Ok(committed)
     }
 
     /// Stage the board of a Project that has none yet, without making it visible.

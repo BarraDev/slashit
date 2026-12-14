@@ -57,54 +57,74 @@ or publication state, and a branch another ref or Task also claims.
 ## Interruption
 
 Each step is written before the next. Repeating Apply with the same identities
-resumes only from a state it can verify; it never guesses.
+resumes only from a state it can verify; it never guesses. Only the cases below
+are supported; anything else is a hold.
 
-- Interrupted after the intent or the original reference, before any replay:
-  Apply resumes, provided the Checkout has the Task branch checked out at the
-  original candidate and is clean.
+- Interrupted after the intent, before any replay: Apply resumes, provided the
+  Checkout has the Task branch checked out at the original candidate and is
+  clean. The original-candidate reference is created before the branch moves, so
+  after an interruption right after the intent it **may not exist yet**.
 - Interrupted after the replay finished: a branch that is exactly the verified
   replay is adopted and the remaining steps run.
+- **Rollback** with the original-candidate reference missing (the intent was
+  recorded and the reference was never created) rebuilds it only when the Task
+  record, the exact branch tip and a clean registered Checkout prove the branch
+  never moved and the recovered reference does not exist. Otherwise it holds
+  and changes nothing; it never recreates a reference from a guess.
 - A **detached** Checkout (or a different branch checked out) is refused with
-  "does not have ... checked out": no branch or Task record moves and both
-  candidates stay referenced. The original-candidate reference is created before
-  that check, so it may exist after the refusal. Check the Task branch out again, then repeat
-  Apply. A recovery already on hold for that reason is retried the same way.
-- A rebase left **in progress** is neither continued nor aborted by SlashIt:
-  an application lease cannot exclude external writers to the Checkout. Apply
-  refuses and keeps the recovery on an explicit hold with both candidates
-  referenced; a person must inspect and settle the Checkout by hand. SlashIt
-  does not promise that a repeated Apply or Rollback can continue it.
+  "does not have ... checked out": no branch or Task record moves. Whether the
+  original reference exists after that refusal depends on how far the earlier
+  attempt got; check with `git for-each-ref refs/slashit/candidate-recovery/`
+  rather than assuming it. The original candidate is also the commit the Task
+  record names (`original_tip`). Check the Task branch out again at the
+  recorded tip, then repeat Apply or Rollback.
+- A rebase left **in progress** is not supported. SlashIt neither continues nor
+  aborts it, because the lifecycle lease cannot exclude external writers to the
+  Checkout. Apply and Rollback refuse and keep the recovery on an explicit hold.
+  Stop repeating either command. Leave the Checkout and every existing
+  reference as they are, inspect and save the rebase state (`git status`,
+  `.git/rebase-merge` of the Checkout's Git directory), and settle it by hand;
+  a repeated Apply or Rollback is not a way to continue or settle it. Once the
+  Checkout is back to a clean state, whether a hold can be retried is decided
+  by the checks above, not assumed.
 - Any other unexpected branch or record state also puts the recovery on an
-  explicit **hold** that keeps both candidates.
+  explicit **hold**.
 
 An unfinished or held recovery makes the Task refuse approval and every other
-branch change until Apply or Rollback settles it.
+branch change until it is settled.
 
 ## Preconditions that refuse before any change
 
-- **Durability.** The Task board's directory must be synchronizable. A board
-  write on a filesystem that cannot synchronize directories
-  (`DirectorySync::Unsupported`: some network and FUSE filesystems, and a
-  Windows volume that refuses the directory flush) is reported as unconfirmed,
-  not as durable: the Apply or Rollback write that records intent returns an
-  unconfirmed-durability error before any Git step, and a repeat refuses until the
-  filesystem can answer. The confirmation is a best-effort probe of the board
-  directory made after the save, not a result of the save itself; because it
-  fails closed, Rollback can never complete on a filesystem that cannot
-  synchronize directories. Preview does not probe the filesystem.
-  Guarantees per platform are in `crates/slashit-durable-fs/src/lib.rs`
-  (Linux/Unix `fsync` of file and directory; macOS `F_FULLFSYNC` for files;
-  Windows `FlushFileBuffers` on a backup-semantics directory handle, which
-  Microsoft does not document). Shared persistence semantics are unchanged.
-- **Push destination.** Publication pushes to `origin`. Preview and Apply read
-  the Task branch back from `origin`'s push URL and refuse when `origin` has
-  more than one push URL. The push names `origin` and an explicit refspec, so
-  `branch.<name>.pushRemote`, `remote.pushDefault`, `remote.origin.push` and
-  `push.default` do not change where or what it writes and are not consulted.
-- **Author repair.** The private-email author repair rewrites the tip commit,
-  which would no longer be the approved recovered commit. For a recovered
-  candidate it is refused before the Task is reserved or any ref is exported or
-  moved; the approved commit and its ancestry are unchanged.
+- **Durability.** Every Task-board write recovery makes is judged by that
+  write's own `slashit_durable_fs::Committed` result, `is_fully_durable()`,
+  which aggregates the file's entry, the entries of any directories the write
+  created and the board directory. A write whose entries cannot all be
+  synchronized (`DirectorySync::Unsupported`: some network and FUSE
+  filesystems, and a Windows volume that refuses the directory flush) is
+  reported as in place but unconfirmed, never as durable: Apply or Rollback
+  returns before any Git step, a repeat re-saves the board (the crate re-syncs
+  an owed directory entry on the next write) and continues only when that write
+  is fully durable, and a finished recovery is not reported settled until a
+  write confirms it. On a filesystem that never can, Apply and Rollback cannot
+  complete. Preview does not write. Guarantees per platform are in
+  `crates/slashit-durable-fs/src/lib.rs` (Linux/Unix `fsync` of file and
+  directory; macOS `F_FULLFSYNC` for files; Windows `FlushFileBuffers` on a
+  backup-semantics directory handle, which Microsoft does not document).
+- **Publication.** Recovery rewrites only an unpublished Task branch. Preview,
+  Apply, resume and Rollback read the branch back from every configured
+  remote's push URLs and from `branch.<name>.pushRemote` and
+  `remote.pushDefault` (a remote name or a URL). The branch found on any of
+  them is publication: recovery refuses (or, once started, holds with both
+  candidates kept) and never touches the remote. A destination that cannot be
+  read, or a missing `origin`, is a refusal, not evidence of absence. This is a
+  point-in-time read; it cannot see a push made after it. The application's own
+  push still names `origin` and an explicit refspec (`pushed_branch_head`).
+- **Author repair.** The private-email author repair would rewrite the tip
+  commit, which would no longer be the approved recovered commit. For a
+  recovered candidate it is refused under the Task lifecycle lease, in the same
+  admission that would end an owner, before any owner is ended, any email is
+  set, any bookmark or branch is rewritten or `jj git export` runs. A recovery
+  recorded while the repair waited for the lease is therefore still refused.
 
 ## Rollback
 

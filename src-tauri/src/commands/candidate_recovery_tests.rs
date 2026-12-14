@@ -568,17 +568,43 @@ async fn an_unsyncable_board_directory_is_never_reported_as_durable() {
     {
         let _fault = fault::fail_every(FsStage::SyncDirectory, std::io::ErrorKind::Unsupported);
         let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("unconfirmable durability must not succeed");
-        assert!(err.contains("cannot synchronize directories") && err.contains("No Git change"), "{err}");
+        assert!(err.contains("could not be synchronized") && err.contains("No Git change"), "{err}");
         assert_eq!(f.tip(), f.candidate);
         assert_eq!(f.refs(), refs, "no reference moved");
 
         // Resuming does not move Git on such a filesystem either.
         let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("resume must not run on an unconfirmable board");
-        assert!(err.contains("cannot synchronize directories"), "{err}");
+        assert!(err.contains("could not be synchronized"), "{err}");
         assert_eq!(f.refs(), refs);
         assert_eq!(f.tip(), f.candidate);
     }
     apply(&f.state, f.task_id, &f.expected()).await.expect("a filesystem that can answer resumes");
+    assert!(f.task().await.candidate_recovery.unwrap().is_recovered());
+}
+
+/// The Task board's own directory exists and syncs, but the write creates a
+/// directory entry (the board directory was removed) whose sync is
+/// unsupported: the aggregate result is not durable, so a final-directory
+/// probe alone would have called it confirmed. No Git step runs, and a retry
+/// on a filesystem that can answer re-syncs the owed entry and continues.
+#[tokio::test]
+async fn an_unsyncable_created_directory_entry_is_never_reported_as_durable() {
+    use slashit_durable_fs::{fault, Stage as FsStage};
+    let f = fixture().await;
+    let refs = f.refs();
+    let project_id = f.task().await.project_id;
+    let board = f.state.storage.tasks_board_files(project_id).into_iter().find(|p| p.exists()).expect("a board file");
+    std::fs::remove_dir_all(board.parent().unwrap()).unwrap();
+    {
+        let _fault = fault::fail_every(FsStage::SyncCreatedDirectory, std::io::ErrorKind::Unsupported);
+        let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("an unconfirmed created entry must not succeed");
+        assert!(err.contains("could not be synchronized") && err.contains("No Git change"), "{err}");
+        assert_eq!((f.refs(), f.tip()), (refs.clone(), f.candidate.clone()));
+        let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("resume must not run on an unconfirmed entry");
+        assert!(err.contains("could not be confirmed durable"), "{err}");
+        assert_eq!((f.refs(), f.tip()), (refs, f.candidate.clone()));
+    }
+    apply(&f.state, f.task_id, &f.expected()).await.expect("the retry re-syncs the owed entry and continues");
     assert!(f.task().await.candidate_recovery.unwrap().is_recovered());
 }
 
@@ -663,10 +689,8 @@ async fn resuming_a_replayed_recovery_in_a_detached_checkout_refuses_without_mut
     assert_eq!(f.tip(), recovered);
 }
 
-/// Several push URLs on `origin` make the remote the recovery reads back a
-/// guess: every check refuses. `remote.pushDefault` and a branch `pushRemote`
-/// do not redirect an explicit `git push origin <refspec>`, so they are not
-/// ambiguous (see the next test).
+/// Several push URLs on `origin`: recovery reads every one, and one that
+/// cannot be read refuses (absence is not assumed).
 #[tokio::test]
 async fn an_ambiguous_push_destination_is_refused_before_any_mutation() {
     let configs: [(&str, Vec<String>); 2] = [
@@ -690,28 +714,37 @@ async fn an_ambiguous_push_destination_is_refused_before_any_mutation() {
         let p = preview(&f.state, f.task_id, None).await.unwrap();
         assert!(!p.can_apply, "{name}");
         let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err(name);
-        assert!(err.contains("could not be checked") && err.contains("ambiguous"), "{name}: {err}");
+        assert!(err.contains("could not be checked"), "{name}: {err}");
         assert_eq!(f.tip(), f.candidate, "{name}");
         assert_eq!(f.refs(), refs, "{name}");
         assert_eq!(serde_json::to_value(f.task().await).unwrap(), before, "{name}");
     }
 }
 
-/// An explicit `git push origin <refspec>` is not redirected by
-/// `remote.pushDefault` or a branch `pushRemote`, so recovery still proceeds.
+/// `remote.pushDefault` and a branch `pushRemote` do not redirect the
+/// application's explicit `git push origin <refspec>`, but a person's push
+/// could have used them: a destination they name that is readable and lacks
+/// the branch lets recovery proceed, and one that cannot be read refuses.
 #[tokio::test]
-async fn push_default_and_branch_push_remote_do_not_redirect_an_explicit_origin_push() {
+async fn configured_push_destinations_are_read_not_assumed() {
     for name in ["remote.pushDefault", "branch pushRemote"] {
-        let f = fixture().await;
-        if name == "remote.pushDefault" {
-            git(&f.repo, &["config", "remote.pushDefault", "elsewhere"]);
-        } else {
-            git(&f.repo, &["config", &format!("branch.{}.pushRemote", f.branch), "elsewhere"]);
+        for readable in [true, false] {
+            let f = fixture().await;
+            let other = f.repo.parent().unwrap().join("other.git");
+            if readable {
+                git(f.repo.parent().unwrap(), &["init", "-q", "--bare", other.to_str().unwrap()]);
+            }
+            let key = if name == "remote.pushDefault" { "remote.pushDefault".to_string() } else { format!("branch.{}.pushRemote", f.branch) };
+            git(&f.repo, &["config", &key, other.to_str().unwrap()]);
+            let p = preview(&f.state, f.task_id, None).await.unwrap();
+            assert_eq!(p.can_apply, readable, "{name} readable={readable}");
+            let result = apply(&f.state, f.task_id, &f.expected()).await;
+            assert_eq!(result.is_ok(), readable, "{name} readable={readable}: {result:?}");
+            if !readable {
+                assert_eq!(f.tip(), f.candidate);
+                assert!(f.task().await.candidate_recovery.is_none());
+            }
         }
-        let p = preview(&f.state, f.task_id, None).await.unwrap();
-        assert!(p.can_apply, "{name}");
-        apply(&f.state, f.task_id, &f.expected()).await.unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(f.task().await.candidate_recovery.unwrap().is_recovered(), "{name}");
     }
 }
 
@@ -1235,6 +1268,47 @@ async fn a_task_branch_already_on_the_push_remote_is_not_rewritten() {
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
 }
 
+/// A person pushed the Task branch from a terminal to a remote other than
+/// `origin` (the application's own push names `origin`): recovery still sees it
+/// as published and refuses with no Task or ref change, on every route that
+/// names that destination. A second remote that lacks the branch is the
+/// negative control: it does not block recovery.
+#[tokio::test]
+async fn a_task_branch_pushed_to_another_remote_is_not_rewritten() {
+    let f = fixture().await;
+    let tmp = f.repo.parent().unwrap().to_path_buf();
+    let fork = tmp.join("fork.git");
+    git(&tmp, &["init", "-q", "--bare", fork.to_str().unwrap()]);
+    git(&f.repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
+
+    // Negative control: a configured remote without the branch is not publication.
+    let p = preview(&f.state, f.task_id, Some("main")).await.unwrap();
+    assert!(p.can_apply, "{:?}", p.refusals);
+
+    let refspec = format!("refs/heads/{0}:refs/heads/{0}", f.branch);
+    git(&f.repo, &["push", "-q", "fork", &refspec]);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let refs = f.refs();
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("a branch on another remote must be refused");
+    assert!(err.contains("push remote"), "{err}");
+    assert_eq!((f.refs(), f.tip()), (refs, f.candidate.clone()));
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+/// `branch.<x>.pushRemote` naming a destination that cannot be read is not
+/// evidence of absence: recovery refuses instead of assuming unpublished.
+#[tokio::test]
+async fn an_unreadable_configured_push_destination_is_not_read_as_unpublished() {
+    let f = fixture().await;
+    let missing = f.repo.parent().unwrap().join("missing.git");
+    git(&f.repo, &["config", &format!("branch.{}.pushRemote", f.branch), missing.to_str().unwrap()]);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("unreadable destination must be refused");
+    assert!(err.contains("could not be checked"), "{err}");
+    assert_eq!(f.tip(), f.candidate);
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
 #[tokio::test]
 async fn rollback_refuses_when_the_branch_was_pushed_after_recovery() {
     let f = fixture().await;
@@ -1353,7 +1427,7 @@ async fn an_unconfirmed_recovery_is_not_reported_done_until_confirmed_durable() 
 
     // Intent, the replay's marker and Replayed are confirmed; the Recovered
     // write is not.
-    let fault = unconfirmed_after(6);
+    let fault = unconfirmed_after(3);
     let err = apply(&f.state, f.task_id, &f.expected()).await.expect_err("unconfirmed recovery");
     drop(fault);
     assert!(err.contains("durability is unconfirmed") && err.contains("apply again to confirm"), "{err}");
@@ -1392,7 +1466,7 @@ async fn an_unconfirmed_rollback_is_confirmed_before_git_moves_or_it_reports_don
     assert_eq!(f.tip(), recovered);
 
     // The confirmation succeeds, the RolledBack write is unconfirmed.
-    let fault = unconfirmed_after(2);
+    let fault = unconfirmed_after(1);
     let err = rollback(&f.state, f.task_id).await.expect_err("unconfirmed rolled back");
     drop(fault);
     assert!(err.contains("durability is unconfirmed") && err.contains("roll back again to confirm"), "{err}");
