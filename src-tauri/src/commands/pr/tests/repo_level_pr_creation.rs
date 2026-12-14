@@ -14618,6 +14618,205 @@ mod pr_command_ownership {
         );
     }
 
+    /// A recovered candidate's author cannot be rewritten, and that is
+    /// refused before the task is reserved, before any `jj git export`, and
+    /// before the repository's email, the branch or the remote is touched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recover_private_email_refuses_a_recovered_candidate_before_any_mutation() {
+        use crate::domain::task::{CandidateRecovery, CandidateRecoveryPhase};
+        use tauri::Manager;
+        let _guard = PATH_LOCK.lock().await;
+        let repo = RepoFixture::new();
+        let task_sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+        let mock = MockGh::setup(
+            "https://github.com/testorg/testrepo/pull/80",
+            r#"{"state":"OPEN"}"#,
+        );
+        let (state, _tmp) = build_test_state().await;
+        let executor = attach_test_executor(&state);
+        let task_id = seed_task(
+            &state,
+            repo.checkout.to_str().unwrap(),
+            Some("task-branch"),
+            TaskStatus::InProgress,
+        )
+        .await;
+        {
+            let mut tasks = state.task.tasks.write().await;
+            let task = tasks.get_mut(&task_id).unwrap();
+            task.worktree_path = Some(repo.checkout.to_str().unwrap().to_string());
+            task.candidate_recovery = Some(CandidateRecovery {
+                id: Uuid::new_v4(),
+                phase: CandidateRecoveryPhase::Recovered,
+                hold: None,
+                branch: "task-branch".to_string(),
+                original_tip: task_sha.clone(),
+                original_base_commit: None,
+                original_branch_origin: None,
+                dependency: Uuid::new_v4(),
+                target_branch: "main".to_string(),
+                target_oid: task_sha.clone(),
+                expected_tree: String::new(),
+                commits: 1,
+                paths: Vec::new(),
+                original_ref: "refs/slashit/candidate-recovery/x/y/original".to_string(),
+                recovered_ref: "refs/slashit/candidate-recovery/x/y/recovered".to_string(),
+                recovered_tip: Some(task_sha.clone()),
+                replay_marker: None,
+                arrival_before: 0,
+                started_at: chrono::Utc::now(),
+                finished_at: Some(chrono::Utc::now()),
+            });
+        }
+        let owner_ended = executor
+            .register_fake_running_execution_with_probe_for_test(task_id, || {})
+            .await;
+        let local_email = |dir: &std::path::Path| {
+            StdCommand::new("git")
+                .args(["config", "--local", "--get", "user.email"])
+                .current_dir(dir)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap()
+        };
+        let email_before = local_email(&repo.checkout);
+
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let err = recover_private_email_and_create_pr(
+            GuiMutation::untracked(),
+            app.state(),
+            task_id.to_string(),
+            "recovered+12345@users.noreply.github.com".to_string(),
+        )
+        .await
+        .expect_err("author repair must be refused for a recovered candidate");
+
+        assert!(err.contains("author repair is not supported"), "{err}");
+        assert!(
+            !owner_ended.load(std::sync::atomic::Ordering::SeqCst),
+            "the refusal must come before the task's owner is ended"
+        );
+        assert_eq!(
+            git(&repo.checkout, &["rev-parse", "refs/heads/task-branch"]),
+            task_sha
+        );
+        assert_eq!(
+            local_email(&repo.checkout),
+            email_before,
+            "the repository's author email must not have been changed"
+        );
+        assert!(!mock.read_log().contains("pr\ncreate"), "{}", mock.read_log());
+    }
+
+    /// The recovered-candidate refusal is decided under the lifecycle lease,
+    /// not before waiting for it: a recovery that is recorded while author
+    /// repair waits for the lease must still be refused, in a Jujutsu
+    /// colocated repository where an admitted repair would end the owner, set
+    /// the email, rewrite the bookmark and run `jj git export`. The control
+    /// runs the same wait with no recovery recorded and does rewrite.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn author_repair_refusal_is_decided_under_the_lease_in_a_jj_repository() {
+        use crate::domain::task::{CandidateRecovery, CandidateRecoveryPhase};
+        use tauri::Manager;
+        for recovered_while_waiting in [false, true] {
+            let _guard = PATH_LOCK.lock().await;
+            let repo = RepoFixture::new();
+            let task_sha = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+            repo.colocate_jj();
+            let mock = MockGh::setup(
+                "https://github.com/testorg/testrepo/pull/81",
+                r#"{"state":"OPEN"}"#,
+            );
+            let (state, _tmp) = build_test_state().await;
+            let executor = attach_test_executor(&state);
+            let task_id = seed_task(
+                &state,
+                repo.checkout.to_str().unwrap(),
+                Some("task-branch"),
+                TaskStatus::InProgress,
+            )
+            .await;
+            {
+                let mut tasks = state.task.tasks.write().await;
+                tasks.get_mut(&task_id).unwrap().worktree_path =
+                    Some(repo.checkout.to_str().unwrap().to_string());
+            }
+            let owner_ended = executor
+                .register_fake_running_execution_with_probe_for_test(task_id, || {})
+                .await;
+            let local_email = |dir: &std::path::Path| {
+                StdCommand::new("git")
+                    .args(["config", "--local", "--get", "user.email"])
+                    .current_dir(dir)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap()
+            };
+            let email_before = local_email(&repo.checkout);
+            let bookmarks_before = jj(&repo.checkout, &["bookmark", "list", "--all"]);
+
+            let app = tauri::test::mock_app();
+            app.manage(state);
+            let app_state = app.state::<crate::AppState>();
+            let lease = app_state.task_lifecycle_locks.acquire(task_id).await.unwrap();
+            let task_sha_for_record = task_sha.clone();
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if recovered_while_waiting {
+                    let mut tasks = app_state.task.tasks.write().await;
+                    tasks.get_mut(&task_id).unwrap().candidate_recovery = Some(CandidateRecovery {
+                        id: Uuid::new_v4(),
+                        phase: CandidateRecoveryPhase::Recovered,
+                        hold: None,
+                        branch: "task-branch".to_string(),
+                        original_tip: task_sha_for_record.clone(),
+                        original_base_commit: None,
+                        original_branch_origin: None,
+                        dependency: Uuid::new_v4(),
+                        target_branch: "main".to_string(),
+                        target_oid: task_sha_for_record.clone(),
+                        expected_tree: String::new(),
+                        commits: 1,
+                        paths: Vec::new(),
+                        original_ref: "refs/slashit/candidate-recovery/x/y/original".to_string(),
+                        recovered_ref: "refs/slashit/candidate-recovery/x/y/recovered".to_string(),
+                        recovered_tip: Some(task_sha_for_record.clone()),
+                        replay_marker: None,
+                        arrival_before: 0,
+                        started_at: chrono::Utc::now(),
+                        finished_at: Some(chrono::Utc::now()),
+                    });
+                }
+                drop(lease);
+            };
+            let (result, ()) = tokio::join!(
+                recover_private_email_and_create_pr(
+                    GuiMutation::untracked(),
+                    app.state(),
+                    task_id.to_string(),
+                    "recovered+12345@users.noreply.github.com".to_string(),
+                ),
+                release
+            );
+
+            if recovered_while_waiting {
+                let err = result.expect_err("a recovery recorded while waiting must refuse the repair");
+                assert!(err.contains("author repair is not supported"), "{err}");
+                assert!(!owner_ended.load(std::sync::atomic::Ordering::SeqCst), "no owner may be ended");
+                assert_eq!(git(&repo.checkout, &["rev-parse", "refs/heads/task-branch"]), task_sha);
+                assert_eq!(local_email(&repo.checkout), email_before, "configuration untouched");
+                assert_eq!(jj(&repo.checkout, &["bookmark", "list", "--all"]), bookmarks_before, "bookmarks untouched");
+                assert!(repo.remote_has_branch("task-branch").is_none(), "nothing was pushed");
+                assert!(!mock.read_log().contains("pr\ncreate"), "{}", mock.read_log());
+            } else {
+                assert!(result.is_ok(), "control: without a recovery the repair proceeds: {result:?}");
+                assert!(owner_ended.load(std::sync::atomic::Ordering::SeqCst));
+                assert_ne!(git(&repo.checkout, &["rev-parse", "refs/heads/task-branch"]), task_sha);
+            }
+        }
+    }
+
     /// Recovery supplies the whole identity of the commit it rewrites
     /// rather than borrowing a committer name from the machine. The
     /// checkout's own `user.name` is set empty, which shadows any

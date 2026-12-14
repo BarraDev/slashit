@@ -278,10 +278,60 @@ enum Commands {
         #[arg(long, value_name = "SHA256", requires = "apply")]
         checksum: Option<String>,
     },
+    /// Recover an unapproved, unpublished candidate after its dependency was
+    /// squash-integrated
+    ///
+    /// `preview` reads and changes nothing. `apply` is a separate, explicit
+    /// step that needs the identities a preview reported; it replays exactly
+    /// the Task's own commits onto the integrated default branch and puts the
+    /// result in a new Human Review arrival, which a person must approve
+    /// again. `rollback` restores the original candidate before approval or
+    /// publication. Fetch the default branch first: nothing here fetches.
+    RecoverCandidate {
+        #[command(subcommand)]
+        command: RecoverCandidateCommands,
+    },
     /// Inspect the headless daemon
     Daemon {
         #[command(subcommand)]
         command: DaemonCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecoverCandidateCommands {
+    /// Show what a recovery would do (read-only)
+    Preview {
+        /// Task ID
+        task_id: String,
+        /// Default branch to recover onto (default: origin's)
+        #[arg(long)]
+        target_branch: Option<String>,
+    },
+    /// Recover the candidate, or finish an interrupted recovery
+    Apply {
+        /// Task ID
+        task_id: String,
+        /// Candidate commit the preview reported
+        #[arg(long)]
+        candidate: String,
+        /// Recorded base commit the preview reported
+        #[arg(long)]
+        base: String,
+        /// Target branch the preview reported
+        #[arg(long)]
+        target_branch: String,
+        /// Target revision the preview reported
+        #[arg(long)]
+        target: String,
+        /// Dependency Task ID the preview reported
+        #[arg(long)]
+        dependency: String,
+    },
+    /// Restore the original candidate (before approval or publication)
+    Rollback {
+        /// Task ID
+        task_id: String,
     },
 }
 
@@ -347,6 +397,7 @@ async fn main() -> Result<()> {
         | Commands::Delivery { .. }
         | Commands::Request { .. }
         | Commands::OpenPr { .. }
+        | Commands::RecoverCandidate { .. }
         | Commands::Quiesce { .. }
         | Commands::Resume { .. } => {
             println!("{}", serde_json::to_string_pretty(&response.data)?)
@@ -396,6 +447,11 @@ fn task_refs(command: &mut Commands) -> Vec<&mut String> {
         | Commands::SetReviewMode { task_id, .. }
         | Commands::Delete { task_id }
         | Commands::Enqueue { task_id } => vec![task_id],
+        Commands::RecoverCandidate { command } => match command {
+            RecoverCandidateCommands::Preview { task_id, .. }
+            | RecoverCandidateCommands::Apply { task_id, .. }
+            | RecoverCandidateCommands::Rollback { task_id } => vec![task_id],
+        },
         Commands::SetDependencies { task_id, dependencies } => {
             let mut refs = vec![task_id];
             refs.extend(dependencies.iter_mut());
@@ -581,6 +637,27 @@ fn request_for(command: &Commands) -> Result<IpcRequest> {
         Commands::Import { path, .. } => IpcRequest::PreviewImport {
             path: absolute_path(path)?,
         },
+        Commands::RecoverCandidate { command } => match command {
+            RecoverCandidateCommands::Preview { task_id, target_branch } => {
+                IpcRequest::PreviewCandidateRecovery {
+                    task_id: task_id.clone(),
+                    target_branch: target_branch.clone(),
+                }
+            }
+            RecoverCandidateCommands::Apply { task_id, candidate, base, target_branch, target, dependency } => {
+                IpcRequest::ApplyCandidateRecovery {
+                    task_id: task_id.clone(),
+                    candidate: candidate.clone(),
+                    base: base.clone(),
+                    target_branch: target_branch.clone(),
+                    target: target.clone(),
+                    dependency: dependency.clone(),
+                }
+            }
+            RecoverCandidateCommands::Rollback { task_id } => {
+                IpcRequest::RollbackCandidateRecovery { task_id: task_id.clone() }
+            }
+        },
         Commands::Daemon { .. } => {
             anyhow::bail!("daemon status is answered by `main`, not sent as a request")
         }
@@ -721,6 +798,32 @@ mod dispatch_tests {
         match request_for_args(&["slashit", "pr-review", TASK, "--markdown", "out.md"]) {
             IpcRequest::GetPrCommentReview { task_id } => assert_eq!(task_id, TASK),
             other => panic!("pr-review mapped to {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recover_candidate_preview_and_apply_are_distinct_requests() {
+        match request_for_args(&["slashit", "recover-candidate", "preview", TASK]) {
+            IpcRequest::PreviewCandidateRecovery { task_id, target_branch } => {
+                assert_eq!(task_id, TASK);
+                assert!(target_branch.is_none());
+            }
+            other => panic!("preview mapped to {other:?}"),
+        }
+        let args = [
+            "slashit", "recover-candidate", "apply", TASK, "--candidate", "c", "--base", "b",
+            "--target-branch", "main", "--target", "t", "--dependency", "d",
+        ];
+        match request_for_args(&args) {
+            IpcRequest::ApplyCandidateRecovery { candidate, target, .. } => {
+                assert_eq!((candidate.as_str(), target.as_str()), ("c", "t"));
+            }
+            other => panic!("apply mapped to {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["slashit", "recover-candidate", "apply", TASK]).is_err());
+        match request_for_args(&["slashit", "recover-candidate", "rollback", TASK]) {
+            IpcRequest::RollbackCandidateRecovery { task_id } => assert_eq!(task_id, TASK),
+            other => panic!("rollback mapped to {other:?}"),
         }
     }
 

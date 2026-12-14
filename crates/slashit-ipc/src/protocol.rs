@@ -166,6 +166,27 @@ pub enum IpcRequest {
     /// `checksum` is the payload checksum a preview reported for this file; the
     /// apply refuses any other payload. Writes the Project and its Tasks.
     ApplyImport { path: String, checksum: String },
+    /// Read what recovering a Task's unapproved, unpublished candidate onto
+    /// the integrated default branch would do. Writes no Task, branch or
+    /// reference (see `docs/architecture/candidate-recovery.md`).
+    PreviewCandidateRecovery {
+        task_id: String,
+        /// The default branch to recover onto; absent means origin's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
+    },
+    /// Recover the candidate, or finish a recovery an interruption left
+    /// unfinished. Every identity must be the one the preview reported.
+    ApplyCandidateRecovery {
+        task_id: String,
+        candidate: String,
+        base: String,
+        target_branch: String,
+        target: String,
+        dependency: String,
+    },
+    /// Restore the original candidate before approval or publication.
+    RollbackCandidateRecovery { task_id: String },
 }
 
 impl IpcRequest {
@@ -191,6 +212,7 @@ impl IpcRequest {
                 | Self::Features
                 | Self::Ping
                 | Self::PreviewImport { .. }
+                | Self::PreviewCandidateRecovery { .. }
         )
     }
 
@@ -221,6 +243,9 @@ impl IpcRequest {
                     | Self::Resume { .. }
                     | Self::RequestOperation { .. }
                     | Self::OpenPr { .. }
+                    | Self::PreviewCandidateRecovery { .. }
+                    | Self::ApplyCandidateRecovery { .. }
+                    | Self::RollbackCandidateRecovery { .. }
             )
     }
 
@@ -266,6 +291,9 @@ impl IpcRequest {
             Self::ExportProject { .. } => "export_project",
             Self::PreviewImport { .. } => "preview_import",
             Self::ApplyImport { .. } => "apply_import",
+            Self::PreviewCandidateRecovery { .. } => "preview_candidate_recovery",
+            Self::ApplyCandidateRecovery { .. } => "apply_candidate_recovery",
+            Self::RollbackCandidateRecovery { .. } => "rollback_candidate_recovery",
         }
     }
 }

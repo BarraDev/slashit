@@ -14,6 +14,7 @@ pub mod human_review;
 pub mod agent_requests;
 pub mod worker_recovery;
 pub mod integration;
+pub mod candidate_recovery;
 #[cfg(test)]
 mod complete_and_integrate_tests;
 pub mod attention;

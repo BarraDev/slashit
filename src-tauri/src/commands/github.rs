@@ -387,6 +387,7 @@ pub async fn create_task_from_issue(
         base_commit: None,
         branch_origin: None,
         pending_republish: None,
+        candidate_recovery: None,
         pr_create_unconfirmed: None,
         pr_publication: None,
         merged_delivery_hold: None,

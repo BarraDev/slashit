@@ -322,6 +322,9 @@ pub enum TerminalizeRefusal {
     /// An AI Review fix left edits in the Task Checkout that no one has
     /// resolved. Removing the checkout would delete them.
     ReviewFixUnresolved,
+    /// A recovered candidate has no exact-candidate Human approval. Finishing
+    /// the Task would otherwise bypass the approval required for publication.
+    RecoveredCandidateUnapproved,
     /// The task records an unfinished local integration, in whatever status it
     /// happens to be. Only a delete asks this: the record is durable evidence
     /// of a Git operation that may already have moved its target branch, and
@@ -365,6 +368,9 @@ impl std::fmt::Display for TerminalizeRefusal {
             ),
             Self::ReviewFixUnresolved => f.write_str(
                 "An AI Review fix left unresolved edits; the Task Checkout was kept for inspection",
+            ),
+            Self::RecoveredCandidateUnapproved => f.write_str(
+                "the recovered candidate has not been approved; review and approve that exact candidate before finishing the Task",
             ),
             Self::DeleteBlockedByIntegration => f.write_str(DELETE_BLOCKED_BY_INTEGRATION_REASON),
         }
@@ -564,6 +570,22 @@ pub async fn record_classified_if_changed(
     task_id: Uuid,
     revise: Revise<'_>,
 ) -> Result<bool, RecordFailure> {
+    record_committed_if_changed(tasks, storage, task_id, revise)
+        .await
+        .map(|committed| committed.is_some())
+}
+
+/// [`record_classified_if_changed`] keeping the durable-fs result of the write:
+/// `Ok(None)` when `revise` changed nothing and nothing was written, and
+/// `Ok(Some(committed))` otherwise. A caller that orders a dependent step after
+/// the record reads [`slashit_durable_fs::Committed::is_fully_durable`], which
+/// is the aggregate of every directory entry the write covered.
+pub async fn record_committed_if_changed(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    revise: Revise<'_>,
+) -> Result<Option<slashit_durable_fs::Committed>, RecordFailure> {
     let mut tasks_w = tasks.write().await;
     let Some(project_id) = tasks_w.get(&task_id).map(|t| t.project_id) else {
         return Err(RecordFailure::TaskAbsent(format!(
@@ -573,14 +595,14 @@ pub async fn record_classified_if_changed(
 
     let mut staged = stage_project(&tasks_w, project_id);
     if !revise(&mut staged) {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(task) = staged.get_mut(&task_id) {
         task.updated_at = chrono::Utc::now();
     }
 
-    publish_typed(&mut tasks_w, storage, project_id, staged)
-        .map(|()| true)
+    publish_committed(&mut tasks_w, storage, project_id, staged)
+        .map(Some)
         .map_err(RecordFailure::Write)
 }
 
@@ -1762,6 +1784,9 @@ pub async fn terminalize_leased(
         if task.republish_pending_refusal().is_some() {
             return Err(TerminalizeRefusal::RepublishPending);
         }
+        if task.unapproved_recovered_delivery_refusal().is_some() {
+            return Err(TerminalizeRefusal::RecoveredCandidateUnapproved);
+        }
         if task.worker_recovery_refusal().is_some() {
             return Err(TerminalizeRefusal::WorkerRecoveryRequired);
         }
@@ -2067,18 +2092,18 @@ fn publish(
     publish_typed(tasks_w, storage, project_id, staged).map_err(|e| e.to_string())
 }
 
-fn publish_typed(
+fn publish_committed(
     tasks_w: &mut HashMap<Uuid, Task>,
     storage: &Storage,
     project_id: Uuid,
     mut staged: HashMap<Uuid, Task>,
-) -> Result<(), RecordWriteError> {
+) -> Result<slashit_durable_fs::Committed, RecordWriteError> {
     // Part of the same write as whatever moved the Task, whichever path did.
     for task in staged.values_mut() {
         task.retire_agent_requests_outside_review();
     }
     let list: Vec<Task> = staged.values().cloned().collect();
-    let saved = storage.save_project_tasks(project_id, &list);
+    let saved = storage.save_project_tasks_committed(project_id, &list);
     // A board the file already holds but could not confirm durable is still
     // the file's board: memory follows it, or the next save of any sibling
     // would write the previous board back over it. The error is still
@@ -2099,6 +2124,15 @@ fn publish_typed(
             RecordWriteError::NotPublished(e.to_string())
         }
     })
+}
+
+fn publish_typed(
+    tasks_w: &mut HashMap<Uuid, Task>,
+    storage: &Storage,
+    project_id: Uuid,
+    staged: HashMap<Uuid, Task>,
+) -> Result<(), RecordWriteError> {
+    publish_committed(tasks_w, storage, project_id, staged).map(|_| ())
 }
 
 #[cfg(test)]

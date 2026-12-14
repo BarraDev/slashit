@@ -95,7 +95,7 @@ fn no_workspace_refusal(branch: Option<&str>) -> String {
 /// the operations a finished task -- which by construction no longer has a
 /// worktree -- still needs. The directory here identifies a repository; it is
 /// never a place work happens.
-async fn resolve_repository_dir(state: &crate::AppState, task_id: Uuid) -> Result<String, String> {
+pub(crate) async fn resolve_repository_dir(state: &crate::AppState, task_id: Uuid) -> Result<String, String> {
     let project_id = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_id).ok_or("Task not found")?.project_id
@@ -128,7 +128,7 @@ fn program(cmd: &str) -> std::ffi::OsString {
 }
 
 #[cfg(test)]
-mod test_programs {
+pub(crate) mod test_programs {
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -142,7 +142,7 @@ mod test_programs {
 
     /// Runs `future` with each `(name, path)` in `overrides` started in place
     /// of the program `name`. Only this task sees the overrides.
-    pub(super) async fn scope<F: std::future::Future>(
+    pub(crate) async fn scope<F: std::future::Future>(
         overrides: impl IntoIterator<Item = (&'static str, PathBuf)>,
         future: F,
     ) -> F::Output {
@@ -1007,7 +1007,9 @@ pub async fn recover_private_email_and_create_pr(
     // ended, and no new one can start until the push, `gh pr create` and the
     // durable link that follow have finished. The same reservation is handed
     // on to `create_pr_reserved` rather than taken a second time.
-    let reservation = reserve_task_for_pr_side_effect(&state, task_uuid).await?;
+    // A recovered candidate's author cannot be rewritten; that is decided in
+    // the same lease that admits the reservation, before any owner is ended.
+    let reservation = reserve_task_admitted_as(&state, task_uuid, PrSideEffectAdmission::AuthorRepair).await?;
 
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
     let branch = {
@@ -6985,6 +6987,11 @@ enum PrSideEffectAdmission {
     /// Generic pull request creation, bulk and private-email recovery, and the
     /// approved delivery: a Task in Human Review needs a current approval.
     RequiresApproval,
+    /// Private-email author repair: admitted like [`Self::RequiresApproval`],
+    /// and additionally refused for a recovered candidate, whose approved
+    /// commit a rewritten author would turn into a sibling the publication
+    /// ancestry proof cannot accept.
+    AuthorRepair,
     /// An explicit publication of one confirmed commit to an existing pull
     /// request. It neither needs nor records an approval, and it never creates
     /// a pull request.
@@ -7001,7 +7008,10 @@ async fn reserve_task_admitted_as(
     task_id: Uuid,
     admission: PrSideEffectAdmission,
 ) -> Result<Option<crate::queue::PrHelperLease>, String> {
-    let approval_required = admission == PrSideEffectAdmission::RequiresApproval;
+    let approval_required = matches!(
+        admission,
+        PrSideEffectAdmission::RequiresApproval | PrSideEffectAdmission::AuthorRepair
+    );
     let _lease = state.task_lifecycle_locks.acquire(task_id).await?;
     // Under the lease, which removal holds for every Task of the Project, so
     // a removal cannot commit between this check and the reservation.
@@ -7019,6 +7029,24 @@ async fn reserve_task_admitted_as(
         .and_then(Task::integration_unfinished_refusal)
     {
         return Err(refusal);
+    }
+    // Decided under the lease, before any owner is ended or any export or
+    // ref write can run: a check made before the lease can be stale once a
+    // recovery and its approval finish while this waits for it.
+    if admission == PrSideEffectAdmission::AuthorRepair
+        && state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .and_then(|t| t.candidate_recovery.as_ref())
+            .is_some_and(crate::domain::task::CandidateRecovery::is_recovered)
+    {
+        return Err(
+            "This task's candidate was recovered onto a new base, so author repair is not supported for recovered candidates. No branch or commit was changed or pushed. A supported author-repair flow must preserve recovered ancestry before this candidate can be published."
+                .to_string(),
+        );
     }
     // A push or pull request would publish a branch whose Worker commit a
     // person has not yet inspected. Decided under the lease, before any owner
@@ -7271,6 +7299,24 @@ fn refuse_unapproved_human_review_now(
     match tasks
         .get(&task_id)
         .and_then(Task::unapproved_human_review_delivery_refusal)
+    {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// The rule of [`Task::unapproved_recovered_delivery_refusal`], read again
+/// just before git is spawned: an approval of a recovered Task withdrawn after
+/// admission stops the push in any column.
+fn refuse_unapproved_recovered_now(state: &crate::AppState, task_id: Uuid) -> Result<(), String> {
+    let tasks = state.task.tasks.try_read().map_err(|_| {
+        "The task's approval could not be read just before the push, so nothing was pushed. \
+         Try again."
+            .to_string()
+    })?;
+    match tasks
+        .get(&task_id)
+        .and_then(Task::unapproved_recovered_delivery_refusal)
     {
         Some(refusal) => Err(refusal),
         None => Ok(()),
@@ -7872,6 +7918,18 @@ async fn create_pr_reserved(
     // restack below replays it and publishes a rewritten tip, but the approval
     // keeps naming this one, and it is what the later re-check compares.
     let admitted_tip = publish_tip.clone();
+    // A recovered candidate is published only with the ancestry its recovery
+    // verified: the integrated target plus the Task's own delta. That check
+    // needs a pinned commit, so a recovered Task with no current approval is
+    // refused in any column rather than pushed by branch name.
+    if publish_tip.is_none() {
+        if let Some(refusal) = pr_source.unapproved_recovered_delivery_refusal() {
+            return Err(refusal);
+        }
+    }
+    if let Some(tip) = publish_tip.as_deref() {
+        crate::commands::candidate_recovery::verify_outgoing_ancestry(state, task_uuid, &working_dir, tip).await?;
+    }
     if exact.is_some_and(|a| publish_tip.as_deref() != Some(a.commit.as_str())) {
         return Err(NOT_THE_AUTHORIZED_COMMIT.to_string());
     }
@@ -8009,6 +8067,7 @@ async fn create_pr_reserved(
             if approval_required {
                 refuse_unless_still_approved_now(state, task_uuid)?;
             }
+            refuse_unapproved_recovered_now(state, task_uuid)?;
             refuse_if_pr_operation_cancelled(&reservation, "pushing the branch")?;
             push_started.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(authorized) = exact {
@@ -9826,18 +9885,32 @@ async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<
 ///
 /// Read from `origin`'s push URL, which is where [`push_branch_pinned_gated`]
 /// sends the branch, rather than its fetch URL: the two can differ, and only
-/// the first says what the push did. Nothing is fetched and no ref moves.
-async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
+/// the first says what the push did. The push names `origin` and an explicit
+/// refspec, so `branch.<x>.pushRemote`, `remote.pushDefault`, `remote.origin.push`
+/// and `push.default` do not change where or what it writes. Nothing is
+/// fetched and no ref moves.
+pub(crate) async fn pushed_branch_head(
+    working_dir: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
     let git_dir = jj_git_dir_arg(working_dir).await?;
     let mut get_url: Vec<&str> = git_dir.iter().map(String::as_str).collect();
-    get_url.extend(["remote", "get-url", "--push", "origin"]);
-    let url = run_cmd("git", &get_url, working_dir).await.map_err(|e| {
+    get_url.extend(["remote", "get-url", "--push", "--all", "origin"]);
+    let urls = run_cmd("git", &get_url, working_dir).await.map_err(|e| {
         format!(
             "could not find where origin's pushes go: {}",
             redact_urls_in(&e)
         )
     })?;
+    // `git push origin` writes to every push URL, so a single one is the only
+    // destination whose branch this can read back.
+    let mut urls = urls.lines().map(str::trim).filter(|u| !u.is_empty());
+    let (Some(url), None) = (urls.next().map(str::to_string), urls.next()) else {
+        return Err(
+            "origin has no single push URL, so where a push would go is ambiguous".to_string(),
+        );
+    };
     let refname = format!("refs/heads/{branch}");
     let mut ls_remote: Vec<&str> = git_dir.iter().map(String::as_str).collect();
     ls_remote.extend(["ls-remote", "--heads", "--", url.as_str(), refname.as_str()]);
@@ -9851,6 +9924,128 @@ async fn pushed_branch_head(working_dir: &str, branch: &str) -> Result<Option<St
         let (oid, name) = line.split_once(char::is_whitespace)?;
         (name.trim() == refname).then(|| oid.to_string())
     }))
+}
+
+/// The value `git config --get` prints for a key, run with `args`. Exit status
+/// 1 is Git's answer for a key that is not set (`Ok(None)`); any other failure
+/// (unreadable or invalid configuration, a spawn error) is an error, because the
+/// push destination it would have named is then unknown.
+async fn git_config_value(args: &[String], working_dir: &str) -> Result<Option<String>, String> {
+    let output = crate::host_process::tokio_command(program("git"))
+        .args(args)
+        .current_dir(working_dir)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("could not read the git configuration: {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "could not read the git configuration: {}",
+            redact_urls_in(String::from_utf8_lossy(&output.stderr).trim())
+        )),
+    }
+}
+
+/// Where `branch` is on any destination a push of it could have reached: every
+/// configured remote's push URLs, plus the `branch.<x>.pushRemote` and
+/// `remote.pushDefault` values (a remote name, or a URL). Unlike
+/// [`pushed_branch_head`], which answers for the explicit-`origin` push the
+/// application makes, this is the check for a branch a person may have pushed
+/// from a terminal. `Ok(Some(oid))` is the first publication found, `Ok(None)`
+/// means every destination was read and none has the branch, and `Err` means at
+/// least one could not be read, which is not evidence of absence. `origin` must
+/// exist. Nothing is fetched and no ref moves.
+pub(crate) async fn branch_head_on_any_push_destination(
+    working_dir: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let branch = checked_task_branch(branch)?;
+    let git_dir = jj_git_dir_arg(working_dir).await?;
+    let git = |args: &[&str]| -> Vec<String> {
+        git_dir
+            .iter()
+            .cloned()
+            .chain(args.iter().map(|a| a.to_string()))
+            .collect()
+    };
+    let run = |args: Vec<String>| async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_cmd("git", &args, working_dir).await
+    };
+    let listed = run(git(&["remote"]))
+        .await
+        .map_err(|e| format!("could not list remotes: {}", redact_urls_in(&e)))?;
+    let mut remotes: Vec<String> = listed
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(String::from)
+        .collect();
+    if !remotes.iter().any(|r| r == "origin") {
+        return Err("the repository has no remote named origin".to_string());
+    }
+    // Configured push destinations that name a URL rather than a remote.
+    let mut destinations: Vec<String> = Vec::new();
+    for key in [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".to_string(),
+    ] {
+        if let Some(value) = git_config_value(&git(&["config", "--get", &key]), working_dir).await?
+        {
+            if !value.is_empty() && !remotes.contains(&value) {
+                destinations.push(value);
+            }
+        }
+    }
+    remotes.sort();
+    for remote in &remotes {
+        let urls = run(git(&["remote", "get-url", "--push", "--all", remote]))
+            .await
+            .map_err(|e| {
+                format!(
+                    "could not find where {remote}'s pushes go: {}",
+                    redact_urls_in(&e)
+                )
+            })?;
+        destinations.extend(
+            urls.lines()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(String::from),
+        );
+    }
+    destinations.sort();
+    destinations.dedup();
+    let refname = format!("refs/heads/{branch}");
+    let mut unreadable = None;
+    for url in &destinations {
+        match run(git(&["ls-remote", "--heads", "--", url, &refname])).await {
+            Ok(listed) => {
+                if let Some(oid) = listed.lines().find_map(|line| {
+                    let (oid, name) = line.split_once(char::is_whitespace)?;
+                    (name.trim() == refname).then(|| oid.to_string())
+                }) {
+                    return Ok(Some(oid));
+                }
+            }
+            Err(e) => {
+                unreadable.get_or_insert_with(|| {
+                    format!(
+                        "could not read {branch} back from a push destination: {}",
+                        redact_urls_in(&e)
+                    )
+                });
+            }
+        }
+    }
+    match unreadable {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// The `(owner, repository)` a git remote URL names on a GitHub-style host,
@@ -12972,6 +13167,49 @@ mod tests {
             ]
         });
         assert_eq!(closed_task_issues(&same, &task_issues), vec![7]);
+    }
+
+    /// `pushed_branch_head` reads where `git push origin <refspec>` writes:
+    /// `pushRemote`, `pushDefault` and `remote.origin.push` do not move it.
+    #[tokio::test]
+    async fn pushed_branch_head_ignores_settings_an_explicit_push_ignores() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (origin, fork, work) = (root.join("origin.git"), root.join("fork.git"), root.join("work"));
+        for bare in [&origin, &fork] {
+            std::fs::create_dir(bare).unwrap();
+            git(bare, &["init", "--bare", "-q"]);
+        }
+        std::fs::create_dir(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "task-x"]);
+        git(&work, &["config", "user.email", "t@example.com"]);
+        git(&work, &["config", "user.name", "T"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&work, &["push", "-q", "origin", "task-x"]);
+        git(&work, &["remote", "add", "fork", fork.to_str().unwrap()]);
+        git(&work, &["config", "branch.task-x.pushRemote", "fork"]);
+        git(&work, &["config", "remote.pushDefault", "fork"]);
+        git(&work, &["config", "remote.origin.push", "refs/heads/other:refs/heads/other"]);
+        git(&work, &["config", "push.default", "nothing"]);
+        let wd = work.to_str().unwrap();
+
+        assert_eq!(pushed_branch_head(wd, "task-x").await.unwrap(), Some(head));
+
+        git(&work, &["remote", "set-url", "--add", "--push", "origin", origin.to_str().unwrap()]);
+        git(&work, &["remote", "set-url", "--add", "--push", "origin", fork.to_str().unwrap()]);
+        let err = pushed_branch_head(wd, "task-x").await.unwrap_err();
+        assert!(err.contains("single push URL"), "{err}");
     }
 
     /// The search repository is the one `gh` names in the working directory.

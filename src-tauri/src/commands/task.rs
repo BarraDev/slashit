@@ -260,12 +260,13 @@ pub(crate) async fn set_task_status(
 
     let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
 
-    let Some((old_status, unfinished_integration, queue_refusal, repeated_queue)) = ({
+    let Some((old_status, unfinished_integration, unfinished_recovery, queue_refusal, repeated_queue)) = ({
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_id).map(|t| {
             (
                 t.status.clone(),
                 t.integration_unfinished_refusal(),
+                t.candidate_recovery_refusal(),
                 crate::lifecycle::queue_move_refusal(t, &status),
                 crate::lifecycle::is_repeated_queue_move(t, &status),
             )
@@ -297,6 +298,15 @@ pub(crate) async fn set_task_status(
     // Refused before an owner is ended or anything is written.
     if old_status != status {
         if let Some(refusal) = unfinished_integration {
+            return Err(refusal);
+        }
+    }
+
+    // An unfinished candidate recovery is applied or rolled back only in
+    // Human Review, so the Task does not leave that column until it is.
+    // Refused before an owner is ended or anything is written.
+    if old_status == TaskStatus::HumanReview && status != TaskStatus::HumanReview {
+        if let Some(refusal) = unfinished_recovery {
             return Err(refusal);
         }
     }
@@ -1089,11 +1099,17 @@ pub async fn reorder_task(
 
     let _lease = crate::commands::project::lease_active_task(&state, task_id).await?;
 
-    let Some((project_id, old_status, unfinished_integration, queue_refusal)) = ({
+    let Some((project_id, old_status, unfinished_integration, unfinished_recovery, queue_refusal)) = ({
         let tasks = state.task.tasks.read().await;
-        tasks
-            .get(&task_id)
-            .map(|t| (t.project_id, t.status.clone(), t.integration_unfinished_refusal(), t.queue_entry_refusal()))
+        tasks.get(&task_id).map(|t| {
+            (
+                t.project_id,
+                t.status.clone(),
+                t.integration_unfinished_refusal(),
+                t.candidate_recovery_refusal(),
+                t.queue_entry_refusal(),
+            )
+        })
     }) else {
         return Ok(None);
     };
@@ -1113,6 +1129,14 @@ pub async fn reorder_task(
     // changes no status and stays allowed.
     if old_status != target_status {
         if let Some(refusal) = unfinished_integration {
+            return Err(refusal);
+        }
+    }
+
+    // Same as `update_task_status`: an unfinished candidate recovery keeps the
+    // card in Human Review, where it is applied or rolled back.
+    if old_status == TaskStatus::HumanReview && target_status != TaskStatus::HumanReview {
+        if let Some(refusal) = unfinished_recovery {
             return Err(refusal);
         }
     }

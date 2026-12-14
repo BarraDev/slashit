@@ -132,6 +132,61 @@ pub async fn dispatch(req: IpcRequest, ctx: &IpcContext, peer: &PeerContext) -> 
         IpcRequest::ApplyImport { path, checksum } => {
             Dispatch::reply(handle_apply_import(ctx, path, checksum).await)
         }
+        IpcRequest::PreviewCandidateRecovery { task_id, target_branch } => {
+            Dispatch::reply(handle_candidate_recovery(ctx, &task_id, |state, id| async move {
+                crate::commands::candidate_recovery::preview(state, id, target_branch.as_deref())
+                    .await
+                    .map(|p| serde_json::to_value(p).unwrap_or_default())
+            })
+            .await)
+        }
+        IpcRequest::ApplyCandidateRecovery {
+            task_id,
+            candidate,
+            base,
+            target_branch,
+            target,
+            dependency,
+        } => Dispatch::reply(handle_candidate_recovery(ctx, &task_id, |state, id| async move {
+            let dependency = Uuid::parse_str(&dependency)
+                .map_err(|_| format!("Invalid dependency: {dependency}"))?;
+            let expected = crate::commands::candidate_recovery::Expected {
+                candidate,
+                base,
+                target_branch,
+                target,
+                dependency,
+            };
+            crate::commands::candidate_recovery::apply(state, id, &expected)
+                .await
+                .map(|o| serde_json::to_value(o).unwrap_or_default())
+        })
+        .await),
+        IpcRequest::RollbackCandidateRecovery { task_id } => {
+            Dispatch::reply(handle_candidate_recovery(ctx, &task_id, |state, id| async move {
+                crate::commands::candidate_recovery::rollback(state, id)
+                    .await
+                    .map(|o| serde_json::to_value(o).unwrap_or_default())
+            })
+            .await)
+        }
+    }
+}
+
+/// Run one candidate-recovery operation through the same code the other
+/// delivery verbs use: the instance's whole application state.
+async fn handle_candidate_recovery<'a, F, Fut>(ctx: &'a IpcContext, task_id: &str, op: F) -> IpcResponse
+where
+    F: FnOnce(&'a crate::AppState, Uuid) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    let (state, id) = match review_target(ctx, task_id) {
+        Ok(target) => target,
+        Err(refusal) => return refusal,
+    };
+    match op(state, id).await {
+        Ok(value) => IpcResponse::success(value),
+        Err(e) => IpcResponse::error(e),
     }
 }
 

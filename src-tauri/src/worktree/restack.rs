@@ -112,7 +112,7 @@ async fn run(dir: &Path, args: &[&str], envs: &[(&str, String)]) -> Result<Ran, 
 /// success and its stderr otherwise. The output is not trimmed, since a
 /// path may start or end with whitespace; only the empty entry after the
 /// final NUL is dropped.
-async fn git_entries(dir: &Path, args: &[&str]) -> Result<Vec<String>, String> {
+pub async fn git_entries(dir: &Path, args: &[&str]) -> Result<Vec<String>, String> {
     let output = run_unless_fetch(dir, args, &[])
         .await
         .map_err(|e| format!("Failed to run git: {e}"))?;
@@ -735,6 +735,36 @@ pub async fn retire_backup(dir: &Path, backup: &str, tip: &str) -> Result<(), St
         .map_err(|e| format!("Could not delete {backup}: {e}"))
 }
 
+/// `git <args>` in `dir`: its exit code, trimmed stdout and trimmed stderr.
+/// For callers that treat a particular nonzero exit as an answer (such as a
+/// merge with conflicts) rather than a failure.
+pub async fn git_ran(dir: &Path, args: &[&str]) -> Result<(Option<i32>, String, String), String> {
+    let ran = run(dir, args, &[]).await?;
+    Ok((ran.code, ran.stdout, ran.stderr))
+}
+
+/// `git <args>` in `dir`, its trimmed stdout on success and its stderr
+/// otherwise.
+pub async fn git_text(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git(dir, args).await
+}
+
+/// The commits in `from..to`, oldest first.
+pub async fn commits_in(dir: &Path, from: &str, to: &str) -> Result<Vec<String>, String> {
+    commits_between(dir, from, to).await
+}
+
+/// Move `refs/heads/<branch>` is not what this does: it creates `refname` at
+/// `oid` when it does not exist, or confirms it already holds `oid`. An
+/// existing reference at another commit is an error, never overwritten.
+pub async fn ensure_ref_at(dir: &Path, refname: &str, oid: &str) -> Result<(), String> {
+    match exact_ref(dir, refname).await? {
+        Some(held) if held == oid => Ok(()),
+        Some(held) => Err(format!("{refname} already holds {held}, not {oid}")),
+        None => create_backup(dir, refname, oid).await,
+    }
+}
+
 /// Whether the worktree at `dir` is back exactly where a restack found it:
 /// on `refs/heads/<branch>`, which is at `old_tip`, with no rebase, merge,
 /// cherry-pick or revert in progress. `Err` says what is not.
@@ -833,6 +863,13 @@ impl<'a> Restack<'a> {
         }
     }
 
+    /// The reflog action this restack's rebase runs under. A caller can
+    /// record it durably before [`Restack::replay`] to identify an interrupted
+    /// rebase of it later.
+    pub fn marker(&self) -> &str {
+        &self.marker
+    }
+
     /// Replay the task's commits onto `onto` and verify the result.
     ///
     /// The rebase runs git's merge backend (`--merge`), whatever
@@ -880,6 +917,29 @@ impl<'a> Restack<'a> {
     pub async fn replay(&self) -> Result<String, RestackFailure> {
         let rebased = self.rebase().await?;
         self.settle(rebased).await
+    }
+
+    /// Replay without automatically restoring Checkout files on failure.
+    /// Candidate recovery uses this when external writers cannot be excluded;
+    /// a failed or interrupted replay stays preserved for explicit recovery.
+    pub async fn replay_preserving_failure(&self) -> Result<String, RestackFailure> {
+        let rebased = self.rebase().await?;
+        if rebased.code != Some(0) {
+            let conflicted = git(self.worktree, &["diff", "--name-only", "--diff-filter=U"])
+                .await
+                .unwrap_or_default();
+            let why = if conflicted.is_empty() {
+                format!("git rebase failed: {}", rebased.stderr)
+            } else {
+                format!("it stopped on a conflict in {}", conflicted.lines().collect::<Vec<_>>().join(", "))
+            };
+            return Err(RestackFailure::NotRestored(format!(
+                "{why}; the Checkout was preserved and no automatic abort or reset was attempted"
+            )));
+        }
+        self.verify()
+            .await
+            .map_err(|why| RestackFailure::NotRestored(format!("the rebased branch did not verify: {why}; the Checkout was preserved")))
     }
 
     /// Run the rebase. An `Err` is a rebase that never started, already
