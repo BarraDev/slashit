@@ -375,7 +375,7 @@ async fn assert_fits(driver: &WebDriver, layout: &str) -> Result<()> {
     Ok(())
 }
 
-async fn project(driver: &WebDriver, name: &str) -> Result<String> {
+pub(super) async fn project(driver: &WebDriver, name: &str) -> Result<String> {
     let created = ui::invoke(
         driver,
         "create_project",
