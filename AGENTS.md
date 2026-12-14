@@ -161,13 +161,12 @@ Paths below are relative to the canonical repository root. Its parent directory 
 
 ### Agents
 
-- The Workhorse owns Task coordination, admission, validation, and delivery
-  preparation. Use supported CLI/IPC: `slashit move <id> in_progress` requests
-  exact queued promotion under backend guards. Do not defer routine actions to
-  the Human or bypass refusals, approval, or publication gates (see [workflow](docs/development-workflow.md#coordinate-parallel-deliveries)).
-- The main agent owns coordination, public mutations, review, and reporting.
-  Writers use separate workspaces; subagents do not spawn. The main verifies
-  their evidence.
+- The main (orchestrating) agent owns decomposition, integration, the final
+  report, and every public mutation.
+- A subagent that writes gets its own workspace. Subagents do not spawn
+  further subagents.
+- Subagent output is evidence, not proof: the main agent re-verifies any
+  claim a decision depends on.
 
 ### Reports and sessions
 

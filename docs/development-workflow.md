@@ -142,43 +142,33 @@ Rules:
 
 ### Coordinate parallel deliveries
 
-Before dispatching independent Tasks in parallel, keep a concise coordination
-matrix with each Task's actual base, owned files and responsibilities, shared
-interfaces or persistence contracts, dependencies, and intended integration
-order. Read the saved Task scopes and inspect current candidates; do not infer
-ownership from titles alone. File overlap is a review signal, not proof of a
-conflict: decide whether the changes touch the same behavior, structural
-boundary, or tests before serializing work.
+Before running units in parallel, record each unit's base, the responsibility
+it owns, the shared interfaces or persistence contracts it reads or changes,
+and any unit it depends on. Units are independent when these are disjoint and
+dependent when one unit changes a contract another consumes.
 
-The coordinating Workhorse owns routine authorized Task setup, admission,
-execution monitoring, independent validation, and delivery preparation. Use
-the supported CLI or IPC operation rather than asking the Human to click
-through routine controls. To start one specific eligible queued Task, use
-`slashit move <task-id> in_progress`; the backend routes this to exact-Task
-queue promotion and enforces its lifecycle, capacity, and start guards. A
-backend refusal is a real blocker and must be reported, not bypassed. This
-does not authorize changing persisted state directly, approving, publishing,
-or integrating a candidate. Stagger resource-intensive validation when
-memory or storage pressure makes concurrent builds unsafe; do not leave an
-eligible independent Task waiting for Human initiation when Workhorse can
-safely admit it.
+- **File overlap is a signal, not a conflict.** Two units editing the same file
+  conflict only when they change the same behavior, structural boundary, or
+  test expectation. Check the diffs before serializing work, and do not
+  serialize units that merely touch neighboring code.
+- **Semantic conflicts can merge cleanly.** A renamed command, a changed
+  persisted field, a moved type, or an altered invariant can break another unit
+  without any textual conflict. Before integrating, compare each unit with the
+  current base and with recently integrated work, and rerun the validation that
+  applies to the combined result.
+- **Integrate in dependency order.** Integrate a unit before the units built on
+  it. Rebase onto a newer base when the new base changes what the unit depends
+  on, not as a reflex, and validate the rebased result.
 
-Coordinate modularization with feature work before dispatch. Extract a boundary
-first when it simplifies an upcoming implementation; integrate the feature
-first when extraction would disturb an active candidate; run both in parallel
-only when their behavior and structural ownership are independent. Keep
-mechanical moves separate from feature changes.
+Sequence modularization with feature ownership:
 
-Before starting a new Task, refresh remote `main` and verify the base SlashIt
-will assign. Do not silently use stale local `main`. For active or completed
-candidates, compare their actual base and changed files with current `main` and
-recently integrated work; do not automatically restack, rebase, or rewrite a
-candidate when the base advances. Before recommending integration, refresh
-remote `main` and PR head, inspect semantic compatibility as well as merge
-conflicts, and identify which exact-candidate validation remains applicable.
-Use the supported SlashIt recovery and reconciliation workflow whenever a
-candidate identity must change, and obtain fresh approval for that exact
-candidate.
+- Extract a boundary before a feature when the extraction simplifies that
+  feature. Integrate the feature first when the extraction would disturb an
+  in-flight unit. Run both in parallel only when their behavior and structural
+  ownership are disjoint.
+- Keep mechanical moves (relocating code, renaming modules, splitting files
+  without behavior change) in their own changes, separate from behavior changes,
+  so reviewers can verify each kind on its own.
 
 ## 5. JJ workspace lifecycle
 
