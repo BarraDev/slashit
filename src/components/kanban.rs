@@ -3,6 +3,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos::callback::Callback;
 use wasm_bindgen::JsCast;
+use gloo_timers::callback::Timeout;
 use crate::models::{Task, TaskStatus};
 use crate::models::task::{
     FixTestEvidence, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind,
@@ -361,22 +362,39 @@ pub fn Kanban(
     // How the Board and the List order their Tasks. Presentation only: it
     // lasts as long as this board, like the search, and survives a view switch.
     let task_sort = RwSignal::new(TaskSort::default());
+    // The clock the recent-Done window reads. It moves only when the next Done
+    // Task leaves the window (the timer below), so visibility follows time alone.
+    let clock = RwSignal::new(chrono::Utc::now());
+    let window_now = done_window::window_now(clock, board_prefs.show_all_done.into());
+    // The single timer that moves the clock to the next window close. Replacing
+    // it drops the previous one, and unmounting the board drops the last one.
+    // Nothing is armed under Show all.
+    let window_timer = StoredValue::new_local(None::<Timeout>);
+    Effect::new(move |_| {
+        let now = clock.get();
+        let show_all = board_prefs.show_all_done.get();
+        let next = (!show_all)
+            .then(|| tasks_signal.with(|all| done_window::next_expiry(all, now)))
+            .flatten();
+        window_timer.set_value(next.map(|at| {
+            let wait = (at - chrono::Utc::now()).num_milliseconds().clamp(0, u32::MAX as i64);
+            Timeout::new(wait as u32, move || clock.set(chrono::Utc::now()))
+        }));
+    });
     // The Tasks the Board and the List show: the search's matches, less older
     // Done Tasks unless Show all is on.
     let shown_tasks = Memo::new(move |_| {
-        let now = chrono::Utc::now();
         let show_all = board_prefs.show_all_done.get();
+        let now = window_now.get().unwrap_or_else(chrono::Utc::now);
         search.with(|query| tasks_signal.with(|all| done_window::visible_tasks(all, query, show_all, now)))
     });
     // Older Done Tasks the search matches but the window hides. Zero when
     // Show all is on, since nothing is hidden then.
     let hidden_done = Memo::new(move |_| {
-        if board_prefs.show_all_done.get() {
+        let Some(now) = window_now.get() else {
             return 0;
-        }
-        search.with(|query| {
-            tasks_signal.with(|all| done_window::hidden_matches(all, query, chrono::Utc::now()))
-        })
+        };
+        search.with(|query| tasks_signal.with(|all| done_window::hidden_matches(all, query, now)))
     });
     let search_status = Signal::derive(move || {
         search.with(|query| {
@@ -811,6 +829,7 @@ pub fn Kanban(
                             tasks=tasks.into()
                             shown=shown_tasks.into()
                             query=search.into()
+                            window_now=window_now.into()
                             sort=task_sort.into()
                             dragged_task=dragged_task.into()
                             set_dragged_task=set_dragged_task
@@ -2921,6 +2940,8 @@ fn KanbanColumn(
     shown: Signal<Vec<Task>>,
     /// The search box's text, to tell an older Done Task it matches.
     query: Signal<String>,
+    /// The clock the recent-Done window judges by; None under Show all.
+    window_now: Signal<Option<chrono::DateTime<chrono::Utc>>>,
     /// How the column orders its cards. Drops still land by saved position.
     sort: Signal<TaskSort>,
     dragged_task: Signal<Option<(String, TaskStatus)>>,
@@ -3126,14 +3147,15 @@ fn KanbanColumn(
     // Done Task the search matches. Show all clears it, since the column then has cards.
     let window_status = status.clone();
     let window_hidden = Memo::new(move |_| {
-        let now = chrono::Utc::now();
         column_is_empty.get()
-            && query.with(|query| {
-                tasks.with(|all| {
-                    all.iter().any(|t| {
-                        t.status == window_status
-                            && done_window::is_older_done(t, now)
-                            && task_search::matches(t, query)
+            && window_now.get().is_some_and(|now| {
+                query.with(|query| {
+                    tasks.with(|all| {
+                        all.iter().any(|t| {
+                            t.status == window_status
+                                && done_window::is_older_done(t, now)
+                                && task_search::matches(t, query)
+                        })
                     })
                 })
             })

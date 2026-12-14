@@ -6,6 +6,7 @@
 //! Task with no such move on record is never hidden.
 
 use chrono::{DateTime, Duration, Utc};
+use leptos::prelude::*;
 use slashit_activity::{Column, Kind};
 
 use crate::components::task_search;
@@ -28,6 +29,25 @@ pub fn reached_done_at(task: &Task) -> Option<DateTime<Utc>> {
 pub fn is_older_done(task: &Task, now: DateTime<Utc>) -> bool {
     task.status == TaskStatus::Done
         && reached_done_at(task).is_some_and(|at| now - at >= Duration::seconds(RECENT_DONE_WINDOW_SECS))
+}
+
+/// The moment a Done Task's window closes, the earliest one after `now`. None
+/// when no Done Task has a window still ahead of `now`.
+pub fn next_expiry(tasks: &[Task], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let window = Duration::seconds(RECENT_DONE_WINDOW_SECS);
+    tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done)
+        .filter_map(reached_done_at)
+        .map(|at| at + window)
+        .filter(|expiry| *expiry > now)
+        .min()
+}
+
+/// The moment the window judges Done Tasks against. It is None under Show all,
+/// which hides nothing, so the Board does not recompute as the clock moves.
+pub fn window_now(clock: RwSignal<DateTime<Utc>>, show_all: Signal<bool>) -> Memo<Option<DateTime<Utc>>> {
+    Memo::new(move |_| (!show_all.get()).then(|| clock.get()))
 }
 
 /// The Tasks the Board and the List both show: the ones the search matches,
@@ -179,6 +199,81 @@ mod tests {
             vec![Uuid::from_u128(1), Uuid::from_u128(3), Uuid::from_u128(4)]
         );
         assert_eq!(visible_tasks(&all, "", true, now()).len(), 4);
+    }
+
+    #[test]
+    fn next_expiry_is_the_earliest_window_close_still_ahead_of_now() {
+        let later = task(1, "done", &["2026-06-10T06:00:00Z"], "2026-01-01T00:00:00Z");
+        let sooner = task(2, "done", &["2026-06-09T13:00:00Z"], "2026-01-01T00:00:00Z");
+        let all = vec![later, sooner];
+        assert_eq!(
+            next_expiry(&all, now()),
+            Some(Utc.with_ymd_and_hms(2026, 6, 10, 13, 0, 0).unwrap())
+        );
+        // At the moment a window closes, that Task is already hidden: the next one is due.
+        assert_eq!(
+            next_expiry(&all, Utc.with_ymd_and_hms(2026, 6, 10, 13, 0, 0).unwrap()),
+            Some(Utc.with_ymd_and_hms(2026, 6, 11, 6, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn next_expiry_ignores_tasks_with_no_window_to_close() {
+        let active = task(1, "in_progress", &["2026-06-10T06:00:00Z"], "2026-01-01T00:00:00Z");
+        let no_timestamp = task(2, "done", &[], "2026-01-01T00:00:00Z");
+        assert_eq!(next_expiry(&[active, no_timestamp], now()), None);
+        assert_eq!(next_expiry(&[], now()), None);
+    }
+
+    #[test]
+    fn next_expiry_follows_the_latest_move_into_done() {
+        let reentered = task(
+            1,
+            "done",
+            &["2026-06-01T00:00:00Z", "2026-06-10T11:00:00Z"],
+            "2026-01-01T00:00:00Z",
+        );
+        assert_eq!(
+            next_expiry(&[reentered], now()),
+            Some(Utc.with_ymd_and_hms(2026, 6, 11, 11, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_task_leaves_the_window_as_the_clock_passes_with_no_task_or_preference_change() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let clock = RwSignal::new(now());
+            let show_all = RwSignal::new(false);
+            let mut done = task(1, "done", &["2026-06-09T13:00:00Z"], "2026-01-01T00:00:00Z");
+            done.title = "login fix".into();
+            let tasks = RwSignal::new(vec![done]);
+            let window = window_now(clock, show_all.into());
+            let shown = Memo::new(move |_| {
+                let now = window.get().unwrap_or_else(Utc::now);
+                tasks.with(|all| visible_tasks(all, "", show_all.get(), now)).len()
+            });
+            assert_eq!(shown.get_untracked(), 1, "23 hours after reaching Done it is still shown");
+
+            // Only the clock moves: the Task and the preference are untouched.
+            clock.set(now() + Duration::hours(1));
+            assert_eq!(shown.get_untracked(), 0, "a full day has passed since it reached Done");
+        });
+    }
+
+    #[test]
+    fn show_all_ignores_the_clock_so_moving_it_changes_nothing() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let clock = RwSignal::new(now());
+            let show_all = RwSignal::new(true);
+            let window = window_now(clock, show_all.into());
+            assert_eq!(window.get_untracked(), None);
+            clock.set(now() + Duration::days(3));
+            assert_eq!(window.get_untracked(), None, "Show all does not track the clock");
+            show_all.set(false);
+            assert_eq!(window.get_untracked(), Some(now() + Duration::days(3)));
+        });
     }
 
     #[test]
