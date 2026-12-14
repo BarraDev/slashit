@@ -31,6 +31,8 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlE
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
+# Renders components to an HTML string on the host target for card tests.
+leptos = { version = "0.8", features = ["csr", "ssr"] }
 
 [workspace]
 members = ["src-tauri", "crates/slashit-durable-fs", "crates/slashit-activity", "crates/slashit-attention", "crates/slashit-review-content", "crates/slashit-ipc", "crates/slashit-cli", "crates/slashit-acceptance"]
