@@ -663,13 +663,13 @@ async fn resuming_a_replayed_recovery_in_a_detached_checkout_refuses_without_mut
     assert_eq!(f.tip(), recovered);
 }
 
-/// Git configuration that names another push destination, or several, makes
-/// the remote the recovery reads back a guess: every check refuses.
+/// Several push URLs on `origin` make the remote the recovery reads back a
+/// guess: every check refuses. `remote.pushDefault` and a branch `pushRemote`
+/// do not redirect an explicit `git push origin <refspec>`, so they are not
+/// ambiguous (see the next test).
 #[tokio::test]
 async fn an_ambiguous_push_destination_is_refused_before_any_mutation() {
-    let configs: [(&str, Vec<String>); 4] = [
-        ("remote.pushDefault", vec!["config".into(), "remote.pushDefault".into(), "elsewhere".into()]),
-        ("branch pushRemote", vec!["config".into(), "branch.BRANCH.pushRemote".into(), "elsewhere".into()]),
+    let configs: [(&str, Vec<String>); 2] = [
         ("two push URLs", vec!["config".into(), "--add".into(), "remote.origin.pushurl".into(), "/nonexistent/one.git".into()]),
         ("pushInsteadOf-free second url", vec!["remote".into(), "set-url".into(), "--add".into(), "--push".into(), "origin".into(), "/nonexistent/two.git".into()]),
     ];
@@ -694,6 +694,24 @@ async fn an_ambiguous_push_destination_is_refused_before_any_mutation() {
         assert_eq!(f.tip(), f.candidate, "{name}");
         assert_eq!(f.refs(), refs, "{name}");
         assert_eq!(serde_json::to_value(f.task().await).unwrap(), before, "{name}");
+    }
+}
+
+/// An explicit `git push origin <refspec>` is not redirected by
+/// `remote.pushDefault` or a branch `pushRemote`, so recovery still proceeds.
+#[tokio::test]
+async fn push_default_and_branch_push_remote_do_not_redirect_an_explicit_origin_push() {
+    for name in ["remote.pushDefault", "branch pushRemote"] {
+        let f = fixture().await;
+        if name == "remote.pushDefault" {
+            git(&f.repo, &["config", "remote.pushDefault", "elsewhere"]);
+        } else {
+            git(&f.repo, &["config", &format!("branch.{}.pushRemote", f.branch), "elsewhere"]);
+        }
+        let p = preview(&f.state, f.task_id, None).await.unwrap();
+        assert!(p.can_apply, "{name}");
+        apply(&f.state, f.task_id, &f.expected()).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(f.task().await.candidate_recovery.unwrap().is_recovered(), "{name}");
     }
 }
 
