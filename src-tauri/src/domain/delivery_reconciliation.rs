@@ -377,6 +377,7 @@ mod tests {
             mergeable: None,
             merge_commit: merge.map(str::to_string),
             head_oid: head.map(str::to_string),
+            base_ref_name: None,
         }
     }
 

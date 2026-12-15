@@ -175,6 +175,7 @@ fn observed(state: PrState, head: &str, merge: Option<&str>) -> PrStatus {
         mergeable: None,
         merge_commit: merge.map(str::to_string),
         head_oid: Some(head.to_string()),
+        base_ref_name: None,
     }
 }
 
@@ -183,7 +184,10 @@ impl Fixture {
         self.state.task.tasks.read().await[&self.task_id].clone()
     }
     fn merged(&self) -> PrStatus {
-        observed(PrState::Merged, &self.head, Some(&self.merge))
+        PrStatus {
+            base_ref_name: Some("main".to_string()),
+            ..observed(PrState::Merged, &self.head, Some(&self.merge))
+        }
     }
     fn closed(&self) -> PrStatus {
         observed(PrState::Closed, &self.head, None)
@@ -378,6 +382,90 @@ async fn a_merge_commit_not_on_the_project_base_branch_is_refused_unchanged() {
     );
     assert_eq!(serde_json::to_value(f2.task().await).unwrap(), before, "nothing was written");
     assert!(f2.worktree.is_dir(), "the checkout is kept");
+}
+
+/// A PR whose `baseRefName` does not match the Project's configured base is
+/// refused even when the merge commit is reachable from the configured base
+/// (e.g. the other branch was later merged into main). Ancestry alone is not
+/// enough; the PR must have targeted the configured branch directly.
+#[tokio::test]
+async fn a_pr_targeting_another_branch_is_refused_even_when_merge_commit_is_reachable() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // The merge commit is on `main` (the fixture puts it there), so ancestry
+    // passes. But GitHub says the PR targeted `other-branch`, not `main`.
+    let wrong_base = PrStatus {
+        base_ref_name: Some("other-branch".to_string()),
+        ..observed(PrState::Merged, &f.head, Some(&f.merge))
+    };
+    let err = reconcile_merged(&f.state, f.task_id, PR, &wrong_base).await.unwrap_err();
+    assert!(
+        err.contains("other-branch") || err.contains("targeted"),
+        "expected base branch mismatch refusal: {err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before, "nothing was written");
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    // Verify that approval history and publication records are unchanged.
+    let after = f.task().await;
+    assert_eq!(after.human_review.entries, f.task().await.human_review.entries);
+    assert_eq!(after.merged_delivery_hold, f.task().await.merged_delivery_hold);
+    assert_eq!(after.pr_publication, f.task().await.pr_publication);
+}
+
+/// A PR whose `baseRefName` differs from the configured base only in case is
+/// refused. Branch names are case-sensitive, so "Main" is not "main".
+#[tokio::test]
+async fn a_pr_base_matching_only_in_case_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // "Main" differs from the configured "main" by case only; exact equality
+    // is required, so this must refuse even though ancestry passes.
+    let case_mismatch = PrStatus {
+        base_ref_name: Some("Main".to_string()),
+        ..observed(PrState::Merged, &f.head, Some(&f.merge))
+    };
+    let err = reconcile_merged(&f.state, f.task_id, PR, &case_mismatch).await.unwrap_err();
+    assert!(
+        err.contains("Main") || err.contains("targeted") || err.contains("base branch"),
+        "expected case-mismatch refusal: {err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before, "nothing was written");
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    let after = f.task().await;
+    assert_eq!(after.human_review.entries, f.task().await.human_review.entries);
+    assert_eq!(after.merged_delivery_hold, f.task().await.merged_delivery_hold);
+    assert_eq!(after.pr_publication, f.task().await.pr_publication);
+}
+
+/// A PR that GitHub reports as targeting the configured base branch (`main`)
+/// reconciles when all other evidence is valid.
+#[tokio::test]
+async fn a_pr_with_matching_base_ref_name_is_accepted() {
+    let f = fixture(Followup::OtherPath).await;
+    // f.merged() already sets base_ref_name = Some("main"), which is the
+    // project's configured base branch.
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged()).await.expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+}
+
+/// GitHub's answer with no `baseRefName` is refused because there is no
+/// evidence the PR targeted the configured base branch.
+#[tokio::test]
+async fn a_missing_base_ref_name_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // base_ref_name: None — GitHub's answer carries no base branch name.
+    let no_base = observed(PrState::Merged, &f.head, Some(&f.merge));
+    let err = reconcile_merged(&f.state, f.task_id, PR, &no_base).await.unwrap_err();
+    assert!(
+        err.contains("base branch") || err.contains("target"),
+        "expected missing base branch refusal: {err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before, "nothing was written");
+    assert!(f.worktree.is_dir(), "the checkout is kept");
 }
 
 #[tokio::test]
