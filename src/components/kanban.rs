@@ -12,7 +12,10 @@ use crate::models::task::{
 use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast, TaskContextMenu, DiffModal};
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
-use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
+use crate::components::board_prefs::{
+    load_search_query, load_task_sort, save_search_query, save_task_sort, BoardLayout, BoardPrefs, BoardPrefsToggle,
+    CardDensity, LocalPrefStore,
+};
 use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
 use crate::components::task_sort::{compare_tasks, TaskSort, TaskSortControls};
@@ -354,14 +357,22 @@ pub fn Kanban(
     let board_prefs = BoardPrefs::load();
     provide_context(board_prefs);
 
-    // What is typed in the search box, shared by the Board and the List. It
-    // lasts as long as this board, which is remade for each Project.
-    let search = RwSignal::new(String::new());
-    // The search starts closed; closing it clears the query.
-    let search_open = RwSignal::new(false);
-    // How the Board and the List order their Tasks. Presentation only: it
-    // lasts as long as this board, like the search, and survives a view switch.
-    let task_sort = RwSignal::new(TaskSort::default());
+    // What is typed in the search box, shared by the Board and the List. Kept
+    // per Project, so a reload reopens the search with the same query.
+    let search = RwSignal::new(load_search_query(&LocalPrefStore, &project_id));
+    // The search is open when a query was saved; closing it clears the query.
+    let search_open = RwSignal::new(!search.get_untracked().trim().is_empty());
+    // How the Board and the List order their Tasks. Presentation only: kept per
+    // Project, and survives a view switch and a reload.
+    let task_sort = RwSignal::new(load_task_sort(&LocalPrefStore, &project_id));
+    let saved_project = project_id.clone();
+    Effect::new(move |_| {
+        save_search_query(&LocalPrefStore, &saved_project, &search.get());
+    });
+    let saved_project = project_id.clone();
+    Effect::new(move |_| {
+        save_task_sort(&LocalPrefStore, &saved_project, task_sort.get());
+    });
     // The clock the recent-Done window reads. It moves only when the next Done
     // Task leaves the window (the timer below), so visibility follows time alone.
     let clock = RwSignal::new(chrono::Utc::now());

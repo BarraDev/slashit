@@ -347,18 +347,13 @@ fn under_query<'a>(
 }
 
 /// A query and a sort choice hold while the footer expands and collapses and the
-/// page switches between the Board and the List. The Show all choice is saved and
-/// survives a reload; the query and the sort are not saved, so a reload clears them.
+/// page switches between the Board and the List. The Show all choice, the query
+/// and the sort are all saved, so a reload brings each of them back.
 async fn search_and_sort_hold_across_the_footer(driver: &WebDriver, project_id: &str) -> Result<()> {
     let older: Vec<String> = (1..=OLDER).map(|n| format!("Done window older {n:02}")).collect();
-    let all: Vec<String> = (1..=RECENT)
-        .map(|n| format!("Done window recent {n:02}"))
-        .chain((1..=OLDER).map(|n| format!("Done window older {n:02}")))
-        .collect();
     let none: Vec<String> = Vec::new();
     let hidden_count = format!("{OLDER} older completed hidden");
     let older_shown = format!("{OLDER} completed shown");
-    let all_shown = format!("{} completed shown", RECENT + OLDER);
     let matched = format!("{OLDER} of {} tasks match.", RECENT + OLDER);
     let hidden_matches = format!(
         "No recent tasks match \u{201c}{QUERY}\u{201d}. {OLDER} older done tasks also match, hidden by the 24-hour window."
@@ -408,25 +403,26 @@ async fn search_and_sort_hold_across_the_footer(driver: &WebDriver, project_id: 
     })
     .await?;
 
-    // Show all from the Board, then reload: the saved Show all choice is applied,
-    // and the query and the sort, which are not saved, are cleared.
+    // Show all from the Board, then reload: the saved Show all choice, the query
+    // and the sort are all applied again.
     press(driver, FOOTER_BUTTON).await?;
     await_shown(driver, READ_STATE, "the Board expanded before the reload", |v| {
         step_is(v, &under_query("board", &older, expanded_footer, &matched, status_sort))
     })
     .await?;
     open_board(driver, project_id).await?;
-    let reloaded = Step {
-        layout: "board",
-        titles: &all,
-        footer: (all_shown.as_str(), "Show only recent", "true"),
-        query: None,
-        status: "",
-        sort: "tasks-sort-board-order",
-    };
-    await_shown(driver, READ_STATE, "the Board after a reload with Show all saved", |v| step_is(v, &reloaded))
-        .await
-        .map(|_| ())
+    await_shown(driver, READ_STATE, "the Board after a reload with the query, sort and Show all saved", |v| {
+        step_is(v, &under_query("board", &older, expanded_footer, &matched, status_sort))
+    })
+    .await?;
+
+    // The restored List keeps the query and the sort too.
+    press(driver, LIST_TAB).await?;
+    await_shown(driver, READ_STATE, "the List after a reload under the saved query", |v| {
+        step_is(v, &under_query("list", &older, expanded_footer, &matched, status_sort))
+    })
+    .await
+    .map(|_| ())
 }
 
 /// Every control the window adds sits in the Done column's scrolling content:

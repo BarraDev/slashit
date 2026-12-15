@@ -5,9 +5,14 @@
 
 use leptos::prelude::*;
 
+use crate::components::task_sort::{SortDirection, SortField, TaskSort};
+
 const LAYOUT_KEY: &str = "slashit_tasks_layout";
 const DENSITY_KEY: &str = "slashit_tasks_card_density";
 const SHOW_ALL_DONE_KEY: &str = "slashit_tasks_show_all_done";
+/// Key prefixes; the Project's ID is appended.
+const SEARCH_QUERY_KEY: &str = "slashit_tasks_search_query:";
+const TASK_SORT_KEY: &str = "slashit_tasks_sort:";
 
 /// Columns side by side, or the same columns stacked as one list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,6 +111,49 @@ pub fn load_show_all_done(store: &impl PrefStore) -> bool {
 
 pub fn save_show_all_done(store: &impl PrefStore, show_all: bool) {
     store.set(SHOW_ALL_DONE_KEY, if show_all { "true" } else { "false" });
+}
+
+/// The search query and sort are kept per Project, so each Project's board
+/// reopens with the search and sort it last had.
+fn project_key(prefix: &str, project_id: &str) -> String {
+    format!("{prefix}{project_id}")
+}
+
+pub fn load_search_query(store: &impl PrefStore, project_id: &str) -> String {
+    store.get(&project_key(SEARCH_QUERY_KEY, project_id)).unwrap_or_default()
+}
+
+pub fn save_search_query(store: &impl PrefStore, project_id: &str, query: &str) {
+    store.set(&project_key(SEARCH_QUERY_KEY, project_id), query);
+}
+
+/// The sort as `field:direction`. A missing or unrecognised value is the default.
+pub fn load_task_sort(store: &impl PrefStore, project_id: &str) -> TaskSort {
+    let saved = store.get(&project_key(TASK_SORT_KEY, project_id));
+    let (field, direction) = saved.as_deref().unwrap_or_default().split_once(':').unwrap_or_default();
+    let field = match field {
+        "status" => SortField::Status,
+        "priority" => SortField::Priority,
+        _ => SortField::BoardOrder,
+    };
+    let direction = match direction {
+        "descending" => SortDirection::Descending,
+        _ => SortDirection::Ascending,
+    };
+    TaskSort { field, direction }
+}
+
+pub fn save_task_sort(store: &impl PrefStore, project_id: &str, sort: TaskSort) {
+    let field = match sort.field {
+        SortField::BoardOrder => "board",
+        SortField::Status => "status",
+        SortField::Priority => "priority",
+    };
+    let direction = match sort.direction {
+        SortDirection::Ascending => "ascending",
+        SortDirection::Descending => "descending",
+    };
+    store.set(&project_key(TASK_SORT_KEY, project_id), &format!("{field}:{direction}"));
 }
 
 /// The board's current presentation, shared with its columns and cards.
@@ -262,6 +310,29 @@ mod tests {
         assert_eq!(load_density(&store), CardDensity::Detailed);
         save_density(&store, CardDensity::Compact);
         assert_eq!(load_layout(&store), BoardLayout::List);
+    }
+
+    #[test]
+    fn a_saved_search_and_sort_are_kept_for_each_project() {
+        let store = MemoryStore::default();
+        assert_eq!(load_search_query(&store, "p1"), "");
+        assert_eq!(load_task_sort(&store, "p1"), TaskSort::default());
+
+        let sort = TaskSort { field: SortField::Priority, direction: SortDirection::Descending };
+        save_search_query(&store, "p1", "older");
+        save_task_sort(&store, "p1", sort);
+        assert_eq!(load_search_query(&store, "p1"), "older");
+        assert_eq!(load_task_sort(&store, "p1"), sort);
+        // Another Project's board keeps its own choices.
+        assert_eq!(load_search_query(&store, "p2"), "");
+        assert_eq!(load_task_sort(&store, "p2"), TaskSort::default());
+    }
+
+    #[test]
+    fn an_unrecognised_saved_sort_falls_back_to_the_default() {
+        let store = MemoryStore::default();
+        store.set(&format!("{TASK_SORT_KEY}p1"), "colour:sideways");
+        assert_eq!(load_task_sort(&store, "p1"), TaskSort::default());
     }
 
     #[test]
