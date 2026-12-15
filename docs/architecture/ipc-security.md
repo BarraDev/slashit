@@ -100,8 +100,11 @@ runs as the same OS user, and it does not gate the desktop's own actions.
 agent-spawning verb.
 
 Other verbs change state without running anything: `SetTaskModel`,
-`SetTaskReviewMode` and `SetTaskDependencies` edit what a Task's *next* run is
-started with (`task.model`, `review_mode`, `dependencies`). They are classified
+`SetTaskReviewerModel`, `SetTaskReviewMode` and `SetTaskDependencies` edit what
+a Task's *next* run is started with (`task.model`, `reviewer_model`,
+`review_mode`, `dependencies`). `ListRuntimeModels` reads the model catalog
+(`agents::model_catalog`) and changes nothing; with `refresh` it runs
+`opencode models` again, and it checks no provider authentication. They are classified
 as mutating — they are audited and refused while the instance shuts down — but
 the question "does this run an agent?" is what `spawns_agent()` answers, and
 they do not reach it: a Task whose runs are unresolved refuses the write with

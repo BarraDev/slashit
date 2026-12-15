@@ -149,8 +149,10 @@ slashit open-pr TASK_ID --request ID --actor NAME           # Use a person's aut
 slashit create --project ID "Task title"    # Create task
 slashit move TASK_ID queue                  # Move task to status
 slashit edit TASK_ID --title "New title"    # Edit task
+slashit models [--provider claude|opencode] [--refresh]   # List provider models (catalog only, auth not checked)
 slashit set-model TASK_ID MODEL             # Set the model a Task's runs use
-slashit set-review-mode TASK_ID manual      # Set how finished runs are reviewed
+slashit set-reviewer-model TASK_ID MODEL    # Set the AI Reviewer model (empty clears it)
+slashit set-review-mode TASK_ID manual      # Set how finished runs are reviewed (automatic needs a reviewer)
 slashit set-dependencies TASK_ID DEP_TASK   # Set or clear a structured dependency
 slashit delete TASK_ID                      # Delete task
 slashit queue                               # Queue status
