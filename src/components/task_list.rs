@@ -9,12 +9,12 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use crate::components::attention::{delivery_in_flight, AttentionChip};
 use crate::components::board_prefs::{BoardPrefs, CardDensity};
-use crate::components::done_window::DoneWindowToggle;
+use crate::components::done_window::DoneWindowFooter;
 use crate::components::kanban::{column_title, menu_anchor};
 use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_card::{CategoryBadge, CompactPhaseIndicator, CompactProgressBar, PriorityBadge};
 use crate::components::task_context_menu::MoreVerticalIcon;
-use crate::models::Task;
+use crate::models::{Task, TaskStatus};
 
 const HEAD: &str = "px-3 py-2 text-left text-xs font-medium text-white/60 border-b border-white/10";
 const CELL: &str = "px-3 py-2 align-middle border-b border-white/[0.06]";
@@ -27,7 +27,7 @@ pub fn TaskList(
     tasks: Signal<Vec<Task>>,
     /// How many Tasks the Project has, searched or not.
     total: Signal<usize>,
-    /// Done Tasks older than the recent window, for the Done toggle under the table.
+    /// Done Tasks older than the recent window, for the footer under the table.
     older_done: Signal<usize>,
     show_all_done: Signal<bool>,
     on_set_show_all_done: Callback<bool>,
@@ -42,6 +42,7 @@ pub fn TaskList(
         let prefs = use_context::<BoardPrefs>();
         Signal::derive(move || prefs.is_some_and(|p| p.density.get() == CardDensity::Compact))
     };
+    let shown_done = Signal::derive(move || tasks.with(|all| all.iter().filter(|t| t.status == TaskStatus::Done).count()));
     let rows = Memo::new(move |_| {
         let sort = sort.get();
         let mut rows = tasks.get();
@@ -94,9 +95,7 @@ pub fn TaskList(
                 </tbody>
             </table>
         </div>
-        <div class="flex justify-end px-3 py-2">
-            <DoneWindowToggle older=older_done show_all=show_all_done on_set_show_all=on_set_show_all_done />
-        </div>
+        <DoneWindowFooter older=older_done shown=shown_done show_all=show_all_done on_set_show_all=on_set_show_all_done />
         // A search that matches nothing is reported by the search itself.
         {move || (total.get() == 0).then(|| view! {
             <p class="px-3 py-6 text-sm text-white/60">"No tasks yet."</p>

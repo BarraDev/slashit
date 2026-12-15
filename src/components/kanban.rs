@@ -13,7 +13,7 @@ use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
 use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
-use crate::components::done_window::{self, DoneWindowToggle};
+use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
 use crate::components::task_sort::{compare_tasks, TaskSort, TaskSortControls};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
@@ -796,8 +796,6 @@ pub fn Kanban(
                 query=search
                 status=search_status
                 shown=Signal::derive(move || shown_tasks.get())
-                hidden_done=Signal::derive(move || hidden_done.get())
-                on_show_all=Callback::new(move |_| board_prefs.set_show_all_done(true))
                 on_open=on_task_click
             />
 
@@ -3178,6 +3176,7 @@ fn KanbanColumn(
             })
     });
 
+    let is_done_column = status == TaskStatus::Done;
     let status_for_drag = status.clone();
     let status_for_class = status.clone();
     let status_for_testid = format!("{:?}", status).to_lowercase();
@@ -3258,9 +3257,6 @@ fn KanbanColumn(
                                 {task_count}
                             </span>
                         </div>
-                        {(status == TaskStatus::Done).then(|| view! {
-                            <DoneWindowToggle older=older_done show_all=show_all_done on_set_show_all=on_set_show_all_done />
-                        })}
                     </div>
                     <p class="text-xs text-white/40 mt-1">{column_clone.description}</p>
                     {(status == TaskStatus::Queue).then(|| view! { <NewWorkPauseNotice testid="new-work-paused"/> })}
@@ -3383,6 +3379,15 @@ fn KanbanColumn(
                         }
                     }}
                 </div>
+                // Done's footer sits after the last card, inside the scrolling content.
+                {is_done_column.then(|| view! {
+                    <DoneWindowFooter
+                        older=older_done
+                        shown=Signal::derive(move || column_tasks.with(Vec::len))
+                        show_all=show_all_done
+                        on_set_show_all=on_set_show_all_done
+                    />
+                })}
             </div>
         </div>
     }

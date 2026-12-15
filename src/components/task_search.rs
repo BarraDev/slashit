@@ -225,10 +225,6 @@ pub fn TaskSearch(
     status: Signal<Option<String>>,
     /// The Tasks the query shows, as the Board and the List show them.
     shown: Signal<Vec<Task>>,
-    /// Older Done Tasks the query matches but the recent window hides.
-    hidden_done: Signal<usize>,
-    /// Includes the older Done Tasks, keeping the query.
-    on_show_all: Callback<()>,
     /// Opens a Task's drawer.
     on_open: Callback<Task>,
 ) -> impl IntoView {
@@ -250,7 +246,6 @@ pub fn TaskSearch(
         open.set(false);
         focus_by_id(TOGGLE_ID);
     };
-    let any_hidden = Signal::derive(move || hidden_done.get() > 0);
     Effect::new(move |_| {
         if open.get() {
             if let Some(input) = input.get() {
@@ -355,16 +350,6 @@ pub fn TaskSearch(
                 <p role="status" data-testid="task-search-status" class="text-xs text-white/60 min-w-0 break-words">
                     {move || status.get()}
                 </p>
-                <Show when=move || any_hidden.get()>
-                    <button
-                        type="button"
-                        data-testid="task-search-show-all-done"
-                        class=format!("flex-shrink-0 px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-xs text-white/70 hover:text-white/90 {FOCUS_RING}")
-                        on:click=move |_| on_show_all.run(())
-                    >
-                        "Show all"
-                    </button>
-                </Show>
             </div>
         </Show>
     }
