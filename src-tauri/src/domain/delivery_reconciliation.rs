@@ -305,11 +305,17 @@ pub fn closed_disposition(
         }
     }
     let head = observed.head_oid.as_deref().filter(|h| is_full_object_id(h));
-    if head != confirmed_head {
+    let Some(head) = head else {
+        return Err(
+            "GitHub reported no full head for the closed pull request, so it cannot be confirmed. \
+             Nothing was changed."
+                .to_string(),
+        );
+    };
+    if Some(head) != confirmed_head {
         return Err(format!(
-            "The closed pull request's head is {}, not the {} you confirmed. Review it again. \
+            "The closed pull request's head is {head}, not the {} you confirmed. Review it again. \
              Nothing was changed.",
-            head.unwrap_or("unknown"),
             confirmed_head.unwrap_or("unknown head")
         ));
     }
@@ -341,7 +347,7 @@ pub fn closed_disposition(
     Ok(ClosedDisposition {
         pr_url: pr_url.to_string(),
         key,
-        head: head.map(str::to_string),
+        head: Some(head.to_string()),
         reason: reason.to_string(),
         superseded_by: superseded_by.map(str::to_string),
     })
@@ -550,5 +556,21 @@ mod tests {
         assert!(err.contains("merged"), "{err}");
         let open = status(PrState::Open, Some(HEAD), None);
         assert!(closed_disposition(&t, PR, &open, Some(HEAD), "x", None).is_err());
+    }
+
+    #[test]
+    fn two_absent_heads_do_not_satisfy_closed_disposition() {
+        let t = closed_task();
+        // A closed PR where GitHub reports no full head.
+        let no_head = status(PrState::Closed, None, None);
+        let err = closed_disposition(&t, PR, &no_head, None, "superseded", None).unwrap_err();
+        assert!(err.contains("no full head"), "{err}");
+        // A short, non-full OID is also absent.
+        let short_head = status(PrState::Closed, Some("abc123"), None);
+        assert!(closed_disposition(&t, PR, &short_head, None, "superseded", None).is_err());
+        // Positive control: a full head the person confirmed accepts normally.
+        let closed = status(PrState::Closed, Some(HEAD), None);
+        let d = closed_disposition(&t, PR, &closed, Some(HEAD), "superseded", None).unwrap();
+        assert_eq!(d.head.as_deref(), Some(HEAD));
     }
 }

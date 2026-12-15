@@ -349,3 +349,61 @@ async fn closing_refuses_uncommitted_work() {
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
     assert!(f.worktree.join("notes.txt").is_file());
 }
+
+#[tokio::test]
+async fn a_merge_commit_not_on_the_project_base_branch_is_refused_unchanged() {
+    // Positive control: the merge commit IS on main (the project's base), so
+    // reconciliation succeeds with valid evidence.
+    let f = fixture(Followup::OtherPath).await;
+    reconcile_merged(&f.state, f.task_id, PR, &f.merged()).await.expect("reconciled");
+
+    // Set up a new fixture and change the project's base branch to one that
+    // does not exist in the repository, simulating a PR that targeted a
+    // different branch than the project is configured to use.
+    let f2 = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f2.task().await).unwrap();
+    let project_id = f2.task().await.project_id;
+    {
+        let mut projects = f2.state.project.projects.write().await;
+        if let Some(p) = projects.get_mut(&project_id) {
+            p.base = Some(crate::domain::project::ProjectBase::LocalBranch {
+                branch: "develop".into(),
+            });
+        }
+    }
+    let err = reconcile_merged(&f2.state, f2.task_id, PR, &f2.merged()).await.unwrap_err();
+    assert!(
+        err.contains("base branch") || err.contains("develop"),
+        "expected base branch refusal: {err}"
+    );
+    assert_eq!(serde_json::to_value(f2.task().await).unwrap(), before, "nothing was written");
+    assert!(f2.worktree.is_dir(), "the checkout is kept");
+}
+
+#[tokio::test]
+async fn closing_a_pr_with_no_remote_head_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state.task.tasks.write().await.get_mut(&f.task_id).unwrap().merged_delivery_hold = None;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // GitHub reports no full head — must be refused; two absent heads (None,
+    // None) must never satisfy the confirmation check.
+    let no_head = observed(PrState::Closed, "", None);
+    let err = close_without_delivery(&f.state, f.task_id, PR, &no_head, None, "superseded", None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("no full head") || err.contains("confirmed"),
+        "expected absent-head refusal: {err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before, "nothing was written");
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+
+    // Positive control: a full head the person confirmed accepts normally.
+    let done = close_without_delivery(
+        &f.state, f.task_id, PR, &f.closed(), Some(&f.head), "superseded", None,
+    )
+    .await
+    .expect("closed with a confirmed full head");
+    assert_eq!(done.status, TaskStatus::Done);
+}

@@ -215,6 +215,47 @@ fn record_pr_reference(task: &mut Task, key: &PrKey, state: &str, merge_commit: 
     }
 }
 
+/// Refuse if the merge commit is not an ancestor of the Project's configured
+/// base branch. The PR must have targeted that branch; a merge that landed
+/// somewhere else is not the delivery this Project expects.
+async fn verify_base_branch(
+    state: &crate::AppState,
+    repo: &Path,
+    project_id: uuid::Uuid,
+    merge_commit: &str,
+) -> Result<(), String> {
+    let base_branch = state
+        .project
+        .projects
+        .read()
+        .await
+        .get(&project_id)
+        .and_then(|p| p.base.as_ref())
+        .map(|b| b.branch().to_string())
+        .ok_or_else(|| {
+            "The Project has no configured base branch, so the pull request's target branch \
+             cannot be verified. Nothing was changed."
+                .to_string()
+        })?;
+    ensure_commit(repo, merge_commit, "merge commit").await?;
+    let base_tip = restack::exact_ref(repo, &format!("refs/heads/{base_branch}"))
+        .await
+        .map_err(|e| format!("Could not read branch '{base_branch}': {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "The Project's configured base branch '{base_branch}' is not in the repository, \
+                 so the pull request's target branch cannot be verified. Nothing was changed."
+            )
+        })?;
+    if !restack::is_ancestor(repo, merge_commit, &base_tip).await? {
+        return Err(format!(
+            "The merge commit {merge_commit} is not on '{base_branch}', the Project's configured \
+             base branch. The pull request did not target it. Nothing was changed."
+        ));
+    }
+    Ok(())
+}
+
 /// [`reconcile_merged_delivery`] with GitHub's answer already read.
 pub(crate) async fn reconcile_merged(
     state: &crate::AppState,
@@ -226,6 +267,7 @@ pub(crate) async fn reconcile_merged(
     let task = current(state, task_id).await?;
     let plan = rules::merged_reconciliation(&task, pr_url, observed)?;
     let repo = crate::commands::integration::repo_path_of(state, task.project_id).await?;
+    verify_base_branch(state, Path::new(&repo), task.project_id, &plan.merge_commit).await?;
     let paths = verify_integrated(Path::new(&repo), &task, &plan).await?;
 
     let key = plan.key.clone();
