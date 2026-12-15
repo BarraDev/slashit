@@ -106,6 +106,13 @@ pub async fn dispatch(req: IpcRequest, ctx: &IpcContext, peer: &PeerContext) -> 
         IpcRequest::SetTaskReviewMode { task_id, review_mode } => {
             Dispatch::reply(handle_set_task_review_mode(ctx, task_id, review_mode).await)
         }
+        IpcRequest::SetTaskReviewerModel {
+            task_id,
+            reviewer_model,
+        } => Dispatch::reply(handle_set_task_reviewer_model(ctx, task_id, reviewer_model).await),
+        IpcRequest::ListRuntimeModels { provider, refresh } => {
+            Dispatch::reply(handle_list_runtime_models(provider, refresh).await)
+        }
         IpcRequest::SetTaskDependencies { task_id, dependencies } => {
             Dispatch::reply(handle_set_task_dependencies(ctx, task_id, dependencies).await)
         }
@@ -363,12 +370,29 @@ async fn handle_get_task(ctx: &IpcContext, task_id: String) -> IpcResponse {
     };
     let tasks = ctx.tasks.read().await;
     match tasks.get(&task_uuid) {
-        Some(task) => match serde_json::to_value(task) {
+        Some(task) => match inspect_record(task) {
             Ok(value) => IpcResponse::success(value),
             Err(e) => IpcResponse::error(format!("Could not encode task {task_id}: {e}")),
         },
         None => IpcResponse::error(format!("Task {task_id} not found")),
     }
+}
+
+/// The Task record `GetTask` answers with. The stored record omits a default
+/// `provider` and `review_mode` (`automatic`) and an unset reviewer, so those
+/// three are written here explicitly: a reader of `inspect` always sees what the
+/// Task's next run is configured with, and an absent reviewer reads as `null`.
+fn inspect_record(task: &crate::domain::Task) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serde_json::to_value(task)?;
+    if let Some(record) = value.as_object_mut() {
+        record.insert("provider".to_string(), serde_json::to_value(task.provider)?);
+        record.insert("review_mode".to_string(), serde_json::to_value(task.review_mode)?);
+        record.insert(
+            "reviewer_model".to_string(),
+            serde_json::to_value(&task.reviewer_model)?,
+        );
+    }
+    Ok(value)
 }
 
 /// One Task's PR Comment Review, read from a copy of the Task record taken
@@ -1779,6 +1803,7 @@ async fn handle_set_task_model(ctx: &IpcContext, task_id: String, model: String)
         task_uuid,
         Some(model),
         None,
+        None,
     )
     .await
     {
@@ -1786,6 +1811,75 @@ async fn handle_set_task_model(ctx: &IpcContext, task_id: String, model: String)
         Ok(None) => IpcResponse::error(format!("Task {task_id} not found")),
         Err(e) => IpcResponse::error(e),
     }
+}
+
+/// Set a Task's AI Reviewer model from the command line.
+///
+/// The identifier is checked by `domain::task::parse_reviewer_model`, the same
+/// rule the desktop applies, and written through
+/// `commands::task::set_task_model_and_review_mode`. An empty value clears the
+/// reviewer, which an `automatic` Task refuses: nothing is chosen for it.
+async fn handle_set_task_reviewer_model(
+    ctx: &IpcContext,
+    task_id: String,
+    reviewer_model: String,
+) -> IpcResponse {
+    let task_uuid = match Uuid::parse_str(&task_id) {
+        Ok(id) => id,
+        Err(_) => return IpcResponse::error(format!("Invalid task_id: {task_id}")),
+    };
+    let reviewer = match crate::domain::task::parse_reviewer_model(&reviewer_model) {
+        Ok(reviewer) => reviewer,
+        Err(refusal) => return IpcResponse::error(refusal),
+    };
+    match crate::commands::task::set_task_model_and_review_mode(
+        &ctx.tasks,
+        &ctx.projects,
+        &ctx.task_lifecycle_locks,
+        &ctx.storage,
+        task_uuid,
+        None,
+        None,
+        Some(reviewer),
+    )
+    .await
+    {
+        Ok(Some(task)) => task_summary_reply(ctx, &task).await,
+        Ok(None) => IpcResponse::error(format!("Task {task_id} not found")),
+        Err(e) => IpcResponse::error(e),
+    }
+}
+
+/// The models each provider offers the picker, or the one named. The catalog
+/// is `agents::model_catalog`, the same source the desktop's picker reads. An
+/// unknown provider name is refused rather than listing everything.
+///
+/// No provider authentication is checked, so the answer never reports one as
+/// verified or authenticated: Claude Code has no non-interactive account
+/// listing, and access is checked only when a run starts. `refresh` re-runs
+/// OpenCode discovery only, so it is refused for `claude` rather than ignored.
+async fn handle_list_runtime_models(provider: Option<String>, refresh: bool) -> IpcResponse {
+    use crate::domain::task::CodingProvider;
+    if refresh && provider.as_deref() == Some("claude") {
+        return IpcResponse::error(
+            "--refresh re-runs OpenCode discovery and does not apply to claude. Use --provider opencode or omit --provider.",
+        );
+    }
+    let providers = match provider.as_deref() {
+        None => vec![CodingProvider::Claude, CodingProvider::OpenCode],
+        Some("claude") => vec![CodingProvider::Claude],
+        Some("opencode") => vec![CodingProvider::OpenCode],
+        Some(other) => {
+            return IpcResponse::error(format!(
+                "Invalid provider: {other}. Use claude or opencode."
+            ))
+        }
+    };
+    let mut catalogs = Vec::new();
+    for provider in providers {
+        catalogs.push(crate::agents::model_catalog::catalog(provider, refresh).await);
+    }
+    IpcResponse::success(serde_json::to_value(catalogs).unwrap_or_default())
 }
 
 /// Set how a Task's finished coding runs are reviewed from the command line.
@@ -1813,8 +1907,8 @@ async fn handle_set_task_review_mode(
             ))
         }
     };
-    // The reviewer is chosen on the Task in the desktop app, not here. The
-    // refusal is judged inside the write, against the Task's stored reviewer.
+    // The reviewer is set by `SetTaskReviewerModel`. The refusal is judged inside
+    // the write, against the Task's stored reviewer.
     match crate::commands::task::set_task_model_and_review_mode(
         &ctx.tasks,
         &ctx.projects,
@@ -1823,6 +1917,7 @@ async fn handle_set_task_review_mode(
         task_uuid,
         None,
         Some(mode),
+        None,
     )
     .await
     {
@@ -3838,6 +3933,145 @@ mod task_configuration_writes {
         assert_eq!(stored.reviewer_model, None);
     }
 
+    /// A reviewer written from the command line is the one `GetTask` reads back
+    /// and the board file holds, and a refused identifier writes nothing.
+    #[tokio::test]
+    async fn set_reviewer_model_reads_back_exactly_and_refusals_write_nothing() {
+        let (_tmp, ctx) = test_ctx().await;
+        let project_id = Uuid::new_v4();
+        let mut task = backlog_task(project_id, "reviewed by cli");
+        task.review_mode = ReviewMode::Manual;
+        let (task_id, project_id) = seed(&ctx, task).await;
+        let set = |model: &str| IpcRequest::SetTaskReviewerModel {
+            task_id: task_id.to_string(),
+            reviewer_model: model.to_string(),
+        };
+
+        let answer = dispatch(set("claude-opus-5-5"), &ctx, &peer()).await.response;
+        assert!(answer.ok, "{answer:?}");
+        assert_eq!(read_back(&ctx, task_id).await["reviewer_model"], "claude-opus-5-5");
+        assert_eq!(
+            persisted(&ctx, project_id, task_id).reviewer_model.as_deref(),
+            Some("claude-opus-5-5"),
+        );
+
+        let memory_before = serde_json::to_value(ctx.tasks.read().await[&task_id].clone()).unwrap();
+        let disk_before = persisted_json(&ctx, project_id, task_id);
+        for refused in ["default", "anthropic/claude-opus", "-x", "two words"] {
+            let answer = dispatch(set(refused), &ctx, &peer()).await.response;
+            assert!(!answer.ok, "{refused:?} must be refused: {answer:?}");
+        }
+        let answer = dispatch(
+            IpcRequest::SetTaskReviewerModel {
+                task_id: "not-a-uuid".to_string(),
+                reviewer_model: "sonnet".to_string(),
+            },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(answer.error.unwrap_or_default().contains("Invalid task_id"));
+        assert_eq!(
+            serde_json::to_value(ctx.tasks.read().await[&task_id].clone()).unwrap(),
+            memory_before,
+        );
+        assert_eq!(persisted_json(&ctx, project_id, task_id), disk_before);
+    }
+
+    /// An empty reviewer value clears a manual Task's reviewer, and clears an
+    /// Automatic Task's reviewer too (stored, as the desktop stores it). Both are
+    /// read back through `GetTask` and the board file.
+    #[tokio::test]
+    async fn set_reviewer_model_empty_clears_manual_and_automatic_tasks() {
+        let (_tmp, ctx) = test_ctx().await;
+        let project_id = Uuid::new_v4();
+
+        let mut manual = backlog_task(project_id, "manual clear");
+        manual.review_mode = ReviewMode::Manual;
+        manual.reviewer_model = Some("sonnet".to_string());
+        let (manual_id, project_id) = seed(&ctx, manual).await;
+        let answer = dispatch(
+            IpcRequest::SetTaskReviewerModel { task_id: manual_id.to_string(), reviewer_model: String::new() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(answer.ok, "{answer:?}");
+        assert!(read_back(&ctx, manual_id).await["reviewer_model"].is_null());
+        assert_eq!(persisted(&ctx, project_id, manual_id).reviewer_model, None);
+
+        let mut automatic = backlog_task(project_id, "automatic clear");
+        automatic.review_mode = ReviewMode::Automatic;
+        automatic.reviewer_model = Some("opus".to_string());
+        let (automatic_id, project_id) = seed(&ctx, automatic).await;
+        let answer = dispatch(
+            IpcRequest::SetTaskReviewerModel { task_id: automatic_id.to_string(), reviewer_model: "  ".to_string() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(answer.ok, "a clear of an Automatic Task is stored: {answer:?}");
+        let read = read_back(&ctx, automatic_id).await;
+        assert!(read["reviewer_model"].is_null());
+        assert_eq!(persisted(&ctx, project_id, automatic_id).reviewer_model, None);
+        assert_eq!(persisted(&ctx, project_id, automatic_id).review_mode, ReviewMode::Automatic);
+    }
+
+    /// The catalog listing names one provider, or both, and refuses a name it
+    /// does not know. Claude's entries are aliases, never an access check.
+    #[tokio::test]
+    async fn list_runtime_models_answers_per_provider_and_refuses_unknown_names() {
+        let (_tmp, ctx) = test_ctx().await;
+        let answer = dispatch(
+            IpcRequest::ListRuntimeModels { provider: Some("claude".into()), refresh: false },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(answer.ok, "{answer:?}");
+        let catalogs = answer.data.as_array().expect("a list of catalogs").clone();
+        assert_eq!(catalogs.len(), 1);
+        assert_eq!(catalogs[0]["provider"], "claude");
+        assert!(catalogs[0]["models"].as_array().is_some_and(|m| !m.is_empty()));
+
+        let both = dispatch(
+            IpcRequest::ListRuntimeModels { provider: None, refresh: false },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert_eq!(both.data.as_array().map(Vec::len), Some(2));
+
+        let unknown = dispatch(
+            IpcRequest::ListRuntimeModels { provider: Some("gemini".into()), refresh: false },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(!unknown.ok);
+        assert!(unknown.error.unwrap_or_default().contains("Invalid provider"));
+
+        let refresh_claude = dispatch(
+            IpcRequest::ListRuntimeModels { provider: Some("claude".into()), refresh: true },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(!refresh_claude.ok, "refresh must not be silently ignored for claude");
+
+        // No provider authentication is checked, so no state claims one.
+        let listing = serde_json::to_string(&both.data).unwrap().to_lowercase();
+        assert!(!listing.contains("verified"), "{listing}");
+        assert!(!listing.contains("authenticated"), "{listing}");
+    }
+
     #[tokio::test]
     async fn set_review_mode_refuses_an_unknown_mode_and_changes_nothing() {
         let (_tmp, ctx) = test_ctx().await;
@@ -3865,6 +4099,96 @@ mod task_configuration_writes {
             memory_before,
         );
         assert_eq!(persisted_json(&ctx, project_id, task_id), disk_before);
+    }
+
+    /// A CLI `set-review-mode automatic` on a Task with no reviewer is refused
+    /// and writes nothing, in memory or on disk; a reviewer set by the CLI first
+    /// makes the same request succeed and reads back in `GetTask`.
+    #[tokio::test]
+    async fn cli_automatic_without_a_reviewer_is_refused_with_no_write() {
+        let (_tmp, ctx) = test_ctx().await;
+        let (task_id, project_id) = seed(&ctx, backlog_task(Uuid::new_v4(), "no reviewer yet")).await;
+        let memory_before = serde_json::to_value(ctx.tasks.read().await[&task_id].clone()).unwrap();
+        let disk_before = persisted_json(&ctx, project_id, task_id);
+
+        let refused = dispatch(
+            IpcRequest::SetTaskReviewMode {
+                task_id: task_id.to_string(),
+                review_mode: "automatic".to_string(),
+            },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(!refused.ok, "{refused:?}");
+        assert!(refused.error.unwrap_or_default().contains("AI Reviewer"));
+        assert_eq!(
+            serde_json::to_value(ctx.tasks.read().await[&task_id].clone()).unwrap(),
+            memory_before,
+        );
+        assert_eq!(persisted_json(&ctx, project_id, task_id), disk_before);
+
+        let set = dispatch(
+            IpcRequest::SetTaskReviewerModel {
+                task_id: task_id.to_string(),
+                reviewer_model: "sonnet".to_string(),
+            },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(set.ok, "{set:?}");
+        let answer = dispatch(
+            IpcRequest::SetTaskReviewMode {
+                task_id: task_id.to_string(),
+                review_mode: "automatic".to_string(),
+            },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(answer.ok, "{answer:?}");
+        let shown = read_back(&ctx, task_id).await;
+        assert_eq!(shown["review_mode"], "automatic");
+        assert_eq!(shown["reviewer_model"], "sonnet");
+    }
+
+    /// `inspect` (GetTask) shows the configured Worker and reviewer aliases and
+    /// the observed identity as separate fields. A CLI write to the Worker model
+    /// never copies the observed identity back, and the reviewer write leaves the
+    /// Worker alone.
+    #[tokio::test]
+    async fn inspect_readback_keeps_configured_and_observed_models_apart() {
+        let (_tmp, ctx) = test_ctx().await;
+        let mut task = backlog_task(Uuid::new_v4(), "readback");
+        task.last_observed_model = Some("claude-sonnet-5-5-20260101".to_string());
+        let (task_id, project_id) = seed(&ctx, task).await;
+
+        let set_worker = dispatch(
+            IpcRequest::SetTaskModel { task_id: task_id.to_string(), model: "opus".to_string() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(set_worker.ok, "{set_worker:?}");
+        let set_reviewer = dispatch(
+            IpcRequest::SetTaskReviewerModel { task_id: task_id.to_string(), reviewer_model: "haiku".to_string() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(set_reviewer.ok, "{set_reviewer:?}");
+
+        let shown = read_back(&ctx, task_id).await;
+        assert_eq!(shown["model"], "opus");
+        assert_eq!(shown["reviewer_model"], "haiku");
+        assert_eq!(shown["last_observed_model"], "claude-sonnet-5-5-20260101");
+        assert_eq!(persisted(&ctx, project_id, task_id).last_observed_model.as_deref(), Some("claude-sonnet-5-5-20260101"));
     }
 
     /// Same parity, for the structured dependency. Clearing the dependency is

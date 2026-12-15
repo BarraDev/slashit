@@ -115,6 +115,25 @@ pub enum IpcRequest {
         task_id: String,
         review_mode: String,
     },
+    /// Set the AI Reviewer model a Task's automatic AI Review runs on. An empty
+    /// value clears it. The identifier is checked by the same rule the desktop
+    /// applies. A clear is stored even while the Task is `automatic`: its next
+    /// finished run then waits in Human Review with the skip recorded.
+    SetTaskReviewerModel {
+        task_id: String,
+        reviewer_model: String,
+    },
+    /// List the models each coding provider offers the picker, or only
+    /// `provider` (`claude` or `opencode`) when given. Reads the catalog, and
+    /// runs `opencode models` when OpenCode is listed; `refresh` runs that
+    /// discovery again instead of using the cached list. A catalog entry is a
+    /// name the picker may offer, not a proof of access. Changes nothing.
+    ListRuntimeModels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Replace a Task's structured dependencies. An empty list clears them.
     ///
     /// Validated by the instance with the same rules the desktop applies: at
@@ -207,6 +226,7 @@ impl IpcRequest {
                 | Self::GetReviewState { .. }
                 | Self::GetDeliveryState { .. }
                 | Self::GetPrCommentReview { .. }
+                | Self::ListRuntimeModels { .. }
                 | Self::QueueStatus
                 | Self::ListTerminals
                 | Self::Features
@@ -277,6 +297,8 @@ impl IpcRequest {
             Self::EditTask { .. } => "edit_task",
             Self::SetTaskModel { .. } => "set_task_model",
             Self::SetTaskReviewMode { .. } => "set_task_review_mode",
+            Self::SetTaskReviewerModel { .. } => "set_task_reviewer_model",
+            Self::ListRuntimeModels { .. } => "list_runtime_models",
             Self::SetTaskDependencies { .. } => "set_task_dependencies",
             Self::DeleteTask { .. } => "delete_task",
             Self::QueueStatus => "queue_status",
@@ -744,6 +766,10 @@ mod tests {
                 task_id: String::new(),
                 review_mode: String::new(),
             },
+            IpcRequest::SetTaskReviewerModel {
+                task_id: String::new(),
+                reviewer_model: String::new(),
+            },
             IpcRequest::SetTaskDependencies {
                 task_id: String::new(),
                 dependencies: Vec::new(),
@@ -762,6 +788,26 @@ mod tests {
                 req.verb()
             );
             assert!(seen.insert(req.verb()), "duplicate verb {}", req.verb());
+        }
+    }
+
+    /// Model discovery reads the catalog and changes nothing; it spawns no
+    /// agent and needs no verified peer.
+    #[test]
+    fn runtime_model_listing_is_a_read_only_status_verb() {
+        let req = IpcRequest::ListRuntimeModels {
+            provider: Some("claude".into()),
+            refresh: false,
+        };
+        assert!(!req.is_mutating(), "{} changes nothing", req.verb());
+        assert!(!req.spawns_agent());
+        assert!(!req.needs_verified_peer());
+        let line = r#"{"cmd":"list_runtime_models"}"#;
+        match serde_json::from_str::<IpcRequest>(line).unwrap() {
+            IpcRequest::ListRuntimeModels { provider, refresh } => {
+                assert!(provider.is_none() && !refresh);
+            }
+            other => panic!("decoded as {other:?}"),
         }
     }
 

@@ -827,8 +827,14 @@ pub async fn unstick_task(
 /// boundary (`commit_task`), so its refusals — a Task whose last run needs
 /// recovery, for one — arrive before anything is changed.
 ///
-/// The IPC handlers for `SetTaskModel` and `SetTaskReviewMode` call this
+/// `reviewer_model` is `None` when the request does not name the reviewer,
+/// `Some(None)` to clear it and `Some(Some(m))` to set it. The IPC handlers for
+/// `SetTaskModel`, `SetTaskReviewMode` and `SetTaskReviewerModel` call this
 /// instead of re-deciding how the fields are stored.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the Task configuration fields are independent inputs; a struct would only rename them"
+)]
 pub(crate) async fn set_task_model_and_review_mode(
     tasks: &crate::lifecycle::Tasks,
     projects: &tokio::sync::RwLock<std::collections::HashMap<Uuid, crate::domain::project::Project>>,
@@ -837,6 +843,7 @@ pub(crate) async fn set_task_model_and_review_mode(
     task_id: Uuid,
     model: Option<String>,
     review_mode: Option<crate::domain::task::ReviewMode>,
+    reviewer_model: Option<Option<String>>,
 ) -> Result<Option<Task>, String> {
     let _lease = crate::commands::project::lease_active_task_in(locks, tasks, projects, task_id).await?;
     let amend = move |staged: &mut HashMap<Uuid, Task>| -> Result<(), String> {
@@ -844,8 +851,13 @@ pub(crate) async fn set_task_model_and_review_mode(
             if let Some(m) = model.clone() {
                 task.model = m;
             }
+            if let Some(reviewer) = reviewer_model.clone() {
+                task.reviewer_model = reviewer;
+            }
             // An explicit request for Automatic is refused without a reviewer.
-            // A request that names no mode leaves the stored configuration alone.
+            // A request that names no mode leaves the stored configuration alone,
+            // and clearing the reviewer of an Automatic Task is stored, as the
+            // desktop stores it: its runs then stop in Human Review with the skip.
             if let Some(review_mode) = review_mode {
                 task.review_mode = review_mode;
                 crate::domain::task::check_automatic_has_reviewer(

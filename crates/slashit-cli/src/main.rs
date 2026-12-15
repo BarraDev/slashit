@@ -52,6 +52,13 @@ enum Commands {
         project: Option<String>,
     },
     /// Show one task's full record as JSON (read-only)
+    ///
+    /// The record holds the configuration a Task's next runs use: `provider`,
+    /// `model` (the configured Worker alias, or `default`), `reviewer_model`
+    /// (the AI Reviewer alias, `null` when none is chosen) and `review_mode`
+    /// (`automatic` or `manual`; both are always present).
+    /// `last_observed_model` is what a run reported, a separate identity that
+    /// is never copied back into `model`.
     Inspect {
         /// Task ID
         task_id: String,
@@ -170,6 +177,22 @@ enum Commands {
         #[arg(long)]
         priority: Option<String>,
     },
+    /// List the models each coding provider offers (read-only)
+    ///
+    /// Each provider shows its catalog state and the models the picker offers,
+    /// with the catalog's own error when the list is not fresh. Catalog entries
+    /// are names the picker may offer, not proof of access: no non-interactive
+    /// check of provider authentication exists, so every answer says that
+    /// authentication was not checked. `--json` prints the catalogs as the
+    /// instance reports them.
+    Models {
+        /// Only this provider
+        #[arg(long, value_parser = ["claude", "opencode"])]
+        provider: Option<String>,
+        /// Run OpenCode's model discovery again instead of using its cached list
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Set the model a Task's coding runs are started on.
     ///
     /// The value is saved exactly as given: for a Claude Code Task it is `default`
@@ -182,11 +205,26 @@ enum Commands {
         /// Model identifier for the Task's coding runs
         model: String,
     },
+    /// Set the AI Reviewer model a Task's automatic AI Review runs on
+    ///
+    /// The identifier is saved exactly as given, and only a Claude model is
+    /// accepted: `default` and `provider/model` ids are refused, and so is a
+    /// malformed identifier, with nothing written. An empty identifier clears the
+    /// reviewer. Nothing is chosen for a Task that has none: an automatic Task
+    /// with no reviewer does not start an AI Review, and its finished run waits in
+    /// Human Review with the skip recorded. Read it back with `inspect`.
+    SetReviewerModel {
+        /// Task ID
+        task_id: String,
+        /// Claude model identifier for the AI Reviewer; empty clears it
+        model: String,
+    },
     /// Set how a Task's finished coding runs are reviewed
     ///
     /// manual (no AI Review, the run goes to Human Review) or automatic (AI
     /// Review runs after each run; the default). A change affects only runs
-    /// that have not started.
+    /// that have not started. Automatic is refused while the Task has no AI
+    /// Reviewer model; set one with `set-reviewer-model` first.
     SetReviewMode {
         /// Task ID
         task_id: String,
@@ -410,6 +448,7 @@ async fn main() -> Result<()> {
         Commands::Ping => output::print_instance(&response.data),
         Commands::Features => output::print_features(&response.data),
         Commands::Runs { .. } => output::print_runs(&response.data),
+        Commands::Models { .. } => output::print_models(&response.data),
         Commands::PrReview { .. } => {
             match serde_json::from_value::<PrCommentReview>(response.data.clone()) {
                 Ok(review) => print!("{}", pr_review::summary_text(&review)),
@@ -444,6 +483,7 @@ fn task_refs(command: &mut Commands) -> Vec<&mut String> {
         | Commands::Move { task_id, .. }
         | Commands::Edit { task_id, .. }
         | Commands::SetModel { task_id, .. }
+        | Commands::SetReviewerModel { task_id, .. }
         | Commands::SetReviewMode { task_id, .. }
         | Commands::Delete { task_id }
         | Commands::Enqueue { task_id } => vec![task_id],
@@ -599,6 +639,14 @@ fn request_for(command: &Commands) -> Result<IpcRequest> {
         Commands::SetModel { task_id, model } => IpcRequest::SetTaskModel {
             task_id: task_id.clone(),
             model: model.clone(),
+        },
+        Commands::Models { provider, refresh } => IpcRequest::ListRuntimeModels {
+            provider: provider.clone(),
+            refresh: *refresh,
+        },
+        Commands::SetReviewerModel { task_id, model } => IpcRequest::SetTaskReviewerModel {
+            task_id: task_id.clone(),
+            reviewer_model: model.clone(),
         },
         Commands::SetReviewMode { task_id, review_mode } => IpcRequest::SetTaskReviewMode {
             task_id: task_id.clone(),
@@ -824,6 +872,38 @@ mod dispatch_tests {
         match request_for_args(&["slashit", "recover-candidate", "rollback", TASK]) {
             IpcRequest::RollbackCandidateRecovery { task_id } => assert_eq!(task_id, TASK),
             other => panic!("rollback mapped to {other:?}"),
+        }
+    }
+
+    /// The model listing and the reviewer write map to their own requests, and
+    /// the reviewer write's Task reference is resolved like the other Task verbs.
+    #[test]
+    fn model_discovery_and_reviewer_commands_map_to_their_requests() {
+        match request_for_args(&["slashit", "models"]) {
+            IpcRequest::ListRuntimeModels { provider, refresh } => {
+                assert!(provider.is_none() && !refresh);
+            }
+            other => panic!("models mapped to {other:?}"),
+        }
+        match request_for_args(&["slashit", "models", "--provider", "opencode", "--refresh"]) {
+            IpcRequest::ListRuntimeModels { provider, refresh } => {
+                assert_eq!(provider.as_deref(), Some("opencode"));
+                assert!(refresh);
+            }
+            other => panic!("models mapped to {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["slashit", "models", "--provider", "gemini"]).is_err());
+        match request_for_args(&["slashit", "set-reviewer-model", TASK, "sonnet"]) {
+            IpcRequest::SetTaskReviewerModel { task_id, reviewer_model } => {
+                assert_eq!((task_id.as_str(), reviewer_model.as_str()), (TASK, "sonnet"));
+            }
+            other => panic!("set-reviewer-model mapped to {other:?}"),
+        }
+        let mut cli = Cli::try_parse_from(["slashit", "set-reviewer-model", "aaaaaaaa", "sonnet"]).unwrap();
+        assert_eq!(task_refs(&mut cli.command).len(), 1);
+        match request_for_args(&["slashit", "set-model", TASK, "default"]) {
+            IpcRequest::SetTaskModel { model, .. } => assert_eq!(model, "default"),
+            other => panic!("set-model mapped to {other:?}"),
         }
     }
 

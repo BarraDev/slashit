@@ -36,6 +36,15 @@ pub struct ModelCatalog {
     /// Why the list is not fresh: a refresh failed, or the runtime is missing.
     /// The models shown are the last good list, when one exists.
     pub error: Option<String>,
+    /// Whether the provider's CLI is found on `PATH`. Finding it is not an
+    /// authentication check: a provider that is installed may still be signed out.
+    pub installed: bool,
+}
+
+/// Whether `program` resolves on `PATH`, the same lookup the Claude Code version
+/// check uses. A provider that is not found is not configured on this machine.
+fn runtime_installed(program: &str) -> bool {
+    which::which(program).is_ok()
 }
 
 /// The last successful OpenCode discovery, kept for the process lifetime.
@@ -215,9 +224,13 @@ pub async fn catalog(provider: CodingProvider, refresh: bool) -> ModelCatalog {
             provider,
             models: claude_models(),
             error: None,
+            installed: runtime_installed("claude"),
         },
         CodingProvider::OpenCode => {
-            opencode_catalog(&OPENCODE_CACHE, refresh, run_opencode_models()).await
+            let mut catalog =
+                opencode_catalog(&OPENCODE_CACHE, refresh, run_opencode_models()).await;
+            catalog.installed = runtime_installed(crate::agents::opencode_run::OPENCODE_PROGRAM);
+            catalog
         }
     }
 }
@@ -235,6 +248,7 @@ async fn opencode_catalog(
                 provider: CodingProvider::OpenCode,
                 models: cached,
                 error: None,
+                installed: true,
             };
         }
     }
@@ -255,6 +269,7 @@ async fn opencode_catalog(
                 provider: CodingProvider::OpenCode,
                 models,
                 error: None,
+                installed: true,
             }
         }
         Err(error) => {
@@ -265,6 +280,7 @@ async fn opencode_catalog(
                 provider: CodingProvider::OpenCode,
                 models,
                 error: Some(error),
+                installed: true,
             }
         }
     }
@@ -285,6 +301,14 @@ mod tests {
     fn claude_entries_are_the_documented_aliases_in_order() {
         let ids: Vec<String> = claude_models().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec!["default", "sonnet", "opus", "haiku"]);
+    }
+
+    /// A provider whose CLI is not on `PATH` is reported as not installed; a
+    /// program that is found is installed. Neither says anything about sign-in.
+    #[test]
+    fn a_program_missing_from_path_is_not_installed() {
+        assert!(!super::runtime_installed("slashit-no-such-provider-cli-for-tests"));
+        assert!(super::runtime_installed("sh"));
     }
 
     #[tokio::test]

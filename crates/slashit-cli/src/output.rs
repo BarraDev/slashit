@@ -124,6 +124,53 @@ pub fn print_instance(data: &serde_json::Value) {
     }
 }
 
+/// The state one provider catalog is shown in. A provider whose CLI is not on
+/// `PATH` is `unconfigured`, whatever its catalog says; a failed catalog with no
+/// models is `unavailable`; a failed refresh that keeps the last good list is
+/// `stale`; a catalog that succeeded with no entries is `no models listed`.
+fn model_catalog_state(catalog: &serde_json::Value) -> &'static str {
+    if catalog["installed"].as_bool() == Some(false) {
+        return "unconfigured (CLI not found on PATH)";
+    }
+    let has_models = catalog["models"].as_array().is_some_and(|m| !m.is_empty());
+    match (catalog["error"].is_string(), has_models) {
+        (true, false) => "unavailable",
+        (true, true) => "stale (last good list kept)",
+        (false, false) => "no models listed",
+        (false, true) => "catalog available",
+    }
+}
+
+/// The catalogs `slashit models` answers with: each provider's state, the
+/// models it offers and the catalog's own error. Authentication is never
+/// checked here, and the output says so.
+pub fn print_models(data: &serde_json::Value) {
+    let Some(catalogs) = data.as_array() else {
+        return print_raw(data);
+    };
+    for catalog in catalogs {
+        let provider = catalog["provider"].as_str().unwrap_or("?");
+        let models = catalog["models"].as_array().cloned().unwrap_or_default();
+        let state = model_catalog_state(catalog);
+        println!("{provider}: {state} ({} model(s)), authentication: not checked", models.len());
+        if let Some(error) = catalog["error"].as_str() {
+            println!("  note: {error}");
+        }
+        for model in &models {
+            println!(
+                "  {:<40} {}",
+                truncate(model["id"].as_str().unwrap_or("?"), 38),
+                model["name"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    println!(
+        "\nCatalog entries are names the picker may offer, not proof of access. Claude Code\n\
+         aliases are listed without a check, and OpenCode lists what its own CLI reports.\n\
+         `unconfigured` means the provider's CLI is not on PATH; a found CLI may still be signed out."
+    );
+}
+
 /// The resolved flags, with the layer that decided each one.
 ///
 /// The source column is the point of the command: a flag whose value comes from
@@ -835,5 +882,45 @@ mod runs_report_tests {
     #[test]
     fn an_error_line_escapes_the_message() {
         assert_eq!(error_line("bad\x1b[2J"), "Error: bad\\u{1b}[2J");
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_state_tests {
+    use super::model_catalog_state;
+    use serde_json::json;
+
+    #[test]
+    fn a_failed_catalog_without_models_is_unavailable() {
+        let catalog = json!({"provider": "opencode", "models": [], "error": "opencode is not installed"});
+        assert_eq!(model_catalog_state(&catalog), "unavailable");
+    }
+
+    #[test]
+    fn a_failed_refresh_that_keeps_models_is_stale_not_unavailable() {
+        let catalog = json!({"provider": "opencode", "models": [{"id": "a/b", "name": "a/b"}], "error": "refresh failed"});
+        assert_eq!(model_catalog_state(&catalog), "stale (last good list kept)");
+    }
+
+    #[test]
+    fn a_successful_empty_catalog_says_no_models_are_listed() {
+        let catalog = json!({"provider": "opencode", "models": [], "error": null});
+        assert_eq!(model_catalog_state(&catalog), "no models listed");
+    }
+
+    #[test]
+    fn a_successful_catalog_with_models_is_available() {
+        let catalog = json!({"provider": "claude", "models": [{"id": "sonnet", "name": "Sonnet"}], "error": null, "installed": true});
+        assert_eq!(model_catalog_state(&catalog), "catalog available");
+    }
+
+    /// A missing CLI is unconfigured even when the catalog still lists aliases,
+    /// so the picker's Claude aliases are never shown as if the CLI were set up.
+    #[test]
+    fn a_provider_whose_cli_is_not_on_path_is_unconfigured_whatever_the_catalog_says() {
+        let claude = json!({"provider": "claude", "models": [{"id": "sonnet", "name": "Sonnet"}], "error": null, "installed": false});
+        assert_eq!(model_catalog_state(&claude), "unconfigured (CLI not found on PATH)");
+        let opencode = json!({"provider": "opencode", "models": [], "error": "OpenCode could not be started: not found", "installed": false});
+        assert_eq!(model_catalog_state(&opencode), "unconfigured (CLI not found on PATH)");
     }
 }
