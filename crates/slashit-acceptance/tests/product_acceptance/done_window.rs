@@ -268,8 +268,165 @@ async fn view(driver: &WebDriver, project_id: &str) -> Result<()> {
     await_done(driver, "the Board expanded after the List's Show all", |v| {
         titles_are(v, &all) && footer_is(v, &format!("{} completed shown", RECENT + OLDER), "Show only recent", "true")
     })
-    .await
-    .map(|_| ())
+    .await?;
+
+    search_and_sort_hold_across_the_footer(driver, project_id).await
+}
+
+const QUERY: &str = "older";
+const SEARCH: &str = "[data-testid=\"task-search\"]";
+const SEARCH_TOGGLE: &str = "[data-testid=\"task-search-toggle\"]";
+const SORT_STATUS: &str = "[data-testid=\"tasks-sort-status\"]";
+const BOARD_TAB: &str = "[data-testid=\"tasks-view-board\"]";
+const LIST_TAB: &str = "[data-testid=\"tasks-view-list\"]";
+
+/// The layout, the cards, the footer, the search and the sort as the page shows
+/// them, in either layout.
+const READ_STATE: &str = r#"
+const columns = document.querySelector('[data-testid="kanban-columns"]');
+if (!columns) return null;
+const list = columns.getAttribute('data-layout') === 'list';
+const text = (selector) => [...document.querySelectorAll(selector)].map((n) => n.textContent.trim());
+const footer = document.querySelector('[data-testid="done-window-footer"]');
+const input = document.querySelector('[data-testid="task-search"]');
+const status = document.querySelector('[data-testid="task-search-status"]');
+return {
+  layout: columns.getAttribute('data-layout'),
+  titles: text(list ? '[data-testid="task-row-title"]' : '[data-testid="task-title"]'),
+  footer: footer ? {
+    count: footer.querySelector('[data-testid="done-window-count"]')?.textContent.trim() ?? null,
+    label: footer.querySelector('[data-testid="done-window-toggle"]')?.textContent.trim() ?? null,
+    expanded: footer.getAttribute('data-expanded'),
+  } : null,
+  query: input ? input.value : null,
+  status: status ? status.textContent.trim() : '',
+  sort: ['tasks-sort-board-order', 'tasks-sort-status', 'tasks-sort-priority']
+    .filter((id) => document.querySelector(`[data-testid="${id}"]`)?.getAttribute('aria-pressed') === 'true'),
+};
+"#;
+
+/// The whole page at one step: its layout, cards, footer (count, label and
+/// expanded), query, status line and the one sort choice pressed.
+struct Step<'a> {
+    layout: &'a str,
+    titles: &'a [String],
+    footer: (&'a str, &'a str, &'a str),
+    query: Option<&'a str>,
+    status: &'a str,
+    sort: &'a str,
+}
+
+fn step_is(shown: &Value, step: &Step) -> bool {
+    shown["layout"] == json!(step.layout)
+        && titles_are(shown, step.titles)
+        && footer_is(shown, step.footer.0, step.footer.1, step.footer.2)
+        && shown["query"] == json!(step.query)
+        && shown["status"] == json!(step.status)
+        && shown["sort"] == json!([step.sort])
+}
+
+/// Replaces the search's query by typing, opening the search first if needed.
+async fn search_for(driver: &WebDriver, query: &str) -> Result<()> {
+    if driver.find(By::Css(SEARCH)).await.is_err() {
+        press(driver, SEARCH_TOGGLE).await?;
+    }
+    let input = ui::visible(driver, SEARCH).await?;
+    input.clear().await.context("could not empty the search box")?;
+    input.send_keys(query).await.context("could not type into the search box")
+}
+
+/// The page at one step of the search journey, under the journey's query.
+fn under_query<'a>(
+    layout: &'a str,
+    titles: &'a [String],
+    footer: (&'a str, &'a str, &'a str),
+    status: &'a str,
+    sort: &'a str,
+) -> Step<'a> {
+    Step { layout, titles, footer, query: Some(QUERY), status, sort }
+}
+
+/// A query and a sort choice hold while the footer expands and collapses and the
+/// page switches between the Board and the List. The Show all choice is saved and
+/// survives a reload; the query and the sort are not saved, so a reload clears them.
+async fn search_and_sort_hold_across_the_footer(driver: &WebDriver, project_id: &str) -> Result<()> {
+    let older: Vec<String> = (1..=OLDER).map(|n| format!("Done window older {n:02}")).collect();
+    let all: Vec<String> = (1..=RECENT)
+        .map(|n| format!("Done window recent {n:02}"))
+        .chain((1..=OLDER).map(|n| format!("Done window older {n:02}")))
+        .collect();
+    let none: Vec<String> = Vec::new();
+    let hidden_count = format!("{OLDER} older completed hidden");
+    let older_shown = format!("{OLDER} completed shown");
+    let all_shown = format!("{} completed shown", RECENT + OLDER);
+    let matched = format!("{OLDER} of {} tasks match.", RECENT + OLDER);
+    let hidden_matches = format!(
+        "No recent tasks match \u{201c}{QUERY}\u{201d}. {OLDER} older done tasks also match, hidden by the 24-hour window."
+    );
+    let status_sort = "tasks-sort-status";
+    let expanded_footer = (older_shown.as_str(), "Show only recent", "true");
+    let collapsed_footer = (hidden_count.as_str(), "Show all", "false");
+
+    // Board, expanded: the query narrows the Done column to the older Tasks it matches.
+    search_for(driver, QUERY).await?;
+    press(driver, SORT_STATUS).await?;
+    await_shown(driver, READ_STATE, "the Board expanded under the query", |v| {
+        step_is(v, &under_query("board", &older, expanded_footer, &matched, status_sort))
+    })
+    .await?;
+
+    // Collapsing keeps the query: no recent Task matches, and the line says the window hides the older matches.
+    press(driver, FOOTER_BUTTON).await?;
+    await_shown(driver, READ_STATE, "the Board collapsed under the query", |v| {
+        step_is(v, &under_query("board", &none, collapsed_footer, &hidden_matches, status_sort))
+    })
+    .await?;
+
+    // Show all again from the footer.
+    press(driver, FOOTER_BUTTON).await?;
+    await_shown(driver, READ_STATE, "the Board expanded again under the query", |v| {
+        step_is(v, &under_query("board", &older, expanded_footer, &matched, status_sort))
+    })
+    .await?;
+
+    // The List shows the same query, sort and expanded window.
+    press(driver, LIST_TAB).await?;
+    await_shown(driver, READ_STATE, "the List expanded under the query", |v| {
+        step_is(v, &under_query("list", &older, expanded_footer, &matched, status_sort))
+    })
+    .await?;
+
+    // Collapse from the List's footer, then back to the Board: both keep the query and the sort.
+    press(driver, LIST_FOOTER_BUTTON).await?;
+    await_shown(driver, READ_STATE, "the List collapsed under the query", |v| {
+        step_is(v, &under_query("list", &none, collapsed_footer, &hidden_matches, status_sort))
+    })
+    .await?;
+    press(driver, BOARD_TAB).await?;
+    await_shown(driver, READ_STATE, "the Board collapsed after the List", |v| {
+        step_is(v, &under_query("board", &none, collapsed_footer, &hidden_matches, status_sort))
+    })
+    .await?;
+
+    // Show all from the Board, then reload: the saved Show all choice is applied,
+    // and the query and the sort, which are not saved, are cleared.
+    press(driver, FOOTER_BUTTON).await?;
+    await_shown(driver, READ_STATE, "the Board expanded before the reload", |v| {
+        step_is(v, &under_query("board", &older, expanded_footer, &matched, status_sort))
+    })
+    .await?;
+    open_board(driver, project_id).await?;
+    let reloaded = Step {
+        layout: "board",
+        titles: &all,
+        footer: (all_shown.as_str(), "Show only recent", "true"),
+        query: None,
+        status: "",
+        sort: "tasks-sort-board-order",
+    };
+    await_shown(driver, READ_STATE, "the Board after a reload with Show all saved", |v| step_is(v, &reloaded))
+        .await
+        .map(|_| ())
 }
 
 /// Every control the window adds sits in the Done column's scrolling content:

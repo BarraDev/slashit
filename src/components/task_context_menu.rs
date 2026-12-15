@@ -92,9 +92,9 @@ pub fn TaskContextMenu(
                     // expecting the task where this card showed it.
                     let seen_in = task_clone.status.clone();
                     match enqueue_task(task_clone.id.to_string(), seen_in).await {
-                        Ok(EnqueueOutcome::Queued(_)) => {
+                        Ok(EnqueueOutcome::Queued(queued)) => {
                             toast::success(format!("'{}' added to queue", task_clone.title));
-                            on_move.run((task_clone, TaskStatus::Queue));
+                            on_move.run((queued, TaskStatus::Queue));
                         }
                         // The card was behind: nothing was changed. Show the
                         // task where it really is.
@@ -180,9 +180,9 @@ pub fn TaskContextMenu(
                 
                 spawn_local(async move {
                     match reorder_task(task_clone.id.to_string(), Some(status.clone()), 0).await {
-                        Ok(Some(_)) => {
+                        Ok(Some(updated)) => {
                             toast::success(format!("Moved to {}", column_title(&status)));
-                            on_move.run((task_clone, status));
+                            on_move.run((updated, status));
                         }
                         _ => {
                             toast::error("Failed to move task".to_string());

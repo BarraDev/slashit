@@ -406,19 +406,29 @@ pub fn Kanban(
     let search_status = Signal::derive(move || {
         search.with(|query| {
             shown_tasks.with(|shown| {
-                let hidden_selected = selected_tasks_signal.with(|selected| {
+                // A selected Task the view does not show is hidden by the search
+                // when it does not match the query, and by the window otherwise.
+                let (hidden_selected_search, hidden_selected_window) = selected_tasks_signal.with(|selected| {
                     tasks_signal.with(|all| {
                         selected
                             .iter()
-                            .filter(|id| all.iter().any(|t| t.id == **id) && !shown.iter().any(|t| t.id == **id))
-                            .count()
+                            .filter_map(|id| all.iter().find(|t| t.id == *id))
+                            .filter(|t| !shown.iter().any(|s| s.id == t.id))
+                            .fold((0, 0), |(search, window), t| {
+                                if task_search::matches(t, query) {
+                                    (search, window + 1)
+                                } else {
+                                    (search + 1, window)
+                                }
+                            })
                     })
                 });
                 task_search::status_text(
                     query,
                     shown.len(),
                     tasks_signal.with(Vec::len),
-                    hidden_selected,
+                    hidden_selected_search,
+                    hidden_selected_window,
                     hidden_done.get(),
                 )
             })
@@ -515,12 +525,14 @@ pub fn Kanban(
         }
     });
 
-    // Context menu move handler - update local state
+    // Context menu move handler - update local state. The payload is the
+    // Task as the backend returned it, so its activity carries the move.
     let on_context_move = Callback::new({
         move |(task, new_status): (Task, TaskStatus)| {
             set_tasks_signal.update(|tasks| {
                 if let Some(t) = tasks.iter_mut().find(|t| t.id == task.id) {
                     t.status = new_status;
+                    adopt_move_activity(t, &task);
                 }
             });
         }
@@ -3040,6 +3052,7 @@ fn KanbanColumn(
                                     let task_title = task.title.clone();
                                     task.status = updated_task.status.clone();
                                     task.position = updated_task.position;
+                                    adopt_move_activity(task, &updated_task);
                                     if !is_same_column {
                                         toast::success(format!("Moved '{}' to {:?}", task_title, new_status));
                                     }
@@ -4101,9 +4114,17 @@ fn KanbanTaskCard(
     }
 }
 
+/// Takes the activity the backend recorded for an accepted move. The Recent Done
+/// window reads the latest move into Done from it, so a local copy that kept the
+/// old activity would hide a Task just moved into Done.
+fn adopt_move_activity(local: &mut Task, moved: &Task) {
+    local.activity = moved.activity.clone();
+}
+
 #[cfg(test)]
 mod tests {
     use super::approved_after_decision_change;
+    use super::adopt_move_activity;
     use super::comment_copy_text;
     use crate::models::task::{PrCommentKind, PrReviewComment};
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
@@ -5047,5 +5068,38 @@ mod tests {
         slashit_activity::record(&mut local.activity, chrono::Utc::now(), slashit_activity::Kind::CompletedLocally {});
         assert!(local.completed_locally());
         assert!(!offers_pr_sync(&local, false));
+    }
+
+    /// The activity of a Task that reached Done at each of `done_at`.
+    fn reached_done(done_at: &[&str]) -> Vec<slashit_activity::Entry> {
+        let entries: Vec<_> = done_at
+            .iter()
+            .enumerate()
+            .map(|(i, at)| {
+                serde_json::json!({
+                    "seq": i + 1, "at": at,
+                    "kind": { "type": "moved", "from": "human_review", "to": "done" }
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::Value::Array(entries)).unwrap()
+    }
+
+    #[test]
+    fn a_task_moved_into_done_from_the_board_is_recent_at_once() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-06-10T12:00:00Z".parse().unwrap();
+        // Done a week ago, so the window hides it.
+        let mut local = column_task(7, "older");
+        local.status = TaskStatus::Done;
+        local.activity = reached_done(&["2026-06-03T12:00:00Z"]);
+        assert!(done_window::is_older_done(&local, now));
+
+        // The backend records the move into Done just now and returns the Task.
+        let mut moved = local.clone();
+        moved.activity = reached_done(&["2026-06-03T12:00:00Z", "2026-06-10T11:00:00Z"]);
+        adopt_move_activity(&mut local, &moved);
+
+        assert!(!done_window::is_older_done(&local, now), "the board shows it without a refresh");
+        assert_eq!(done_window::visible_tasks(std::slice::from_ref(&local), "", false, now).len(), 1);
     }
 }
