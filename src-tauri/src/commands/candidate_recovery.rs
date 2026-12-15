@@ -337,7 +337,7 @@ async fn push_remote_refusal(dir: &Path, branch: &str) -> Option<String> {
     }
 }
 
-async fn diff_names(repo: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
+pub(crate) async fn diff_names(repo: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
     let mut names = restack::git_entries(
         repo,
         &[

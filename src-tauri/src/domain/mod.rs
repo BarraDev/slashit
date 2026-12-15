@@ -20,6 +20,7 @@ pub mod jira;
 pub mod storage_usage;
 pub mod integration;
 pub mod publication;
+pub mod delivery_reconciliation;
 pub mod pr_reply_history;
 pub mod pr_reply_stage;
 
