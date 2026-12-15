@@ -13,7 +13,7 @@ use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
 use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
-use crate::components::done_window;
+use crate::components::done_window::{self, DoneWindowToggle};
 use crate::components::task_list::TaskList;
 use crate::components::task_sort::{compare_tasks, TaskSort, TaskSortControls};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
@@ -396,6 +396,13 @@ pub fn Kanban(
         };
         search.with(|query| tasks_signal.with(|all| done_window::hidden_matches(all, query, now)))
     });
+    // Done Tasks the window hides, searched or not: the Done toggle's count.
+    let older_done = Memo::new(move |_| {
+        let now = clock.get();
+        tasks_signal.with(|all| done_window::older_done_count(all, now))
+    });
+    let show_all_done = board_prefs.show_all_done;
+    let on_set_show_all_done = Callback::new(move |show: bool| board_prefs.set_show_all_done(show));
     let search_status = Signal::derive(move || {
         search.with(|query| {
             shown_tasks.with(|shown| {
@@ -810,6 +817,9 @@ pub fn Kanban(
                     <TaskList
                         tasks=shown_tasks.into()
                         total=Signal::derive(move || tasks_signal.with(Vec::len))
+                        older_done=older_done.into()
+                        show_all_done=show_all_done.into()
+                        on_set_show_all_done=on_set_show_all_done
                         sort=task_sort.into()
                         on_task_click=on_task_click
                         set_show_context_menu=set_show_context_menu
@@ -830,6 +840,9 @@ pub fn Kanban(
                             shown=shown_tasks.into()
                             query=search.into()
                             window_now=window_now.into()
+                            older_done=older_done.into()
+                            show_all_done=show_all_done.into()
+                            on_set_show_all_done=on_set_show_all_done
                             sort=task_sort.into()
                             dragged_task=dragged_task.into()
                             set_dragged_task=set_dragged_task
@@ -2942,6 +2955,10 @@ fn KanbanColumn(
     query: Signal<String>,
     /// The clock the recent-Done window judges by; None under Show all.
     window_now: Signal<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Done Tasks older than the window, for the Done column's toggle.
+    older_done: Signal<usize>,
+    show_all_done: Signal<bool>,
+    on_set_show_all_done: Callback<bool>,
     /// How the column orders its cards. Drops still land by saved position.
     sort: Signal<TaskSort>,
     dragged_task: Signal<Option<(String, TaskStatus)>>,
@@ -3241,6 +3258,9 @@ fn KanbanColumn(
                                 {task_count}
                             </span>
                         </div>
+                        {(status == TaskStatus::Done).then(|| view! {
+                            <DoneWindowToggle older=older_done show_all=show_all_done on_set_show_all=on_set_show_all_done />
+                        })}
                     </div>
                     <p class="text-xs text-white/40 mt-1">{column_clone.description}</p>
                     {(status == TaskStatus::Queue).then(|| view! { <NewWorkPauseNotice testid="new-work-paused"/> })}

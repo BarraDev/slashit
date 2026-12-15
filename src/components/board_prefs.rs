@@ -195,26 +195,6 @@ pub fn BoardPrefsToggle(prefs: BoardPrefs) -> impl IntoView {
                     "Compact"
                 </button>
             </div>
-            <div role="group" aria-label="Done tasks shown" class="flex items-center gap-0.5 p-0.5 rounded-lg bg-white/5">
-                <button
-                    type="button"
-                    data-testid="tasks-done-recent"
-                    aria-pressed=move || (!prefs.show_all_done.get()).to_string()
-                    class=move || segment(!prefs.show_all_done.get())
-                    on:click=move |_| prefs.set_show_all_done(false)
-                >
-                    "Recent done"
-                </button>
-                <button
-                    type="button"
-                    data-testid="tasks-done-all"
-                    aria-pressed=move || prefs.show_all_done.get().to_string()
-                    class=move || segment(prefs.show_all_done.get())
-                    on:click=move |_| prefs.set_show_all_done(true)
-                >
-                    "Show all"
-                </button>
-            </div>
         </div>
     }
 }

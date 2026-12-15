@@ -72,6 +72,48 @@ pub fn hidden_matches(tasks: &[Task], query: &str, now: DateTime<Utc>) -> usize 
         .count()
 }
 
+/// How many Done Tasks the window hides, whatever the search says.
+pub fn older_done_count(tasks: &[Task], now: DateTime<Utc>) -> usize {
+    tasks.iter().filter(|t| is_older_done(t, now)).count()
+}
+
+const FOCUS_RING: &str = "outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60";
+
+/// The control that switches the Done window, shown with the Done Tasks it
+/// affects: "Show all" while older ones are hidden, "Show recent" once Show all
+/// is on. It is omitted when it would change nothing, and disabled when no
+/// older Done Task exists to show or hide.
+#[component]
+pub fn DoneWindowToggle(
+    /// Done Tasks older than the window, shown or not.
+    older: Signal<usize>,
+    show_all: Signal<bool>,
+    on_set_show_all: Callback<bool>,
+) -> impl IntoView {
+    move || {
+        (show_all.get() || older.get() > 0).then(|| {
+            let count = older.get();
+            let label = if show_all.get() { "Show recent" } else { "Show all" };
+            view! {
+                <div class="flex items-center gap-2">
+                    <span class="text-xs text-white/40" data-testid="done-window-count">
+                        {format!("{count} older done")}
+                    </span>
+                    <button
+                        type="button"
+                        data-testid="done-window-toggle"
+                        disabled={count == 0}
+                        class=format!("flex-shrink-0 px-2 py-1 rounded-lg bg-white/5 border border-white/10 text-xs text-white/70 hover:text-white/90 disabled:opacity-40 disabled:hover:text-white/70 {FOCUS_RING}")
+                        on:click=move |_| on_set_show_all.run(!show_all.get_untracked())
+                    >
+                        {label}
+                    </button>
+                </div>
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +359,49 @@ mod tests {
             query.set(String::new());
             assert_eq!(shown.get_untracked().len(), 1, "only the backlog Task is recent");
         });
+    }
+
+    /// The toggle as the Done column and the List render it.
+    fn toggle_html(older: usize, show_all: bool) -> String {
+        let owner = Owner::new();
+        owner.with(|| {
+            let on_set = Callback::new(|_: bool| {});
+            view! {
+                <DoneWindowToggle
+                    older=Signal::stored(older)
+                    show_all=Signal::stored(show_all)
+                    on_set_show_all=on_set
+                />
+            }
+            .to_html()
+        })
+    }
+
+    #[test]
+    fn the_toggle_offers_show_all_while_older_done_tasks_are_hidden() {
+        let html = toggle_html(2, false);
+        assert!(html.contains("data-testid=\"done-window-toggle\""));
+        assert!(html.contains(">Show all<"));
+        assert!(html.contains("2 older done"));
+        assert!(!html.contains(" disabled "));
+    }
+
+    #[test]
+    fn the_toggle_offers_show_recent_once_show_all_is_on() {
+        let html = toggle_html(2, true);
+        assert!(html.contains(">Show recent<"));
+        assert!(!html.contains(" disabled "));
+    }
+
+    #[test]
+    fn the_toggle_is_omitted_when_showing_all_would_change_nothing() {
+        assert!(!toggle_html(0, false).contains("done-window-toggle"));
+    }
+
+    #[test]
+    fn the_toggle_stays_disabled_under_show_all_when_no_older_done_task_exists() {
+        let html = toggle_html(0, true);
+        assert!(html.contains(">Show recent<"));
+        assert!(html.contains(" disabled "));
     }
 }
