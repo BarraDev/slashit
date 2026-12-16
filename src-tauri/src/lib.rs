@@ -503,6 +503,7 @@ pub fn run() {
             remove_project,
             update_project,
             set_project_pr_review_defaults,
+            set_coordinator_model,
             get_project_path,
             attach_project_to_workspace,
             detach_project_from_workspace,

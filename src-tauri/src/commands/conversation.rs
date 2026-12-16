@@ -539,7 +539,7 @@ async fn answer_human_message(
     };
     let answer = coordinator_turn(state, &executor, &correlation, prior_history, &prompt, limits, |prompt| ClaudeRunConfig {
         prompt, working_dir: working_directory.path.clone(), tools: ToolAccess::ReadOnly, max_turns: Some(4), max_budget_usd: None,
-        session_id: None, resume_session: None, model: Some(project.agent_config.model.clone().unwrap_or_else(|| "sonnet".into())),
+        session_id: None, resume_session: None, model: Some(project.coordinator_effective_model()),
         system_prompt: Some(COORDINATOR_SYSTEM_PROMPT.into()),
         append_system_prompt: None, disable_mcp: true, additional_dirs: vec![], isolate_customizations: false,
         json_schema: Some(crate::domain::conversation::coordinator_output_schema()),
@@ -1306,7 +1306,7 @@ async fn continue_from_worker_result(
     };
     let (output, run_lease, mut turn_end) = coordinator_turn(state, &executor, &correlation, &conversation, &prompt, limits, |prompt| ClaudeRunConfig {
         prompt, working_dir: working_directory.path.clone(), tools: ToolAccess::ReadOnly, max_turns: Some(4), max_budget_usd: None,
-        session_id: None, resume_session: None, model: Some(project.agent_config.model.clone().unwrap_or_else(|| "sonnet".into())),
+        session_id: None, resume_session: None, model: Some(project.coordinator_effective_model()),
         system_prompt: Some(FOLLOW_UP_SYSTEM_PROMPT.into()),
         append_system_prompt: None, disable_mcp: true, additional_dirs: vec![], isolate_customizations: false,
         json_schema: Some(crate::domain::conversation::coordinator_output_schema()),
@@ -1829,6 +1829,7 @@ mod tests {
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
                     pr_review_defaults: Default::default(),
+                    coordinator_model: None,
                 },
             );
             let mut task = board_task(project_id, TaskStatus::Error);
@@ -2002,6 +2003,7 @@ mod tests {
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
                     pr_review_defaults: Default::default(),
+                    coordinator_model: None,
                 },
             );
             let task = board_task(project_id, TaskStatus::Backlog);
@@ -2319,6 +2321,7 @@ mod tests {
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
                     pr_review_defaults: Default::default(),
+                    coordinator_model: None,
                 },
             );
             let mut task = board_task(project_id, TaskStatus::Error);
@@ -2700,6 +2703,7 @@ mod tests {
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
                     pr_review_defaults: Default::default(),
+                    coordinator_model: None,
                 },
             );
             let app = tauri::test::mock_app();

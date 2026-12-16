@@ -501,6 +501,7 @@ fn materialize(payload: Payload) -> Result<Materialized, BundleError> {
         updated_at: p.updated_at,
         removed_at: None,
         pr_review_defaults: Default::default(),
+        coordinator_model: None,
     };
 
     let mut normalization = Vec::new();

@@ -94,6 +94,7 @@ pub(super) fn project(repository: Option<Uuid>) -> Project {
         updated_at: at(),
         removed_at: None,
         pr_review_defaults: Default::default(),
+        coordinator_model: None,
     }
 }
 

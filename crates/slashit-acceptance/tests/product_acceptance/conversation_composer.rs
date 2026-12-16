@@ -237,3 +237,116 @@ async fn a_draft_saved_elsewhere_is_offered_for_choice_and_typed_text_is_never_o
     }.await;
     context.finish(outcome);
 }
+
+const COORDINATOR_SELECTOR: &str = "[data-testid=\"coordinator-model-selector\"]";
+const COORDINATOR_INPUT_ID: &str = "coordinator-model-input";
+/// The DOM option id for the "haiku" alias row in the coordinator model picker.
+const HAIKU_OPTION_ID: &str = "coordinator-model-input-option-haiku";
+
+/// Wait until `get_project` reports the coordinator_model field equals `expected`.
+async fn await_coordinator_model(driver: &WebDriver, project_id: &str, expected: Option<&str>) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let project = ui::invoke(driver, "get_project", json!({ "id": project_id })).await?;
+        let stored = project["coordinator_model"].as_str();
+        if stored == expected { return Ok(()); }
+        if started.elapsed() > ui::ELEMENT_TIMEOUT {
+            bail!("coordinator_model never reached {expected:?}; it is {stored:?}: {project}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Open the coordinator model listbox and choose the row identified by `option_id`.
+async fn pick_coordinator_model(driver: &WebDriver, option_id: &str) -> Result<()> {
+    // Scroll the input into view and click to open the list.
+    driver
+        .execute(
+            "document.getElementById(arguments[0])?.scrollIntoView({ block: 'center' });",
+            vec![json!(COORDINATOR_INPUT_ID)],
+        )
+        .await
+        .context("could not scroll the coordinator model input into view")?;
+    driver
+        .find(By::Id(COORDINATOR_INPUT_ID))
+        .await
+        .context("the coordinator model input is missing")?
+        .click()
+        .await
+        .context("could not open the coordinator model list")?;
+    // Wait for the row to appear, then click it.
+    let started = Instant::now();
+    loop {
+        let row = driver.find(By::Id(option_id)).await;
+        if let Ok(element) = row {
+            element.click().await.context("could not click the coordinator model row")?;
+            return Ok(());
+        }
+        if started.elapsed() > ui::ELEMENT_TIMEOUT {
+            bail!("the coordinator model option {option_id:?} never appeared");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The coordinator model selector is shown in the Project Conversation composer,
+/// a selection persists across restart, and the saved model is passed to the next
+/// Coordinator invocation.
+#[tokio::test(flavor = "multi_thread")]
+async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocation() {
+    let context = TestContext::new("coordinator_model_selector").expect("harness setup");
+    let agent = coordinator_fixture(&context, "Coordinator model reply.").expect("fake Claude");
+
+    let outcome = async {
+        let session = context.start_session("coordinator-model-selector").await?;
+        let project_id = create_zero_task_project(session.driver(), "Coordinator Model").await?;
+        open_conversations(session.driver(), &project_id).await?;
+
+        // The selector is visible in the composer.
+        ui::visible(session.driver(), COORDINATOR_SELECTOR).await
+            .context("the coordinator model selector is not in the composer")?;
+
+        // No coordinator model is configured on a fresh Project.
+        await_coordinator_model(session.driver(), &project_id, None).await?;
+
+        // Pick "haiku" from the selector. The save is automatic.
+        pick_coordinator_model(session.driver(), HAIKU_OPTION_ID).await?;
+        await_coordinator_model(session.driver(), &project_id, Some("haiku")).await?;
+
+        // The selection is independent of Worker settings; agent_config.model stays unset.
+        let project = ui::invoke(session.driver(), "get_project", json!({ "id": project_id })).await?;
+        if project["agent_config"]["model"] != Value::Null && project["agent_config"]["model"] != json!("") {
+            bail!("setting the Coordinator model changed agent_config.model: {project}");
+        }
+
+        // The selection survives an application restart.
+        context.close_session(session, "coordinator-model-selector", &Ok(())).await?;
+        let restarted = context.start_session("coordinator-model-selector-restart").await?;
+        open_conversations(restarted.driver(), &project_id).await?;
+        await_coordinator_model(restarted.driver(), &project_id, Some("haiku")).await?;
+
+        // The next Coordinator invocation uses the saved model.
+        let invocations_before = agent.invocation_count()?;
+        let input = ui::visible(restarted.driver(), INPUT).await?;
+        input.click().await?;
+        input.send_keys("Select model test").await?;
+        ui::visible(restarted.driver(), SEND).await?.click().await?;
+        await_idle_with_human_count(restarted.driver(), &project_id, 1).await?;
+
+        let invocations = agent.invocations()?;
+        let new_runs: Vec<_> = invocations.iter().skip(invocations_before)
+            .filter(|inv| inv.prompt.is_some())
+            .collect();
+        if new_runs.is_empty() {
+            bail!("no Coordinator run was recorded after the model selection");
+        }
+        let run_model = new_runs[0].flag("--model").map(|m| m.to_string_lossy().into_owned());
+        if run_model.as_deref() != Some("haiku") {
+            bail!("the Coordinator was not invoked with --model haiku; got {run_model:?}");
+        }
+
+        context.close_session(restarted, "coordinator-model-selector-restart", &Ok(())).await?;
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    context.finish(outcome);
+}

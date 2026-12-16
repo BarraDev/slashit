@@ -2235,6 +2235,7 @@ pub(super) mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
 
@@ -2365,6 +2366,7 @@ pub(super) mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
 
@@ -2524,6 +2526,7 @@ pub(super) mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
 
@@ -2612,6 +2615,7 @@ pub(super) mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
         ctx.projects.write().await.insert(
             with_repo_id,
@@ -3538,6 +3542,7 @@ mod task_configuration_writes {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         }
     }
 
@@ -4505,6 +4510,7 @@ mod import_lock_order {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         }
     }
 

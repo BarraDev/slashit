@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::components::attention::AttentionChip;
 use crate::components::conversation_composer::{self as composer, send_hint, shortcut_keys, KeyAction};
+use crate::components::coordinator_model_selector::CoordinatorModelSelector;
 use crate::components::markdown::render_chat_markdown;
 use crate::components::task_activity::{compact_time, local_offset_at, OffsetAt};
 use crate::models::{ConversationActionStatus, ConversationEntryKind, ConversationExecution, ConversationExecutionResult, ConversationExecutionState, ConversationFieldChange, ConversationHumanAction, ConversationPendingSend, ConversationProjectAction, ConversationProjectActionOutcome, ConversationProjectActionStatus, ConversationRole, ConversationSnapshot, ConversationTaskMutation, SendShortcut};
@@ -937,6 +938,10 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                 {move || snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value)).then(|| view! {
                     <p data-testid="conversation-awaiting-mediation" class="mb-2 shrink-0 text-xs text-amber-100/80">"A saved Worker result must be reviewed before you send another message."</p>
                 })}
+                <CoordinatorModelSelector
+                    project_id=project_id.clone()
+                    coordinator_live=Signal::derive(move || snapshot.get().is_some_and(|value| value.coordinator_live || value.worker_live))
+                />
                 <form class="flex shrink-0 items-end gap-2" on:submit=move |event: web_sys::SubmitEvent| { event.prevent_default(); on_send.run(()); }>
                     <textarea data-testid="conversation-message-input" class="min-h-16 flex-1 rounded-lg border border-white/10 bg-black/30 p-3 text-sm text-white" placeholder="Ask about this Project…" aria-describedby="conversation-send-hint" attr:aria-keyshortcuts=move || shortcut_keys(shortcut.get(), composer::is_macos()) prop:value=draft disabled=move || snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value)) on:input=move |event| { let text = event_target_value(&event); composer::set_draft_text(&key_project, text.clone()); set_draft.set(text); } on:keydown=on_key_down></textarea>
                     <button data-testid="conversation-send" type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium" disabled=move || {
