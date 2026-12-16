@@ -115,7 +115,7 @@ enum Commands {
     Request {
         /// Task ID
         task_id: String,
-        #[arg(value_parser = ["approve", "open-pr"])]
+        #[arg(value_parser = ["approve", "open-pr", "request-changes"])]
         operation: String,
         /// Full object ID of the commit, as `slashit review` reports it
         #[arg(long)]
@@ -123,6 +123,27 @@ enum Commands {
         /// The name you give yourself, shown to the person and recorded
         #[arg(long)]
         actor: String,
+        /// For request-changes: the feedback you propose. The person may edit
+        /// it before confirming
+        #[arg(long)]
+        feedback: Option<String>,
+    },
+    /// Send a Task in Human Review back with your feedback (a Human's command)
+    ///
+    /// Shows the Task, its candidate commit and pull request, and asks you to
+    /// type `yes` on the terminal; there is no flag that skips the question.
+    /// The Task moves to Queue and runs again with the feedback, exactly as
+    /// Request Changes in the Task Drawer does. Nothing is approved, published,
+    /// pushed or merged. A Task that is not in Human Review, is approved, is
+    /// running, or whose branch moved after it was shown is refused. A
+    /// published Task must first be reopened with Review again in the Task
+    /// Drawer. Auto Promote and the queue policy apply as usual.
+    RequestChanges {
+        /// Task ID
+        task_id: String,
+        /// What the next run has to change
+        #[arg(long)]
+        feedback: String,
     },
     /// Open the pull request a person authorized
     ///
@@ -401,7 +422,12 @@ async fn main() -> Result<()> {
     }
     let mut cli = cli;
     resolve_task_refs(&mut cli.command, &options).await;
-    let request = request_for(&cli.command)?;
+    let request = match &cli.command {
+        Commands::RequestChanges { task_id, feedback } => {
+            confirmed_changes_request(task_id, feedback, &options).await?
+        }
+        command => request_for(command)?,
+    };
     if let IpcRequest::Quiesce { operation } = &request {
         // Printed before the send: if the reply is lost after the instance
         // closed admission, this is the only way to name the operation to resume.
@@ -479,6 +505,7 @@ fn task_refs(command: &mut Commands) -> Vec<&mut String> {
         | Commands::Delivery { task_id }
         | Commands::PrReview { task_id, .. }
         | Commands::Request { task_id, .. }
+        | Commands::RequestChanges { task_id, .. }
         | Commands::OpenPr { task_id, .. }
         | Commands::Move { task_id, .. }
         | Commands::Edit { task_id, .. }
@@ -573,6 +600,52 @@ fn generated_operation_id() -> String {
     format!("cli-{}-{nanos:x}", std::process::id())
 }
 
+/// Read the Task, show what would happen and ask the person on the terminal.
+/// Only a typed `yes` produces the request; anything else exits unchanged.
+async fn confirmed_changes_request(
+    task_id: &str,
+    feedback: &str,
+    options: &ClientOptions,
+) -> Result<IpcRequest> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let read = |request: IpcRequest| async move {
+        let response = slashit_ipc::client::send(&request, options).await?;
+        if !response.ok {
+            let msg = response.error.unwrap_or_else(|| "Unknown error".to_string());
+            eprintln!("{}", output::error_line(&msg));
+            std::process::exit(1);
+        }
+        Ok::<_, anyhow::Error>(response.data)
+    };
+    let review = read(IpcRequest::GetReviewState { task_id: task_id.to_string() }).await?;
+    let delivery = read(IpcRequest::GetDeliveryState { task_id: task_id.to_string() }).await?;
+    let confirmation = match slashit::request_changes::confirmation(feedback, &review, &delivery) {
+        Ok(confirmation) => confirmation,
+        Err(reason) => {
+            eprintln!("{}", output::error_line(&reason));
+            std::process::exit(1);
+        }
+    };
+    println!("{}", confirmation.summary);
+    if !std::io::stdin().is_terminal() {
+        eprintln!("{}", output::error_line("Confirmation needs a terminal; nothing was requested."));
+        std::process::exit(1);
+    }
+    print!("Type yes to request these changes: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if answer.trim() != "yes" {
+        eprintln!("Cancelled; nothing was requested.");
+        std::process::exit(1);
+    }
+    Ok(IpcRequest::RequestChanges {
+        task_id: task_id.to_string(),
+        feedback: confirmation.feedback,
+        commit: confirmation.commit,
+    })
+}
+
 /// The request a command sends to the running instance. `main` answers the
 /// daemon status check itself, so it never reaches this mapping.
 fn request_for(command: &Commands) -> Result<IpcRequest> {
@@ -597,12 +670,18 @@ fn request_for(command: &Commands) -> Result<IpcRequest> {
         Commands::PrReview { task_id, .. } => IpcRequest::GetPrCommentReview {
             task_id: task_id.clone(),
         },
-        Commands::Request { task_id, operation, commit, actor } => IpcRequest::RequestOperation {
-            task_id: task_id.clone(),
-            operation: operation.clone(),
-            commit: commit.clone(),
-            actor: actor.clone(),
-        },
+        Commands::Request { task_id, operation, commit, actor, feedback } => {
+            IpcRequest::RequestOperation {
+                task_id: task_id.clone(),
+                operation: operation.clone(),
+                commit: commit.clone(),
+                actor: actor.clone(),
+                feedback: feedback.clone(),
+            }
+        }
+        Commands::RequestChanges { .. } => {
+            anyhow::bail!("request-changes is confirmed with a person before it is sent")
+        }
         Commands::OpenPr { task_id, request, actor } => IpcRequest::OpenPr {
             task_id: task_id.clone(),
             request_id: request.clone(),
@@ -835,6 +914,17 @@ mod dispatch_tests {
         match request_for_args(&args) {
             IpcRequest::RequestOperation { operation, commit, actor, .. } => {
                 assert_eq!((operation.as_str(), commit.as_str(), actor.as_str()), ("open-pr", "c0", "a"));
+            }
+            other => panic!("request mapped to {other:?}"),
+        }
+        let args = [
+            "slashit", "request", TASK, "request-changes", "--commit", "c0", "--actor", "a",
+            "--feedback", "fix x",
+        ];
+        match request_for_args(&args) {
+            IpcRequest::RequestOperation { operation, feedback, .. } => {
+                assert_eq!(operation, "request-changes");
+                assert_eq!(feedback.as_deref(), Some("fix x"));
             }
             other => panic!("request mapped to {other:?}"),
         }

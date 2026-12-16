@@ -899,6 +899,23 @@ async fn request_changes(
     task_id: Uuid,
     feedback: &str,
 ) -> Result<Task, String> {
+    request_changes_bound(state, task_id, feedback, None, None).await
+}
+
+/// The one Request Changes workflow, for the Task Drawer, the CLI and a
+/// Human's confirmation of an agent's proposal.
+///
+/// `shown_commit` is the commit the person was shown: the branch must still be
+/// there. `confirming` names an agent request this call decides; the decision
+/// is recorded in the same write that sends the Task back, so it is never
+/// recorded without the change request or the other way round.
+pub(crate) async fn request_changes_bound(
+    state: &crate::AppState,
+    task_id: Uuid,
+    feedback: &str,
+    shown_commit: Option<&str>,
+    confirming: Option<Uuid>,
+) -> Result<Task, String> {
     let feedback = feedback.trim().to_string();
     if feedback.is_empty() {
         return Err("Describe the changes you want before requesting them.".to_string());
@@ -918,6 +935,23 @@ async fn request_changes(
             "These changes are already approved, so changes cannot be requested for them."
                 .to_string(),
         );
+    }
+    if let Some(shown) = shown_commit {
+        let tip = crate::commands::integration::tip_to_approve(state, &task).await;
+        shown_tip_is_current(task.branch_name.is_some(), Some(shown), tip.as_deref())
+            .map_err(|e| e.replace("nothing was approved", "no changes were requested"))?;
+    }
+    if let Some(request_id) = confirming {
+        let waiting = task.agent_requests.iter().any(|r| {
+            r.id == request_id
+                && r.operation == crate::domain::agent_request::RequestedOperation::RequestChanges
+                && Some(r.commit.as_str()) == shown_commit
+                && r.state(&task, None, chrono::Utc::now())
+                    == crate::domain::agent_request::RequestState::Pending
+        });
+        if !waiting {
+            return Err("This request is no longer waiting for a decision.".to_string());
+        }
     }
     // Refused before any owner is ended and before the feedback is written, so
     // a Task with unfinished cleanup, restack, recovery or integration work
@@ -946,6 +980,23 @@ async fn request_changes(
         let Some(t) = staged.get_mut(&task_id) else { return };
         if t.status != TaskStatus::HumanReview || t.human_review.is_approved() {
             return;
+        }
+        if let Some(request_id) = confirming {
+            use crate::domain::agent_request::{HumanDecision, RequestState};
+            let waiting = t.agent_requests.iter().any(|r| {
+                r.id == request_id && r.state(t, None, now) == RequestState::Pending
+            });
+            if !waiting {
+                return;
+            }
+            if let Some(r) = t.agent_requests.iter_mut().find(|r| r.id == request_id) {
+                r.decision = Some(HumanDecision {
+                    authorized: true,
+                    decided_at: now,
+                    feedback: Some(feedback.clone()),
+                    expires_at: None,
+                });
+            }
         }
         t.human_review.push(HumanReviewDecision::ChangesRequested, Some(feedback.clone()), now);
         t.human_review.pr_error = None;

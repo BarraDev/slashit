@@ -144,7 +144,8 @@ slashit runs TASK_ID                        # Show one Task's recent execution e
 slashit review TASK_ID                      # Review state as JSON
 slashit delivery TASK_ID                    # Delivery state as JSON
 slashit pr-review TASK_ID [--markdown FILE] # PR Comment Review findings (read-only; --json for all fields)
-slashit request TASK_ID approve --commit SHA --actor NAME   # Ask a person (or: open-pr)
+slashit request TASK_ID approve --commit SHA --actor NAME   # Ask a person (or: open-pr, request-changes --feedback TEXT)
+slashit request-changes TASK_ID --feedback TEXT            # Human: send a Human Review Task back (asks to confirm)
 slashit open-pr TASK_ID --request ID --actor NAME           # Use a person's authorization once
 slashit create --project ID "Task title"    # Create task
 slashit move TASK_ID queue                  # Move task to status

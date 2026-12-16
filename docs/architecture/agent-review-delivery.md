@@ -11,7 +11,8 @@ A person makes every approval and publication decision.
 | `slashit review <task>` | `GetReviewState` | reads decisions, approval coverage, branch commit, requests (JSON) |
 | `slashit delivery <task>` | `GetDeliveryState` | reads the pull request, failures, requests to open one (JSON) |
 | `slashit pr-review <task> [--markdown <file>]` | `GetPrCommentReview` | reads the PR Comment Review: findings, overrides, approvals, fix and reply evidence, and whether the analyzed head is current (JSON or Markdown) |
-| `slashit request <task> approve\|open-pr --commit <sha> --actor <name>` | `RequestOperation` | files a question for a person |
+| `slashit request <task> approve\|open-pr\|request-changes --commit <sha> --actor <name> [--feedback <text>]` | `RequestOperation` | files a question for a person; `request-changes` requires `--feedback` |
+| `slashit request-changes <task> --feedback <text>` | `RequestChanges` | a Human's command: shows the Task, candidate, pull request and result, asks for a typed `yes` on the terminal, then sends the Task back |
 | `slashit open-pr <task> --request <id> --actor <name>` | `OpenPr` | spends one authorization |
 
 There is no verb that decides a request, and no `approve_task` over IPC.
@@ -26,7 +27,31 @@ carries a `finding_id` derived from the stored plan (`<kind>:<comment id>`, or
 `item:<position>` for a finding with no comment), so two reads of the same plan
 name it alike. The Markdown export is written by the CLI process to a new file;
 the instance writes nothing.
-Request Changes, merging and force pushes are not reachable this way.
+Merging and force pushes are not reachable this way.
+
+### Request Changes
+
+An agent's `request-changes` request carries proposed feedback and is bound like
+the others (Task, full commit, current Human Review arrival). Filing it changes
+no lifecycle state. It is eligible only while the Task is in Human Review with
+no decision in the current arrival, so a published Task qualifies only after
+Review again opened a fresh arrival. Asking again with the same text answers
+with the open request; other text, or another agent, is refused. The drawer
+shows the proposal in an editable box. Confirming sends the person's text
+through the one `request_changes` workflow; the decision (with the confirmed
+text, which may differ from the proposal) is written in the same board write
+that queues the Task, so earlier approvals, Runs, publication records and the
+pull request are untouched. Declining records a refusal and moves nothing. A
+moved branch, a new arrival, expiry or a Task that left Human Review makes the
+request unconfirmable. States: `pending`, `confirmed` (edited when the decision
+text differs from the proposal), `refused`, `expired`, `invalidated`.
+
+`slashit request-changes` is the Human's direct path. It is for a person at a
+terminal: it refuses without a TTY, has no flag that skips the question, and
+sends the branch tip it showed, which the instance checks against the branch
+before queueing. It needs an OS-authenticated peer, as any verb that queues work
+does. It cannot reopen a published Task, approve, publish, push or merge.
+Auto Promote and the queue policy apply after it as after the drawer's button.
 
 ## Mechanism
 

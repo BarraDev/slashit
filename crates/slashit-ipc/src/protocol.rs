@@ -75,6 +75,20 @@ pub enum IpcRequest {
         operation: String,
         commit: String,
         actor: String,
+        /// The proposed feedback of a `request_changes` request; refused for
+        /// any other operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
+    /// A Human sends a Task in Human Review back with `feedback`, through the
+    /// same workflow as Request Changes in the Task Drawer. `commit` is the
+    /// full object ID of the branch tip the person was shown; a branch that
+    /// moved since is refused. Requires an authenticated peer, because the
+    /// Task is queued to run again.
+    RequestChanges {
+        task_id: String,
+        feedback: String,
+        commit: String,
     },
     /// Open the pull request a person authorized with request `request_id`.
     /// The authorization names the commit and is used at most once.
@@ -272,7 +286,8 @@ impl IpcRequest {
     pub fn spawns_agent(&self) -> bool {
         matches!(
             self,
-            Self::CreateTask { .. }
+            Self::RequestChanges { .. }
+                | Self::CreateTask { .. }
                 | Self::MoveTask { .. }
                 | Self::EnqueueTask { .. }
                 | Self::EditTask { .. }
@@ -292,6 +307,7 @@ impl IpcRequest {
             Self::GetPrCommentReview { .. } => "get_pr_comment_review",
             Self::RequestOperation { .. } => "request_operation",
             Self::OpenPr { .. } => "open_pr",
+            Self::RequestChanges { .. } => "request_changes",
             Self::CreateTask { .. } => "create_task",
             Self::MoveTask { .. } => "move_task",
             Self::EditTask { .. } => "edit_task",
@@ -700,11 +716,17 @@ mod tests {
                 operation: "open_pr".into(),
                 commit: String::new(),
                 actor: String::new(),
+                feedback: None,
             },
             IpcRequest::OpenPr {
                 task_id: task_id.clone(),
                 request_id: String::new(),
                 actor: String::new(),
+            },
+            IpcRequest::RequestChanges {
+                task_id: task_id.clone(),
+                feedback: "x".into(),
+                commit: String::new(),
             },
         ] {
             assert!(write.is_mutating(), "{}", write.verb());

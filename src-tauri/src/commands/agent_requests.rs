@@ -148,8 +148,25 @@ pub(crate) async fn create_request(
     operation: RequestedOperation,
     commit: &str,
     actor: &str,
+    feedback: Option<&str>,
 ) -> Result<AgentRequestView, String> {
     check_actor(actor)?;
+    let feedback = match (operation, feedback.map(str::trim)) {
+        (RequestedOperation::RequestChanges, Some(text)) if !text.is_empty() => {
+            if text.chars().count() > human_review::MAX_FEEDBACK_CHARS {
+                return Err(format!(
+                    "The feedback is longer than {} characters.",
+                    human_review::MAX_FEEDBACK_CHARS
+                ));
+            }
+            Some(text.to_string())
+        }
+        (RequestedOperation::RequestChanges, _) => {
+            return Err("A request for changes needs non-empty feedback.".to_string())
+        }
+        (_, Some(_)) => return Err("Only a request for changes carries feedback.".to_string()),
+        (_, None) => None,
+    };
     if !crate::worktree::restack::is_full_object_id(commit) {
         return Err("Name the commit by its full object ID.".to_string());
     }
@@ -181,17 +198,32 @@ pub(crate) async fn create_request(
             if open.requested_by != actor {
                 return Err("Another agent's request for this operation is still open.".to_string());
             }
+            if open.feedback != feedback {
+                return Err(
+                    "A request for changes with different feedback is still open. Wait for it to \
+                     be decided or to expire."
+                        .to_string(),
+                );
+            }
             open.id
         } else {
-            let request = AgentRequest::new(
+            let mut request = AgentRequest::new(
                 operation,
                 commit.to_string(),
                 task.human_review.arrivals,
                 actor.to_string(),
                 now,
             );
+            request.feedback = feedback.clone();
             if let Some(refusal) = request.binding_refusal(task) {
                 return Err(refusal.to_string());
+            }
+            if operation == RequestedOperation::RequestChanges {
+                if let Some(refusal) =
+                    crate::lifecycle::queue_move_refusal(task, &crate::domain::TaskStatus::Queue)
+                {
+                    return Err(refusal);
+                }
             }
             let refused = task.agent_requests.iter().any(|r| {
                 r.operation == operation
@@ -250,8 +282,21 @@ pub(crate) async fn decide(
     request_id: Uuid,
     commit: &str,
     authorize: bool,
+    feedback: Option<&str>,
 ) -> Result<DecisionOutcome, String> {
-    let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
+    // Confirming a request for changes runs the Request Changes workflow, which
+    // takes the Task's lease itself.
+    let confirms_changes = authorize
+        && current(state, task_id)
+            .await
+            .ok()
+            .and_then(|t| find(&t, request_id).ok().map(|r| r.operation))
+            == Some(RequestedOperation::RequestChanges);
+    let _lease = if confirms_changes {
+        None
+    } else {
+        Some(crate::commands::project::lease_active_task(state, task_id).await?)
+    };
     let task = current(state, task_id).await?;
     let request = find(&task, request_id)?;
     if request.commit != commit {
@@ -267,11 +312,24 @@ pub(crate) async fn decide(
     if request.state(&task, None, Utc::now()) != RequestState::Pending {
         return Err("This request is no longer waiting for a decision.".to_string());
     }
+    if confirms_changes {
+        let text = feedback.ok_or("Confirm a request for changes with its feedback.")?;
+        match crate::commands::integration::tip_to_approve(state, &task).await.as_deref() {
+            None => return Err(NOT_READ.to_string()),
+            Some(tip) if tip != commit => return Err(invalidate(state, task_id, request_id).await),
+            Some(_) => {}
+        }
+        let task =
+            human_review::request_changes_bound(state, task_id, text, Some(commit), Some(request_id))
+                .await?;
+        let request = view(&task, find(&task, request_id)?, None);
+        return Ok(DecisionOutcome { task, request });
+    }
     let operation = request.operation;
     if authorize {
         let tip = match operation {
             // The read an approval made in the Human Review panel uses.
-            RequestedOperation::Approve => {
+            RequestedOperation::Approve | RequestedOperation::RequestChanges => {
                 crate::commands::integration::tip_to_approve(state, &task).await
             }
             RequestedOperation::OpenPr => task_branch_tip(state, task_id).await?,
@@ -290,6 +348,7 @@ pub(crate) async fn decide(
         task.agent_requests[index].decision = Some(HumanDecision {
             authorized: authorize,
             decided_at: now,
+            feedback: None,
             expires_at: (authorize && operation == RequestedOperation::OpenPr)
                 .then(|| now + Duration::minutes(AUTHORIZATION_LIFETIME_MINUTES)),
         });
@@ -428,7 +487,9 @@ fn check_usable(request: &AgentRequest, task: &Task) -> Result<(), String> {
         RequestState::Invalidated => {
             "The task or its branch changed, so this request is no longer valid."
         }
-        RequestState::Approved => "This request does not authorize opening a pull request.",
+        RequestState::Approved | RequestState::Confirmed => {
+            "This request does not authorize opening a pull request."
+        }
     };
     Err(why.to_string())
 }
@@ -530,9 +591,10 @@ pub async fn decide_agent_request(
     request_id: String,
     commit: String,
     authorize: bool,
+    feedback: Option<String>,
 ) -> Result<DecisionOutcome, String> {
     let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     let request_id = Uuid::parse_str(&request_id).map_err(|e| e.to_string())?;
     crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
-    decide(&state, task_id, request_id, &commit, authorize).await
+    decide(&state, task_id, request_id, &commit, authorize, feedback.as_deref()).await
 }
