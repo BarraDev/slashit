@@ -2766,6 +2766,30 @@ async fn outgoing_ancestry_refuses_intermediate_commits_with_changes_the_diff_hi
 // never settle or mutate ownership state.
 
 #[tokio::test]
+async fn preview_refuses_while_a_stop_is_pending_without_mutation() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    executor.mark_stop_pending_for_test(f.task_id);
+    let (task_before, refs_before) = (f.task().await, f.refs());
+
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+
+    assert!(
+        p.refusals.iter().any(|r| r.contains("Stop")),
+        "{:?}",
+        p.refusals
+    );
+    assert!(!p.can_apply);
+    assert_eq!(p.state, PreviewState::Refused);
+    assert!(executor.stop_pending_for_test(f.task_id), "preview settles nothing");
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        serde_json::to_value(task_before).unwrap()
+    );
+    assert_eq!(f.refs(), refs_before);
+}
+
+#[tokio::test]
 async fn preview_reports_live_owner_as_refusal_without_mutation() {
     // Preview with an active Worker: the refusal names the category and
     // leaves every piece of Task and Git state exactly as it was.

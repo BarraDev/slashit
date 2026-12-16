@@ -8549,17 +8549,23 @@ impl TaskExecutor {
         };
         // A Stop that was pending settles from the status the task has now: with
         // nothing owned, that is the AI review (or the stranded run) the Stop was for.
-        let from_status = match ended.or(helper_status) {
-            Some(status) => status,
-            // Nothing is owned now. A pending Stop settles the status the Task has now,
-            // so a review that ended on its own is settled, not left in review.
-            None if pending_before => match self
-                .tasks
+        // Copy the status and drop the read guard before any settlement, which
+        // needs the write lock.
+        let known_status = ended.or(helper_status);
+        let current_status = if known_status.is_none() && pending_before {
+            self.tasks
                 .read()
                 .await
                 .get(&task_id)
                 .map(|t| t.status.clone())
-            {
+        } else {
+            None
+        };
+        let from_status = match known_status {
+            Some(status) => status,
+            // Nothing is owned now. A pending Stop settles the status the Task has now,
+            // so a review that ended on its own is settled, not left in review.
+            None if pending_before => match current_status {
                 Some(status @ (TaskStatus::AiReview | TaskStatus::InProgress)) => status,
                 // A Backlog task may hold a stop that was published but not yet
                 // confirmed durable; confirm it before the Stop is complete.
@@ -14641,6 +14647,50 @@ mod tests {
             .expect("a confirmed save completes the Stop");
         assert!(!executor.retains_tree(id));
         assert!(!executor.stop_pending_for_test(id));
+        assert_eq!(
+            on_disk_task(&executor, project_id, id).status,
+            TaskStatus::Backlog
+        );
+    }
+
+    /// With no retained tree, a Stop whose durability was unconfirmed is
+    /// confirmed by an explicit retry. The retry settles without holding the
+    /// Task map's read guard, which settlement's write lock would wait on.
+    #[tokio::test]
+    async fn a_stop_retry_without_a_retained_tree_confirms_durability_without_deadlock() {
+        let (executor, _temps) = test_executor();
+        let (id, project_id) = seed_task(&executor, TaskStatus::InProgress).await;
+        executor.register_fake_running_execution_for_test(id).await;
+
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+        );
+        let first = executor.stop_task(id).await.expect_err("durability unconfirmed");
+        drop(fault);
+        assert!(first.contains("could not confirm"), "{first}");
+        assert!(!executor.retains_tree(id));
+        assert!(executor.stop_pending_for_test(id), "the obligation is kept");
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::Backlog);
+
+        // A retry that still cannot confirm keeps the obligation.
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), executor.stop_task(id))
+            .await
+            .expect("the retry must not deadlock")
+            .expect_err("still unconfirmed");
+        drop(fault);
+        assert!(executor.stop_pending_for_test(id));
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), executor.stop_task(id))
+            .await
+            .expect("the retry must not deadlock")
+            .expect("a confirmed save completes the Stop");
+        assert!(!executor.stop_pending_for_test(id));
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::Backlog);
         assert_eq!(
             on_disk_task(&executor, project_id, id).status,
             TaskStatus::Backlog

@@ -849,6 +849,13 @@ pub async fn preview(
                 "The Task is currently owned by {description}; Apply will refuse until ownership ends."
             ));
         }
+        // Apply refuses while a Stop is incomplete; observing it settles nothing.
+        if executor.has_pending_stop(task_id) {
+            p.refusals.push(
+                "A Stop for the Task is not complete; Apply will refuse until it is."
+                    .to_string(),
+            );
+        }
         if !p.refusals.is_empty() {
             p.can_apply = false;
             // Ownership blocks Apply, so a preview that observed the candidate
