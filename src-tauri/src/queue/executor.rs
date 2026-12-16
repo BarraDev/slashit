@@ -28144,6 +28144,57 @@ VERDICT: APPROVED"
         /// confirmed gone.
         #[cfg(unix)]
         #[tokio::test]
+        async fn a_stop_whose_outcome_cannot_be_saved_keeps_the_released_tree_owned() {
+            use slashit_durable_fs::{fault, Stage};
+            // A Stop that would only release a confirmed tree writes its outcome
+            // first. When that write fails, the tree stays registered and no
+            // `Stopped` is announced; a later Stop settles it.
+            let recording = Arc::new(crate::events::RecordingEventSink::new());
+            let (executor, _temps) = test_executor_with_events(recording.clone());
+            let (repo, base_commit) = git_repo_with_change();
+            let task = reviewing_task(Uuid::new_v4(), repo.path().to_str().unwrap(), &base_commit);
+            let task_id = task.id;
+            executor.tasks.write().await.insert(task_id, task);
+            let _attempt = executor.register_fake_retained_confirmed_tree_for_test(task_id);
+            executor.mark_stop_pending_for_test(task_id);
+
+            let fault = fault::fail_at(Stage::WriteTemp, std::io::ErrorKind::Other);
+            let refused = executor.stop_task(task_id).await;
+            drop(fault);
+            assert!(
+                refused.is_err(),
+                "a Stop whose outcome was not saved must not report success: {refused:?}"
+            );
+            assert!(
+                executor.retains_tree(task_id),
+                "the tree stays registered when the Stop's outcome is not saved"
+            );
+            assert_eq!(
+                executor.tasks.read().await.get(&task_id).unwrap().status,
+                TaskStatus::AiReview,
+                "an unsaved Stop must not settle the task"
+            );
+            assert!(
+                !recording
+                    .recorded()
+                    .iter()
+                    .any(|(_, payload)| payload.to_string().contains("\"Stopped\"")),
+                "no Stopped is announced for an unsaved Stop: {:?}",
+                recording.recorded()
+            );
+
+            executor
+                .stop_task(task_id)
+                .await
+                .expect("with storage available, the next Stop settles the tree");
+            assert!(!executor.retains_tree(task_id));
+            assert_eq!(
+                executor.tasks.read().await.get(&task_id).unwrap().status,
+                TaskStatus::Backlog
+            );
+        }
+
+        #[tokio::test]
         async fn a_stop_of_a_review_that_retains_its_tree_does_not_report_success() {
             let (executor, _temps) = test_executor();
             let (repo, base_commit) = git_repo_with_change();

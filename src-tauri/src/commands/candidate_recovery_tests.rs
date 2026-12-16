@@ -2972,6 +2972,45 @@ async fn apply_succeeds_after_a_confirmed_retained_tree_is_settled() {
 }
 
 #[tokio::test]
+async fn fresh_apply_with_a_stale_candidate_keeps_a_retained_owner_until_the_identity_matches() {
+    // A fresh Apply whose expected identity is stale is refused before the
+    // confirmed retained tree is settled, so the owner stays registered. The
+    // matching identity is the positive control: it settles the tree and recovers.
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+    let mut stale = f.expected();
+    stale.target = "1".repeat(40);
+
+    f.assert_refused_without_change(&stale, "no longer matches")
+        .await;
+    let snapshot = executor.ownership_read_only_snapshot(f.task_id).await;
+    assert!(
+        snapshot
+            .describe()
+            .iter()
+            .any(|line| line.contains("retained")),
+        "the refused Apply must not settle the retained owner: {:?}",
+        snapshot.describe()
+    );
+
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(
+        !out.already_done && !out.resumed,
+        "the matching identity recovers fresh"
+    );
+    assert!(f.task().await.candidate_recovery.unwrap().is_recovered());
+    assert!(
+        executor
+            .ownership_read_only_snapshot(f.task_id)
+            .await
+            .owners
+            .is_empty(),
+        "the matching Apply settled the confirmed tree"
+    );
+}
+
+#[tokio::test]
 async fn apply_does_not_block_when_no_executor_is_attached() {
     // After an application restart the process-local retained-tree registry is
     // empty: state.executor is None and the ownership check is skipped. This

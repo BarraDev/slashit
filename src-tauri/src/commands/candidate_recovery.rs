@@ -953,6 +953,9 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Takes the Task's lifecycle lease, then reserves it for a recovery write.
+/// Callers that must decide something under the lease first use
+/// [`reserve_under`] with the lease they already hold.
 async fn reserve(
     state: &crate::AppState,
     task_id: Uuid,
@@ -964,6 +967,22 @@ async fn reserve(
     String,
 > {
     let lease = crate::commands::project::lease_active_task(state, task_id).await?;
+    reserve_under(state, task_id, lease).await
+}
+
+/// [`reserve`] for a caller that already holds the Task's lifecycle `lease`.
+/// Settling retained trees can end their processes, so it runs only under it.
+async fn reserve_under(
+    state: &crate::AppState,
+    task_id: Uuid,
+    lease: crate::lifecycle::LifecycleLease,
+) -> Result<
+    (
+        crate::lifecycle::LifecycleLease,
+        Option<crate::queue::PrHelperLease>,
+    ),
+    String,
+> {
     let Some(executor) = state.executor.get() else {
         return Ok((lease, None));
     };
@@ -1102,12 +1121,10 @@ fn plan_mismatch(plan: &Plan, e: &Expected) -> Vec<String> {
     why
 }
 
-/// Recover the candidate, or continue a recovery an interruption left
-/// unfinished. See the module documentation.
 /// The refusal Apply gives before it settles anything, when it can decide from
 /// the Task record and a read-only observation alone. Settling retained trees
 /// can end their processes, so an Apply that will be refused must not reach it.
-/// `None` means Apply may proceed to [`reserve`].
+/// `None` means Apply may proceed to [`reserve_under`].
 async fn apply_refusal_before_settlement(
     state: &crate::AppState,
     task_id: Uuid,
@@ -1132,24 +1149,37 @@ async fn apply_refusal_before_settlement(
         _ => {}
     }
     let (preview, plan) = observe(state, task_id, Some(&expected.target_branch)).await?;
-    if plan.is_some() && preview.refusals.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "The candidate was not recovered, and nothing was changed: {}",
-        preview.refusals.join(" ")
-    )))
+    let Some(plan) = plan.filter(|_| preview.refusals.is_empty()) else {
+        return Ok(Some(format!(
+            "The candidate was not recovered, and nothing was changed: {}",
+            preview.refusals.join(" ")
+        )));
+    };
+    // A stale identity is refused here too, before settlement, so a refused
+    // Apply leaves retained owners registered.
+    let mismatch = plan_mismatch(&plan, expected);
+    Ok((!mismatch.is_empty()).then(|| {
+        format!(
+            "The preview no longer matches, so nothing was changed: {}. Preview again.",
+            mismatch.join("; ")
+        )
+    }))
 }
 
+/// Recover the candidate, or continue a recovery an interruption left
+/// unfinished. See the module documentation.
 pub async fn apply(
     state: &crate::AppState,
     task_id: Uuid,
     expected: &Expected,
 ) -> Result<Outcome, String> {
+    // The eligibility and identity checks and the settlement share one lease,
+    // so nothing can change between the decision and the settlement it allows.
+    let lease = crate::commands::project::lease_active_task(state, task_id).await?;
     if let Some(refusal) = apply_refusal_before_settlement(state, task_id, expected).await? {
         return Err(refusal);
     }
-    let (_lease, _reservation) = reserve(state, task_id).await?;
+    let (_lease, _reservation) = reserve_under(state, task_id, lease).await?;
     let task = task_of(state, task_id).await?;
     let mismatch_message =
         "A recovery is recorded for different identities than the ones given; nothing was changed.";
@@ -1822,8 +1852,6 @@ async fn refuse_interrupted_replay(
     ))
 }
 
-/// Restore the original candidate, base, origin and arrival count, before any
-/// decision was made on the recovered candidate and before publication.
 /// Why Rollback refuses this recovery, from the Task record alone: the checks
 /// that need neither Git nor ownership, so they can run before settlement.
 fn rollback_record_refusal(task: &Task) -> Option<String> {
@@ -1855,9 +1883,12 @@ fn rollback_record_refusal(task: &Task) -> Option<String> {
     None
 }
 
+/// Restore the original candidate, base, origin and arrival count, before any
+/// decision was made on the recovered candidate and before publication.
 pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome, String> {
     // Refusals decided from the Task record come before reserve(), which
     // settles retained trees and can end their processes.
+    let lease = crate::commands::project::lease_active_task(state, task_id).await?;
     let before = task_of(state, task_id).await?;
     match before.candidate_recovery.as_ref() {
         None => {
@@ -1870,7 +1901,7 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
         }
         Some(_) => {}
     }
-    let (_lease, _reservation) = reserve(state, task_id).await?;
+    let (_lease, _reservation) = reserve_under(state, task_id, lease).await?;
     let task = task_of(state, task_id).await?;
     let Some(rec) = task.candidate_recovery.clone() else {
         return Err("This Task has no candidate recovery to roll back.".to_string());
