@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The two explicit ways a person finishes a pull request Task that the
-//! merged-delivery rule (Rule D) cannot finish: reconciling a merged delivery
-//! from verified content, and recording that a pull request closed without
-//! merge delivered nothing. The rules are in
+//! The explicit Human entry point for reconciling a merged pull request when
+//! Rule D could not finish the Task. Closed-unmerged Tasks remain open because
+//! the lifecycle has no separate truthful terminal state. The rules are in
 //! [`crate::domain::delivery_reconciliation`]; this module observes GitHub
 //! and the repository and asks them.
 //!
@@ -23,6 +22,25 @@ use crate::domain::delivery_reconciliation::{self as rules, CheckoutState};
 use crate::domain::task::{ActivityKind, ExternalRef, Task, TaskPhase, TaskStatus};
 use crate::pr_status::{PrKey, PrObservation};
 use crate::worktree::restack;
+use std::time::Duration;
+
+/// A GitHub object fetch is network work and must not hold a Task lease.
+const FETCH_DEADLINE: Duration = Duration::from_secs(60);
+const FETCH_OUTPUT_LIMIT: u64 = 32 * 1024;
+
+const CLOSED_WITHOUT_DELIVERY_UNSUPPORTED: &str = "SlashIt cannot close a Task as Done when its pull request was not merged. The current lifecycle has no separate closed-without-delivery state, so the Task and its work remain unchanged.";
+
+fn require_unchanged_base_tip(expected: &str, current: Option<&str>) -> Result<(), String> {
+    if current == Some(expected) {
+        Ok(())
+    } else {
+        Err(
+            "The Project's local base ref changed between ancestry verification and \
+             terminalization. Refresh and try again. Nothing was changed."
+                .to_string(),
+        )
+    }
+}
 
 /// Reconcile a merged pull request whose merged head is not the approved
 /// commit. GitHub is asked again now; the Task finishes only if the merge
@@ -46,26 +64,14 @@ pub async fn reconcile_merged_delivery(
 #[tauri::command]
 pub async fn close_task_without_delivery(
     _gui: GuiMutation,
-    state: tauri::State<'_, crate::AppState>,
-    task_id: String,
-    pr_url: Option<String>,
-    confirmed_head: Option<String>,
-    reason: String,
-    superseded_by: Option<String>,
+    _state: tauri::State<'_, crate::AppState>,
+    _task_id: String,
+    _pr_url: Option<String>,
+    _confirmed_head: Option<String>,
+    _reason: String,
+    _superseded_by: Option<String>,
 ) -> Result<Task, String> {
-    let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
-    crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
-    let (pr_url, observation) = observe(&state, task_id, pr_url).await?;
-    close_without_delivery(
-        &state,
-        task_id,
-        &pr_url,
-        &observation,
-        confirmed_head.as_deref(),
-        &reason,
-        superseded_by.as_deref(),
-    )
-    .await
+    Err(CLOSED_WITHOUT_DELIVERY_UNSUPPORTED.to_string())
 }
 
 /// GitHub's answer about the named pull request. The URL must be the Task's
@@ -176,7 +182,33 @@ async fn ensure_commit(repo: &Path, commit: &str, what: &str) -> Result<(), Stri
     if restack::has_commit(repo, commit).await? {
         return Ok(());
     }
-    let _ = restack::git_text(repo, &["fetch", "--no-tags", "--quiet", "origin", commit]).await;
+    let mut command = crate::host_process::tokio_command("git");
+    command
+        .args(["fetch", "--no-tags", "--quiet", "origin", commit])
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let resource = repo.to_string_lossy().into_owned();
+    let fetched = crate::acp::v1::process::run_bounded_shared_on(
+        &resource,
+        &mut command,
+        FETCH_DEADLINE,
+        FETCH_OUTPUT_LIMIT,
+        std::future::pending(),
+    )
+    .await
+    .map_err(|error| format!("Could not fetch {what} {commit} safely: {error:?}"))?;
+    if !fetched.status.success() {
+        return Err(format!(
+            "Could not fetch {what} {commit} from origin (git exited {:?}: {}). Nothing was changed.",
+            fetched.status.code(),
+            String::from_utf8_lossy(&fetched.stderr).trim()
+        ));
+    }
     if restack::has_commit(repo, commit).await? {
         Ok(())
     } else {
@@ -297,7 +329,7 @@ async fn verify_base_branch(
     project_id: uuid::Uuid,
     merge_commit: &str,
     pr_base_ref: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let base_branch = project_base_branch(state, project_id).await?;
     let pr_base = pr_base_ref.ok_or_else(|| {
         "GitHub's answer includes no base branch name for the pull request, so its target \
@@ -322,11 +354,13 @@ async fn verify_base_branch(
         })?;
     if !restack::is_ancestor(repo, merge_commit, &base_tip).await? {
         return Err(format!(
-            "The merge commit {merge_commit} is not on '{base_branch}', the Project's configured \
-             base branch. The pull request did not target it. Nothing was changed."
+            "GitHub reports that the pull request targeted the Project's configured base \
+             '{base_branch}', but the repository's local '{base_branch}' ref does not contain \
+             merge commit {merge_commit}. Fetch and refresh the repository before trying again. \
+             Nothing was changed."
         ));
     }
-    Ok(())
+    Ok(base_tip)
 }
 
 /// [`reconcile_merged_delivery`] with GitHub's answer already read.
@@ -350,7 +384,7 @@ pub(crate) async fn reconcile_merged(
     let pre_plan = rules::merged_reconciliation(&pre_task, pr_url, &observation.status)?;
 
     // Verify base branch; may fetch the merge commit from origin.
-    verify_base_branch(
+    let pre_base_tip = verify_base_branch(
         state,
         Path::new(&repo),
         pre_task.project_id,
@@ -415,6 +449,14 @@ pub(crate) async fn reconcile_merged(
         );
     }
 
+    // The ancestry check used the local base ref's exact tip. Re-read that
+    // ref under the lifecycle lease; a branch name alone is not stable proof.
+    let current_base_tip =
+        restack::exact_ref(Path::new(&repo), &format!("refs/heads/{current_base}"))
+            .await
+            .map_err(|e| format!("Could not re-read the Project base ref: {e}"))?;
+    require_unchanged_base_tip(&pre_base_tip, current_base_tip.as_deref())?;
+
     // The Task branch tip must not have moved.
     let current_tip = branch_tip(Path::new(&repo), &task).await?;
     if current_tip != pre_tip {
@@ -423,6 +465,34 @@ pub(crate) async fn reconcile_merged(
              Nothing was changed."
                 .to_string(),
         );
+    }
+
+    // Terminalization may remove a clean Task Checkout. If its branch ref is
+    // gone, retain the checkout unless an existing SlashIt recovery ref can
+    // be verified to preserve the exact commit checked out there.
+    if pre_tip.is_none()
+        && task
+            .worktree_path
+            .as_deref()
+            .is_some_and(|path| Path::new(path).is_dir())
+    {
+        let checkout = task.worktree_path.as_deref().expect("checked above");
+        let checkout_head = restack::git_text(
+            Path::new(checkout),
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )
+        .await
+        .map_err(|e| format!("Could not verify the Task Checkout's commit: {e}"))?;
+        let recovery_ref = restack::backup_ref(task_id);
+        let recovery_tip = restack::exact_ref(Path::new(&repo), &recovery_ref)
+            .await
+            .map_err(|e| format!("Could not verify recovery ref {recovery_ref}: {e}"))?;
+        if recovery_tip.as_deref() != Some(checkout_head.as_str()) {
+            return Err(format!(
+                "The Task branch is absent and no matching verified recovery ref preserves \
+                 Checkout commit {checkout_head}. The Checkout was kept. Nothing was changed."
+            ));
+        }
     }
 
     let key = plan.key.clone();
@@ -465,91 +535,19 @@ pub(crate) async fn reconcile_merged(
 
 /// [`close_task_without_delivery`] with GitHub's answer already read.
 ///
-/// Requires a verified recovery reference (branch tip) before closing when
-/// the Task Checkout is absent, so the work remains recoverable. The
-/// observation must be the latest reading of the pull request; this is
-/// verified under the lifecycle lease.
+/// The current lifecycle cannot represent closed-without-delivery truthfully,
+/// so refuse without changing the Task or its work.
+#[cfg(test)]
 pub(crate) async fn close_without_delivery(
-    state: &crate::AppState,
-    task_id: Uuid,
-    pr_url: &str,
-    observation: &PrObservation,
-    confirmed_head: Option<&str>,
-    reason: &str,
-    superseded_by: Option<&str>,
+    _state: &crate::AppState,
+    _task_id: Uuid,
+    _pr_url: &str,
+    _observation: &PrObservation,
+    _confirmed_head: Option<&str>,
+    _reason: &str,
+    _superseded_by: Option<&str>,
 ) -> Result<Task, String> {
-    let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
-    let task = current(state, task_id).await?;
-
-    // Verify the observation is still the latest reading of this pull request.
-    if !state.pr_statuses.admit(observation).await {
-        return Err(
-            "The pull request status observation was superseded; refresh and try again. \
-             Nothing was changed."
-                .to_string(),
-        );
-    }
-
-    let disposition = rules::closed_disposition(
-        &task,
-        pr_url,
-        &observation.status,
-        confirmed_head,
-        reason,
-        superseded_by,
-    )?;
-
-    // Uncommitted work would be lost with the checkout; committed work stays
-    // on the branch, whose tip the record names.
-    let co_state = checkout_state(&task).await?;
-    if let Some(refusal) = rules::checkout_refusal(&co_state) {
-        return Err(refusal);
-    }
-    let repo = crate::commands::integration::repo_path_of(state, task.project_id).await?;
-    let tip = branch_tip(Path::new(&repo), &task).await?;
-
-    // When the checkout is absent the branch tip is the only recovery
-    // reference. If that too is gone, refuse: there is nothing left to recover.
-    if matches!(co_state, CheckoutState::Absent) && tip.is_none() {
-        return Err(
-            "The Task Checkout is absent and the Task branch has no tip, so there is no \
-             recovery reference for the work it held. Nothing was changed."
-                .to_string(),
-        );
-    }
-
-    let key = disposition.key.clone();
-    let record_closed = move |staged: &mut HashMap<Uuid, Task>| {
-        if let Some(t) = staged.get_mut(&task_id) {
-            record_pr_reference(t, &key, "CLOSED", None);
-        }
-    };
-    let entry = ActivityKind::ClosedWithoutDelivery {
-        number: disposition.key.number,
-        head: disposition.head.clone(),
-        branch_tip: tip,
-        reason: disposition.reason.clone(),
-        superseded_by: disposition.superseded_by.clone(),
-    };
-    // Phase and progress are left as they were: nothing was completed.
-    let close = move |staged: &mut HashMap<Uuid, Task>| {
-        if let Some(t) = staged.get_mut(&task_id) {
-            t.record_activity(entry.clone());
-        }
-    };
-    let mut request = crate::lifecycle::TerminalizeRequest::new(TaskStatus::Done);
-    request.record_first = Some(&record_closed);
-    request.on_success = Some(&close);
-    let done = crate::lifecycle::terminalize_leased(
-        crate::commands::task::terminalize_ctx(state),
-        task_id,
-        crate::lifecycle::Origin::User,
-        request,
-    )
-    .await
-    .map_err(|refusal| format!("The Task was not closed: {refusal}"))?;
-    crate::lifecycle::supersede_pending_stop(crate::commands::task::executor_of(state), task_id);
-    Ok(done)
+    Err(CLOSED_WITHOUT_DELIVERY_UNSUPPORTED.to_string())
 }
 
 #[cfg(test)]

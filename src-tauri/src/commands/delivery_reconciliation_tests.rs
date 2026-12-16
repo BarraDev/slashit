@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Reconciling a held merged delivery and closing a superseded one, against
-//! real repositories: the verified squash, refusals that change nothing, and
-//! the closed-without-delivery disposition.
+//! Reconciling a held merged delivery against real repositories, and refusing
+//! closed-without-delivery without changing Task state or its work.
 
 use std::path::{Path, PathBuf};
 
@@ -393,7 +392,7 @@ async fn a_merge_that_disagrees_with_the_hold_is_refused_unchanged() {
 }
 
 #[tokio::test]
-async fn a_closed_pull_request_is_closed_without_delivery_as_the_person_confirmed() {
+async fn a_closed_pull_request_cannot_be_marked_done_without_delivery() {
     let f = fixture(Followup::OtherPath).await;
     f.state
         .task
@@ -403,7 +402,7 @@ async fn a_closed_pull_request_is_closed_without_delivery_as_the_person_confirme
         .get_mut(&f.task_id)
         .unwrap()
         .merged_delivery_hold = None;
-    let before = f.task().await;
+    let before = serde_json::to_value(f.task().await).unwrap();
 
     // A merge is never disposed of as closed, and a head the person did not
     // confirm is refused.
@@ -431,7 +430,7 @@ async fn a_closed_pull_request_is_closed_without_delivery_as_the_person_confirme
     .is_err());
     assert_eq!(f.task().await.status, TaskStatus::PrCreated);
 
-    let done = close_without_delivery(
+    let err = close_without_delivery(
         &f.state,
         f.task_id,
         PR,
@@ -441,59 +440,18 @@ async fn a_closed_pull_request_is_closed_without_delivery_as_the_person_confirme
         Some(SUPERSEDING),
     )
     .await
-    .expect("closed");
-
-    assert_eq!(done.status, TaskStatus::Done);
-    assert_ne!(done.phase, TaskPhase::Complete, "nothing was completed");
-    assert_eq!(done.overall_progress, before.overall_progress);
-    assert!(!done.completed_locally());
-    assert_eq!(
-        serde_json::to_value(&done.human_review).unwrap(),
-        serde_json::to_value(&before.human_review).unwrap()
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
     );
-    assert_eq!(f.tip(), f.approved, "the branch keeps the work");
-    assert!(done
-        .activity
-        .iter()
-        .any(|e| matches!(e.kind, ActivityKind::PrClosed { number: 417 })));
-    assert!(!done
-        .activity
-        .iter()
-        .any(|e| matches!(e.kind, ActivityKind::PrMerged { .. })));
-    let recorded = done
-        .activity
-        .iter()
-        .find_map(|e| match &e.kind {
-            ActivityKind::ClosedWithoutDelivery {
-                number,
-                head,
-                branch_tip,
-                reason,
-                superseded_by,
-            } => Some((
-                *number,
-                head.clone(),
-                branch_tip.clone(),
-                reason.clone(),
-                superseded_by.clone(),
-            )),
-            _ => None,
-        })
-        .expect("the disposition is recorded");
-    assert_eq!(
-        recorded,
-        (
-            417,
-            Some(f.head.clone()),
-            Some(f.approved.clone()),
-            "Superseded by the corrected delivery".to_string(),
-            Some(SUPERSEDING.to_string())
-        )
-    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert_eq!(f.tip(), f.approved, "the branch and its work remain");
+    assert!(f.worktree.is_dir(), "the Task Checkout is preserved");
 }
 
 #[tokio::test]
-async fn closing_refuses_uncommitted_work() {
+async fn unsupported_closed_disposition_preserves_uncommitted_work() {
     let f = fixture(Followup::OtherPath).await;
     std::fs::write(f.worktree.join("notes.txt"), "unsaved\n").unwrap();
     let before = serde_json::to_value(f.task().await).unwrap();
@@ -508,7 +466,10 @@ async fn closing_refuses_uncommitted_work() {
     )
     .await
     .unwrap_err();
-    assert!(err.contains("uncommitted work"), "{err}");
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
     assert!(f.worktree.join("notes.txt").is_file());
 }
@@ -629,8 +590,8 @@ async fn a_pr_merge_commit_not_reachable_from_base_is_refused_unchanged() {
         .await
         .unwrap_err();
     assert!(
-        err.contains("base branch") || err.contains("not on") || err.contains("ancestor"),
-        "expected ancestry refusal: {err}"
+        err.contains("local 'main' ref does not contain merge commit"),
+        "expected local base-ref ancestry refusal: {err}"
     );
     assert_eq!(
         serde_json::to_value(f.task().await).unwrap(),
@@ -692,6 +653,32 @@ async fn a_pr_with_matching_base_ref_name_is_accepted() {
     assert_eq!(done.status, TaskStatus::Done);
 }
 
+#[test]
+fn a_changed_or_missing_base_ref_tip_is_refused() {
+    let expected = "a".repeat(40);
+    assert!(require_unchanged_base_tip(&expected, Some(&expected)).is_ok());
+
+    let moved = "b".repeat(40);
+    let err = require_unchanged_base_tip(&expected, Some(&moved)).unwrap_err();
+    assert!(err.contains("base ref changed"), "{err}");
+
+    let missing = require_unchanged_base_tip(&expected, None).unwrap_err();
+    assert!(missing.contains("base ref changed"), "{missing}");
+}
+
+#[test]
+fn changed_or_missing_base_ref_tip_is_refused_but_unchanged_tip_is_accepted() {
+    let expected = "a".repeat(40);
+    assert!(require_unchanged_base_tip(&expected, Some(&expected)).is_ok());
+
+    let moved = "b".repeat(40);
+    let err = require_unchanged_base_tip(&expected, Some(&moved)).unwrap_err();
+    assert!(err.contains("base ref changed"), "{err}");
+
+    let missing = require_unchanged_base_tip(&expected, None).unwrap_err();
+    assert!(missing.contains("base ref changed"), "{missing}");
+}
+
 /// GitHub's answer with no `baseRefName` is refused because there is no
 /// evidence the PR targeted the configured base branch.
 #[tokio::test]
@@ -721,7 +708,7 @@ async fn a_missing_base_ref_name_is_refused_unchanged() {
 }
 
 #[tokio::test]
-async fn closing_a_pr_with_no_remote_head_is_refused_unchanged() {
+async fn closed_disposition_is_refused_even_with_a_verified_head() {
     let f = fixture(Followup::OtherPath).await;
     f.state
         .task
@@ -733,29 +720,7 @@ async fn closing_a_pr_with_no_remote_head_is_refused_unchanged() {
         .merged_delivery_hold = None;
     let before = serde_json::to_value(f.task().await).unwrap();
 
-    // GitHub reports no full head — must be refused; two absent heads (None,
-    // None) must never satisfy the confirmation check.
-    let no_head_status = PrStatus {
-        head_oid: None,
-        ..f.closed_status()
-    };
-    let no_head = publish_observation(&f.state, no_head_status);
-    let err = close_without_delivery(&f.state, f.task_id, PR, &no_head, None, "superseded", None)
-        .await
-        .unwrap_err();
-    assert!(
-        err.contains("no full head") || err.contains("confirmed"),
-        "expected absent-head refusal: {err}"
-    );
-    assert_eq!(
-        serde_json::to_value(f.task().await).unwrap(),
-        before,
-        "nothing was written"
-    );
-    assert!(f.worktree.is_dir(), "the checkout is kept");
-
-    // Positive control: a full head the person confirmed accepts normally.
-    let done = close_without_delivery(
+    let err = close_without_delivery(
         &f.state,
         f.task_id,
         PR,
@@ -765,8 +730,19 @@ async fn closing_a_pr_with_no_remote_head_is_refused_unchanged() {
         None,
     )
     .await
-    .expect("closed with a confirmed full head");
-    assert_eq!(done.status, TaskStatus::Done);
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+
+    assert_eq!(f.task().await.status, TaskStatus::PrCreated);
 }
 
 /// A stale observation (one superseded by a newer reading) is refused.
@@ -807,11 +783,10 @@ async fn a_superseded_observation_is_refused_unchanged() {
     assert_eq!(after.merged_delivery_hold, before_task.merged_delivery_hold);
 }
 
-/// When a Task's checkout is absent but the branch still has commits, closing
-/// without delivery is accepted (the branch tip is the recovery reference).
-/// When both checkout and branch tip are absent, it is refused.
+/// The unsupported terminal disposition is refused whether or not a Checkout
+/// and branch tip remain, preserving the work for a later truthful workflow.
 #[tokio::test]
-async fn closing_without_delivery_requires_a_recovery_reference_when_checkout_is_absent() {
+async fn unsupported_closed_disposition_never_removes_a_checkout_or_branch() {
     let f = fixture(Followup::OtherPath).await;
     f.state
         .task
@@ -823,7 +798,7 @@ async fn closing_without_delivery_requires_a_recovery_reference_when_checkout_is
         .merged_delivery_hold = None;
 
     // Remove the checkout directory to simulate an absent checkout, but keep
-    // the branch (the branch tip is the recovery reference).
+    // the branch. The unsupported disposition must not remove either record.
     std::fs::remove_dir_all(&f.worktree).unwrap();
     f.state
         .task
@@ -834,7 +809,8 @@ async fn closing_without_delivery_requires_a_recovery_reference_when_checkout_is
         .unwrap()
         .worktree_path = Some(f.worktree.to_str().unwrap().to_string()); // path set but dir gone
 
-    let done = close_without_delivery(
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = close_without_delivery(
         &f.state,
         f.task_id,
         PR,
@@ -844,8 +820,17 @@ async fn closing_without_delivery_requires_a_recovery_reference_when_checkout_is
         None,
     )
     .await
-    .expect("closed: branch tip is the recovery reference");
-    assert_eq!(done.status, TaskStatus::Done);
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(
+        !f.worktree.exists(),
+        "the fixture checkout was already absent"
+    );
+    assert_eq!(f.tip(), f.approved, "the branch remains");
 
     // Now try with a fresh fixture where both checkout and branch are removed.
     let f2 = fixture(Followup::OtherPath).await;
@@ -885,13 +870,87 @@ async fn closing_without_delivery_requires_a_recovery_reference_when_checkout_is
     .await
     .unwrap_err();
     assert!(
-        err.contains("recovery reference") || err.contains("no tip"),
-        "expected absent-recovery-reference refusal: {err}"
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
     );
     assert_eq!(
         serde_json::to_value(f2.task().await).unwrap(),
         before2,
         "nothing was written"
+    );
+}
+
+/// A missing Task branch does not authorize deleting its still-present
+/// Checkout. Only the existing exact recovery ref can preserve its commit.
+#[tokio::test]
+async fn an_absent_task_branch_requires_a_matching_recovery_ref() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .unwrap_err();
+    assert!(err.contains("no matching verified recovery ref"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir(), "the checkout remains available");
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), f.approved);
+
+    let recovery_ref = crate::worktree::restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("matching recovery ref preserves the exact checkout commit");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(
+        !f.worktree.exists(),
+        "the verified clean checkout is removed"
+    );
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery_ref)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(f.approved.as_str()),
+        "the verified recovery ref remains after checkout removal"
+    );
+}
+
+/// A missing Task branch does not authorize deleting its still-present
+/// Checkout. Only the existing exact recovery ref can preserve its commit.
+#[tokio::test]
+async fn absent_task_branch_requires_a_matching_recovery_ref_before_checkout_removal() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .unwrap_err();
+    assert!(err.contains("no matching verified recovery ref"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir(), "the checkout remains available");
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), f.approved);
+
+    let recovery_ref = crate::worktree::restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("matching recovery ref preserves the exact checkout commit");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(
+        !f.worktree.exists(),
+        "the verified clean checkout is removed"
+    );
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery_ref)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(f.approved.as_str()),
+        "the verified recovery ref remains after checkout removal"
     );
 }
 

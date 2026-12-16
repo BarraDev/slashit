@@ -2008,7 +2008,7 @@ fn pr_view_answer(head: Option<&str>) -> Value {
 /// Another clone of the fixture's origin commits to `branch` and pushes it, the
 /// way a collaborator would. It returns the commit it pushed. The Task's own
 /// checkout is not touched.
-fn push_from_another_clone(repository: &GitFixture, branch: &str, root: &Path) -> Result<String> {
+pub(super) fn push_from_another_clone(repository: &GitFixture, branch: &str, root: &Path) -> Result<String> {
     let origin = repository.origin_path()?;
     let origin = origin.to_str().context("the origin path is not UTF-8")?;
     let clone = root.join("another-clone");
