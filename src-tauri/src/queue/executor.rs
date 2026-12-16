@@ -8518,6 +8518,7 @@ impl TaskExecutor {
                     task_id,
                     TaskStatus::AiReview,
                     None,
+                    true,
                 )
                 .await?;
             }
@@ -8560,6 +8561,21 @@ impl TaskExecutor {
                 .map(|t| t.status.clone())
             {
                 Some(status @ (TaskStatus::AiReview | TaskStatus::InProgress)) => status,
+                // A Backlog task may hold a stop that was published but not yet
+                // confirmed durable; confirm it before the Stop is complete.
+                Some(TaskStatus::Backlog) => {
+                    Self::settle_stopped_static(
+                        &self.tasks,
+                        &self.storage,
+                        task_id,
+                        TaskStatus::AiReview,
+                        None,
+                        true,
+                    )
+                    .await?;
+                    self.clear_stop_pending(task_id);
+                    return Ok(());
+                }
                 _ => {
                     self.clear_stop_pending(task_id);
                     return Ok(());
@@ -8569,9 +8585,31 @@ impl TaskExecutor {
         };
         let tools = take_run_tools(&self.run_tools, task_id);
         let settled =
-            Self::settle_stopped_static(&self.tasks, &self.storage, task_id, from_status, tools)
-                .await;
-        settled?;
+            Self::settle_stopped_static(
+                &self.tasks,
+                &self.storage,
+                task_id,
+                from_status.clone(),
+                tools,
+                pending_before,
+            )
+            .await;
+        if let Err(error) = settled {
+            // A write that published the stop but could not confirm it durable
+            // leaves memory at Backlog. The Stop stays pending so a retry
+            // confirms that write instead of finding nothing to settle.
+            let published = from_status != TaskStatus::Backlog
+                && self
+                    .tasks
+                    .read()
+                    .await
+                    .get(&task_id)
+                    .is_some_and(|t| t.status == TaskStatus::Backlog);
+            if published {
+                self.mark_stop_pending(task_id);
+            }
+            return Err(error);
+        }
         // The Stop is not complete while the task still works or waits in AI review.
         let still_in_run = self
             .tasks
@@ -8642,10 +8680,29 @@ impl TaskExecutor {
             let settled = match status {
                 Some(status @ (TaskStatus::AiReview | TaskStatus::InProgress)) => {
                     let tools = take_run_tools(&self.run_tools, task_id);
-                    Self::settle_stopped_static(&self.tasks, &self.storage, task_id, status, tools)
-                        .await
-                        .is_ok()
+                    Self::settle_stopped_static(
+                        &self.tasks,
+                        &self.storage,
+                        task_id,
+                        status,
+                        tools,
+                        true,
+                    )
+                    .await
+                    .is_ok()
                 }
+                // A stop published but not confirmed durable stays pending until
+                // a save of the board is confirmed.
+                Some(TaskStatus::Backlog) => Self::settle_stopped_static(
+                    &self.tasks,
+                    &self.storage,
+                    task_id,
+                    TaskStatus::AiReview,
+                    None,
+                    true,
+                )
+                .await
+                .is_ok(),
                 // Nothing left to settle: the task already has its outcome.
                 _ => true,
             };
@@ -9079,6 +9136,7 @@ impl TaskExecutor {
         task_id: Uuid,
         from_status: TaskStatus,
         tools: Option<RunTools>,
+        confirm_durable: bool,
     ) -> Result<(), String> {
         let mut tasks_w = tasks.write().await;
 
@@ -9086,6 +9144,25 @@ impl TaskExecutor {
             return Ok(()); // deleted while its agent was being stopped
         };
         if task.status != from_status {
+            // A Stop whose earlier write was published but not confirmed durable
+            // has already moved memory to Backlog. Its retry must not read that
+            // as "nothing to do": it saves the same board again, and succeeds
+            // only when that save is confirmed.
+            if confirm_durable && task.status == TaskStatus::Backlog {
+                let project_id = task.project_id;
+                let board: Vec<Task> = tasks_w
+                    .values()
+                    .filter(|t| t.project_id == project_id)
+                    .cloned()
+                    .collect();
+                return storage.save_project_tasks(project_id, &board).map_err(|e| {
+                    format!(
+                        "task {task_id} was recorded as stopped, but SlashIt could not \
+                         confirm that this reached stable storage, so a restart may still \
+                         find it saved as running: {e}"
+                    )
+                });
+            }
             return Ok(());
         }
         let project_id = task.project_id;
@@ -10858,8 +10935,14 @@ impl TaskExecutor {
         let attempts = retained_trees::attempts(&self.unconfirmed_trees, task_id);
         #[cfg(test)]
         pause_settle(task_id).await;
+        // Every relevant attempt is confirmed before anything is persisted,
+        // released or announced: one that stays unconfirmed leaves all of them
+        // registered, so the task stays owned and no Stop reads as complete.
+        let mut confirmed = Vec::new();
+        let mut skipped_live = false;
         for attempt in attempts {
             if attempt.is_live() && !include_live {
+                skipped_live = true;
                 continue;
             }
             // A check that holds the attempt is bounded, so the wait is too: a
@@ -10886,32 +10969,40 @@ impl TaskExecutor {
                 ));
             }
             drop(tree);
-            let owned =
-                run_owns_task(&self.running_handles, &self.reviewing_handles, task_id).await;
-            if let (Some(status), false) = (persist_stop.as_ref(), owned) {
-                if let Err(error) = Self::settle_stopped_static(
-                    &self.tasks,
-                    &self.storage,
-                    task_id,
-                    status.clone(),
-                    None,
-                )
-                .await
-                {
-                    attempt.settle();
-                    return Err(error);
-                }
-            }
-            release_retained_tree(
-                &self.unconfirmed_trees,
-                &self.events,
-                task_id,
-                &attempt,
-                !owned,
-            );
-            released = true;
+            confirmed.push(attempt);
         }
-        Ok(released)
+        if confirmed.is_empty() {
+            return Ok(released);
+        }
+        let owned = run_owns_task(&self.running_handles, &self.reviewing_handles, task_id).await;
+        if let (Some(status), false, false) = (persist_stop.as_ref(), owned, skipped_live) {
+            // Written once, before any tree is released. A published write whose
+            // durability is unconfirmed keeps every attempt registered, and the
+            // retry confirms it rather than finding the task already settled.
+            if let Err(error) = Self::settle_stopped_static(
+                &self.tasks,
+                &self.storage,
+                task_id,
+                status.clone(),
+                None,
+                true,
+            )
+            .await
+            {
+                for attempt in &confirmed {
+                    attempt.settle();
+                }
+                return Err(error);
+            }
+        }
+        for attempt in &confirmed {
+            release_retained_tree(&self.unconfirmed_trees, &self.events, task_id, attempt, false);
+        }
+        // Stopped is announced once, and only when nothing of the task remains.
+        if !owned && !self.retains_tree(task_id) {
+            self.announce_stopped(task_id);
+        }
+        Ok(true)
     }
 
     /// Starts one background check for each registered tree that no check is
@@ -10997,6 +11088,7 @@ impl TaskExecutor {
                                 task_id,
                                 TaskStatus::AiReview,
                                 None,
+                                true,
                             )
                             .await
                             {
@@ -11853,6 +11945,10 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
         self.clear_stop_pending(task_id);
     }
 
+    fn has_pending_stop(&self, task_id: Uuid) -> bool {
+        self.stop_pending(task_id)
+    }
+
     fn stop_marks(&self) -> u64 {
         self.stop_marks.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -12338,6 +12434,24 @@ impl TaskExecutor {
     ) -> Arc<crate::queue::retained_trees::Attempt> {
         let (authority, _) = crate::process_tree::fake_authority(|_| true);
         retained_trees::retain(&self.unconfirmed_trees, task_id, authority)
+    }
+
+    /// Starts the poll pass's retained-tree checks once.
+    pub(crate) fn spawn_retained_rechecks_for_test(&self) {
+        self.spawn_retained_rechecks();
+    }
+
+    /// Runs the poll pass's retained-tree check until every tree of `task_id`
+    /// that its supervisor confirmed is released. Bounded: a tree that stays
+    /// unconfirmed makes this return with that tree still registered.
+    pub(crate) async fn release_confirmed_retained_for_test(&self, task_id: Uuid) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while self.retains_tree(task_id) {
+                self.spawn_retained_rechecks();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     }
 
     /// Register a fake PR side-effect reservation for `task_id`. The returned
@@ -14452,6 +14566,81 @@ mod tests {
             TaskStatus::Backlog,
             "memory follows the file"
         );
+        assert_eq!(
+            on_disk_task(&executor, project_id, id).status,
+            TaskStatus::Backlog
+        );
+    }
+
+    /// A Stop settled by releasing several retained trees is not persisted, nor
+    /// announced complete, while any of them is still unconfirmed.
+    #[tokio::test]
+    async fn a_stop_persists_nothing_while_any_retained_attempt_is_unconfirmed() {
+        let (executor, _temps) = test_executor();
+        let (id, project_id) = seed_task(&executor, TaskStatus::AiReview).await;
+        // The confirmed attempt comes first, so a per-attempt settle would persist.
+        executor.register_fake_retained_confirmed_tree_for_test(id);
+        executor.register_fake_retained_unconfirmed_tree_for_test(id);
+        executor.mark_stop_pending_for_test(id);
+
+        executor
+            .stop_task(id)
+            .await
+            .expect_err("one attempt is unconfirmed, so the Stop is refused");
+
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::AiReview);
+        assert_eq!(
+            on_disk_task(&executor, project_id, id).status,
+            TaskStatus::AiReview
+        );
+        assert_eq!(
+            crate::queue::retained_trees::attempts(&executor.unconfirmed_trees, id).len(),
+            2,
+            "both attempts stay registered"
+        );
+        assert!(executor.stop_pending_for_test(id));
+    }
+
+    /// A Stop whose settled status was published but not confirmed durable keeps
+    /// its retained tree and its pending mark, and a retry confirms the write
+    /// instead of reading the in-memory Backlog as nothing to do.
+    #[tokio::test]
+    async fn a_stop_with_unconfirmed_durability_keeps_its_obligation_until_confirmed() {
+        let (executor, _temps) = test_executor();
+        let (id, project_id) = seed_task(&executor, TaskStatus::AiReview).await;
+        executor.register_fake_retained_confirmed_tree_for_test(id);
+        executor.mark_stop_pending_for_test(id);
+
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+        );
+        let first = executor.stop_task(id).await.expect_err("durability unconfirmed");
+        drop(fault);
+        assert!(first.contains("could not confirm"), "{first}");
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::Backlog);
+        assert!(executor.retains_tree(id), "the tree stays owned");
+        assert!(executor.stop_pending_for_test(id), "the Stop stays pending");
+
+        // A retry that still cannot confirm durability does not complete.
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+        );
+        executor
+            .stop_task(id)
+            .await
+            .expect_err("the retry must not bypass durability confirmation");
+        drop(fault);
+        assert!(executor.retains_tree(id));
+        assert!(executor.stop_pending_for_test(id));
+
+        executor
+            .stop_task(id)
+            .await
+            .expect("a confirmed save completes the Stop");
+        assert!(!executor.retains_tree(id));
+        assert!(!executor.stop_pending_for_test(id));
         assert_eq!(
             on_disk_task(&executor, project_id, id).status,
             TaskStatus::Backlog
@@ -18641,6 +18830,7 @@ mod tests {
             id,
             TaskStatus::InProgress,
             None,
+            false,
         )
         .await
         .expect("persist stop and recovery hold");

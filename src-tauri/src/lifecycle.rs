@@ -277,6 +277,13 @@ pub trait ExecutionOwnership: Send + Sync {
     /// operations, system transitions, replays and refused operations never call it.
     fn supersede_pending_stop(&self, task_id: Uuid);
 
+    /// Whether a Stop for `task_id` was asked for and is not complete, including
+    /// one whose settled status is not yet confirmed durable. Diagnostic only:
+    /// it never authorizes ending or releasing anything.
+    fn has_pending_stop(&self, _task_id: Uuid) -> bool {
+        false
+    }
+
     /// A count that rises whenever a refused Stop is recorded. A Coordinator
     /// approval compares it before and after its write: a Stop recorded in
     /// between is newer than the approval, so it is kept.

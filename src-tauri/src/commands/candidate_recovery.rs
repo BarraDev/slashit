@@ -953,24 +953,8 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Takes the Task's lifecycle lease, then reserves it for a recovery write.
-/// Callers that must decide something under the lease first use
-/// [`reserve_under`] with the lease they already hold.
-async fn reserve(
-    state: &crate::AppState,
-    task_id: Uuid,
-) -> Result<
-    (
-        crate::lifecycle::LifecycleLease,
-        Option<crate::queue::PrHelperLease>,
-    ),
-    String,
-> {
-    let lease = crate::commands::project::lease_active_task(state, task_id).await?;
-    reserve_under(state, task_id, lease).await
-}
-
-/// [`reserve`] for a caller that already holds the Task's lifecycle `lease`.
+/// Reserves the Task for a recovery write, for a caller that already holds its
+/// lifecycle `lease`.
 /// Settling retained trees can end their processes, so it runs only under it.
 async fn reserve_under(
     state: &crate::AppState,
@@ -986,16 +970,24 @@ async fn reserve_under(
     let Some(executor) = state.executor.get() else {
         return Ok((lease, None));
     };
-    // Take the ownership snapshot under the lease, which settles any retained
-    // process trees the supervisor has confirmed ended. After settlement,
-    // `is_clear()` means nothing owns the task.
-    let snapshot = executor.ownership_snapshot(task_id).await;
+    // Eligibility reads ownership without settling it: observing never ends a
+    // process or releases a retained tree. The poll pass releases a tree its
+    // supervisor confirmed, under this same lease, and a later Apply proceeds.
+    let snapshot = executor.ownership_read_only_snapshot(task_id).await;
     if !snapshot.is_clear() {
         let lines = snapshot.describe();
         return Err(format!(
             "The Task is owned and cannot be recovered: {}. Nothing was changed.",
             lines.join("; ")
         ));
+    }
+    // A Stop that is not complete still owes its status settlement, or the
+    // confirmation that it is durable. Recovery does not overtake it.
+    if executor.has_pending_stop(task_id) {
+        return Err(
+            "A Stop for the Task is not complete and cannot be bypassed by a recovery. Nothing was changed."
+                .to_string(),
+        );
     }
     let reservation = executor.begin_republish_under_lease(task_id).await?;
     Ok((lease, Some(reservation)))
