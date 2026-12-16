@@ -410,10 +410,34 @@ pub(crate) async fn reconcile_merged(
     let pre_base = project_base_branch(state, pre_task.project_id).await?;
 
     // --- LEASE PHASE ---
+    // The Project base branch is serialized by the target-branch lock that
+    // integrations take, always before a Task lease. Holding it here keeps an
+    // integration from advancing the base between the re-read below and the
+    // terminalization. A moved ref from outside SlashIt is still only caught by
+    // that re-read, which is the boundary of the check.
+    let _target = state
+        .task_lifecycle_locks
+        .acquire(crate::commands::integration::target_lock_id(
+            pre_task.project_id,
+            &pre_base,
+        ))
+        .await?;
     let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
 
     // Re-read task under the lease: nothing sampled before waiting is reliable.
     let task = current(state, task_id).await?;
+
+    // An interrupted cleanup leaves the checkout in an unknown state. Only the
+    // Task's own cleanup recovery may resolve it; reconciliation must not
+    // finish over it.
+    if task.cleanup_in_flight {
+        return Err(
+            "The cleanup of this Task's checkout was interrupted and is unfinished. Recover that \
+             cleanup through the Task's own cleanup recovery before reconciling the merged \
+             delivery. Nothing was changed."
+                .to_string(),
+        );
+    }
 
     // Verify the observation is still the latest reading of this pull request.
     // The admission gate is taken briefly here and must not be held while
@@ -526,8 +550,13 @@ pub(crate) async fn reconcile_merged(
         request,
     )
     .await
-    .map_err(|refusal| {
-        format!("The merged delivery was verified, but the Task was not finished: {refusal}")
+    .map_err(|refusal| match refusal {
+        // Its message already says what happened: a record written but not
+        // confirmed durable is not "not finished", so it is reported as is.
+        crate::lifecycle::TerminalizeRefusal::NotRecorded(message) => message,
+        other => {
+            format!("The merged delivery was verified, but the Task was not finished: {other}")
+        }
     })?;
     crate::lifecycle::supersede_pending_stop(crate::commands::task::executor_of(state), task_id);
     Ok(done)

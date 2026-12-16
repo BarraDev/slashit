@@ -361,6 +361,20 @@ async fn a_partial_integration_is_refused_unchanged() {
 }
 
 #[tokio::test]
+async fn an_interrupted_cleanup_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .cleanup_in_flight = true;
+    f.assert_reconcile_refused("cleanup").await;
+}
+
+#[tokio::test]
 async fn uncommitted_work_in_the_checkout_is_refused_unchanged() {
     let f = fixture(Followup::OtherPath).await;
     std::fs::write(f.worktree.join("notes.txt"), "unsaved\n").unwrap();
