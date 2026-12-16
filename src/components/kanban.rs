@@ -3,6 +3,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos::callback::Callback;
 use wasm_bindgen::JsCast;
+use gloo_timers::callback::Timeout;
 use crate::models::{Task, TaskStatus};
 use crate::models::task::{
     FixTestEvidence, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind,
@@ -11,7 +12,11 @@ use crate::models::task::{
 use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast, TaskContextMenu, DiffModal};
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
 use crate::components::new_work_pause::{provide_new_work_pause, NewWorkPauseNotice};
-use crate::components::board_prefs::{BoardLayout, BoardPrefs, BoardPrefsToggle, CardDensity};
+use crate::components::board_prefs::{
+    load_search_query, load_task_sort, save_search_query, save_task_sort, BoardLayout, BoardPrefs, BoardPrefsToggle,
+    CardDensity, LocalPrefStore,
+};
+use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
 use crate::components::task_sort::{compare_tasks, TaskSort, TaskSortControls};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
@@ -352,29 +357,91 @@ pub fn Kanban(
     let board_prefs = BoardPrefs::load();
     provide_context(board_prefs);
 
-    // What is typed in the search box, shared by the Board and the List. It
-    // lasts as long as this board, which is remade for each Project.
-    let search = RwSignal::new(String::new());
-    // The search starts closed; closing it clears the query.
-    let search_open = RwSignal::new(false);
-    // How the Board and the List order their Tasks. Presentation only: it
-    // lasts as long as this board, like the search, and survives a view switch.
-    let task_sort = RwSignal::new(TaskSort::default());
-    let shown_tasks = Memo::new(move |_| {
-        search.with(|query| tasks_signal.with(|all| task_search::filter(all, query)))
+    // What is typed in the search box, shared by the Board and the List. Kept
+    // per Project, so a reload reopens the search with the same query.
+    let search = RwSignal::new(load_search_query(&LocalPrefStore, &project_id));
+    // The search is open when a query was saved; closing it clears the query.
+    let search_open = RwSignal::new(!search.get_untracked().trim().is_empty());
+    // How the Board and the List order their Tasks. Presentation only: kept per
+    // Project, and survives a view switch and a reload.
+    let task_sort = RwSignal::new(load_task_sort(&LocalPrefStore, &project_id));
+    let saved_project = project_id.clone();
+    Effect::new(move |_| {
+        save_search_query(&LocalPrefStore, &saved_project, &search.get());
     });
+    let saved_project = project_id.clone();
+    Effect::new(move |_| {
+        save_task_sort(&LocalPrefStore, &saved_project, task_sort.get());
+    });
+    // The clock the recent-Done window reads. It moves only when the next Done
+    // Task leaves the window (the timer below), so visibility follows time alone.
+    let clock = RwSignal::new(chrono::Utc::now());
+    let window_now = done_window::window_now(clock, board_prefs.show_all_done.into());
+    // The single timer that moves the clock to the next window close. Replacing
+    // it drops the previous one, and unmounting the board drops the last one.
+    // Nothing is armed under Show all.
+    let window_timer = StoredValue::new_local(None::<Timeout>);
+    Effect::new(move |_| {
+        let now = clock.get();
+        let show_all = board_prefs.show_all_done.get();
+        let next = (!show_all)
+            .then(|| tasks_signal.with(|all| done_window::next_expiry(all, now)))
+            .flatten();
+        window_timer.set_value(next.map(|at| {
+            let wait = (at - chrono::Utc::now()).num_milliseconds().clamp(0, u32::MAX as i64);
+            Timeout::new(wait as u32, move || clock.set(chrono::Utc::now()))
+        }));
+    });
+    // The Tasks the Board and the List show: the search's matches, less older
+    // Done Tasks unless Show all is on.
+    let shown_tasks = Memo::new(move |_| {
+        let show_all = board_prefs.show_all_done.get();
+        let now = window_now.get().unwrap_or_else(chrono::Utc::now);
+        search.with(|query| tasks_signal.with(|all| done_window::visible_tasks(all, query, show_all, now)))
+    });
+    // Older Done Tasks the search matches but the window hides. Zero when
+    // Show all is on, since nothing is hidden then.
+    let hidden_done = Memo::new(move |_| {
+        let Some(now) = window_now.get() else {
+            return 0;
+        };
+        search.with(|query| tasks_signal.with(|all| done_window::hidden_matches(all, query, now)))
+    });
+    // Done Tasks the window hides, searched or not: the Done toggle's count.
+    let older_done = Memo::new(move |_| {
+        let now = clock.get();
+        tasks_signal.with(|all| done_window::older_done_count(all, now))
+    });
+    let show_all_done = board_prefs.show_all_done;
+    let on_set_show_all_done = Callback::new(move |show: bool| board_prefs.set_show_all_done(show));
     let search_status = Signal::derive(move || {
         search.with(|query| {
             shown_tasks.with(|shown| {
-                let hidden_selected = selected_tasks_signal.with(|selected| {
+                // A selected Task the view does not show is hidden by the search
+                // when it does not match the query, and by the window otherwise.
+                let (hidden_selected_search, hidden_selected_window) = selected_tasks_signal.with(|selected| {
                     tasks_signal.with(|all| {
                         selected
                             .iter()
-                            .filter(|id| all.iter().any(|t| t.id == **id) && !shown.iter().any(|t| t.id == **id))
-                            .count()
+                            .filter_map(|id| all.iter().find(|t| t.id == *id))
+                            .filter(|t| !shown.iter().any(|s| s.id == t.id))
+                            .fold((0, 0), |(search, window), t| {
+                                if task_search::matches(t, query) {
+                                    (search, window + 1)
+                                } else {
+                                    (search + 1, window)
+                                }
+                            })
                     })
                 });
-                task_search::status_text(query, shown.len(), tasks_signal.with(Vec::len), hidden_selected)
+                task_search::status_text(
+                    query,
+                    shown.len(),
+                    tasks_signal.with(Vec::len),
+                    hidden_selected_search,
+                    hidden_selected_window,
+                    hidden_done.get(),
+                )
             })
         })
     });
@@ -469,12 +536,14 @@ pub fn Kanban(
         }
     });
 
-    // Context menu move handler - update local state
+    // Context menu move handler - update local state. The payload is the
+    // Task as the backend returned it, so its activity carries the move.
     let on_context_move = Callback::new({
         move |(task, new_status): (Task, TaskStatus)| {
             set_tasks_signal.update(|tasks| {
                 if let Some(t) = tasks.iter_mut().find(|t| t.id == task.id) {
                     t.status = new_status;
+                    adopt_move_activity(t, &task);
                 }
             });
         }
@@ -745,7 +814,13 @@ pub fn Kanban(
                 </div>
             </div>
 
-            <TaskSearch open=search_open query=search status=search_status shown=Signal::derive(move || shown_tasks.get()) on_open=on_task_click />
+            <TaskSearch
+                open=search_open
+                query=search
+                status=search_status
+                shown=Signal::derive(move || shown_tasks.get())
+                on_open=on_task_click
+            />
 
             // Kanban columns. On the board they fill the height left below the
             // header and each scrolls on its own; as a list they stack and the
@@ -763,6 +838,9 @@ pub fn Kanban(
                     <TaskList
                         tasks=shown_tasks.into()
                         total=Signal::derive(move || tasks_signal.with(Vec::len))
+                        older_done=older_done.into()
+                        show_all_done=show_all_done.into()
+                        on_set_show_all_done=on_set_show_all_done
                         sort=task_sort.into()
                         on_task_click=on_task_click
                         set_show_context_menu=set_show_context_menu
@@ -781,6 +859,11 @@ pub fn Kanban(
                             column=column.clone()
                             tasks=tasks.into()
                             shown=shown_tasks.into()
+                            query=search.into()
+                            window_now=window_now.into()
+                            older_done=older_done.into()
+                            show_all_done=show_all_done.into()
+                            on_set_show_all_done=on_set_show_all_done
                             sort=task_sort.into()
                             dragged_task=dragged_task.into()
                             set_dragged_task=set_dragged_task
@@ -2889,6 +2972,14 @@ fn KanbanColumn(
     tasks: Signal<Vec<Task>>,
     /// The Tasks the search shows: the cards, count and select-all use these.
     shown: Signal<Vec<Task>>,
+    /// The search box's text, to tell an older Done Task it matches.
+    query: Signal<String>,
+    /// The clock the recent-Done window judges by; None under Show all.
+    window_now: Signal<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Done Tasks older than the window, for the Done column's toggle.
+    older_done: Signal<usize>,
+    show_all_done: Signal<bool>,
+    on_set_show_all_done: Callback<bool>,
     /// How the column orders its cards. Drops still land by saved position.
     sort: Signal<TaskSort>,
     dragged_task: Signal<Option<(String, TaskStatus)>>,
@@ -2972,6 +3063,7 @@ fn KanbanColumn(
                                     let task_title = task.title.clone();
                                     task.status = updated_task.status.clone();
                                     task.position = updated_task.position;
+                                    adopt_move_activity(task, &updated_task);
                                     if !is_same_column {
                                         toast::success(format!("Moved '{}' to {:?}", task_title, new_status));
                                     }
@@ -3090,7 +3182,25 @@ fn KanbanColumn(
     let all_hidden = Memo::new(move |_| {
         column_is_empty.get() && tasks.with(|all| all.iter().any(|t| t.status == all_hidden_status))
     });
+    // The column is empty only because the recent-Done window hides an older
+    // Done Task the search matches. Show all clears it, since the column then has cards.
+    let window_status = status.clone();
+    let window_hidden = Memo::new(move |_| {
+        column_is_empty.get()
+            && window_now.get().is_some_and(|now| {
+                query.with(|query| {
+                    tasks.with(|all| {
+                        all.iter().any(|t| {
+                            t.status == window_status
+                                && done_window::is_older_done(t, now)
+                                && task_search::matches(t, query)
+                        })
+                    })
+                })
+            })
+    });
 
+    let is_done_column = status == TaskStatus::Done;
     let status_for_drag = status.clone();
     let status_for_class = status.clone();
     let status_for_testid = format!("{:?}", status).to_lowercase();
@@ -3188,7 +3298,7 @@ fn KanbanColumn(
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
                                     </svg>
                                     <p class="text-xs text-white/25 text-center px-4">
-                                        {move || if all_hidden.get() { "No matching tasks" } else { empty_msg }}
+                                        {move || if window_hidden.get() { "Older tasks are hidden" } else if all_hidden.get() { "No matching tasks" } else { empty_msg }}
                                     </p>
                                 </div>
                             }.into_any()
@@ -3293,6 +3403,15 @@ fn KanbanColumn(
                         }
                     }}
                 </div>
+                // Done's footer sits after the last card, inside the scrolling content.
+                {is_done_column.then(|| view! {
+                    <DoneWindowFooter
+                        older=older_done
+                        shown=Signal::derive(move || column_tasks.with(Vec::len))
+                        show_all=show_all_done
+                        on_set_show_all=on_set_show_all_done
+                    />
+                })}
             </div>
         </div>
     }
@@ -4006,14 +4125,22 @@ fn KanbanTaskCard(
     }
 }
 
+/// Takes the activity the backend recorded for an accepted move. The Recent Done
+/// window reads the latest move into Done from it, so a local copy that kept the
+/// old activity would hide a Task just moved into Done.
+fn adopt_move_activity(local: &mut Task, moved: &Task) {
+    local.activity = moved.activity.clone();
+}
+
 #[cfg(test)]
 mod tests {
     use super::approved_after_decision_change;
+    use super::adopt_move_activity;
     use super::comment_copy_text;
     use crate::models::task::{PrCommentKind, PrReviewComment};
     use super::{delivered_reply_fix, reply_offered, test_evidence_text};
     use super::{drop_target_position, is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
-    use crate::components::task_search;
+    use crate::components::done_window;
     use crate::components::task_sort::{compare_tasks, SortDirection, SortField, TaskSort};
     use super::{next_in_column, COLUMNS};
     use crate::models::task::{
@@ -4788,7 +4915,7 @@ mod tests {
     /// The List's rows under a search and a sort, as the List renders them: the
     /// search narrows the Tasks, then the List orders what is left.
     fn shown_rows(all: &[Task], query: &str, sort: TaskSort) -> Vec<u128> {
-        let mut rows = task_search::filter(all, query);
+        let mut rows = done_window::visible_tasks(all, query, true, chrono::Utc::now());
         rows.sort_by(|a, b| compare_tasks(a, b, sort, true));
         rows.iter().map(|t| t.id.as_u128()).collect()
     }
@@ -4796,7 +4923,7 @@ mod tests {
     /// Each Board column's cards under a search and a sort, as the columns
     /// render them.
     fn shown_columns(all: &[Task], query: &str, sort: TaskSort) -> Vec<(TaskStatus, Vec<u128>)> {
-        let shown = task_search::filter(all, query);
+        let shown = done_window::visible_tasks(all, query, true, chrono::Utc::now());
         COLUMNS
             .iter()
             .map(|column| {
@@ -4952,5 +5079,38 @@ mod tests {
         slashit_activity::record(&mut local.activity, chrono::Utc::now(), slashit_activity::Kind::CompletedLocally {});
         assert!(local.completed_locally());
         assert!(!offers_pr_sync(&local, false));
+    }
+
+    /// The activity of a Task that reached Done at each of `done_at`.
+    fn reached_done(done_at: &[&str]) -> Vec<slashit_activity::Entry> {
+        let entries: Vec<_> = done_at
+            .iter()
+            .enumerate()
+            .map(|(i, at)| {
+                serde_json::json!({
+                    "seq": i + 1, "at": at,
+                    "kind": { "type": "moved", "from": "human_review", "to": "done" }
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::Value::Array(entries)).unwrap()
+    }
+
+    #[test]
+    fn a_task_moved_into_done_from_the_board_is_recent_at_once() {
+        let now: chrono::DateTime<chrono::Utc> = "2026-06-10T12:00:00Z".parse().unwrap();
+        // Done a week ago, so the window hides it.
+        let mut local = column_task(7, "older");
+        local.status = TaskStatus::Done;
+        local.activity = reached_done(&["2026-06-03T12:00:00Z"]);
+        assert!(done_window::is_older_done(&local, now));
+
+        // The backend records the move into Done just now and returns the Task.
+        let mut moved = local.clone();
+        moved.activity = reached_done(&["2026-06-03T12:00:00Z", "2026-06-10T11:00:00Z"]);
+        adopt_move_activity(&mut local, &moved);
+
+        assert!(!done_window::is_older_done(&local, now), "the board shows it without a refresh");
+        assert_eq!(done_window::visible_tasks(std::slice::from_ref(&local), "", false, now).len(), 1);
     }
 }
