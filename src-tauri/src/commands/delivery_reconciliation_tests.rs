@@ -667,32 +667,6 @@ async fn a_pr_with_matching_base_ref_name_is_accepted() {
     assert_eq!(done.status, TaskStatus::Done);
 }
 
-#[test]
-fn a_changed_or_missing_base_ref_tip_is_refused() {
-    let expected = "a".repeat(40);
-    assert!(require_unchanged_base_tip(&expected, Some(&expected)).is_ok());
-
-    let moved = "b".repeat(40);
-    let err = require_unchanged_base_tip(&expected, Some(&moved)).unwrap_err();
-    assert!(err.contains("base ref changed"), "{err}");
-
-    let missing = require_unchanged_base_tip(&expected, None).unwrap_err();
-    assert!(missing.contains("base ref changed"), "{missing}");
-}
-
-#[test]
-fn changed_or_missing_base_ref_tip_is_refused_but_unchanged_tip_is_accepted() {
-    let expected = "a".repeat(40);
-    assert!(require_unchanged_base_tip(&expected, Some(&expected)).is_ok());
-
-    let moved = "b".repeat(40);
-    let err = require_unchanged_base_tip(&expected, Some(&moved)).unwrap_err();
-    assert!(err.contains("base ref changed"), "{err}");
-
-    let missing = require_unchanged_base_tip(&expected, None).unwrap_err();
-    assert!(missing.contains("base ref changed"), "{missing}");
-}
-
 /// GitHub's answer with no `baseRefName` is refused because there is no
 /// evidence the PR targeted the configured base branch.
 #[tokio::test]
@@ -1001,4 +975,216 @@ async fn a_non_authoritative_pr_url_is_refused_unchanged() {
     );
     assert_eq!(after.pr_publication, before_task.pr_publication);
     assert_eq!(after.merged_delivery_hold, before_task.merged_delivery_hold);
+}
+
+// ---- Synchronization: Project-base writers and Git ref writers ----
+
+/// Install a barrier at `point` for the fixture's Task.
+fn pause_at(f: &Fixture, point: PausePoint) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause {
+        reached: Default::default(),
+        resume: Default::default(),
+    });
+    PAUSES
+        .lock()
+        .unwrap()
+        .push((f.task_id, point, pause.clone()));
+    pause
+}
+
+fn try_git(dir: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("run git")
+        .status
+        .success()
+}
+
+fn project_id_of(f: &Fixture) -> Uuid {
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async { f.task().await.project_id })
+    })
+}
+
+fn spawn_reconcile(f: &Fixture) -> tokio::task::JoinHandle<Result<Task, String>> {
+    let state = f.state.clone();
+    let task_id = f.task_id;
+    let observation = f.merged();
+    tokio::spawn(async move { reconcile_merged(&state, task_id, PR, &observation).await })
+}
+
+async fn assert_unchanged_and_unlocked(f: &Fixture, before: &serde_json::Value) {
+    assert_eq!(&serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    assert_eq!(f.tip(), f.approved, "the Task branch is where it was");
+    // Every ref lock was released.
+    assert!(try_git(
+        &f.repo,
+        &["update-ref", "refs/slashit/probe", &f.approved]
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_base_setter_racing_after_preflight_refuses_without_changes() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.repo, &["branch", "release", &f.merge]);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterPreflight);
+    let run = spawn_reconcile(&f);
+    pause.reached.notified().await;
+
+    crate::commands::repository_setup::set_project_base_core(
+        &f.state,
+        project_id_of(&f),
+        "release",
+    )
+    .await
+    .expect("the setter wins the gate");
+    pause.resume.notify_one();
+
+    let err = run.await.unwrap().expect_err("refused");
+    assert!(err.contains("configured base branch changed"), "{err}");
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_base_setter_waits_for_the_reconciliation_to_terminalize() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.repo, &["branch", "release", &f.merge]);
+    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let run = spawn_reconcile(&f);
+    pause.reached.notified().await;
+
+    let state = f.state.clone();
+    let project_id = project_id_of(&f);
+    let setter = tokio::spawn(async move {
+        crate::commands::repository_setup::set_project_base_core(&state, project_id, "release")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !setter.is_finished(),
+        "the setter waits on the Project gate"
+    );
+
+    pause.resume.notify_one();
+    let done = run.await.unwrap().expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    setter.await.unwrap().expect("the setter then runs");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_ref_moved_before_prepare_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let run = spawn_reconcile(&f);
+    pause.reached.notified().await;
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    git(&f.repo, &["update-ref", "refs/heads/main", &later]);
+    pause.resume.notify_one();
+
+    let err = run.await.unwrap().expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_branch_moved_before_prepare_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let run = spawn_reconcile(&f);
+    pause.reached.notified().await;
+    git(
+        &f.repo,
+        &["update-ref", &format!("refs/heads/{}", f.branch), &f.merge],
+    );
+    pause.resume.notify_one();
+
+    let err = run.await.unwrap().expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved,
+        ],
+    );
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_writers_are_refused_on_both_refs_while_prepared_and_released_after() {
+    let f = fixture(Followup::OtherPath).await;
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    pause.reached.notified().await;
+
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    assert!(
+        !try_git(&f.repo, &["update-ref", "refs/heads/main", &later]),
+        "the base ref is locked"
+    );
+    assert!(
+        !try_git(
+            &f.repo,
+            &["update-ref", &format!("refs/heads/{}", f.branch), &later]
+        ),
+        "the Task branch is locked"
+    );
+    pause.resume.notify_one();
+
+    let done = run.await.unwrap().expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(f.tip(), f.approved);
+    assert!(
+        try_git(&f.repo, &["update-ref", "refs/heads/main", &later]),
+        "released"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_reconciliation_releases_its_ref_locks() {
+    let f = fixture(Followup::OtherPath).await;
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(try_git(
+        &f.repo,
+        &["update-ref", "refs/slashit/probe", &f.approved]
+    ));
+    assert!(try_git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved
+        ]
+    ));
 }

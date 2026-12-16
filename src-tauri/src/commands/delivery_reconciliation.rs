@@ -30,15 +30,170 @@ const FETCH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
 const CLOSED_WITHOUT_DELIVERY_UNSUPPORTED: &str = "SlashIt cannot close a Task as Done when its pull request was not merged. The current lifecycle has no separate closed-without-delivery state, so the Task and its work remain unchanged.";
 
-fn require_unchanged_base_tip(expected: &str, current: Option<&str>) -> Result<(), String> {
-    if current == Some(expected) {
-        Ok(())
-    } else {
-        Err(
-            "The Project's local base ref changed between ancestry verification and \
-             terminalization. Refresh and try again. Nothing was changed."
-                .to_string(),
-        )
+/// Starting, locking and releasing the ref transaction are each bounded.
+const TRANSACTION_DEADLINE: Duration = Duration::from_secs(10);
+
+/// A prepared `git update-ref --stdin` transaction that only verifies refs.
+///
+/// Git takes each verified ref's lock at `prepare` and keeps it until the
+/// transaction is aborted or the process ends, so a competing `git update-ref`
+/// on those refs is refused for as long as this value lives. This protects
+/// against Git writers that honor Git's ref locks; it does not stop a direct
+/// edit of a ref file or a separate SlashIt process.
+///
+/// The child is owned here from spawn to release. If the holder is dropped
+/// without [`Self::release`] (a cancelled command), stdin closes, which makes
+/// Git abort the transaction and remove its locks, and a bounded reaper
+/// finishes the child.
+struct RefTransaction {
+    child: Option<tokio::process::Child>,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+}
+
+impl RefTransaction {
+    /// Lock every `(ref, expected object ID)` at exactly that value. An
+    /// all-zero object ID means the ref must not exist.
+    async fn prepare(repo: &Path, expectations: &[(String, String)]) -> Result<Self, String> {
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut command = crate::host_process::tokio_command("git");
+        command
+            .args(["update-ref", "--stdin"])
+            .current_dir(repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|e| {
+            format!("Could not start the Git ref transaction: {e}. Nothing was changed.")
+        })?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().map(tokio::io::BufReader::new);
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+            reap(child).await;
+            return Err("The Git ref transaction has no pipes. Nothing was changed.".to_string());
+        };
+        let mut held = Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            stdout,
+        };
+
+        let mut script = String::from("start\n");
+        for (name, oid) in expectations {
+            script.push_str(&format!("verify {name} {oid}\n"));
+        }
+        script.push_str("prepare\n");
+        let locked = tokio::time::timeout(TRANSACTION_DEADLINE, async {
+            let stdin = held.stdin.as_mut().ok_or("no stdin")?;
+            stdin
+                .write_all(script.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            stdin.flush().await.map_err(|e| e.to_string())?;
+            for wanted in ["start: ok", "prepare: ok"] {
+                let mut line = String::new();
+                let read = held
+                    .stdout
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if read == 0 || line.trim() != wanted {
+                    return Err(format!("expected '{wanted}', got '{}'", line.trim()));
+                }
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        match locked {
+            Ok(Ok(())) => Ok(held),
+            Ok(Err(why)) => {
+                held.release().await;
+                Err(format!(
+                    "The Project base or Task branch could not be locked at the verified commit \
+                     ({why}). Nothing was changed."
+                ))
+            }
+            Err(_) => {
+                held.release().await;
+                Err(
+                    "Locking the Project base and Task branch timed out. Nothing was changed."
+                        .to_string(),
+                )
+            }
+        }
+    }
+
+    /// Abort the transaction (releasing every lock) and wait for Git to exit,
+    /// killing it if it does not.
+    async fn release(mut self) {
+        use tokio::io::AsyncWriteExt;
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = tokio::time::timeout(TRANSACTION_DEADLINE, async {
+                let _ = stdin.write_all(b"abort\n").await;
+                let _ = stdin.flush().await;
+            })
+            .await;
+        }
+        if let Some(child) = self.child.take() {
+            reap(child).await;
+        }
+    }
+}
+
+impl Drop for RefTransaction {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(child) = self.child.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(reap(child));
+            }
+        }
+    }
+}
+
+/// Wait for `child` to exit after its stdin closed; kill it past the deadline.
+async fn reap(mut child: tokio::process::Child) {
+    if tokio::time::timeout(TRANSACTION_DEADLINE, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
+}
+
+/// Deterministic barriers for the concurrency regressions.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum PausePoint {
+    AfterPreflight,
+    BeforePrepare,
+    AfterPrepare,
+}
+
+#[cfg(test)]
+pub(crate) struct Pause {
+    pub reached: std::sync::Arc<tokio::sync::Notify>,
+    pub resume: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+pub(crate) static PAUSES: std::sync::Mutex<Vec<(Uuid, PausePoint, std::sync::Arc<Pause>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn test_pause(task_id: Uuid, point: PausePoint) {
+    let pause = PAUSES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, p, _)| *id == task_id && *p == point)
+        .map(|(_, _, pause)| pause.clone());
+    if let Some(pause) = pause {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
     }
 }
 
@@ -409,12 +564,21 @@ pub(crate) async fn reconcile_merged(
     let pre_tip = branch_tip(Path::new(&repo), &pre_task).await?;
     let pre_base = project_base_branch(state, pre_task.project_id).await?;
 
-    // --- LEASE PHASE ---
-    // The Project base branch is serialized by the target-branch lock that
-    // integrations take, always before a Task lease. Holding it here keeps an
-    // integration from advancing the base between the re-read below and the
-    // terminalization. A moved ref from outside SlashIt is still only caught by
-    // that re-read, which is the boundary of the check.
+    // --- SERIALIZED PHASE ---
+    // Lock order: Project gate, target-branch lock, Task lease, then the Git
+    // ref transaction. The exclusive Project gate is the one every
+    // Project-base writer takes, so the configured base cannot change from
+    // this final read until terminalization is over.
+    #[cfg(test)]
+    test_pause(task_id, PausePoint::AfterPreflight).await;
+    let _gate = state.task.project_gate.write(pre_task.project_id).await;
+    if project_base_branch(state, pre_task.project_id).await? != pre_base {
+        return Err(
+            "The Project's configured base branch changed between verification and \
+             terminalization. Nothing was changed."
+                .to_string(),
+        );
+    }
     let _target = state
         .task_lifecycle_locks
         .acquire(crate::commands::integration::target_lock_id(
@@ -426,6 +590,13 @@ pub(crate) async fn reconcile_merged(
 
     // Re-read task under the lease: nothing sampled before waiting is reliable.
     let task = current(state, task_id).await?;
+    if task.branch_name != pre_task.branch_name || task.worktree_path != pre_task.worktree_path {
+        return Err(
+            "The Task's branch or Checkout changed between verification and terminalization. \
+             Nothing was changed."
+                .to_string(),
+        );
+    }
 
     // An interrupted cleanup leaves the checkout in an unknown state. Only the
     // Task's own cleanup recovery may resolve it; reconciliation must not
@@ -463,32 +634,9 @@ pub(crate) async fn reconcile_merged(
         );
     }
 
-    // The Project's base branch must not have changed.
-    let current_base = project_base_branch(state, task.project_id).await?;
-    if current_base != pre_base {
-        return Err(
-            "The Project's configured base branch changed between verification and \
-             terminalization. Nothing was changed."
-                .to_string(),
-        );
-    }
-
-    // The ancestry check used the local base ref's exact tip. Re-read that
-    // ref under the lifecycle lease; a branch name alone is not stable proof.
-    let current_base_tip =
-        restack::exact_ref(Path::new(&repo), &format!("refs/heads/{current_base}"))
-            .await
-            .map_err(|e| format!("Could not re-read the Project base ref: {e}"))?;
-    require_unchanged_base_tip(&pre_base_tip, current_base_tip.as_deref())?;
-
-    // The Task branch tip must not have moved.
-    let current_tip = branch_tip(Path::new(&repo), &task).await?;
-    if current_tip != pre_tip {
-        return Err(
-            "The Task branch tip changed between verification and terminalization. \
-             Nothing was changed."
-                .to_string(),
-        );
+    // The Checkout is what terminalization removes; it must still be clean.
+    if let Some(refusal) = rules::checkout_refusal(&checkout_state(&task).await?) {
+        return Err(refusal);
     }
 
     // Terminalization may remove a clean Task Checkout. If its branch ref is
@@ -519,6 +667,24 @@ pub(crate) async fn reconcile_merged(
         }
     }
 
+    // Lock the exact refs the verification read and keep them locked until
+    // terminalization is over. A moved ref, or one that cannot be locked,
+    // refuses here, before anything is written.
+    #[cfg(test)]
+    test_pause(task_id, PausePoint::BeforePrepare).await;
+    let mut expectations = vec![(format!("refs/heads/{pre_base}"), pre_base_tip.clone())];
+    if let Some(branch) = task.branch_name.as_deref() {
+        expectations.push((
+            format!("refs/heads/{branch}"),
+            pre_tip
+                .clone()
+                .unwrap_or_else(|| "0".repeat(pre_base_tip.len())),
+        ));
+    }
+    let transaction = RefTransaction::prepare(Path::new(&repo), &expectations).await?;
+    #[cfg(test)]
+    test_pause(task_id, PausePoint::AfterPrepare).await;
+
     let key = plan.key.clone();
     let merge_commit = plan.merge_commit.clone();
     let record_merge = move |staged: &mut HashMap<Uuid, Task>| {
@@ -543,14 +709,15 @@ pub(crate) async fn reconcile_merged(
     let mut request = crate::lifecycle::TerminalizeRequest::new(TaskStatus::Done);
     request.record_first = Some(&record_merge);
     request.on_success = Some(&complete);
-    let done = crate::lifecycle::terminalize_leased(
+    let terminalized = crate::lifecycle::terminalize_leased(
         crate::commands::task::terminalize_ctx(state),
         task_id,
         crate::lifecycle::Origin::User,
         request,
     )
-    .await
-    .map_err(|refusal| match refusal {
+    .await;
+    transaction.release().await;
+    let done = terminalized.map_err(|refusal| match refusal {
         // Its message already says what happened: a record written but not
         // confirmed durable is not "not finished", so it is reported as is.
         crate::lifecycle::TerminalizeRefusal::NotRecorded(message) => message,
