@@ -2773,7 +2773,9 @@ async fn preview_reports_live_owner_as_refusal_without_mutation() {
     let executor = crate::test_helpers::attach_test_executor(&f.state);
     let (task_before, refs_before) = (f.task().await, f.refs());
 
-    let _owner = executor.register_fake_running_execution_for_test(f.task_id).await;
+    let _owner = executor
+        .register_fake_running_execution_for_test(f.task_id)
+        .await;
     let p = preview(&f.state, f.task_id, None).await.unwrap();
 
     assert!(
@@ -2824,17 +2826,104 @@ async fn preview_does_not_settle_confirmed_retained_tree() {
 async fn apply_refused_while_a_worker_owns_the_task() {
     let f = fixture().await;
     let executor = crate::test_helpers::attach_test_executor(&f.state);
-    let _owner = executor.register_fake_running_execution_for_test(f.task_id).await;
+    let _owner = executor
+        .register_fake_running_execution_for_test(f.task_id)
+        .await;
     // Task, refs, and checkout tip are preserved; error names the category.
-    f.assert_refused_without_change(&f.expected(), "a Worker").await;
+    f.assert_refused_without_change(&f.expected(), "a Worker")
+        .await;
 }
 
 #[tokio::test]
-async fn apply_refused_while_a_reviewer_owns_the_task() {
+async fn apply_refuses_a_reconstructed_live_reviewer_on_a_fresh_executor() {
+    let f = fixture().await;
+    // The state has no executor until this point. Attach a fresh executor,
+    // then reconstruct a live owner in its process-local map as startup and
+    // recovery code may do after restoring the Task record.
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _owner = executor
+        .register_fake_reviewing_owner_for_test(f.task_id)
+        .await;
+    let task_before = f.task().await;
+    let checkout_before = git(&f.worktree, &["status", "--porcelain=v1"]);
+    let snapshot = executor.ownership_read_only_snapshot(f.task_id).await;
+    assert!(snapshot.owners.iter().any(|owner| {
+        owner.category == crate::lifecycle::OwnerCategory::Reviewer && !owner.identity.is_empty()
+    }));
+    f.assert_refused_without_change(&f.expected(), "an AI reviewer")
+        .await;
+    assert_eq!(
+        git(&f.worktree, &["status", "--porcelain=v1"]),
+        checkout_before
+    );
+    let task_after = f.task().await;
+    assert_eq!(task_after.human_review, task_before.human_review);
+    assert_eq!(task_after.pr_publication, task_before.pr_publication);
+    assert_eq!(
+        task_after.candidate_recovery,
+        task_before.candidate_recovery
+    );
+}
+
+#[tokio::test]
+async fn ownership_identities_survive_snapshots_and_unrelated_tree_settlement() {
     let f = fixture().await;
     let executor = crate::test_helpers::attach_test_executor(&f.state);
-    let _owner = executor.register_fake_reviewing_owner_for_test(f.task_id).await;
-    f.assert_refused_without_change(&f.expected(), "an AI reviewer").await;
+    let _reviewer = executor
+        .register_fake_reviewing_owner_for_test(f.task_id)
+        .await;
+    let _helper = executor.register_fake_pr_helper_for_test(f.task_id);
+    let _settle = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+    let retained = executor.register_fake_retained_unconfirmed_tree_for_test(f.task_id);
+    let retained_identity = retained.identity().to_string();
+
+    let first = executor.ownership_read_only_snapshot(f.task_id).await;
+    let second = executor.ownership_read_only_snapshot(f.task_id).await;
+    let identity = |snapshot: &crate::lifecycle::OwnerSnapshot, category| {
+        snapshot
+            .owners
+            .iter()
+            .find(|owner| {
+                owner.category == category
+                    && category != crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree
+            })
+            .map(|owner| owner.identity.clone())
+    };
+    let reviewer_id = identity(&first, crate::lifecycle::OwnerCategory::Reviewer)
+        .expect("reviewer identity is present");
+    let helper_id = identity(&first, crate::lifecycle::OwnerCategory::PrHelper)
+        .expect("helper identity is present");
+    assert_eq!(
+        identity(&second, crate::lifecycle::OwnerCategory::Reviewer),
+        Some(reviewer_id.clone())
+    );
+    assert_eq!(
+        identity(&second, crate::lifecycle::OwnerCategory::PrHelper),
+        Some(helper_id.clone())
+    );
+    assert!(first.owners.iter().any(|owner| {
+        owner.category == crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree
+            && owner.identity == retained_identity
+    }));
+
+    let settled = executor.ownership_snapshot(f.task_id).await;
+    assert_eq!(
+        settled.settled_count, 1,
+        "the unrelated confirmed tree was released"
+    );
+    let after = executor.ownership_read_only_snapshot(f.task_id).await;
+    assert_eq!(
+        identity(&after, crate::lifecycle::OwnerCategory::Reviewer),
+        Some(reviewer_id)
+    );
+    assert_eq!(
+        identity(&after, crate::lifecycle::OwnerCategory::PrHelper),
+        Some(helper_id)
+    );
+    assert!(after.owners.iter().any(|owner| {
+        owner.category == crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree
+            && owner.identity == retained_identity
+    }));
 }
 
 #[tokio::test]
@@ -2842,11 +2931,8 @@ async fn apply_refused_while_a_pr_helper_owns_the_task() {
     let f = fixture().await;
     let executor = crate::test_helpers::attach_test_executor(&f.state);
     let _lease = executor.register_fake_pr_helper_for_test(f.task_id);
-    f.assert_refused_without_change(
-        &f.expected(),
-        "a PR helper or side-effect reservation",
-    )
-    .await;
+    f.assert_refused_without_change(&f.expected(), "a PR helper or side-effect reservation")
+        .await;
 }
 
 #[tokio::test]
@@ -2854,7 +2940,8 @@ async fn apply_refused_while_a_retained_unconfirmed_tree_owns_the_task() {
     let f = fixture().await;
     let executor = crate::test_helpers::attach_test_executor(&f.state);
     let _attempt = executor.register_fake_retained_unconfirmed_tree_for_test(f.task_id);
-    f.assert_refused_without_change(&f.expected(), "retained process tree").await;
+    f.assert_refused_without_change(&f.expected(), "retained process tree")
+        .await;
 }
 
 #[tokio::test]
@@ -2865,12 +2952,18 @@ async fn apply_succeeds_after_a_confirmed_retained_tree_is_settled() {
     // Apply and the snapshot is then clear.
     let _attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
     let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
-    assert!(!out.already_done && !out.resumed, "first apply after settlement must succeed fresh");
+    assert!(
+        !out.already_done && !out.resumed,
+        "first apply after settlement must succeed fresh"
+    );
 
     // A second apply with an already-settled (and gone) confirmed tree is
     // idempotent: ownership_snapshot finds no owners and Apply is already done.
     let again = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
-    assert!(again.already_done, "repeated apply after settlement must be already-done");
+    assert!(
+        again.already_done,
+        "repeated apply after settlement must be already-done"
+    );
 }
 
 #[tokio::test]
@@ -2882,7 +2975,10 @@ async fn apply_does_not_block_when_no_executor_is_attached() {
     let f = fixture().await;
     // No attach_test_executor call: state.executor.get() returns None.
     let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
-    assert!(!out.already_done && !out.resumed, "apply must succeed with no executor attached");
+    assert!(
+        !out.already_done && !out.resumed,
+        "apply must succeed with no executor attached"
+    );
 }
 
 #[tokio::test]
@@ -2896,7 +2992,10 @@ async fn ownership_snapshot_settled_count_is_accurate() {
     let _attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
 
     let snapshot = executor.ownership_snapshot(f.task_id).await;
-    assert_eq!(snapshot.settled_count, 1, "exactly one retained tree should be settled");
+    assert_eq!(
+        snapshot.settled_count, 1,
+        "exactly one retained tree should be settled"
+    );
     assert!(
         snapshot.is_clear(),
         "snapshot must be clear after the confirmed tree is settled: {:?}",
