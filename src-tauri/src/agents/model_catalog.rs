@@ -79,25 +79,16 @@ pub fn claude_models() -> Vec<RuntimeModel> {
     ]
 }
 
-/// The Claude model families a pinned model ID may name. A pinned ID is
-/// supported only when it is syntactically valid and names one of these
-/// families, optionally behind a provider prefix (`us.anthropic.`) or a
-/// suffix (`@20250929`, `[1m]`), so `claude-foo-1` is refused.
-const CLAUDE_MODEL_FAMILIES: [&str; 3] = ["claude-opus-", "claude-sonnet-", "claude-haiku-"];
-
-/// Whether Claude Code can be asked for `id`: one of its listed aliases other
-/// than `default` (which is the unset choice, never a requested model), or a
-/// syntactically valid pinned ID of a known Claude family. Anything else, such
-/// as `gpt-4` or `claude-foo-1`, is refused here instead of being passed to the
-/// CLI.
+/// Whether Claude Code can be asked for `id` as a new Coordinator selection: one
+/// of its listed aliases other than `default`, which is the unset choice and
+/// never a requested model. No runtime catalog lists pinned Claude model IDs, so
+/// a pinned ID is refused rather than accepted on syntax alone (`claude-haiku-9-9`
+/// is refused even though it names a family). A value already saved before this
+/// rule is not re-checked here; it stays configured until it is replaced.
 pub fn is_supported_claude_model(id: &str) -> bool {
     claude_models()
         .iter()
         .any(|m| m.id == id && m.id != "default")
-        || (crate::domain::task::is_claude_model_id(id)
-            && CLAUDE_MODEL_FAMILIES
-                .iter()
-                .any(|family| id.contains(family)))
 }
 
 /// Parses `opencode models` output: one `provider/model` per line. Blank lines
@@ -312,25 +303,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_claude_models_are_aliases_and_pinned_ids_only() {
-        for ok in [
-            "sonnet",
-            "opus",
-            "haiku",
-            "claude-haiku-4-5",
-            "claude-sonnet-4-5[1m]",
-            "claude-opus-4-6",
-            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "claude-sonnet-4-5@20250929",
-        ] {
+    fn supported_claude_choices_are_the_listed_aliases() {
+        for ok in ["sonnet", "opus", "haiku"] {
             assert!(is_supported_claude_model(ok), "{ok}");
         }
+        // Every alias the picker offers (other than the unset `default`) is accepted.
+        for model in claude_models().into_iter().filter(|m| m.id != "default") {
+            assert!(is_supported_claude_model(&model.id), "{}", model.id);
+        }
+    }
+
+    /// Syntactically valid pinned IDs, including ones inside a recognized family,
+    /// are refused because no authoritative catalog lists them.
+    #[test]
+    fn unsupported_claude_identifiers_are_refused_even_when_well_formed() {
         for bad in [
             "default",
             "gpt-4",
             "gemini",
             "claude-",
             "claude-foo-1",
+            "claude-haiku-9-9",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5[1m]",
+            "claude-opus-4-6",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "claude-sonnet-4-5@20250929",
             "claude-sonnet",
             "claude haiku",
             "SONNET",

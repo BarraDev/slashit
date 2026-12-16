@@ -24,6 +24,66 @@ const UNSET_LABEL: &str = "Not set — using project fallback";
 /// The model identifier stored for the "not set" row that clears the selection.
 const UNSET_ID: &str = "";
 
+/// The Coordinator model the selector shows, and the last value the backend
+/// confirmed as the Project's saved model.
+///
+/// Every save and every load carries a ticket taken from `version`. A save
+/// advances the version, so a load or readback that started before it is stale
+/// and cannot overwrite the newer result.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelSelection {
+    /// The last persisted value the backend reported, or `None` when none was read.
+    confirmed: Option<String>,
+    /// What the composer shows: the confirmed value, or a choice awaiting its save.
+    shown: String,
+    version: u64,
+}
+
+impl ModelSelection {
+    /// The ticket a load must present to apply its result.
+    pub fn ticket(&self) -> u64 {
+        self.version
+    }
+
+    /// Shows `chosen` while it is saved and returns the ticket the save must present.
+    pub fn begin_save(&mut self, chosen: String) -> u64 {
+        self.version += 1;
+        self.shown = chosen;
+        self.version
+    }
+
+    /// Records the Project's persisted model. Returns false, changing nothing,
+    /// when a newer save has started since `ticket` was taken.
+    pub fn confirm(&mut self, ticket: u64, model: String) -> bool {
+        if ticket != self.version {
+            return false;
+        }
+        self.confirmed = Some(model.clone());
+        self.shown = model;
+        true
+    }
+
+    /// A save was refused, so nothing changed: show the last confirmed value
+    /// again, never the refused one. With no confirmed value, nothing is shown.
+    pub fn refuse(&mut self, ticket: u64) -> bool {
+        if ticket != self.version {
+            return false;
+        }
+        self.shown = self.confirmed.clone().unwrap_or_default();
+        true
+    }
+
+    /// The value the composer shows as selected.
+    pub fn shown(&self) -> &str {
+        &self.shown
+    }
+
+    /// Whether the Project's persisted model has been read from the backend.
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed.is_some()
+    }
+}
+
 /// A compact model picker for the Project Coordinator. `project_id` names the
 /// Project; `coordinator_live` disables editing while a run is active.
 #[component]
@@ -33,7 +93,7 @@ pub fn CoordinatorModelSelector(
     #[prop(into)]
     coordinator_live: Signal<bool>,
 ) -> impl IntoView {
-    let (selected, set_selected) = signal(UNSET_ID.to_string());
+    let state = RwSignal::new(ModelSelection::default());
     let (save_error, set_save_error) = signal(None::<String>);
     let (saving, set_saving) = signal(false);
 
@@ -44,10 +104,12 @@ pub fn CoordinatorModelSelector(
     let load_project_id = project_id.clone();
     Effect::new(move |_| {
         let pid = load_project_id.clone();
+        let ticket = state.with_untracked(ModelSelection::ticket);
         spawn_local(async move {
             match get_project(pid).await {
                 Ok(Some(project)) => {
-                    let _ = set_selected.try_set(project.coordinator_model.unwrap_or_default());
+                    let model = project.coordinator_model.unwrap_or_default();
+                    let _ = state.try_update(|s| s.confirm(ticket, model));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -76,26 +138,50 @@ pub fn CoordinatorModelSelector(
         if saving.get_untracked() {
             return;
         }
-        set_selected.set(chosen.clone());
+        let ticket = state
+            .try_update(|s| s.begin_save(chosen.clone()))
+            .unwrap_or_default();
         set_saving.set(true);
         set_save_error.set(None);
         let pid = save_project_id.clone();
         spawn_local(async move {
             match set_coordinator_model(pid.clone(), chosen).await {
                 Ok(project) => {
-                    let _ = set_selected.try_set(project.coordinator_model.unwrap_or_default());
+                    let model = project.coordinator_model.unwrap_or_default();
+                    let _ = state.try_update(|s| s.confirm(ticket, model));
                 }
                 Err(error) => {
-                    // A refused save changed nothing, so show the persisted
-                    // selection again rather than the value that was refused.
-                    if let Ok(Some(project)) = get_project(pid).await {
-                        let _ = set_selected.try_set(project.coordinator_model.unwrap_or_default());
-                    }
-                    let _ = set_save_error.try_set(Some(error));
+                    // A refused save changed nothing: show the last confirmed value
+                    // at once, then read the Project back as a separate best-effort step.
+                    let _ = state.try_update(|s| s.refuse(ticket));
+                    let message = match get_project(pid).await {
+                        Ok(Some(project)) => {
+                            let model = project.coordinator_model.unwrap_or_default();
+                            let _ = state.try_update(|s| s.confirm(ticket, model));
+                            error
+                        }
+                        Ok(None) => format!("{error} The saved Coordinator model could not be read: the Project was not found."),
+                        Err(read_error) => format!("{error} The saved Coordinator model could not be read: {read_error}"),
+                    };
+                    let _ = set_save_error.try_set(Some(message));
                 }
             }
             let _ = set_saving.try_set(false);
         });
+    });
+
+    let options = Signal::derive(move || {
+        let mut rows = vec![PickerOption::new(UNSET_ID, UNSET_LABEL, "")];
+        // `default` is the unset choice, which the row above already offers; the
+        // backend refuses it as a Coordinator model.
+        rows.extend(
+            picker
+                .options
+                .get()
+                .into_iter()
+                .filter(|option| option.id != "default"),
+        );
+        rows
     });
 
     view! {
@@ -105,12 +191,8 @@ pub fn CoordinatorModelSelector(
             </label>
             <ModelCombobox
                 id="coordinator-model-input"
-                options=Signal::derive(move || {
-                    let mut rows = vec![PickerOption::new(UNSET_ID, UNSET_LABEL, "")];
-                    rows.extend(picker.options.get());
-                    rows
-                })
-                selected=Signal::derive(move || selected.get())
+                options=options
+                selected=Signal::derive(move || state.with(|s| s.shown().to_string()))
                 on_change=on_model_change
                 on_refresh=Callback::new(move |_: ()| picker.load("claude", true))
                 refreshable=false
@@ -124,10 +206,15 @@ pub fn CoordinatorModelSelector(
                 </p>
             })}
             <p data-testid="coordinator-model-identity" class="mt-1 text-xs text-white/50">
-                <span data-testid="coordinator-model-configured">{move || {
-                    let chosen = selected.get();
-                    if chosen.is_empty() { "Configured: not set (project fallback)".to_string() } else { format!("Configured: {chosen}") }
-                }}</span>
+                <span data-testid="coordinator-model-configured">{move || state.with(|s| {
+                    if !s.is_confirmed() {
+                        "Configured: not read from the Project".to_string()
+                    } else if s.shown().is_empty() {
+                        "Configured: not set (project fallback)".to_string()
+                    } else {
+                        format!("Configured: {}", s.shown())
+                    }
+                })}</span>
                 " · "
                 <span data-testid="coordinator-model-observed">{move || match observed.get() {
                     Some(model) => format!("Last run used: {model}"),
@@ -138,5 +225,89 @@ pub fn CoordinatorModelSelector(
                 <p data-testid="coordinator-model-error" class="mt-1 text-xs text-red-300">{message}</p>
             })}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A selection whose persisted model `model` was read at load.
+    fn loaded(model: &str) -> ModelSelection {
+        let mut selection = ModelSelection::default();
+        let ticket = selection.ticket();
+        assert!(selection.confirm(ticket, model.to_string()));
+        selection
+    }
+
+    #[test]
+    fn a_successful_save_shows_and_confirms_the_saved_model() {
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("haiku".to_string());
+        assert_eq!(selection.shown(), "haiku");
+        assert!(selection.confirm(ticket, "haiku".to_string()));
+        assert_eq!(selection.shown(), "haiku");
+    }
+
+    /// The refused-save regression: the refused value is replaced at once by the last confirmed one.
+    #[test]
+    fn a_refused_save_restores_the_last_confirmed_selection() {
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("gpt-4".to_string());
+        assert!(selection.refuse(ticket));
+        assert_eq!(selection.shown(), "sonnet");
+    }
+
+    /// A refused save whose readback fails shows the confirmed value and never the refused one.
+    #[test]
+    fn a_refused_save_with_failed_readback_keeps_the_confirmed_selection() {
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("gpt-4".to_string());
+        assert!(selection.refuse(ticket));
+        // The readback returned an error, so nothing is confirmed.
+        assert_eq!(selection.shown(), "sonnet");
+        assert!(selection.is_confirmed());
+    }
+
+    /// A refused save whose readback finds no Project keeps the confirmed selection.
+    #[test]
+    fn a_refused_save_with_missing_project_keeps_the_confirmed_selection() {
+        let mut selection = loaded("opus");
+        let ticket = selection.begin_save("gpt-4".to_string());
+        assert!(selection.refuse(ticket));
+        assert_eq!(selection.shown(), "opus");
+    }
+
+    /// Without any confirmed value a refusal must not invent one, and the
+    /// configured model is reported as not read.
+    #[test]
+    fn a_refused_save_before_any_load_shows_no_model_and_is_unconfirmed() {
+        let mut selection = ModelSelection::default();
+        let ticket = selection.begin_save("gpt-4".to_string());
+        assert!(selection.refuse(ticket));
+        assert_eq!(selection.shown(), "");
+        assert!(!selection.is_confirmed());
+    }
+
+    /// A load that started before a save must not overwrite the newer selection.
+    #[test]
+    fn a_stale_load_does_not_overwrite_a_newer_selection() {
+        let mut selection = ModelSelection::default();
+        let load_ticket = selection.ticket();
+        let save_ticket = selection.begin_save("haiku".to_string());
+        assert!(!selection.confirm(load_ticket, "sonnet".to_string()));
+        assert_eq!(selection.shown(), "haiku");
+        assert!(selection.confirm(save_ticket, "haiku".to_string()));
+    }
+
+    /// A refusal from an earlier save must not undo a later save's selection.
+    #[test]
+    fn a_stale_refusal_does_not_undo_a_newer_save() {
+        let mut selection = loaded("sonnet");
+        let first = selection.begin_save("gpt-4".to_string());
+        let second = selection.begin_save("opus".to_string());
+        assert!(!selection.refuse(first));
+        assert_eq!(selection.shown(), "opus");
+        assert!(selection.confirm(second, "opus".to_string()));
     }
 }

@@ -1315,7 +1315,7 @@ pub async fn set_coordinator_model(
 fn check_coordinator_model_available(model: &str, claude_installed: bool) -> Result<(), String> {
     if !crate::agents::model_catalog::is_supported_claude_model(model) {
         return Err(format!(
-            "\"{model}\" is not a model Claude Code supports, so it was not saved. Use sonnet, opus, haiku, or a full claude- model ID."
+            "\"{model}\" is not a model Claude Code supports, so it was not saved. Use sonnet, opus or haiku."
         ));
     }
     if !claude_installed {

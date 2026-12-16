@@ -344,9 +344,24 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
         input.send_keys("\u{E004}").await?; // Tab: blur commits the typed entry.
         let started = Instant::now();
         loop {
-            let error = ui::visible(session.driver(), "[data-testid=\"coordinator-model-error\"]").await?.text().await?;
-            let shown = ui::visible(session.driver(), "[data-testid=\"coordinator-model-configured\"]").await?.text().await?;
-            if error.contains("not a model Claude Code supports") && shown.contains("haiku") && !shown.contains("gpt-4") {
+            let error = ui::visible(
+                session.driver(),
+                "[data-testid=\"coordinator-model-error\"]",
+            )
+            .await?
+            .text()
+            .await?;
+            let shown = ui::visible(
+                session.driver(),
+                "[data-testid=\"coordinator-model-configured\"]",
+            )
+            .await?
+            .text()
+            .await?;
+            if error.contains("not a model Claude Code supports")
+                && shown.contains("haiku")
+                && !shown.contains("gpt-4")
+            {
                 break;
             }
             if started.elapsed() > ui::ELEMENT_TIMEOUT {
