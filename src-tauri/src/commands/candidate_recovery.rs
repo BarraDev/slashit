@@ -851,6 +851,11 @@ pub async fn preview(
         }
         if !p.refusals.is_empty() {
             p.can_apply = false;
+            // Ownership blocks Apply, so a preview that observed the candidate
+            // as ready must not say so.
+            if p.state == PreviewState::Ready {
+                p.state = PreviewState::Refused;
+            }
         }
     }
     Ok(p)
@@ -1099,11 +1104,51 @@ fn plan_mismatch(plan: &Plan, e: &Expected) -> Vec<String> {
 
 /// Recover the candidate, or continue a recovery an interruption left
 /// unfinished. See the module documentation.
+/// The refusal Apply gives before it settles anything, when it can decide from
+/// the Task record and a read-only observation alone. Settling retained trees
+/// can end their processes, so an Apply that will be refused must not reach it.
+/// `None` means Apply may proceed to [`reserve`].
+async fn apply_refusal_before_settlement(
+    state: &crate::AppState,
+    task_id: Uuid,
+    expected: &Expected,
+) -> Result<Option<String>, String> {
+    let task = task_of(state, task_id).await?;
+    let mismatch_message =
+        "A recovery is recorded for different identities than the ones given; nothing was changed.";
+    match task.candidate_recovery.as_ref() {
+        Some(rec) if rec.is_recovered() => {
+            return Ok((!matches_expected(rec, expected)).then(|| mismatch_message.to_string()));
+        }
+        Some(rec) if rec.phase == CandidateRecoveryPhase::RollingBack => {
+            return Ok(Some(
+                "A rollback of this recovery is unfinished; run rollback again to finish it."
+                    .to_string(),
+            ));
+        }
+        Some(rec) if rec.is_unfinished() => {
+            return Ok((!matches_expected(rec, expected)).then(|| mismatch_message.to_string()));
+        }
+        _ => {}
+    }
+    let (preview, plan) = observe(state, task_id, Some(&expected.target_branch)).await?;
+    if plan.is_some() && preview.refusals.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "The candidate was not recovered, and nothing was changed: {}",
+        preview.refusals.join(" ")
+    )))
+}
+
 pub async fn apply(
     state: &crate::AppState,
     task_id: Uuid,
     expected: &Expected,
 ) -> Result<Outcome, String> {
+    if let Some(refusal) = apply_refusal_before_settlement(state, task_id, expected).await? {
+        return Err(refusal);
+    }
     let (_lease, _reservation) = reserve(state, task_id).await?;
     let task = task_of(state, task_id).await?;
     let mismatch_message =
@@ -1779,7 +1824,52 @@ async fn refuse_interrupted_replay(
 
 /// Restore the original candidate, base, origin and arrival count, before any
 /// decision was made on the recovered candidate and before publication.
+/// Why Rollback refuses this recovery, from the Task record alone: the checks
+/// that need neither Git nor ownership, so they can run before settlement.
+fn rollback_record_refusal(task: &Task) -> Option<String> {
+    let published = task.pr_url.is_some()
+        || task.external_refs.iter().any(|r| r.is_pr())
+        || task.pr_publication.is_some()
+        || task.pr_create_unconfirmed.is_some()
+        || task.merged_delivery_hold.is_some()
+        || task.local_integration.is_some();
+    if published {
+        return Some("The Task has been published or integrated, so recovery is forward-only: nothing was rolled back.".into());
+    }
+    if task.status != TaskStatus::HumanReview {
+        return Some("Only a Task in Human Review can have its recovery rolled back.".to_string());
+    }
+    let arrival_before = task.candidate_recovery.as_ref().map(|rec| rec.arrival_before);
+    if task
+        .human_review
+        .entries
+        .iter()
+        .any(|e| arrival_before.is_some_and(|before| e.arrival > before))
+        || task.human_review.is_approved()
+    {
+        return Some(
+            "A Human Review decision was made after the recovery, so it is forward-only: nothing was rolled back."
+                .to_string(),
+        );
+    }
+    None
+}
+
 pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome, String> {
+    // Refusals decided from the Task record come before reserve(), which
+    // settles retained trees and can end their processes.
+    let before = task_of(state, task_id).await?;
+    match before.candidate_recovery.as_ref() {
+        None => {
+            return Err("This Task has no candidate recovery to roll back.".to_string());
+        }
+        Some(rec) if rec.phase != CandidateRecoveryPhase::RolledBack => {
+            if let Some(refusal) = rollback_record_refusal(&before) {
+                return Err(refusal);
+            }
+        }
+        Some(_) => {}
+    }
     let (_lease, _reservation) = reserve(state, task_id).await?;
     let task = task_of(state, task_id).await?;
     let Some(rec) = task.candidate_recovery.clone() else {
@@ -1805,29 +1895,8 @@ pub async fn rollback(state: &crate::AppState, task_id: Uuid) -> Result<Outcome,
             notice: Some(rollback_checkout_notice()),
         });
     }
-    let published = task.pr_url.is_some()
-        || task.external_refs.iter().any(|r| r.is_pr())
-        || task.pr_publication.is_some()
-        || task.pr_create_unconfirmed.is_some()
-        || task.merged_delivery_hold.is_some()
-        || task.local_integration.is_some();
-    if published {
-        return Err("The Task has been published or integrated, so recovery is forward-only: nothing was rolled back.".into());
-    }
-    if task.status != TaskStatus::HumanReview {
-        return Err("Only a Task in Human Review can have its recovery rolled back.".to_string());
-    }
-    if task
-        .human_review
-        .entries
-        .iter()
-        .any(|e| e.arrival > rec.arrival_before)
-        || task.human_review.is_approved()
-    {
-        return Err(
-            "A Human Review decision was made after the recovery, so it is forward-only: nothing was rolled back."
-                .to_string(),
-        );
+    if let Some(refusal) = rollback_record_refusal(&task) {
+        return Err(refusal);
     }
     let resumed = rec.phase == CandidateRecoveryPhase::RollingBack;
     let ctx = Ctx::of(state, &task, &rec)

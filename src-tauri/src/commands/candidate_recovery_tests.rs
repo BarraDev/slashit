@@ -2785,6 +2785,11 @@ async fn preview_reports_live_owner_as_refusal_without_mutation() {
     );
     assert!(!p.can_apply, "preview must not offer apply while owned");
     assert_eq!(
+        p.state,
+        PreviewState::Refused,
+        "a candidate that ownership blocks must not preview as Ready"
+    );
+    assert_eq!(
         serde_json::to_value(f.task().await).unwrap(),
         serde_json::to_value(task_before).unwrap(),
         "preview must not mutate Task state"
@@ -3000,5 +3005,62 @@ async fn ownership_snapshot_settled_count_is_accurate() {
         snapshot.is_clear(),
         "snapshot must be clear after the confirmed tree is settled: {:?}",
         snapshot.owners
+    );
+}
+
+/// Retained-tree identities the read-only snapshot reports for `task_id`.
+async fn retained_identities(executor: &crate::queue::TaskExecutor, task_id: Uuid) -> Vec<String> {
+    executor
+        .ownership_read_only_snapshot(task_id)
+        .await
+        .owners
+        .into_iter()
+        .filter(|owner| owner.category == crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree)
+        .map(|owner| owner.identity)
+        .collect()
+}
+
+#[tokio::test]
+async fn refused_apply_does_not_settle_a_confirmed_retained_tree() {
+    // Settling a retained tree can end its processes. An Apply that is refused
+    // on the record alone must refuse before that settlement.
+    let (f, _recovered) = recovered_fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+    let mut expected = f.expected();
+    expected.candidate = "0".repeat(40);
+
+    let err = apply(&f.state, f.task_id, &expected).await.unwrap_err();
+    assert!(err.contains("different identities"), "{err}");
+    assert!(
+        retained_identities(&executor, f.task_id)
+            .await
+            .contains(&attempt.identity().to_string()),
+        "a refused Apply must leave the retained tree registered and unsettled"
+    );
+}
+
+#[tokio::test]
+async fn refused_rollback_does_not_settle_a_confirmed_retained_tree() {
+    let (f, _recovered) = recovered_fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+
+    // Move the Task out of Human Review, so Rollback refuses on the record alone.
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .status = TaskStatus::AiReview;
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    assert!(err.contains("Human Review"), "{err}");
+    assert!(
+        retained_identities(&executor, f.task_id)
+            .await
+            .contains(&attempt.identity().to_string()),
+        "a refused Rollback must leave the retained tree registered and unsettled"
     );
 }

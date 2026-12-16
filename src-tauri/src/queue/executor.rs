@@ -3462,7 +3462,7 @@ impl TaskExecutor {
                 // The reviews have ended, so a live attempt left here is stale
                 // and is checked like any other: shutdown must not finish with
                 // a tree still registered and unconfirmed.
-                self.settle_retained_under_lease(task_id, true).await?;
+                self.settle_retained_under_lease(task_id, true, None).await?;
                 drop(lease);
                 Ok::<(), String>(())
             }
@@ -8464,13 +8464,18 @@ impl TaskExecutor {
         // owner is still asked to terminate, and the refusal is reported after
         // that, so a review this Stop finds is cancelled even when a tree it
         // leaves behind is still unconfirmed.
-        let retained = self.settle_retained_under_lease(task_id, false).await;
+        // A Stop that only released a retained tree settles the review status it
+        // was asked to stop, and that outcome is persisted before the release.
+        let pending_before = self.stop_pending(task_id);
+        let persist_stop = (stop_requested || pending_before).then_some(TaskStatus::AiReview);
+        let retained = self
+            .settle_retained_under_lease(task_id, false, persist_stop)
+            .await;
         let ended_result = self.end_task_owners_under_lease(task_id).await;
         let helper_result = self.end_pr_helper_owner_under_lease(task_id).await;
         // An owner that did not end within its bound is a refusal like an
         // unconfirmed tree. It is recorded below, not returned early, so the
         // user's Stop keeps its intent.
-        let pending_before = self.stop_pending(task_id);
         let owner_refusal = ended_result
             .as_ref()
             .err()
@@ -10839,10 +10844,15 @@ impl TaskExecutor {
     /// `Ok(false)` means none was processed, and `Err` means one is still
     /// unconfirmed: it and any later attempt stay owned, and the Stop is not
     /// complete. The caller holds the task's lifecycle lease.
+    /// `persist_stop` is the status a pending Stop settles from when the
+    /// released tree was the only thing it had to end. The outcome is written
+    /// before the tree is released or `Stopped` is announced, so a crash or a
+    /// failed write never leaves a released tree with an unsettled Stop.
     async fn settle_retained_under_lease(
         &self,
         task_id: Uuid,
         include_live: bool,
+        persist_stop: Option<TaskStatus>,
     ) -> Result<bool, String> {
         let mut released = false;
         let attempts = retained_trees::attempts(&self.unconfirmed_trees, task_id);
@@ -10878,6 +10888,20 @@ impl TaskExecutor {
             drop(tree);
             let owned =
                 run_owns_task(&self.running_handles, &self.reviewing_handles, task_id).await;
+            if let (Some(status), false) = (persist_stop.as_ref(), owned) {
+                if let Err(error) = Self::settle_stopped_static(
+                    &self.tasks,
+                    &self.storage,
+                    task_id,
+                    status.clone(),
+                    None,
+                )
+                .await
+                {
+                    attempt.settle();
+                    return Err(error);
+                }
+            }
             release_retained_tree(
                 &self.unconfirmed_trees,
                 &self.events,
@@ -11767,7 +11791,7 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
         let before_count = retained_trees::attempts(&self.unconfirmed_trees, task_id).len();
         // Settle confirmed retained trees. `include_live = false` keeps live
         // reviews (whose future still holds the lock) out, exactly as Stop does.
-        let _ = self.settle_retained_under_lease(task_id, false).await;
+        let _ = self.settle_retained_under_lease(task_id, false, None).await;
         let after_count = retained_trees::attempts(&self.unconfirmed_trees, task_id).len();
         let settled = before_count.saturating_sub(after_count);
 
