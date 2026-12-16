@@ -1296,8 +1296,31 @@ pub async fn set_coordinator_model(
 ) -> Result<Option<Project>, String> {
     let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     let parsed = crate::domain::project::parse_coordinator_model(&model)?;
+    if let Some(model) = &parsed {
+        let installed = crate::agents::model_catalog::catalog(crate::domain::task::CodingProvider::Claude, false)
+            .await
+            .installed;
+        check_coordinator_model_available(model, installed)?;
+    }
     let _gate = state.task.project_gate.read(id).await;
     set_coordinator_model_committed(&state.project.projects, &state.storage, id, parsed).await
+}
+
+/// Refuses a Coordinator model the Claude runtime cannot serve: an identifier
+/// outside its catalog, or a runtime that is not installed. The saved value is
+/// never replaced by another model.
+fn check_coordinator_model_available(model: &str, claude_installed: bool) -> Result<(), String> {
+    if !crate::agents::model_catalog::is_supported_claude_model(model) {
+        return Err(format!(
+            "\"{model}\" is not a model Claude Code supports, so it was not saved. Use sonnet, opus, haiku, or a full claude- model ID."
+        ));
+    }
+    if !claude_installed {
+        return Err(format!(
+            "Claude Code is not installed on this machine, so the Coordinator cannot run \"{model}\" and it was not saved."
+        ));
+    }
+    Ok(())
 }
 
 /// Core of [`set_coordinator_model`]; see [`create_project_committed`] for why
@@ -4930,6 +4953,15 @@ pub(crate) mod tests {
             tasks.read().await[&task_id].status,
             crate::domain::TaskStatus::Queue
         );
+    }
+
+    #[test]
+    fn an_unsupported_or_unavailable_coordinator_model_is_refused_without_substitution() {
+        assert!(check_coordinator_model_available("haiku", true).is_ok());
+        let unsupported = check_coordinator_model_available("gpt-4", true).unwrap_err();
+        assert!(unsupported.contains("not a model Claude Code supports"), "{unsupported}");
+        let missing = check_coordinator_model_available("haiku", false).unwrap_err();
+        assert!(missing.contains("not installed"), "{missing}");
     }
 
     #[tokio::test]

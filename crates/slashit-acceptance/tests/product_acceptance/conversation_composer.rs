@@ -313,6 +313,20 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
         pick_coordinator_model(session.driver(), HAIKU_OPTION_ID).await?;
         await_coordinator_model(session.driver(), &project_id, Some("haiku")).await?;
 
+        // An identifier outside the Claude catalog is refused and nothing is substituted.
+        let refusal = ui::invoke_expecting_refusal(session.driver(), "set_coordinator_model",
+            json!({ "id": project_id, "model": "gpt-4" })).await?;
+        if !refusal.contains("not a model Claude Code supports") {
+            bail!("the refusal does not say the model is unsupported: {refusal}");
+        }
+        await_coordinator_model(session.driver(), &project_id, Some("haiku")).await?;
+
+        // The configured model is shown apart from the observed one, which is unknown until a run.
+        let configured = ui::visible(session.driver(), "[data-testid=\"coordinator-model-configured\"]").await?.text().await?;
+        if !configured.contains("haiku") { bail!("the configured model is not shown: {configured:?}"); }
+        let unobserved = ui::visible(session.driver(), "[data-testid=\"coordinator-model-observed\"]").await?.text().await?;
+        if !unobserved.contains("not observed yet") { bail!("a model is claimed as observed before any run: {unobserved:?}"); }
+
         // The selection is independent of Worker settings; agent_config.model stays unset.
         let project = ui::invoke(session.driver(), "get_project", json!({ "id": project_id })).await?;
         if project["agent_config"]["model"] != Value::Null && project["agent_config"]["model"] != json!("") {
@@ -344,6 +358,16 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
         if run_model.as_deref() != Some("haiku") {
             bail!("the Coordinator was not invoked with --model haiku; got {run_model:?}");
         }
+
+        // The observed identity is what the provider reported, shown apart from the configured model.
+        let started = Instant::now();
+        loop {
+            let observed = ui::invoke(restarted.driver(), "get_coordinator_observed_model", json!({ "projectId": project_id })).await?;
+            if observed.as_str() == Some(fake_agent::REPORTED_MODEL) { break; }
+            if started.elapsed() > ui::ELEMENT_TIMEOUT { bail!("the observed Coordinator model never appeared: {observed}"); }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        await_coordinator_model(restarted.driver(), &project_id, Some("haiku")).await?;
 
         context.close_session(restarted, "coordinator-model-selector-restart", &Ok(())).await?;
         Ok::<_, anyhow::Error>(())

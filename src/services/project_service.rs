@@ -140,6 +140,15 @@ pub async fn set_coordinator_model(project_id: String, model: String) -> Result<
     updated.ok_or_else(|| "This Project no longer exists.".to_string())
 }
 
+/// The model the Project's Coordinator last reported running on, or `None`
+/// before any Coordinator run in this session. This is the observed identity;
+/// the configured one is `Project::coordinator_model`.
+pub async fn get_coordinator_observed_model(project_id: String) -> Result<Option<String>, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "projectId": project_id })).unwrap();
+    let response = invoke_checked("get_coordinator_observed_model", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
 /// Remove a Project from SlashIt's active Projects. Its folder, Tasks, history
 /// and identity are kept; opening the same folder again brings it back.
 pub async fn remove_project(project_id: String) -> Result<(), String> {

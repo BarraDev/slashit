@@ -504,6 +504,7 @@ pub fn run() {
             update_project,
             set_project_pr_review_defaults,
             set_coordinator_model,
+            get_coordinator_observed_model,
             get_project_path,
             attach_project_to_workspace,
             detach_project_from_workspace,

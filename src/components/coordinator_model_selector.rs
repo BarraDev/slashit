@@ -12,7 +12,7 @@
 //! rather than silently substituting another.
 
 use crate::components::model_combobox::{ModelCombobox, PickerOption, PickerState};
-use crate::services::{get_project, set_coordinator_model};
+use crate::services::{get_coordinator_observed_model, get_project, set_coordinator_model};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -37,6 +37,7 @@ pub fn CoordinatorModelSelector(
     let (save_error, set_save_error) = signal(None::<String>);
     let (saving, set_saving) = signal(false);
 
+    let (observed, set_observed) = signal(None::<String>);
     let picker = PickerState::new();
     picker.load("claude", false);
 
@@ -52,6 +53,19 @@ pub fn CoordinatorModelSelector(
                 Err(error) => {
                     let _ = set_save_error.try_set(Some(format!("Could not read the Project: {error}")));
                 }
+            }
+        });
+    });
+
+    // The observed model is what the provider reported for the last run, so it
+    // is read again whenever a run ends.
+    let observed_project_id = project_id.clone();
+    Effect::new(move |_| {
+        let _ = coordinator_live.get();
+        let pid = observed_project_id.clone();
+        spawn_local(async move {
+            if let Ok(model) = get_coordinator_observed_model(pid).await {
+                let _ = set_observed.try_set(model);
             }
         });
     });
@@ -96,8 +110,24 @@ pub fn CoordinatorModelSelector(
                 refreshable=false
                 loading=Signal::derive(move || picker.loading.get())
                 error=Signal::derive(move || picker.error.get())
-                disabled=Signal::derive(move || coordinator_live.get() || saving.get())
+                disabled=Signal::derive(move || coordinator_live.get() || saving.get() || !picker.installed.get())
             />
+            {move || (!picker.installed.get()).then(|| view! {
+                <p data-testid="coordinator-model-unavailable" class="mt-1 text-xs text-amber-200">
+                    "Claude Code is not installed on this machine, so no Coordinator model can be chosen."
+                </p>
+            })}
+            <p data-testid="coordinator-model-identity" class="mt-1 text-xs text-white/50">
+                <span data-testid="coordinator-model-configured">{move || {
+                    let chosen = selected.get();
+                    if chosen.is_empty() { "Configured: not set (project fallback)".to_string() } else { format!("Configured: {chosen}") }
+                }}</span>
+                " · "
+                <span data-testid="coordinator-model-observed">{move || match observed.get() {
+                    Some(model) => format!("Last run used: {model}"),
+                    None => "Last run used: not observed yet".to_string(),
+                }}</span>
+            </p>
             {move || save_error.get().map(|message| view! {
                 <p data-testid="coordinator-model-error" class="mt-1 text-xs text-red-300">{message}</p>
             })}

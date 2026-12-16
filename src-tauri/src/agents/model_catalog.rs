@@ -79,6 +79,15 @@ pub fn claude_models() -> Vec<RuntimeModel> {
     ]
 }
 
+/// Whether Claude Code can be asked for `id`: one of its listed aliases other
+/// than `default` (which is the unset choice, never a requested model), or a
+/// pinned `claude-` model ID. Nothing else is a Claude model, so a name such as
+/// `gpt-4` is refused here instead of being passed to the CLI.
+pub fn is_supported_claude_model(id: &str) -> bool {
+    claude_models().iter().any(|m| m.id == id && m.id != "default")
+        || (id.len() > "claude-".len() && id.starts_with("claude-") && crate::domain::task::is_claude_model_id(id))
+}
+
 /// Parses `opencode models` output: one `provider/model` per line. Blank lines
 /// and anything that is not a provider/model id are skipped, and a repeated id
 /// is kept once, in its first position.
@@ -289,6 +298,16 @@ async fn opencode_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_claude_models_are_aliases_and_pinned_ids_only() {
+        for ok in ["sonnet", "opus", "haiku", "claude-haiku-4-5", "claude-sonnet-4-5[1m]"] {
+            assert!(is_supported_claude_model(ok), "{ok}");
+        }
+        for bad in ["default", "gpt-4", "gemini", "claude-", "claude haiku", "SONNET"] {
+            assert!(!is_supported_claude_model(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn opencode_output_keeps_provider_model_lines_once_in_order() {

@@ -789,8 +789,8 @@ async fn coordinator_turn<'c>(
                 // One lease spans the whole turn, so the Conversation stays
                 // live between reads and a Stop cannot fall into a gap.
                 match lease {
-                    Some(lease) => Ok(run_with_lease(lease, config).await),
-                    None => run_with_cancellation(executor, correlation.conversation_id, config, true).await,
+                    Some(lease) => Ok(run_with_lease(lease, config, project_id).await),
+                    None => run_with_cancellation(executor, correlation.conversation_id, project_id, config, true).await,
                 }
             }
         },
@@ -870,13 +870,39 @@ async fn project_facts(state: &AppState, project_id: Uuid) -> crate::coordinator
 async fn run_with_cancellation(
     executor: &Arc<crate::queue::TaskExecutor>,
     conversation_id: Uuid,
+    project_id: Uuid,
     config: ClaudeRunConfig,
     reserve_capacity: bool,
 ) -> Result<(Result<String, String>, crate::queue::ProjectRunLease), String> {
     let lease = executor
         .begin_project_run(conversation_id, reserve_capacity)
         .await?;
-    Ok(run_with_lease(lease, config).await)
+    Ok(run_with_lease(lease, config, project_id).await)
+}
+
+/// The model each Project's Coordinator last reported running on, kept for the
+/// process lifetime. It is what the provider said, not what was requested, so
+/// it can differ from the configured model and is never written to the Project.
+static OBSERVED_COORDINATOR_MODELS: Mutex<Option<HashMap<Uuid, String>>> = Mutex::new(None);
+
+fn record_observed_coordinator_model(project_id: Uuid, model: String) {
+    OBSERVED_COORDINATOR_MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(project_id, model);
+}
+
+/// The model the Project's Coordinator last reported, or `None` before any
+/// Coordinator run in this session.
+#[tauri::command]
+pub async fn get_coordinator_observed_model(project_id: String) -> Result<Option<String>, String> {
+    let project_id = parse_id(&project_id, "Project id")?;
+    Ok(OBSERVED_COORDINATOR_MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|map| map.get(&project_id).cloned()))
 }
 
 /// Runs one read-only Coordinator provider under an existing Project Run lease.
@@ -884,6 +910,7 @@ async fn run_with_cancellation(
 async fn run_with_lease(
     lease: crate::queue::ProjectRunLease,
     config: ClaudeRunConfig,
+    project_id: Uuid,
 ) -> (Result<String, String>, crate::queue::ProjectRunLease) {
     let mut cancel_rx = lease.cancel_receiver();
     let result = async {
@@ -891,6 +918,11 @@ async fn run_with_lease(
         let runner = ClaudeRunner::start_leased(config, None).await?;
         tokio::select! {
             result = runner.wait() => {
+                // Recorded before the result is judged, so a run that answered
+                // badly still shows which model it ran on.
+                if let Some(model) = runner.observed_model().await {
+                    record_observed_coordinator_model(project_id, model);
+                }
                 result?;
                 let structured = runner.final_structured_output().await?;
                 crate::domain::conversation::unwrap_coordinator_output(&structured)

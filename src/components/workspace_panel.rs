@@ -760,6 +760,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         }
     }
 

@@ -57,6 +57,9 @@ pub struct PickerState {
     pub options: RwSignal<Vec<PickerOption>>,
     pub error: RwSignal<Option<String>>,
     pub loading: RwSignal<bool>,
+    /// Whether the runtime's CLI was found on this machine. True until a
+    /// catalog says otherwise.
+    pub installed: RwSignal<bool>,
     runtime: RwSignal<&'static str>,
     gate: RwSignal<LoadGate>,
 }
@@ -67,6 +70,7 @@ impl PickerState {
             options: RwSignal::new(Vec::new()),
             error: RwSignal::new(None),
             loading: RwSignal::new(false),
+            installed: RwSignal::new(true),
             runtime: RwSignal::new(""),
             gate: RwSignal::new(LoadGate::default()),
         }
@@ -97,6 +101,7 @@ impl PickerState {
                             .map(|model| PickerOption::new(model.id, model.name, provider))
                             .collect(),
                     );
+                    self.installed.set(catalog.installed);
                     self.error.set(catalog.error);
                 }
                 Err(reason) => self.error.set(Some(reason)),
