@@ -21,6 +21,8 @@ const DRAWER_PR_CHECKS: &str = "[data-testid=\"task-drawer-pr-checks\"]";
 const DRAWER_PR_REFRESH: &str = "[data-testid=\"task-drawer-pr-refresh\"]";
 const DRAWER_FAILING_CHECK: &str = "[data-testid=\"task-drawer-pr-failing-check\"]";
 const DRAWER_RECONCILE_MERGED: &str = "[data-testid=\"task-drawer-reconcile-merged\"]";
+const DRAWER_CLOSED_WITHOUT_DELIVERY: &str =
+    "[data-testid=\"task-drawer-closed-without-delivery\"]";
 /// How slow GitHub is made to answer while a Refresh is watched waiting.
 const SLOW_VIEW_SECONDS: u32 = 3;
 /// How soon a pressed Refresh must reach `gh`. Far inside the background
@@ -224,80 +226,25 @@ async fn historical_merged_delivery_action_completes_a_held_merge() -> Result<()
 
     let session = context.start_session("held-merge-reconciliation").await?;
     let outcome = async {
-        let (executed, pr_url) =
-            approve_and_open_the_pull_request(session.driver(), &agent, &gh, &repository).await?;
-        let task_before = read_task(session.driver(), &executed).await?;
-        let branch = task_before["branch_name"]
-            .as_str()
-            .context("the Task has no branch")?;
-        let approved = repository
-            .branch_tip(branch)?
-            .context("the approved Task branch is missing")?;
-        let external_head = push_from_another_clone(&repository, branch, &root)?;
-
-        // GitHub's squash merge has the PR head's tree and the configured
-        // local base as its parent. Import only from this disposable fixture.
-        let origin = repository
-            .origin
-            .as_deref()
-            .context("the fixture has no origin")?;
-        let origin = origin.to_str().context("the origin path is not UTF-8")?;
-        git_out(
-            &repository.path_buf(),
-            &["fetch", origin, &format!("refs/heads/{branch}")],
-        )?;
-        let tree = git_out(
-            &repository.path_buf(),
-            &["rev-parse", &format!("{external_head}^{{tree}}")],
-        )?;
-        let base = repository
-            .branch_tip("main")?
-            .context("the configured main branch is missing")?;
-        let merge_commit = git_out(
-            &repository.path_buf(),
-            &["commit-tree", &tree, "-p", &base, "-m", "Squash the PR"],
-        )?;
-        git_out(
-            &repository.path_buf(),
-            &["update-ref", "refs/heads/main", &merge_commit],
-        )?;
-        if repository.branch_tip(branch)?.as_deref() != Some(approved.as_str()) {
-            bail!("the external PR update changed the approved Task branch");
-        }
-
-        let number: u64 = pr_url
-            .rsplit('/')
-            .next()
-            .context("the PR URL has no number")?
-            .parse()
-            .context("the PR URL number is invalid")?;
+        let update =
+            approved_then_externally_updated(session.driver(), &agent, &gh, &repository, &root)
+                .await?;
+        let merge_commit = squash_onto_base(&repository, &update.branch, &update.head)?;
         gh.script_pr_view_of(
-            number,
-            &json!({
-                "number": number,
-                "state": "MERGED",
-                "baseRefName": "main",
-                "headRefName": branch,
-                "headRefOid": external_head,
-                "isCrossRepository": false,
-                "mergeCommit": { "oid": merge_commit },
-                "mergeable": "UNKNOWN",
-                "reviewDecision": "",
-                "statusCheckRollup": [],
-            }),
+            update.number,
+            &pr_view(
+                update.number,
+                &update.branch,
+                &update.head,
+                "MERGED",
+                json!({ "oid": merge_commit }),
+            ),
         )?;
 
-        // The PR-created success toast occupies the drawer's lower-right
-        // controls in the narrow desktop viewport. Wait for and dismiss that
-        // observed toast before pressing Refresh, as other journeys do.
-        super::await_toast(session.driver(), "success", "Pull request created").await?;
-        open_reviewed_drawer(session.driver(), &executed).await?;
-        click(
-            session.driver(),
-            DRAWER_PR_REFRESH,
-            "the merged PR's Refresh",
-        )
-        .await?;
+        let executed = update.executed;
+        let approved = update.approved;
+        let branch = update.branch;
+        refresh_the_drawer_of(session.driver(), &executed).await?;
         let held = await_task(
             session.driver(),
             &executed,
@@ -344,7 +291,7 @@ async fn historical_merged_delivery_action_completes_a_held_merge() -> Result<()
         if done["merged_delivery_hold"].is_null() {
             bail!("the reconciliation removed its durable merge evidence: {done}");
         }
-        if repository.branch_tip(branch)?.as_deref() != Some(approved.as_str()) {
+        if repository.branch_tip(&branch)?.as_deref() != Some(approved.as_str()) {
             bail!("the Task's approved branch moved during reconciliation");
         }
         Ok::<_, anyhow::Error>(())
@@ -354,6 +301,265 @@ async fn historical_merged_delivery_action_completes_a_held_merge() -> Result<()
         .close_session(session, "held-merge-reconciliation", &outcome)
         .await?;
     outcome
+}
+
+/// A merged PR whose merge commit does not carry the approved change is
+/// ambiguous evidence. The drawer still offers the Human action, but SlashIt
+/// refuses it and the Task keeps its approval, branch and open state.
+#[tokio::test(flavor = "multi_thread")]
+async fn historical_merged_delivery_action_refuses_an_ambiguous_merge() -> Result<()> {
+    let context = TestContext::new("merged_delivery_ambiguous")?;
+    let root = context.state().path().to_path_buf();
+    let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
+    context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
+    let repository = GitFixture::create(&root.join("fixture-repo")).expect("Git fixture");
+    repository
+        .point_origin_at_github()
+        .expect("the fake GitHub points to the local private fixture");
+
+    let session = context.start_session("merged-delivery-ambiguous").await?;
+    let outcome = async {
+        let update =
+            approved_then_externally_updated(session.driver(), &agent, &gh, &repository, &root)
+                .await?;
+        // The merge commit is the base itself, so its tree lacks the approved
+        // change. GitHub says "Merged"; the evidence does not match the approval.
+        let base = repository
+            .branch_tip("main")?
+            .context("the configured main branch is missing")?;
+        gh.script_pr_view_of(
+            update.number,
+            &pr_view(
+                update.number,
+                &update.branch,
+                &update.head,
+                "MERGED",
+                json!({ "oid": base }),
+            ),
+        )?;
+        refresh_the_drawer_of(session.driver(), &update.executed).await?;
+        await_text(
+            session.driver(),
+            DRAWER_PR_STATE,
+            |t| t == "Merged",
+            "the pull request as Merged",
+        )
+        .await?;
+        ui::visible(session.driver(), DRAWER_RECONCILE_MERGED)
+            .await
+            .context("the merged pull request has no Task Drawer reconciliation action")?;
+        click(
+            session.driver(),
+            DRAWER_RECONCILE_MERGED,
+            "Reconcile merged delivery",
+        )
+        .await?;
+        await_text(
+            session.driver(),
+            "div[role=dialog]",
+            |text| text.contains("exact approval") && text.contains("Checkout"),
+            "the exact-evidence confirmation dialog",
+        )
+        .await?;
+        click(
+            session.driver(),
+            "div[role=dialog] button:nth-of-type(2)",
+            "the explicit reconciliation confirmation",
+        )
+        .await?;
+        super::await_toast(
+            session.driver(),
+            "error",
+            "Could not reconcile the merged delivery",
+        )
+        .await?;
+        assert_held_task_unchanged(session.driver(), &repository, &update).await
+    }
+    .await;
+    context
+        .close_session(session, "merged-delivery-ambiguous", &outcome)
+        .await?;
+    outcome
+}
+
+/// A pull request closed without a merge is not delivered work. The drawer
+/// explains that the Task stays open, offers no merged-delivery action, and
+/// the Task and its approved branch are left as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn historical_merged_delivery_action_leaves_closed_unmerged_work_open() -> Result<()> {
+    let context = TestContext::new("merged_delivery_closed_unmerged")?;
+    let root = context.state().path().to_path_buf();
+    let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
+    context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
+    let repository = GitFixture::create(&root.join("fixture-repo")).expect("Git fixture");
+    repository
+        .point_origin_at_github()
+        .expect("the fake GitHub points to the local private fixture");
+
+    let session = context.start_session("merged-delivery-closed").await?;
+    let outcome = async {
+        let update =
+            approved_then_externally_updated(session.driver(), &agent, &gh, &repository, &root)
+                .await?;
+        gh.script_pr_view_of(
+            update.number,
+            &pr_view(
+                update.number,
+                &update.branch,
+                &update.head,
+                "CLOSED",
+                Value::Null,
+            ),
+        )?;
+        refresh_the_drawer_of(session.driver(), &update.executed).await?;
+        await_text(
+            session.driver(),
+            DRAWER_PR_STATE,
+            |t| t == "Closed",
+            "the pull request as Closed",
+        )
+        .await?;
+        ui::visible(session.driver(), DRAWER_CLOSED_WITHOUT_DELIVERY)
+            .await
+            .context("the closed pull request does not say its Task stays open")?;
+        if !session
+            .driver()
+            .find_all(By::Css(DRAWER_RECONCILE_MERGED))
+            .await?
+            .is_empty()
+        {
+            bail!("a pull request closed without a merge offers a merged-delivery action");
+        }
+        assert_held_task_unchanged(session.driver(), &repository, &update).await
+    }
+    .await;
+    context
+        .close_session(session, "merged-delivery-closed", &outcome)
+        .await?;
+    outcome
+}
+
+/// An approved Task whose branch has since received an external update.
+struct ExternalUpdate {
+    executed: ExecutedTask,
+    number: u64,
+    branch: String,
+    approved: String,
+    head: String,
+}
+
+/// Approves a Task, then pushes an external update onto its approved branch
+/// from another clone. The approved branch tip must not move.
+async fn approved_then_externally_updated(
+    driver: &WebDriver,
+    agent: &FakeAgent,
+    gh: &FakeGh,
+    repository: &GitFixture,
+    root: &Path,
+) -> Result<ExternalUpdate> {
+    let (executed, pr_url) =
+        approve_and_open_the_pull_request(driver, agent, gh, repository).await?;
+    let task = read_task(driver, &executed).await?;
+    let branch = task["branch_name"]
+        .as_str()
+        .context("the Task has no branch")?
+        .to_string();
+    let approved = repository
+        .branch_tip(&branch)?
+        .context("the approved Task branch is missing")?;
+    let head = push_from_another_clone(repository, &branch, root)?;
+    if repository.branch_tip(&branch)?.as_deref() != Some(approved.as_str()) {
+        bail!("the external PR update changed the approved Task branch");
+    }
+    let number: u64 = pr_url
+        .rsplit('/')
+        .next()
+        .context("the PR URL has no number")?
+        .parse()
+        .context("the PR URL number is invalid")?;
+    Ok(ExternalUpdate {
+        executed,
+        number,
+        branch,
+        approved,
+        head,
+    })
+}
+
+/// GitHub's squash merge has the PR head's tree and the configured local base
+/// as its parent. Imports only from this disposable fixture's origin.
+fn squash_onto_base(repository: &GitFixture, branch: &str, head: &str) -> Result<String> {
+    let origin = repository
+        .origin
+        .as_deref()
+        .context("the fixture has no origin")?;
+    let origin = origin.to_str().context("the origin path is not UTF-8")?;
+    git_out(
+        &repository.path_buf(),
+        &["fetch", origin, &format!("refs/heads/{branch}")],
+    )?;
+    let tree = git_out(
+        &repository.path_buf(),
+        &["rev-parse", &format!("{head}^{{tree}}")],
+    )?;
+    let base = repository
+        .branch_tip("main")?
+        .context("the configured main branch is missing")?;
+    let merge_commit = git_out(
+        &repository.path_buf(),
+        &["commit-tree", &tree, "-p", &base, "-m", "Squash the PR"],
+    )?;
+    git_out(
+        &repository.path_buf(),
+        &["update-ref", "refs/heads/main", &merge_commit],
+    )?;
+    Ok(merge_commit)
+}
+
+/// What `gh pr view --json` answers for the fixture PR.
+fn pr_view(number: u64, branch: &str, head: &str, state: &str, merge_commit: Value) -> Value {
+    json!({
+        "number": number,
+        "state": state,
+        "baseRefName": "main",
+        "headRefName": branch,
+        "headRefOid": head,
+        "isCrossRepository": false,
+        "mergeCommit": merge_commit,
+        "mergeable": "UNKNOWN",
+        "reviewDecision": "",
+        "statusCheckRollup": [],
+    })
+}
+
+/// The PR-created success toast occupies the drawer's lower-right controls in
+/// the narrow desktop viewport. Wait for and dismiss that observed toast before
+/// pressing Refresh, as other journeys do.
+async fn refresh_the_drawer_of(driver: &WebDriver, executed: &ExecutedTask) -> Result<()> {
+    super::await_toast(driver, "success", "Pull request created").await?;
+    open_reviewed_drawer(driver, executed).await?;
+    click(driver, DRAWER_PR_REFRESH, "the pull request's Refresh").await
+}
+
+/// The Task is still pr_created, its approval names the exact approved commit,
+/// and its approved branch has not moved.
+async fn assert_held_task_unchanged(
+    driver: &WebDriver,
+    repository: &GitFixture,
+    update: &ExternalUpdate,
+) -> Result<()> {
+    let task = read_task(driver, &update.executed).await?;
+    if status_of(&task) != Some("pr_created") {
+        bail!("the Task left pr_created after a refused reconciliation: {task}");
+    }
+    if task["human_review"]["entries"][0]["approved_tip"].as_str() != Some(update.approved.as_str())
+    {
+        bail!("the refused reconciliation changed the historical approval: {task}");
+    }
+    if repository.branch_tip(&update.branch)?.as_deref() != Some(update.approved.as_str()) {
+        bail!("the Task's approved branch moved during a refused reconciliation");
+    }
+    Ok(())
 }
 
 /// Wait until the card's pull request badge shows `signal`, labelled `label`.
