@@ -38,7 +38,9 @@ fn answer(rollup: Value) -> Value {
 }
 
 fn running() -> Value {
-    answer(json!([{ "__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "conclusion": "" }]))
+    answer(
+        json!([{ "__typename": "CheckRun", "name": "build", "status": "IN_PROGRESS", "conclusion": "" }]),
+    )
 }
 
 fn failing() -> Value {
@@ -72,16 +74,31 @@ async fn pr_status_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("pr-status").await?;
     let outcome = follow_the_checks(session.driver(), &gh, &repository).await;
-    context.close_session(session, "pr-status", &outcome).await?;
+    context
+        .close_session(session, "pr-status", &outcome)
+        .await?;
     outcome
 }
 
 async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixture) -> Result<()> {
     ui::assert_frontend_is_real(driver).await?;
-    let Prerequisites { project_id, task_id, title } =
-        create_prerequisites(driver, repository, "PR status", "Never runs.").await?;
-    ui::invoke(driver, "link_pr", json!({ "taskId": task_id, "prUrl": PR_URL })).await?;
-    ui::invoke(driver, "update_task_status", json!({ "taskId": task_id, "status": "pr_created" })).await?;
+    let Prerequisites {
+        project_id,
+        task_id,
+        title,
+    } = create_prerequisites(driver, repository, "PR status", "Never runs.").await?;
+    ui::invoke(
+        driver,
+        "link_pr",
+        json!({ "taskId": task_id, "prUrl": PR_URL }),
+    )
+    .await?;
+    ui::invoke(
+        driver,
+        "update_task_status",
+        json!({ "taskId": task_id, "status": "pr_created" }),
+    )
+    .await?;
 
     // Opening the board shows the first reading. Either the board's own
     // check or the background poll may be what asked; the refreshes below
@@ -92,8 +109,16 @@ async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixt
     // GitHub now reports a failed check. The drawer's Refresh asks again.
     gh.script_pr_view(&failing())?;
     open_drawer(driver, &task_id, &title).await?;
-    ui::visible(driver, DRAWER_PR).await.context("the drawer has no Pull request section")?;
-    await_text(driver, DRAWER_PR_STATE, |t| t == "Open", "the pull request as Open").await?;
+    ui::visible(driver, DRAWER_PR)
+        .await
+        .context("the drawer has no Pull request section")?;
+    await_text(
+        driver,
+        DRAWER_PR_STATE,
+        |t| t == "Open",
+        "the pull request as Open",
+    )
+    .await?;
     // GitHub answers slowly, so the drawer is seen waiting on this press's
     // own request: the button holds "Refreshing…" until `gh` answers, which
     // no background poll can make it do.
@@ -102,14 +127,35 @@ async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixt
     // Refresh that never waited on `gh` still cannot reach the delay.
     let pressed = Instant::now();
     click(driver, DRAWER_PR_REFRESH, "the pull request's Refresh").await?;
-    await_text(driver, DRAWER_PR_REFRESH, |t| t == "Refreshing…", "Refreshing… on the pressed button").await?;
-    await_text(driver, DRAWER_PR_REFRESH, |t| t == "Refresh", "Refresh again once GitHub answered").await?;
+    await_text(
+        driver,
+        DRAWER_PR_REFRESH,
+        |t| t == "Refreshing…",
+        "Refreshing… on the pressed button",
+    )
+    .await?;
+    await_text(
+        driver,
+        DRAWER_PR_REFRESH,
+        |t| t == "Refresh",
+        "Refresh again once GitHub answered",
+    )
+    .await?;
     if pressed.elapsed() < Duration::from_secs(SLOW_VIEW_SECONDS.into()) {
-        bail!("the drawer's Refresh finished in {:?}, before GitHub could have answered", pressed.elapsed());
+        bail!(
+            "the drawer's Refresh finished in {:?}, before GitHub could have answered",
+            pressed.elapsed()
+        );
     }
     gh.delay_pr_view(None)?;
     await_badge(driver, &task_id, "ci_failing", "CI failing").await?;
-    await_text(driver, DRAWER_PR_CHECKS, |t| t.starts_with("Failing"), "Checks: Failing").await?;
+    await_text(
+        driver,
+        DRAWER_PR_CHECKS,
+        |t| t.starts_with("Failing"),
+        "Checks: Failing",
+    )
+    .await?;
     let names = texts(driver, DRAWER_FAILING_CHECK).await?;
     if names != ["unit tests"] {
         bail!("the drawer names the failing checks {names:?}, expected only \"unit tests\"");
@@ -120,7 +166,12 @@ async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixt
     // must not move the task to PR Created or otherwise take it back.
     gh.script_pr_view(&passing())?;
     close_drawer(driver).await?;
-    ui::invoke(driver, "update_task_status", json!({ "taskId": task_id, "status": "backlog" })).await?;
+    ui::invoke(
+        driver,
+        "update_task_status",
+        json!({ "taskId": task_id, "status": "backlog" }),
+    )
+    .await?;
     let asked = gh.view_count()?;
     click(
         driver,
@@ -133,7 +184,13 @@ async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixt
     await_asked_since(gh, asked).await?;
     await_badge(driver, &task_id, "ci_passed", "CI passed").await?;
     open_drawer(driver, &task_id, &title).await?;
-    await_text(driver, DRAWER_PR_CHECKS, |t| t == "Passing", "Checks: Passing").await?;
+    await_text(
+        driver,
+        DRAWER_PR_CHECKS,
+        |t| t == "Passing",
+        "Checks: Passing",
+    )
+    .await?;
     if !texts(driver, DRAWER_FAILING_CHECK).await?.is_empty() {
         bail!("the drawer still names a failing check after the checks passed");
     }
@@ -142,7 +199,10 @@ async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixt
     let listed = ui::invoke(driver, "list_tasks", json!({ "projectId": project_id })).await?;
     let task = find_task(&listed, &task_id).context("the task disappeared")?;
     if status_of(&task) != Some("backlog") {
-        bail!("the card's Refresh moved the task to {:?}", status_of(&task));
+        bail!(
+            "the card's Refresh moved the task to {:?}",
+            status_of(&task)
+        );
     }
     Ok(())
 }
@@ -152,7 +212,7 @@ async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixt
 /// update adds a separate path, then confirms that SlashIt rechecks evidence
 /// and reconciles the exact approved change.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_held_merged_delivery_has_a_confirmed_drawer_reconciliation_action() -> Result<()> {
+async fn historical_merged_delivery_action_completes_a_held_merge() -> Result<()> {
     let context = TestContext::new("held_merged_delivery_reconciliation")?;
     let root = context.state().path().to_path_buf();
     let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
@@ -167,7 +227,9 @@ async fn a_held_merged_delivery_has_a_confirmed_drawer_reconciliation_action() -
         let (executed, pr_url) =
             approve_and_open_the_pull_request(session.driver(), &agent, &gh, &repository).await?;
         let task_before = read_task(session.driver(), &executed).await?;
-        let branch = task_before["branch_name"].as_str().context("the Task has no branch")?;
+        let branch = task_before["branch_name"]
+            .as_str()
+            .context("the Task has no branch")?;
         let approved = repository
             .branch_tip(branch)?
             .context("the approved Task branch is missing")?;
@@ -175,7 +237,10 @@ async fn a_held_merged_delivery_has_a_confirmed_drawer_reconciliation_action() -
 
         // GitHub's squash merge has the PR head's tree and the configured
         // local base as its parent. Import only from this disposable fixture.
-        let origin = repository.origin.as_deref().context("the fixture has no origin")?;
+        let origin = repository
+            .origin
+            .as_deref()
+            .context("the fixture has no origin")?;
         let origin = origin.to_str().context("the origin path is not UTF-8")?;
         git_out(
             &repository.path_buf(),
@@ -225,17 +290,20 @@ async fn a_held_merged_delivery_has_a_confirmed_drawer_reconciliation_action() -
         // The PR-created success toast occupies the drawer's lower-right
         // controls in the narrow desktop viewport. Wait for and dismiss that
         // observed toast before pressing Refresh, as other journeys do.
-        super::await_toast(
+        super::await_toast(session.driver(), "success", "Pull request created").await?;
+        open_reviewed_drawer(session.driver(), &executed).await?;
+        click(
             session.driver(),
-            "success",
-            "Pull request created",
+            DRAWER_PR_REFRESH,
+            "the merged PR's Refresh",
         )
         .await?;
-        open_reviewed_drawer(session.driver(), &executed).await?;
-        click(session.driver(), DRAWER_PR_REFRESH, "the merged PR's Refresh").await?;
-        let held = await_task(session.driver(), &executed, "the merged delivery to be held for reconciliation", |task| {
-            status_of(task) == Some("pr_created") && !task["merged_delivery_hold"].is_null()
-        })
+        let held = await_task(
+            session.driver(),
+            &executed,
+            "the merged delivery to be held for reconciliation",
+            |task| status_of(task) == Some("pr_created") && !task["merged_delivery_hold"].is_null(),
+        )
         .await?;
         if held["human_review"]["entries"][0]["approved_tip"].as_str() != Some(approved.as_str()) {
             bail!("the held Task no longer names its exact approved commit: {held}");
@@ -244,7 +312,12 @@ async fn a_held_merged_delivery_has_a_confirmed_drawer_reconciliation_action() -
         ui::visible(session.driver(), DRAWER_RECONCILE_MERGED)
             .await
             .context("the held merged delivery has no Task Drawer reconciliation action")?;
-        click(session.driver(), DRAWER_RECONCILE_MERGED, "Reconcile merged delivery").await?;
+        click(
+            session.driver(),
+            DRAWER_RECONCILE_MERGED,
+            "Reconcile merged delivery",
+        )
+        .await?;
         await_text(
             session.driver(),
             "div[role=dialog]",
@@ -258,9 +331,12 @@ async fn a_held_merged_delivery_has_a_confirmed_drawer_reconciliation_action() -
             "the explicit reconciliation confirmation",
         )
         .await?;
-        let done = await_task(session.driver(), &executed, "Done after verified merged delivery", |task| {
-            status_of(task) == Some("done")
-        })
+        let done = await_task(
+            session.driver(),
+            &executed,
+            "Done after verified merged delivery",
+            |task| status_of(task) == Some("done"),
+        )
         .await?;
         if done["human_review"]["entries"][0]["approved_tip"].as_str() != Some(approved.as_str()) {
             bail!("reconciliation changed the historical approval: {done}");
@@ -274,7 +350,9 @@ async fn a_held_merged_delivery_has_a_confirmed_drawer_reconciliation_action() -
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    context.close_session(session, "held-merge-reconciliation", &outcome).await?;
+    context
+        .close_session(session, "held-merge-reconciliation", &outcome)
+        .await?;
     outcome
 }
 
@@ -312,7 +390,12 @@ async fn texts(driver: &WebDriver, selector: &str) -> Result<Vec<String>> {
     .await?;
     Ok(found
         .as_array()
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default())
 }
 
