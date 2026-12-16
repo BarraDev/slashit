@@ -133,10 +133,12 @@ pub async fn set_coordinator_model(project_id: String, model: String) -> Result<
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({
         "id": project_id,
         "model": model,
-    })).unwrap();
+    }))
+    .unwrap();
 
     let response = invoke_checked("set_coordinator_model", args).await?;
-    let updated: Option<Project> = serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())?;
+    let updated: Option<Project> =
+        serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())?;
     updated.ok_or_else(|| "This Project no longer exists.".to_string())
 }
 
@@ -144,7 +146,8 @@ pub async fn set_coordinator_model(project_id: String, model: String) -> Result<
 /// before any Coordinator run in this session. This is the observed identity;
 /// the configured one is `Project::coordinator_model`.
 pub async fn get_coordinator_observed_model(project_id: String) -> Result<Option<String>, String> {
-    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "projectId": project_id })).unwrap();
+    let args =
+        serde_wasm_bindgen::to_value(&serde_json::json!({ "projectId": project_id })).unwrap();
     let response = invoke_checked("get_coordinator_observed_model", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }

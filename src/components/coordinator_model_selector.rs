@@ -51,7 +51,8 @@ pub fn CoordinatorModelSelector(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = set_save_error.try_set(Some(format!("Could not read the Project: {error}")));
+                    let _ = set_save_error
+                        .try_set(Some(format!("Could not read the Project: {error}")));
                 }
             }
         });
@@ -80,11 +81,16 @@ pub fn CoordinatorModelSelector(
         set_save_error.set(None);
         let pid = save_project_id.clone();
         spawn_local(async move {
-            match set_coordinator_model(pid, chosen).await {
+            match set_coordinator_model(pid.clone(), chosen).await {
                 Ok(project) => {
                     let _ = set_selected.try_set(project.coordinator_model.unwrap_or_default());
                 }
                 Err(error) => {
+                    // A refused save changed nothing, so show the persisted
+                    // selection again rather than the value that was refused.
+                    if let Ok(Some(project)) = get_project(pid).await {
+                        let _ = set_selected.try_set(project.coordinator_model.unwrap_or_default());
+                    }
                     let _ = set_save_error.try_set(Some(error));
                 }
             }

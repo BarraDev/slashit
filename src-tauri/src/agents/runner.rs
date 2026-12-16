@@ -905,7 +905,10 @@ pub fn observed_model_in(stdout: &str) -> Option<String> {
         if json.get("type")?.as_str()? != "system" || json.get("subtype")?.as_str()? != "init" {
             return None;
         }
-        json.get("model")?.as_str().filter(|m| !m.is_empty()).map(str::to_string)
+        json.get("model")?
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
     })
 }
 
@@ -4910,8 +4913,14 @@ mod observed_model_tests {
 
     #[test]
     fn no_init_model_is_no_observation() {
-        assert_eq!(observed_model_in("{\"type\":\"system\",\"subtype\":\"init\"}"), None);
-        assert_eq!(observed_model_in("{\"type\":\"system\",\"subtype\":\"x\",\"model\":\"m\"}"), None);
+        assert_eq!(
+            observed_model_in("{\"type\":\"system\",\"subtype\":\"init\"}"),
+            None
+        );
+        assert_eq!(
+            observed_model_in("{\"type\":\"system\",\"subtype\":\"x\",\"model\":\"m\"}"),
+            None
+        );
         assert_eq!(observed_model_in("not json"), None);
     }
 }

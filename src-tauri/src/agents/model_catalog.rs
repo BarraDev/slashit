@@ -79,13 +79,25 @@ pub fn claude_models() -> Vec<RuntimeModel> {
     ]
 }
 
+/// The Claude model families a pinned model ID may name. A pinned ID is
+/// supported only when it is syntactically valid and names one of these
+/// families, optionally behind a provider prefix (`us.anthropic.`) or a
+/// suffix (`@20250929`, `[1m]`), so `claude-foo-1` is refused.
+const CLAUDE_MODEL_FAMILIES: [&str; 3] = ["claude-opus-", "claude-sonnet-", "claude-haiku-"];
+
 /// Whether Claude Code can be asked for `id`: one of its listed aliases other
 /// than `default` (which is the unset choice, never a requested model), or a
-/// pinned `claude-` model ID. Nothing else is a Claude model, so a name such as
-/// `gpt-4` is refused here instead of being passed to the CLI.
+/// syntactically valid pinned ID of a known Claude family. Anything else, such
+/// as `gpt-4` or `claude-foo-1`, is refused here instead of being passed to the
+/// CLI.
 pub fn is_supported_claude_model(id: &str) -> bool {
-    claude_models().iter().any(|m| m.id == id && m.id != "default")
-        || (id.len() > "claude-".len() && id.starts_with("claude-") && crate::domain::task::is_claude_model_id(id))
+    claude_models()
+        .iter()
+        .any(|m| m.id == id && m.id != "default")
+        || (crate::domain::task::is_claude_model_id(id)
+            && CLAUDE_MODEL_FAMILIES
+                .iter()
+                .any(|family| id.contains(family)))
 }
 
 /// Parses `opencode models` output: one `provider/model` per line. Blank lines
@@ -301,10 +313,28 @@ mod tests {
 
     #[test]
     fn supported_claude_models_are_aliases_and_pinned_ids_only() {
-        for ok in ["sonnet", "opus", "haiku", "claude-haiku-4-5", "claude-sonnet-4-5[1m]"] {
+        for ok in [
+            "sonnet",
+            "opus",
+            "haiku",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5[1m]",
+            "claude-opus-4-6",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "claude-sonnet-4-5@20250929",
+        ] {
             assert!(is_supported_claude_model(ok), "{ok}");
         }
-        for bad in ["default", "gpt-4", "gemini", "claude-", "claude haiku", "SONNET"] {
+        for bad in [
+            "default",
+            "gpt-4",
+            "gemini",
+            "claude-",
+            "claude-foo-1",
+            "claude-sonnet",
+            "claude haiku",
+            "SONNET",
+        ] {
             assert!(!is_supported_claude_model(bad), "{bad}");
         }
     }

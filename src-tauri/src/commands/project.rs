@@ -1297,9 +1297,12 @@ pub async fn set_coordinator_model(
     let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     let parsed = crate::domain::project::parse_coordinator_model(&model)?;
     if let Some(model) = &parsed {
-        let installed = crate::agents::model_catalog::catalog(crate::domain::task::CodingProvider::Claude, false)
-            .await
-            .installed;
+        let installed = crate::agents::model_catalog::catalog(
+            crate::domain::task::CodingProvider::Claude,
+            false,
+        )
+        .await
+        .installed;
         check_coordinator_model_available(model, installed)?;
     }
     let _gate = state.task.project_gate.read(id).await;
@@ -4959,7 +4962,10 @@ pub(crate) mod tests {
     fn an_unsupported_or_unavailable_coordinator_model_is_refused_without_substitution() {
         assert!(check_coordinator_model_available("haiku", true).is_ok());
         let unsupported = check_coordinator_model_available("gpt-4", true).unwrap_err();
-        assert!(unsupported.contains("not a model Claude Code supports"), "{unsupported}");
+        assert!(
+            unsupported.contains("not a model Claude Code supports"),
+            "{unsupported}"
+        );
         let missing = check_coordinator_model_available("haiku", false).unwrap_err();
         assert!(missing.contains("not installed"), "{missing}");
     }
@@ -4974,14 +4980,30 @@ pub(crate) mod tests {
         let before = existing.clone();
         let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
 
-        let updated = set_coordinator_model_committed(&projects, &storage, id, Some("claude-haiku-4-5".to_string()))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(updated.coordinator_model.as_deref(), Some("claude-haiku-4-5"));
+        let updated = set_coordinator_model_committed(
+            &projects,
+            &storage,
+            id,
+            Some("claude-haiku-4-5".to_string()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            updated.coordinator_model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
 
-        let stored = storage.load_config().unwrap().projects.remove(&id.to_string()).unwrap();
-        assert_eq!(stored.coordinator_model.as_deref(), Some("claude-haiku-4-5"));
+        let stored = storage
+            .load_config()
+            .unwrap()
+            .projects
+            .remove(&id.to_string())
+            .unwrap();
+        assert_eq!(
+            stored.coordinator_model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
         assert_eq!(stored.name, before.name);
         assert_eq!(stored.agent_config.api_key, before.agent_config.api_key);
         assert_eq!(stored.agent_config.model, before.agent_config.model);
@@ -5001,7 +5023,12 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(updated.coordinator_model, None);
 
-        let stored = storage.load_config().unwrap().projects.remove(&id.to_string()).unwrap();
+        let stored = storage
+            .load_config()
+            .unwrap()
+            .projects
+            .remove(&id.to_string())
+            .unwrap();
         assert_eq!(stored.coordinator_model, None);
     }
 
@@ -5010,9 +5037,14 @@ pub(crate) mod tests {
         let (storage, _temp) = create_test_storage();
         let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::new());
 
-        let result = set_coordinator_model_committed(&projects, &storage, Uuid::new_v4(), Some("sonnet".to_string()))
-            .await
-            .unwrap();
+        let result = set_coordinator_model_committed(
+            &projects,
+            &storage,
+            Uuid::new_v4(),
+            Some("sonnet".to_string()),
+        )
+        .await
+        .unwrap();
         assert!(result.is_none());
     }
 
@@ -5024,9 +5056,10 @@ pub(crate) mod tests {
         let id = existing.id;
         let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
 
-        let error = set_coordinator_model_committed(&projects, &storage, id, Some("sonnet".to_string()))
-            .await
-            .unwrap_err();
+        let error =
+            set_coordinator_model_committed(&projects, &storage, id, Some("sonnet".to_string()))
+                .await
+                .unwrap_err();
         assert!(error.contains("removed"), "{error}");
     }
 
@@ -5038,13 +5071,31 @@ pub(crate) mod tests {
         let id = existing.id;
         let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
 
-        set_coordinator_model_committed(&projects, &storage, id, Some("claude-haiku-4-5".to_string()))
-            .await
-            .unwrap()
-            .unwrap();
+        set_coordinator_model_committed(
+            &projects,
+            &storage,
+            id,
+            Some("claude-haiku-4-5".to_string()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
 
-        let stored = storage.load_config().unwrap().projects.remove(&id.to_string()).unwrap();
-        assert_eq!(stored.coordinator_model.as_deref(), Some("claude-haiku-4-5"), "coordinator model is set");
-        assert_eq!(stored.agent_config.model.as_deref(), Some("sonnet"), "worker model is unchanged");
+        let stored = storage
+            .load_config()
+            .unwrap()
+            .projects
+            .remove(&id.to_string())
+            .unwrap();
+        assert_eq!(
+            stored.coordinator_model.as_deref(),
+            Some("claude-haiku-4-5"),
+            "coordinator model is set"
+        );
+        assert_eq!(
+            stored.agent_config.model.as_deref(),
+            Some("sonnet"),
+            "worker model is unchanged"
+        );
     }
 }

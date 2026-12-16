@@ -537,13 +537,31 @@ async fn answer_human_message(
             return record_failed_turn(state, project_id, "Task executor is not ready").await;
         }
     };
-    let answer = coordinator_turn(state, &executor, &correlation, prior_history, &prompt, limits, |prompt| ClaudeRunConfig {
-        prompt, working_dir: working_directory.path.clone(), tools: ToolAccess::ReadOnly, max_turns: Some(4), max_budget_usd: None,
-        session_id: None, resume_session: None, model: Some(project.coordinator_effective_model()),
-        system_prompt: Some(COORDINATOR_SYSTEM_PROMPT.into()),
-        append_system_prompt: None, disable_mcp: true, additional_dirs: vec![], isolate_customizations: false,
-        json_schema: Some(crate::domain::conversation::coordinator_output_schema()),
-    }).await;
+    let answer = coordinator_turn(
+        state,
+        &executor,
+        &correlation,
+        prior_history,
+        &prompt,
+        limits,
+        |prompt| ClaudeRunConfig {
+            prompt,
+            working_dir: working_directory.path.clone(),
+            tools: ToolAccess::ReadOnly,
+            max_turns: Some(4),
+            max_budget_usd: None,
+            session_id: None,
+            resume_session: None,
+            model: Some(project.coordinator_effective_model()),
+            system_prompt: Some(COORDINATOR_SYSTEM_PROMPT.into()),
+            append_system_prompt: None,
+            disable_mcp: true,
+            additional_dirs: vec![],
+            isolate_customizations: false,
+            json_schema: Some(crate::domain::conversation::coordinator_output_schema()),
+        },
+    )
+    .await;
     let (output, run_lease, mut turn_end) = match answer {
         Ok(answer) => answer,
         Err(reason) => return record_failed_turn(state, project_id, &reason).await,
@@ -790,7 +808,16 @@ async fn coordinator_turn<'c>(
                 // live between reads and a Stop cannot fall into a gap.
                 match lease {
                     Some(lease) => Ok(run_with_lease(lease, config, project_id).await),
-                    None => run_with_cancellation(executor, correlation.conversation_id, project_id, config, true).await,
+                    None => {
+                        run_with_cancellation(
+                            executor,
+                            correlation.conversation_id,
+                            project_id,
+                            config,
+                            true,
+                        )
+                        .await
+                    }
                 }
             }
         },
@@ -1336,13 +1363,31 @@ async fn continue_from_worker_result(
             return Err("Task executor is not ready".into());
         }
     };
-    let (output, run_lease, mut turn_end) = coordinator_turn(state, &executor, &correlation, &conversation, &prompt, limits, |prompt| ClaudeRunConfig {
-        prompt, working_dir: working_directory.path.clone(), tools: ToolAccess::ReadOnly, max_turns: Some(4), max_budget_usd: None,
-        session_id: None, resume_session: None, model: Some(project.coordinator_effective_model()),
-        system_prompt: Some(FOLLOW_UP_SYSTEM_PROMPT.into()),
-        append_system_prompt: None, disable_mcp: true, additional_dirs: vec![], isolate_customizations: false,
-        json_schema: Some(crate::domain::conversation::coordinator_output_schema()),
-    }).await?;
+    let (output, run_lease, mut turn_end) = coordinator_turn(
+        state,
+        &executor,
+        &correlation,
+        &conversation,
+        &prompt,
+        limits,
+        |prompt| ClaudeRunConfig {
+            prompt,
+            working_dir: working_directory.path.clone(),
+            tools: ToolAccess::ReadOnly,
+            max_turns: Some(4),
+            max_budget_usd: None,
+            session_id: None,
+            resume_session: None,
+            model: Some(project.coordinator_effective_model()),
+            system_prompt: Some(FOLLOW_UP_SYSTEM_PROMPT.into()),
+            append_system_prompt: None,
+            disable_mcp: true,
+            additional_dirs: vec![],
+            isolate_customizations: false,
+            json_schema: Some(crate::domain::conversation::coordinator_output_schema()),
+        },
+    )
+    .await?;
     match output {
         CoordinatorOutput::Reply { text } => {
             conversation.push(Role::Coordinator, EntryKind::CoordinatorReply { text })
