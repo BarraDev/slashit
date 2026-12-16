@@ -81,7 +81,11 @@ fn shared_refusal(task: &Task) -> Option<String> {
     if let Some(refusal) = task.candidate_recovery_refusal() {
         return Some(refusal);
     }
-    if task.local_integration.as_ref().is_some_and(|r| r.is_pending()) {
+    if task
+        .local_integration
+        .as_ref()
+        .is_some_and(|r| r.is_pending())
+    {
         return Some(
             "An integration of this Task into a local branch was started and not finished. \
              Resume or discard it first. Nothing was changed."
@@ -98,17 +102,21 @@ fn shared_refusal(task: &Task) -> Option<String> {
     None
 }
 
-/// The pull request a request names, which must be one the Task links.
-fn linked_key(task: &Task, pr_url: &str) -> Result<PrKey, String> {
-    let key = PrKey::from_pr_url(pr_url)
-        .ok_or_else(|| format!("{pr_url} is not a GitHub pull request URL. Nothing was changed."))?;
-    let linked = task.pr_url.as_deref().is_some_and(|u| crate::pr_status::same_pr_url(u, pr_url))
-        || task.external_refs.iter().any(|r| {
-            matches!(r, super::ExternalRef::GithubPr { number, repo, .. } if key.names(repo, *number))
-        });
-    if !linked {
+/// The pull request a request names, which must be the Task's current authoritative
+/// pull request. An obsolete or superseded reference must not authorize reconciliation.
+fn authoritative_key(task: &Task, pr_url: &str) -> Result<PrKey, String> {
+    let key = PrKey::from_pr_url(pr_url).ok_or_else(|| {
+        format!("{pr_url} is not a GitHub pull request URL. Nothing was changed.")
+    })?;
+    let auth_url = task.authoritative_pr_url().ok_or_else(|| {
+        "This Task links no pull request, so none can be finished from it. Nothing was changed."
+            .to_string()
+    })?;
+    if !crate::pr_status::same_pr_url(auth_url, pr_url) {
         return Err(format!(
-            "This Task does not link {pr_url}, so it cannot be finished from it. Nothing was changed."
+            "{pr_url} is not this Task's authoritative pull request ({auth_url}). \
+             Only the current authoritative pull request may authorize reconciliation. \
+             Nothing was changed."
         ));
     }
     Ok(key)
@@ -128,7 +136,7 @@ pub fn merged_reconciliation(
     if let Some(refusal) = shared_refusal(task) {
         return Err(refusal);
     }
-    let key = linked_key(task, pr_url)?;
+    let key = authoritative_key(task, pr_url)?;
     if observed.state != PrState::Merged {
         return Err(format!(
             "GitHub does not report {pr_url} as merged ({:?}), so there is no merged delivery to \
@@ -137,8 +145,14 @@ pub fn merged_reconciliation(
         ));
     }
     let (Some(head), Some(merge_commit)) = (
-        observed.head_oid.as_deref().filter(|h| is_full_object_id(h)),
-        observed.merge_commit.as_deref().filter(|c| is_full_object_id(c)),
+        observed
+            .head_oid
+            .as_deref()
+            .filter(|h| is_full_object_id(h)),
+        observed
+            .merge_commit
+            .as_deref()
+            .filter(|c| is_full_object_id(c)),
     ) else {
         return Err(
             "GitHub reported no full head or merge commit for the merged pull request, so the \
@@ -159,18 +173,21 @@ pub fn merged_reconciliation(
             ));
         }
     }
-    let approved = match task.human_review.current_decision() {
-        Some(entry) if entry.decision == HumanReviewDecision::Approved => entry,
-        _ => {
-            return Err(
+    let approved =
+        match task.human_review.current_decision() {
+            Some(entry) if entry.decision == HumanReviewDecision::Approved => entry,
+            _ => return Err(
                 "No approval of this Task is current, so there is no approved change to show as \
                  integrated. An approval is never recorded on a person's behalf here. Nothing was \
                  changed."
                     .to_string(),
-            )
-        }
-    };
-    let Some(approved_commit) = approved.approved_tip.as_deref().filter(|t| is_full_object_id(t)) else {
+            ),
+        };
+    let Some(approved_commit) = approved
+        .approved_tip
+        .as_deref()
+        .filter(|t| is_full_object_id(t))
+    else {
         return Err(
             "The current approval records no commit, so what was approved cannot be compared \
              with what was merged. Nothing was changed."
@@ -220,7 +237,12 @@ pub fn merged_reconciliation(
 /// hold `commit`'s exact content in the merge commit. A change that touches
 /// nothing proves nothing, and one path that differs is a partial (or a
 /// later-altered) integration: both refuse.
-pub fn content_refusal(what: &str, commit: &str, changed: &[String], differing: &[String]) -> Option<String> {
+pub fn content_refusal(
+    what: &str,
+    commit: &str,
+    changed: &[String],
+    differing: &[String],
+) -> Option<String> {
     if changed.is_empty() {
         return Some(format!(
             "The {what} {commit} changes nothing relative to the Task's base, so its integration \
@@ -242,7 +264,11 @@ pub fn content_refusal(what: &str, commit: &str, changed: &[String], differing: 
         missing.len(),
         changed.len(),
         shown.join(", "),
-        if missing.len() > shown.len() { ", …" } else { "" }
+        if missing.len() > shown.len() {
+            ", …"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -267,7 +293,11 @@ pub fn checkout_refusal(state: &CheckoutState) -> Option<String> {
                 "The Task Checkout has uncommitted work ({}{}), which nothing has delivered. \
                  Recover or discard it first. Nothing was changed.",
                 shown.join(", "),
-                if paths.len() > shown.len() { ", …" } else { "" }
+                if paths.len() > shown.len() {
+                    ", …"
+                } else {
+                    ""
+                }
             ))
         }
     }
@@ -288,7 +318,7 @@ pub fn closed_disposition(
     if let Some(refusal) = shared_refusal(task) {
         return Err(refusal);
     }
-    let key = linked_key(task, pr_url)?;
+    let key = authoritative_key(task, pr_url)?;
     match observed.state {
         PrState::Closed => {}
         PrState::Merged => {
@@ -304,7 +334,10 @@ pub fn closed_disposition(
             ))
         }
     }
-    let head = observed.head_oid.as_deref().filter(|h| is_full_object_id(h));
+    let head = observed
+        .head_oid
+        .as_deref()
+        .filter(|h| is_full_object_id(h));
     let Some(head) = head else {
         return Err(
             "GitHub reported no full head for the closed pull request, so it cannot be confirmed. \
@@ -402,7 +435,8 @@ mod tests {
         });
         t.base_commit = Some(BASE.to_string());
         t.human_review.record_arrival();
-        t.human_review.approve(Some(APPROVED.to_string()), chrono::Utc::now());
+        t.human_review
+            .approve(Some(APPROVED.to_string()), chrono::Utc::now());
         t
     }
 
@@ -432,7 +466,10 @@ mod tests {
             status(PrState::Merged, None, Some(MERGE)),
             status(PrState::Merged, Some(HEAD), Some("abc123")),
         ] {
-            assert!(merged_reconciliation(&t, PR, &observed).is_err(), "{observed:?}");
+            assert!(
+                merged_reconciliation(&t, PR, &observed).is_err(),
+                "{observed:?}"
+            );
         }
     }
 
@@ -453,16 +490,24 @@ mod tests {
     fn no_current_recorded_approval_is_never_manufactured() {
         let mut none = task();
         none.human_review.record_arrival();
-        assert!(merged_reconciliation(&none, PR, &merged()).unwrap_err().contains("No approval"));
+        assert!(merged_reconciliation(&none, PR, &merged())
+            .unwrap_err()
+            .contains("No approval"));
 
         let mut legacy = task();
         legacy.human_review.record_arrival();
         legacy.human_review.approve(None, chrono::Utc::now());
-        assert!(merged_reconciliation(&legacy, PR, &merged()).unwrap_err().contains("records no commit"));
+        assert!(merged_reconciliation(&legacy, PR, &merged())
+            .unwrap_err()
+            .contains("records no commit"));
 
         let mut changes = task();
         changes.human_review.record_arrival();
-        changes.human_review.push(HumanReviewDecision::ChangesRequested, Some("no".into()), chrono::Utc::now());
+        changes.human_review.push(
+            HumanReviewDecision::ChangesRequested,
+            Some("no".into()),
+            chrono::Utc::now(),
+        );
         assert!(merged_reconciliation(&changes, PR, &merged()).is_err());
     }
 
@@ -482,34 +527,53 @@ mod tests {
         };
         let mut t = task();
         t.pr_publication = Some(record(APPROVED, PR, PublicationState::Pending {}));
-        assert!(merged_reconciliation(&t, PR, &merged()).unwrap_err().contains("not settled"));
+        assert!(merged_reconciliation(&t, PR, &merged())
+            .unwrap_err()
+            .contains("not settled"));
         t.pr_publication = Some(record(HEAD, PR, PublicationState::Published {}));
-        assert!(merged_reconciliation(&t, PR, &merged()).unwrap_err().contains("disagrees"));
+        assert!(merged_reconciliation(&t, PR, &merged())
+            .unwrap_err()
+            .contains("disagrees"));
         t.pr_publication = Some(record(APPROVED, OTHER_PR, PublicationState::Published {}));
         assert!(merged_reconciliation(&t, PR, &merged()).is_err());
         t.pr_publication = Some(record(APPROVED, PR, PublicationState::Published {}));
         assert!(merged_reconciliation(&t, PR, &merged()).is_ok());
-        t.pr_publication = Some(record(HEAD, PR, PublicationState::Refused { reason: "x".into() }));
-        assert!(merged_reconciliation(&t, PR, &merged()).is_ok(), "a refused push reached nothing");
+        t.pr_publication = Some(record(
+            HEAD,
+            PR,
+            PublicationState::Refused { reason: "x".into() },
+        ));
+        assert!(
+            merged_reconciliation(&t, PR, &merged()).is_ok(),
+            "a refused push reached nothing"
+        );
     }
 
     #[test]
     fn an_unlinked_pull_request_or_a_busy_task_refuses() {
         let t = task();
-        assert!(merged_reconciliation(&t, OTHER_PR, &merged()).unwrap_err().contains("does not link"));
+        assert!(merged_reconciliation(&t, OTHER_PR, &merged())
+            .unwrap_err()
+            .contains("authoritative"));
         let mut done = task();
         done.status = TaskStatus::Done;
         assert!(merged_reconciliation(&done, PR, &merged()).is_err());
         let mut no_base = task();
         no_base.base_commit = None;
-        assert!(merged_reconciliation(&no_base, PR, &merged()).unwrap_err().contains("base commit"));
+        assert!(merged_reconciliation(&no_base, PR, &merged())
+            .unwrap_err()
+            .contains("base commit"));
     }
 
     #[test]
     fn content_must_cover_every_changed_path() {
         let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
-        assert_eq!(content_refusal("approved commit", APPROVED, &s(&["a", "b"]), &s(&["c"])), None);
-        let partial = content_refusal("approved commit", APPROVED, &s(&["a", "b"]), &s(&["b"])).unwrap();
+        assert_eq!(
+            content_refusal("approved commit", APPROVED, &s(&["a", "b"]), &s(&["c"])),
+            None
+        );
+        let partial =
+            content_refusal("approved commit", APPROVED, &s(&["a", "b"]), &s(&["b"])).unwrap();
         assert!(partial.contains("1 of the 2 paths"), "{partial}");
         assert!(content_refusal("approved commit", APPROVED, &[], &[]).is_some());
     }
@@ -538,12 +602,17 @@ mod tests {
     fn a_closed_pull_request_is_disposed_of_only_as_confirmed() {
         let t = closed_task();
         let closed = status(PrState::Closed, Some(HEAD), None);
-        let d = closed_disposition(&t, PR, &closed, Some(HEAD), " superseded ", Some(OTHER_PR)).unwrap();
+        let d = closed_disposition(&t, PR, &closed, Some(HEAD), " superseded ", Some(OTHER_PR))
+            .unwrap();
         assert_eq!(d.reason, "superseded");
         assert_eq!(d.head.as_deref(), Some(HEAD));
         assert_eq!(d.superseded_by.as_deref(), Some(OTHER_PR));
 
-        assert!(closed_disposition(&t, PR, &closed, Some(APPROVED), "x", None).unwrap_err().contains("confirmed"));
+        assert!(
+            closed_disposition(&t, PR, &closed, Some(APPROVED), "x", None)
+                .unwrap_err()
+                .contains("confirmed")
+        );
         assert!(closed_disposition(&t, PR, &closed, Some(HEAD), "  ", None).is_err());
         assert!(closed_disposition(&t, PR, &closed, Some(HEAD), "x", Some(PR)).is_err());
         assert!(closed_disposition(&t, PR, &closed, Some(HEAD), "x", Some("not a url")).is_err());
