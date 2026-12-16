@@ -67,7 +67,7 @@ use crate::domain::task::{
     ActivityKind, CandidateRecovery, CandidateRecoveryPhase, DependencyRequirement,
 };
 use crate::domain::{BranchOrigin, Task, TaskStatus};
-use crate::lifecycle::{RecordFailure, RecordWriteError};
+use crate::lifecycle::{ExecutionOwnership, RecordFailure, RecordWriteError};
 use crate::worktree::restack::{self, RestackFailure};
 
 /// The identities a person saw in the preview, which Apply must be given
@@ -299,11 +299,9 @@ async fn task_refusals(state: &crate::AppState, task: &Task) -> Vec<String> {
     {
         why.push(removed);
     }
-    if let Some(executor) = state.executor.get() {
-        if executor.is_task_running(task.id).await {
-            why.push("A Worker, review or helper currently owns the Task.".to_string());
-        }
-    }
+    // Ownership is checked in preview() via ownership_read_only_snapshot; apply()
+    // validates it through reserve() before calling observe(). No check here so
+    // that apply() does not see its own SideEffect reservation as a blocker.
     if let Some(branch) = task.branch_name.as_deref() {
         let tasks = state.task.tasks.read().await;
         let other = tasks.values().find(|t| {
@@ -840,7 +838,22 @@ pub async fn preview(
             CandidateRecoveryPhase::RolledBack => {}
         }
     }
-    Ok(observe(state, task_id, target_branch).await?.0)
+    let (mut p, _plan) = observe(state, task_id, target_branch).await?;
+    // Ownership diagnostic: preview-only, read-only, no lease, no mutation.
+    // apply() checks ownership atomically via reserve() before calling observe(),
+    // so the check lives here and not in task_refusals / observe.
+    if let Some(executor) = state.executor.get() {
+        let snapshot = executor.ownership_read_only_snapshot(task_id).await;
+        for description in snapshot.describe() {
+            p.refusals.push(format!(
+                "The Task is currently owned by {description}; Apply will refuse until ownership ends."
+            ));
+        }
+        if !p.refusals.is_empty() {
+            p.can_apply = false;
+        }
+    }
+    Ok(p)
 }
 
 /// What would still stop Apply from continuing the held recovery `rec`, read
@@ -949,10 +962,16 @@ async fn reserve(
     let Some(executor) = state.executor.get() else {
         return Ok((lease, None));
     };
-    if executor.is_task_running(task_id).await {
-        return Err(
-            "A Worker, review or helper currently owns the Task; nothing was changed.".to_string(),
-        );
+    // Take the ownership snapshot under the lease, which settles any retained
+    // process trees the supervisor has confirmed ended. After settlement,
+    // `is_clear()` means nothing owns the task.
+    let snapshot = executor.ownership_snapshot(task_id).await;
+    if !snapshot.is_clear() {
+        let lines = snapshot.describe();
+        return Err(format!(
+            "The Task is owned and cannot be recovered: {}. Nothing was changed.",
+            lines.join("; ")
+        ));
     }
     let reservation = executor.begin_republish_under_lease(task_id).await?;
     Ok((lease, Some(reservation)))

@@ -11345,6 +11345,116 @@ impl crate::lifecycle::ExecutionOwnership for TaskExecutor {
         Ok(())
     }
 
+    /// Read-only ownership snapshot of `task_id`, without settlement and
+    /// without requiring the lifecycle lease. Reports each handle map as it
+    /// stands, including any retained trees, with no mutation.
+    async fn ownership_read_only_snapshot(&self, task_id: Uuid) -> crate::lifecycle::OwnerSnapshot {
+        use crate::lifecycle::{OwnerCategory, OwnerEntry, OwnerSnapshot};
+        let mut owners = Vec::new();
+
+        let running = self.running_handles.read().await;
+        if let Some(task_run) = running.get(&task_id) {
+            if !task_run.handle.is_finished() {
+                let identity = task_run
+                    .execution_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                owners.push(OwnerEntry { category: OwnerCategory::Worker, identity });
+            }
+        }
+        drop(running);
+
+        let reviewing = self.reviewing_handles.read().await;
+        if reviewing.get(&task_id).is_some_and(|r| !r.handle.is_finished()) {
+            owners.push(OwnerEntry {
+                category: OwnerCategory::Reviewer,
+                identity: "reviewer".to_string(),
+            });
+        }
+        drop(reviewing);
+
+        if self.pr_helper_handles.lock().unwrap().contains_key(&task_id) {
+            owners.push(OwnerEntry {
+                category: OwnerCategory::PrHelper,
+                identity: "pr-helper".to_string(),
+            });
+        }
+
+        let attempts = retained_trees::attempts(&self.unconfirmed_trees, task_id);
+        for (idx, _) in attempts.iter().enumerate() {
+            owners.push(OwnerEntry {
+                category: OwnerCategory::RetainedUnconfirmedTree,
+                identity: format!("retained-attempt-{idx}"),
+            });
+        }
+
+        OwnerSnapshot { owners, settled_count: 0 }
+    }
+
+    /// Read-only snapshot of which sources own `task_id`, with idempotent
+    /// settlement of retained trees the supervisor has confirmed ended. The
+    /// caller already holds the Task's lifecycle lease.
+    ///
+    /// Settlement: each retained tree whose supervisor confirms termination is
+    /// released through the same `settle_retained_under_lease` path the poll
+    /// pass and Stop use. Live owners and unconfirmed trees are left untouched.
+    /// The snapshot is taken after settlement, so any entry that appears is
+    /// live or not yet confirmed.
+    async fn ownership_snapshot(&self, task_id: Uuid) -> crate::lifecycle::OwnerSnapshot {
+        use crate::lifecycle::{OwnerCategory, OwnerEntry, OwnerSnapshot};
+        // Count retained trees before settlement for an accurate settled_count.
+        let before_count = retained_trees::attempts(&self.unconfirmed_trees, task_id).len();
+        // Settle confirmed retained trees. `include_live = false` keeps live
+        // reviews (whose future still holds the lock) out, exactly as Stop does.
+        let _ = self.settle_retained_under_lease(task_id, false).await;
+        let after_count = retained_trees::attempts(&self.unconfirmed_trees, task_id).len();
+        let settled = before_count.saturating_sub(after_count);
+
+        let mut owners = Vec::new();
+
+        // Worker (running_handles)
+        let running = self.running_handles.read().await;
+        if let Some(task_run) = running.get(&task_id) {
+            if !task_run.handle.is_finished() {
+                let identity = task_run
+                    .execution_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                owners.push(OwnerEntry { category: OwnerCategory::Worker, identity });
+            }
+        }
+        drop(running);
+
+        // Reviewer (reviewing_handles)
+        let reviewing = self.reviewing_handles.read().await;
+        if reviewing.get(&task_id).is_some_and(|r| !r.handle.is_finished()) {
+            owners.push(OwnerEntry {
+                category: OwnerCategory::Reviewer,
+                identity: "reviewer".to_string(),
+            });
+        }
+        drop(reviewing);
+
+        // PR helper / side-effect reservation (pr_helper_handles)
+        if self.pr_helper_handles.lock().unwrap().contains_key(&task_id) {
+            owners.push(OwnerEntry {
+                category: OwnerCategory::PrHelper,
+                identity: "pr-helper".to_string(),
+            });
+        }
+
+        // Retained unconfirmed trees (after settlement above)
+        let attempts = retained_trees::attempts(&self.unconfirmed_trees, task_id);
+        for (idx, _) in attempts.iter().enumerate() {
+            owners.push(OwnerEntry {
+                category: OwnerCategory::RetainedUnconfirmedTree,
+                identity: format!("retained-attempt-{idx}"),
+            });
+        }
+
+        OwnerSnapshot { owners, settled_count: settled }
+    }
+
     fn supersede_pending_stop(&self, task_id: Uuid) {
         self.clear_stop_pending(task_id);
     }
@@ -11794,6 +11904,41 @@ impl TaskExecutor {
                 execution_id: None,
             },
         );
+    }
+
+    /// Register a fake retained unconfirmed process tree for `task_id`. The
+    /// tree's supervisor has already stopped without confirming termination, so
+    /// `settle_retained_under_lease` returns `Err` immediately (no 10-second
+    /// wait). Returns the `Attempt` so the caller can inspect or manipulate it.
+    pub(crate) fn register_fake_retained_unconfirmed_tree_for_test(
+        &self,
+        task_id: Uuid,
+    ) -> Arc<crate::queue::retained_trees::Attempt> {
+        let authority = crate::process_tree::fake_authority_unconfirmed();
+        retained_trees::retain(&self.unconfirmed_trees, task_id, authority)
+    }
+
+    /// Register a fake retained process tree for `task_id` whose supervisor
+    /// immediately confirms termination. The tree is settled (removed from the
+    /// registry) the first time `ownership_snapshot` or the poll pass checks it.
+    pub(crate) fn register_fake_retained_confirmed_tree_for_test(
+        &self,
+        task_id: Uuid,
+    ) -> Arc<crate::queue::retained_trees::Attempt> {
+        let (authority, _) = crate::process_tree::fake_authority(|_| true);
+        retained_trees::retain(&self.unconfirmed_trees, task_id, authority)
+    }
+
+    /// Register a fake PR side-effect reservation for `task_id`. The returned
+    /// `PrHelperLease` holds the entry alive; dropping it removes the entry.
+    /// For tests that need a PR helper already registered before an ownership
+    /// check, without going through `begin_republish_under_lease`'s admission
+    /// and owner-ending logic.
+    pub(crate) fn register_fake_pr_helper_for_test(
+        self: &Arc<Self>,
+        task_id: Uuid,
+    ) -> PrHelperLease {
+        self.register_pr_owner(task_id, PrOwnerKind::SideEffect, None)
     }
 }
 

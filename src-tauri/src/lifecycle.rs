@@ -125,6 +125,78 @@ pub struct TerminalizeCtx<'a> {
     pub running: Option<&'a dyn ExecutionOwnership>,
 }
 
+/// Which source currently owns a Task's execution.
+///
+/// Each variant names the registry that holds the entry. These are the same
+/// sources [`TaskExecutor::is_task_running`] checks. The variant does not
+/// expose process IDs, prompts, environment variables, credentials, or any
+/// other private execution detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerCategory {
+    /// A coding Worker currently runs in `running_handles`.
+    Worker,
+    /// An AI reviewer or review-fix agent runs in `reviewing_handles`.
+    Reviewer,
+    /// A PR-helper invocation or PR side-effect reservation is registered in
+    /// `pr_helper_handles`.
+    PrHelper,
+    /// A process tree an earlier AI review could not confirm stopped is still
+    /// registered in `unconfirmed_trees` for this task. The tree has not been
+    /// confirmed gone by the supervisor.
+    RetainedUnconfirmedTree,
+}
+
+/// One live owner entry as reported by [`ExecutionOwnership::ownership_snapshot`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OwnerEntry {
+    pub category: OwnerCategory,
+    /// Stable, process-local identity for this owner instance. For a Worker
+    /// this is its execution ID when known; for all other categories it is a
+    /// deterministic label from the category and attempt index. Never contains
+    /// prompts, environment variables, credentials, or private data.
+    pub identity: String,
+}
+
+/// A read-only snapshot of which sources own a Task, taken under its lifecycle
+/// lease by [`ExecutionOwnership::ownership_snapshot`]. The snapshot settles
+/// confirmed retained trees (idempotently) before reading; any owner that
+/// remains is live or unconfirmed.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct OwnerSnapshot {
+    /// Every owner found after settlement, one entry per source that holds the
+    /// task. Empty means nothing owns the task.
+    pub owners: Vec<OwnerEntry>,
+    /// How many retained trees were confirmed gone and released in this call.
+    pub settled_count: usize,
+}
+
+impl OwnerSnapshot {
+    /// Whether nothing owns the Task after settlement.
+    pub fn is_clear(&self) -> bool {
+        self.owners.is_empty()
+    }
+
+    /// Human-readable lines naming each active owner, suitable for a refusal
+    /// message. Returns one line per owner entry.
+    pub fn describe(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .map(|e| {
+                let category = match e.category {
+                    OwnerCategory::Worker => "a Worker",
+                    OwnerCategory::Reviewer => "an AI reviewer",
+                    OwnerCategory::PrHelper => "a PR helper or side-effect reservation",
+                    OwnerCategory::RetainedUnconfirmedTree => {
+                        "a retained process tree whose termination is not confirmed"
+                    }
+                };
+                format!("{category} ({})", e.identity)
+            })
+            .collect()
+    }
+}
+
 /// Who currently owns a task's agent process.
 ///
 /// Implemented by [`crate::queue::TaskExecutor`], whose `running_handles` is
@@ -168,6 +240,34 @@ pub trait ExecutionOwnership: Send + Sync {
     /// own to end.
     async fn end_ownership_under_lease(&self, _task_id: Uuid) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Read-only ownership snapshot under the caller's already-held lifecycle
+    /// lease, with idempotent settlement of retained trees whose supervisor
+    /// confirms they have ended.
+    ///
+    /// The caller must already hold `task_id`'s lifecycle lease before calling
+    /// this. This does not take it itself, for the same reason
+    /// [`Self::end_ownership_under_lease`] does not: it is called from inside
+    /// a critical section the caller already opened.
+    ///
+    /// Settlement: any retained process tree whose supervisor has confirmed
+    /// termination is released exactly as the existing poll pass does it.
+    /// Live owners and unconfirmed trees are left exactly as they are; nothing
+    /// is killed.
+    ///
+    /// Defaulted to an empty snapshot for implementors that have no ownership
+    /// of their own to report.
+    async fn ownership_snapshot(&self, _task_id: Uuid) -> OwnerSnapshot {
+        OwnerSnapshot::default()
+    }
+
+    /// Read-only ownership snapshot that makes no mutations and requires no
+    /// lifecycle lease. Safe to call from Preview's read path. Does not settle
+    /// retained trees; reports them as they are. Defaulted to an empty snapshot
+    /// for implementors that have no ownership of their own to report.
+    async fn ownership_read_only_snapshot(&self, _task_id: Uuid) -> OwnerSnapshot {
+        OwnerSnapshot::default()
     }
 
     /// Drops the Stop that a refused Stop left pending for `task_id`, because a

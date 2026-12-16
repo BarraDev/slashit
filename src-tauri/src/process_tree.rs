@@ -1895,6 +1895,20 @@ pub(crate) fn fake_authority(
     (ProcessAuthority::new(control, exit), kills)
 }
 
+/// A stand-in authority for tests of retained tree settlement where the
+/// supervisor has already stopped without confirming the tree ended.
+/// `ProcessAuthority::end()` returns `Err` immediately (the report channel
+/// is already closed), so tests that register one do not block for
+/// `CONFIRM_WAIT`.
+#[cfg(test)]
+pub(crate) fn fake_authority_unconfirmed() -> ProcessAuthority {
+    let (control, _requests) = mpsc::unbounded_channel::<Control>();
+    // Drop the report sender immediately: the watch channel is closed, so
+    // `end()`'s `wait_for` returns `Err(RecvError)` without any delay.
+    let (_report, exit) = watch::channel::<ExitReport>(None);
+    ProcessAuthority::new(control, exit)
+}
+
 #[cfg(test)]
 mod authority_tests {
     use super::*;
