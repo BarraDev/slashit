@@ -243,7 +243,7 @@ enum Commands {
         /// Task ID this Task depends on; at most one
         dependencies: Vec<String>,
     },
-    /// Delete a task
+    /// Not available: deleting a Task needs a person's confirmation in the desktop app
     Delete {
         /// Task ID
         task_id: String,

@@ -227,3 +227,13 @@ Real and currently accepted:
 
 Security issues should go to the process in [`SECURITY.md`](../../SECURITY.md),
 not to the public issue tracker.
+
+## Task deletion is a Human decision
+
+`DeleteTask` is still a verb, but the handler never deletes: it answers with a
+refusal and changes nothing, so the CLI (`slashit delete`), a token-only TCP
+peer and an agent cannot delete a Task. Deletion happens from the desktop (card
+menu, Edit Task, bulk Delete), each of which asks first, and then calls
+`lifecycle::delete`, which keeps every refusal (lease, running agent, unsafe
+Checkout cleanup). Compatibility: `slashit delete TASK_ID` used to delete and now
+exits with an error.
