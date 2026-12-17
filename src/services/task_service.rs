@@ -168,7 +168,10 @@ pub async fn delete_task(task_id: String) -> Result<bool, String> {
         "taskId": task_id,
     })).unwrap();
 
-    let response = invoke("delete_task", args).await;
+    // A refusal (running agent, dependents, a Checkout git will not remove) is
+    // the backend's message and the person must read it; `Ok(false)` means the
+    // Task no longer exists.
+    let response = invoke_reporting("delete_task", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 

@@ -128,14 +128,21 @@ pub fn BulkActions(
             set_confirm_delete.set(false);
 
             spawn_local(async move {
-                let mut failed = 0;
+                let mut refusals: Vec<String> = Vec::new();
                 for task_id in &selected {
-                    if crate::services::delete_task(task_id.to_string()).await.is_err() {
-                        failed += 1;
+                    match crate::services::delete_task(task_id.to_string()).await {
+                        Ok(true) => {}
+                        Ok(false) => refusals.push(format!("{task_id}: Task not found")),
+                        Err(e) => refusals.push(format!("{task_id}: {e}")),
                     }
                 }
-                if failed > 0 {
-                    set_error_msg.set(Some(format!("Failed to delete {} task(s)", failed)));
+                if !refusals.is_empty() {
+                    set_error_msg.set(Some(format!(
+                        "{} of {} task(s) were not deleted. {}",
+                        refusals.len(),
+                        selected.len(),
+                        refusals.join(" | ")
+                    )));
                 }
                 on_bulk_complete.run(());
                 set_processing.set(false);
@@ -205,14 +212,18 @@ pub fn BulkActions(
                         }
                     >
                         <div class="flex items-center gap-1 px-2 py-1 rounded-lg bg-red-500/20 border border-red-500/30">
-                            <span class="text-xs text-red-300">"Confirm?"</span>
+                            <span class="text-xs text-red-300" data-testid="bulk-delete-prompt">
+                                {move || format!("Delete {} selected task(s) and their checkouts? This cannot be undone.", count.get())}
+                            </span>
                             <button
+                                data-testid="bulk-delete-confirm"
                                 class="px-2 py-0.5 rounded bg-red-500 hover:bg-red-600 text-white text-xs font-medium transition-colors"
                                 on:click=on_bulk_delete_confirm
                             >
                                 "Yes"
                             </button>
                             <button
+                                data-testid="bulk-delete-cancel"
                                 class="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white/70 text-xs transition-colors"
                                 on:click=on_bulk_delete_cancel
                             >
