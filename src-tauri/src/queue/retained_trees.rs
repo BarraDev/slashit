@@ -23,13 +23,17 @@ use uuid::Uuid;
 pub(crate) fn confirmed(authority: &ProcessAuthority) -> bool {
     matches!(
         &*authority.exit_receiver().borrow(),
-        Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))
+        Some(Ok(Exit {
+            group: TreeEnd::Confirmed,
+            ..
+        }))
     )
 }
 
-/// One registered tree. Identity is the `Arc`: two attempts never compare
-/// equal, even when they belong to the same task.
+/// One registered tree. Its process-local identity is assigned once when the
+/// attempt is created; two attempts never share it, even for the same Task.
 pub(crate) struct Attempt {
+    identity: Uuid,
     live: AtomicBool,
     reported: AtomicBool,
     /// Whether a Stop was refused because of this tree, so the task settles once
@@ -39,6 +43,11 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    /// Stable identity for this process-local registration.
+    pub(crate) fn identity(&self) -> Uuid {
+        self.identity
+    }
+
     /// Whether a review future still owns this tree's termination. A live
     /// attempt is never waited on by a Stop: the Stop cancels and joins the review.
     pub(crate) fn is_live(&self) -> bool {
@@ -120,6 +129,7 @@ pub(crate) fn register_live(
         .try_lock_owned()
         .expect("a tree that is not yet visible is unlocked");
     let attempt = Arc::new(Attempt {
+        identity: Uuid::new_v4(),
         live: AtomicBool::new(true),
         reported: AtomicBool::new(false),
         stop_requested: AtomicBool::new(false),
@@ -139,8 +149,13 @@ pub(crate) fn register_live(
 
 /// Registers `tree` as an attempt that no review owns any more.
 #[cfg(test)]
-pub(crate) fn retain(trees: &RetainedTrees, task_id: Uuid, authority: ProcessAuthority) -> Arc<Attempt> {
+pub(crate) fn retain(
+    trees: &RetainedTrees,
+    task_id: Uuid,
+    authority: ProcessAuthority,
+) -> Arc<Attempt> {
     let attempt = Arc::new(Attempt {
+        identity: Uuid::new_v4(),
         live: AtomicBool::new(false),
         reported: AtomicBool::new(false),
         stop_requested: AtomicBool::new(false),
