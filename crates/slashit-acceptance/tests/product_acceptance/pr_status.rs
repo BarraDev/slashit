@@ -222,7 +222,7 @@ async fn historical_merged_delivery_action_completes_a_held_merge() {
 
 async fn held_merge_journey(context: &TestContext) -> Result<()> {
     let root = context.state().path().to_path_buf();
-    let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
+    let (agent, gh) = install_fakes(context, &root).expect("fake agent and GitHub");
     context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
     let repository = GitFixture::create(&root.join("fixture-repo")).expect("Git fixture");
     repository
@@ -320,7 +320,7 @@ async fn historical_merged_delivery_action_refuses_an_ambiguous_merge() {
 
 async fn ambiguous_merge_journey(context: &TestContext) -> Result<()> {
     let root = context.state().path().to_path_buf();
-    let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
+    let (agent, gh) = install_fakes(context, &root).expect("fake agent and GitHub");
     context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
     let repository = GitFixture::create(&root.join("fixture-repo")).expect("Git fixture");
     repository
@@ -404,7 +404,7 @@ async fn historical_merged_delivery_action_leaves_closed_unmerged_work_open() {
 
 async fn closed_unmerged_journey(context: &TestContext) -> Result<()> {
     let root = context.state().path().to_path_buf();
-    let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
+    let (agent, gh) = install_fakes(context, &root).expect("fake agent and GitHub");
     context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
     let repository = GitFixture::create(&root.join("fixture-repo")).expect("Git fixture");
     repository
