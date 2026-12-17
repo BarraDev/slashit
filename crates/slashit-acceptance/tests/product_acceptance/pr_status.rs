@@ -214,8 +214,13 @@ async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixt
 /// update adds a separate path, then confirms that SlashIt rechecks evidence
 /// and reconciles the exact approved change.
 #[tokio::test(flavor = "multi_thread")]
-async fn historical_merged_delivery_action_completes_a_held_merge() -> Result<()> {
-    let context = TestContext::new("held_merged_delivery_reconciliation")?;
+async fn historical_merged_delivery_action_completes_a_held_merge() {
+    let context = TestContext::new("held_merged_delivery_reconciliation").expect("harness setup");
+    let outcome = held_merge_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn held_merge_journey(context: &TestContext) -> Result<()> {
     let root = context.state().path().to_path_buf();
     let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
     context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
@@ -307,8 +312,13 @@ async fn historical_merged_delivery_action_completes_a_held_merge() -> Result<()
 /// ambiguous evidence. The drawer still offers the Human action, but SlashIt
 /// refuses it and the Task keeps its approval, branch and open state.
 #[tokio::test(flavor = "multi_thread")]
-async fn historical_merged_delivery_action_refuses_an_ambiguous_merge() -> Result<()> {
-    let context = TestContext::new("merged_delivery_ambiguous")?;
+async fn historical_merged_delivery_action_refuses_an_ambiguous_merge() {
+    let context = TestContext::new("merged_delivery_ambiguous").expect("harness setup");
+    let outcome = ambiguous_merge_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn ambiguous_merge_journey(context: &TestContext) -> Result<()> {
     let root = context.state().path().to_path_buf();
     let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
     context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
@@ -386,8 +396,13 @@ async fn historical_merged_delivery_action_refuses_an_ambiguous_merge() -> Resul
 /// explains that the Task stays open, offers no merged-delivery action, and
 /// the Task and its approved branch are left as they were.
 #[tokio::test(flavor = "multi_thread")]
-async fn historical_merged_delivery_action_leaves_closed_unmerged_work_open() -> Result<()> {
-    let context = TestContext::new("merged_delivery_closed_unmerged")?;
+async fn historical_merged_delivery_action_leaves_closed_unmerged_work_open() {
+    let context = TestContext::new("merged_delivery_closed_unmerged").expect("harness setup");
+    let outcome = closed_unmerged_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn closed_unmerged_journey(context: &TestContext) -> Result<()> {
     let root = context.state().path().to_path_buf();
     let (agent, gh) = install_fakes(&context, &root).expect("fake agent and GitHub");
     context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
