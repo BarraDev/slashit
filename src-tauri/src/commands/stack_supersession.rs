@@ -45,6 +45,9 @@ pub struct Expected {
     /// The Task whose branch the child is stacked on and whose restack the
     /// child blocks.
     pub parent_task: Uuid,
+    /// The Task whose own pull request `pr_number` is: its recorded branch is
+    /// the pull request's head, whatever the parent's history says.
+    pub replacement_task: Uuid,
     pub parent_tip: String,
     pub child_tip: String,
     pub pr_number: u64,
@@ -66,6 +69,7 @@ pub enum PreviewState {
 pub struct Preview {
     pub child_task: Uuid,
     pub parent_task: Uuid,
+    pub replacement_task: Uuid,
     pub state: PreviewState,
     pub parent_branch: Option<String>,
     pub parent_tip: Option<String>,
@@ -114,6 +118,7 @@ pub(crate) enum Stage {
 thread_local! {
     pub(crate) static CRASH_AFTER: std::cell::Cell<Option<Stage>> = const { std::cell::Cell::new(None) };
     /// What the merged-pull-request lookup answers in a test (never `gh`).
+    pub(crate) static PR_ASKED: std::cell::RefCell<Vec<(u64, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static PR_LOOKUP: std::cell::RefCell<Option<Result<String, String>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -131,6 +136,8 @@ async fn merged_commit_of(
     head: &str,
     default: &str,
 ) -> Result<String, String> {
+    #[cfg(test)]
+    PR_ASKED.with(|a| a.borrow_mut().push((number, head.to_string(), default.to_string())));
     #[cfg(test)]
     if let Some(answer) = PR_LOOKUP.with(|l| l.borrow().clone()) {
         return answer;
@@ -242,6 +249,7 @@ async fn observe(
     state: &crate::AppState,
     child_id: Uuid,
     parent_id: Uuid,
+    replacement_id: Uuid,
     pr_number: u64,
     requested_target: Option<&str>,
 ) -> Result<(Preview, Option<Plan>), String> {
@@ -249,6 +257,7 @@ async fn observe(
     let mut p = Preview {
         child_task: child_id,
         parent_task: parent_id,
+        replacement_task: replacement_id,
         state: PreviewState::Refused,
         parent_branch: None,
         parent_tip: None,
@@ -263,7 +272,7 @@ async fn observe(
         refusals: Vec::new(),
         can_apply: false,
     };
-    match observe_facts(state, &child, parent_id, pr_number, requested_target, &mut p).await {
+    match observe_facts(state, &child, parent_id, replacement_id, pr_number, requested_target, &mut p).await {
         Ok(plan) => {
             p.can_apply = p.refusals.is_empty() && plan.is_some();
             if p.can_apply {
@@ -283,6 +292,7 @@ async fn observe_facts(
     state: &crate::AppState,
     child: &Task,
     parent_id: Uuid,
+    replacement_id: Uuid,
     pr_number: u64,
     requested_target: Option<&str>,
     p: &mut Preview,
@@ -351,15 +361,26 @@ async fn observe_facts(
             }
         }
     }
-    let Some(pr_head) = parent.branch_origin.as_ref().and_then(|o| match o {
-        BranchOrigin::Stacked { parent_branch } => Some(parent_branch.clone()),
-        _ => None,
-    }) else {
-        p.refusals
-            .push("The parent Task is not stacked on a landed parent branch.".into());
+    // The pull request's identity comes from the replacement Task that owns
+    // it, not from the parent's recorded history.
+    let Some(pr_head) = replacement_head(state, child, &parent, replacement_id, pr_number, p).await?
+    else {
         return Ok(None);
     };
-    let pr_head = crate::worktree::checked_task_branch(&pr_head)?.to_string();
+    // A Task stacked on either branch would be stranded by the restack.
+    {
+        let tasks = state.task.tasks.read().await;
+        for other in tasks.values().filter(|t| t.id != child.id && t.id != parent_id) {
+            if let Some(BranchOrigin::Stacked { parent_branch: on }) = &other.branch_origin {
+                if *on == child_branch || *on == parent_branch {
+                    p.refusals.push(format!(
+                        "Task \"{}\" ({}) is stacked on {on}, so it would be stranded.",
+                        other.title, other.id
+                    ));
+                }
+            }
+        }
+    }
 
     let repo = PathBuf::from(crate::commands::pr::resolve_repository_dir(state, child.id).await?);
     let (parent_ref, child_ref) = (
@@ -464,8 +485,61 @@ async fn observe_facts(
     }))
 }
 
+/// The branch of the replacement Task, once it is verified to own pull
+/// request `pr_number`, to be in the Tasks' repository, and to be the branch
+/// the parent is recorded as stacked on.
+async fn replacement_head(
+    state: &crate::AppState,
+    child: &Task,
+    parent: &Task,
+    replacement_id: Uuid,
+    pr_number: u64,
+    p: &mut Preview,
+) -> Result<Option<String>, String> {
+    if replacement_id == child.id || replacement_id == parent.id {
+        p.refusals.push("The replacement Task must be neither the child nor the parent.".into());
+        return Ok(None);
+    }
+    let Ok(replacement) = task_of(state, replacement_id).await else {
+        p.refusals.push("The replacement Task is not on the board.".into());
+        return Ok(None);
+    };
+    let owns = replacement
+        .pr_url
+        .as_deref()
+        .and_then(crate::commands::pr::parse_pr_url_to_ref)
+        .is_some_and(|r| matches!(r, crate::domain::task::ExternalRef::GithubPr { number, .. } if u64::from(number) == pr_number));
+    if !owns {
+        p.refusals.push(format!(
+            "The replacement Task does not record pull request #{pr_number} as its own."
+        ));
+    }
+    {
+        let projects = state.project.projects.read().await;
+        let same = match (projects.get(&child.project_id), projects.get(&replacement.project_id)) {
+            (Some(c), Some(r)) => same_repository(c, r),
+            _ => false,
+        };
+        if !same {
+            p.refusals.push("The replacement Task is not in the Tasks' repository.".into());
+        }
+    }
+    let Some(head) = replacement.branch_name.as_deref() else {
+        p.refusals.push("The replacement Task has no recorded branch.".into());
+        return Ok(None);
+    };
+    let head = crate::worktree::checked_task_branch(head)?.to_string();
+    if !matches!(&parent.branch_origin, Some(BranchOrigin::Stacked { parent_branch }) if *parent_branch == head) {
+        p.refusals.push(format!(
+            "The parent Task is not recorded as stacked on the replacement's branch {head}."
+        ));
+    }
+    Ok(Some(head))
+}
+
 fn matches_expected(rec: &StackSupersession, e: &Expected) -> bool {
     rec.parent_task == e.parent_task
+        && rec.replacement_task == e.replacement_task
         && rec.parent_tip == e.parent_tip
         && rec.child_tip == e.child_tip
         && rec.pr_number == e.pr_number
@@ -492,10 +566,11 @@ pub async fn preview(
     state: &crate::AppState,
     child_id: Uuid,
     parent_id: Uuid,
+    replacement_id: Uuid,
     pr_number: u64,
     target_branch: Option<&str>,
 ) -> Result<Preview, String> {
-    let (mut p, _) = observe(state, child_id, parent_id, pr_number, target_branch).await?;
+    let (mut p, _) = observe(state, child_id, parent_id, replacement_id, pr_number, target_branch).await?;
     match p.supersession.as_ref().map(|r| r.phase) {
         Some(StackSupersessionPhase::Superseded) => p.state = PreviewState::Superseded,
         Some(StackSupersessionPhase::Intent) if p.can_apply => p.state = PreviewState::InProgress,
@@ -566,7 +641,7 @@ pub async fn apply(
     let _parent_reservation = reserve(state, parent_id).await?;
 
     let (preview, plan) =
-        observe(state, child_id, parent_id, expected.pr_number, Some(&expected.target_branch)).await?;
+        observe(state, child_id, parent_id, expected.replacement_task, expected.pr_number, Some(&expected.target_branch)).await?;
     let Some(plan) = plan.filter(|_| preview.refusals.is_empty()) else {
         return Err(format!(
             "The supersession was not recorded, and nothing was changed: {}",
@@ -593,6 +668,7 @@ pub async fn apply(
                 id,
                 phase: StackSupersessionPhase::Intent,
                 parent_task: parent_id,
+                replacement_task: expected.replacement_task,
                 parent_branch: plan.parent_branch.clone(),
                 parent_tip: plan.parent_tip.clone(),
                 child_branch: plan.child_branch.clone(),

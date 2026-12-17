@@ -39,6 +39,8 @@ struct Fixture {
     child_wt: PathBuf,
     parent_id: Uuid,
     child_id: Uuid,
+    replacement_id: Uuid,
+    replacement_branch: String,
     parent_branch: String,
     child_branch: String,
     parent_tip: String,
@@ -62,7 +64,9 @@ async fn fixture() -> Fixture {
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     commit(&repo, "README.md", "base\n", "init");
-    git(&repo, &["checkout", "-q", "-b", "r2"]);
+    let replacement_id = Uuid::new_v4();
+    let replacement_branch = crate::worktree::WorktreeManager::branch_for_task(replacement_id);
+    git(&repo, &["checkout", "-q", "-b", &replacement_branch]);
     let r1 = commit(&repo, "r.txt", "r\n", "r2 work");
     git(&repo, &["checkout", "-q", "main"]);
 
@@ -126,28 +130,36 @@ async fn fixture() -> Fixture {
     parent.branch_name = Some(parent_branch.clone());
     parent.worktree_path = Some(parent_wt.to_str().unwrap().into());
     parent.base_commit = Some(r1.clone());
-    parent.branch_origin = Some(BranchOrigin::Stacked { parent_branch: "r2".into() });
+    parent.branch_origin = Some(BranchOrigin::Stacked { parent_branch: replacement_branch.clone() });
     let mut child = create_test_task_full("child", project_id, TaskStatus::HumanReview, 0);
     child.id = child_id;
     child.branch_name = Some(child_branch.clone());
     child.worktree_path = Some(child_wt.to_str().unwrap().into());
     child.base_commit = Some(parent_tip.clone());
     child.branch_origin = Some(BranchOrigin::Stacked { parent_branch: parent_branch.clone() });
+    // PR #457 is the replacement Task's own pull request: head is its branch.
+    let mut replacement = create_test_task_full("replacement", project_id, TaskStatus::Done, 0);
+    replacement.id = replacement_id;
+    replacement.branch_name = Some(replacement_branch.clone());
+    replacement.pr_url = Some("https://github.com/org/repo/pull/457".into());
     {
         let mut tasks = state.task.tasks.write().await;
         tasks.insert(parent_id, parent.clone());
         tasks.insert(child_id, child.clone());
+        tasks.insert(replacement_id, replacement.clone());
     }
-    state.storage.save_project_tasks(project_id, &[parent, child]).expect("seed board");
+    state.storage.save_project_tasks(project_id, &[parent, child, replacement]).expect("seed board");
     PR_LOOKUP.with(|l| *l.borrow_mut() = Some(Ok(merge.clone())));
     CRASH_AFTER.with(|c| c.set(None));
-    Fixture { _tmp: tmp, state, repo, parent_wt, child_wt, parent_id, child_id, parent_branch, child_branch, parent_tip, child_tip, merge }
+    PR_ASKED.with(|a| a.borrow_mut().clear());
+    Fixture { _tmp: tmp, state, repo, parent_wt, child_wt, parent_id, child_id, replacement_id, replacement_branch, parent_branch, child_branch, parent_tip, child_tip, merge }
 }
 
 impl Fixture {
     fn expected(&self) -> Expected {
         Expected {
             parent_task: self.parent_id,
+            replacement_task: self.replacement_id,
             parent_tip: self.parent_tip.clone(),
             child_tip: self.child_tip.clone(),
             pr_number: 457,
@@ -183,13 +195,18 @@ impl Fixture {
 async fn success_archives_both_tips_and_changes_nothing_else() {
     let f = fixture().await;
     let before = f.child().await;
-    let p = preview(&f.state, f.child_id, f.parent_id, 457, None).await.unwrap();
+    let p = preview(&f.state, f.child_id, f.parent_id, f.replacement_id, 457, None).await.unwrap();
     assert_eq!(p.state, PreviewState::Ready, "{:?}", p.refusals);
     assert_eq!(p.covered_paths, vec!["c.txt"]);
     assert!(f.verified().await.is_empty(), "no record yet: still blocks");
 
     let out = apply(&f.state, f.child_id, &f.expected()).await.unwrap();
     assert!(!out.already_done);
+    // The head asked of GitHub is the replacement Task's branch, base main.
+    PR_ASKED.with(|a| {
+        assert!(a.borrow().iter().all(|q| *q == (457, f.replacement_branch.clone(), "main".to_string())));
+        assert!(!a.borrow().is_empty());
+    });
     let rec = f.child().await.stack_supersession.unwrap();
     assert_eq!(rec.phase, StackSupersessionPhase::Superseded);
     assert_eq!(git(&f.repo, &["rev-parse", &rec.parent_ref]), f.parent_tip);
@@ -357,4 +374,44 @@ async fn the_restack_reverifies_and_a_changed_child_blocks_again() {
         .await
         .unwrap();
     assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn the_replacement_must_own_the_pull_request_in_this_repository() {
+    let f = fixture().await;
+    let id = f.replacement_id;
+    // Another pull request number.
+    crate::lifecycle::record(&f.state.task.tasks, &f.state.storage, id, &|s: &mut HashMap<Uuid, Task>| {
+        s.get_mut(&id).unwrap().pr_url = Some("https://github.com/org/repo/pull/12".into())
+    })
+    .await
+    .unwrap();
+    f.refuse("does not record pull request #457").await;
+    // A replacement on another branch than the one the parent is stacked on.
+    crate::lifecycle::record(&f.state.task.tasks, &f.state.storage, id, &|s: &mut HashMap<Uuid, Task>| {
+        let t = s.get_mut(&id).unwrap();
+        t.pr_url = Some("https://github.com/org/repo/pull/457".into());
+        t.branch_name = Some("task-other".into());
+    })
+    .await
+    .unwrap();
+    f.refuse("not recorded as stacked on the replacement's branch").await;
+}
+
+#[tokio::test]
+async fn a_separate_downstream_task_stacked_on_the_child_is_refused() {
+    let f = fixture().await;
+    let project_id = f.child().await.project_id;
+    let mut downstream = create_test_task_full("downstream", project_id, TaskStatus::Backlog, 0);
+    downstream.branch_name = Some(crate::worktree::WorktreeManager::branch_for_task(downstream.id));
+    downstream.branch_origin = Some(BranchOrigin::Stacked { parent_branch: f.child_branch.clone() });
+    let did = downstream.id;
+    f.state.task.tasks.write().await.insert(did, downstream);
+    let parent_before = f.state.task.tasks.read().await[&f.parent_id].clone();
+    f.refuse("so it would be stranded").await;
+    assert_eq!(
+        serde_json::to_value(&f.state.task.tasks.read().await[&f.parent_id]).unwrap(),
+        serde_json::to_value(parent_before).unwrap()
+    );
+    assert!(f.child_wt.is_dir() && f.parent_wt.is_dir());
 }

@@ -355,6 +355,9 @@ enum SupersedeStackedCommands {
         /// The Task whose branch the child is stacked on
         #[arg(long)]
         parent: String,
+        /// The Task whose own merged pull request replaces the child's work
+        #[arg(long)]
+        replacement: String,
         /// The merged pull request number
         #[arg(long)]
         pr: u64,
@@ -366,6 +369,8 @@ enum SupersedeStackedCommands {
         task_id: String,
         #[arg(long)]
         parent: String,
+        #[arg(long)]
+        replacement: String,
         #[arg(long)]
         parent_tip: String,
         #[arg(long)]
@@ -537,8 +542,10 @@ fn task_refs(command: &mut Commands) -> Vec<&mut String> {
             | RecoverCandidateCommands::Rollback { task_id } => vec![task_id],
         },
         Commands::SupersedeStacked { command } => match command {
-            SupersedeStackedCommands::Preview { task_id, .. }
-            | SupersedeStackedCommands::Apply { task_id, .. } => vec![task_id],
+            SupersedeStackedCommands::Preview { task_id, parent, replacement, .. }
+            | SupersedeStackedCommands::Apply { task_id, parent, replacement, .. } => {
+                vec![task_id, parent, replacement]
+            }
         },
         Commands::SetDependencies { task_id, dependencies } => {
             let mut refs = vec![task_id];
@@ -755,18 +762,20 @@ fn request_for(command: &Commands) -> Result<IpcRequest> {
             }
         },
         Commands::SupersedeStacked { command } => match command {
-            SupersedeStackedCommands::Preview { task_id, parent, pr, target_branch } => {
+            SupersedeStackedCommands::Preview { task_id, parent, replacement, pr, target_branch } => {
                 IpcRequest::PreviewStackSupersession {
                     task_id: task_id.clone(),
                     parent_task: parent.clone(),
+                    replacement_task: replacement.clone(),
                     pr_number: *pr,
                     target_branch: target_branch.clone(),
                 }
             }
-            SupersedeStackedCommands::Apply { task_id, parent, parent_tip, child_tip, pr, merge_commit, target_branch } => {
+            SupersedeStackedCommands::Apply { task_id, parent, replacement, parent_tip, child_tip, pr, merge_commit, target_branch } => {
                 IpcRequest::ApplyStackSupersession {
                     task_id: task_id.clone(),
                     parent_task: parent.clone(),
+                    replacement_task: replacement.clone(),
                     parent_tip: parent_tip.clone(),
                     child_tip: child_tip.clone(),
                     pr_number: *pr,

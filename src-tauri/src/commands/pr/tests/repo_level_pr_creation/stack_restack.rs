@@ -3942,3 +3942,91 @@ mod published {
         assert_eq!(local_tip(&landed), landed.child_tip);
     }
 }
+
+/// A stacked child recorded as superseded by the parent's landed pull request
+/// (whose head is the replacement Task's branch) no longer strands under the
+/// restack: the parent Task's branch is replayed onto the current default
+/// branch, only that Task's base moves, both Checkouts and the child's branch
+/// stay, and both original tips stay kept by the archive references.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_child_lets_the_parent_restack_and_nothing_else_moves() {
+    use crate::commands::stack_supersession as sup;
+    let _guard = PATH_LOCK.lock().await;
+    let landed = land(Spec::new(Landing::Squash));
+    let co = &landed.repo.checkout;
+    git(co, &["fetch", "-q", "origin"]);
+    let mock = MockGh::setup_answering(
+        CHILD_PR_URL,
+        r#"{"state":"OPEN"}"#,
+        &merged_parent_answers(&landed),
+    );
+    let (state, _tmp) = build_test_state().await;
+    let parent_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+    let project_id = state.task.tasks.read().await[&parent_id].project_id;
+
+    // The replacement Task owns the landed pull request #7 from `task-parent`.
+    let mut replacement = create_test_task_full("replacement", project_id, TaskStatus::Done, 1);
+    replacement.branch_name = Some("task-parent".to_string());
+    replacement.pr_url = Some("https://github.com/testorg/testrepo/pull/7".to_string());
+    let replacement_id = replacement.id;
+
+    // The child: its only change (m.txt) is what `main` holds from the merge.
+    let child_wt = landed.repo._tmp.path().join("child-worktree");
+    git(co, &["worktree", "add", "-q", "-b", "task-child", child_wt.to_str().unwrap(), "task-branch"]);
+    git(&child_wt, &["config", "user.name", "Test"]);
+    git(&child_wt, &["config", "user.email", "test@example.com"]);
+    commit_file(&child_wt, "m.txt", "m2\n", "child");
+    let child_tip = git(&child_wt, &["rev-parse", "HEAD"]);
+    let mut child = create_test_task_full("child", project_id, TaskStatus::HumanReview, 2);
+    child.branch_name = Some("task-child".to_string());
+    child.worktree_path = Some(child_wt.to_str().unwrap().to_string());
+    child.base_commit = Some(landed.child_tip.clone());
+    child.branch_origin = Some(crate::domain::BranchOrigin::Stacked {
+        parent_branch: "task-branch".to_string(),
+    });
+    let child_id = child.id;
+    {
+        let mut tasks = state.task.tasks.write().await;
+        tasks.insert(replacement_id, replacement);
+        tasks.insert(child_id, child);
+    }
+
+    // Without the disposition the child strands the restack.
+    let blocked = create_pr_inner(&state, &parent_id.to_string()).await.unwrap_err();
+    assert!(blocked.contains("child"), "{blocked}");
+    assert_eq!(local_tip(&landed), landed.child_tip);
+
+    let expected = sup::Expected {
+        parent_task: parent_id,
+        replacement_task: replacement_id,
+        parent_tip: landed.child_tip.clone(),
+        child_tip: child_tip.clone(),
+        pr_number: 7,
+        merge_commit: landed.merge_commit.clone(),
+        target_branch: "main".to_string(),
+    };
+    let preview = sup::preview(&state, child_id, parent_id, replacement_id, 7, Some("main"))
+        .await
+        .unwrap();
+    assert!(preview.can_apply, "{:?}", preview.refusals);
+    let outcome = sup::apply(&state, child_id, &expected).await.unwrap();
+    let rec = outcome.supersession;
+
+    let url = create_pr_inner(&state, &parent_id.to_string()).await;
+    assert_eq!(url.as_deref(), Ok(CHILD_PR_URL), "{}", mock.read_log());
+
+    // Only the parent Task's branch and base moved.
+    assert_ne!(local_tip(&landed), landed.child_tip);
+    assert_eq!(ref_at(co, "refs/heads/task-child").as_deref(), Some(child_tip.as_str()));
+    assert_eq!(ref_at(co, &rec.parent_ref).as_deref(), Some(landed.child_tip.as_str()));
+    assert_eq!(ref_at(co, &rec.child_ref).as_deref(), Some(child_tip.as_str()));
+    assert!(landed.worktree.is_dir() && child_wt.is_dir());
+    assert_eq!(git(&child_wt, &["rev-parse", "HEAD"]), child_tip);
+    assert_eq!(git(&landed.worktree, &["symbolic-ref", "HEAD"]), "refs/heads/task-branch");
+    let tasks = state.task.tasks.read().await;
+    assert_ne!(tasks[&parent_id].base_commit.as_deref(), Some(landed.base_commit.as_str()));
+    assert_eq!(tasks[&child_id].base_commit.as_deref(), Some(landed.child_tip.as_str()));
+    assert_eq!(tasks[&child_id].status, TaskStatus::HumanReview);
+    assert_eq!(tasks[&child_id].stack_supersession.as_ref(), Some(&rec));
+    assert!(tasks[&child_id].pr_url.is_none());
+}

@@ -211,6 +211,7 @@ pub enum IpcRequest {
     PreviewStackSupersession {
         task_id: String,
         parent_task: String,
+        replacement_task: String,
         pr_number: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_branch: Option<String>,
@@ -220,6 +221,7 @@ pub enum IpcRequest {
     ApplyStackSupersession {
         task_id: String,
         parent_task: String,
+        replacement_task: String,
         parent_tip: String,
         child_tip: String,
         pr_number: u64,

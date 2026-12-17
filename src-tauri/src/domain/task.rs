@@ -1740,9 +1740,11 @@ pub struct StackSupersession {
     pub child_branch: String,
     pub child_tip: String,
     pub child_base_commit: String,
+    /// The Task whose pull request replaces the child's work.
+    pub replacement_task: Uuid,
     /// The merged pull request that replaces the child's work.
     pub pr_number: u64,
-    /// The branch that pull request was merged from.
+    /// The replacement Task's branch, which that pull request was merged from.
     pub pr_head_branch: String,
     pub merge_commit: String,
     pub target_branch: String,
