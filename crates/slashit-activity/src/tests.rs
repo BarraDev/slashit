@@ -788,6 +788,38 @@ fn no_verdict_reports_a_failed_review_as_failed() {
     );
 }
 
+/// A failure belongs to the arrival its run carried into Human Review. A later
+/// arrival with no run of its own (a manual move after the first arrival)
+/// does not inherit that failure, which stays in the history.
+#[test]
+fn no_verdict_does_not_carry_an_earlier_arrivals_failure_into_a_later_one() {
+    let mut entries = Vec::new();
+    record(&mut entries, t(1), Kind::RunStarted { run: 1, addressing_feedback: false });
+    record(
+        &mut entries,
+        t(2),
+        Kind::AiReviewFailed { review: 1, reason: "could not read the changes".into() },
+    );
+    record(&mut entries, t(3), Kind::ReadyForReview { arrival: 1 });
+    assert_eq!(
+        no_verdict(&entries),
+        Some(NoVerdict::Failed("could not read the changes")),
+        "the failure belongs to the arrival its run carried"
+    );
+
+    record(&mut entries, t(4), Kind::Moved { from: Column::PrCreated, to: Column::HumanReview });
+    record(&mut entries, t(5), Kind::ReadyForReview { arrival: 2 });
+    assert_eq!(
+        no_verdict(&entries),
+        None,
+        "arrival 2 ran no review, so the old failure is history only"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(e.kind, Kind::AiReviewFailed { .. })),
+        "the failure stays in the record"
+    );
+}
+
 #[test]
 fn a_discarded_unconfirmed_request_is_the_persons_decision_and_claims_no_proof() {
     let kind = |started: u32| Kind::PrCreateUnconfirmedDiscarded {

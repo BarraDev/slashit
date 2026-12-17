@@ -163,6 +163,11 @@ pub async fn approve_task_again(task_id: String, tip: String) -> Result<Task, St
     invoke("approve_task_again", serde_json::json!({ "taskId": task_id, "tip": tip })).await
 }
 
+/// Review a published task again. `Err` means the task was not changed.
+pub async fn reopen_task_review(task_id: String) -> Result<Task, String> {
+    invoke("reopen_task_review", serde_json::json!({ "taskId": task_id })).await
+}
+
 /// `Err` means neither the feedback nor the requeue was recorded.
 pub async fn request_task_changes(task_id: String, feedback: String) -> Result<Task, String> {
     invoke(

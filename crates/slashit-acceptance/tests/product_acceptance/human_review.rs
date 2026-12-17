@@ -1875,6 +1875,265 @@ async fn unverified_while_unreadable(driver: &WebDriver) -> Result<()> {
     await_data_approval(driver, "unknown", "the approval after asking again while unreadable").await
 }
 
+// --- Review again -----------------------------------------------------------
+
+const HR_REVIEW_AGAIN: &str = "[data-testid=\"task-drawer-review-again\"]";
+const HR_APPROVE_LOCAL: &str = "[data-testid=\"human-review-approve-local\"]";
+
+fn arrivals_of(task: &Value) -> Result<u64> {
+    task.pointer("/human_review/arrivals")
+        .and_then(Value::as_u64)
+        .context("the task records no review arrival count")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_again_opens_a_fresh_review_of_a_published_task_and_keeps_its_pull_request() {
+    let context = TestContext::new("human_review_again").expect("harness setup");
+    let outcome = review_again_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn review_again_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (agent, gh) = install_fakes(context, &root)?;
+    context.set_child_env(fake_agent::WRITE_FILE_VAR, WORK_FILE);
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    repository.point_origin_at_github()?;
+
+    let session = context.start_session("review-again").await?;
+    let outcome = review_again_from_pr_created(session.driver(), &agent, &gh, &repository).await;
+    context.close_session(session, "review-again", &outcome).await?;
+    let executed = outcome?;
+
+    assert_persisted(&root, &executed, "human_review")?;
+    let persisted = persisted_review(&root, &executed.id)?;
+    if persisted.entries != vec![("approved".to_string(), None)] || persisted.pr_error.is_some() {
+        bail!(
+            "the task file holds review {:?} with pull request error {:?} after Review again",
+            persisted.entries,
+            persisted.pr_error
+        );
+    }
+    Ok(())
+}
+
+/// PR Created: Review again moves the Task to Human Review with a fresh, undecided
+/// arrival. The approval stays in history, and the branch, the pull request and
+/// the remote branch are the same as before. Nothing is published and no second
+/// pull request is opened.
+async fn review_again_from_pr_created(
+    driver: &WebDriver,
+    agent: &FakeAgent,
+    gh: &FakeGh,
+    repository: &GitFixture,
+) -> Result<ExecutedTask> {
+    let (executed, pr_url) = approve_and_open_the_pull_request(driver, agent, gh, repository).await?;
+    let before = read_task(driver, &executed).await?;
+    let branch = branch_of(&before)?;
+    let tip_before = repository.branch_tip(&branch)?.context("the task branch is missing")?;
+    let origin_before = repository.origin_tip(&branch)?;
+    let arrivals_before = arrivals_of(&before)?;
+    let creates_before = gh.create_attempts()?;
+
+    open_reviewed_drawer(driver, &executed).await?;
+    ui::visible(driver, HR_REVIEW_AGAIN).await.context("Review again is not offered for a PR Created task")?;
+
+    // --- The action under test --------------------------------------------
+    click(driver, HR_REVIEW_AGAIN, "Review again").await?;
+
+    let reopened = await_task(driver, &executed, "Human Review again", |t| status_of(t) == Some("human_review")).await?;
+    if arrivals_of(&reopened)? != arrivals_before + 1 {
+        bail!("Review again should open one fresh arrival: {arrivals_before} became {:?}", arrivals_of(&reopened));
+    }
+    if review_entries(&reopened) != vec![("approved".to_string(), None)] {
+        bail!("the earlier approval should stay in history, the task shows {:?}", review_entries(&reopened));
+    }
+    if reopened.get("pr_url").and_then(Value::as_str) != Some(pr_url.as_str()) {
+        bail!("the task no longer records {pr_url}: {:?}", reopened.get("pr_url"));
+    }
+    if reopened.get("branch_name").and_then(Value::as_str) != Some(branch.as_str()) {
+        bail!("the task's branch changed from {branch}");
+    }
+    if repository.branch_tip(&branch)?.as_deref() != Some(tip_before.as_str()) {
+        bail!("Review again changed the checkout's branch from {tip_before}");
+    }
+    if repository.origin_tip(&branch)? != origin_before {
+        bail!("Review again published {branch}: origin moved from {origin_before:?}");
+    }
+    if gh.create_attempts()? != creates_before || gh.pr_for(&branch)?.as_deref() != Some(pr_url.as_str()) {
+        bail!("Review again changed the pull request: gh now holds {:?}", gh.pr_for(&branch)?);
+    }
+
+    // The undecided arrival offers the decision, and not a second Review again.
+    ui::visible(driver, HR_REQUEST_CHANGES).await.context("Request Changes is not offered for the fresh arrival")?;
+    assert_not_offered(driver, HR_REVIEW_AGAIN, "Review again, on an undecided arrival").await?;
+    close_drawer(driver).await?;
+    Ok(executed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_again_is_not_offered_for_an_approval_without_a_pull_request() {
+    let context = TestContext::new("human_review_again_refused").expect("harness setup");
+    let outcome = review_again_refused_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn review_again_refused_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (agent, gh) = install_fakes(context, &root)?;
+    context.set_child_env(fake_agent::WRITE_FILE_VAR, WORK_FILE);
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    repository.point_origin_at_github()?;
+
+    let session = context.start_session("review-again-refused").await?;
+    let outcome = refuse_review_again_without_a_pull_request(session.driver(), &agent, &gh, &repository).await;
+    context.close_session(session, "review-again-refused", &outcome).await?;
+    let executed = outcome?;
+
+    assert_persisted(&root, &executed, "human_review")?;
+    let persisted = persisted_review(&root, &executed.id)?;
+    if persisted.entries != vec![("approved".to_string(), None)] {
+        bail!("a refused Review again changed the decisions to {:?}", persisted.entries);
+    }
+    Ok(())
+}
+
+/// Approved Human Review with no pull request: the drawer offers no Review
+/// again, so nothing is reopened and gh opens nothing.
+async fn refuse_review_again_without_a_pull_request(
+    driver: &WebDriver,
+    agent: &FakeAgent,
+    gh: &FakeGh,
+    repository: &GitFixture,
+) -> Result<ExecutedTask> {
+    let executed = execute_one_task(driver, agent, repository).await?;
+    open_reviewed_drawer(driver, &executed).await?;
+    ui::visible(driver, HR_APPROVE_LOCAL).await.context("the drawer offers no local approval")?;
+    click(driver, HR_APPROVE_LOCAL, "Approve for local delivery").await?;
+    ui::visible(driver, HR_APPROVED).await.context("the drawer does not say Approved")?;
+    assert_not_offered(driver, HR_REVIEW_AGAIN, "Review again, for an approval without a pull request").await?;
+
+    let task = read_task(driver, &executed).await?;
+    if status_of(&task) != Some("human_review") || review_entries(&task) != vec![("approved".to_string(), None)] {
+        bail!("the approval should stand in Human Review: {task}");
+    }
+    if gh.create_attempts()? != 0 {
+        bail!("a local approval opened a pull request");
+    }
+    close_drawer(driver).await?;
+    Ok(executed)
+}
+
+const LINKED_PR_URL: &str = "https://github.com/slashit-acceptance/fixture/pull/1";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_again_reopens_an_approved_review_with_a_linked_pull_request_without_publishing() {
+    let context = TestContext::new("human_review_again_linked").expect("harness setup");
+    let outcome = review_again_linked_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn review_again_linked_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (agent, gh) = install_fakes(context, &root)?;
+    context.set_child_env(fake_agent::WRITE_FILE_VAR, WORK_FILE);
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    repository.point_origin_at_github()?;
+
+    let session = context.start_session("review-again-linked").await?;
+    let outcome = review_again_from_linked_approval(session.driver(), &agent, &gh, &repository).await;
+    context.close_session(session, "review-again-linked", &outcome).await?;
+    let executed = outcome?;
+
+    assert_persisted(&root, &executed, "human_review")?;
+    let persisted = persisted_review(&root, &executed.id)?;
+    if persisted.entries != vec![("approved".to_string(), None)] || persisted.pr_error.is_some() {
+        bail!(
+            "the task file holds review {:?} with pull request error {:?} after Review again",
+            persisted.entries,
+            persisted.pr_error
+        );
+    }
+    Ok(())
+}
+
+/// Approved Human Review with an existing linked pull request: Review again
+/// opens one fresh undecided arrival. The approval and its history stay, and the
+/// pull request, branch, Checkout and branch tip are the ones before. Nothing is
+/// published and gh opens no second pull request.
+async fn review_again_from_linked_approval(
+    driver: &WebDriver,
+    agent: &FakeAgent,
+    gh: &FakeGh,
+    repository: &GitFixture,
+) -> Result<ExecutedTask> {
+    let executed = execute_one_task(driver, agent, repository).await?;
+    open_reviewed_drawer(driver, &executed).await?;
+    ui::visible(driver, HR_APPROVE_LOCAL).await.context("the drawer offers no local approval")?;
+    click(driver, HR_APPROVE_LOCAL, "Approve for local delivery").await?;
+    ui::visible(driver, HR_APPROVED).await.context("the drawer does not say Approved")?;
+
+    // Link an existing pull request to the approved Task. The approval stays
+    // in Human Review and now sits beside a linked pull request.
+    ui::invoke(driver, "link_pr", json!({ "taskId": executed.id, "prUrl": LINKED_PR_URL })).await?;
+    let linked = await_task(driver, &executed, "the linked pull request", |t| {
+        t.get("pr_url").and_then(Value::as_str) == Some(LINKED_PR_URL)
+    })
+    .await?;
+    if status_of(&linked) != Some("human_review") || review_entries(&linked) != vec![("approved".to_string(), None)] {
+        bail!("linking a pull request should leave the approval in Human Review: {linked}");
+    }
+    let branch = branch_of(&linked)?;
+    let checkout_before = linked.get("worktree_path").cloned();
+
+    // --- Before the action under test -------------------------------------
+    let before = read_task(driver, &executed).await?;
+    let tip_before = repository.branch_tip(&branch)?.context("the task branch is missing")?;
+    let origin_before = repository.origin_tip(&branch)?;
+    let arrivals_before = arrivals_of(&before)?;
+    let creates_before = gh.create_attempts()?;
+    let entries_before = review_entries(&before);
+    let pr_before = gh.pr_for(&branch)?;
+
+    // --- The action under test --------------------------------------------
+    click(driver, HR_REVIEW_AGAIN, "Review again").await?;
+
+    let reopened = await_task(driver, &executed, "Human Review again", |t| {
+        arrivals_of(t).is_ok_and(|n| n == arrivals_before + 1)
+    })
+    .await?;
+    if status_of(&reopened) != Some("human_review") {
+        bail!("Review again should leave the Task in Human Review: {:?}", status_of(&reopened));
+    }
+    if review_entries(&reopened) != entries_before {
+        bail!("Review again changed the review history from {entries_before:?} to {:?}", review_entries(&reopened));
+    }
+    if reopened.get("pr_url").and_then(Value::as_str) != Some(LINKED_PR_URL) {
+        bail!("the task no longer records {LINKED_PR_URL}: {:?}", reopened.get("pr_url"));
+    }
+    if reopened.get("branch_name").and_then(Value::as_str) != Some(branch.as_str()) {
+        bail!("the task's branch changed from {branch}");
+    }
+    if reopened.get("worktree_path").cloned() != checkout_before {
+        bail!("Review again changed the Task Checkout from {checkout_before:?}");
+    }
+    if repository.branch_tip(&branch)?.as_deref() != Some(tip_before.as_str()) {
+        bail!("Review again changed the checkout's branch from {tip_before}");
+    }
+    if repository.origin_tip(&branch)? != origin_before {
+        bail!("Review again published {branch}: origin moved from {origin_before:?}");
+    }
+    if gh.create_attempts()? != creates_before || gh.pr_for(&branch)? != pr_before {
+        bail!("Review again changed the pull requests: gh now holds {:?}", gh.pr_for(&branch)?);
+    }
+
+    // The undecided arrival offers the decision, and not a second Review again.
+    ui::visible(driver, HR_REQUEST_CHANGES).await.context("Request Changes is not offered for the fresh arrival")?;
+    assert_not_offered(driver, HR_REVIEW_AGAIN, "Review again, on an undecided arrival").await?;
+    close_drawer(driver).await?;
+    Ok(executed)
+}
+
 // --- A published pull request that another clone moved ----------------------
 
 const DRAWER_PR_REFRESH: &str = "[data-testid=\"task-drawer-pr-refresh\"]";
