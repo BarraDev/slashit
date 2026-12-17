@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! What `slashit request-changes` shows a person before it asks them to
-//! confirm, built from the review and delivery answers the instance gave.
+//! What `slashit request-changes` shows before it files a proposal, built from the review and delivery answers the instance gave.
 //!
-//! Nothing here decides anything: the instance re-checks the Task, the branch
-//! tip shown here and the feedback when the confirmed request arrives.
+//! Nothing here decides anything: the instance re-checks the Task and candidate
+//! when the request is filed and again when a person confirms it.
 
 use serde_json::Value;
 
@@ -62,7 +61,7 @@ pub fn confirmation(feedback: &str, review: &Value, delivery: &Value) -> Result<
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     let summary = format!(
-        "Task:         {title}\nState:        {status}\nCandidate:    {commit}\nPull request: {pull_request}\nPR head:      {head}\nFeedback:\n{feedback}\n\nResult: the Task moves to Queue and runs again with this feedback. Nothing is approved, published, pushed or merged; earlier approvals, Runs and the pull request stay on record."
+        "Task:         {title}\nState:        {status}\nCandidate:    {commit}\nPull request: {pull_request}\nPR head:      {head}\nFeedback:\n{feedback}\n\nThis is only a proposal. Nothing changes until a person confirms it in the Task Drawer; then the Task moves to Queue and runs again with the feedback they confirm. Nothing is approved, published, pushed or merged."
     );
     Ok(Confirmation { commit, feedback: feedback.to_string(), summary })
 }
@@ -84,7 +83,7 @@ mod tests {
         let c = confirmation("  fix it \n", &review("human_review"), &json!({})).unwrap();
         assert_eq!(c.commit, TIP);
         assert_eq!(c.feedback, "fix it");
-        assert!(c.summary.contains(TIP) && c.summary.contains("Queue"));
+        assert!(c.summary.contains(TIP) && c.summary.contains("only a proposal"));
     }
 
     #[test]

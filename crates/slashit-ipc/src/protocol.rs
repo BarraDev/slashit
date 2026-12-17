@@ -80,16 +80,6 @@ pub enum IpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<String>,
     },
-    /// A Human sends a Task in Human Review back with `feedback`, through the
-    /// same workflow as Request Changes in the Task Drawer. `commit` is the
-    /// full object ID of the branch tip the person was shown; a branch that
-    /// moved since is refused. Requires an authenticated peer, because the
-    /// Task is queued to run again.
-    RequestChanges {
-        task_id: String,
-        feedback: String,
-        commit: String,
-    },
     /// Open the pull request a person authorized with request `request_id`.
     /// The authorization names the commit and is used at most once.
     OpenPr {
@@ -286,8 +276,7 @@ impl IpcRequest {
     pub fn spawns_agent(&self) -> bool {
         matches!(
             self,
-            Self::RequestChanges { .. }
-                | Self::CreateTask { .. }
+            Self::CreateTask { .. }
                 | Self::MoveTask { .. }
                 | Self::EnqueueTask { .. }
                 | Self::EditTask { .. }
@@ -307,7 +296,6 @@ impl IpcRequest {
             Self::GetPrCommentReview { .. } => "get_pr_comment_review",
             Self::RequestOperation { .. } => "request_operation",
             Self::OpenPr { .. } => "open_pr",
-            Self::RequestChanges { .. } => "request_changes",
             Self::CreateTask { .. } => "create_task",
             Self::MoveTask { .. } => "move_task",
             Self::EditTask { .. } => "edit_task",
@@ -505,6 +493,22 @@ pub struct QuiesceInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_verb_lets_a_peer_record_a_human_request_changes_decision() {
+        // A same-user peer is not necessarily a person: a correction can only
+        // be proposed (`request_operation`), never decided over IPC.
+        let direct = r#"{"cmd":"request_changes","task_id":"t","feedback":"x","commit":"c"}"#;
+        assert!(serde_json::from_str::<IpcRequest>(direct).is_err());
+        let proposal = IpcRequest::RequestOperation {
+            task_id: "t".into(),
+            operation: "request_changes".into(),
+            commit: "c".into(),
+            actor: "a".into(),
+            feedback: Some("x".into()),
+        };
+        assert!(proposal.is_mutating() && !proposal.spawns_agent());
+    }
 
     #[test]
     fn instance_built_before_admission_quiesce_reads_as_unsupported() {
@@ -722,11 +726,6 @@ mod tests {
                 task_id: task_id.clone(),
                 request_id: String::new(),
                 actor: String::new(),
-            },
-            IpcRequest::RequestChanges {
-                task_id: task_id.clone(),
-                feedback: "x".into(),
-                commit: String::new(),
             },
         ] {
             assert!(write.is_mutating(), "{}", write.verb());

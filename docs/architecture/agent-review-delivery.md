@@ -12,7 +12,7 @@ A person makes every approval and publication decision.
 | `slashit delivery <task>` | `GetDeliveryState` | reads the pull request, failures, requests to open one (JSON) |
 | `slashit pr-review <task> [--markdown <file>]` | `GetPrCommentReview` | reads the PR Comment Review: findings, overrides, approvals, fix and reply evidence, and whether the analyzed head is current (JSON or Markdown) |
 | `slashit request <task> approve\|open-pr\|request-changes --commit <sha> --actor <name> [--feedback <text>]` | `RequestOperation` | files a question for a person; `request-changes` requires `--feedback` |
-| `slashit request-changes <task> --feedback <text>` | `RequestChanges` | a Human's command: shows the Task, candidate, pull request and result, asks for a typed `yes` on the terminal, then sends the Task back |
+| `slashit request-changes <task> --feedback <text>` | `RequestOperation` (`request_changes`) | a proposal only: shows the Task, candidate and pull request, then files a pending request. A person confirms or edits it in the Task Drawer; the CLI has no direct decision path, because a same-user IPC peer cannot be told from an agent |
 | `slashit open-pr <task> --request <id> --actor <name>` | `OpenPr` | spends one authorization |
 
 There is no verb that decides a request, and no `approve_task` over IPC.
@@ -46,12 +46,13 @@ moved branch, a new arrival, expiry or a Task that left Human Review makes the
 request unconfirmable. States: `pending`, `confirmed` (edited when the decision
 text differs from the proposal), `refused`, `expired`, `invalidated`.
 
-`slashit request-changes` is the Human's direct path. It is for a person at a
-terminal: it refuses without a TTY, has no flag that skips the question, and
-sends the branch tip it showed, which the instance checks against the branch
-before queueing. It needs an OS-authenticated peer, as any verb that queues work
-does. It cannot reopen a published Task, approve, publish, push or merge.
-Auto Promote and the queue policy apply after it as after the drawer's button.
+`slashit request-changes` files this same proposal; it is not a Human decision.
+Same-user peer authentication and a terminal prompt cannot tell a person from
+an agent running as the same user, so no IPC verb records a Human Request
+Changes decision. The CLI reads the Task, names its current candidate and files
+a pending request. Only the Task Drawer's confirmation (a person, in the
+desktop app) sends the Task back. Limitation: the CLI cannot send a Task back
+on its own, and the desktop app must be running to show the request.
 
 ## Mechanism
 

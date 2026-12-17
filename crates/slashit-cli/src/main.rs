@@ -128,22 +128,24 @@ enum Commands {
         #[arg(long)]
         feedback: Option<String>,
     },
-    /// Send a Task in Human Review back with your feedback (a Human's command)
+    /// Propose sending a Task in Human Review back with feedback
     ///
-    /// Shows the Task, its candidate commit and pull request, and asks you to
-    /// type `yes` on the terminal; there is no flag that skips the question.
-    /// The Task moves to Queue and runs again with the feedback, exactly as
-    /// Request Changes in the Task Drawer does. Nothing is approved, published,
-    /// pushed or merged. A Task that is not in Human Review, is approved, is
-    /// running, or whose branch moved after it was shown is refused. A
-    /// published Task must first be reopened with Review again in the Task
-    /// Drawer. Auto Promote and the queue policy apply as usual.
+    /// Reads the Task and files a pending request naming its current candidate
+    /// commit and pull request. It decides nothing: the Task does not move, is
+    /// not queued and nothing is approved, published, pushed or merged. A
+    /// person confirms (and may edit the feedback) or declines it in the Task
+    /// Drawer, which then runs Request Changes. The CLI cannot record that
+    /// decision itself. A published Task must first be reopened with Review
+    /// again in the Task Drawer.
     RequestChanges {
         /// Task ID
         task_id: String,
-        /// What the next run has to change
+        /// The feedback you propose for the next run
         #[arg(long)]
         feedback: String,
+        /// The name you give yourself, shown to the person and recorded
+        #[arg(long, default_value = "slashit CLI")]
+        actor: String,
     },
     /// Open the pull request a person authorized
     ///
@@ -423,8 +425,8 @@ async fn main() -> Result<()> {
     let mut cli = cli;
     resolve_task_refs(&mut cli.command, &options).await;
     let request = match &cli.command {
-        Commands::RequestChanges { task_id, feedback } => {
-            confirmed_changes_request(task_id, feedback, &options).await?
+        Commands::RequestChanges { task_id, feedback, actor } => {
+            proposed_changes_request(task_id, feedback, actor, &options).await?
         }
         command => request_for(command)?,
     };
@@ -600,14 +602,15 @@ fn generated_operation_id() -> String {
     format!("cli-{}-{nanos:x}", std::process::id())
 }
 
-/// Read the Task, show what would happen and ask the person on the terminal.
-/// Only a typed `yes` produces the request; anything else exits unchanged.
-async fn confirmed_changes_request(
+/// Read the Task, show what is proposed and file it as a pending request.
+/// The decision stays with a person in the desktop app; nothing here asks the
+/// terminal user, because a terminal answer cannot be told from an agent's.
+async fn proposed_changes_request(
     task_id: &str,
     feedback: &str,
+    actor: &str,
     options: &ClientOptions,
 ) -> Result<IpcRequest> {
-    use std::io::{BufRead, IsTerminal, Write};
     let read = |request: IpcRequest| async move {
         let response = slashit_ipc::client::send(&request, options).await?;
         if !response.ok {
@@ -627,22 +630,12 @@ async fn confirmed_changes_request(
         }
     };
     println!("{}", confirmation.summary);
-    if !std::io::stdin().is_terminal() {
-        eprintln!("{}", output::error_line("Confirmation needs a terminal; nothing was requested."));
-        std::process::exit(1);
-    }
-    print!("Type yes to request these changes: ");
-    std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    if answer.trim() != "yes" {
-        eprintln!("Cancelled; nothing was requested.");
-        std::process::exit(1);
-    }
-    Ok(IpcRequest::RequestChanges {
+    Ok(IpcRequest::RequestOperation {
         task_id: task_id.to_string(),
-        feedback: confirmation.feedback,
+        operation: "request_changes".to_string(),
         commit: confirmation.commit,
+        actor: actor.to_string(),
+        feedback: Some(confirmation.feedback),
     })
 }
 

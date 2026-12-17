@@ -78,11 +78,6 @@ pub async fn dispatch(req: IpcRequest, ctx: &IpcContext, peer: &PeerContext) -> 
         } => Dispatch::reply(
             handle_request_operation(ctx, task_id, operation, commit, actor, feedback).await,
         ),
-        IpcRequest::RequestChanges {
-            task_id,
-            feedback,
-            commit,
-        } => Dispatch::reply(handle_request_changes(ctx, task_id, feedback, commit).await),
         IpcRequest::OpenPr {
             task_id,
             request_id,
@@ -485,41 +480,6 @@ async fn handle_request_operation(
         crate::commands::agent_requests::create_request(state, id, operation, &commit, &actor, feedback.as_deref())
             .await,
     )
-}
-
-/// A Human's request for changes from the CLI. It runs the same workflow as the
-/// Task Drawer: the Task is queued with the feedback, and nothing is approved,
-/// published, pushed or merged. The CLI confirms with the person before
-/// sending this.
-async fn handle_request_changes(
-    ctx: &IpcContext,
-    task_id: String,
-    feedback: String,
-    commit: String,
-) -> IpcResponse {
-    let (state, id) = match review_target(ctx, &task_id) {
-        Ok(target) => target,
-        Err(refusal) => return refusal,
-    };
-    if !crate::worktree::restack::is_full_object_id(&commit) {
-        return IpcResponse::error("Name the commit by its full object ID.");
-    }
-    if let Err(e) = crate::commands::project::refuse_if_task_project_removed(state, id).await {
-        return IpcResponse::error(e);
-    }
-    match crate::commands::human_review::request_changes_bound(
-        state, id, &feedback, Some(&commit), None,
-    )
-    .await
-    {
-        Ok(task) => json_reply(Ok(serde_json::json!({
-            "task_id": task.id,
-            "title": task.title,
-            "status": task.status,
-            "pending_feedback": task.human_review.pending_feedback(),
-        }))),
-        Err(e) => IpcResponse::error(e),
-    }
 }
 
 async fn handle_open_pr(
