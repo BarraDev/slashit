@@ -118,7 +118,7 @@ async fn amend_request(
         .ok_or_else(|| "Task not found".to_string())
 }
 
-async fn invalidate(state: &crate::AppState, task_id: Uuid, request_id: Uuid) -> String {
+pub(crate) async fn invalidate(state: &crate::AppState, task_id: Uuid, request_id: Uuid) -> String {
     let saved = amend_request(state, task_id, request_id, &|task, index| {
         task.agent_requests[index].invalidated_at.get_or_insert_with(Utc::now);
         Ok(())

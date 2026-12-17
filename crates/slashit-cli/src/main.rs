@@ -144,7 +144,7 @@ enum Commands {
         #[arg(long)]
         feedback: String,
         /// The name you give yourself, shown to the person and recorded
-        #[arg(long, default_value = "slashit CLI")]
+        #[arg(long, default_value = "slashit-cli")]
         actor: String,
     },
     /// Open the pull request a person authorized
@@ -629,7 +629,8 @@ async fn proposed_changes_request(
             std::process::exit(1);
         }
     };
-    println!("{}", confirmation.summary);
+    // On stderr so `--json` leaves stdout as the one JSON answer.
+    eprintln!("{}", confirmation.summary);
     Ok(IpcRequest::RequestOperation {
         task_id: task_id.to_string(),
         operation: "request_changes".to_string(),
@@ -929,6 +930,18 @@ mod dispatch_tests {
         match request_for_args(&["slashit", "pr-review", TASK, "--markdown", "out.md"]) {
             IpcRequest::GetPrCommentReview { task_id } => assert_eq!(task_id, TASK),
             other => panic!("pr-review mapped to {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_default_request_changes_actor_is_a_valid_actor_name() {
+        let cli = Cli::try_parse_from(["slashit", "request-changes", TASK, "--feedback", "x"]).unwrap();
+        match cli.command {
+            Commands::RequestChanges { actor, .. } => {
+                assert!(actor.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
+                assert!(!actor.is_empty() && actor.len() <= 64);
+            }
+            _ => panic!("not request-changes"),
         }
     }
 

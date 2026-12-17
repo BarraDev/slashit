@@ -1971,3 +1971,64 @@ async fn an_integration_record_of_an_earlier_approval_does_not_stop_approving_ag
     }
     approve_again(&local.state, local.task_id, &local.tip()).await.expect("approved");
 }
+
+/// A confirmation for a commit the branch has left is refused, and the request
+/// is durably invalid, so it cannot be confirmed later; the Task is untouched.
+#[tokio::test]
+async fn confirming_a_request_for_a_commit_the_branch_left_invalidates_it_durably() {
+    use crate::domain::agent_request::RequestState;
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    std::fs::write(local.worktree.join("later.txt"), "later\n").unwrap();
+    git(&local.worktree, &["add", "."]);
+    git(&local.worktree, &["commit", "-q", "-m", "later"]);
+
+    let refused =
+        request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(request.request.id)).await;
+    assert!(refused.is_err());
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty(), "no decision was recorded");
+    let stored = disk.agent_requests.iter().find(|r| r.id == request.request.id).unwrap();
+    assert!(stored.invalidated_at.is_some(), "the invalidation is on disk");
+    assert!(stored.decision.is_none());
+    assert_eq!(stored.state(&disk, None, chrono::Utc::now()), RequestState::Invalidated);
+    let again =
+        request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(request.request.id)).await;
+    assert!(again.is_err());
+}
+
+/// A confirmed request is decided at the instant it lands, with the text the
+/// person confirmed.
+#[tokio::test]
+async fn confirming_a_request_sends_the_task_back_with_the_confirmed_text() {
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("proposed"),
+    )
+    .await
+    .expect("filed");
+    let task = request_changes_bound(&local.state, local.task_id, "edited", Some(&shown), Some(request.request.id))
+        .await
+        .expect("confirmed");
+    assert_eq!(task.status, TaskStatus::Queue);
+    let stored = task.agent_requests.iter().find(|r| r.id == request.request.id).unwrap();
+    assert_eq!(stored.decision.as_ref().unwrap().feedback.as_deref(), Some("edited"));
+    assert_eq!(task.human_review.entries.last().unwrap().feedback.as_deref(), Some("edited"));
+}
