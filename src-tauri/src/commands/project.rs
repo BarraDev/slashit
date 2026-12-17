@@ -1305,6 +1305,13 @@ pub async fn set_coordinator_model(
         .installed;
         check_coordinator_model_available(model, installed)?;
     }
+    // A Coordinator turn reads the Project's model under this lock when it starts.
+    // Saving while one is active would leave it unclear which model that turn used,
+    // so the save is refused, not queued behind the run.
+    let conversation_lock = state.conversation.project_lock(id);
+    let _turn = conversation_lock.try_lock().map_err(|_| {
+        "A Coordinator turn is in progress, so the model was not changed. Choose it again when the turn ends.".to_string()
+    })?;
     let _gate = state.task.project_gate.read(id).await;
     set_coordinator_model_committed(&state.project.projects, &state.storage, id, parsed).await
 }
@@ -5030,6 +5037,44 @@ pub(crate) mod tests {
             .remove(&id.to_string())
             .unwrap();
         assert_eq!(stored.coordinator_model, None);
+    }
+
+    /// A write that fails before publication leaves the stored and in-memory model unchanged.
+    #[tokio::test]
+    async fn a_coordinator_model_write_that_failed_before_publication_changes_nothing() {
+        let (storage, _temp) = create_test_storage();
+        let mut existing = make_test_project(Uuid::new_v4());
+        existing.coordinator_model = Some("sonnet".to_string());
+        let id = existing.id;
+        storage.save_config(&AppConfig::default()).unwrap();
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
+
+        let _fault = fail_config(slashit_durable_fs::Stage::Replace);
+        let message = set_coordinator_model_committed(&projects, &storage, id, Some("haiku".to_string()))
+            .await
+            .expect_err("the failure must be reported");
+
+        assert!(!message.is_empty());
+        assert_eq!(projects.read().await.get(&id).unwrap().coordinator_model.as_deref(), Some("sonnet"));
+    }
+
+    /// A write that published but could not confirm durability is visible in memory and on disk,
+    /// and the caller is told it is unconfirmed.
+    #[tokio::test]
+    async fn a_coordinator_model_write_that_could_not_confirm_durability_is_visible_and_reported() {
+        let (storage, _temp) = create_test_storage();
+        storage.save_config(&AppConfig::default()).unwrap();
+        let existing = make_test_project(Uuid::new_v4());
+        let id = existing.id;
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing.clone())]));
+
+        let _fault = fail_config(slashit_durable_fs::Stage::SyncDirectory);
+        let message = set_coordinator_model_committed(&projects, &storage, id, Some("haiku".to_string()))
+            .await
+            .expect_err("the caller must be told the durability is unconfirmed");
+
+        assert!(message.contains("could not confirm"), "{message}");
+        assert_eq!(projects.read().await.get(&id).unwrap().coordinator_model.as_deref(), Some("haiku"));
     }
 
     #[tokio::test]

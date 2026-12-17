@@ -907,17 +907,48 @@ async fn run_with_cancellation(
     Ok(run_with_lease(lease, config, project_id).await)
 }
 
-/// The model each Project's Coordinator last reported running on, kept for the
-/// process lifetime. It is what the provider said, not what was requested, so
-/// it can differ from the configured model and is never written to the Project.
-static OBSERVED_COORDINATOR_MODELS: Mutex<Option<HashMap<Uuid, String>>> = Mutex::new(None);
+/// What the provider reported for each Project's most recent Coordinator
+/// invocation, kept for the process lifetime. It is what the provider said, not
+/// what was requested, so it can differ from the configured model and is never
+/// written to the Project.
+///
+/// Every invocation takes a number when it starts and replaces the Project's
+/// previous record, so an invocation that reports no model (failed startup, a
+/// Stop before the first event) shows none, never an earlier run's model. A
+/// report is accepted only from the invocation that is still the newest.
+#[derive(Default)]
+struct ObservedModels {
+    next: u64,
+    latest: HashMap<Uuid, (u64, Option<String>)>,
+}
 
-fn record_observed_coordinator_model(project_id: Uuid, model: String) {
-    OBSERVED_COORDINATOR_MODELS
+impl ObservedModels {
+    fn begin(&mut self, project_id: Uuid) -> u64 {
+        self.next += 1;
+        self.latest.insert(project_id, (self.next, None));
+        self.next
+    }
+
+    fn report(&mut self, project_id: Uuid, invocation: u64, model: String) {
+        if let Some((current, observed)) = self.latest.get_mut(&project_id) {
+            if *current == invocation {
+                *observed = Some(model);
+            }
+        }
+    }
+
+    fn observed(&self, project_id: Uuid) -> Option<String> {
+        self.latest.get(&project_id).and_then(|(_, model)| model.clone())
+    }
+}
+
+static OBSERVED_COORDINATOR_MODELS: Mutex<Option<ObservedModels>> = Mutex::new(None);
+
+fn with_observed_models<T>(f: impl FnOnce(&mut ObservedModels) -> T) -> T {
+    let mut guard = OBSERVED_COORDINATOR_MODELS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_with(HashMap::new)
-        .insert(project_id, model);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(guard.get_or_insert_with(ObservedModels::default))
 }
 
 /// The model the Project's Coordinator last reported, or `None` before any
@@ -925,11 +956,7 @@ fn record_observed_coordinator_model(project_id: Uuid, model: String) {
 #[tauri::command]
 pub async fn get_coordinator_observed_model(project_id: String) -> Result<Option<String>, String> {
     let project_id = parse_id(&project_id, "Project id")?;
-    Ok(OBSERVED_COORDINATOR_MODELS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|map| map.get(&project_id).cloned()))
+    Ok(with_observed_models(|models| models.observed(project_id)))
 }
 
 /// Runs one read-only Coordinator provider under an existing Project Run lease.
@@ -940,6 +967,8 @@ async fn run_with_lease(
     project_id: Uuid,
 ) -> (Result<String, String>, crate::queue::ProjectRunLease) {
     let mut cancel_rx = lease.cancel_receiver();
+    // Numbered before anything can fail, so every outcome is bound to this invocation.
+    let invocation = with_observed_models(|models| models.begin(project_id));
     let result = async {
         if *cancel_rx.borrow() { return Err(RUN_STOPPED.into()); }
         let runner = ClaudeRunner::start_leased(config, None).await?;
@@ -948,7 +977,7 @@ async fn run_with_lease(
                 // Recorded before the result is judged, so a run that answered
                 // badly still shows which model it ran on.
                 if let Some(model) = runner.observed_model().await {
-                    record_observed_coordinator_model(project_id, model);
+                    with_observed_models(|models| models.report(project_id, invocation, model));
                 }
                 result?;
                 let structured = runner.final_structured_output().await?;
@@ -957,6 +986,10 @@ async fn run_with_lease(
             _ = cancel_rx.changed() => {
                 let _ = runner.kill().await;
                 let _ = runner.wait().await;
+                // A stopped run that had already reported its model still ran on it.
+                if let Some(model) = runner.observed_model().await {
+                    with_observed_models(|models| models.report(project_id, invocation, model));
+                }
                 Err(RUN_STOPPED.into())
             }
         }
@@ -1437,6 +1470,35 @@ mod tests {
     };
     use crate::domain::conversation::{ActionStatus, Conversation, EntryKind, Role, TaskAction};
     use uuid::Uuid;
+
+    /// A new invocation that reports no model must not show the previous run's.
+    #[test]
+    fn a_new_invocation_without_a_report_clears_the_earlier_observation() {
+        let project = Uuid::new_v4();
+        let mut models = super::ObservedModels::default();
+        let first = models.begin(project);
+        models.report(project, first, "claude-haiku-4-5".into());
+        assert_eq!(models.observed(project).as_deref(), Some("claude-haiku-4-5"));
+        models.begin(project);
+        assert_eq!(models.observed(project), None);
+    }
+
+    /// A report from an invocation that is no longer the newest is dropped.
+    #[test]
+    fn an_obsolete_invocation_cannot_overwrite_the_newer_observation() {
+        let project = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut models = super::ObservedModels::default();
+        let old = models.begin(project);
+        let other_run = models.begin(other);
+        let new = models.begin(project);
+        models.report(project, new, "claude-opus-4-1".into());
+        models.report(project, old, "claude-haiku-4-5".into());
+        assert_eq!(models.observed(project).as_deref(), Some("claude-opus-4-1"));
+        models.report(other, other_run, "claude-sonnet-4-5".into());
+        assert_eq!(models.observed(other).as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(models.observed(Uuid::new_v4()), None);
+    }
 
     /// Asserts the captured lines of one turn: one context line, one terminal
     /// turn line with the given outcome, and no invocation line, because no

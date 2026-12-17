@@ -435,6 +435,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let (stop_requested, set_stop_requested) = signal(false);
     composer::install_unload_flush();
     let (busy, set_busy) = signal(false);
+    let (model_pending, set_model_pending) = signal(false);
     let (error, set_error) = signal(None::<String>);
     composer::set_error_sink(&pid, set_error);
     let (executions, set_executions) = signal(Vec::<ConversationExecution>::new());
@@ -597,7 +598,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let on_send = Callback::new(move |()| {
         let project = send_id.clone();
         let message = composer::draft_text(&project).trim().to_string();
-        if !composer::can_send(&message, busy.get_untracked(), composer::send_blocked(&project)) { return; }
+        if model_pending.get_untracked() || !composer::can_send(&message, busy.get_untracked(), composer::send_blocked(&project)) { return; }
         let Some(current) = snapshot.get_untracked() else { return; };
         // The text stays in the composer until the history confirms the message, so a failure never loses it.
         composer::begin_send(&project);
@@ -941,13 +942,14 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                 <CoordinatorModelSelector
                     project_id=project_id.clone()
                     coordinator_live=Signal::derive(move || snapshot.get().is_some_and(|value| value.coordinator_live || value.worker_live))
+                    pending=set_model_pending
                 />
                 <form class="flex shrink-0 items-end gap-2" on:submit=move |event: web_sys::SubmitEvent| { event.prevent_default(); on_send.run(()); }>
                     <textarea data-testid="conversation-message-input" class="min-h-16 flex-1 rounded-lg border border-white/10 bg-black/30 p-3 text-sm text-white" placeholder="Ask about this Project…" aria-describedby="conversation-send-hint" attr:aria-keyshortcuts=move || shortcut_keys(shortcut.get(), composer::is_macos()) prop:value=draft disabled=move || snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value)) on:input=move |event| { let text = event_target_value(&event); composer::set_draft_text(&key_project, text.clone()); set_draft.set(text); } on:keydown=on_key_down></textarea>
                     <button data-testid="conversation-send" type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium" disabled=move || {
                     // Every reactive read comes first. A short-circuit before the snapshot read would leave the button
                     // without that subscription, so it would never re-enable once the draft loads.
-                    let busy_now = busy.get();
+                    let busy_now = busy.get() || model_pending.get();
                     let text = draft.get();
                     let awaiting_result = snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value));
                     busy_now || awaiting_result || composer::send_blocked(&button_project) || !composer::can_send(&text, false, false)

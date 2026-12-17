@@ -92,10 +92,18 @@ pub fn CoordinatorModelSelector(
     /// True while a Coordinator or Worker run is in progress.
     #[prop(into)]
     coordinator_live: Signal<bool>,
+    /// Set while a selection is saved and not yet confirmed. The composer must not
+    /// send meanwhile: the turn would start on the model being replaced.
+    pending: WriteSignal<bool>,
 ) -> impl IntoView {
     let state = RwSignal::new(ModelSelection::default());
     let (save_error, set_save_error) = signal(None::<String>);
     let (saving, set_saving) = signal(false);
+
+    Effect::new(move |_| pending.set(saving.get()));
+    on_cleanup(move || {
+        let _ = pending.try_set(false);
+    });
 
     let (observed, set_observed) = signal(None::<String>);
     let picker = PickerState::new();
@@ -172,6 +180,10 @@ pub fn CoordinatorModelSelector(
 
     let options = Signal::derive(move || {
         let mut rows = vec![PickerOption::new(UNSET_ID, UNSET_LABEL, "")];
+        // Without Claude Code no model can be chosen, but an override can still be cleared.
+        if !picker.installed.get() {
+            return rows;
+        }
         // `default` is the unset choice, which the row above already offers; the
         // backend refuses it as a Coordinator model.
         rows.extend(
@@ -198,11 +210,11 @@ pub fn CoordinatorModelSelector(
                 refreshable=false
                 loading=Signal::derive(move || picker.loading.get())
                 error=Signal::derive(move || picker.error.get())
-                disabled=Signal::derive(move || coordinator_live.get() || saving.get() || !picker.installed.get())
+                disabled=Signal::derive(move || coordinator_live.get() || saving.get())
             />
             {move || (!picker.installed.get()).then(|| view! {
                 <p data-testid="coordinator-model-unavailable" class="mt-1 text-xs text-amber-200">
-                    "Claude Code is not installed on this machine, so no Coordinator model can be chosen."
+                    "Claude Code is not installed on this machine, so no Coordinator model can be chosen. An existing choice can still be cleared."
                 </p>
             })}
             <p data-testid="coordinator-model-identity" class="mt-1 text-xs text-white/50">

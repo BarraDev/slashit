@@ -89,24 +89,28 @@ impl PickerState {
         self.loading.set(true);
         leptos::task::spawn_local(async move {
             let result = crate::services::agent_service::list_runtime_models(provider, refresh).await;
-            if !self.gate.get_untracked().accepts(token) {
+            // The picker may have been disposed while the discovery was in flight (the
+            // person switched Project), so every access after the await is fallible.
+            if !self.gate.try_get_untracked().is_some_and(|gate| gate.accepts(token)) {
                 return;
             }
             match result {
                 Ok(catalog) => {
-                    self.options.set(
+                    let _ = self.options.try_set(
                         catalog
                             .models
                             .into_iter()
                             .map(|model| PickerOption::new(model.id, model.name, provider))
                             .collect(),
                     );
-                    self.installed.set(catalog.installed);
-                    self.error.set(catalog.error);
+                    let _ = self.installed.try_set(catalog.installed);
+                    let _ = self.error.try_set(catalog.error);
                 }
-                Err(reason) => self.error.set(Some(reason)),
+                Err(reason) => {
+                    let _ = self.error.try_set(Some(reason));
+                }
             }
-            self.loading.set(false);
+            let _ = self.loading.try_set(false);
         });
     }
 }
