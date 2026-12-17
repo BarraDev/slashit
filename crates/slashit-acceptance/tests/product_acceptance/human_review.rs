@@ -2008,7 +2008,7 @@ async fn refuse_review_again_without_a_pull_request(
 ) -> Result<ExecutedTask> {
     let executed = execute_one_task(driver, agent, repository).await?;
     open_reviewed_drawer(driver, &executed).await?;
-    ui::visible(driver, HR_APPROVE_LOCAL).await.context("the drawer offers no local approval")?;
+    await_approval(driver, HR_APPROVE_LOCAL, "the local approval").await?;
     click(driver, HR_APPROVE_LOCAL, "Approve for local delivery").await?;
     ui::visible(driver, HR_APPROVED).await.context("the drawer does not say Approved")?;
     assert_not_offered(driver, HR_REVIEW_AGAIN, "Review again, for an approval without a pull request").await?;
@@ -2069,7 +2069,7 @@ async fn review_again_from_linked_approval(
 ) -> Result<ExecutedTask> {
     let executed = execute_one_task(driver, agent, repository).await?;
     open_reviewed_drawer(driver, &executed).await?;
-    ui::visible(driver, HR_APPROVE_LOCAL).await.context("the drawer offers no local approval")?;
+    await_approval(driver, HR_APPROVE_LOCAL, "the local approval").await?;
     click(driver, HR_APPROVE_LOCAL, "Approve for local delivery").await?;
     ui::visible(driver, HR_APPROVED).await.context("the drawer does not say Approved")?;
 

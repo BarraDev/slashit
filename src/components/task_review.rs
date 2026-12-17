@@ -541,6 +541,18 @@ pub fn reviewable_again(task: &Task) -> bool {
     }
 }
 
+/// What to tell the person when `reopen_task_review` returned an error. The
+/// backend words a write it adopted but could not confirm as durable ("The
+/// review was reopened ..."): that is not a refusal and must not be shown as
+/// one.
+fn reopen_failure_message(error: &str) -> String {
+    if error.starts_with("The review was reopened") || error.starts_with("The review was not reopened") {
+        error.to_string()
+    } else {
+        format!("The review was not reopened: {error}")
+    }
+}
+
 /// The Review again control in the drawer. It asks the backend to open a
 /// fresh review arrival and shows the Task the backend returns; it decides
 /// nothing itself.
@@ -550,6 +562,8 @@ pub fn ReviewAgainAction(
     #[prop(into)] task: Signal<Option<Task>>,
     /// Apply a task record a command returned.
     apply_task: Callback<Task>,
+    /// Read the tasks again: the Drawer shows what the backend now holds.
+    refresh_tasks: Callback<()>,
 ) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -567,7 +581,11 @@ pub fn ReviewAgainAction(
                     crate::components::toast::success("The task is in Human Review again.".to_string());
                 }
                 Err(e) => {
-                    error.try_set(Some(format!("The review was not reopened: {e}")));
+                    error.try_set(Some(reopen_failure_message(&e)));
+                    // A refusal changed nothing, but a write that was adopted
+                    // with its durability unconfirmed did change the Task:
+                    // either way the Drawer follows the authoritative record.
+                    refresh_tasks.try_run(());
                 }
             }
             busy.try_set(false);
@@ -1157,13 +1175,13 @@ pub fn HumanReviewPanel(
                 <div class="flex flex-wrap gap-2">
                     {move || {
                         let available = availability.get();
-                        // A Task that already has its pull request updates it on
-                        // approval (the backend finds the linked PR); only a Task
-                        // without one creates a new PR.
+                        // A Task that already has its pull request is approved
+                        // on its own: approval never creates or targets a PR,
+                        // and publication stays its explicit action.
                         let linked = task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()));
                         let (label, create_pr) = match available {
                             None => ("Checking…", false),
-                            Some(PrAvailability::Available) if linked => ("Approve & Update PR", true),
+                            Some(PrAvailability::Available) if linked => ("Approve", false),
                             Some(PrAvailability::Available) => ("Approve & Create PR", true),
                             Some(PrAvailability::Unavailable { .. }) => ("Approve", false),
                         };
@@ -1182,7 +1200,8 @@ pub fn HumanReviewPanel(
                     // A project that can open a pull request keeps that as its
                     // default; approving for local delivery is a separate,
                     // named choice that opens nothing.
-                    <Show when=move || matches!(availability.get(), Some(PrAvailability::Available))>
+                    <Show when=move || matches!(availability.get(), Some(PrAvailability::Available))
+                        && !task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()))>
                         <button
                             data-testid="human-review-approve-local"
                             class="px-3 py-1.5 rounded-lg text-sm font-medium bg-white/5 text-emerald-200/90 hover:bg-white/10 disabled:opacity-50"
@@ -1745,6 +1764,19 @@ mod tests {
         assert!(!reviewable_again(&unapproved_with_pr), "no approval");
 
         assert!(!reviewable_again(&task(TaskStatus::Queue)), "not published");
+    }
+
+    #[test]
+    fn a_reopen_that_was_adopted_is_not_reported_as_refused() {
+        assert_eq!(
+            reopen_failure_message("The review was reopened and the task is in Human Review, but x"),
+            "The review was reopened and the task is in Human Review, but x"
+        );
+        assert_eq!(
+            reopen_failure_message("The review was not reopened: disk"),
+            "The review was not reopened: disk"
+        );
+        assert_eq!(reopen_failure_message("busy"), "The review was not reopened: busy");
     }
 
     #[test]
