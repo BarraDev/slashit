@@ -1003,10 +1003,47 @@ fn try_git(dir: &Path, args: &[&str]) -> bool {
         .success()
 }
 
-fn project_id_of(f: &Fixture) -> Uuid {
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async { f.task().await.project_id })
-    })
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// Wait for the barrier, bounded.
+async fn reached(pause: &Pause) {
+    tokio::time::timeout(DEADLINE, pause.reached.notified())
+        .await
+        .expect("the reconciliation reached its barrier");
+}
+
+async fn bounded<T>(handle: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(DEADLINE, handle)
+        .await
+        .expect("finished within the deadline")
+        .expect("task did not panic")
+}
+
+async fn project_base(f: &Fixture) -> String {
+    let project_id = f.task().await.project_id;
+    let projects = f.state.project.projects.read().await;
+    projects[&project_id]
+        .base
+        .as_ref()
+        .unwrap()
+        .branch()
+        .to_string()
+}
+
+/// Poll until `git update-ref` can take the ref again (a dropped transaction
+/// releases asynchronously), bounded.
+async fn eventually_unlocked(f: &Fixture, refname: &str) {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        if try_git(&f.repo, &["update-ref", refname, &f.approved]) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{refname} stayed locked"
+        );
+        tokio::task::yield_now().await;
+    }
 }
 
 fn spawn_reconcile(f: &Fixture) -> tokio::task::JoinHandle<Result<Task, String>> {
@@ -1034,46 +1071,58 @@ async fn a_project_base_setter_racing_after_preflight_refuses_without_changes() 
     let before = serde_json::to_value(f.task().await).unwrap();
     let pause = pause_at(&f, PausePoint::AfterPreflight);
     let run = spawn_reconcile(&f);
-    pause.reached.notified().await;
+    reached(&pause).await;
 
     crate::commands::repository_setup::set_project_base_core(
         &f.state,
-        project_id_of(&f),
+        f.task().await.project_id,
         "release",
     )
     .await
     .expect("the setter wins the gate");
     pause.resume.notify_one();
 
-    let err = run.await.unwrap().expect_err("refused");
+    let err = bounded(run).await.expect_err("refused");
     assert!(err.contains("configured base branch changed"), "{err}");
     assert_unchanged_and_unlocked(&f, &before).await;
 }
 
+/// The setter is started while the reconciliation holds the Project gate. If
+/// the setter could land in between, the reconciliation's revalidation would
+/// see a changed base and refuse; it finishing Done proves the setter was
+/// excluded until terminalization was over. (No sleeps: a handshake says the
+/// setter task is running before the reconciliation resumes.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_base_setter_waits_for_the_reconciliation_to_terminalize() {
     let f = fixture(Followup::OtherPath).await;
     git(&f.repo, &["branch", "release", &f.merge]);
-    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
     let run = spawn_reconcile(&f);
-    pause.reached.notified().await;
+    reached(&pause).await;
 
     let state = f.state.clone();
-    let project_id = project_id_of(&f);
+    let project_id = f.task().await.project_id;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let setter = tokio::spawn(async move {
+        let _ = started_tx.send(());
         crate::commands::repository_setup::set_project_base_core(&state, project_id, "release")
             .await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !setter.is_finished(),
-        "the setter waits on the Project gate"
+    tokio::time::timeout(DEADLINE, started_rx)
+        .await
+        .expect("the setter task started")
+        .unwrap();
+    assert_eq!(
+        project_base(&f).await,
+        "main",
+        "the base is unchanged while the reconciliation holds the gate"
     );
 
     pause.resume.notify_one();
-    let done = run.await.unwrap().expect("reconciled");
+    let done = bounded(run).await.expect("reconciled");
     assert_eq!(done.status, TaskStatus::Done);
-    setter.await.unwrap().expect("the setter then runs");
+    bounded(setter).await.expect("the setter then runs");
+    assert_eq!(project_base(&f).await, "release");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1082,7 +1131,7 @@ async fn a_base_ref_moved_before_prepare_is_refused_unchanged() {
     let before = serde_json::to_value(f.task().await).unwrap();
     let pause = pause_at(&f, PausePoint::BeforePrepare);
     let run = spawn_reconcile(&f);
-    pause.reached.notified().await;
+    reached(&pause).await;
     let later = git(
         &f.repo,
         &[
@@ -1097,7 +1146,7 @@ async fn a_base_ref_moved_before_prepare_is_refused_unchanged() {
     git(&f.repo, &["update-ref", "refs/heads/main", &later]);
     pause.resume.notify_one();
 
-    let err = run.await.unwrap().expect_err("refused");
+    let err = bounded(run).await.expect_err("refused");
     assert!(err.contains("could not be locked"), "{err}");
     assert_unchanged_and_unlocked(&f, &before).await;
 }
@@ -1108,14 +1157,14 @@ async fn a_task_branch_moved_before_prepare_is_refused_unchanged() {
     let pause = pause_at(&f, PausePoint::BeforePrepare);
     let before = serde_json::to_value(f.task().await).unwrap();
     let run = spawn_reconcile(&f);
-    pause.reached.notified().await;
+    reached(&pause).await;
     git(
         &f.repo,
         &["update-ref", &format!("refs/heads/{}", f.branch), &f.merge],
     );
     pause.resume.notify_one();
 
-    let err = run.await.unwrap().expect_err("refused");
+    let err = bounded(run).await.expect_err("refused");
     assert!(err.contains("could not be locked"), "{err}");
     git(
         &f.repo,
@@ -1133,7 +1182,7 @@ async fn git_writers_are_refused_on_both_refs_while_prepared_and_released_after(
     let f = fixture(Followup::OtherPath).await;
     let pause = pause_at(&f, PausePoint::AfterPrepare);
     let run = spawn_reconcile(&f);
-    pause.reached.notified().await;
+    reached(&pause).await;
 
     let later = git(
         &f.repo,
@@ -1159,7 +1208,7 @@ async fn git_writers_are_refused_on_both_refs_while_prepared_and_released_after(
     );
     pause.resume.notify_one();
 
-    let done = run.await.unwrap().expect("reconciled");
+    let done = bounded(run).await.expect("reconciled");
     assert_eq!(done.status, TaskStatus::Done);
     assert_eq!(f.tip(), f.approved);
     assert!(
@@ -1186,5 +1235,265 @@ async fn an_unchanged_reconciliation_releases_its_ref_locks() {
             &format!("refs/heads/{}", f.branch),
             &f.approved
         ]
+    ));
+}
+
+// ---- Evidence binding, replacement objects, FETCH_HEAD, cancellation ----
+
+/// The Task branch moves, after its content was verified, to a tip nobody
+/// verified (it carries unique work). The old candidate re-read the tip after
+/// verification and would have accepted it; the prepared transaction locks
+/// the verified OID, so the move is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_branch_moved_to_an_unverified_tip_after_verification_is_refused() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterVerify);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    let unique = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.approved,
+            "-m",
+            "unique",
+            &format!("{}^{{tree}}", f.approved),
+        ],
+    );
+    git(
+        &f.repo,
+        &["update-ref", &format!("refs/heads/{}", f.branch), &unique],
+    );
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved,
+        ],
+    );
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+/// The configured base is read once with the PR base and the local ref; the
+/// base ref moving after verification is refused at prepare.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_ref_moved_after_verification_is_refused_with_the_base_bound_to_the_evidence() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterVerify);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    git(&f.repo, &["update-ref", "refs/heads/main", &later]);
+    pause.resume.notify_one();
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    git(&f.repo, &["update-ref", "refs/heads/main", &f.merge]);
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+/// A replacement object must not change what content verification sees: it
+/// makes the squash look like it holds the approved paths when it does not.
+#[tokio::test]
+async fn a_replacement_object_cannot_make_a_partial_squash_look_complete() {
+    let f = fixture(Followup::SamePath).await;
+    let tree = git(&f.repo, &["rev-parse", &format!("{}^{{tree}}", f.approved)]);
+    let parent = git(&f.repo, &["rev-parse", &format!("{}^", f.merge)]);
+    let lookalike = git(
+        &f.repo,
+        &["commit-tree", "-p", &parent, "-m", "look-alike", &tree],
+    );
+    git(&f.repo, &["replace", &f.merge, &lookalike]);
+    f.assert_reconcile_refused("1 of the 2 paths").await;
+}
+
+/// Evidence acquisition does not write FETCH_HEAD.
+#[tokio::test]
+async fn fetching_evidence_does_not_touch_fetch_head() {
+    let f = fixture(Followup::OtherPath).await;
+    let side = f._tmp.path().join("side");
+    git(
+        f._tmp.path(),
+        &[
+            "clone",
+            "-q",
+            f.repo.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    let only_remote = commit(&side, "remote-only.txt", "x\n", "remote only");
+    git(
+        &side,
+        &[
+            "push",
+            "-q",
+            f._tmp.path().join("origin.git").to_str().unwrap(),
+            "HEAD:refs/heads/remote-only",
+        ],
+    );
+    assert!(!restack::has_commit(&f.repo, &only_remote).await.unwrap());
+
+    let fetch_head = f.repo.join(".git").join("FETCH_HEAD");
+    std::fs::write(&fetch_head, "sentinel\n").unwrap();
+    ensure_commit(&f.repo, &only_remote, "merge commit")
+        .await
+        .expect("fetched");
+    assert!(restack::has_commit(&f.repo, &only_remote).await.unwrap());
+    assert_eq!(std::fs::read_to_string(&fetch_head).unwrap(), "sentinel\n");
+}
+
+/// With the Task branch absent, the recovery ref is part of the prepared
+/// transaction: moving it before prepare refuses and keeps the Checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_ref_moved_before_prepare_is_refused_and_the_checkout_kept() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+    let recovery_ref = restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    git(&f.repo, &["update-ref", &recovery_ref, &f.merge]);
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir());
+    eventually_unlocked(&f, "refs/slashit/probe").await;
+}
+
+/// While prepared, the recovery ref is locked too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_recovery_ref_is_locked_while_prepared_and_the_checkout_is_removed_after() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+    let recovery_ref = restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    assert!(!try_git(&f.repo, &["update-ref", &recovery_ref, &f.merge]));
+    pause.resume.notify_one();
+    let done = bounded(run).await.expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(!f.worktree.exists());
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery_ref)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(f.approved.as_str())
+    );
+}
+
+/// Cancelling the command after refs were prepared releases every lock and
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_after_ref_preparation_releases_locks_and_changes_nothing() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    assert!(!try_git(
+        &f.repo,
+        &["update-ref", "refs/heads/main", &f.approved]
+    ));
+    run.abort();
+    let _ = tokio::time::timeout(DEADLINE, run)
+        .await
+        .expect("cancelled");
+
+    eventually_unlocked(&f, "refs/slashit/probe2").await;
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while !try_git(
+        &f.repo,
+        &["update-ref", "refs/heads/main", &later, &f.merge],
+    ) {
+        assert!(tokio::time::Instant::now() < deadline, "main stayed locked");
+        tokio::task::yield_now().await;
+    }
+    git(&f.repo, &["update-ref", "refs/heads/main", &f.merge]);
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while !try_git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved,
+            &f.approved,
+        ],
+    ) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "branch stayed locked"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+/// A terminalization that cannot be recorded is reported, leaves the Task,
+/// Checkout and unique work as they were, and still releases the locks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_terminalization_keeps_the_task_and_releases_the_locks() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = f.task().await;
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    let blocker = f._tmp.path().join("config").join("tasks");
+    let _ = std::fs::remove_dir_all(&blocker);
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("terminalization fails");
+    assert!(!err.is_empty());
+    let after = f.task().await;
+    assert_eq!(after.status, TaskStatus::PrCreated);
+    assert_eq!(after.merged_delivery_hold, before.merged_delivery_hold);
+    assert_eq!(after.pr_publication, before.pr_publication);
+    assert_eq!(
+        serde_json::to_value(&after.human_review).unwrap(),
+        serde_json::to_value(&before.human_review).unwrap()
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    assert_eq!(f.tip(), f.approved, "the branch is kept");
+    eventually_unlocked(&f, "refs/slashit/probe").await;
+    assert!(try_git(
+        &f.repo,
+        &["update-ref", "refs/heads/main", &f.merge, &f.merge]
     ));
 }

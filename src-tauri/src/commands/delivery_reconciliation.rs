@@ -168,6 +168,7 @@ async fn reap(mut child: tokio::process::Child) {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum PausePoint {
+    AfterVerify,
     AfterPreflight,
     BeforePrepare,
     AfterPrepare,
@@ -193,7 +194,8 @@ async fn test_pause(task_id: Uuid, point: PausePoint) {
         .map(|(_, _, pause)| pause.clone());
     if let Some(pause) = pause {
         pause.reached.notify_one();
-        pause.resume.notified().await;
+        // Bounded: a test that never resumes must fail, not hang.
+        let _ = tokio::time::timeout(Duration::from_secs(30), pause.resume.notified()).await;
     }
 }
 
@@ -321,6 +323,90 @@ async fn checkout_state(task: &Task) -> Result<CheckoutState, String> {
     })
 }
 
+/// Git read-only evidence queries ignore replacement objects: a
+/// `refs/replace/*` entry must never change what an ancestry or content
+/// question answers. (Grafts are refused outright in [`refuse_grafts`].)
+const NO_REPLACE: &str = "--no-replace-objects";
+
+async fn has_commit(repo: &Path, oid: &str) -> Result<bool, String> {
+    if !restack::is_full_object_id(oid) {
+        return Ok(false);
+    }
+    let spec = format!("{oid}^{{commit}}");
+    let (code, _, stderr) = restack::git_ran(repo, &[NO_REPLACE, "cat-file", "-e", &spec]).await?;
+    match code {
+        Some(0) => Ok(true),
+        Some(128) if stderr.contains("Not a valid object name") => Ok(false),
+        _ => Err(format!("git could not inspect commit {oid}: {stderr}")),
+    }
+}
+
+async fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    if !restack::is_full_object_id(ancestor) || !restack::is_full_object_id(descendant) {
+        return Err(format!(
+            "{ancestor:?} and {descendant:?} must both be full object IDs to be compared"
+        ));
+    }
+    let (code, _, stderr) = restack::git_ran(
+        repo,
+        &[
+            NO_REPLACE,
+            "merge-base",
+            "--is-ancestor",
+            ancestor,
+            descendant,
+        ],
+    )
+    .await?;
+    match code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git could not tell whether {ancestor} is an ancestor of {descendant}: {stderr}"
+        )),
+    }
+}
+
+async fn diff_names(repo: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
+    let mut names = restack::git_entries(
+        repo,
+        &[
+            NO_REPLACE,
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            a,
+            b,
+        ],
+    )
+    .await?;
+    names.sort();
+    Ok(names)
+}
+
+/// A grafts file rewrites history the same way replacement objects do and
+/// cannot be switched off per command, so evidence is refused while one exists.
+async fn refuse_grafts(repo: &Path) -> Result<(), String> {
+    let grafts = restack::git_text(repo, &["rev-parse", "--git-path", "info/grafts"]).await?;
+    let grafts = Path::new(&grafts);
+    let grafts = if grafts.is_absolute() {
+        grafts.to_path_buf()
+    } else {
+        repo.join(grafts)
+    };
+    if grafts.exists() {
+        return Err(
+            "The repository has a grafts file, which rewrites commit ancestry, so nothing could \
+             be verified. Nothing was changed."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// The Task branch's tip, or `None` when the Task has no branch or it is gone.
 async fn branch_tip(repo: &Path, task: &Task) -> Result<Option<String>, String> {
     match task.branch_name.as_deref() {
@@ -334,12 +420,19 @@ async fn branch_tip(repo: &Path, task: &Task) -> Result<Option<String>, String> 
 /// This may perform a network operation and must be called outside the Task
 /// lifecycle lease.
 async fn ensure_commit(repo: &Path, commit: &str, what: &str) -> Result<(), String> {
-    if restack::has_commit(repo, commit).await? {
+    if has_commit(repo, commit).await? {
         return Ok(());
     }
     let mut command = crate::host_process::tokio_command("git");
     command
-        .args(["fetch", "--no-tags", "--quiet", "origin", commit])
+        .args([
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--quiet",
+            "origin",
+            commit,
+        ])
         .current_dir(repo)
         .stdin(std::process::Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -364,7 +457,7 @@ async fn ensure_commit(repo: &Path, commit: &str, what: &str) -> Result<(), Stri
             String::from_utf8_lossy(&fetched.stderr).trim()
         ));
     }
-    if restack::has_commit(repo, commit).await? {
+    if has_commit(repo, commit).await? {
         Ok(())
     } else {
         Err(format!(
@@ -399,15 +492,16 @@ async fn verify_integrated(
     repo: &Path,
     task: &Task,
     plan: &rules::MergedReconciliation,
-) -> Result<u32, String> {
-    if !restack::is_ancestor(repo, &plan.base_commit, &plan.approved_commit).await? {
+) -> Result<(u32, Option<String>), String> {
+    refuse_grafts(repo).await?;
+    if !is_ancestor(repo, &plan.base_commit, &plan.approved_commit).await? {
         return Err(format!(
-            "The Task's base {} is not an ancestor of the approved commit {}, so what the approval \
-             changed cannot be shown. Nothing was changed.",
+            "Local ancestry check failed: the Task's base {} is not an ancestor of the approved \
+             commit {}, so what the approval changed cannot be shown. Nothing was changed.",
             plan.base_commit, plan.approved_commit
         ));
     }
-    let diff = crate::commands::candidate_recovery::diff_names;
+    let diff = diff_names;
     let changed = diff(repo, &plan.base_commit, &plan.approved_commit).await?;
     let differing = diff(repo, &plan.approved_commit, &plan.merge_commit).await?;
     if let Some(refusal) = rules::content_refusal(
@@ -421,18 +515,21 @@ async fn verify_integrated(
 
     // Unique committed work: a branch moved past (or away from) the approval
     // is accepted only when the merge holds everything it changed as well.
-    match branch_tip(repo, task).await? {
+    // The tip is read once; the same OID is returned so the caller locks
+    // exactly what was verified, never a newer tip.
+    let verified_tip = branch_tip(repo, task).await?;
+    match verified_tip.as_deref() {
         Some(tip) if tip != plan.approved_commit => {
-            if !restack::is_ancestor(repo, &plan.base_commit, &tip).await? {
+            if !is_ancestor(repo, &plan.base_commit, tip).await? {
                 return Err(format!(
                     "The Task branch is at {tip}, which is not built on the Task's base. It may \
                      hold work nothing delivered; recover it separately. Nothing was changed."
                 ));
             }
-            let changed = diff(repo, &plan.base_commit, &tip).await?;
-            let differing = diff(repo, &tip, &plan.merge_commit).await?;
+            let changed = diff(repo, &plan.base_commit, tip).await?;
+            let differing = diff(repo, tip, &plan.merge_commit).await?;
             if let Some(refusal) =
-                rules::content_refusal("Task branch tip", &tip, &changed, &differing)
+                rules::content_refusal("Task branch tip", tip, &changed, &differing)
             {
                 return Err(format!(
                     "The Task branch holds work beyond the approved commit that the merge does not \
@@ -445,7 +542,10 @@ async fn verify_integrated(
     if let Some(refusal) = rules::checkout_refusal(&checkout_state(task).await?) {
         return Err(refusal);
     }
-    Ok(u32::try_from(changed.len()).unwrap_or(u32::MAX))
+    Ok((
+        u32::try_from(changed.len()).unwrap_or(u32::MAX),
+        verified_tip,
+    ))
 }
 
 /// Record `state` (and the merge commit, for a merge) on the reference to
@@ -471,6 +571,14 @@ fn record_pr_reference(task: &mut Task, key: &PrKey, state: &str, merge_commit: 
     }
 }
 
+/// The one configured base branch name that GitHub's PR base, the local ref
+/// and the merge-commit ancestry were all verified against, with that ref's
+/// tip at the time.
+struct BaseEvidence {
+    branch: String,
+    tip: String,
+}
+
 /// Refuse if the pull request's `base_ref_name` does not exactly match the
 /// Project's configured base branch (exact string equality, not
 /// case-insensitive), or if the merge commit is not reachable from that
@@ -484,7 +592,7 @@ async fn verify_base_branch(
     project_id: uuid::Uuid,
     merge_commit: &str,
     pr_base_ref: Option<&str>,
-) -> Result<String, String> {
+) -> Result<BaseEvidence, String> {
     let base_branch = project_base_branch(state, project_id).await?;
     let pr_base = pr_base_ref.ok_or_else(|| {
         "GitHub's answer includes no base branch name for the pull request, so its target \
@@ -497,6 +605,7 @@ async fn verify_base_branch(
              configured base branch. Nothing was changed."
         ));
     }
+    refuse_grafts(repo).await?;
     ensure_commit(repo, merge_commit, "merge commit").await?;
     let base_tip = restack::exact_ref(repo, &format!("refs/heads/{base_branch}"))
         .await
@@ -507,7 +616,7 @@ async fn verify_base_branch(
                  so the pull request's target branch cannot be verified. Nothing was changed."
             )
         })?;
-    if !restack::is_ancestor(repo, merge_commit, &base_tip).await? {
+    if !is_ancestor(repo, merge_commit, &base_tip).await? {
         return Err(format!(
             "GitHub reports that the pull request targeted the Project's configured base \
              '{base_branch}', but the repository's local '{base_branch}' ref does not contain \
@@ -515,7 +624,10 @@ async fn verify_base_branch(
              Nothing was changed."
         ));
     }
-    Ok(base_tip)
+    Ok(BaseEvidence {
+        branch: base_branch,
+        tip: base_tip,
+    })
 }
 
 /// [`reconcile_merged_delivery`] with GitHub's answer already read.
@@ -538,8 +650,10 @@ pub(crate) async fn reconcile_merged(
     // Run domain checks on the current task state.
     let pre_plan = rules::merged_reconciliation(&pre_task, pr_url, &observation.status)?;
 
-    // Verify base branch; may fetch the merge commit from origin.
-    let pre_base_tip = verify_base_branch(
+    // Verify base branch; may fetch the merge commit from origin. The branch
+    // name it returns is the one the PR base, the local ref and the ancestry
+    // were all checked against.
+    let base = verify_base_branch(
         state,
         Path::new(&repo),
         pre_task.project_id,
@@ -557,12 +671,11 @@ pub(crate) async fn reconcile_merged(
     )
     .await?;
     ensure_commit(Path::new(&repo), &pre_plan.base_commit, "Task base commit").await?;
-    let paths = verify_integrated(Path::new(&repo), &pre_task, &pre_plan).await?;
-
-    // Record the branch tip and project base as verified before the lease, so
-    // any change between here and terminalization is detected.
-    let pre_tip = branch_tip(Path::new(&repo), &pre_task).await?;
-    let pre_base = project_base_branch(state, pre_task.project_id).await?;
+    let (paths, pre_tip) = verify_integrated(Path::new(&repo), &pre_task, &pre_plan).await?;
+    #[cfg(test)]
+    test_pause(task_id, PausePoint::AfterVerify).await;
+    let pre_base = base.branch.clone();
+    let pre_base_tip = base.tip.clone();
 
     // --- SERIALIZED PHASE ---
     // Lock order: Project gate, target-branch lock, Task lease, then the Git
@@ -642,6 +755,7 @@ pub(crate) async fn reconcile_merged(
     // Terminalization may remove a clean Task Checkout. If its branch ref is
     // gone, retain the checkout unless an existing SlashIt recovery ref can
     // be verified to preserve the exact commit checked out there.
+    let mut recovery_expectation: Option<(String, String)> = None;
     if pre_tip.is_none()
         && task
             .worktree_path
@@ -665,6 +779,9 @@ pub(crate) async fn reconcile_merged(
                  Checkout commit {checkout_head}. The Checkout was kept. Nothing was changed."
             ));
         }
+        // The recovery ref is locked with the others, so it cannot move or
+        // vanish before the Checkout is removed.
+        recovery_expectation = Some((recovery_ref, checkout_head));
     }
 
     // Lock the exact refs the verification read and keep them locked until
@@ -681,6 +798,7 @@ pub(crate) async fn reconcile_merged(
                 .unwrap_or_else(|| "0".repeat(pre_base_tip.len())),
         ));
     }
+    expectations.extend(recovery_expectation);
     let transaction = RefTransaction::prepare(Path::new(&repo), &expectations).await?;
     #[cfg(test)]
     test_pause(task_id, PausePoint::AfterPrepare).await;
