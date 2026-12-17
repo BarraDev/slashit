@@ -287,6 +287,15 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_recovery: Option<CandidateRecovery>,
 
+    /// An explicit Human disposition that this Task's stacked candidate is
+    /// superseded by a verified merged pull request (see
+    /// `commands::stack_supersession`). `None` for every earlier record.
+    /// It does not claim the Task's own pull request was delivered, does not
+    /// change its status, and only lets the parent's existing restack proceed
+    /// while the recorded identities still hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_supersession: Option<StackSupersession>,
+
     /// A pull request SlashIt asked GitHub to open for this task and has not
     /// confirmed either way (see [`UnconfirmedPrCreate`]). `None` when no such
     /// request is outstanding, which is what every earlier record loads as.
@@ -1219,6 +1228,7 @@ impl Task {
             branch_origin: None,
             pending_republish: None,
             candidate_recovery: None,
+            stack_supersession: None,
             pr_create_unconfirmed: None,
             pr_publication: None,
             merged_delivery_hold: None,
@@ -1702,6 +1712,45 @@ impl CandidateRecovery {
     pub fn is_recovered(&self) -> bool {
         self.phase == CandidateRecoveryPhase::Recovered
     }
+}
+
+/// How far a stack supersession got.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StackSupersessionPhase {
+    /// The intent is on disk; the archive references may or may not exist yet.
+    Intent,
+    /// Both tips are archived and the disposition is recorded.
+    Superseded,
+}
+
+/// A stacked child Task's candidate recorded as superseded by a merged pull
+/// request, as recorded on [`Task::stack_supersession`]. The parent is the
+/// Task whose branch the child is stacked on and whose restack the child
+/// would otherwise block. Both tips are kept reachable by create-only
+/// references that SlashIt never moves or deletes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StackSupersession {
+    pub id: Uuid,
+    pub phase: StackSupersessionPhase,
+    pub parent_task: Uuid,
+    pub parent_branch: String,
+    pub parent_tip: String,
+    pub child_branch: String,
+    pub child_tip: String,
+    pub child_base_commit: String,
+    /// The merged pull request that replaces the child's work.
+    pub pr_number: u64,
+    /// The branch that pull request was merged from.
+    pub pr_head_branch: String,
+    pub merge_commit: String,
+    pub target_branch: String,
+    pub parent_ref: String,
+    pub child_ref: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// What a task's branch currently starts from, as recorded on

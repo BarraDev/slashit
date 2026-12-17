@@ -9341,7 +9341,16 @@ async fn restack_onto_landed_parent(
              --head {branch} --base {default}`. {unchanged_note}"
         )
     };
-    if let Some((title, id, dependent_branch)) = stacked_dependent(state, task_uuid, branch).await {
+    // A stacked child recorded as superseded by a merged pull request does not
+    // block, while every identity that record names still holds exactly.
+    let superseded = crate::commands::stack_supersession::verified_superseded_children(
+        state, repo, task_uuid, branch, &tip, &onto,
+    )
+    .await?;
+    let superseded_ids: Vec<Uuid> = superseded.iter().map(|(id, _)| *id).collect();
+    if let Some((title, id, dependent_branch)) =
+        stacked_dependent(state, task_uuid, branch, &superseded_ids).await
+    {
         return Err(strands(format!(
             "task \"{title}\" ({id}) is stacked on it, on branch {dependent_branch}"
         )));
@@ -9349,7 +9358,12 @@ async fn restack_onto_landed_parent(
     if let Some(other) = restack::branches_containing(repo, &tip)
         .await?
         .into_iter()
-        .find(|b| b != &branch_ref)
+        .find(|b| {
+            b != &branch_ref
+                && !superseded
+                    .iter()
+                    .any(|(_, child_branch)| *b == format!("refs/heads/{child_branch}"))
+        })
     {
         return Err(strands(format!(
             "branch {other} is built on it (it contains {branch}'s tip {tip})"
@@ -9461,6 +9475,7 @@ async fn stacked_dependent(
     state: &crate::AppState,
     task_uuid: Uuid,
     branch: &str,
+    superseded: &[Uuid],
 ) -> Option<(String, Uuid, String)> {
     let tasks = state.task.tasks.read().await;
     let projects = state.project.projects.read().await;
@@ -9473,7 +9488,7 @@ async fn stacked_dependent(
     };
     tasks
         .values()
-        .filter(|t| t.id != task_uuid && t.branch_name.is_some())
+        .filter(|t| t.id != task_uuid && t.branch_name.is_some() && !superseded.contains(&t.id))
         .filter(same_repository)
         .find(|t| {
             matches!(&t.branch_origin, Some(BranchOrigin::Stacked { parent_branch }) if parent_branch == branch)
@@ -9655,6 +9670,25 @@ async fn recover_unfinished_restack(
 /// from this repository's `parent_branch`, into the default branch. It is
 /// what GitHub reports as `mergeCommit`: the merge commit itself, the
 /// squashed commit, or the last of the rebased commits.
+/// [`merged_pull_request`] for a caller that names the pull request itself:
+/// its merge commit once it is verified merged from `head` into `default`.
+pub(crate) async fn merged_pull_request_commit(
+    working_dir: &str,
+    number: u64,
+    head: &str,
+    default: &str,
+) -> Result<String, String> {
+    merged_pull_request(
+        working_dir,
+        &LandedParent {
+            parent_branch: head.to_string(),
+            number,
+            default_branch: default.to_string(),
+        },
+    )
+    .await
+}
+
 async fn merged_pull_request(working_dir: &str, landed: &LandedParent) -> Result<String, String> {
     let number = landed.number.to_string();
     let output = run_cmd(

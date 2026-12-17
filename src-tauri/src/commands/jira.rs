@@ -209,6 +209,7 @@ pub async fn import_jira_issues(
             branch_origin: None,
             pending_republish: None,
             candidate_recovery: None,
+            stack_supersession: None,
             pr_create_unconfirmed: None,
             pr_publication: None,
             merged_delivery_hold: None,
