@@ -914,7 +914,11 @@ async fn shown_candidate_is_current(
     let tip = crate::commands::integration::tip_to_approve(state, task).await;
     if let Err(e) = shown_tip_is_current(task.branch_name.is_some(), Some(shown), tip.as_deref()) {
         if let (Some(request_id), Some(_)) = (confirming, tip.as_deref()) {
-            crate::commands::agent_requests::invalidate(state, task.id, request_id).await;
+            // Its answer says whether the invalidation is durable, adopted but
+            // unconfirmed, or could not be recorded; the person is told which.
+            let recorded =
+                crate::commands::agent_requests::invalidate(state, task.id, request_id).await;
+            return Err(recorded.replace("nothing was done", "no changes were requested"));
         }
         return Err(e.replace("nothing was approved", "no changes were requested"));
     }

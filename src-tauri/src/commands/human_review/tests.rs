@@ -2032,3 +2032,95 @@ async fn confirming_a_request_sends_the_task_back_with_the_confirmed_text() {
     assert_eq!(stored.decision.as_ref().unwrap().feedback.as_deref(), Some("edited"));
     assert_eq!(task.human_review.entries.last().unwrap().feedback.as_deref(), Some("edited"));
 }
+
+async fn filed_request_then_branch_moved(local: &Local) -> (String, Uuid) {
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    std::fs::write(local.worktree.join("later.txt"), "later\n").unwrap();
+    git(&local.worktree, &["add", "."]);
+    git(&local.worktree, &["commit", "-q", "-m", "later"]);
+    (shown, request.request.id)
+}
+
+/// When the invalidation of a mismatched request cannot be written, the refusal
+/// says so, and still no decision or queue move exists.
+#[tokio::test]
+async fn a_late_mismatch_whose_invalidation_is_not_written_says_so() {
+    let local = local_project().await;
+    let (shown, id) = filed_request_then_branch_moved(&local).await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    drop(fault);
+    assert!(refused.contains("That could not be recorded"), "{refused}");
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().all(|r| r.decision.is_none()));
+}
+
+/// An invalidation that is in place but not confirmed durable is reported as
+/// such, not as "could not be recorded".
+#[tokio::test]
+async fn a_late_mismatch_whose_invalidation_is_unconfirmed_says_it_is_in_place() {
+    let local = local_project().await;
+    let (shown, id) = filed_request_then_branch_moved(&local).await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::SyncDirectory,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    drop(fault);
+    assert!(refused.contains("not confirmed durable"), "{refused}");
+    assert!(!refused.contains("could not be recorded"), "{refused}");
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().find(|r| r.id == id).unwrap().invalidated_at.is_some());
+}
+
+/// An expired request is refused with no decision and no queue move.
+#[tokio::test]
+async fn confirming_an_expired_request_decides_nothing() {
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    let id = request.request.id;
+    crate::lifecycle::commit_task(&local.state.task.tasks, &local.state.storage, local.task_id, &|staged| {
+        let t = staged.get_mut(&local.task_id).unwrap();
+        t.agent_requests.iter_mut().find(|r| r.id == id).unwrap().expires_at =
+            chrono::Utc::now() - chrono::Duration::seconds(1);
+    })
+    .await
+    .expect("aged");
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id)).await;
+    assert!(refused.is_err());
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().find(|r| r.id == id).unwrap().decision.is_none());
+}
