@@ -730,7 +730,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let retry_begin_request = begin_snapshot_request;
     let retry_publish = publish_snapshot;
     let retry_coordinator = Callback::new(move |()| {
-        if busy.get_untracked() { return; }
+        if !composer::can_retry(busy.get_untracked(), model_pending.get_untracked()) { return; }
         let Some(current) = snapshot.get_untracked() else { return; };
         let Some(action_id) = current.conversation.actions.iter()
             .find(|action| action.status == ConversationActionStatus::Returned && !action.coordinator_replied)
@@ -754,7 +754,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let turn_begin_request = begin_snapshot_request;
     let turn_publish = publish_snapshot;
     let retry_turn = Callback::new(move |()| {
-        if busy.get_untracked() { return; }
+        if !composer::can_retry(busy.get_untracked(), model_pending.get_untracked()) { return; }
         let Some(current) = snapshot.get_untracked() else { return; };
         set_busy.set(true);
         set_error.set(None);
@@ -919,7 +919,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                                 view! {
                                     <div data-testid="conversation-continuation-error" class="mb-3 rounded border border-amber-300/30 bg-amber-400/5 p-3 text-sm text-amber-100">
                                         <p>{value.continuation_error.unwrap_or_else(|| "The Worker result is saved and awaits a Coordinator response.".into())}</p>
-                                        <button data-testid="conversation-retry-coordinator" class="mt-2 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() on:click=move |_| retry.run(())>"Retry Coordinator response"</button>
+                                        <button data-testid="conversation-retry-coordinator" class="mt-2 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() || model_pending.get() on:click=move |_| retry.run(())>"Retry Coordinator response"</button>
                                     </div>
                                 }
                             })
@@ -931,7 +931,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                         view! {
                             <div data-testid="conversation-turn-retry" class="mb-3 flex shrink-0 items-center justify-between gap-3 rounded border border-amber-300/30 bg-amber-400/5 p-3 text-sm text-amber-100">
                                 <p>"Your last message has no reply yet. Retry asks the Coordinator again for that message, and it is not saved twice. Sending a new message ends this Retry: the earlier message stays unanswered, and only the new one is answered."</p>
-                                <button data-testid="conversation-retry-turn" class="shrink-0 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() on:click=move |_| retry.run(())>"Retry"</button>
+                                <button data-testid="conversation-retry-turn" class="shrink-0 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() || model_pending.get() on:click=move |_| retry.run(())>"Retry"</button>
                             </div>
                         }
                     })
