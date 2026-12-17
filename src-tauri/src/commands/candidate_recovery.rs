@@ -791,6 +791,50 @@ pub async fn preview(
     task_id: Uuid,
     target_branch: Option<&str>,
 ) -> Result<Preview, String> {
+    let mut p = preview_recovery_state(state, task_id, target_branch).await?;
+    // Every state Apply could act on shares one ownership rule with Apply's
+    // admission ([`ownership_blockers`]), so no return path advertises Apply
+    // that `reserve_under` would refuse. Read-only: no lease, no settlement.
+    if p.state != PreviewState::Recovered {
+        let blockers = ownership_blockers(state, task_id).await;
+        if !blockers.is_empty() {
+            p.refusals.extend(blockers);
+            p.can_apply = false;
+            if p.state == PreviewState::Ready {
+                p.state = PreviewState::Refused;
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// What ownership or an incomplete Stop would make Apply refuse, read without
+/// writing or settling anything. Empty with no executor attached. Apply
+/// re-reads the same facts under the Task's lease in [`reserve_under`].
+async fn ownership_blockers(state: &crate::AppState, task_id: Uuid) -> Vec<String> {
+    let Some(executor) = state.executor.get() else {
+        return Vec::new();
+    };
+    let mut why: Vec<String> = executor
+        .ownership_read_only_snapshot(task_id)
+        .await
+        .describe()
+        .into_iter()
+        .map(|d| {
+            format!("The Task is currently owned by {d}; Apply will refuse until ownership ends.")
+        })
+        .collect();
+    if executor.has_pending_stop(task_id) {
+        why.push("A Stop for the Task is not complete; Apply will refuse until it is.".to_string());
+    }
+    why
+}
+
+async fn preview_recovery_state(
+    state: &crate::AppState,
+    task_id: Uuid,
+    target_branch: Option<&str>,
+) -> Result<Preview, String> {
     let task = task_of(state, task_id).await?;
     if let Some(recovery) = task.candidate_recovery.as_ref() {
         let mut p = Preview::new(task_id);
@@ -838,33 +882,7 @@ pub async fn preview(
             CandidateRecoveryPhase::RolledBack => {}
         }
     }
-    let (mut p, _plan) = observe(state, task_id, target_branch).await?;
-    // Ownership diagnostic: preview-only, read-only, no lease, no mutation.
-    // apply() checks ownership atomically via reserve() before calling observe(),
-    // so the check lives here and not in task_refusals / observe.
-    if let Some(executor) = state.executor.get() {
-        let snapshot = executor.ownership_read_only_snapshot(task_id).await;
-        for description in snapshot.describe() {
-            p.refusals.push(format!(
-                "The Task is currently owned by {description}; Apply will refuse until ownership ends."
-            ));
-        }
-        // Apply refuses while a Stop is incomplete; observing it settles nothing.
-        if executor.has_pending_stop(task_id) {
-            p.refusals.push(
-                "A Stop for the Task is not complete; Apply will refuse until it is."
-                    .to_string(),
-            );
-        }
-        if !p.refusals.is_empty() {
-            p.can_apply = false;
-            // Ownership blocks Apply, so a preview that observed the candidate
-            // as ready must not say so.
-            if p.state == PreviewState::Ready {
-                p.state = PreviewState::Refused;
-            }
-        }
-    }
+    let (p, _plan) = observe(state, task_id, target_branch).await?;
     Ok(p)
 }
 

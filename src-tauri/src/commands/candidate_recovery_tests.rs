@@ -3164,3 +3164,119 @@ async fn refused_rollback_does_not_settle_a_confirmed_retained_tree() {
         "a refused Rollback must leave the retained tree registered and unsettled"
     );
 }
+
+// Preview and Apply share one ownership and pending-Stop rule. For every
+// Recovery state Apply could act on, Preview advertises Apply only when the
+// rule is clear, and never writes or settles anything while reporting it.
+#[tokio::test]
+async fn preview_eligibility_matches_apply_admission_in_every_recovery_state() {
+    #[derive(Clone, Copy, Debug)]
+    enum Blocker {
+        None,
+        PendingStop,
+        Worker,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Fresh,
+        InProgress,
+        HeldResolved,
+        HeldUnresolved,
+        RollingBack,
+    }
+
+    for case in [
+        Case::Fresh,
+        Case::InProgress,
+        Case::HeldResolved,
+        Case::HeldUnresolved,
+        Case::RollingBack,
+    ] {
+        for blocker in [Blocker::None, Blocker::PendingStop, Blocker::Worker] {
+            let label = format!("{case:?}/{blocker:?}");
+            let f = match case {
+                Case::Fresh => fixture().await,
+                Case::InProgress => {
+                    let f = fixture().await;
+                    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterIntent)));
+                    apply(&f.state, f.task_id, &f.expected())
+                        .await
+                        .expect_err("crash");
+                    CRASH_AFTER.with(|c| c.set(None));
+                    f
+                }
+                Case::HeldResolved => {
+                    let f = held_fixture().await;
+                    git(&f.worktree, &["reset", "-q", "--hard", &f.candidate]);
+                    f
+                }
+                Case::HeldUnresolved => held_fixture().await,
+                Case::RollingBack => {
+                    let (f, _) = recovered_fixture().await;
+                    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterRollbackIntent)));
+                    rollback(&f.state, f.task_id).await.expect_err("crash");
+                    CRASH_AFTER.with(|c| c.set(None));
+                    f
+                }
+            };
+            let executor = crate::test_helpers::attach_test_executor(&f.state);
+            let _owner = match blocker {
+                Blocker::None => None,
+                Blocker::PendingStop => {
+                    executor.mark_stop_pending_for_test(f.task_id);
+                    None
+                }
+                Blocker::Worker => Some(
+                    executor
+                        .register_fake_running_execution_for_test(f.task_id)
+                        .await,
+                ),
+            };
+            let (task_before, refs_before) = (f.task().await, f.refs());
+
+            let p = preview(&f.state, f.task_id, None).await.unwrap();
+
+            let positive = matches!(blocker, Blocker::None)
+                && matches!(case, Case::Fresh | Case::InProgress | Case::HeldResolved);
+            assert_eq!(p.can_apply, positive, "{label}: {p:?}");
+            if !matches!(blocker, Blocker::None) {
+                let needle = if matches!(blocker, Blocker::Worker) {
+                    "a Worker"
+                } else {
+                    "Stop"
+                };
+                assert!(
+                    p.refusals.iter().any(|r| r.contains(needle)),
+                    "{label}: {:?}",
+                    p.refusals
+                );
+            }
+            if !positive {
+                assert!(!p.refusals.is_empty(), "{label}: refusals explain it");
+            }
+            // Preview is read-only: no termination, no Stop settlement, no write.
+            assert_eq!(
+                executor.stop_pending_for_test(f.task_id),
+                matches!(blocker, Blocker::PendingStop),
+                "{label}"
+            );
+            assert_eq!(
+                serde_json::to_value(f.task().await).unwrap(),
+                serde_json::to_value(&task_before).unwrap(),
+                "{label}"
+            );
+            assert_eq!(f.refs(), refs_before, "{label}");
+
+            // Apply revalidates under the lease and agrees with what was offered.
+            if !matches!(case, Case::RollingBack) {
+                let applied = apply(&f.state, f.task_id, &f.expected()).await;
+                if !matches!(blocker, Blocker::None) {
+                    assert!(applied.is_err(), "{label}: apply must refuse");
+                    assert_eq!(f.refs(), refs_before, "{label}");
+                } else if positive {
+                    assert!(applied.is_ok(), "{label}: {applied:?}");
+                }
+            }
+        }
+    }
+}
