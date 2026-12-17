@@ -8467,7 +8467,12 @@ impl TaskExecutor {
         // A Stop that only released a retained tree settles the review status it
         // was asked to stop, and that outcome is persisted before the release.
         let pending_before = self.stop_pending(task_id);
-        let persist_stop = (stop_requested || pending_before).then_some(TaskStatus::AiReview);
+        // The status the Stop settles from is the Task's own, read under the lease.
+        let persist_stop = if stop_requested || pending_before {
+            Some(self.stop_settle_status(task_id).await)
+        } else {
+            None
+        };
         let retained = self
             .settle_retained_under_lease(task_id, false, persist_stop)
             .await;
@@ -8512,15 +8517,22 @@ impl TaskExecutor {
             // Only a retained tree was stopped. A refused Stop asked for the task
             // to stop, so it settles now; otherwise the status is left as set.
             if stop_requested || pending_before {
-                Self::settle_stopped_static(
+                let from_status = self.stop_settle_status(task_id).await;
+                if let Err(error) = Self::settle_stopped_static(
                     &self.tasks,
                     &self.storage,
                     task_id,
-                    TaskStatus::AiReview,
+                    from_status,
                     None,
                     true,
                 )
-                .await?;
+                .await
+                {
+                    // The released tree no longer carries the request, so the
+                    // obligation moves to the pending mark before this refuses.
+                    self.mark_stop_pending(task_id);
+                    return Err(error);
+                }
             }
             self.clear_stop_pending(task_id);
             return Ok(());
@@ -8630,6 +8642,18 @@ impl TaskExecutor {
         }
         self.clear_stop_pending(task_id);
         Ok(())
+    }
+
+    /// The status a Stop that has nothing live to end settles from: the Task's
+    /// own `InProgress` or `AiReview`. Any other status (a stop already published
+    /// as Backlog, or a finished outcome) maps to `AiReview`, which only confirms
+    /// durability of a published Backlog and never overwrites another outcome.
+    /// The caller holds the Task's lifecycle lease.
+    async fn stop_settle_status(&self, task_id: Uuid) -> TaskStatus {
+        match self.tasks.read().await.get(&task_id).map(|t| t.status.clone()) {
+            Some(status @ (TaskStatus::AiReview | TaskStatus::InProgress)) => status,
+            _ => TaskStatus::AiReview,
+        }
     }
 
     /// Records that a Stop was asked for and is not complete. See `stop_pending`.
@@ -11088,11 +11112,22 @@ impl TaskExecutor {
                         if attempt.stop_requested() && !owned {
                             // A refused Stop completes its settle before the tree
                             // is released; a failed write keeps the tree registered.
+                            let from_status = match tasks
+                                .read()
+                                .await
+                                .get(&task_id)
+                                .map(|t| t.status.clone())
+                            {
+                                Some(status @ (TaskStatus::AiReview | TaskStatus::InProgress)) => {
+                                    status
+                                }
+                                _ => TaskStatus::AiReview,
+                            };
                             if let Err(error) = Self::settle_stopped_static(
                                 &tasks,
                                 &storage,
                                 task_id,
-                                TaskStatus::AiReview,
+                                from_status,
                                 None,
                                 true,
                             )
@@ -14651,6 +14686,84 @@ mod tests {
             on_disk_task(&executor, project_id, id).status,
             TaskStatus::Backlog
         );
+    }
+
+    /// How many structured `run_state` events with status `stopped` were
+    /// recorded for `task_id`.
+    fn stopped_events(recording: &crate::events::RecordingEventSink, task_id: Uuid) -> usize {
+        recording
+            .recorded()
+            .into_iter()
+            .filter(|(name, payload)| {
+                name == "agent-event"
+                    && payload["type"] == "run_state"
+                    && payload["status"] == "stopped"
+                    && payload["task_id"] == task_id.to_string()
+            })
+            .count()
+    }
+
+    /// A Stop that only releases a retained tree settles the Task from its own
+    /// status: an InProgress Worker is not left InProgress, where it would be
+    /// readmitted.
+    #[tokio::test]
+    async fn a_retained_worker_stop_settles_an_in_progress_task() {
+        let recording = Arc::new(crate::events::RecordingEventSink::new());
+        let (executor, _temps) = test_executor_with_events(recording.clone());
+        let (id, project_id) = seed_task(&executor, TaskStatus::InProgress).await;
+        executor.register_fake_retained_confirmed_tree_for_test(id);
+        executor.mark_stop_pending_for_test(id);
+
+        executor.stop_task(id).await.expect("the Stop completes");
+
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::Backlog);
+        assert_eq!(
+            on_disk_task(&executor, project_id, id).status,
+            TaskStatus::Backlog
+        );
+        assert!(!executor.retains_tree(id));
+        assert!(!executor.stop_pending_for_test(id));
+        assert_eq!(stopped_events(&recording, id), 1);
+    }
+
+    /// A Stop whose write fails before anything is published keeps its intent:
+    /// nothing is released or announced, and an explicit retry settles it.
+    #[tokio::test]
+    async fn a_stop_whose_first_write_is_not_published_keeps_its_obligation() {
+        let recording = Arc::new(crate::events::RecordingEventSink::new());
+        let (executor, _temps) = test_executor_with_events(recording.clone());
+        let (id, project_id) = seed_task(&executor, TaskStatus::AiReview).await;
+        let attempt = executor.register_fake_retained_confirmed_tree_for_test(id);
+        attempt.request_stop();
+
+        let fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncTemp,
+            std::io::ErrorKind::Other,
+        );
+        executor
+            .stop_task(id)
+            .await
+            .expect_err("the write was not published");
+        drop(fault);
+
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::AiReview);
+        assert_eq!(
+            on_disk_task(&executor, project_id, id).status,
+            TaskStatus::AiReview
+        );
+        assert!(executor.retains_tree(id), "nothing is released early");
+        assert!(executor.stop_pending_for_test(id), "the intent is kept");
+        assert_eq!(stopped_events(&recording, id), 0, "no premature Stopped");
+
+        executor.stop_task(id).await.expect("the retry settles it");
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::Backlog);
+        assert_eq!(
+            on_disk_task(&executor, project_id, id).status,
+            TaskStatus::Backlog
+        );
+        assert!(!executor.retains_tree(id));
+        assert!(!executor.stop_pending_for_test(id));
+        assert_eq!(stopped_events(&recording, id), 1);
     }
 
     /// With no retained tree, a Stop whose durability was unconfirmed is
