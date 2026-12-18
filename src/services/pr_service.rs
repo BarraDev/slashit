@@ -535,3 +535,50 @@ mod tests {
         assert!(options.auto_push);
     }
 }
+
+/// What the backend's `commands::stack_supersession::Preview` reports.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+pub struct StackSupersessionPreview {
+    pub state: String,
+    pub parent_branch: Option<String>,
+    pub parent_tip: Option<String>,
+    pub child_branch: Option<String>,
+    pub child_tip: Option<String>,
+    pub pr_number: u64,
+    pub merge_commit: Option<String>,
+    pub target_branch: Option<String>,
+    #[serde(default)]
+    pub covered_paths: Vec<String>,
+    #[serde(default)]
+    pub refusals: Vec<String>,
+    pub can_apply: bool,
+}
+
+/// What recording the stacked Task as superseded by merged pull request
+/// `pr_number` would do. Reads only.
+pub async fn preview_stack_supersession(
+    task_id: String,
+    pr_number: u64,
+) -> Result<StackSupersessionPreview, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "prNumber": pr_number })).unwrap();
+    let response = invoke("preview_stack_supersession", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// Record the supersession, giving back the identities the preview showed.
+pub async fn apply_stack_supersession(task_id: String, preview: &StackSupersessionPreview) -> Result<(), String> {
+    let need = |v: &Option<String>| v.clone().ok_or_else(|| "The preview is incomplete.".to_string());
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+        "taskId": task_id,
+        "prNumber": preview.pr_number,
+        "shown": {
+            "parentTip": need(&preview.parent_tip)?,
+            "childTip": need(&preview.child_tip)?,
+            "mergeCommit": need(&preview.merge_commit)?,
+            "targetBranch": need(&preview.target_branch)?,
+        },
+    }))
+    .unwrap();
+    invoke("apply_stack_supersession", args).await?;
+    Ok(())
+}

@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::commands::gui_admission::GuiMutation;
 use crate::commands::candidate_recovery::{
     checkout_of_repository, diff_names, full_oid, ownership_blockers, task_of, write,
 };
@@ -247,6 +248,7 @@ async fn checkout_refusals(
 /// Observe everything the operation depends on; never writes.
 async fn observe(
     state: &crate::AppState,
+    reserved: bool,
     child_id: Uuid,
     parent_id: Uuid,
     replacement_id: Uuid,
@@ -272,7 +274,7 @@ async fn observe(
         refusals: Vec::new(),
         can_apply: false,
     };
-    match observe_facts(state, &child, parent_id, replacement_id, pr_number, requested_target, &mut p).await {
+    match observe_facts(state, reserved, &child, parent_id, replacement_id, pr_number, requested_target, &mut p).await {
         Ok(plan) => {
             p.can_apply = p.refusals.is_empty() && plan.is_some();
             if p.can_apply {
@@ -288,8 +290,13 @@ async fn observe(
     }
 }
 
+/// `reserved`: the caller already holds both Tasks' PR side-effect
+/// reservations (taken only after ownership was seen clear), so the
+/// reservations themselves must not be read back as another owner.
+#[allow(clippy::too_many_arguments)]
 async fn observe_facts(
     state: &crate::AppState,
+    reserved: bool,
     child: &Task,
     parent_id: Uuid,
     replacement_id: Uuid,
@@ -327,8 +334,10 @@ async fn observe_facts(
     {
         p.refusals.push(removed);
     }
-    for id in [child.id, parent_id] {
-        p.refusals.extend(ownership_blockers(state, id).await);
+    if !reserved {
+        for id in [child.id, parent_id] {
+            p.refusals.extend(ownership_blockers(state, id).await);
+        }
     }
 
     let (Some(parent_branch), Some(child_branch)) =
@@ -570,7 +579,7 @@ pub async fn preview(
     pr_number: u64,
     target_branch: Option<&str>,
 ) -> Result<Preview, String> {
-    let (mut p, _) = observe(state, child_id, parent_id, replacement_id, pr_number, target_branch).await?;
+    let (mut p, _) = observe(state, false, child_id, parent_id, replacement_id, pr_number, target_branch).await?;
     match p.supersession.as_ref().map(|r| r.phase) {
         Some(StackSupersessionPhase::Superseded) => p.state = PreviewState::Superseded,
         Some(StackSupersessionPhase::Intent) if p.can_apply => p.state = PreviewState::InProgress,
@@ -641,7 +650,7 @@ pub async fn apply(
     let _parent_reservation = reserve(state, parent_id).await?;
 
     let (preview, plan) =
-        observe(state, child_id, parent_id, expected.replacement_task, expected.pr_number, Some(&expected.target_branch)).await?;
+        observe(state, true, child_id, parent_id, expected.replacement_task, expected.pr_number, Some(&expected.target_branch)).await?;
     let Some(plan) = plan.filter(|_| preview.refusals.is_empty()) else {
         return Err(format!(
             "The supersession was not recorded, and nothing was changed: {}",
@@ -814,6 +823,107 @@ pub(crate) async fn verified_superseded_children(
         }
     }
     Ok(verified)
+}
+
+/// The parent and replacement Tasks the desktop operation names, found from
+/// what the child records: its stacked-on branch, and the one Task of the
+/// repository whose own pull request is `pr_number`. Anything ambiguous or
+/// missing is a refusal; Preview and Apply still verify every identity.
+async fn resolve_gui_identities(
+    state: &crate::AppState,
+    child_id: Uuid,
+    pr_number: u64,
+) -> Result<(Uuid, Uuid), String> {
+    let tasks = state.task.tasks.read().await;
+    let projects = state.project.projects.read().await;
+    let child = tasks
+        .get(&child_id)
+        .ok_or("The Task is not on the board.")?;
+    let Some(BranchOrigin::Stacked { parent_branch }) = &child.branch_origin else {
+        return Err("This Task is not stacked on another Task's branch.".into());
+    };
+    let own_project = projects.get(&child.project_id);
+    let same_repo = |t: &Task| match (own_project, projects.get(&t.project_id)) {
+        (Some(a), Some(b)) => same_repository(a, b),
+        _ => false,
+    };
+    let one = |found: Vec<Uuid>, what: &str| match found.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(format!("No Task of this repository matches {what}.")),
+        _ => Err(format!(
+            "More than one Task matches {what}; nothing was chosen."
+        )),
+    };
+    let parents = tasks
+        .values()
+        .filter(|t| {
+            t.id != child_id
+                && same_repo(t)
+                && t.branch_name.as_deref() == Some(parent_branch.as_str())
+        })
+        .map(|t| t.id)
+        .collect();
+    let suffix = format!("/pull/{pr_number}");
+    let replacements = tasks
+        .values()
+        .filter(|t| t.id != child_id && same_repo(t))
+        .filter(|t| {
+            t.authoritative_pr_url()
+                .is_some_and(|u| u.trim_end_matches('/').ends_with(&suffix))
+        })
+        .map(|t| t.id)
+        .collect();
+    Ok((
+        one(parents, &format!("the branch {parent_branch}"))?,
+        one(replacements, &format!("pull request #{pr_number}"))?,
+    ))
+}
+
+/// What recording the child Task as superseded by merged pull request
+/// `pr_number` would do. Reads only.
+#[tauri::command]
+pub async fn preview_stack_supersession(
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    pr_number: u64,
+) -> Result<Preview, String> {
+    let child = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let (parent, replacement) = resolve_gui_identities(&state, child, pr_number).await?;
+    preview(&state, child, parent, replacement, pr_number, None).await
+}
+
+/// The identities the preview showed, given back to Apply.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownIdentities {
+    pub parent_tip: String,
+    pub child_tip: String,
+    pub merge_commit: String,
+    pub target_branch: String,
+}
+
+/// Record the supersession the person confirmed. Never publishes, approves or
+/// moves a Task.
+#[tauri::command]
+pub async fn apply_stack_supersession(
+    _gui: GuiMutation,
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    pr_number: u64,
+    shown: ShownIdentities,
+) -> Result<Outcome, String> {
+    let child = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let (parent_task, replacement_task) = resolve_gui_identities(&state, child, pr_number).await?;
+    let expected = Expected {
+        parent_task,
+        replacement_task,
+        parent_tip: shown.parent_tip,
+        child_tip: shown.child_tip,
+        pr_number,
+        merge_commit: shown.merge_commit,
+        target_branch: shown.target_branch,
+    };
+    apply(&state, child, &expected).await
 }
 
 #[cfg(test)]

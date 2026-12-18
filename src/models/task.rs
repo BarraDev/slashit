@@ -147,6 +147,14 @@ pub struct Task {
     /// The latest explicit publication of a commit to the pull request. Not an approval.
     #[serde(default)]
     pub pr_publication: Option<PrPublication>,
+    /// What the branch starts from, as the backend recorded it (`kind` and,
+    /// when stacked, `parent_branch`). Read only to know a Task is stacked.
+    #[serde(default)]
+    pub branch_origin: Option<serde_json::Value>,
+    /// The recorded disposition of a stacked candidate as superseded by a
+    /// merged pull request, if any. Mirrors the backend's `StackSupersession`.
+    #[serde(default)]
+    pub stack_supersession: Option<StackSupersessionRecord>,
     /// A request to open a pull request that SlashIt sent and never learned
     /// the outcome of. While it is set a pull request may exist that `pr_url`
     /// does not name. Mirrors the backend's `UnconfirmedPrCreate`.
@@ -186,7 +194,26 @@ pub struct Task {
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// The part of the backend's `StackSupersession` the drawer shows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StackSupersessionRecord {
+    pub phase: String,
+    pub pr_number: u64,
+    pub parent_ref: String,
+    pub child_ref: String,
+    pub target_branch: String,
+}
+
 impl Task {
+    /// Whether the branch was created on another Task's branch and still is.
+    pub fn is_stacked(&self) -> bool {
+        self.branch_origin
+            .as_ref()
+            .and_then(|o| o.get("kind"))
+            .and_then(|k| k.as_str())
+            == Some("stacked")
+    }
+
     /// The Task's pull request address, derived as the backend derives it
     /// (`authoritative_pr_url`). An approval answer is tagged with it, so a
     /// link that changed after the answer was read makes the answer unknown.

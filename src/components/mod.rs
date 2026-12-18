@@ -21,6 +21,7 @@ pub mod unconfirmed_pr;
 pub mod unconfirmed_pr_state;
 pub mod pr_status;
 pub mod restack_published;
+pub mod stack_supersession;
 pub mod task_activity;
 pub mod task_dependency;
 pub mod task_drawer;
