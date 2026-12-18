@@ -605,22 +605,56 @@ fn creates(mock: &MockGh) -> usize {
     mock.read_log().matches("\npr\ncreate\n").count()
 }
 
-/// An approved delivery that restacks replays the approved commits
-/// and publishes the rewritten tip. The approval still names the
-/// commit it was given for, and that is the commit the delivery was
-/// admitted against, so the re-check before `gh pr create` holds and
-/// exactly one pull request is opened.
+/// An approved delivery that restacks replays the approved commits onto the
+/// default branch, which gives the branch a different tip. The approval of
+/// the old tip stays in the history but does not cover the new one: nothing
+/// is pushed and no pull request is opened until a person approves the
+/// restacked commit, and then exactly one pull request is opened.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_approved_delivery_that_restacks_opens_exactly_one_pull_request() {
+async fn a_restack_retires_the_approval_and_a_fresh_one_publishes_the_new_tip() {
     let _guard = PATH_LOCK.lock().await;
     let (landed, mock, state, _tmp, task_id) = approved_restackable_task().await;
 
+    let error = create_pr_inner(&state, &task_id.to_string())
+        .await
+        .expect_err("the old approval does not cover the restacked commit");
+
+    let tip = local_tip(&landed);
+    assert_ne!(tip, landed.child_tip, "the branch was restacked");
+    assert!(error.contains("restacked") && error.contains(&tip), "{error}");
+    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
+    assert_eq!(landed.repo.remote_has_branch("task-branch"), None);
+    {
+        let tasks = state.task.tasks.read().await;
+        let task = &tasks[&task_id];
+        assert_eq!(task.status, TaskStatus::HumanReview);
+        assert!(!task.human_review.is_approved(), "the new candidate is undecided");
+        assert_eq!(task.human_review.entries.len(), 1, "the old approval is history");
+        assert_eq!(
+            task.human_review.entries[0].approved_tip.as_deref(),
+            Some(landed.child_tip.as_str())
+        );
+    }
+
+    // The old approval cannot be used again, and nothing was published.
+    let again = create_pr_inner(&state, &task_id.to_string())
+        .await
+        .expect_err("still undecided");
+    assert_eq!(creates(&mock), 0, "{again}");
+
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&task_id)
+        .unwrap()
+        .human_review
+        .approve(Some(tip.clone()), chrono::Utc::now());
     let result = create_pr_inner(&state, &task_id.to_string()).await;
 
     assert_eq!(result.as_deref(), Ok(CHILD_PR_URL), "{}", mock.read_log());
     assert_eq!(creates(&mock), 1, "{}", mock.read_log());
-    let tip = local_tip(&landed);
-    assert_ne!(tip, landed.child_tip, "the branch was restacked");
     assert_eq!(
         landed.repo.remote_has_branch("task-branch").as_deref(),
         Some(tip.as_str())
@@ -628,73 +662,7 @@ async fn an_approved_delivery_that_restacks_opens_exactly_one_pull_request() {
     let task = state.task.tasks.read().await[&task_id].clone();
     assert_eq!(task.pr_url.as_deref(), Some(CHILD_PR_URL));
     assert_eq!(task.pr_create_unconfirmed, None);
-}
-
-/// The same delivery, with the approval withdrawn after the restack
-/// and the push: no pull request is opened, the pushed rewritten tip
-/// stays, and nothing is left recorded as sent.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_approval_withdrawn_after_the_restack_and_push_opens_no_pull_request() {
-    let _guard = PATH_LOCK.lock().await;
-    let (landed, mock, state, _tmp, task_id) = approved_restackable_task().await;
-    let tasks = state.task.tasks.clone();
-    crate::commands::pr::after_record_hook::arm(
-        landed.repo.checkout.to_str().unwrap(),
-        move || {
-            tasks
-                .try_write()
-                .expect("no reader holds the task map in the window")
-                .get_mut(&task_id)
-                .expect("the task")
-                .human_review
-                .withdraw_approval();
-        },
-    );
-
-    let error = create_pr_inner(&state, &task_id.to_string())
-        .await
-        .expect_err("the approval is gone");
-
-    assert!(error.contains("no longer in Human Review"), "{error}");
-    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
-    let tip = local_tip(&landed);
-    assert_ne!(tip, landed.child_tip, "the branch was restacked");
-    assert_eq!(
-        landed.repo.remote_has_branch("task-branch").as_deref(),
-        Some(tip.as_str()),
-        "the verified push stands"
-    );
-    let task = state.task.tasks.read().await[&task_id].clone();
-    assert_eq!((task.pr_url, task.pr_create_unconfirmed), (None, None));
-}
-
-/// A different approved commit in the window is still refused after a
-/// restack: the delivery was admitted against the commit that was
-/// approved, not against whatever is approved now.
-#[tokio::test(flavor = "multi_thread")]
-async fn another_approved_commit_after_the_restack_opens_no_pull_request() {
-    let _guard = PATH_LOCK.lock().await;
-    let (landed, mock, state, _tmp, task_id) = approved_restackable_task().await;
-    let other = remote_main(&landed);
-    let tasks = state.task.tasks.clone();
-    crate::commands::pr::after_record_hook::arm(
-        landed.repo.checkout.to_str().unwrap(),
-        move || {
-            let mut tasks = tasks
-                .try_write()
-                .expect("no reader holds the task map in the window");
-            let review = &mut tasks.get_mut(&task_id).expect("the task").human_review;
-            review.withdraw_approval();
-            review.approve(Some(other), chrono::Utc::now());
-        },
-    );
-
-    let error = create_pr_inner(&state, &task_id.to_string())
-        .await
-        .expect_err("the approval covers another commit");
-
-    assert!(error.contains("different commit"), "{error}");
-    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
+    assert_eq!(task.human_review.entries.len(), 2);
 }
 
 /// With a merge commit the parent's own commits are on `main`

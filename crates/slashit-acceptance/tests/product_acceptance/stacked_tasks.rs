@@ -252,6 +252,14 @@ async fn stack_land_and_restack(
     }
 
     // --- The child's pull request ------------------------------------------------
+    open_board(driver, &project_id).await?;
+    open_reviewed_drawer(driver, &child).await?;
+    let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
+    if label != "Approve & Create PR" {
+        bail!("the drawer offers {label:?}, not Approve & Create PR");
+    }
+    click(driver, HR_APPROVE, "Approve & Create PR").await?;
+    refused_until_fresh_approval(driver, &child, gh, repository, &child_branch, &child_tip_before).await?;
     approve_and_open_the_pull_request(driver, &child, gh).await?;
     let settled = read_task(driver, &child).await?;
     if gh.create_attempts()? != 2 {
@@ -347,6 +355,42 @@ async fn approve_and_open_the_pull_request(driver: &WebDriver, task: &ExecutedTa
     await_task(driver, task, "PR Created", |t| status_of(t) == Some("pr_created")).await?;
     if gh.create_attempts()? != before + 1 {
         bail!("approving {} did not open exactly one pull request", task.title);
+    }
+    Ok(())
+}
+
+/// After an approval whose branch was restacked: the approval is kept as
+/// history, the new candidate is undecided, nothing was pushed and no pull
+/// request was created. Leaves the task awaiting a fresh Human approval.
+async fn refused_until_fresh_approval(
+    driver: &WebDriver,
+    task: &ExecutedTask,
+    gh: &FakeGh,
+    repository: &GitFixture,
+    branch: &str,
+    old_tip: &str,
+) -> Result<()> {
+    let shown = await_text(driver, HR_PR_ERROR, |t| t.contains("restacked"), "why the restacked candidate was not published").await?;
+    let now = read_task(driver, task).await?;
+    let new_tip = repository.branch_tip(branch)?.context("the restacked branch is gone")?;
+    let entries = now.pointer("/human_review/entries").and_then(Value::as_array).context("no review entries")?;
+    let arrivals = now.pointer("/human_review/arrivals").and_then(Value::as_u64).context("no arrivals")?;
+    if new_tip == old_tip
+        || !shown.contains(&new_tip)
+        || status_of(&now) != Some("human_review")
+        || entries.len() != 1
+        || entries[0].get("approved_tip").and_then(Value::as_str) != Some(old_tip)
+        || entries[0].get("arrival").and_then(Value::as_u64) == Some(arrivals)
+        || repository.remote_tip(branch)?.is_some()
+        || gh.pr_for(branch)?.is_some()
+    {
+        bail!("the old approval was not retired for the restacked candidate {new_tip}: {now}");
+    }
+    open_board(driver, &task.project_id).await?;
+    open_reviewed_drawer(driver, task).await?;
+    let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
+    if label != "Approve & Create PR" {
+        bail!("the restacked candidate is not awaiting a fresh approval: {label:?}");
     }
     Ok(())
 }
@@ -533,10 +577,16 @@ async fn supersede_and_restack(driver: &WebDriver, gh: &FakeGh, repository: &Git
     open_board(driver, &project_id).await?;
     open_reviewed_drawer(driver, &a).await?;
     click(driver, HR_RETRY_PR, "Retry Create PR").await?;
+    // The restack gave the branch a new tip: the old approval does not publish it.
+    refused_until_fresh_approval(driver, &a, gh, repository, &a_branch, &a_tip).await?;
+    approve_and_open_the_pull_request(driver, &a, gh).await?;
     let a_done = await_task(driver, &a, "PR Created", |t| status_of(t) == Some("pr_created")).await?;
-    // The earlier approval is the one that opened this pull request: nothing asked for a second.
-    if !approved_once(&a_done) {
-        bail!("the approval record is not the single original approval: {a_done}");
+    let entries = a_done.pointer("/human_review/entries").and_then(Value::as_array).context("no review entries")?;
+    if entries.len() != 2
+        || entries[0].get("approved_tip").and_then(Value::as_str) != Some(a_tip.as_str())
+        || entries[1].get("approved_tip").and_then(Value::as_str) != repository.branch_tip(&a_branch)?.as_deref()
+    {
+        bail!("the old approval was not kept as history beside the fresh one: {a_done}");
     }
     if a_done.pointer("/branch_origin/kind").and_then(Value::as_str) != Some("default_base")
         || a_done.get("base_commit").and_then(Value::as_str) != Some(landed.as_str())

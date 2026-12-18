@@ -7229,8 +7229,8 @@ fn refuse_unless_still_approved_now(state: &crate::AppState, task_id: Uuid) -> R
 /// Human Review without an approval. When the delivery was admitted against an
 /// approved commit (`bound`), the task's current approval must still cover
 /// exactly it; an approval that is gone is refused on that ground. `bound` is
-/// the approved commit, not the commit that was pushed: a restack publishes a
-/// rewritten tip while the approval keeps naming the commit it was given for.
+/// the approved commit. A restack closes the approval's arrival, so a delivery
+/// that restacked never reaches this step.
 /// Neither the push nor the lookups before this are an approval of this step.
 /// When the task map is locked at that instant the answer is unknown, so the
 /// step is refused. Nothing has been requested of GitHub when this refuses,
@@ -7910,7 +7910,7 @@ async fn create_pr_reserved(
     // A delivery with no re-authored tip is the approved path: its publish tip, when
     // there is one, is the commit a person approved and must be pushed by object ID.
     let approved_delivery = reauthored_tip.is_none();
-    let mut publish_tip = match reauthored_tip {
+    let publish_tip = match reauthored_tip {
         Some(tip) => Some(tip),
         None => approved_commit_for_delivery(state, task_uuid).await?,
     };
@@ -8019,15 +8019,20 @@ async fn create_pr_reserved(
     )
     .await?;
     if matches!(restacked, RestackOutcome::Restacked) && publish_tip.is_some() {
-        // The restack replayed the approved commits onto the default branch;
-        // what it left is what is published.
-        publish_tip = git_branch_tip(&working_dir, &task_branch_name).await?;
-        if publish_tip.is_none() {
-            return Err(
-                "The task's branch is missing after it was restacked, so nothing was pushed."
-                    .to_string(),
-            );
-        }
+        // The restack replayed the approved commits onto the default branch.
+        // That is a different commit than the one approved, and the restack
+        // closed the approval's arrival, so nothing is pushed until a person
+        // approves the commit it left.
+        let restacked_tip = git_branch_tip(&working_dir, &task_branch_name).await?;
+        return Err(match restacked_tip {
+            Some(tip) => format!(
+                "The task's branch was restacked onto the default branch, so it is now at {tip}, \
+                 which is not the commit you approved. Nothing was pushed and no pull request was \
+                 opened. Review the restacked commit in Human Review and approve it to continue."
+            ),
+            None => "The task's branch is missing after it was restacked, so nothing was pushed."
+                .to_string(),
+        });
     }
     if let (RestackOutcome::Unchanged(why), Some(landed)) = (&restacked, &base.landed_parent) {
         eprintln!(
@@ -9437,6 +9442,13 @@ async fn restack_onto_landed_parent(
                 });
                 if let Some(admission) = admission_rebound.as_ref() {
                     task.checkout_admission = Some(admission.clone());
+                }
+                // The replay gave the branch a new tip, so an approval of the
+                // old one does not cover it. Closing the arrival keeps the
+                // approval in the history and leaves the new candidate
+                // undecided until a person approves that exact commit.
+                if task.status == TaskStatus::HumanReview {
+                    task.human_review.withdraw_approval();
                 }
                 recorded.store(true, std::sync::atomic::Ordering::SeqCst);
             }
