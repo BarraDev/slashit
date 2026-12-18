@@ -370,7 +370,7 @@ async fn refused_until_fresh_approval(
     branch: &str,
     old_tip: &str,
 ) -> Result<()> {
-    let shown = await_text(driver, HR_PR_ERROR, |t| t.contains("restacked"), "why the restacked candidate was not published").await?;
+    let shown = await_text(driver, HR_ERROR, |t| t.contains("not the commit you approved"), "why the restacked candidate was not published").await?;
     let now = read_task(driver, task).await?;
     let new_tip = repository.branch_tip(branch)?.context("the restacked branch is gone")?;
     let entries = now.pointer("/human_review/entries").and_then(Value::as_array).context("no review entries")?;
@@ -428,6 +428,7 @@ const SUPERSESSION_APPLY: &str = "[data-testid=\"task-drawer-supersession-apply\
 const SUPERSESSION_RECORDED: &str = "[data-testid=\"task-drawer-supersession-recorded\"]";
 const SUPERSESSION_ERROR: &str = "[data-testid=\"task-drawer-supersession-error\"]";
 const SUPERSESSION_PREVIEW: &str = "[data-testid=\"task-drawer-supersession-preview-result\"]";
+const HR_ERROR: &str = "[data-testid=\"human-review-error\"]";
 const HR_PR_ERROR: &str = "[data-testid=\"human-review-pr-error\"]";
 const HR_RETRY_PR: &str = "[data-testid=\"human-review-retry-pr\"]";
 
