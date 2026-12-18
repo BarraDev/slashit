@@ -37,6 +37,10 @@ pub struct ModelSelection {
     /// What the composer shows: the confirmed value, or a choice awaiting its save.
     shown: String,
     version: u64,
+    /// True from the start of a save until it is confirmed or refused. Retry
+    /// and Send are blocked meanwhile; the flag changes in the same update as
+    /// the selection, so there is no window between the two.
+    pending: bool,
 }
 
 impl ModelSelection {
@@ -49,6 +53,7 @@ impl ModelSelection {
     pub fn begin_save(&mut self, chosen: String) -> u64 {
         self.version += 1;
         self.shown = chosen;
+        self.pending = true;
         self.version
     }
 
@@ -60,6 +65,7 @@ impl ModelSelection {
         }
         self.confirmed = Some(model.clone());
         self.shown = model;
+        self.pending = false;
         true
     }
 
@@ -70,7 +76,13 @@ impl ModelSelection {
             return false;
         }
         self.shown = self.confirmed.clone().unwrap_or_default();
+        self.pending = false;
         true
+    }
+
+    /// Whether a save is awaiting its result.
+    pub fn is_pending(&self) -> bool {
+        self.pending
     }
 
     /// The value the composer shows as selected.
@@ -98,9 +110,11 @@ pub fn CoordinatorModelSelector(
 ) -> impl IntoView {
     let state = RwSignal::new(ModelSelection::default());
     let (save_error, set_save_error) = signal(None::<String>);
-    let (saving, set_saving) = signal(false);
-
-    Effect::new(move |_| pending.set(saving.get()));
+    // Mirrors the selection's pending flag into the composer's guard right after
+    // every change to it, never later.
+    let sync_pending = move || {
+        let _ = pending.try_set(state.try_with_untracked(ModelSelection::is_pending).unwrap_or(false));
+    };
     on_cleanup(move || {
         let _ = pending.try_set(false);
     });
@@ -118,6 +132,7 @@ pub fn CoordinatorModelSelector(
                 Ok(Some(project)) => {
                     let model = project.coordinator_model.unwrap_or_default();
                     let _ = state.try_update(|s| s.confirm(ticket, model));
+                    sync_pending();
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -143,13 +158,13 @@ pub fn CoordinatorModelSelector(
 
     let save_project_id = project_id.clone();
     let on_model_change = Callback::new(move |chosen: String| {
-        if saving.get_untracked() {
+        if state.with_untracked(ModelSelection::is_pending) {
             return;
         }
         let ticket = state
             .try_update(|s| s.begin_save(chosen.clone()))
             .unwrap_or_default();
-        set_saving.set(true);
+        sync_pending();
         set_save_error.set(None);
         let pid = save_project_id.clone();
         spawn_local(async move {
@@ -157,11 +172,13 @@ pub fn CoordinatorModelSelector(
                 Ok(project) => {
                     let model = project.coordinator_model.unwrap_or_default();
                     let _ = state.try_update(|s| s.confirm(ticket, model));
+                    sync_pending();
                 }
                 Err(error) => {
                     // A refused save changed nothing: show the last confirmed value
                     // at once, then read the Project back as a separate best-effort step.
                     let _ = state.try_update(|s| s.refuse(ticket));
+                    sync_pending();
                     let message = match get_project(pid).await {
                         Ok(Some(project)) => {
                             let model = project.coordinator_model.unwrap_or_default();
@@ -174,7 +191,6 @@ pub fn CoordinatorModelSelector(
                     let _ = set_save_error.try_set(Some(message));
                 }
             }
-            let _ = set_saving.try_set(false);
         });
     });
 
@@ -210,7 +226,7 @@ pub fn CoordinatorModelSelector(
                 refreshable=false
                 loading=Signal::derive(move || picker.loading.get())
                 error=Signal::derive(move || picker.error.get())
-                disabled=Signal::derive(move || coordinator_live.get() || saving.get())
+                disabled=Signal::derive(move || coordinator_live.get() || state.with(ModelSelection::is_pending))
             />
             {move || (!picker.installed.get()).then(|| view! {
                 <p data-testid="coordinator-model-unavailable" class="mt-1 text-xs text-amber-200">
@@ -310,6 +326,41 @@ mod tests {
         assert!(!selection.confirm(load_ticket, "sonnet".to_string()));
         assert_eq!(selection.shown(), "haiku");
         assert!(selection.confirm(save_ticket, "haiku".to_string()));
+    }
+
+    /// Retry is blocked from the moment a save starts until it succeeds.
+    #[test]
+    fn retry_is_blocked_while_a_save_is_pending_and_allowed_after_success() {
+        use crate::components::conversation_composer::can_retry;
+        let mut selection = loaded("sonnet");
+        assert!(can_retry(false, selection.is_pending()));
+        let ticket = selection.begin_save("haiku".to_string());
+        assert!(!can_retry(false, selection.is_pending()));
+        assert!(selection.confirm(ticket, "haiku".to_string()));
+        assert!(can_retry(false, selection.is_pending()));
+    }
+
+    /// Retry is blocked while a save is pending and allowed after it is refused,
+    /// on the last confirmed model.
+    #[test]
+    fn retry_is_blocked_while_a_save_is_pending_and_allowed_after_refusal() {
+        use crate::components::conversation_composer::can_retry;
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("gpt-4".to_string());
+        assert!(!can_retry(false, selection.is_pending()));
+        assert!(selection.refuse(ticket));
+        assert!(can_retry(false, selection.is_pending()));
+        assert_eq!(selection.shown(), "sonnet");
+    }
+
+    /// A stale result neither releases nor blocks a newer pending save.
+    #[test]
+    fn a_stale_result_leaves_the_newer_pending_save_pending() {
+        let mut selection = loaded("sonnet");
+        let first = selection.begin_save("opus".to_string());
+        let _second = selection.begin_save("haiku".to_string());
+        assert!(!selection.refuse(first));
+        assert!(selection.is_pending());
     }
 
     /// A refusal from an earlier save must not undo a later save's selection.

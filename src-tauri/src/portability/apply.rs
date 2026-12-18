@@ -501,6 +501,8 @@ fn materialize(payload: Payload) -> Result<Materialized, BundleError> {
         updated_at: p.updated_at,
         removed_at: None,
         pr_review_defaults: Default::default(),
+        // Not portable: a local runtime choice the bundle does not carry, so an
+        // imported Project uses its agent model until one is chosen.
         coordinator_model: None,
     };
 
