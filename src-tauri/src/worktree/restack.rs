@@ -131,6 +131,27 @@ pub async fn git_entries(dir: &Path, args: &[&str]) -> Result<Vec<String>, Strin
     Ok(entries)
 }
 
+/// `git <args>` in `dir` for a NUL-separated listing (`-z`), its entries as
+/// raw bytes: a path is not required to be UTF-8, and a lossy conversion would
+/// make two different paths look alike.
+pub async fn git_entries_bytes(dir: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
+    let output = run_unless_fetch(dir, args, &[])
+        .await
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut entries: Vec<Vec<u8>> = output.stdout.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+    if entries.last().is_some_and(Vec::is_empty) {
+        entries.pop();
+    }
+    Ok(entries)
+}
+
 /// `git <args>` in `dir`, its stdout on success and its stderr otherwise.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let ran = run(dir, args, &[]).await?;

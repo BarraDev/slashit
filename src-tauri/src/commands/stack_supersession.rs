@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::commands::gui_admission::GuiMutation;
 use crate::commands::candidate_recovery::{
-    checkout_of_repository, diff_names, full_oid, ownership_blockers, task_of, write,
+    checkout_of_repository, full_oid, ownership_blockers, task_of, write, WriteFailure,
 };
 use crate::domain::task::{StackSupersession, StackSupersessionPhase};
 use crate::domain::{BranchOrigin, Task, TaskStatus};
@@ -120,6 +120,7 @@ thread_local! {
     pub(crate) static CRASH_AFTER: std::cell::Cell<Option<Stage>> = const { std::cell::Cell::new(None) };
     /// What the merged-pull-request lookup answers in a test (never `gh`).
     pub(crate) static PR_ASKED: std::cell::RefCell<Vec<(u64, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static REPO_SLUG: std::cell::RefCell<Option<Result<String, String>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static PR_LOOKUP: std::cell::RefCell<Option<Result<String, String>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -129,6 +130,15 @@ fn crash_after(stage: Stage) -> Result<(), String> {
         return Err(format!("injected crash after {stage:?}"));
     }
     Ok(())
+}
+
+/// `owner/name` of the repository `gh` resolves for `repo`.
+async fn repo_slug(repo: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(answer) = REPO_SLUG.with(|l| l.borrow().clone()) {
+        return answer;
+    }
+    crate::commands::pr::repo_slug_for_task(&repo.to_string_lossy()).await
 }
 
 async fn merged_commit_of(
@@ -147,31 +157,50 @@ async fn merged_commit_of(
         .await
 }
 
-/// The Git entry (`mode type object`) `path` has in `commit`, `None` if absent.
-async fn entry_at(repo: &Path, commit: &str, path: &str) -> Result<Option<String>, String> {
-    let listed = restack::git_text(repo, &["ls-tree", commit, "--", path]).await?;
-    Ok(listed
-        .lines()
-        .next()
-        .and_then(|l| l.split_once('\t'))
-        .map(|(entry, _)| entry.to_string()))
+/// The paths `a..b` changes, exactly as Git names them: raw bytes, so a path
+/// that is not UTF-8 (or that a lossy conversion would merge with another) is
+/// never mistaken for a different one.
+async fn changed_paths(repo: &Path, a: &str, b: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut paths = restack::git_entries_bytes(
+        repo,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            a,
+            b,
+        ],
+    )
+    .await?;
+    paths.sort();
+    Ok(paths)
 }
 
 /// Paths the child's own delta (`base..tip`) changes that the merge commit
 /// does not hold exactly as the child's tip does: the child's unique work.
+/// Compared as two literal path sets (what the delta changes, and what still
+/// differs between the merge commit and the tip), so no path is ever passed
+/// back to Git as a pathspec, where a glob or magic prefix would be
+/// interpreted.
 async fn uncovered_paths(
     repo: &Path,
     base: &str,
     tip: &str,
     merge_commit: &str,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut covered = Vec::new();
-    let mut unique = Vec::new();
-    for path in diff_names(repo, base, tip).await? {
-        if entry_at(repo, tip, &path).await? == entry_at(repo, merge_commit, &path).await? {
-            covered.push(path);
+    let delta = changed_paths(repo, base, tip).await?;
+    let differing: std::collections::HashSet<Vec<u8>> =
+        changed_paths(repo, merge_commit, tip).await?.into_iter().collect();
+    let shown = |p: Vec<u8>| String::from_utf8_lossy(&p).into_owned();
+    let (mut covered, mut unique) = (Vec::new(), Vec::new());
+    for path in delta {
+        if differing.contains(&path) {
+            unique.push(shown(path));
         } else {
-            unique.push(path);
+            covered.push(shown(path));
         }
     }
     Ok((covered, unique))
@@ -355,43 +384,76 @@ async fn observe_facts(
             "The child Task is not recorded as stacked on {parent_branch}."
         ));
     }
-    // Another Task on the same branch or another stacked dependent would make
-    // the restack's ownership uncertain: this operation covers exactly one.
-    {
+    // Another Task of this repository on the same branch would make the
+    // restack's ownership uncertain: this operation covers exactly one. A Task
+    // of another repository with the same branch name is unrelated.
+    let siblings: Vec<Task> = {
         let tasks = state.task.tasks.read().await;
-        for other in tasks.values().filter(|t| t.id != child.id && t.id != parent_id) {
-            let clash = other.branch_name.as_deref() == Some(child_branch.as_str())
-                || other.branch_name.as_deref() == Some(parent_branch.as_str());
-            if clash {
+        let projects = state.project.projects.read().await;
+        let own = projects.get(&child.project_id);
+        tasks
+            .values()
+            .filter(|t| t.id != child.id && t.id != parent_id)
+            .filter(|t| match (own, projects.get(&t.project_id)) {
+                (Some(a), Some(b)) => same_repository(a, b),
+                _ => false,
+            })
+            .cloned()
+            .collect()
+    };
+    for other in &siblings {
+        let clash = other.branch_name.as_deref() == Some(child_branch.as_str())
+            || other.branch_name.as_deref() == Some(parent_branch.as_str());
+        if clash {
+            p.refusals.push(format!(
+                "Task \"{}\" ({}) also records one of these branches, so the owner is not certain.",
+                other.title, other.id
+            ));
+        }
+    }
+    // The pull request's identity comes from the replacement Task that owns
+    // it, not from the parent's recorded history.
+    let Some((pr_head, pr_repo)) =
+        replacement_head(state, child, &parent, replacement_id, pr_number, p).await?
+    else {
+        return Ok(None);
+    };
+    // A Task of this repository stacked on either branch would be stranded by
+    // the restack.
+    for other in &siblings {
+        if let Some(BranchOrigin::Stacked { parent_branch: on }) = &other.branch_origin {
+            if *on == child_branch || *on == parent_branch {
                 p.refusals.push(format!(
-                    "Task \"{}\" ({}) also records one of these branches, so the owner is not certain.",
+                    "Task \"{}\" ({}) is stacked on {on}, so it would be stranded.",
                     other.title, other.id
                 ));
             }
         }
     }
-    // The pull request's identity comes from the replacement Task that owns
-    // it, not from the parent's recorded history.
-    let Some(pr_head) = replacement_head(state, child, &parent, replacement_id, pr_number, p).await?
-    else {
-        return Ok(None);
-    };
-    // A Task stacked on either branch would be stranded by the restack.
-    {
-        let tasks = state.task.tasks.read().await;
-        for other in tasks.values().filter(|t| t.id != child.id && t.id != parent_id) {
-            if let Some(BranchOrigin::Stacked { parent_branch: on }) = &other.branch_origin {
-                if *on == child_branch || *on == parent_branch {
-                    p.refusals.push(format!(
-                        "Task \"{}\" ({}) is stacked on {on}, so it would be stranded.",
-                        other.title, other.id
-                    ));
-                }
-            }
-        }
-    }
 
     let repo = PathBuf::from(crate::commands::pr::resolve_repository_dir(state, child.id).await?);
+    // The replacement's recorded pull request must be in the repository `gh`
+    // names here, not merely carry the same number.
+    match repo_slug(&repo).await {
+        Ok(slug) if slug.eq_ignore_ascii_case(&pr_repo) => {}
+        Ok(slug) => p.refusals.push(format!(
+            "The replacement Task's pull request #{pr_number} is in {pr_repo}, not in this repository ({slug})."
+        )),
+        Err(e) => p.refusals.push(format!(
+            "The repository of pull request #{pr_number} could not be confirmed: {e}"
+        )),
+    }
+    // A parent branch already on origin is never restacked by pull request
+    // creation, so recording a supersession for it could not be consumed.
+    match crate::commands::pr::remote_branch_commit(&repo.to_string_lossy(), &parent_branch).await {
+        Ok(None) => {}
+        Ok(Some(_)) => p.refusals.push(format!(
+            "The parent's branch {parent_branch} is already on origin, so pull request creation never restacks it."
+        )),
+        Err(e) => p.refusals.push(format!(
+            "Whether {parent_branch} is on origin could not be confirmed: {e}"
+        )),
+    }
     let (parent_ref, child_ref) = (
         format!("refs/heads/{parent_branch}"),
         format!("refs/heads/{child_branch}"),
@@ -504,7 +566,7 @@ async fn replacement_head(
     replacement_id: Uuid,
     pr_number: u64,
     p: &mut Preview,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, String)>, String> {
     if replacement_id == child.id || replacement_id == parent.id {
         p.refusals.push("The replacement Task must be neither the child nor the parent.".into());
         return Ok(None);
@@ -513,12 +575,19 @@ async fn replacement_head(
         p.refusals.push("The replacement Task is not on the board.".into());
         return Ok(None);
     };
-    let owns = replacement
+    let recorded = replacement
         .pr_url
         .as_deref()
-        .and_then(crate::commands::pr::parse_pr_url_to_ref)
-        .is_some_and(|r| matches!(r, crate::domain::task::ExternalRef::GithubPr { number, .. } if u64::from(number) == pr_number));
-    if !owns {
+        .and_then(crate::commands::pr::parse_pr_url_to_ref);
+    let pr_repo = match &recorded {
+        Some(crate::domain::task::ExternalRef::GithubPr { number, repo, .. })
+            if u64::from(*number) == pr_number =>
+        {
+            Some(repo.clone())
+        }
+        _ => None,
+    };
+    if pr_repo.is_none() {
         p.refusals.push(format!(
             "The replacement Task does not record pull request #{pr_number} as its own."
         ));
@@ -543,7 +612,7 @@ async fn replacement_head(
             "The parent Task is not recorded as stacked on the replacement's branch {head}."
         ));
     }
-    Ok(Some(head))
+    Ok(Some((head, pr_repo.unwrap_or_default())))
 }
 
 fn matches_expected(rec: &StackSupersession, e: &Expected) -> bool {
@@ -718,7 +787,12 @@ pub async fn apply(
             false
         })
         .await
-        .map_err(|e| format!("The supersession was not recorded, so nothing was changed: {e}"))?;
+        .map_err(|e| match e {
+            WriteFailure::PublishedNotDurable(_) => format!(
+                "The supersession intent is recorded, but it could not be confirmed durable ({e}); no Git change was made. Apply again to confirm it and continue."
+            ),
+            _ => format!("The supersession was not recorded, so nothing was changed: {e}"),
+        })?;
     } else {
         let id = rec.id;
         write(state, child_id, move |t| {
@@ -758,7 +832,14 @@ pub async fn apply(
         _ => false,
     })
     .await
-    .map_err(|e| format!("Both candidates are archived but the disposition was not durably recorded ({e}); apply again."))?;
+    .map_err(|e| match e {
+        WriteFailure::PublishedNotDurable(_) => format!(
+            "Both candidates are archived and the disposition is recorded, but it could not be confirmed durable ({e}); apply again to confirm it."
+        ),
+        _ => format!(
+            "Both candidates are archived but the disposition was not recorded ({e}); apply again."
+        ),
+    })?;
     let done = task_of(state, child_id)
         .await?
         .stack_supersession
@@ -766,10 +847,21 @@ pub async fn apply(
     Ok(Outcome { child_task: child_id, supersession: done, already_done: false, resumed })
 }
 
+/// A superseded child held for the length of the parent's rewrite: its
+/// lifecycle lease and PR side-effect reservation keep a run, a Stop, a
+/// publication or another disposition from touching it until this is dropped.
+pub(crate) struct HeldChild {
+    pub id: Uuid,
+    pub branch: String,
+    _lease: crate::lifecycle::LifecycleLease,
+    _reservation: Option<crate::queue::PrHelperLease>,
+}
+
 /// The children of `parent_task`'s `branch` whose recorded supersession still
-/// holds exactly, for the restack of that branch (at `tip`, onto `onto`): the
-/// child Task and its branch. Every recorded identity is read again; a child
-/// failing any of it is simply absent, and keeps blocking.
+/// holds exactly, for the restack of that branch (at `tip`, onto `onto`).
+/// Every recorded identity is read again; a child failing any of it is simply
+/// absent, and keeps blocking. A child is only returned once it is held (see
+/// [`HeldChild`]); one that is busy right now is not waited for, and blocks.
 pub(crate) async fn verified_superseded_children(
     state: &crate::AppState,
     repo: &Path,
@@ -777,23 +869,35 @@ pub(crate) async fn verified_superseded_children(
     branch: &str,
     tip: &str,
     onto: &str,
-) -> Result<Vec<(Uuid, String)>, String> {
-    let candidates: Vec<Task> = state
-        .task
-        .tasks
-        .read()
-        .await
-        .values()
-        .filter(|t| {
-            t.id != parent_task
-                && matches!(&t.branch_origin, Some(BranchOrigin::Stacked { parent_branch }) if parent_branch == branch)
-                && t.stack_supersession.is_some()
-        })
-        .cloned()
-        .collect();
-    let mut verified = Vec::new();
-    for child in candidates {
-        let Some(rec) = child.stack_supersession.as_ref() else { continue };
+) -> Result<Vec<HeldChild>, String> {
+    let candidates: Vec<Uuid> = {
+        let tasks = state.task.tasks.read().await;
+        let projects = state.project.projects.read().await;
+        let parent_project = tasks
+            .get(&parent_task)
+            .and_then(|t| projects.get(&t.project_id).cloned());
+        let ids = tasks
+            .values()
+            .filter(|t| {
+                t.id != parent_task
+                    && matches!(&t.branch_origin, Some(BranchOrigin::Stacked { parent_branch }) if parent_branch == branch)
+                    && t.stack_supersession.is_some()
+                    && match (&parent_project, projects.get(&t.project_id)) {
+                        (Some(a), Some(b)) => same_repository(a, b),
+                        _ => false,
+                    }
+            })
+            .map(|t| t.id)
+            .collect();
+        ids
+    };
+    let mut held = Vec::new();
+    for id in candidates {
+        // Held first, then read: what is verified is what stays true.
+        let Some(lease) = state.task_lifecycle_locks.try_acquire(id).await else { continue };
+        let Ok(reservation) = reserve(state, id).await else { continue };
+        let Ok(child) = task_of(state, id).await else { continue };
+        let Some(rec) = child.stack_supersession.clone() else { continue };
         let holds = rec.phase == StackSupersessionPhase::Superseded
             && rec.parent_task == parent_task
             && rec.parent_branch == branch
@@ -802,7 +906,6 @@ pub(crate) async fn verified_superseded_children(
             && child.base_commit.as_deref() == Some(rec.child_base_commit.as_str())
             && child.status == TaskStatus::HumanReview
             && child.pr_url.is_none()
-            && ownership_blockers(state, child.id).await.is_empty()
             && restack::exact_ref(repo, &rec.parent_ref).await?.as_deref() == Some(rec.parent_tip.as_str())
             && restack::exact_ref(repo, &rec.child_ref).await?.as_deref() == Some(rec.child_tip.as_str())
             && restack::exact_ref(repo, &format!("refs/heads/{}", rec.child_branch)).await?.as_deref()
@@ -818,11 +921,30 @@ pub(crate) async fn verified_superseded_children(
         }
         let mut dirty = Vec::new();
         checkout_refusals(repo, "child", child.worktree_path.as_deref(), &rec.child_branch, &rec.child_tip, &mut dirty).await?;
-        if dirty.is_empty() {
-            verified.push((child.id, rec.child_branch.clone()));
+        if !dirty.is_empty() {
+            continue;
         }
+        // The record may be visible in memory without being confirmed durable;
+        // the restack rewrites Git, so it is confirmed first (a save of the
+        // same board). One that cannot be confirmed does not count.
+        let rec_id = rec.id;
+        let confirmed = write(state, id, move |t| {
+            t.stack_supersession
+                .as_ref()
+                .is_some_and(|r| r.id == rec_id && r.phase == StackSupersessionPhase::Superseded)
+        })
+        .await;
+        if confirmed.is_err() {
+            continue;
+        }
+        held.push(HeldChild {
+            id,
+            branch: rec.child_branch.clone(),
+            _lease: lease,
+            _reservation: reservation,
+        });
     }
-    Ok(verified)
+    Ok(held)
 }
 
 /// The parent and replacement Tasks the desktop operation names, found from

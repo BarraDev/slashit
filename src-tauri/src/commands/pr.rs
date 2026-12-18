@@ -8018,7 +8018,10 @@ async fn create_pr_reserved(
         publish_tip.as_deref(),
     )
     .await?;
-    if matches!(restacked, RestackOutcome::Restacked) && publish_tip.is_some() {
+    if matches!(
+        restacked,
+        RestackOutcome::Restacked { past_superseded } if past_superseded || publish_tip.is_some()
+    ) {
         // The restack replayed the approved commits onto the default branch.
         // That is a different commit than the one approved, and the restack
         // closed the approval's arrival, so nothing is pushed until a person
@@ -8924,7 +8927,12 @@ enum RestackOutcome {
     Unchanged(String),
     /// The branch was replayed onto the default branch, and the task
     /// records that it now starts there.
-    Restacked,
+    Restacked {
+        /// The restack went past a stacked child recorded as superseded, so
+        /// the rewritten candidate needs its own fresh review whatever the
+        /// Task's column or approval history.
+        past_superseded: bool,
+    },
 }
 
 /// The fields `gh pr view` is asked for about a landed parent's pull request.
@@ -9352,7 +9360,9 @@ async fn restack_onto_landed_parent(
         state, repo, task_uuid, branch, &tip, &onto,
     )
     .await?;
-    let superseded_ids: Vec<Uuid> = superseded.iter().map(|(id, _)| *id).collect();
+    // Held until this function returns, so the children stay as verified
+    // through the rewrite.
+    let superseded_ids: Vec<Uuid> = superseded.iter().map(|c| c.id).collect();
     if let Some((title, id, dependent_branch)) =
         stacked_dependent(state, task_uuid, branch, &superseded_ids).await
     {
@@ -9367,7 +9377,7 @@ async fn restack_onto_landed_parent(
             b != &branch_ref
                 && !superseded
                     .iter()
-                    .any(|(_, child_branch)| *b == format!("refs/heads/{child_branch}"))
+                    .any(|c| *b == format!("refs/heads/{}", c.branch))
         })
     {
         return Err(strands(format!(
@@ -9447,9 +9457,9 @@ async fn restack_onto_landed_parent(
                 // old one does not cover it. Closing the arrival keeps the
                 // approval in the history and leaves the new candidate
                 // undecided until a person approves that exact commit.
-                if task.status == TaskStatus::HumanReview {
-                    task.human_review.withdraw_approval();
-                }
+                // Whatever column the Task is in: an approval of the old tip
+                // never stands for the rewritten one.
+                task.human_review.withdraw_approval();
                 recorded.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -9477,7 +9487,9 @@ async fn restack_onto_landed_parent(
             repo.display()
         );
     }
-    Ok(RestackOutcome::Restacked)
+    Ok(RestackOutcome::Restacked {
+        past_superseded: !superseded.is_empty(),
+    })
 }
 
 /// A task of the same repository, other than `task_uuid`, that is stacked on
@@ -9908,7 +9920,7 @@ async fn remote_branch_exists(working_dir: &str, branch: &str) -> Result<bool, S
 
 /// The commit `origin`'s branch `branch` is at, asked of the remote itself;
 /// `None` when the remote has no such branch.
-async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
+pub(crate) async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
     let mut git_args: Vec<String> = Vec::new();
     if let Some(git_dir) = jj_git_dir_arg(working_dir).await? {
@@ -11635,7 +11647,7 @@ pub async fn refresh_task_pr_state(
 /// `gh` names in its working directory. A linked Issue or pull request may be
 /// in another repository, so it says nothing about where this Task's pull
 /// request belongs.
-async fn repo_slug_for_task(working_dir: &str) -> Result<String, String> {
+pub(crate) async fn repo_slug_for_task(working_dir: &str) -> Result<String, String> {
     let output = crate::host_process::tokio_command(program("gh"))
         .args(["repo", "view", "--json", "nameWithOwner"])
         .current_dir(working_dir)

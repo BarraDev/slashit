@@ -86,6 +86,9 @@ async fn fixture() -> Fixture {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "PR 457 (squash)"]);
     let merge = git(&repo, &["rev-parse", "HEAD"]);
+    let origin = tmp.path().join("origin.git");
+    git(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
     git(&repo, &["update-ref", "refs/remotes/origin/main", &merge]);
     git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
 
@@ -150,6 +153,7 @@ async fn fixture() -> Fixture {
     }
     state.storage.save_project_tasks(project_id, &[parent, child, replacement]).expect("seed board");
     PR_LOOKUP.with(|l| *l.borrow_mut() = Some(Ok(merge.clone())));
+    REPO_SLUG.with(|l| *l.borrow_mut() = Some(Ok("org/repo".to_string())));
     CRASH_AFTER.with(|c| c.set(None));
     PR_ASKED.with(|a| a.borrow_mut().clear());
     Fixture { _tmp: tmp, state, repo, parent_wt, child_wt, parent_id, child_id, replacement_id, replacement_branch, parent_branch, child_branch, parent_tip, child_tip, merge }
@@ -188,6 +192,9 @@ impl Fixture {
         verified_superseded_children(&self.state, &self.repo, self.parent_id, &self.parent_branch, &tip, &self.merge)
             .await
             .unwrap()
+            .into_iter()
+            .map(|c| (c.id, c.branch.clone()))
+            .collect()
     }
 }
 
@@ -313,6 +320,8 @@ async fn an_unconfirmable_board_writes_nothing_to_git() {
         let _fault = fault::fail_every(FsStage::SyncDirectory, std::io::ErrorKind::Unsupported);
         let err = apply(&f.state, f.child_id, &f.expected()).await.unwrap_err();
         assert!(err.contains("could not be synchronized"), "{err}");
+        // The record is visible, so the message must not claim nothing was recorded.
+        assert!(err.contains("intent is recorded") && !err.contains("not recorded"), "{err}");
         assert_eq!(f.refs(), refs);
         let err = apply(&f.state, f.child_id, &f.expected()).await.unwrap_err();
         assert!(err.contains("durable"), "{err}");
@@ -414,6 +423,119 @@ async fn a_separate_downstream_task_stacked_on_the_child_is_refused() {
         serde_json::to_value(parent_before).unwrap()
     );
     assert!(f.child_wt.is_dir() && f.parent_wt.is_dir());
+}
+
+/// A path that a lossy conversion or a glob would confuse with another is
+/// compared literally and byte for byte.
+#[tokio::test]
+async fn coverage_compares_literal_byte_exact_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let repo = tmp.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    let base = commit(repo, "README.md", "base\n", "init");
+    let name = |b: &[u8]| repo.join(std::ffi::OsStr::from_bytes(b));
+    for (n, body) in [(&b"\xff1"[..], "X"), (&b"\xfe1"[..], "X"), (&b"a*b"[..], "G"), (&b"[ab]"[..], "G"), (&b":colon"[..], "C")] {
+        std::fs::write(name(n), body).unwrap();
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "tip"]);
+    let tip = git(repo, &["rev-parse", "HEAD"]);
+    // The merge commit holds the same content for all but `\xfe1` (another
+    // byte that a lossy conversion would render like `\xff1`) and `[ab]`.
+    git(repo, &["checkout", "-q", "-b", "merged", &base]);
+    for (n, body) in [(&b"\xff1"[..], "X"), (&b"\xfe1"[..], "DIFFERENT"), (&b"a*b"[..], "G"), (&b"[ab]"[..], "OTHER"), (&b"ab"[..], "G"), (&b":colon"[..], "C")] {
+        std::fs::write(name(n), body).unwrap();
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "merge"]);
+    let merge = git(repo, &["rev-parse", "HEAD"]);
+    let (covered, unique) = uncovered_paths(repo, &base, &tip, &merge).await.unwrap();
+    assert_eq!(covered.len(), 3, "{covered:?}");
+    assert_eq!(unique.len(), 2, "{unique:?}");
+    assert!(unique.iter().any(|p| p == "[ab]") && covered.iter().any(|p| p == "a*b"));
+    assert!(covered.iter().any(|p| p == ":colon"), "{covered:?}");
+}
+
+/// While the parent's rewrite runs, the child it verified stays leased and
+/// reserved: nothing else can take it.
+#[tokio::test]
+async fn a_verified_child_is_held_through_the_rewrite() {
+    let f = fixture().await;
+    apply(&f.state, f.child_id, &f.expected()).await.unwrap();
+    let tip = git(&f.repo, &["rev-parse", &format!("refs/heads/{}", f.parent_branch)]);
+    let held = verified_superseded_children(&f.state, &f.repo, f.parent_id, &f.parent_branch, &tip, &f.merge)
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(f.state.task_lifecycle_locks.try_acquire(f.child_id).await.is_none());
+    // A second look while it is held does not wait and does not count it.
+    let again = verified_superseded_children(&f.state, &f.repo, f.parent_id, &f.parent_branch, &tip, &f.merge)
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    drop(held);
+    assert!(f.state.task_lifecycle_locks.try_acquire(f.child_id).await.is_some());
+    assert_eq!(f.verified().await.len(), 1);
+}
+
+/// A record whose durability cannot be confirmed never unblocks the restack.
+#[tokio::test]
+async fn an_unconfirmable_record_does_not_unblock_the_restack() {
+    use slashit_durable_fs::{fault, Stage as FsStage};
+    let f = fixture().await;
+    apply(&f.state, f.child_id, &f.expected()).await.unwrap();
+    let _fault = fault::fail_every(FsStage::SyncDirectory, std::io::ErrorKind::Unsupported);
+    assert!(f.verified().await.is_empty());
+    assert!(f.state.task_lifecycle_locks.try_acquire(f.child_id).await.is_some());
+}
+
+#[tokio::test]
+async fn a_parent_already_on_origin_is_refused() {
+    let f = fixture().await;
+    git(&f.repo, &["push", "-q", "origin", &format!("refs/heads/{0}:refs/heads/{0}", f.parent_branch)]);
+    f.refuse("already on origin").await;
+}
+
+#[tokio::test]
+async fn tasks_of_another_repository_do_not_block_or_count() {
+    let f = fixture().await;
+    let (other_project, other_repository) = (Uuid::new_v4(), Uuid::new_v4());
+    {
+        let mut projects = f.state.project.projects.write().await;
+        let mut p = projects[&f.child().await.project_id].clone();
+        p.id = other_project;
+        p.repository_id = Some(other_repository);
+        projects.insert(other_project, p);
+    }
+    // Same branch names and a stacked dependent, but in another repository.
+    let mut same_name = create_test_task_full("same name", other_project, TaskStatus::Backlog, 0);
+    same_name.branch_name = Some(f.child_branch.clone());
+    let mut dependent = create_test_task_full("dependent", other_project, TaskStatus::Backlog, 0);
+    dependent.branch_name = Some("task-elsewhere".into());
+    dependent.branch_origin = Some(BranchOrigin::Stacked { parent_branch: f.child_branch.clone() });
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        tasks.insert(same_name.id, same_name);
+        tasks.insert(dependent.id, dependent);
+    }
+    apply(&f.state, f.child_id, &f.expected()).await.unwrap();
+}
+
+/// The replacement's recorded pull request must be in this repository: a
+/// foreign repository's pull request with the same number and branch is refused.
+#[tokio::test]
+async fn a_foreign_repository_replacement_is_refused() {
+    let f = fixture().await;
+    let id = f.replacement_id;
+    crate::lifecycle::record(&f.state.task.tasks, &f.state.storage, id, &|s: &mut HashMap<Uuid, Task>| {
+        s.get_mut(&id).unwrap().pr_url = Some("https://github.com/other/repo/pull/457".into())
+    })
+    .await
+    .unwrap();
+    f.refuse("not in this repository").await;
+    REPO_SLUG.with(|l| *l.borrow_mut() = Some(Err("gh unavailable".into())));
+    f.refuse("could not be confirmed").await;
 }
 
 struct IpcApp(crate::AppState);

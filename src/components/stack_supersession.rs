@@ -36,6 +36,21 @@ pub fn StackSupersessionPanel(
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
 
+    // A record names its pull request, so closing and reopening the Drawer
+    // leaves the retry (including confirming durability of a recorded
+    // supersession) reachable: the number is read back from it.
+    Effect::new(move |_| {
+        let unfinished = task.with(|t| {
+            t.as_ref()
+                .and_then(|t| t.stack_supersession.clone())
+        });
+        if let Some(rec) = unfinished {
+            if number.get_untracked().is_empty() {
+                number.set(rec.pr_number.to_string());
+            }
+        }
+    });
+
     let look = move |_| {
         if busy.get_untracked() {
             return;
@@ -81,6 +96,28 @@ pub fn StackSupersessionPanel(
         });
     };
 
+    let number_row = move || {
+        view! {
+            <div class="flex gap-2 items-center">
+                <input
+                    data-testid="task-drawer-supersession-number"
+                    class="w-28 px-2 py-1 rounded-md text-xs bg-white/5 text-white/90"
+                    placeholder="PR number"
+                    prop:value=move || number.get()
+                    on:input=move |ev| number.set(event_target_value(&ev))
+                />
+                <button
+                    data-testid="task-drawer-supersession-preview"
+                    class="px-2 py-1 rounded-md text-xs bg-white/10 text-white/80 hover:bg-white/15 disabled:opacity-50"
+                    disabled=move || busy.get()
+                    on:click=look
+                >
+                    "Check"
+                </button>
+            </div>
+        }
+    };
+
     view! {
         <Show when=move || task.with(|t| t.as_ref().is_some_and(relevant))>
             <section data-testid="task-drawer-supersession" class="rounded-lg border border-white/10 bg-white/[0.03] p-3 space-y-2">
@@ -90,7 +127,9 @@ pub fn StackSupersessionPanel(
                         <div data-testid="task-drawer-supersession-recorded" class="space-y-1 text-xs text-white/70 break-words">
                             <p>{format!("Superseded by merged pull request #{} into {}. This Task's own pull request was not delivered, and its approvals are unchanged.", rec.pr_number, rec.target_branch)}</p>
                             <p>{format!("Archived tips: {} and {}", rec.parent_ref, rec.child_ref)}</p>
+                            <p>"If saving it could not be confirmed, check it again to confirm."</p>
                         </div>
+                        {number_row()}
                     }.into_any(),
                     recorded => view! {
                         <p class="text-xs text-white/70">
@@ -100,23 +139,7 @@ pub fn StackSupersessionPanel(
                                 "This Task is stacked on a parent whose restack it blocks. If a merged pull request already delivers its work, record that here."
                             }}
                         </p>
-                        <div class="flex gap-2 items-center">
-                            <input
-                                data-testid="task-drawer-supersession-number"
-                                class="w-28 px-2 py-1 rounded-md text-xs bg-white/5 text-white/90"
-                                placeholder="PR number"
-                                prop:value=move || number.get()
-                                on:input=move |ev| number.set(event_target_value(&ev))
-                            />
-                            <button
-                                data-testid="task-drawer-supersession-preview"
-                                class="px-2 py-1 rounded-md text-xs bg-white/10 text-white/80 hover:bg-white/15 disabled:opacity-50"
-                                disabled=move || busy.get()
-                                on:click=look
-                            >
-                                "Check"
-                            </button>
-                        </div>
+                        {number_row()}
                     }.into_any(),
                 }}
                 {move || error.get().map(|e| view! {

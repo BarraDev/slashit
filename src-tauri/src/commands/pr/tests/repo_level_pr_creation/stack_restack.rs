@@ -3923,11 +3923,12 @@ async fn a_superseded_child_lets_the_parent_restack_and_nothing_else_moves() {
     let landed = land(Spec::new(Landing::Squash));
     let co = &landed.repo.checkout;
     git(co, &["fetch", "-q", "origin"]);
-    let mock = MockGh::setup_answering(
-        CHILD_PR_URL,
-        r#"{"state":"OPEN"}"#,
-        &merged_parent_answers(&landed),
-    );
+    let mut answers = merged_parent_answers(&landed);
+    answers.push((
+        "repo view --json nameWithOwner".to_string(),
+        r#"printf '%s' '{"nameWithOwner":"testorg/testrepo"}'"#.to_string(),
+    ));
+    let mock = MockGh::setup_answering(CHILD_PR_URL, r#"{"state":"OPEN"}"#, &answers);
     let (state, _tmp) = build_test_state().await;
     let parent_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
     let project_id = state.task.tasks.read().await[&parent_id].project_id;
@@ -3959,6 +3960,18 @@ async fn a_superseded_child_lets_the_parent_restack_and_nothing_else_moves() {
         tasks.insert(child_id, child);
     }
 
+    // The parent is Done (not Human Review) and holds an approval of its old
+    // tip: the restack must still retire it.
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&parent_id)
+        .unwrap()
+        .human_review
+        .approve(Some(landed.child_tip.clone()), chrono::Utc::now());
+
     // Without the disposition the child strands the restack.
     let blocked = create_pr_inner(&state, &parent_id.to_string()).await.unwrap_err();
     assert!(blocked.contains("child"), "{blocked}");
@@ -3980,6 +3993,27 @@ async fn a_superseded_child_lets_the_parent_restack_and_nothing_else_moves() {
     let outcome = sup::apply(&state, child_id, &expected).await.unwrap();
     let rec = outcome.supersession;
 
+    // The restack consumed the disposition, but the rewritten candidate needs
+    // its own approval, whatever column the Task is in: nothing is published.
+    let refused = create_pr_inner(&state, &parent_id.to_string()).await.unwrap_err();
+    assert!(refused.contains("restacked") && refused.contains("approve"), "{refused}");
+    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
+    assert_eq!(landed.repo.remote_has_branch("task-branch"), None);
+    {
+        let tasks = state.task.tasks.read().await;
+        assert_eq!(tasks[&parent_id].status, TaskStatus::Done);
+        assert!(!tasks[&parent_id].human_review.is_approved(), "the old approval was retired");
+    }
+    let new_tip = local_tip(&landed);
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&parent_id)
+        .unwrap()
+        .human_review
+        .approve(Some(new_tip.clone()), chrono::Utc::now());
     let url = create_pr_inner(&state, &parent_id.to_string()).await;
     assert_eq!(url.as_deref(), Ok(CHILD_PR_URL), "{}", mock.read_log());
 
