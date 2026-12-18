@@ -243,7 +243,8 @@ pub fn CoordinatorModelSelector(
                     sync_pending();
                     let message = error.trim_start_matches(UNCONFIRMED_PREFIX).to_string();
                     let _ = set_save_error.try_set(Some(message));
-                    read_back.run(ticket);
+                    // try_run: the selector may have been disposed while the save was in flight.
+                    let _ = read_back.try_run(ticket);
                 }
                 Err(error) => {
                     // Not published: nothing changed. Show the last confirmed value
@@ -339,7 +340,9 @@ pub fn CoordinatorModelSelector(
                     type="button"
                     data-testid="coordinator-model-recheck"
                     class="mt-1 text-xs text-white/70 underline"
-                    on:click=move |_| read_back.run(state.with_untracked(ModelSelection::ticket))
+                    on:click=move |_| {
+                        let _ = read_back.try_run(state.with_untracked(ModelSelection::ticket));
+                    }
                 >
                     "Check the saved Coordinator model"
                 </button>
