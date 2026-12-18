@@ -499,7 +499,12 @@ pub(crate) async fn reopen_review(state: &crate::AppState, task_id: Uuid) -> Res
             t.record_move(&TaskStatus::PrCreated);
             renumber_column(staged, project_id, task_id, &TaskStatus::HumanReview, i32::MAX);
         } else {
+            // An approved Human Review has no move to record, but the new
+            // arrival needs its own marker so the earlier arrival's AI review
+            // outcome is not read as this one's.
             t.retire_delivered_review();
+            let arrival = t.human_review.arrivals;
+            t.record_activity(crate::domain::task::ActivityKind::ReadyForReview { arrival });
         }
     };
     let reopened =
@@ -674,6 +679,21 @@ pub(crate) async fn approve(
     // the Project out from under a delivery that is about to own the Task.
     // Counted marks nest, so `deliver` keeps starting its own.
     let _in_flight = state.task.deliveries.start(task_id);
+    // Approval and publication stay separate for a Task that already has its
+    // pull request: approving may not create or target another one. Nothing is
+    // recorded when this refuses; publish the linked PR through its explicit
+    // publication path after approving.
+    if create_pr {
+        if let Some(existing) = current(state, task_id).await {
+            if let Some(url) = existing.authoritative_pr_url() {
+                return Err(format!(
+                    "This task already has a pull request ({url}), so approving cannot create \
+                     another. Approve without creating a pull request, then publish to the \
+                     existing one; nothing was approved."
+                ));
+            }
+        }
+    }
     let task = record_approval(state, task_id, shown_tip).await?;
     if !create_pr {
         return Ok(ApprovalOutcome { task, pr: None });

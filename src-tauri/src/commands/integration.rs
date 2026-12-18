@@ -274,7 +274,7 @@ async fn current(state: &crate::AppState, task_id: Uuid) -> Result<Task, String>
 /// The id is derived from the project and branch for this process only (the
 /// locks are process memory), by hashing twice with different prefixes to
 /// fill the 128 bits.
-fn target_lock_id(project_id: Uuid, branch: &str) -> Uuid {
+pub(crate) fn target_lock_id(project_id: Uuid, branch: &str) -> Uuid {
     use std::hash::{Hash, Hasher};
     let half = |salt: u8| {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

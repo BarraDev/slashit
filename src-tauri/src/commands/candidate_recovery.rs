@@ -344,6 +344,7 @@ pub(crate) async fn diff_names(repo: &Path, a: &str, b: &str) -> Result<Vec<Stri
             "-z",
             "--no-renames",
             "--no-ext-diff",
+            "--ignore-submodules=none",
             a,
             b,
         ],
