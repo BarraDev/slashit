@@ -24,6 +24,7 @@ pub fn intended_action(operation: RequestedOperation) -> &'static str {
     match operation {
         RequestedOperation::Approve => "approve the changes",
         RequestedOperation::OpenPr => "open a pull request",
+        RequestedOperation::RequestChanges => "send the task back with feedback",
     }
 }
 
@@ -33,7 +34,15 @@ pub fn may_authorize(operation: RequestedOperation, commit: &str, viewed_tip: Op
     match operation {
         RequestedOperation::Approve => viewed_tip == Some(commit),
         RequestedOperation::OpenPr => true,
+        // The feedback is about the changes, so they must be on screen.
+        RequestedOperation::RequestChanges => viewed_tip == Some(commit),
     }
+}
+
+/// The text a person may confirm: their edit, never an empty one.
+pub fn confirmed_feedback(edited: &str) -> Option<String> {
+    let text = edited.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 #[component]
@@ -47,6 +56,8 @@ pub fn AgentRequestsPanel(
     let requests = RwSignal::new(Vec::<AgentRequestView>::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    // The person's edits of proposed feedback, by request.
+    let edits = RwSignal::new(std::collections::HashMap::<Uuid, String>::new());
 
     let refresh = move || {
         spawn_local(async move {
@@ -69,12 +80,26 @@ pub fn AgentRequestsPanel(
         }
         busy.set(true);
         error.set(None);
+        let feedback = (request.operation == RequestedOperation::RequestChanges && authorize)
+            .then(|| {
+                let edited = edits.with_untracked(|e| e.get(&request.id).cloned());
+                confirmed_feedback(
+                    &edited.or_else(|| request.feedback.clone()).unwrap_or_default(),
+                )
+            })
+            .flatten();
+        if request.operation == RequestedOperation::RequestChanges && authorize && feedback.is_none() {
+            error.set(Some("Write the feedback to send before confirming.".to_string()));
+            busy.set(false);
+            return;
+        }
         spawn_local(async move {
             let answer = decide_agent_request(
                 task_id.to_string(),
                 request.id.to_string(),
                 request.commit,
                 authorize,
+                feedback,
             )
             .await;
             busy.try_set(false);
@@ -124,6 +149,27 @@ pub fn AgentRequestsPanel(
                                     )}
                                 </p>
                                 <p class="text-xs text-white/50">"Commit " <code data-testid="agent-request-commit" class="break-all">{commit}</code></p>
+                                {(operation == RequestedOperation::RequestChanges).then(|| {
+                                    let id = request.id;
+                                    let proposed = request.feedback.clone().unwrap_or_default();
+                                    let initial = proposed.clone();
+                                    view! {
+                                        <div class="space-y-1">
+                                            <p class="text-xs text-white/50">{format!("Review arrival {}. Proposed feedback, which you can edit:", request.arrival)}</p>
+                                            <textarea
+                                                data-testid="agent-request-feedback"
+                                                class="w-full rounded-lg bg-black/30 border border-white/10 p-2 text-sm text-white/80"
+                                                rows="4"
+                                                prop:value=initial
+                                                prop:disabled=!pending
+                                                on:input=move |ev| {
+                                                    let text = event_target_value(&ev);
+                                                    edits.update(|e| { e.insert(id, text); });
+                                                }
+                                            ></textarea>
+                                        </div>
+                                    }
+                                })}
                                 {if pending {
                                     view! {
                                         <div class="flex flex-wrap items-center gap-2">
@@ -136,6 +182,7 @@ pub fn AgentRequestsPanel(
                                                 {match operation {
                                                     RequestedOperation::Approve => "Approve changes",
                                                     RequestedOperation::OpenPr => "Authorize once",
+                                                    RequestedOperation::RequestChanges => "Send back with feedback",
                                                 }}
                                             </button>
                                             <button
@@ -147,7 +194,7 @@ pub fn AgentRequestsPanel(
                                                 "Refuse"
                                             </button>
                                             <Show when=move || !authorizable.get()>
-                                                <span class="text-xs text-white/40">"Open the Changes tab on this commit to approve it."</span>
+                                                <span class="text-xs text-white/40">"Open the Changes tab on this commit to decide on it."</span>
                                             </Show>
                                         </div>
                                     }.into_any()
@@ -179,6 +226,14 @@ mod tests {
         assert!(!may_authorize(op, "abc", Some("def")));
         assert!(!may_authorize(op, "abc", None));
         assert!(may_authorize(RequestedOperation::OpenPr, "abc", None));
+        assert!(may_authorize(RequestedOperation::RequestChanges, "abc", Some("abc")));
+        assert!(!may_authorize(RequestedOperation::RequestChanges, "abc", Some("def")));
+    }
+
+    #[test]
+    fn edited_feedback_is_trimmed_and_never_empty() {
+        assert_eq!(confirmed_feedback("  fix it \n").as_deref(), Some("fix it"));
+        assert_eq!(confirmed_feedback(" \n"), None);
     }
 
     /// The backend sends the request flattened beside its derived state.

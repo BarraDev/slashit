@@ -41,6 +41,8 @@ pub struct Project {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     #[serde(default)]
     pub pr_review_defaults: PrReviewDefaults,
+    #[serde(default)]
+    pub coordinator_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

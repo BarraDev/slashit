@@ -162,6 +162,24 @@ pub struct Project {
     /// Defaults for the PR Comment Review options. See [`PrReviewDefaults`].
     #[serde(default)]
     pub pr_review_defaults: PrReviewDefaults,
+    /// The model the Project Coordinator runs on. When absent the Coordinator
+    /// falls back to `agent_config.model`, then `"sonnet"`. Projects stored
+    /// before this field existed load as `None` and keep the same effective
+    /// model they always used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_model: Option<String>,
+}
+
+impl Project {
+    /// The model the next Coordinator invocation requests: `coordinator_model`,
+    /// then `agent_config.model`, then `"sonnet"`. Worker and reviewer
+    /// configuration are only read here, never written.
+    pub fn coordinator_effective_model(&self) -> String {
+        self.coordinator_model
+            .clone()
+            .or_else(|| self.agent_config.model.clone())
+            .unwrap_or_else(|| "sonnet".into())
+    }
 }
 
 /// The refusal every admission boundary gives for a removed Project.
@@ -207,4 +225,137 @@ pub struct AgentConfig {
     pub env: HashMap<String, String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+}
+
+const MAX_COORDINATOR_MODEL_LEN: usize = 200;
+
+/// Validates and normalises a Coordinator model string from user input.
+///
+/// An empty or whitespace-only string clears the setting (`Ok(None)`). Any
+/// other value is kept if it passes the syntax checks; the provider resolves
+/// aliases and unknown identifiers at run time, so SlashIt does not substitute.
+///
+/// Refused: a `provider/model` identifier (the Coordinator always runs on
+/// Claude), a leading dash (the CLI would read it as a flag), and anything
+/// containing whitespace or control characters.
+pub fn parse_coordinator_model(requested: &str) -> Result<Option<String>, String> {
+    let model = requested.trim();
+    if model.is_empty() {
+        return Ok(None);
+    }
+    if model.contains('/') {
+        return Err(format!(
+            "{model} is a provider/model identifier. The Coordinator runs on Claude, so it needs a Claude model identifier."
+        ));
+    }
+    if model.starts_with('-')
+        || model.len() > MAX_COORDINATOR_MODEL_LEN
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("The Coordinator model must be a single model identifier.".to_string());
+    }
+    Ok(Some(model.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_whitespace_input_clears_the_coordinator_model() {
+        assert_eq!(parse_coordinator_model(""), Ok(None));
+        assert_eq!(parse_coordinator_model("   "), Ok(None));
+        assert_eq!(parse_coordinator_model("\t"), Ok(None));
+    }
+
+    #[test]
+    fn valid_claude_aliases_and_identifiers_are_accepted() {
+        assert_eq!(parse_coordinator_model("sonnet"), Ok(Some("sonnet".to_string())));
+        assert_eq!(parse_coordinator_model("  claude-sonnet-4-5  "), Ok(Some("claude-sonnet-4-5".to_string())));
+        assert_eq!(parse_coordinator_model("haiku"), Ok(Some("haiku".to_string())));
+        assert_eq!(parse_coordinator_model("opus"), Ok(Some("opus".to_string())));
+    }
+
+    #[test]
+    fn provider_slash_model_identifiers_are_refused() {
+        let error = parse_coordinator_model("anthropic/claude-3-5-sonnet").unwrap_err();
+        assert!(error.contains("provider/model"), "{error}");
+        assert!(error.contains("Claude"), "{error}");
+        let error2 = parse_coordinator_model("openai/gpt-4").unwrap_err();
+        assert!(error2.contains("provider/model"), "{error2}");
+    }
+
+    #[test]
+    fn a_leading_dash_is_refused_to_prevent_cli_flag_injection() {
+        let error = parse_coordinator_model("-dangerously-skip-permissions").unwrap_err();
+        assert!(error.contains("single model identifier"), "{error}");
+    }
+
+    #[test]
+    fn whitespace_within_the_identifier_is_refused() {
+        let error = parse_coordinator_model("sonnet haiku").unwrap_err();
+        assert!(error.contains("single model identifier"), "{error}");
+        let error2 = parse_coordinator_model("sonnet\thaiku").unwrap_err();
+        assert!(error2.contains("single model identifier"), "{error2}");
+    }
+
+    #[test]
+    fn an_identifier_exceeding_the_maximum_length_is_refused() {
+        let long = "a".repeat(MAX_COORDINATOR_MODEL_LEN + 1);
+        let error = parse_coordinator_model(&long).unwrap_err();
+        assert!(error.contains("single model identifier"), "{error}");
+        let at_limit = "a".repeat(MAX_COORDINATOR_MODEL_LEN);
+        assert!(parse_coordinator_model(&at_limit).is_ok());
+    }
+
+    /// A Project stored before coordinator_model existed (TOML without the field)
+    /// deserializes with coordinator_model == None. The serde(default) attribute
+    /// covers this; this test is the regression guard.
+    #[test]
+    fn coordinator_model_defaults_to_none_when_absent_from_stored_toml() {
+        let legacy = r#"
+id = "7b0d6b0e-6d1c-4b3c-9f6e-0a1b2c3d4e5f"
+name = "legacy"
+agent_type = "claude_code"
+created_at = "2026-01-01T00:00:00Z"
+updated_at = "2026-01-01T00:00:00Z"
+
+[agent_config]
+agent_type = "claude_code"
+command = "claude"
+args = []
+env = {}
+"#;
+        let project: Project = toml::from_str(legacy).expect("legacy project parses");
+        assert_eq!(project.coordinator_model, None, "absent field must deserialize as None");
+    }
+
+    /// The Coordinator model fallback chain, through the one function both
+    /// Coordinator invocation sites call.
+    #[test]
+    fn coordinator_effective_model_fallback_chain() {
+        let project = |coordinator: Option<&str>, agent: Option<&str>| {
+            let legacy = r#"
+id = "7b0d6b0e-6d1c-4b3c-9f6e-0a1b2c3d4e5f"
+name = "p"
+agent_type = "claude_code"
+created_at = "2026-01-01T00:00:00Z"
+updated_at = "2026-01-01T00:00:00Z"
+
+[agent_config]
+agent_type = "claude_code"
+command = "claude"
+args = []
+env = {}
+"#;
+            let mut p: Project = toml::from_str(legacy).unwrap();
+            p.coordinator_model = coordinator.map(str::to_string);
+            p.agent_config.model = agent.map(str::to_string);
+            p
+        };
+        assert_eq!(project(Some("haiku"), Some("opus")).coordinator_effective_model(), "haiku");
+        assert_eq!(project(Some("opus"), None).coordinator_effective_model(), "opus");
+        assert_eq!(project(None, Some("opus")).coordinator_effective_model(), "opus");
+        assert_eq!(project(None, None).coordinator_effective_model(), "sonnet");
+    }
 }

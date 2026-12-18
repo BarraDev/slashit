@@ -78,6 +78,7 @@ fn project(id: Uuid, repository_id: Option<Uuid>) -> Project {
         updated_at: Utc::now(),
         removed_at: None,
         pr_review_defaults: Default::default(),
+        coordinator_model: None,
     }
 }
 

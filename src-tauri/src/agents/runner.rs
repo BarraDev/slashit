@@ -898,6 +898,20 @@ fn additional_dirs_instruction_env(config: &ClaudeRunConfig) -> Option<(&'static
     (!config.additional_dirs.is_empty()).then_some((ADDITIONAL_DIRS_CLAUDE_MD_ENV, "1"))
 }
 
+/// The `model` of the first `system`/`init` event in a stream-json transcript.
+pub fn observed_model_in(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let json: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        if json.get("type")?.as_str()? != "system" || json.get("subtype")?.as_str()? != "init" {
+            return None;
+        }
+        json.get("model")?
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+    })
+}
+
 /// The Claude CLI arguments for `config`, in order, without the program.
 ///
 /// The appended system prompt is not among them either: `prompt_file` is the
@@ -1703,6 +1717,13 @@ impl ClaudeRunner {
     /// [`Self::wait`] has returned.
     pub async fn raw_stdout(&self) -> String {
         self.raw_stdout.read().await.clone()
+    }
+
+    /// The model the provider reported in its `system`/`init` event: the
+    /// observed identity of this run, as opposed to the model requested.
+    /// `None` when the provider reported none.
+    pub async fn observed_model(&self) -> Option<String> {
+        observed_model_in(&self.raw_stdout.read().await)
     }
 
     /// The full stderr text. Empty until [`Self::wait`] has returned.
@@ -4877,5 +4898,29 @@ mod child_environment_tests {
             let (_, child_home) = child.iter().find(|(name, _)| name == "HOME").expect("HOME is kept");
             assert_eq!(child_home, home, "HOME is passed through, not replaced");
         }
+    }
+}
+
+#[cfg(test)]
+mod observed_model_tests {
+    use super::observed_model_in;
+
+    #[test]
+    fn the_init_event_model_is_the_observed_model() {
+        let out = "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-haiku-4-5\"}\n{\"type\":\"result\"}";
+        assert_eq!(observed_model_in(out).as_deref(), Some("claude-haiku-4-5"));
+    }
+
+    #[test]
+    fn no_init_model_is_no_observation() {
+        assert_eq!(
+            observed_model_in("{\"type\":\"system\",\"subtype\":\"init\"}"),
+            None
+        );
+        assert_eq!(
+            observed_model_in("{\"type\":\"system\",\"subtype\":\"x\",\"model\":\"m\"}"),
+            None
+        );
+        assert_eq!(observed_model_in("not json"), None);
     }
 }

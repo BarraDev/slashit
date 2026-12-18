@@ -75,6 +75,10 @@ pub enum IpcRequest {
         operation: String,
         commit: String,
         actor: String,
+        /// The proposed feedback of a `request_changes` request; refused for
+        /// any other operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
     },
     /// Open the pull request a person authorized with request `request_id`.
     /// The authorization names the commit and is used at most once.
@@ -505,6 +509,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_verb_lets_a_peer_record_a_human_request_changes_decision() {
+        // A same-user peer is not necessarily a person: a correction can only
+        // be proposed (`request_operation`), never decided over IPC.
+        let direct = r#"{"cmd":"request_changes","task_id":"t","feedback":"x","commit":"c"}"#;
+        assert!(serde_json::from_str::<IpcRequest>(direct).is_err());
+        let proposal = IpcRequest::RequestOperation {
+            task_id: "t".into(),
+            operation: "request_changes".into(),
+            commit: "c".into(),
+            actor: "a".into(),
+            feedback: Some("x".into()),
+        };
+        assert!(proposal.is_mutating() && !proposal.spawns_agent());
+    }
+
+    #[test]
     fn instance_built_before_admission_quiesce_reads_as_unsupported() {
         let old =
             r#"{"mode":"gui","version":"1.0.0","protocol_version":1,"pid":7,"endpoint":"unix:/x"}"#;
@@ -714,6 +734,7 @@ mod tests {
                 operation: "open_pr".into(),
                 commit: String::new(),
                 actor: String::new(),
+                feedback: None,
             },
             IpcRequest::OpenPr {
                 task_id: task_id.clone(),

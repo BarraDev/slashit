@@ -2414,7 +2414,7 @@ const MAX_WORKER_MODEL_LEN: usize = 200;
 /// `:` and `@` cover the Bedrock and Vertex forms. The identifier is passed as
 /// one argument without a shell, and a leading letter or digit means it can
 /// never be read as a CLI option. The `[1m]` context suffix is allowed.
-fn is_claude_model_id(model: &str) -> bool {
+pub(crate) fn is_claude_model_id(model: &str) -> bool {
     model.len() <= MAX_WORKER_MODEL_LEN
         && model.starts_with(|c: char| c.is_ascii_alphanumeric())
         && model

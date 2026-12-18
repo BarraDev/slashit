@@ -73,6 +73,7 @@ impl<'de, R: Runtime> CommandArg<'de, R> for GuiMutation {
 const READ_ONLY: &[&str] = &[
     "preview_stack_supersession",
     "get_conversation_draft",
+    "get_coordinator_observed_model",
     "greet",
     "list_agent_requests",
     "get_theme",

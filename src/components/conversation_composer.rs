@@ -72,6 +72,12 @@ pub fn can_send(text: &str, busy: bool, blocked: bool) -> bool {
     !text.trim().is_empty() && !busy && !blocked
 }
 
+/// Whether a Coordinator Retry may run. A pending model save blocks it, so no
+/// invocation is admitted with the previously persisted model.
+pub fn can_retry(busy: bool, model_pending: bool) -> bool {
+    !busy && !model_pending
+}
+
 /// True when the saved history shows the pending message as a Human message
 /// recorded after the history the send started from.
 pub fn send_was_saved(snapshot: &ConversationSnapshot, pending: &ConversationPendingSend) -> bool {
@@ -622,6 +628,9 @@ mod tests {
         assert!(!can_send("   \n", false, false));
         assert!(!can_send("hello", true, false));
         assert!(!can_send("hello", false, true));
+        assert!(can_retry(false, false));
+        assert!(!can_retry(true, false));
+        assert!(!can_retry(false, true), "a pending model save blocks Retry until it is saved or refused");
     }
 
     #[test]

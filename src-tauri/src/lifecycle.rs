@@ -60,6 +60,10 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub struct TaskLifecycleLocks {
     per_task: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    /// Test-only: told the task id of each `acquire` just before it awaits the
+    /// lease, so a test can tell that a call has reached a held lock.
+    #[cfg(test)]
+    acquire_probe: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Uuid>>>,
 }
 
 /// Proof that the holder currently owns a task's lifecycle transitions.
@@ -68,6 +72,12 @@ pub type LifecycleLease = OwnedMutexGuard<()>;
 impl TaskLifecycleLocks {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Test-only: report each subsequent `acquire` to `probe` before it waits.
+    #[cfg(test)]
+    pub(crate) fn install_acquire_probe(&self, probe: tokio::sync::mpsc::UnboundedSender<Uuid>) {
+        *self.acquire_probe.lock().unwrap() = Some(probe);
     }
 
     async fn handle(&self, task_id: Uuid) -> Arc<Mutex<()>> {
@@ -84,6 +94,10 @@ impl TaskLifecycleLocks {
     /// `Err` means nothing was attempted and nothing was changed.
     pub async fn acquire(&self, task_id: Uuid) -> Result<LifecycleLease, String> {
         let handle = self.handle(task_id).await;
+        #[cfg(test)]
+        if let Some(probe) = self.acquire_probe.lock().unwrap().as_ref() {
+            let _ = probe.send(task_id);
+        }
         tokio::time::timeout(ACQUIRE_TIMEOUT, handle.lock_owned())
             .await
             .map_err(|_| {
@@ -2453,6 +2467,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
 
         World {
@@ -4565,6 +4580,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
         let ok = create(

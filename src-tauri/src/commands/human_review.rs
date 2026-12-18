@@ -919,6 +919,46 @@ async fn request_changes(
     task_id: Uuid,
     feedback: &str,
 ) -> Result<Task, String> {
+    request_changes_bound(state, task_id, feedback, None, None).await
+}
+
+/// Refuses when the branch is no longer at the commit the person was shown. A
+/// request being confirmed is then recorded as invalid, durably, so it cannot
+/// be confirmed again; an unreadable tip leaves it pending.
+async fn shown_candidate_is_current(
+    state: &crate::AppState,
+    task: &Task,
+    shown: &str,
+    confirming: Option<Uuid>,
+) -> Result<(), String> {
+    let tip = crate::commands::integration::tip_to_approve(state, task).await;
+    if let Err(e) = shown_tip_is_current(task.branch_name.is_some(), Some(shown), tip.as_deref()) {
+        if let (Some(request_id), Some(_)) = (confirming, tip.as_deref()) {
+            // Its answer says whether the invalidation is durable, adopted but
+            // unconfirmed, or could not be recorded; the person is told which.
+            let recorded =
+                crate::commands::agent_requests::invalidate(state, task.id, request_id).await;
+            return Err(recorded.replace("nothing was done", "no changes were requested"));
+        }
+        return Err(e.replace("nothing was approved", "no changes were requested"));
+    }
+    Ok(())
+}
+
+/// The one Request Changes workflow, for the Task Drawer, the CLI and a
+/// Human's confirmation of an agent's proposal.
+///
+/// `shown_commit` is the commit the person was shown: the branch must still be
+/// there. `confirming` names an agent request this call decides; the decision
+/// is recorded in the same write that sends the Task back, so it is never
+/// recorded without the change request or the other way round.
+pub(crate) async fn request_changes_bound(
+    state: &crate::AppState,
+    task_id: Uuid,
+    feedback: &str,
+    shown_commit: Option<&str>,
+    confirming: Option<Uuid>,
+) -> Result<Task, String> {
     let feedback = feedback.trim().to_string();
     if feedback.is_empty() {
         return Err("Describe the changes you want before requesting them.".to_string());
@@ -938,6 +978,21 @@ async fn request_changes(
             "These changes are already approved, so changes cannot be requested for them."
                 .to_string(),
         );
+    }
+    if let Some(shown) = shown_commit {
+        shown_candidate_is_current(state, &task, shown, confirming).await?;
+    }
+    if let Some(request_id) = confirming {
+        let waiting = task.agent_requests.iter().any(|r| {
+            r.id == request_id
+                && r.operation == crate::domain::agent_request::RequestedOperation::RequestChanges
+                && Some(r.commit.as_str()) == shown_commit
+                && r.state(&task, None, chrono::Utc::now())
+                    == crate::domain::agent_request::RequestState::Pending
+        });
+        if !waiting {
+            return Err("This request is no longer waiting for a decision.".to_string());
+        }
     }
     // Refused before any owner is ended and before the feedback is written, so
     // a Task with unfinished cleanup, restack, recovery or integration work
@@ -960,12 +1015,38 @@ async fn request_changes(
         return Err(refusal);
     }
 
+    // Ending the owner can take time and the branch may have moved meanwhile:
+    // the exact candidate the person was shown is read again after it settled.
+    if let Some(shown) = shown_commit {
+        shown_candidate_is_current(state, &stopped, shown, confirming).await?;
+    }
+
     let project_id = task.project_id;
-    let now = chrono::Utc::now();
-    let amend = move |staged: &mut HashMap<Uuid, Task>| {
+    // Taken inside the write, under the lifecycle lock, so expiry is judged at
+    // the moment the decision lands.
+    let decided_at = std::sync::Mutex::new(None::<chrono::DateTime<chrono::Utc>>);
+    let amend = |staged: &mut HashMap<Uuid, Task>| {
+        let now = chrono::Utc::now();
         let Some(t) = staged.get_mut(&task_id) else { return };
         if t.status != TaskStatus::HumanReview || t.human_review.is_approved() {
             return;
+        }
+        if let Some(request_id) = confirming {
+            use crate::domain::agent_request::{HumanDecision, RequestState};
+            let waiting = t.agent_requests.iter().any(|r| {
+                r.id == request_id && r.state(t, None, now) == RequestState::Pending
+            });
+            if !waiting {
+                return;
+            }
+            if let Some(r) = t.agent_requests.iter_mut().find(|r| r.id == request_id) {
+                r.decision = Some(HumanDecision {
+                    authorized: true,
+                    decided_at: now,
+                    feedback: Some(feedback.clone()),
+                    expires_at: None,
+                });
+            }
         }
         t.human_review.push(HumanReviewDecision::ChangesRequested, Some(feedback.clone()), now);
         t.human_review.pr_error = None;
@@ -976,18 +1057,47 @@ async fn request_changes(
         // Worktree and branch are kept: the next run continues from them.
         t.reset_execution_state();
         renumber_column(staged, project_id, task_id, &TaskStatus::Queue, i32::MAX);
+        *decided_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
     };
-    let task = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend)
-        .await
-        .map_err(|e| {
-            format!("Your feedback was not saved and the task was not queued to run again: {e}")
-        })?
-        .ok_or("Task not found")?;
-    let recorded = task.status == TaskStatus::Queue
-        && task.human_review.entries.last().is_some_and(|e| {
-            e.decision == HumanReviewDecision::ChangesRequested && e.decided_at == now
-        });
-    if !recorded {
+    let landed = |t: &Task| {
+        let now = *decided_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        t.status == TaskStatus::Queue
+            && t.human_review.entries.last().is_some_and(|e| {
+                e.decision == HumanReviewDecision::ChangesRequested && Some(e.decided_at) == now
+            })
+    };
+    let written =
+        crate::lifecycle::commit_task_typed(&state.task.tasks, &state.storage, task_id, &amend)
+            .await;
+    let task = match written {
+        Ok(task) => task.ok_or("Task not found")?,
+        Err(
+            CommitTaskError::Refused(e) | CommitTaskError::Write(RecordWriteError::NotPublished(e)),
+        ) => {
+            return Err(format!(
+                "Your feedback was not saved and the task was not queued to run again: {e}"
+            ));
+        }
+        // The board file holds the write and memory adopted it: say what is in
+        // place, not that nothing happened.
+        Err(CommitTaskError::Write(RecordWriteError::PublishedNotDurable(e))) => {
+            let now = current(state, task_id).await;
+            if !now.as_ref().is_some_and(landed) {
+                return Err(format!(
+                    "The task changed while the feedback was being saved, so nothing was \
+                     recorded and the task was not queued. Saving the board could not be \
+                     confirmed on disk: {e}"
+                ));
+            }
+            crate::lifecycle::supersede_pending_stop(running, task_id);
+            return Err(format!(
+                "Your feedback was recorded and the task is queued to run again, but the change \
+                 could not be confirmed on disk: {e}. Do not request the changes again; if the \
+                 task is back in Human Review after the next start, this change was lost."
+            ));
+        }
+    };
+    if !landed(&task) {
         return Err(
             "The task changed while the feedback was being saved, so nothing was recorded and \
              the task was not queued."

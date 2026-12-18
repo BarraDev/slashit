@@ -94,6 +94,7 @@ pub(super) fn project(repository: Option<Uuid>) -> Project {
         updated_at: at(),
         removed_at: None,
         pr_review_defaults: Default::default(),
+        coordinator_model: None,
     }
 }
 
@@ -544,6 +545,34 @@ fn unsettled_lifecycle_records_refuse_the_export() {
             "{label} must refuse the export"
         );
     }
+}
+
+/// The Coordinator model travels with the Project as an optional field, like
+/// `base_sync`: a chosen model round-trips, and a Project without one writes
+/// the same bytes as before the field existed.
+#[test]
+fn the_coordinator_model_round_trips_and_is_absent_when_unset() {
+    let mut local = project(None);
+    local.coordinator_model = Some("haiku".to_string());
+    let payload = export::build_payload(&local, None, &[]).unwrap();
+    let encoded = bundle::encode(&payload, at(), "t").unwrap();
+    let decoded = bundle::decode(&encoded).unwrap();
+    assert_eq!(
+        decoded.payload.project.coordinator_model.as_deref(),
+        Some("haiku")
+    );
+    assert!(!payload
+        .manifest()
+        .omitted
+        .iter()
+        .any(|field| field.contains("coordinator_model")));
+
+    let unset = export::build_payload(&project(None), None, &[]).unwrap();
+    let unset_value = serde_json::to_value(&unset).unwrap();
+    assert!(
+        unset_value["project"].get("coordinator_model").is_none(),
+        "{unset_value}"
+    );
 }
 
 // ---------------------------------------------------------- rejected bundles

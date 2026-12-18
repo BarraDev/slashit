@@ -52,7 +52,7 @@ pub use conversation::{
     get_project_conversation, get_project_conversation_executions, open_project_conversation,
     save_conversation_draft, update_conversations_config,
     retry_project_conversation_continuation, retry_project_message, send_project_message,
-    stop_project_conversation,
+    stop_project_conversation, get_coordinator_observed_model,
 };
 pub use workspace::*;
 pub use task::*;

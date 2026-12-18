@@ -83,8 +83,9 @@ mod project_tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
-        
+
         assert_eq!(project.name, "Test Project");
         assert!(matches!(project.agent_type, AgentType::ClaudeCode));
     }

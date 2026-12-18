@@ -118,7 +118,7 @@ async fn amend_request(
         .ok_or_else(|| "Task not found".to_string())
 }
 
-async fn invalidate(state: &crate::AppState, task_id: Uuid, request_id: Uuid) -> String {
+pub(crate) async fn invalidate(state: &crate::AppState, task_id: Uuid, request_id: Uuid) -> String {
     let saved = amend_request(state, task_id, request_id, &|task, index| {
         task.agent_requests[index].invalidated_at.get_or_insert_with(Utc::now);
         Ok(())
@@ -148,8 +148,25 @@ pub(crate) async fn create_request(
     operation: RequestedOperation,
     commit: &str,
     actor: &str,
+    feedback: Option<&str>,
 ) -> Result<AgentRequestView, String> {
     check_actor(actor)?;
+    let feedback = match (operation, feedback.map(str::trim)) {
+        (RequestedOperation::RequestChanges, Some(text)) if !text.is_empty() => {
+            if text.chars().count() > human_review::MAX_FEEDBACK_CHARS {
+                return Err(format!(
+                    "The feedback is longer than {} characters.",
+                    human_review::MAX_FEEDBACK_CHARS
+                ));
+            }
+            Some(text.to_string())
+        }
+        (RequestedOperation::RequestChanges, _) => {
+            return Err("A request for changes needs non-empty feedback.".to_string())
+        }
+        (_, Some(_)) => return Err("Only a request for changes carries feedback.".to_string()),
+        (_, None) => None,
+    };
     if !crate::worktree::restack::is_full_object_id(commit) {
         return Err("Name the commit by its full object ID.".to_string());
     }
@@ -181,17 +198,32 @@ pub(crate) async fn create_request(
             if open.requested_by != actor {
                 return Err("Another agent's request for this operation is still open.".to_string());
             }
+            if open.feedback != feedback {
+                return Err(
+                    "A request for changes with different feedback is still open. Wait for it to \
+                     be decided or to expire."
+                        .to_string(),
+                );
+            }
             open.id
         } else {
-            let request = AgentRequest::new(
+            let mut request = AgentRequest::new(
                 operation,
                 commit.to_string(),
                 task.human_review.arrivals,
                 actor.to_string(),
                 now,
             );
+            request.feedback = feedback.clone();
             if let Some(refusal) = request.binding_refusal(task) {
                 return Err(refusal.to_string());
+            }
+            if operation == RequestedOperation::RequestChanges {
+                if let Some(refusal) =
+                    crate::lifecycle::queue_move_refusal(task, &crate::domain::TaskStatus::Queue)
+                {
+                    return Err(refusal);
+                }
             }
             let refused = task.agent_requests.iter().any(|r| {
                 r.operation == operation
@@ -250,8 +282,21 @@ pub(crate) async fn decide(
     request_id: Uuid,
     commit: &str,
     authorize: bool,
+    feedback: Option<&str>,
 ) -> Result<DecisionOutcome, String> {
-    let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
+    // Confirming a request for changes runs the Request Changes workflow, which
+    // takes the Task's lease itself.
+    let confirms_changes = authorize
+        && current(state, task_id)
+            .await
+            .ok()
+            .and_then(|t| find(&t, request_id).ok().map(|r| r.operation))
+            == Some(RequestedOperation::RequestChanges);
+    let _lease = if confirms_changes {
+        None
+    } else {
+        Some(crate::commands::project::lease_active_task(state, task_id).await?)
+    };
     let task = current(state, task_id).await?;
     let request = find(&task, request_id)?;
     if request.commit != commit {
@@ -261,17 +306,40 @@ pub(crate) async fn decide(
         if decision.authorized != authorize {
             return Err("This request was already decided.".to_string());
         }
+        // The original decision stands. A replay carrying other edited
+        // feedback is refused instead of being answered as if it had won.
+        if authorize && request.operation == RequestedOperation::RequestChanges {
+            let recorded = decision.feedback.as_deref().map(str::trim);
+            if feedback.map(str::trim) != recorded {
+                return Err("This request was already confirmed with different feedback. The \
+                            original decision stands."
+                    .to_string());
+            }
+        }
         let request = view(&task, request, None);
         return Ok(DecisionOutcome { task, request });
     }
     if request.state(&task, None, Utc::now()) != RequestState::Pending {
         return Err("This request is no longer waiting for a decision.".to_string());
     }
+    if confirms_changes {
+        let text = feedback.ok_or("Confirm a request for changes with its feedback.")?;
+        match crate::commands::integration::tip_to_approve(state, &task).await.as_deref() {
+            None => return Err(NOT_READ.to_string()),
+            Some(tip) if tip != commit => return Err(invalidate(state, task_id, request_id).await),
+            Some(_) => {}
+        }
+        let task =
+            human_review::request_changes_bound(state, task_id, text, Some(commit), Some(request_id))
+                .await?;
+        let request = view(&task, find(&task, request_id)?, None);
+        return Ok(DecisionOutcome { task, request });
+    }
     let operation = request.operation;
     if authorize {
         let tip = match operation {
             // The read an approval made in the Human Review panel uses.
-            RequestedOperation::Approve => {
+            RequestedOperation::Approve | RequestedOperation::RequestChanges => {
                 crate::commands::integration::tip_to_approve(state, &task).await
             }
             RequestedOperation::OpenPr => task_branch_tip(state, task_id).await?,
@@ -290,6 +358,7 @@ pub(crate) async fn decide(
         task.agent_requests[index].decision = Some(HumanDecision {
             authorized: authorize,
             decided_at: now,
+            feedback: None,
             expires_at: (authorize && operation == RequestedOperation::OpenPr)
                 .then(|| now + Duration::minutes(AUTHORIZATION_LIFETIME_MINUTES)),
         });
@@ -428,7 +497,9 @@ fn check_usable(request: &AgentRequest, task: &Task) -> Result<(), String> {
         RequestState::Invalidated => {
             "The task or its branch changed, so this request is no longer valid."
         }
-        RequestState::Approved => "This request does not authorize opening a pull request.",
+        RequestState::Approved | RequestState::Confirmed => {
+            "This request does not authorize opening a pull request."
+        }
     };
     Err(why.to_string())
 }
@@ -444,6 +515,59 @@ pub(crate) async fn requests(
     }
     let tip = shown_tip(state, task_id).await;
     Ok(task.agent_requests.iter().map(|r| view(&task, r, tip.as_deref())).collect())
+}
+
+/// Serialized bytes one review answer carries for retained feedback: the
+/// Human's requests and, separately, the recorded decisions. They are measured
+/// as the JSON the frame carries, so quotes and escapes count, not the raw UTF-8
+/// length: a control character alone takes six bytes. Fifty retained proposals
+/// of [`human_review::MAX_FEEDBACK_CHARS`] escaping characters, each also copied
+/// into its decision, would otherwise pass the transport's frame limit and make
+/// the answer, and with it the review preflight, unreadable.
+const REQUEST_FEEDBACK_REPLY_BUDGET: usize = 256 * 1024;
+const DECISION_FEEDBACK_REPLY_BUDGET: usize = 128 * 1024;
+/// Frame room left for the response envelope and everything else in the answer:
+/// the approval, the Task's own fields and the non-feedback parts of each record.
+const REPLY_FRAME_ROOM: usize = 256 * 1024;
+const _: () = assert!(
+    REQUEST_FEEDBACK_REPLY_BUDGET + DECISION_FEEDBACK_REPLY_BUDGET + REPLY_FRAME_ROOM
+        <= slashit_ipc::protocol::MAX_REQUEST_BYTES as usize
+);
+
+/// Bytes a feedback text takes as a JSON string, quotes and escapes included.
+fn serialized_bytes(text: &str) -> usize {
+    serde_json::to_string(text).map_or(text.len(), |json| json.len())
+}
+
+/// Replace the feedback text of the oldest retained entries with its length once
+/// `budget` serialized bytes of text have been kept, newest first. The records
+/// stay whole on disk and in the desktop; pending requests are never reduced.
+/// An entry that was reduced says so with `feedback_omitted_chars`.
+pub(crate) fn bound_retained_feedback(entries: &mut serde_json::Value, budget: usize) {
+    use serde_json::Value;
+    let Some(list) = entries.as_array_mut() else { return };
+    let mut kept = 0usize;
+    for entry in list.iter_mut().rev() {
+        let pending = entry.get("state").and_then(Value::as_str) == Some("pending");
+        let cost: usize = [entry.get("feedback"), entry.pointer("/decision/feedback")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(serialized_bytes)
+            .sum();
+        if pending || kept + cost <= budget {
+            kept += cost;
+            continue;
+        }
+        let mut chars = 0;
+        for path in ["/feedback", "/decision/feedback"] {
+            if let Some(slot) = entry.pointer_mut(path) {
+                chars = chars.max(slot.as_str().map_or(0, |t| t.chars().count()));
+                *slot = Value::Null;
+            }
+        }
+        entry["feedback_omitted_chars"] = Value::from(chars);
+    }
 }
 
 /// What an agent can know about a task's review. Reads only.
@@ -464,7 +588,13 @@ pub(crate) async fn review_state(
         Err(e) => (None, Some(e)),
     };
     let tip = approval.as_ref().and_then(|a| a.branch_tip.as_deref());
-    let requests: Vec<_> = task.agent_requests.iter().map(|r| view(&task, r, tip)).collect();
+    let mut requests = serde_json::to_value(
+        task.agent_requests.iter().map(|r| view(&task, r, tip)).collect::<Vec<_>>(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut decisions = serde_json::to_value(&task.human_review.entries).map_err(|e| e.to_string())?;
+    bound_retained_feedback(&mut requests, REQUEST_FEEDBACK_REPLY_BUDGET);
+    bound_retained_feedback(&mut decisions, DECISION_FEEDBACK_REPLY_BUDGET);
     Ok(serde_json::json!({
         "task_id": task.id,
         "title": task.title,
@@ -473,7 +603,7 @@ pub(crate) async fn review_state(
         "ai_review": task.qa_signoff,
         "approval": approval,
         "approval_error": approval_error,
-        "decisions": task.human_review.entries,
+        "decisions": decisions,
         "requests": requests,
     }))
 }
@@ -530,9 +660,10 @@ pub async fn decide_agent_request(
     request_id: String,
     commit: String,
     authorize: bool,
+    feedback: Option<String>,
 ) -> Result<DecisionOutcome, String> {
     let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     let request_id = Uuid::parse_str(&request_id).map_err(|e| e.to_string())?;
     crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
-    decide(&state, task_id, request_id, &commit, authorize).await
+    decide(&state, task_id, request_id, &commit, authorize, feedback.as_deref()).await
 }

@@ -1291,6 +1291,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
         config
@@ -1412,6 +1413,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
         let project_id = project.id;
 
@@ -1553,6 +1555,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
         let project_id = project.id;
 
@@ -1977,6 +1980,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
 
         let mut task = crate::test_helpers::create_test_task("A task");
@@ -2114,6 +2118,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
         let stale = tmp
             .path()
@@ -2226,6 +2231,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
         let stale = tmp
             .path()
@@ -2359,6 +2365,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
 
         // `InProgress` with an idle phase, which is exactly what the queue
@@ -2633,6 +2640,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
 
         let recorded_path = tmp
@@ -2761,6 +2769,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
 
         let mut task = crate::test_helpers::create_test_task("checkout vanished");
@@ -3270,6 +3279,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
         let storage = Storage::with_paths((*paths).clone());
         let mut cfg = config::storage::AppConfig::default();

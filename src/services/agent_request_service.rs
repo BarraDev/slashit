@@ -29,6 +29,7 @@ async fn invoke<T: for<'de> Deserialize<'de>>(cmd: &str, args: serde_json::Value
 pub enum RequestedOperation {
     Approve,
     OpenPr,
+    RequestChanges,
 }
 
 /// Mirrors the backend `RequestState`.
@@ -37,6 +38,7 @@ pub enum RequestedOperation {
 pub enum RequestState {
     Pending,
     Approved,
+    Confirmed,
     Authorized,
     Refused,
     Expired,
@@ -53,6 +55,12 @@ pub struct AgentRequestView {
     pub operation: RequestedOperation,
     pub commit: String,
     pub requested_by: String,
+    /// The feedback a request for changes proposes.
+    #[serde(default)]
+    pub feedback: Option<String>,
+    /// The Human Review arrival the request is bound to.
+    #[serde(default)]
+    pub arrival: u32,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +79,7 @@ pub async fn decide_agent_request(
     request_id: String,
     commit: String,
     authorize: bool,
+    feedback: Option<String>,
 ) -> Result<Task, String> {
     invoke::<DecisionOutcome>(
         "decide_agent_request",
@@ -79,6 +88,7 @@ pub async fn decide_agent_request(
             "requestId": request_id,
             "commit": commit,
             "authorize": authorize,
+            "feedback": feedback,
         }),
     )
     .await

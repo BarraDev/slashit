@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::components::attention::AttentionChip;
 use crate::components::conversation_composer::{self as composer, send_hint, shortcut_keys, KeyAction};
+use crate::components::coordinator_model_selector::CoordinatorModelSelector;
 use crate::components::markdown::render_chat_markdown;
 use crate::components::task_activity::{compact_time, local_offset_at, OffsetAt};
 use crate::models::{ConversationActionStatus, ConversationEntryKind, ConversationExecution, ConversationExecutionResult, ConversationExecutionState, ConversationFieldChange, ConversationHumanAction, ConversationPendingSend, ConversationProjectAction, ConversationProjectActionOutcome, ConversationProjectActionStatus, ConversationRole, ConversationSnapshot, ConversationTaskMutation, SendShortcut};
@@ -434,6 +435,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let (stop_requested, set_stop_requested) = signal(false);
     composer::install_unload_flush();
     let (busy, set_busy) = signal(false);
+    let (model_pending, set_model_pending) = signal(false);
     let (error, set_error) = signal(None::<String>);
     composer::set_error_sink(&pid, set_error);
     let (executions, set_executions) = signal(Vec::<ConversationExecution>::new());
@@ -596,7 +598,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let on_send = Callback::new(move |()| {
         let project = send_id.clone();
         let message = composer::draft_text(&project).trim().to_string();
-        if !composer::can_send(&message, busy.get_untracked(), composer::send_blocked(&project)) { return; }
+        if model_pending.get_untracked() || !composer::can_send(&message, busy.get_untracked(), composer::send_blocked(&project)) { return; }
         let Some(current) = snapshot.get_untracked() else { return; };
         // The text stays in the composer until the history confirms the message, so a failure never loses it.
         composer::begin_send(&project);
@@ -728,7 +730,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let retry_begin_request = begin_snapshot_request;
     let retry_publish = publish_snapshot;
     let retry_coordinator = Callback::new(move |()| {
-        if busy.get_untracked() { return; }
+        if !composer::can_retry(busy.get_untracked(), model_pending.get_untracked()) { return; }
         let Some(current) = snapshot.get_untracked() else { return; };
         let Some(action_id) = current.conversation.actions.iter()
             .find(|action| action.status == ConversationActionStatus::Returned && !action.coordinator_replied)
@@ -752,7 +754,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let turn_begin_request = begin_snapshot_request;
     let turn_publish = publish_snapshot;
     let retry_turn = Callback::new(move |()| {
-        if busy.get_untracked() { return; }
+        if !composer::can_retry(busy.get_untracked(), model_pending.get_untracked()) { return; }
         let Some(current) = snapshot.get_untracked() else { return; };
         set_busy.set(true);
         set_error.set(None);
@@ -917,7 +919,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                                 view! {
                                     <div data-testid="conversation-continuation-error" class="mb-3 rounded border border-amber-300/30 bg-amber-400/5 p-3 text-sm text-amber-100">
                                         <p>{value.continuation_error.unwrap_or_else(|| "The Worker result is saved and awaits a Coordinator response.".into())}</p>
-                                        <button data-testid="conversation-retry-coordinator" class="mt-2 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() on:click=move |_| retry.run(())>"Retry Coordinator response"</button>
+                                        <button data-testid="conversation-retry-coordinator" class="mt-2 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() || model_pending.get() on:click=move |_| retry.run(())>"Retry Coordinator response"</button>
                                     </div>
                                 }
                             })
@@ -929,7 +931,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                         view! {
                             <div data-testid="conversation-turn-retry" class="mb-3 flex shrink-0 items-center justify-between gap-3 rounded border border-amber-300/30 bg-amber-400/5 p-3 text-sm text-amber-100">
                                 <p>"Your last message has no reply yet. Retry asks the Coordinator again for that message, and it is not saved twice. Sending a new message ends this Retry: the earlier message stays unanswered, and only the new one is answered."</p>
-                                <button data-testid="conversation-retry-turn" class="shrink-0 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() on:click=move |_| retry.run(())>"Retry"</button>
+                                <button data-testid="conversation-retry-turn" class="shrink-0 rounded border border-amber-200/30 px-3 py-1" disabled=move || busy.get() || model_pending.get() on:click=move |_| retry.run(())>"Retry"</button>
                             </div>
                         }
                     })
@@ -937,12 +939,17 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                 {move || snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value)).then(|| view! {
                     <p data-testid="conversation-awaiting-mediation" class="mb-2 shrink-0 text-xs text-amber-100/80">"A saved Worker result must be reviewed before you send another message."</p>
                 })}
+                <CoordinatorModelSelector
+                    project_id=project_id.clone()
+                    coordinator_live=Signal::derive(move || snapshot.get().is_some_and(|value| value.coordinator_live || value.worker_live))
+                    pending=set_model_pending
+                />
                 <form class="flex shrink-0 items-end gap-2" on:submit=move |event: web_sys::SubmitEvent| { event.prevent_default(); on_send.run(()); }>
                     <textarea data-testid="conversation-message-input" class="min-h-16 flex-1 rounded-lg border border-white/10 bg-black/30 p-3 text-sm text-white" placeholder="Ask about this Project…" aria-describedby="conversation-send-hint" attr:aria-keyshortcuts=move || shortcut_keys(shortcut.get(), composer::is_macos()) prop:value=draft disabled=move || snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value)) on:input=move |event| { let text = event_target_value(&event); composer::set_draft_text(&key_project, text.clone()); set_draft.set(text); } on:keydown=on_key_down></textarea>
                     <button data-testid="conversation-send" type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium" disabled=move || {
                     // Every reactive read comes first. A short-circuit before the snapshot read would leave the button
                     // without that subscription, so it would never re-enable once the draft loads.
-                    let busy_now = busy.get();
+                    let busy_now = busy.get() || model_pending.get();
                     let text = draft.get();
                     let awaiting_result = snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value));
                     busy_now || awaiting_result || composer::send_blocked(&button_project) || !composer::can_send(&text, false, false)
