@@ -126,6 +126,7 @@ async fn fixture() -> Fixture {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         },
     );
     let mut parent = create_test_task_full("parent", project_id, TaskStatus::HumanReview, 0);
