@@ -34,6 +34,10 @@ pub enum RequestedOperation {
     Approve,
     /// A person authorizes the agent to open the pull request, once.
     OpenPr,
+    /// A person sends the changes back with feedback. The person's confirmation
+    /// in the desktop app runs the Request Changes workflow with the text they
+    /// confirmed; the agent executes nothing.
+    RequestChanges,
 }
 
 impl RequestedOperation {
@@ -41,6 +45,7 @@ impl RequestedOperation {
         match value {
             "approve" => Some(Self::Approve),
             "open_pr" | "open-pr" => Some(Self::OpenPr),
+            "request_changes" | "request-changes" => Some(Self::RequestChanges),
             _ => None,
         }
     }
@@ -52,6 +57,10 @@ impl RequestedOperation {
 pub struct HumanDecision {
     pub authorized: bool,
     pub decided_at: DateTime<Utc>,
+    /// For a confirmed Request Changes: the feedback the person confirmed,
+    /// which may differ from the proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
     /// Until when an authorized operation may be started. Absent for a refusal
     /// and for an approval, which the decision itself carries out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +111,10 @@ pub struct AgentRequest {
     pub requested_by: String,
     pub requested_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// The feedback a Request Changes request proposes. Only a person's
+    /// confirmation, with whatever text they confirm, sends anything back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
     /// Set when the branch was seen to have left `commit`. It is never cleared,
     /// so a branch that later returns to the commit does not revive it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +133,8 @@ pub enum RequestState {
     Pending,
     /// A person approved the changes. Nothing is left to execute.
     Approved,
+    /// A person confirmed the proposed changes request, and it was carried out.
+    Confirmed,
     /// A person authorized the operation and it has not been started.
     Authorized,
     Refused,
@@ -153,6 +168,7 @@ impl AgentRequest {
             requested_by,
             requested_at: now,
             expires_at: now + Duration::minutes(REQUEST_LIFETIME_MINUTES),
+            feedback: None,
             invalidated_at: None,
             decision: None,
             used: None,
@@ -170,6 +186,11 @@ impl AgentRequest {
         }
         match self.operation {
             RequestedOperation::Approve => task
+                .human_review
+                .current_decision()
+                .is_some()
+                .then_some("A decision about these changes is already recorded."),
+            RequestedOperation::RequestChanges => task
                 .human_review
                 .current_decision()
                 .is_some()
@@ -209,6 +230,9 @@ impl AgentRequest {
             Some(d) if !d.authorized => return RequestState::Refused,
             Some(_) if self.operation == RequestedOperation::Approve => {
                 return RequestState::Approved
+            }
+            Some(_) if self.operation == RequestedOperation::RequestChanges => {
+                return RequestState::Confirmed
             }
             // An authorization without a deadline is not one.
             Some(d) => match d.expires_at {
@@ -297,6 +321,7 @@ mod tests {
         request.decision = Some(HumanDecision {
             authorized: true,
             decided_at: now,
+            feedback: None,
             expires_at: Some(now + Duration::minutes(AUTHORIZATION_LIFETIME_MINUTES)),
         });
     }
@@ -358,6 +383,7 @@ mod tests {
         refused.decision = Some(HumanDecision {
             authorized: false,
             decided_at: now,
+            feedback: None,
             expires_at: None,
         });
         task.agent_requests = vec![pending, authorized, spent, refused];

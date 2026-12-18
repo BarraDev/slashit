@@ -74,8 +74,9 @@ pub async fn dispatch(req: IpcRequest, ctx: &IpcContext, peer: &PeerContext) -> 
             operation,
             commit,
             actor,
+            feedback,
         } => Dispatch::reply(
-            handle_request_operation(ctx, task_id, operation, commit, actor).await,
+            handle_request_operation(ctx, task_id, operation, commit, actor, feedback).await,
         ),
         IpcRequest::OpenPr {
             task_id,
@@ -461,6 +462,7 @@ async fn handle_request_operation(
     operation: String,
     commit: String,
     actor: String,
+    feedback: Option<String>,
 ) -> IpcResponse {
     let (state, id) = match review_target(ctx, &task_id) {
         Ok(target) => target,
@@ -472,10 +474,10 @@ async fn handle_request_operation(
         );
     }
     let Some(operation) = crate::domain::agent_request::RequestedOperation::parse(&operation) else {
-        return IpcResponse::error("Unknown operation: expected approve or open_pr");
+        return IpcResponse::error("Unknown operation: expected approve, open_pr or request_changes");
     };
     json_reply(
-        crate::commands::agent_requests::create_request(state, id, operation, &commit, &actor)
+        crate::commands::agent_requests::create_request(state, id, operation, &commit, &actor, feedback.as_deref())
             .await,
     )
 }

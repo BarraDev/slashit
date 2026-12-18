@@ -104,8 +104,26 @@ mod agent_delivery {
                 operation: operation.to_string(),
                 commit: self.commit.clone(),
                 actor: "asking-agent".to_string(),
+                feedback: None,
             })
             .await
+        }
+
+        async fn ask_changes(&self, feedback: &str) -> IpcResponse {
+            self.send(IpcRequest::RequestOperation {
+                task_id: self.task_id.to_string(),
+                operation: "request_changes".to_string(),
+                commit: self.commit.clone(),
+                actor: "asking-agent".to_string(),
+                feedback: Some(feedback.to_string()),
+            })
+            .await
+        }
+
+        async fn person_confirms(&self, id: Uuid, text: &str) -> Result<AgentRequestView, String> {
+            decide(&self.state, self.task_id, id, &self.commit, true, Some(text))
+                .await
+                .map(|outcome| outcome.request)
         }
 
         async fn asked(&self, operation: &str) -> Uuid {
@@ -131,7 +149,7 @@ mod agent_delivery {
         }
 
         async fn person(&self, id: Uuid, yes: bool) -> Result<AgentRequestView, String> {
-            decide(&self.state, self.task_id, id, &self.commit, yes)
+            decide(&self.state, self.task_id, id, &self.commit, yes, None)
                 .await
                 .map(|outcome| outcome.request)
         }
@@ -221,6 +239,136 @@ mod agent_delivery {
         fx.refused(id, "refused this request").await;
         assert!(!fx.ask("open_pr").await.ok, "a refusal is not asked again");
         fx.nothing_was_published();
+    }
+
+    fn request_id(reply: &IpcResponse) -> Uuid {
+        assert!(reply.ok, "{:?}", reply.error);
+        Uuid::parse_str(reply.data["id"].as_str().expect("an id")).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filing_a_request_for_changes_changes_nothing_and_keeps_the_feedback() {
+        let fx = fixture().await;
+        let before = fx.task().await;
+        assert!(!fx.ask_changes("  ").await.ok, "feedback is required");
+        assert!(!fx.ask("request_changes").await.ok, "feedback is required");
+        let id = request_id(&fx.ask_changes("fix the parser").await);
+        assert_eq!(request_id(&fx.ask_changes("fix the parser").await), id, "a lost reply is retried");
+        let other = fx.ask_changes("something else").await;
+        assert!(!other.ok, "a duplicate with other text is refused");
+
+        let saved = fx.saved().await;
+        assert_eq!(saved.status, TaskStatus::HumanReview);
+        assert_eq!(saved.human_review.entries, before.human_review.entries);
+        assert_eq!(saved.agent_requests.len(), 1);
+        assert_eq!(saved.agent_requests[0].feedback.as_deref(), Some("fix the parser"));
+        assert!(saved.agent_requests[0].decision.is_none());
+        fx.nothing_was_published();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn confirming_sends_the_edited_text_through_request_changes_once() {
+        let fx = fixture().await;
+        let id = request_id(&fx.ask_changes("fix the parser").await);
+        assert!(fx.person_confirms(id, "  ").await.is_err(), "empty text is not a confirmation");
+        assert_eq!(fx.saved().await.status, TaskStatus::HumanReview);
+
+        let confirmed = fx.person_confirms(id, "  fix the lexer instead \n").await.expect("confirmed");
+        assert_eq!(confirmed.state, RequestState::Confirmed);
+        let saved = fx.saved().await;
+        assert_eq!(saved.status, TaskStatus::Queue);
+        assert_eq!(saved.human_review.pending_feedback(), ["fix the lexer instead"]);
+        let request = &saved.agent_requests[0];
+        assert_eq!(request.feedback.as_deref(), Some("fix the parser"), "the proposal is kept");
+        let decision = request.decision.as_ref().unwrap();
+        assert_eq!(decision.feedback.as_deref(), Some("fix the lexer instead"));
+        assert!(request.invalidated_at.is_none());
+        assert_eq!(saved.human_review.entries.len(), 1);
+
+        // A retried click answers the same decision, and changes nothing.
+        let again = fx.person_confirms(id, "fix the lexer instead").await.expect("a retried click");
+        assert_eq!(again.request.decision, confirmed.request.decision);
+        let conflicting = fx.person_confirms(id, "other").await.expect_err("different text");
+        assert!(conflicting.contains("different feedback"), "{conflicting}");
+        assert_eq!(fx.saved().await.agent_requests[0].decision, confirmed.request.decision);
+        assert!(fx.person(id, false).await.is_err(), "already decided");
+        assert_eq!(fx.saved().await.human_review.entries.len(), 1);
+        fx.nothing_was_published();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn declining_a_request_for_changes_leaves_the_task_in_review() {
+        let fx = fixture().await;
+        let id = request_id(&fx.ask_changes("fix").await);
+        let declined = fx.person(id, false).await.expect("declined");
+        assert_eq!(declined.state, RequestState::Refused);
+        let saved = fx.saved().await;
+        assert_eq!(saved.status, TaskStatus::HumanReview);
+        assert!(saved.human_review.entries.is_empty());
+        assert!(fx.person_confirms(id, "fix").await.is_err());
+        assert!(!fx.ask_changes("fix").await.ok, "a refusal is not asked again");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_for_changes_on_a_moved_branch_cannot_be_confirmed() {
+        let fx = fixture().await;
+        let id = request_id(&fx.ask_changes("fix").await);
+        fx.commit_on_branch();
+        let refusal = fx.person_confirms(id, "fix").await.expect_err("moved");
+        assert!(refusal.contains("no longer at the commit"), "{refusal}");
+        let saved = fx.saved().await;
+        assert_eq!(saved.status, TaskStatus::HumanReview);
+        assert!(saved.agent_requests[0].invalidated_at.is_some());
+        assert!(saved.human_review.entries.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_request_for_changes_cannot_be_confirmed() {
+        let fx = fixture().await;
+        let id = request_id(&fx.ask_changes("fix").await);
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        fx.amend(move |t| t.agent_requests[0].expires_at = past).await;
+        assert!(fx.person_confirms(id, "fix").await.is_err());
+        assert_eq!(fx.saved().await.status, TaskStatus::HumanReview);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_for_changes_from_an_earlier_arrival_cannot_be_confirmed() {
+        let fx = fixture().await;
+        let id = request_id(&fx.ask_changes("fix").await);
+        fx.amend(|t| t.human_review.record_arrival()).await;
+        assert!(fx.person_confirms(id, "fix").await.is_err());
+        assert_eq!(fx.saved().await.status, TaskStatus::HumanReview);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_approved_task_takes_no_request_for_changes_until_it_is_reopened() {
+        let fx = fixture().await;
+        fx.approve_in_panel().await;
+        let refused = fx.ask_changes("fix").await;
+        assert!(!refused.ok);
+        assert!(refused.error.unwrap_or_default().contains("already recorded"));
+
+        // Published, and back in review through the supported operation.
+        fx.amend(|t| {
+            t.status = TaskStatus::PrCreated;
+            t.pr_url = Some(PR_URL.to_string());
+        })
+        .await;
+        assert!(!fx.ask_changes("fix").await.ok, "not in Human Review");
+        crate::commands::human_review::reopen_review(&fx.state, fx.task_id)
+            .await
+            .expect("reopened");
+        let id = request_id(&fx.ask_changes("fix the published one").await);
+        fx.person_confirms(id, "fix the published one").await.expect("confirmed");
+        let saved = fx.saved().await;
+        assert_eq!(saved.status, TaskStatus::Queue);
+        assert_eq!(saved.pr_url.as_deref(), Some(PR_URL));
+        assert_eq!(saved.human_review.pending_feedback(), ["fix the published one"]);
+        assert!(
+            saved.human_review.entries.iter().any(|e| e.approved_tip.as_deref() == Some(fx.commit.as_str())),
+            "the earlier approval stays in the history"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -379,7 +527,7 @@ mod agent_delivery {
         let id = fx.asked("open_pr").await;
         let other = "89abcdef0123456789abcdef0123456789abcdef";
         assert!(
-            decide(&fx.state, fx.task_id, id, other, true)
+            decide(&fx.state, fx.task_id, id, other, true, None)
                 .await
                 .is_err(),
             "a decision names the commit that was shown"

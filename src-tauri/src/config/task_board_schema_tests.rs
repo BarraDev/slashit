@@ -489,8 +489,9 @@ fn full_task(project_id: Uuid) -> Task {
         requested_by: "agent".into(),
         requested_at: at(13),
         expires_at: at(14),
+        feedback: Some("fix it".into()),
         invalidated_at: Some(at(15)),
-        decision: Some(HumanDecision { authorized: true, decided_at: at(13), expires_at: Some(at(14)) }),
+        decision: Some(HumanDecision { authorized: true, decided_at: at(13), feedback: Some("fix it".into()), expires_at: Some(at(14)) }),
         used: Some(RequestUse {
             executed_by: "agent".into(),
             started_at: at(13),

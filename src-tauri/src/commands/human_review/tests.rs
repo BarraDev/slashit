@@ -1974,6 +1974,288 @@ async fn an_integration_record_of_an_earlier_approval_does_not_stop_approving_ag
     approve_again(&local.state, local.task_id, &local.tip()).await.expect("approved");
 }
 
+/// A confirmation for a commit the branch has left is refused, and the request
+/// is durably invalid, so it cannot be confirmed later; the Task is untouched.
+#[tokio::test]
+async fn confirming_a_request_for_a_commit_the_branch_left_invalidates_it_durably() {
+    use crate::domain::agent_request::RequestState;
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    std::fs::write(local.worktree.join("later.txt"), "later\n").unwrap();
+    git(&local.worktree, &["add", "."]);
+    git(&local.worktree, &["commit", "-q", "-m", "later"]);
+
+    let refused =
+        request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(request.request.id)).await;
+    assert!(refused.is_err());
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty(), "no decision was recorded");
+    let stored = disk.agent_requests.iter().find(|r| r.id == request.request.id).unwrap();
+    assert!(stored.invalidated_at.is_some(), "the invalidation is on disk");
+    assert!(stored.decision.is_none());
+    assert_eq!(stored.state(&disk, None, chrono::Utc::now()), RequestState::Invalidated);
+    let again =
+        request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(request.request.id)).await;
+    assert!(again.is_err());
+}
+
+/// A confirmed request is decided at the instant it lands, with the text the
+/// person confirmed.
+#[tokio::test]
+async fn confirming_a_request_sends_the_task_back_with_the_confirmed_text() {
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("proposed"),
+    )
+    .await
+    .expect("filed");
+    let task = request_changes_bound(&local.state, local.task_id, "edited", Some(&shown), Some(request.request.id))
+        .await
+        .expect("confirmed");
+    assert_eq!(task.status, TaskStatus::Queue);
+    let stored = task.agent_requests.iter().find(|r| r.id == request.request.id).unwrap();
+    assert_eq!(stored.decision.as_ref().unwrap().feedback.as_deref(), Some("edited"));
+    assert_eq!(task.human_review.entries.last().unwrap().feedback.as_deref(), Some("edited"));
+}
+
+async fn filed_request_then_branch_moved(local: &Local) -> (String, Uuid) {
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    std::fs::write(local.worktree.join("later.txt"), "later\n").unwrap();
+    git(&local.worktree, &["add", "."]);
+    git(&local.worktree, &["commit", "-q", "-m", "later"]);
+    (shown, request.request.id)
+}
+
+/// When the invalidation of a mismatched request cannot be written, the refusal
+/// says so, and still no decision or queue move exists.
+#[tokio::test]
+async fn a_late_mismatch_whose_invalidation_is_not_written_says_so() {
+    let local = local_project().await;
+    let (shown, id) = filed_request_then_branch_moved(&local).await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    drop(fault);
+    assert!(refused.contains("That could not be recorded"), "{refused}");
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().all(|r| r.decision.is_none()));
+}
+
+/// An invalidation that is in place but not confirmed durable is reported as
+/// such, not as "could not be recorded".
+#[tokio::test]
+async fn a_late_mismatch_whose_invalidation_is_unconfirmed_says_it_is_in_place() {
+    let local = local_project().await;
+    let (shown, id) = filed_request_then_branch_moved(&local).await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::SyncDirectory,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    drop(fault);
+    assert!(refused.contains("not confirmed durable"), "{refused}");
+    assert!(!refused.contains("could not be recorded"), "{refused}");
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().find(|r| r.id == id).unwrap().invalidated_at.is_some());
+}
+
+/// An expired request is refused with no decision and no queue move.
+#[tokio::test]
+async fn confirming_an_expired_request_decides_nothing() {
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    let id = request.request.id;
+    crate::lifecycle::commit_task(&local.state.task.tasks, &local.state.storage, local.task_id, &|staged| {
+        let t = staged.get_mut(&local.task_id).unwrap();
+        t.agent_requests.iter_mut().find(|r| r.id == id).unwrap().expires_at =
+            chrono::Utc::now() - chrono::Duration::seconds(1);
+    })
+    .await
+    .expect("aged");
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id)).await;
+    assert!(refused.is_err());
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().find(|r| r.id == id).unwrap().decision.is_none());
+}
+
+/// Files a Request Changes proposal for the branch tip, with an owner attached
+/// that moves the branch at the moment it is ended. The request therefore
+/// matches the branch when the call starts and stops matching while the owner
+/// settles.
+async fn filed_request_with_owner_that_moves_the_branch(local: &Local) -> (String, Uuid, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    let executor = crate::test_helpers::attach_test_executor(&local.state);
+    let worktree = local.worktree.clone();
+    let moved = executor
+        .register_fake_running_execution_with_effect_for_test(local.task_id, move || {
+            std::fs::write(worktree.join("during.txt"), "during\n").unwrap();
+            git(&worktree, &["add", "."]);
+            git(&worktree, &["commit", "-q", "-m", "during settlement"]);
+        })
+        .await;
+    (shown, request.request.id, moved)
+}
+
+fn assert_nothing_decided(local: &Local, id: Uuid) {
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview, "no Queue transition");
+    assert!(disk.human_review.entries.is_empty(), "no Human decision");
+    let stored = disk.agent_requests.iter().find(|r| r.id == id).unwrap();
+    assert!(stored.decision.is_none(), "the request was not decided");
+}
+
+/// A branch that moves while the owner is ended is caught by the second read:
+/// the request is durably invalid and nothing is decided or queued.
+#[tokio::test]
+async fn a_branch_moved_during_owner_settlement_invalidates_the_request_durably() {
+    let local = local_project().await;
+    let (shown, id, moved) = filed_request_with_owner_that_moves_the_branch(&local).await;
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    assert!(moved.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended, so the branch moved then");
+    assert_ne!(git(&local.worktree, &["rev-parse", "HEAD"]), shown);
+    assert!(refused.contains("no changes were requested"), "{refused}");
+    assert_nothing_decided(&local, id);
+    assert!(local.on_disk().agent_requests.iter().find(|r| r.id == id).unwrap().invalidated_at.is_some());
+    // The invalid request cannot be confirmed later, even against the new tip.
+    let tip = git(&local.worktree, &["rev-parse", "HEAD"]);
+    assert!(request_changes_bound(&local.state, local.task_id, "fix it", Some(&tip), Some(id)).await.is_err());
+    assert_nothing_decided(&local, id);
+}
+
+/// The same late mismatch with the invalidation write failing: the refusal says
+/// it could not be recorded, and still nothing is decided or queued.
+#[tokio::test]
+async fn a_branch_moved_during_owner_settlement_with_an_unwritable_invalidation_decides_nothing() {
+    let local = local_project().await;
+    let (shown, id, _moved) = filed_request_with_owner_that_moves_the_branch(&local).await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    drop(fault);
+    assert!(refused.contains("That could not be recorded"), "{refused}");
+    assert_nothing_decided(&local, id);
+    assert!(local.on_disk().agent_requests.iter().find(|r| r.id == id).unwrap().invalidated_at.is_none());
+}
+
+/// Expiry is judged under the lifecycle lock: a request that expires while the
+/// call waits for the lock is refused when the lock is finally taken.
+///
+/// The handshake is deterministic, not timed. The test waits on the acquire
+/// probe, which fires inside the call's first poll of the held lock, and the
+/// current-thread runtime does not resume this test until the call has parked.
+/// So the expiry write happens only after the call is queued behind the lease.
+#[tokio::test]
+async fn a_request_that_expires_while_the_lifecycle_lock_is_held_decides_nothing() {
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    let id = request.request.id;
+    let task_id = local.task_id;
+    // The request is pending and bound to the shown tip before the call starts.
+    let before = local.on_disk();
+    let stored = before.agent_requests.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(stored.commit, shown);
+    assert!(stored.decision.is_none() && stored.invalidated_at.is_none());
+
+    let lease = local.state.task_lifecycle_locks.acquire(task_id).await.expect("lock held");
+    let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+    local.state.task_lifecycle_locks.install_acquire_probe(probe_tx);
+    let state = local.state.clone();
+    let shown_for_call = shown.clone();
+    let call = tokio::spawn(async move {
+        request_changes_bound(&state, task_id, "fix it", Some(&shown_for_call), Some(id)).await
+    });
+    // Parked behind the held lease: the probe fired from the call's own lock wait.
+    assert_eq!(probe_rx.recv().await, Some(task_id), "the call reached the held lock");
+    assert!(!call.is_finished(), "the call waits for the lock");
+
+    crate::lifecycle::commit_task(&local.state.task.tasks, &local.state.storage, task_id, &|staged| {
+        let t = staged.get_mut(&task_id).unwrap();
+        t.agent_requests.iter_mut().find(|r| r.id == id).unwrap().expires_at =
+            chrono::Utc::now() - chrono::Duration::seconds(1);
+    })
+    .await
+    .expect("expired while waiting");
+    drop(lease);
+    let refused = call.await.expect("joined");
+    assert!(refused.is_err(), "{refused:?}");
+    assert_nothing_decided(&local, id);
+}
+
 /// An approved Human Review Task with a linked pull request reopens into an
 /// arrival of its own: an AI review failure recorded for the earlier arrival
 /// is history, not this arrival's outcome.
@@ -2017,4 +2299,192 @@ async fn approving_with_a_pull_request_for_a_linked_task_is_refused_and_records_
     let refused = approve_shown(&local.state, local.task_id, true).await.expect_err("refused");
     assert!(refused.contains("already has a pull request"), "{refused}");
     assert_eq!(as_value(&local.on_disk()), before);
+}
+
+async fn filed_request(local: &Local, feedback: &str) -> (String, Uuid) {
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some(feedback),
+    )
+    .await
+    .expect("filed");
+    (shown, request.request.id)
+}
+
+/// A confirmation whose write did not publish leaves the Task, the request and
+/// the Human decision exactly as they were, and says nothing was saved.
+#[tokio::test]
+async fn a_confirmation_that_did_not_publish_changes_nothing() {
+    let local = local_project().await;
+    let (shown, id) = filed_request(&local, "proposed").await;
+    let before = as_value(&current(&local.state, local.task_id).await.unwrap());
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "edited", Some(&shown), Some(id))
+        .await
+        .expect_err("not published");
+    drop(fault);
+    assert!(refused.starts_with("Your feedback was not saved"), "{refused}");
+    assert_eq!(as_value(&current(&local.state, local.task_id).await.unwrap()), before);
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().all(|r| r.decision.is_none()));
+}
+
+/// A confirmation published but not confirmed durable is reported as in place:
+/// memory and disk hold the decision and the Queue move, and a replay with the
+/// same text answers with that decision while other text is refused.
+#[tokio::test]
+async fn a_confirmation_published_but_not_durable_reports_it_is_in_place() {
+    let local = local_project().await;
+    let (shown, id) = filed_request(&local, "proposed").await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::SyncDirectory,
+        std::io::ErrorKind::Other,
+    );
+    let failed = request_changes_bound(&local.state, local.task_id, "edited", Some(&shown), Some(id))
+        .await
+        .expect_err("unconfirmed");
+    drop(fault);
+    assert!(failed.starts_with("Your feedback was recorded"), "{failed}");
+    assert!(!failed.contains("was not saved"), "{failed}");
+    let memory = current(&local.state, local.task_id).await.unwrap();
+    for task in [&memory, &local.on_disk()] {
+        assert_eq!(task.status, TaskStatus::Queue);
+        assert_eq!(task.human_review.entries.last().unwrap().feedback.as_deref(), Some("edited"));
+        let stored = task.agent_requests.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(stored.decision.as_ref().unwrap().feedback.as_deref(), Some("edited"));
+    }
+
+    let same = crate::commands::agent_requests::decide(&local.state, local.task_id, id, &shown, true, Some(" edited "))
+        .await
+        .expect("identical replay");
+    assert_eq!(same.task.human_review.entries.len(), 1);
+    let other = crate::commands::agent_requests::decide(&local.state, local.task_id, id, &shown, true, Some("different"))
+        .await
+        .expect_err("conflicting replay");
+    assert!(other.contains("different feedback"), "{other}");
+    let after = current(&local.state, local.task_id).await.unwrap();
+    assert_eq!(after.human_review.entries.len(), 1);
+    let stored = after.agent_requests.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(stored.decision.as_ref().unwrap().feedback.as_deref(), Some("edited"));
+}
+
+/// Retained multibyte proposals cannot push the review answer past the
+/// transport frame limit, and the current approval and candidate stay in it.
+#[test]
+fn retained_feedback_is_bounded_in_a_review_answer() {
+    let text = "é".repeat(crate::commands::human_review::MAX_FEEDBACK_CHARS);
+    let mut requests = serde_json::Value::Array(
+        (0..50)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i, "state": if i == 49 { "pending" } else { "confirmed" },
+                    "feedback": text, "decision": { "feedback": text },
+                })
+            })
+            .collect(),
+    );
+    let unbounded = serde_json::to_string(&requests).unwrap().len();
+    assert!(unbounded as u64 > slashit_ipc::protocol::MAX_REQUEST_BYTES);
+    crate::commands::agent_requests::bound_retained_feedback(&mut requests, 256 * 1024);
+    let bounded = serde_json::to_string(&requests).unwrap().len();
+    assert!((bounded as u64) < slashit_ipc::protocol::MAX_REQUEST_BYTES / 2, "{bounded}");
+    let list = requests.as_array().unwrap();
+    assert_eq!(list[49]["feedback"].as_str().unwrap().chars().count(), text.chars().count());
+    assert!(list[0]["feedback"].is_null());
+    assert_eq!(list[0]["feedback_omitted_chars"], text.chars().count());
+}
+
+/// Valid proposals whose text escapes on the wire (each control character is
+/// six bytes of JSON) keep the final serialized response within the frame
+/// limit, while the pending request, the candidate and the persisted feedback
+/// stay whole.
+#[tokio::test]
+async fn escape_heavy_feedback_keeps_the_serialized_review_answer_in_the_frame() {
+    use crate::domain::agent_request::{AgentRequest, HumanDecision, RequestedOperation};
+    use crate::domain::task::{HumanReviewDecision, HumanReviewEntry};
+
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let now = chrono::Utc::now();
+    // Each character serializes as `\u0001`: six bytes for one raw byte.
+    let escaped = "\u{1}".repeat(MAX_FEEDBACK_CHARS);
+    {
+        let mut tasks = local.state.task.tasks.write().await;
+        let task = tasks.get_mut(&local.task_id).unwrap();
+        let arrival = task.human_review.arrivals;
+        // Decisions from an earlier arrival, so they are history and do not
+        // decide the current arrival.
+        for sequence in 1..=40u32 {
+            task.human_review.entries.push(HumanReviewEntry {
+                sequence,
+                arrival: arrival - 1,
+                decision: HumanReviewDecision::ChangesRequested,
+                feedback: Some(escaped.clone()),
+                decided_at: now,
+                approved_tip: None,
+                tip_reconfirmed: false,
+            });
+        }
+        // Confirmed requests from the same arrival, each with its own decision.
+        for i in 0..49 {
+            let mut request = AgentRequest::new(
+                RequestedOperation::RequestChanges,
+                shown.clone(),
+                arrival,
+                format!("reviewer-{i}"),
+                now,
+            );
+            request.feedback = Some(escaped.clone());
+            request.decision = Some(HumanDecision {
+                authorized: true,
+                decided_at: now,
+                feedback: Some(escaped.clone()),
+                expires_at: None,
+            });
+            task.agent_requests.push(request);
+        }
+        local.state.storage.save_project_tasks(local.project_id, std::slice::from_ref(task)).unwrap();
+    }
+    let (_, pending_id) = filed_request(&local, &escaped).await;
+
+    let answer = crate::commands::agent_requests::review_state(&local.state, local.task_id)
+        .await
+        .expect("the review answer");
+    let wire = serde_json::to_string(&slashit_ipc::protocol::IpcResponse::success(answer.clone()))
+        .unwrap();
+    assert!(
+        (wire.len() as u64 + 1) <= slashit_ipc::protocol::MAX_REQUEST_BYTES,
+        "the serialized answer is {} bytes",
+        wire.len()
+    );
+
+    // The candidate is still the one the answer names.
+    assert_eq!(answer["approval"]["branch_tip"].as_str(), Some(shown.as_str()));
+    // The pending request is kept whole.
+    let requests = answer["requests"].as_array().unwrap();
+    let pending = requests.iter().find(|r| r["id"] == pending_id.to_string()).unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(pending["feedback"].as_str(), Some(escaped.as_str()));
+    // The bound did fire, so some retained feedback was reduced in the answer.
+    assert!(requests.iter().any(|r| r["feedback_omitted_chars"] == MAX_FEEDBACK_CHARS));
+    // Persisted records keep every proposal and decision whole.
+    let stored = on_disk(&local.state, local.project_id, local.task_id);
+    assert_eq!(stored.agent_requests.len(), 50);
+    assert!(stored.agent_requests.iter().all(|r| r.feedback.as_deref() == Some(escaped.as_str())));
+    assert_eq!(stored.human_review.entries.len(), 40);
+    assert!(stored
+        .human_review
+        .entries
+        .iter()
+        .all(|e| e.feedback.as_deref() == Some(escaped.as_str())));
 }
