@@ -773,7 +773,7 @@ pub fn TaskDrawer(
                     <crate::components::unconfirmed_pr::UnconfirmedPrPanel task_id=task_id task=task apply_task=apply_task />
 
                     // Its pull request, when it has one.
-                    <PullRequestSection task_id=task_id task=task now=now refresh_tasks=refresh_tasks />
+                    <PullRequestSection task_id=task_id task=task now=now refresh_tasks=refresh_tasks apply_task=apply_task />
 
                     // Publishing a commit to that pull request: its own decision, never an approval.
                     <Show when=move || task.with(|t| t.as_ref().is_some_and(|t| t.pr_url.is_some() && t.branch_name.is_some()))>

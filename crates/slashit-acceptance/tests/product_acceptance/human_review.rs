@@ -227,12 +227,27 @@ pub(super) async fn attribute(driver: &WebDriver, selector: &str, name: &str) ->
 }
 
 pub(super) async fn click(driver: &WebDriver, selector: &str, what: &str) -> Result<()> {
-    ui::visible(driver, selector)
-        .await
-        .with_context(|| format!("{what} is not offered"))?
-        .click()
-        .await
-        .with_context(|| format!("could not press {what}"))
+    // A press can land on an element the page has just re-rendered (the drawer
+    // and its dialog are replaced as state arrives). Such a press is retried
+    // against a fresh query, bounded by the element deadline, rather than failed.
+    let started = Instant::now();
+    loop {
+        let element = ui::visible(driver, selector)
+            .await
+            .with_context(|| format!("{what} is not offered"))?;
+        match element.click().await {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.as_inner(),
+                    thirtyfour::error::WebDriverErrorInner::StaleElementReference(_)
+                ) && started.elapsed() < ui::ELEMENT_TIMEOUT =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error).with_context(|| format!("could not press {what}")),
+        }
+    }
 }
 
 /// The window property the Human Review panel reads to hold its coverage
@@ -2267,7 +2282,7 @@ fn pr_view_answer(head: Option<&str>) -> Value {
 /// Another clone of the fixture's origin commits to `branch` and pushes it, the
 /// way a collaborator would. It returns the commit it pushed. The Task's own
 /// checkout is not touched.
-fn push_from_another_clone(repository: &GitFixture, branch: &str, root: &Path) -> Result<String> {
+pub(super) fn push_from_another_clone(repository: &GitFixture, branch: &str, root: &Path) -> Result<String> {
     let origin = repository.origin_path()?;
     let origin = origin.to_str().context("the origin path is not UTF-8")?;
     let clone = root.join("another-clone");

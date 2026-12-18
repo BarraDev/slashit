@@ -115,12 +115,17 @@ pub(crate) async fn set_project_base_core(
     project_id: Uuid,
     branch: &str,
 ) -> Result<Readiness, String> {
+    // The exclusive Project gate is what a merged-delivery reconciliation also
+    // holds from its last read of the base to its terminalization: a base
+    // writer cannot land in between.
+    let gate = state.task.project_gate.write(project_id).await;
     let (project, path) = project_and_path(state, project_id).await?;
     // Choosing another branch keeps the choice between it and a remote
     // default as the person made it.
     let prefer_local = project.base.as_ref().is_some_and(ProjectBase::prefers_local);
     let base = project_base::validate_choice(&path, branch).await?.choosing(prefer_local);
     record_project_base(state, project_id, Some(base)).await?;
+    drop(gate);
     report(state, project_id).await
 }
 
@@ -145,6 +150,10 @@ pub(crate) async fn set_project_base_source_core(
     project_id: Uuid,
     prefer_local: bool,
 ) -> Result<Readiness, String> {
+    // The exclusive Project gate is what a merged-delivery reconciliation also
+    // holds from its last read of the base to its terminalization: a base
+    // writer cannot land in between.
+    let gate = state.task.project_gate.write(project_id).await;
     let (project, path) = project_and_path(state, project_id).await?;
     let current = project
         .base
@@ -169,6 +178,7 @@ pub(crate) async fn set_project_base_source_core(
         }
     })
     .await?;
+    drop(gate);
     report(state, project_id).await
 }
 
@@ -193,6 +203,10 @@ pub(crate) async fn set_project_base_sync_core(
     project_id: Uuid,
     fetch_remote: bool,
 ) -> Result<Readiness, String> {
+    // The exclusive Project gate is what a merged-delivery reconciliation also
+    // holds from its last read of the base to its terminalization: a base
+    // writer cannot land in between.
+    let gate = state.task.project_gate.write(project_id).await;
     let (project, path) = project_and_path(state, project_id).await?;
     let sync = if fetch_remote { BaseSync::FetchRemote } else { BaseSync::Local };
     // The latest remote base needs origin to name a default branch; a choice
@@ -213,6 +227,7 @@ pub(crate) async fn set_project_base_sync_core(
         }
     })
     .await?;
+    drop(gate);
     report(state, project_id).await
 }
 

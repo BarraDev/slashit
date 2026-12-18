@@ -1,0 +1,1499 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Reconciling a held merged delivery against real repositories, and refusing
+//! closed-without-delivery without changing Task state or its work.
+
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::domain::publication::MergedDeliveryHold;
+use crate::pr_status::{ChecksState, PrKey, PrObservation, PrState, PrStatus};
+use crate::test_helpers::create_test_task_full;
+
+const PR: &str = "https://github.com/o/r/pull/417";
+const SUPERSEDING: &str = "https://github.com/o/r/pull/423";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn commit(dir: &Path, file: &str, body: &str, message: &str) -> String {
+    std::fs::write(dir.join(file), body).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    state: crate::AppState,
+    repo: PathBuf,
+    worktree: PathBuf,
+    task_id: Uuid,
+    branch: String,
+    approved: String,
+    head: String,
+    merge: String,
+}
+
+/// How the pull request's head moved on after the approval.
+enum Followup {
+    /// A later commit on another path: the approved change lands intact.
+    OtherPath,
+    /// A later commit rewrote a path the approved change touched.
+    SamePath,
+}
+
+/// `main` at `M0`; the Task's approved commit `A` (`a.txt`, `b.txt`) in its
+/// checkout; a follow-up `H` pushed on top of `A` outside SlashIt; GitHub
+/// squash-merges `H` into `main` as `M`. The Task is in PR Created with the
+/// Rule D hold that merge produces.
+async fn fixture(followup: Followup) -> Fixture {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = std::sync::Arc::new(crate::config::paths::AppPaths::with_roots(
+        tmp.path().join("config"),
+        tmp.path().join("data"),
+        tmp.path().join("cache"),
+        tmp.path().join("runtime"),
+    ));
+    let (state, _) = crate::app_core::build_state_with_paths(paths)
+        .await
+        .expect("state");
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let origin = tmp.path().join("origin.git");
+    git(
+        tmp.path(),
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    let m0 = commit(&repo, "README.md", "base\n", "init");
+
+    let task_id = Uuid::new_v4();
+    let branch = crate::worktree::WorktreeManager::branch_for_task(task_id);
+    let worktree = tmp.path().join("checkout");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &branch,
+            worktree.to_str().unwrap(),
+            &m0,
+        ],
+    );
+    std::fs::write(worktree.join("a.txt"), "a\n").unwrap();
+    let approved = commit(&worktree, "b.txt", "b\n", "task work");
+
+    // The follow-up someone pushed to the pull request, built without
+    // touching the Task branch.
+    let scratch = tmp.path().join("scratch");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            scratch.to_str().unwrap(),
+            &approved,
+        ],
+    );
+    let head = match followup {
+        Followup::OtherPath => commit(&scratch, "c.txt", "c\n", "follow-up"),
+        Followup::SamePath => commit(&scratch, "a.txt", "a, rewritten\n", "follow-up"),
+    };
+    // The squash: `H`'s tree as one commit on `main`.
+    let tree = git(&repo, &["rev-parse", &format!("{head}^{{tree}}")]);
+    let merge = git(
+        &repo,
+        &["commit-tree", "-p", &m0, "-m", "Squash (#417)", &tree],
+    );
+    git(&repo, &["update-ref", "refs/heads/main", &merge]);
+    git(&repo, &["worktree", "remove", scratch.to_str().unwrap()]);
+
+    let repository_id = Uuid::new_v4();
+    let project_id = Uuid::new_v4();
+    state.repository.repositories.write().await.insert(
+        repository_id,
+        crate::domain::Repository {
+            id: repository_id,
+            local_path: repo.to_str().unwrap().to_string(),
+            remote_url: None,
+            remote_type: None,
+            created_at: chrono::Utc::now(),
+        },
+    );
+    state.project.projects.write().await.insert(
+        project_id,
+        crate::domain::Project {
+            id: project_id,
+            name: "reconcile".to_string(),
+            repository_id: Some(repository_id),
+            scope: crate::domain::project::ProjectScope::Standalone,
+            state_location: crate::config::paths::StateLocation::External,
+            base: Some(crate::domain::project::ProjectBase::LocalBranch {
+                branch: "main".into(),
+            }),
+            base_sync: Default::default(),
+            agent_type: crate::domain::AgentType::ClaudeCode,
+            agent_config: crate::domain::AgentConfig {
+                agent_type: crate::domain::AgentType::ClaudeCode,
+                command: "claude".to_string(),
+                args: Vec::new(),
+                env: HashMap::new(),
+                model: None,
+                api_key: None,
+            },
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            removed_at: None,
+            pr_review_defaults: Default::default(),
+        },
+    );
+
+    let mut task = create_test_task_full("delivery", project_id, TaskStatus::PrCreated, 0);
+    task.id = task_id;
+    task.branch_name = Some(branch.clone());
+    task.worktree_path = Some(worktree.to_str().unwrap().to_string());
+    task.base_commit = Some(m0);
+    task.pr_url = Some(PR.to_string());
+    task.external_refs.push(ExternalRef::GithubPr {
+        url: PR.to_string(),
+        number: 417,
+        repo: "o/r".to_string(),
+        state: Some("OPEN".to_string()),
+        merge_commit: None,
+    });
+    task.human_review.record_arrival();
+    task.human_review
+        .approve(Some(approved.clone()), chrono::Utc::now());
+    let message = format!("The pull request is merged, but the task was not finished: held");
+    task.error_message = Some(message.clone());
+    task.merged_delivery_hold = Some(MergedDeliveryHold {
+        pr_url: PR.to_string(),
+        head_oid: head.clone(),
+        merge_commit: merge.clone(),
+        message,
+    });
+    state.task.tasks.write().await.insert(task_id, task.clone());
+    state
+        .storage
+        .save_project_tasks(project_id, &[task])
+        .expect("seed board");
+
+    Fixture {
+        _tmp: tmp,
+        state,
+        repo,
+        worktree,
+        task_id,
+        branch,
+        approved,
+        head,
+        merge,
+    }
+}
+
+/// Publish a `PrStatus` as an observation into `state`'s cache for `PR`
+/// (repo="o/r", number=417) and return the `PrObservation` with its generation.
+fn publish_observation(state: &crate::AppState, status: PrStatus) -> PrObservation {
+    let key = PrKey::new("o/r", 417);
+    state.pr_statuses.observe(&key, status)
+}
+
+impl Fixture {
+    async fn task(&self) -> Task {
+        self.state.task.tasks.read().await[&self.task_id].clone()
+    }
+    fn merged_status(&self) -> PrStatus {
+        PrStatus {
+            state: PrState::Merged,
+            checks: ChecksState::Unknown,
+            failing_checks: Vec::new(),
+            failing_check_count: 0,
+            review_decision: None,
+            mergeable: None,
+            merge_commit: Some(self.merge.clone()),
+            head_oid: Some(self.head.clone()),
+            base_ref_name: Some("main".to_string()),
+        }
+    }
+    fn closed_status(&self) -> PrStatus {
+        PrStatus {
+            state: PrState::Closed,
+            checks: ChecksState::Unknown,
+            failing_checks: Vec::new(),
+            failing_check_count: 0,
+            review_decision: None,
+            mergeable: None,
+            merge_commit: None,
+            head_oid: Some(self.head.clone()),
+            base_ref_name: None,
+        }
+    }
+    fn merged(&self) -> PrObservation {
+        publish_observation(&self.state, self.merged_status())
+    }
+    fn closed(&self) -> PrObservation {
+        publish_observation(&self.state, self.closed_status())
+    }
+    fn tip(&self) -> String {
+        git(
+            &self.repo,
+            &["rev-parse", &format!("refs/heads/{}", self.branch)],
+        )
+    }
+    async fn assert_reconcile_refused(&self, wanted: &str) {
+        let before = serde_json::to_value(self.task().await).unwrap();
+        let err = reconcile_merged(&self.state, self.task_id, PR, &self.merged())
+            .await
+            .expect_err("must refuse");
+        assert!(err.contains(wanted), "{err}");
+        assert_eq!(
+            serde_json::to_value(self.task().await).unwrap(),
+            before,
+            "nothing was written"
+        );
+        assert!(self.worktree.is_dir(), "the checkout is kept");
+        // Verify approval history and publication records are unchanged.
+        let after = self.task().await;
+        let before_task: Task = serde_json::from_value(before).unwrap();
+        assert_eq!(
+            serde_json::to_value(&after.human_review).unwrap(),
+            serde_json::to_value(&before_task.human_review).unwrap(),
+            "approval history must not change on refusal"
+        );
+        assert_eq!(
+            after.pr_publication, before_task.pr_publication,
+            "publication record must not change"
+        );
+        assert_eq!(
+            after.merged_delivery_hold, before_task.merged_delivery_hold,
+            "hold must not change"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_squash_holding_the_approved_change_is_reconciled_with_its_evidence() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = f.task().await;
+
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("reconciled");
+
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(done.phase, TaskPhase::Complete);
+    assert_eq!(done.error_message, None);
+    assert!(
+        !f.worktree.exists(),
+        "the clean checkout is removed as for any finished Task"
+    );
+    assert_eq!(f.tip(), f.approved, "the branch is kept where it was");
+    assert_eq!(
+        serde_json::to_value(&done.human_review).unwrap(),
+        serde_json::to_value(&before.human_review).unwrap(),
+        "no approval is written or changed"
+    );
+    assert_eq!(
+        done.merged_delivery_hold, before.merged_delivery_hold,
+        "the hold stays as evidence"
+    );
+    assert_eq!(done.pr_publication, before.pr_publication);
+    assert!(done.external_refs.iter().any(|r| matches!(
+        r,
+        ExternalRef::GithubPr { state: Some(s), merge_commit: Some(m), .. } if s == "MERGED" && *m == f.merge
+    )));
+    let entry = done
+        .activity
+        .iter()
+        .find_map(|e| match &e.kind {
+            ActivityKind::MergedDeliveryReconciled {
+                number,
+                merged_head,
+                merge_commit,
+                approved_commit,
+                paths,
+            } => Some((
+                *number,
+                merged_head.clone(),
+                merge_commit.clone(),
+                approved_commit.clone(),
+                *paths,
+            )),
+            _ => None,
+        })
+        .expect("the evidence is on the timeline");
+    assert_eq!(
+        entry,
+        (417, f.head.clone(), f.merge.clone(), f.approved.clone(), 2)
+    );
+    assert!(!done.completed_locally());
+}
+
+#[tokio::test]
+async fn a_partial_integration_is_refused_unchanged() {
+    let f = fixture(Followup::SamePath).await;
+    f.assert_reconcile_refused("1 of the 2 paths").await;
+}
+
+#[tokio::test]
+async fn an_interrupted_cleanup_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .cleanup_in_flight = true;
+    f.assert_reconcile_refused("cleanup").await;
+}
+
+#[tokio::test]
+async fn uncommitted_work_in_the_checkout_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    std::fs::write(f.worktree.join("notes.txt"), "unsaved\n").unwrap();
+    f.assert_reconcile_refused("uncommitted work").await;
+}
+
+#[tokio::test]
+async fn unique_committed_work_on_the_branch_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    commit(&f.worktree, "extra.txt", "never published\n", "more work");
+    f.assert_reconcile_refused("recover it separately").await;
+}
+
+#[tokio::test]
+async fn a_merge_that_disagrees_with_the_hold_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    // Wrong head: use approved instead of head.
+    let wrong_head_status = PrStatus {
+        head_oid: Some(f.approved.clone()),
+        ..f.merged_status()
+    };
+    let other = publish_observation(&f.state, wrong_head_status);
+    let err = reconcile_merged(&f.state, f.task_id, PR, &other)
+        .await
+        .unwrap_err();
+    assert!(err.contains("evidence disagrees"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_closed_pull_request_cannot_be_marked_done_without_delivery() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .merged_delivery_hold = None;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // A merge is never disposed of as closed, and a head the person did not
+    // confirm is refused.
+    assert!(close_without_delivery(
+        &f.state,
+        f.task_id,
+        PR,
+        &f.merged(),
+        Some(&f.head),
+        "x",
+        None
+    )
+    .await
+    .is_err());
+    assert!(close_without_delivery(
+        &f.state,
+        f.task_id,
+        PR,
+        &f.closed(),
+        Some(&f.approved),
+        "x",
+        None
+    )
+    .await
+    .is_err());
+    assert_eq!(f.task().await.status, TaskStatus::PrCreated);
+
+    let err = close_without_delivery(
+        &f.state,
+        f.task_id,
+        PR,
+        &f.closed(),
+        Some(&f.head),
+        "Superseded by the corrected delivery",
+        Some(SUPERSEDING),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert_eq!(f.tip(), f.approved, "the branch and its work remain");
+    assert!(f.worktree.is_dir(), "the Task Checkout is preserved");
+}
+
+#[tokio::test]
+async fn unsupported_closed_disposition_preserves_uncommitted_work() {
+    let f = fixture(Followup::OtherPath).await;
+    std::fs::write(f.worktree.join("notes.txt"), "unsaved\n").unwrap();
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = close_without_delivery(
+        &f.state,
+        f.task_id,
+        PR,
+        &f.closed(),
+        Some(&f.head),
+        "superseded",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.join("notes.txt").is_file());
+}
+
+/// A PR merged into the Project's configured base branch with a matching
+/// `baseRefName` is accepted.
+#[tokio::test]
+async fn a_merge_commit_not_on_the_project_base_branch_is_refused_unchanged() {
+    // Positive control: the merge commit IS on main (the project's base), so
+    // reconciliation succeeds with valid evidence.
+    let f = fixture(Followup::OtherPath).await;
+    reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("reconciled");
+
+    // Set up a new fixture and change the project's base branch to one that
+    // does not exist in the repository, simulating a PR that targeted a
+    // different branch than the project is configured to use.
+    let f2 = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f2.task().await).unwrap();
+    let project_id = f2.task().await.project_id;
+    {
+        let mut projects = f2.state.project.projects.write().await;
+        if let Some(p) = projects.get_mut(&project_id) {
+            p.base = Some(crate::domain::project::ProjectBase::LocalBranch {
+                branch: "develop".into(),
+            });
+        }
+    }
+    let err = reconcile_merged(&f2.state, f2.task_id, PR, &f2.merged())
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("base branch") || err.contains("develop"),
+        "expected base branch refusal: {err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f2.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f2.worktree.is_dir(), "the checkout is kept");
+}
+
+/// A PR whose `baseRefName` does not match the configured base by name is
+/// refused, even when the merge commit is reachable from the configured base
+/// (i.e. the other branch was later merged into main). The name check is
+/// independent of the ancestry check.
+#[tokio::test]
+async fn a_pr_base_name_mismatch_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // The merge commit is on `main` (the fixture puts it there), so ancestry
+    // would pass. But GitHub says the PR targeted `other-branch`, not `main`.
+    // The name check refuses before ancestry is considered.
+    let wrong_base_status = PrStatus {
+        base_ref_name: Some("other-branch".to_string()),
+        ..f.merged_status()
+    };
+    let wrong_base = publish_observation(&f.state, wrong_base_status);
+    let err = reconcile_merged(&f.state, f.task_id, PR, &wrong_base)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("other-branch") || err.contains("targeted"),
+        "expected base branch name mismatch refusal: {err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    // Approval history and publication records must be unchanged.
+    let after = f.task().await;
+    assert_eq!(
+        after.human_review.entries,
+        f.task().await.human_review.entries
+    );
+    assert_eq!(
+        after.merged_delivery_hold,
+        f.task().await.merged_delivery_hold
+    );
+    assert_eq!(after.pr_publication, f.task().await.pr_publication);
+}
+
+/// A PR whose `baseRefName` matches the configured base by name but whose
+/// merge commit is NOT reachable from that base branch is refused by the
+/// ancestry check. This tests the ancestry guard independently of the name
+/// check.
+#[tokio::test]
+async fn a_pr_merge_commit_not_reachable_from_base_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+
+    // `f.approved` is on the task branch, not on `main`. Use it as a fake
+    // "merge commit" that GitHub reports, with `baseRefName = "main"`. The
+    // name check passes, but the ancestry check refuses because `f.approved`
+    // is not reachable from `main`.
+    let not_on_main_status = PrStatus {
+        merge_commit: Some(f.approved.clone()),
+        head_oid: Some(f.head.clone()),
+        base_ref_name: Some("main".to_string()),
+        ..f.merged_status()
+    };
+    // The hold names f.head + f.merge; using a different merge commit makes it
+    // disagree with the hold. Temporarily clear the hold so the base-ancestry
+    // check is reached.
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let t = tasks.get_mut(&f.task_id).unwrap();
+        t.merged_delivery_hold = None;
+    }
+    // Take the snapshot after clearing the hold so the expected state matches.
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let not_on_main = publish_observation(&f.state, not_on_main_status);
+    let err = reconcile_merged(&f.state, f.task_id, PR, &not_on_main)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("local 'main' ref does not contain merge commit"),
+        "expected local base-ref ancestry refusal: {err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+}
+
+/// A PR whose `baseRefName` differs from the configured base only in case is
+/// refused. Branch names are case-sensitive, so "Main" is not "main".
+#[tokio::test]
+async fn a_pr_base_matching_only_in_case_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // "Main" differs from the configured "main" by case only; exact equality
+    // is required, so this must refuse even though ancestry passes.
+    let case_mismatch_status = PrStatus {
+        base_ref_name: Some("Main".to_string()),
+        ..f.merged_status()
+    };
+    let case_mismatch = publish_observation(&f.state, case_mismatch_status);
+    let err = reconcile_merged(&f.state, f.task_id, PR, &case_mismatch)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("Main") || err.contains("targeted") || err.contains("base branch"),
+        "expected case-mismatch refusal: {err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    let after = f.task().await;
+    assert_eq!(
+        after.human_review.entries,
+        f.task().await.human_review.entries
+    );
+    assert_eq!(
+        after.merged_delivery_hold,
+        f.task().await.merged_delivery_hold
+    );
+    assert_eq!(after.pr_publication, f.task().await.pr_publication);
+}
+
+/// A PR that GitHub reports as targeting the configured base branch (`main`)
+/// reconciles when all other evidence is valid.
+#[tokio::test]
+async fn a_pr_with_matching_base_ref_name_is_accepted() {
+    let f = fixture(Followup::OtherPath).await;
+    // f.merged() already sets base_ref_name = Some("main"), which is the
+    // project's configured base branch.
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+}
+
+/// GitHub's answer with no `baseRefName` is refused because there is no
+/// evidence the PR targeted the configured base branch.
+#[tokio::test]
+async fn a_missing_base_ref_name_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // base_ref_name: None — GitHub's answer carries no base branch name.
+    let no_base_status = PrStatus {
+        base_ref_name: None,
+        ..f.merged_status()
+    };
+    let no_base = publish_observation(&f.state, no_base_status);
+    let err = reconcile_merged(&f.state, f.task_id, PR, &no_base)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("base branch") || err.contains("target"),
+        "expected missing base branch refusal: {err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+}
+
+#[tokio::test]
+async fn closed_disposition_is_refused_even_with_a_verified_head() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .merged_delivery_hold = None;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    let err = close_without_delivery(
+        &f.state,
+        f.task_id,
+        PR,
+        &f.closed(),
+        Some(&f.head),
+        "superseded",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+
+    assert_eq!(f.task().await.status, TaskStatus::PrCreated);
+}
+
+/// A stale observation (one superseded by a newer reading) is refused.
+/// Approval history and publication records must be unchanged.
+#[tokio::test]
+async fn a_superseded_observation_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // Build an observation, then immediately publish a newer one. The first
+    // observation is now stale.
+    let stale = f.merged();
+    // Replace with a newer reading of the same PR.
+    let key = PrKey::new("o/r", 417);
+    f.state.pr_statuses.remember(&key, f.merged_status());
+
+    let err = reconcile_merged(&f.state, f.task_id, PR, &stale)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("superseded") || err.contains("stale") || err.contains("refresh"),
+        "expected stale-observation refusal: {err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    // Approval history and publication records must be unchanged.
+    let after = f.task().await;
+    let before_task: Task = serde_json::from_value(before).unwrap();
+    assert_eq!(
+        serde_json::to_value(&after.human_review).unwrap(),
+        serde_json::to_value(&before_task.human_review).unwrap()
+    );
+    assert_eq!(after.pr_publication, before_task.pr_publication);
+    assert_eq!(after.merged_delivery_hold, before_task.merged_delivery_hold);
+}
+
+/// The unsupported terminal disposition is refused whether or not a Checkout
+/// and branch tip remain, preserving the work for a later truthful workflow.
+#[tokio::test]
+async fn unsupported_closed_disposition_never_removes_a_checkout_or_branch() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .merged_delivery_hold = None;
+
+    // Remove the checkout directory to simulate an absent checkout, but keep
+    // the branch. The unsupported disposition must not remove either record.
+    std::fs::remove_dir_all(&f.worktree).unwrap();
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .worktree_path = Some(f.worktree.to_str().unwrap().to_string()); // path set but dir gone
+
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = close_without_delivery(
+        &f.state,
+        f.task_id,
+        PR,
+        &f.closed(),
+        Some(&f.head),
+        "superseded",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(
+        !f.worktree.exists(),
+        "the fixture checkout was already absent"
+    );
+    assert_eq!(f.tip(), f.approved, "the branch remains");
+
+    // Now try with a fresh fixture where both checkout and branch are removed.
+    let f2 = fixture(Followup::OtherPath).await;
+    f2.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f2.task_id)
+        .unwrap()
+        .merged_delivery_hold = None;
+    let before2 = serde_json::to_value(f2.task().await).unwrap();
+    std::fs::remove_dir_all(&f2.worktree).unwrap();
+    // Prune the stale worktree registration so git allows branch deletion.
+    git(&f2.repo, &["worktree", "prune"]);
+    // Delete the branch itself.
+    git(&f2.repo, &["branch", "-D", &f2.branch]);
+    // Update the task to point to the absent checkout.
+    f2.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f2.task_id)
+        .unwrap()
+        .worktree_path = Some(f2.worktree.to_str().unwrap().to_string());
+
+    let err = close_without_delivery(
+        &f2.state,
+        f2.task_id,
+        PR,
+        &f2.closed(),
+        Some(&f2.head),
+        "superseded",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("no separate closed-without-delivery state"),
+        "{err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f2.task().await).unwrap(),
+        before2,
+        "nothing was written"
+    );
+}
+
+/// A missing Task branch does not authorize deleting its still-present
+/// Checkout. Only the existing exact recovery ref can preserve its commit.
+#[tokio::test]
+async fn an_absent_task_branch_requires_a_matching_recovery_ref() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .unwrap_err();
+    assert!(err.contains("no matching verified recovery ref"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir(), "the checkout remains available");
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), f.approved);
+
+    let recovery_ref = crate::worktree::restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("matching recovery ref preserves the exact checkout commit");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(
+        !f.worktree.exists(),
+        "the verified clean checkout is removed"
+    );
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery_ref)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(f.approved.as_str()),
+        "the verified recovery ref remains after checkout removal"
+    );
+}
+
+/// A missing Task branch does not authorize deleting its still-present
+/// Checkout. Only the existing exact recovery ref can preserve its commit.
+#[tokio::test]
+async fn absent_task_branch_requires_a_matching_recovery_ref_before_checkout_removal() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .unwrap_err();
+    assert!(err.contains("no matching verified recovery ref"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir(), "the checkout remains available");
+    assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), f.approved);
+
+    let recovery_ref = crate::worktree::restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("matching recovery ref preserves the exact checkout commit");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(
+        !f.worktree.exists(),
+        "the verified clean checkout is removed"
+    );
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery_ref)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(f.approved.as_str()),
+        "the verified recovery ref remains after checkout removal"
+    );
+}
+
+/// An obsolete or superseded PR URL (not the task's authoritative URL) is
+/// refused. Approval history and publication records must be unchanged.
+#[tokio::test]
+async fn a_non_authoritative_pr_url_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+
+    // The task's authoritative URL is PR. SUPERSEDING is a different PR.
+    // Try to reconcile using SUPERSEDING; it must be refused.
+    let key = PrKey::new("o/r", 423);
+    let other_obs = f.state.pr_statuses.observe(&key, f.merged_status());
+    let err = reconcile_merged(&f.state, f.task_id, SUPERSEDING, &other_obs)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("authoritative") || err.contains("does not link"),
+        "expected non-authoritative PR refusal: {err}"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        before,
+        "nothing was written"
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    // Approval history and publication records must be unchanged.
+    let after = f.task().await;
+    let before_task: Task = serde_json::from_value(before).unwrap();
+    assert_eq!(
+        serde_json::to_value(&after.human_review).unwrap(),
+        serde_json::to_value(&before_task.human_review).unwrap()
+    );
+    assert_eq!(after.pr_publication, before_task.pr_publication);
+    assert_eq!(after.merged_delivery_hold, before_task.merged_delivery_hold);
+}
+
+// ---- Synchronization: Project-base writers and Git ref writers ----
+
+/// Install a barrier at `point` for the fixture's Task.
+fn pause_at(f: &Fixture, point: PausePoint) -> std::sync::Arc<Pause> {
+    let pause = std::sync::Arc::new(Pause {
+        reached: Default::default(),
+        resume: Default::default(),
+    });
+    PAUSES
+        .lock()
+        .unwrap()
+        .push((f.task_id, point, pause.clone()));
+    pause
+}
+
+fn try_git(dir: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("run git")
+        .status
+        .success()
+}
+
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// Wait for the barrier, bounded.
+async fn reached(pause: &Pause) {
+    tokio::time::timeout(DEADLINE, pause.reached.notified())
+        .await
+        .expect("the reconciliation reached its barrier");
+}
+
+async fn bounded<T>(handle: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(DEADLINE, handle)
+        .await
+        .expect("finished within the deadline")
+        .expect("task did not panic")
+}
+
+async fn project_base(f: &Fixture) -> String {
+    let project_id = f.task().await.project_id;
+    let projects = f.state.project.projects.read().await;
+    projects[&project_id]
+        .base
+        .as_ref()
+        .unwrap()
+        .branch()
+        .to_string()
+}
+
+/// Poll until `git update-ref` can take the ref again (a dropped transaction
+/// releases asynchronously), bounded.
+async fn eventually_unlocked(f: &Fixture, refname: &str) {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        if try_git(&f.repo, &["update-ref", refname, &f.approved]) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{refname} stayed locked"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+fn spawn_reconcile(f: &Fixture) -> tokio::task::JoinHandle<Result<Task, String>> {
+    let state = f.state.clone();
+    let task_id = f.task_id;
+    let observation = f.merged();
+    tokio::spawn(async move { reconcile_merged(&state, task_id, PR, &observation).await })
+}
+
+async fn assert_unchanged_and_unlocked(f: &Fixture, before: &serde_json::Value) {
+    assert_eq!(&serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    assert_eq!(f.tip(), f.approved, "the Task branch is where it was");
+    // Every ref lock was released.
+    assert!(try_git(
+        &f.repo,
+        &["update-ref", "refs/slashit/probe", &f.approved]
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_base_setter_racing_after_preflight_refuses_without_changes() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.repo, &["branch", "release", &f.merge]);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterPreflight);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+
+    crate::commands::repository_setup::set_project_base_core(
+        &f.state,
+        f.task().await.project_id,
+        "release",
+    )
+    .await
+    .expect("the setter wins the gate");
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("configured base branch changed"), "{err}");
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+/// The setter is started while the reconciliation holds the Project gate. If
+/// the setter could land in between, the reconciliation's revalidation would
+/// see a changed base and refuse; it finishing Done proves the setter was
+/// excluded until terminalization was over. (No sleeps: a handshake says the
+/// setter task is running before the reconciliation resumes.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_base_setter_waits_for_the_reconciliation_to_terminalize() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.repo, &["branch", "release", &f.merge]);
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+
+    let state = f.state.clone();
+    let project_id = f.task().await.project_id;
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let setter = tokio::spawn(async move {
+        let _ = started_tx.send(());
+        crate::commands::repository_setup::set_project_base_core(&state, project_id, "release")
+            .await
+    });
+    tokio::time::timeout(DEADLINE, started_rx)
+        .await
+        .expect("the setter task started")
+        .unwrap();
+    assert_eq!(
+        project_base(&f).await,
+        "main",
+        "the base is unchanged while the reconciliation holds the gate"
+    );
+
+    pause.resume.notify_one();
+    let done = bounded(run).await.expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    bounded(setter).await.expect("the setter then runs");
+    assert_eq!(project_base(&f).await, "release");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_ref_moved_before_prepare_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    git(&f.repo, &["update-ref", "refs/heads/main", &later]);
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_branch_moved_before_prepare_is_refused_unchanged() {
+    let f = fixture(Followup::OtherPath).await;
+    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    git(
+        &f.repo,
+        &["update-ref", &format!("refs/heads/{}", f.branch), &f.merge],
+    );
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved,
+        ],
+    );
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_writers_are_refused_on_both_refs_while_prepared_and_released_after() {
+    let f = fixture(Followup::OtherPath).await;
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    assert!(
+        !try_git(&f.repo, &["update-ref", "refs/heads/main", &later]),
+        "the base ref is locked"
+    );
+    assert!(
+        !try_git(
+            &f.repo,
+            &["update-ref", &format!("refs/heads/{}", f.branch), &later]
+        ),
+        "the Task branch is locked"
+    );
+    pause.resume.notify_one();
+
+    let done = bounded(run).await.expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(f.tip(), f.approved);
+    assert!(
+        try_git(&f.repo, &["update-ref", "refs/heads/main", &later]),
+        "released"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_reconciliation_releases_its_ref_locks() {
+    let f = fixture(Followup::OtherPath).await;
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(try_git(
+        &f.repo,
+        &["update-ref", "refs/slashit/probe", &f.approved]
+    ));
+    assert!(try_git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved
+        ]
+    ));
+}
+
+// ---- Evidence binding, replacement objects, FETCH_HEAD, cancellation ----
+
+/// The Task branch moves, after its content was verified, to a tip nobody
+/// verified (it carries unique work). The old candidate re-read the tip after
+/// verification and would have accepted it; the prepared transaction locks
+/// the verified OID, so the move is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_branch_moved_to_an_unverified_tip_after_verification_is_refused() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterVerify);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    let unique = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.approved,
+            "-m",
+            "unique",
+            &format!("{}^{{tree}}", f.approved),
+        ],
+    );
+    git(
+        &f.repo,
+        &["update-ref", &format!("refs/heads/{}", f.branch), &unique],
+    );
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved,
+        ],
+    );
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+/// The configured base is read once with the PR base and the local ref; the
+/// base ref moving after verification is refused at prepare.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_ref_moved_after_verification_is_refused_with_the_base_bound_to_the_evidence() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterVerify);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    git(&f.repo, &["update-ref", "refs/heads/main", &later]);
+    pause.resume.notify_one();
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    git(&f.repo, &["update-ref", "refs/heads/main", &f.merge]);
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+/// A replacement object must not change what content verification sees: it
+/// makes the squash look like it holds the approved paths when it does not.
+#[tokio::test]
+async fn a_replacement_object_cannot_make_a_partial_squash_look_complete() {
+    let f = fixture(Followup::SamePath).await;
+    let tree = git(&f.repo, &["rev-parse", &format!("{}^{{tree}}", f.approved)]);
+    let parent = git(&f.repo, &["rev-parse", &format!("{}^", f.merge)]);
+    let lookalike = git(
+        &f.repo,
+        &["commit-tree", "-p", &parent, "-m", "look-alike", &tree],
+    );
+    git(&f.repo, &["replace", &f.merge, &lookalike]);
+    f.assert_reconcile_refused("1 of the 2 paths").await;
+}
+
+/// Evidence acquisition does not write FETCH_HEAD.
+#[tokio::test]
+async fn fetching_evidence_does_not_touch_fetch_head() {
+    let f = fixture(Followup::OtherPath).await;
+    let side = f._tmp.path().join("side");
+    git(
+        f._tmp.path(),
+        &[
+            "clone",
+            "-q",
+            f.repo.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    let only_remote = commit(&side, "remote-only.txt", "x\n", "remote only");
+    git(
+        &side,
+        &[
+            "push",
+            "-q",
+            f._tmp.path().join("origin.git").to_str().unwrap(),
+            "HEAD:refs/heads/remote-only",
+        ],
+    );
+    assert!(!restack::has_commit(&f.repo, &only_remote).await.unwrap());
+
+    let fetch_head = f.repo.join(".git").join("FETCH_HEAD");
+    std::fs::write(&fetch_head, "sentinel\n").unwrap();
+    ensure_commit(&f.repo, &only_remote, "merge commit")
+        .await
+        .expect("fetched");
+    assert!(restack::has_commit(&f.repo, &only_remote).await.unwrap());
+    assert_eq!(std::fs::read_to_string(&fetch_head).unwrap(), "sentinel\n");
+}
+
+/// With the Task branch absent, the recovery ref is part of the prepared
+/// transaction: moving it before prepare refuses and keeps the Checkout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_ref_moved_before_prepare_is_refused_and_the_checkout_kept() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+    let recovery_ref = restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::BeforePrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    git(&f.repo, &["update-ref", &recovery_ref, &f.merge]);
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("could not be locked"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert!(f.worktree.is_dir());
+    eventually_unlocked(&f, "refs/slashit/probe").await;
+}
+
+/// While prepared, the recovery ref is locked too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_recovery_ref_is_locked_while_prepared_and_the_checkout_is_removed_after() {
+    let f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["checkout", "--detach", "-q"]);
+    git(&f.repo, &["branch", "-D", &f.branch]);
+    let recovery_ref = restack::backup_ref(f.task_id);
+    git(&f.repo, &["update-ref", &recovery_ref, &f.approved]);
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    assert!(!try_git(&f.repo, &["update-ref", &recovery_ref, &f.merge]));
+    pause.resume.notify_one();
+    let done = bounded(run).await.expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(!f.worktree.exists());
+    assert_eq!(
+        restack::exact_ref(&f.repo, &recovery_ref)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(f.approved.as_str())
+    );
+}
+
+/// Cancelling the command after refs were prepared releases every lock and
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_after_ref_preparation_releases_locks_and_changes_nothing() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    assert!(!try_git(
+        &f.repo,
+        &["update-ref", "refs/heads/main", &f.approved]
+    ));
+    run.abort();
+    let _ = tokio::time::timeout(DEADLINE, run)
+        .await
+        .expect("cancelled");
+
+    eventually_unlocked(&f, "refs/slashit/probe2").await;
+    let later = git(
+        &f.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &f.merge,
+            "-m",
+            "later",
+            &format!("{}^{{tree}}", f.merge),
+        ],
+    );
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while !try_git(
+        &f.repo,
+        &["update-ref", "refs/heads/main", &later, &f.merge],
+    ) {
+        assert!(tokio::time::Instant::now() < deadline, "main stayed locked");
+        tokio::task::yield_now().await;
+    }
+    git(&f.repo, &["update-ref", "refs/heads/main", &f.merge]);
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while !try_git(
+        &f.repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", f.branch),
+            &f.approved,
+            &f.approved,
+        ],
+    ) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "branch stayed locked"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_unchanged_and_unlocked(&f, &before).await;
+}
+
+/// A terminalization that cannot be recorded is reported, leaves the Task,
+/// Checkout and unique work as they were, and still releases the locks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_terminalization_keeps_the_task_and_releases_the_locks() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = f.task().await;
+    let pause = pause_at(&f, PausePoint::AfterPrepare);
+    let run = spawn_reconcile(&f);
+    reached(&pause).await;
+    let blocker = f._tmp.path().join("config").join("tasks");
+    let _ = std::fs::remove_dir_all(&blocker);
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("terminalization fails");
+    assert!(!err.is_empty());
+    let after = f.task().await;
+    assert_eq!(after.status, TaskStatus::PrCreated);
+    assert_eq!(after.merged_delivery_hold, before.merged_delivery_hold);
+    assert_eq!(after.pr_publication, before.pr_publication);
+    assert_eq!(
+        serde_json::to_value(&after.human_review).unwrap(),
+        serde_json::to_value(&before.human_review).unwrap()
+    );
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+    assert_eq!(f.tip(), f.approved, "the branch is kept");
+    eventually_unlocked(&f, "refs/slashit/probe").await;
+    assert!(try_git(
+        &f.repo,
+        &["update-ref", "refs/heads/main", &f.merge, &f.merge]
+    ));
+}

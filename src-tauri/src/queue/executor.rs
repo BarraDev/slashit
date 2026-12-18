@@ -12620,6 +12620,7 @@ fn test_pr_status(
         mergeable: None,
         merge_commit: merge_commit.map(str::to_string),
         head_oid: head_oid.map(str::to_string),
+        base_ref_name: None,
     }
 }
 
@@ -14893,6 +14894,7 @@ mod tests {
             mergeable: None,
             merge_commit: None,
             head_oid: Some("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3".to_string()),
+            base_ref_name: None,
         };
         let observation = executor
             .pr_statuses
@@ -15109,6 +15111,7 @@ mod tests {
             mergeable: None,
             merge_commit: None,
             head_oid: None,
+            base_ref_name: None,
         }
     }
 
@@ -16345,6 +16348,7 @@ mod tests {
                 mergeable: None,
                 merge_commit: Some(merge),
                 head_oid: Some(head),
+                base_ref_name: None,
             },
         );
         executor
@@ -17102,6 +17106,7 @@ mod tests {
             mergeable: None,
             merge_commit: None,
             head_oid: head.map(str::to_string),
+            base_ref_name: None,
         }
     }
 
@@ -17856,6 +17861,7 @@ mod tests {
             mergeable: None,
             merge_commit: None,
             head_oid: None,
+            base_ref_name: None,
         }
     }
 

@@ -337,6 +337,34 @@ pub enum Kind {
         strategy: String,
         commit: String,
     },
+    /// A person reconciled a pull request GitHub reports merged whose merged
+    /// head is not the approved commit (a Rule D hold, or a historical merge
+    /// recorded before Rule D). SlashIt verified, at the time, that the merge
+    /// commit holds the approved commit's content on every one of the `paths`
+    /// paths it changed and that the Task kept no other work. The approval
+    /// and publication records were not changed by it.
+    MergedDeliveryReconciled {
+        number: u32,
+        merged_head: String,
+        merge_commit: String,
+        approved_commit: String,
+        paths: u32,
+    },
+    /// A person closed the Task because its pull request was closed without
+    /// being merged. Nothing was delivered: this is a recorded decision, not
+    /// a completion. `branch_tip` is the commit the Task branch kept, so the
+    /// work can still be recovered from it; `superseded_by` names the pull
+    /// request that replaced it, when the person gave one.
+    ClosedWithoutDelivery {
+        number: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_tip: Option<String>,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superseded_by: Option<String>,
+    },
 }
 
 fn one() -> u32 {
@@ -372,6 +400,8 @@ impl Kind {
             Self::PrClosed { number } => Identity::PrClosed(*number),
             Self::CompletedLocally {} => Identity::CompletedLocally,
             Self::IntegratedLocally { commit, .. } => Identity::IntegratedLocally(commit),
+            Self::MergedDeliveryReconciled { number, .. } => Identity::MergedDeliveryReconciled(*number),
+            Self::ClosedWithoutDelivery { number, .. } => Identity::ClosedWithoutDelivery(*number),
             Self::Moved { .. }
             | Self::ToolUsed { .. }
             | Self::ToolsOmitted { .. }
@@ -407,6 +437,8 @@ enum Identity<'a> {
     PrClosed(u32),
     CompletedLocally,
     IntegratedLocally(&'a str),
+    MergedDeliveryReconciled(u32),
+    ClosedWithoutDelivery(u32),
 }
 
 /// Append `kind` at `at`, unless it is a once-only milestone already
@@ -536,6 +568,16 @@ fn sanitize_text(kind: &mut Kind) {
             ..
         } => *detail = sanitize(detail, MAX_DETAIL_CHARS),
         Kind::PrLinked { url, .. } => *url = redact(url),
+        Kind::ClosedWithoutDelivery {
+            reason,
+            superseded_by,
+            ..
+        } => {
+            *reason = sanitize(reason, MAX_REASON_CHARS);
+            if let Some(url) = superseded_by {
+                *url = sanitize(url, MAX_DETAIL_CHARS);
+            }
+        }
         Kind::RunResult { result, .. } => *result = result.sanitized(),
         _ => {}
     }
@@ -557,6 +599,14 @@ pub fn one_line(text: &str, max: usize) -> String {
 /// without a pull request, and never merged by SlashIt.
 pub fn completed_locally(entries: &[Entry]) -> bool {
     entries.iter().any(|e| e.kind == Kind::CompletedLocally {})
+}
+
+/// Whether a person closed the task without delivery: its pull request was
+/// closed unmerged and nothing it holds was integrated by it.
+pub fn closed_without_delivery(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .any(|e| matches!(e.kind, Kind::ClosedWithoutDelivery { .. }))
 }
 
 /// The number the next coding run gets: one past any run recorded. Milestones
@@ -782,13 +832,15 @@ impl Item<'_> {
                 | Kind::DeliveryFailed { .. }
                 | Kind::RecoveryRequired { .. }
                 | Kind::PrClosed { .. } => Tone::Bad,
+                Kind::ClosedWithoutDelivery { .. } => Tone::Neutral,
                 Kind::RunCompleted { .. }
                 | Kind::AiReviewApproved { .. }
                 | Kind::AiFixApplied { .. }
                 | Kind::PrLinked { .. }
                 | Kind::PrMerged { .. }
                 | Kind::CompletedLocally {}
-                | Kind::IntegratedLocally { .. } => Tone::Good,
+                | Kind::IntegratedLocally { .. }
+                | Kind::MergedDeliveryReconciled { .. } => Tone::Good,
                 Kind::ReadyForReview { .. } => Tone::Attention,
                 Kind::Moved {
                     to: Column::Done, ..
@@ -860,6 +912,8 @@ impl Item<'_> {
                 Kind::CompletedLocally {} => "completed_locally",
                 Kind::IntegratedLocally { .. } => "integrated_locally",
                 Kind::PrCreateUnconfirmedDiscarded { .. } => "pr_create_unconfirmed_discarded",
+                Kind::MergedDeliveryReconciled { .. } => "merged_delivery_reconciled",
+                Kind::ClosedWithoutDelivery { .. } => "closed_without_delivery",
             },
         }
     }
@@ -935,6 +989,10 @@ fn kind_title(kind: &Kind) -> String {
         Kind::PrCreateUnconfirmedDiscarded { .. } => {
             "You confirmed that no pull request exists".to_string()
         }
+        Kind::MergedDeliveryReconciled { .. } => {
+            "Merged delivery reconciled from its content".to_string()
+        }
+        Kind::ClosedWithoutDelivery { .. } => "Closed without delivery".to_string(),
     }
 }
 
@@ -974,6 +1032,40 @@ fn kind_detail(kind: &Kind) -> Option<String> {
         } => {
             let short: String = commit.chars().take(12).collect();
             Some(format!("{} {short}", strategy.replace('_', " ")))
+        }
+        Kind::MergedDeliveryReconciled {
+            number,
+            merged_head,
+            merge_commit,
+            approved_commit,
+            paths,
+        } => {
+            let short = |c: &str| c.chars().take(12).collect::<String>();
+            Some(format!(
+                "#{number} merged {} as {}; the approved commit {} is integrated on all {paths} \
+                 path{} it changed. Your decision, on verified content.",
+                short(merged_head),
+                short(merge_commit),
+                short(approved_commit),
+                if *paths == 1 { "" } else { "s" }
+            ))
+        }
+        Kind::ClosedWithoutDelivery {
+            number,
+            branch_tip,
+            reason,
+            superseded_by,
+            ..
+        } => {
+            let mut detail = format!("#{number} was closed unmerged; nothing was delivered. {reason}");
+            if let Some(by) = superseded_by {
+                detail.push_str(&format!(" Superseded by {by}."));
+            }
+            if let Some(tip) = branch_tip {
+                let short: String = tip.chars().take(12).collect();
+                detail.push_str(&format!(" The branch keeps {short}."));
+            }
+            Some(detail)
         }
         _ => None,
     }
