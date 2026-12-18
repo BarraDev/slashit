@@ -1971,3 +1971,48 @@ async fn an_integration_record_of_an_earlier_approval_does_not_stop_approving_ag
     }
     approve_again(&local.state, local.task_id, &local.tip()).await.expect("approved");
 }
+
+/// An approved Human Review Task with a linked pull request reopens into an
+/// arrival of its own: an AI review failure recorded for the earlier arrival
+/// is history, not this arrival's outcome.
+#[tokio::test]
+async fn reopening_an_approved_review_does_not_inherit_the_earlier_ai_review_outcome() {
+    let local = published_project().await;
+    edit(&local, |t| {
+        t.status = TaskStatus::HumanReview;
+        t.activity.clear();
+        t.record_activity(crate::domain::task::ActivityKind::AiReviewFailed {
+            review: 1,
+            reason: "could not read the changes".to_string(),
+        });
+        let arrival = t.human_review.arrivals;
+        t.record_activity(crate::domain::task::ActivityKind::ReadyForReview { arrival });
+    })
+    .await;
+    assert!(slashit_activity::no_verdict(&local.on_disk().activity).is_some(), "the earlier arrival failed");
+
+    let task = reopen_review(&local.state, local.task_id).await.expect("reopened");
+    assert_eq!(task.status, TaskStatus::HumanReview);
+    assert!(matches!(
+        task.activity.last().map(|e| &e.kind),
+        Some(crate::domain::task::ActivityKind::ReadyForReview { arrival }) if *arrival == task.human_review.arrivals
+    ));
+    assert_eq!(slashit_activity::no_verdict(&task.activity), None);
+    assert_eq!(slashit_activity::no_verdict(&local.on_disk().activity), None);
+}
+
+/// Approving a Task that already has its pull request never creates or
+/// targets another one, and records nothing when it refuses.
+#[tokio::test]
+async fn approving_with_a_pull_request_for_a_linked_task_is_refused_and_records_nothing() {
+    let local = published_project().await;
+    edit(&local, |t| {
+        t.status = TaskStatus::HumanReview;
+        t.human_review.record_arrival();
+    })
+    .await;
+    let before = as_value(&local.on_disk());
+    let refused = approve_shown(&local.state, local.task_id, true).await.expect_err("refused");
+    assert!(refused.contains("already has a pull request"), "{refused}");
+    assert_eq!(as_value(&local.on_disk()), before);
+}

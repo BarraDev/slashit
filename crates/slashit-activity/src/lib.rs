@@ -613,9 +613,17 @@ pub enum NoVerdict<'a> {
     Failed(&'a str),
 }
 
-/// The no-verdict outcome of the latest run, read from its own entries, or
-/// `None` when the run recorded no skip or failure, or reached a verdict.
+/// The no-verdict outcome of the current Human Review arrival, read from its
+/// own entries, or `None` when the arrival recorded no skip or failure, or
+/// reached a verdict.
+///
+/// A run records its skip or failure before the `ReadyForReview` that carries
+/// it into Human Review, so an outcome belongs to the first arrival marker
+/// after it. Reading stops at the marker before that one: an arrival reached
+/// without a run (a reopen, or a manual move) does not inherit an earlier
+/// run's failure, which stays in the history only.
 pub fn no_verdict(entries: &[Entry]) -> Option<NoVerdict<'_>> {
+    let mut arrivals_seen = 0;
     for entry in entries.iter().rev() {
         match &entry.kind {
             Kind::AiReviewSkipped { reason, .. } => return Some(NoVerdict::Skipped(reason)),
@@ -623,6 +631,12 @@ pub fn no_verdict(entries: &[Entry]) -> Option<NoVerdict<'_>> {
             Kind::AiReviewApproved { .. }
             | Kind::AiReviewChangesRequested { .. }
             | Kind::RunStarted { .. } => return None,
+            Kind::ReadyForReview { .. } => {
+                arrivals_seen += 1;
+                if arrivals_seen == 2 {
+                    return None;
+                }
+            }
             _ => {}
         }
     }

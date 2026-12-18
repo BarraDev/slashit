@@ -21,8 +21,8 @@ use crate::components::local_integration::{is_integrated, LocalIntegrationPanel}
 use crate::models::{review_findings, HumanReviewDecision, QaSignoff, QaStatus, Task, TaskStatus};
 use crate::services::human_review_service::{
     approve_task, approve_task_again, complete_task_locally, create_approved_task_pr,
-    get_approval_status, get_pr_availability, request_task_changes, ApprovalCoverage,
-    ApprovalStatus, PrAvailability, PrDelivery,
+    get_approval_status, get_pr_availability, reopen_task_review, request_task_changes,
+    ApprovalCoverage, ApprovalStatus, PrAvailability, PrDelivery,
 };
 
 /// The most findings listed before the rest are summarised as a count.
@@ -525,6 +525,90 @@ fn unverified_heading(approved: Option<&str>) -> String {
     match approved {
         Some(approved) => format!("Approved for {}; not verified against the branch", short(approved)),
         None => "Approved; not verified against the branch".to_string(),
+    }
+}
+
+/// Whether `reopen_task_review` accepts this task: a pull request is open
+/// (PR Created), or the task is in Human Review with an approval and a pull
+/// request. Mirrors the backend's refusal; the backend still decides.
+pub fn reviewable_again(task: &Task) -> bool {
+    match task.status {
+        TaskStatus::PrCreated => true,
+        TaskStatus::HumanReview => {
+            task.human_review.is_approved() && task.authoritative_pr_url().is_some()
+        }
+        _ => false,
+    }
+}
+
+/// What to tell the person when `reopen_task_review` returned an error. The
+/// backend words a write it adopted but could not confirm as durable ("The
+/// review was reopened ..."): that is not a refusal and must not be shown as
+/// one.
+fn reopen_failure_message(error: &str) -> String {
+    if error.starts_with("The review was reopened") || error.starts_with("The review was not reopened") {
+        error.to_string()
+    } else {
+        format!("The review was not reopened: {error}")
+    }
+}
+
+/// The Review again control in the drawer. It asks the backend to open a
+/// fresh review arrival and shows the Task the backend returns; it decides
+/// nothing itself.
+#[component]
+pub fn ReviewAgainAction(
+    task_id: Uuid,
+    #[prop(into)] task: Signal<Option<Task>>,
+    /// Apply a task record a command returned.
+    apply_task: Callback<Task>,
+    /// Read the tasks again: the Drawer shows what the backend now holds.
+    refresh_tasks: Callback<()>,
+) -> impl IntoView {
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let eligible = move || task.with(|t| t.as_ref().is_some_and(reviewable_again));
+    let review_again = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match reopen_task_review(task_id.to_string()).await {
+                Ok(updated) => {
+                    apply_task.try_run(updated);
+                    crate::components::toast::success("The task is in Human Review again.".to_string());
+                }
+                Err(e) => {
+                    error.try_set(Some(reopen_failure_message(&e)));
+                    // A refusal changed nothing, but a write that was adopted
+                    // with its durability unconfirmed did change the Task:
+                    // either way the Drawer follows the authoritative record.
+                    refresh_tasks.try_run(());
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <Show when=eligible>
+            <div class="space-y-2">
+                <button
+                    data-testid="task-drawer-review-again"
+                    class="px-3 py-1.5 rounded-lg text-sm font-medium bg-white/5 text-white/80 hover:bg-white/10 disabled:opacity-50"
+                    disabled=move || busy.get()
+                    on:click=review_again
+                >
+                    {move || if busy.get() { "Reopening…" } else { "Review again" }}
+                </button>
+                <Show when=move || error.with(|e| e.is_some())>
+                    <p data-testid="task-drawer-review-again-error" role="alert" class="text-xs text-red-300">
+                        {move || error.get().unwrap_or_default()}
+                    </p>
+                </Show>
+            </div>
+        </Show>
     }
 }
 
@@ -1091,8 +1175,13 @@ pub fn HumanReviewPanel(
                 <div class="flex flex-wrap gap-2">
                     {move || {
                         let available = availability.get();
+                        // A Task that already has its pull request is approved
+                        // on its own: approval never creates or targets a PR,
+                        // and publication stays its explicit action.
+                        let linked = task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()));
                         let (label, create_pr) = match available {
                             None => ("Checking…", false),
+                            Some(PrAvailability::Available) if linked => ("Approve", false),
                             Some(PrAvailability::Available) => ("Approve & Create PR", true),
                             Some(PrAvailability::Unavailable { .. }) => ("Approve", false),
                         };
@@ -1111,7 +1200,8 @@ pub fn HumanReviewPanel(
                     // A project that can open a pull request keeps that as its
                     // default; approving for local delivery is a separate,
                     // named choice that opens nothing.
-                    <Show when=move || matches!(availability.get(), Some(PrAvailability::Available))>
+                    <Show when=move || matches!(availability.get(), Some(PrAvailability::Available))
+                        && !task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()))>
                         <button
                             data-testid="human-review-approve-local"
                             class="px-3 py-1.5 rounded-lg text-sm font-medium bg-white/5 text-emerald-200/90 hover:bg-white/10 disabled:opacity-50"
@@ -1643,6 +1733,50 @@ mod tests {
 
         t.local_integration = Some(record(IntegrationState::Integrated, &"9".repeat(40)));
         assert!(!t.integrating_current_approval(), "an earlier approval's integration is not this delivery");
+    }
+
+    #[test]
+    fn review_again_is_offered_only_where_the_backend_reopens_a_review() {
+        const PR: &str = "https://github.com/o/r/pull/1";
+        let approve = |t: &mut Task| {
+            t.human_review.entries.push(crate::models::HumanReviewEntry {
+                sequence: 1,
+                arrival: t.human_review.arrivals,
+                decision: HumanReviewDecision::Approved,
+                feedback: None,
+                approved_tip: Some("a".repeat(40)),
+                decided_at: chrono::Utc::now(),
+            });
+        };
+        assert!(reviewable_again(&task(TaskStatus::PrCreated)), "PR Created");
+
+        let mut approved_with_pr = task(TaskStatus::HumanReview);
+        approve(&mut approved_with_pr);
+        approved_with_pr.pr_url = Some(PR.into());
+        assert!(reviewable_again(&approved_with_pr), "approved Human Review with a pull request");
+
+        let mut approved_without_pr = task(TaskStatus::HumanReview);
+        approve(&mut approved_without_pr);
+        assert!(!reviewable_again(&approved_without_pr), "no pull request");
+
+        let mut unapproved_with_pr = task(TaskStatus::HumanReview);
+        unapproved_with_pr.pr_url = Some(PR.into());
+        assert!(!reviewable_again(&unapproved_with_pr), "no approval");
+
+        assert!(!reviewable_again(&task(TaskStatus::Queue)), "not published");
+    }
+
+    #[test]
+    fn a_reopen_that_was_adopted_is_not_reported_as_refused() {
+        assert_eq!(
+            reopen_failure_message("The review was reopened and the task is in Human Review, but x"),
+            "The review was reopened and the task is in Human Review, but x"
+        );
+        assert_eq!(
+            reopen_failure_message("The review was not reopened: disk"),
+            "The review was not reopened: disk"
+        );
+        assert_eq!(reopen_failure_message("busy"), "The review was not reopened: busy");
     }
 
     #[test]
