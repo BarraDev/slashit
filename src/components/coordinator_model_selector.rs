@@ -124,6 +124,12 @@ impl ModelSelection {
     pub fn is_confirmed(&self) -> bool {
         self.confirmed.is_some()
     }
+
+    /// The last persisted model the backend confirmed, or `None` when none was
+    /// read. A pending or unresolved selection never changes this value.
+    pub fn confirmed(&self) -> Option<&str> {
+        self.confirmed.as_deref()
+    }
 }
 
 /// A compact model picker for the Project Coordinator. `project_id` names the
@@ -302,14 +308,23 @@ pub fn CoordinatorModelSelector(
                 <span data-testid="coordinator-model-configured">{move || state.with(|s| {
                     if s.is_unresolved() {
                         "Configured: unconfirmed (the save is not confirmed durable)".to_string()
-                    } else if !s.is_confirmed() {
-                        "Configured: not read from the Project".to_string()
-                    } else if s.shown().is_empty() {
-                        "Configured: not set (project fallback)".to_string()
                     } else {
-                        format!("Configured: {}", s.shown())
+                        match s.confirmed() {
+                            None => "Configured: not read from the Project".to_string(),
+                            Some("") => "Configured: not set (project fallback)".to_string(),
+                            Some(model) => format!("Configured: {model}"),
+                        }
                     }
                 })}</span>
+                {move || state.with(|s| s.is_pending().then(|| {
+                    let chosen = if s.shown().is_empty() { "not set (project fallback)" } else { s.shown() }.to_string();
+                    view! {
+                        " · "
+                        <span data-testid="coordinator-model-pending" class="text-amber-200">
+                            {format!("Pending selection: {chosen} (not confirmed yet)")}
+                        </span>
+                    }
+                }))}
                 " · "
                 <span data-testid="coordinator-model-observed">{move || match observed.get() {
                     Some(model) => format!("Last run used: {model}"),
@@ -392,6 +407,28 @@ mod tests {
         assert!(selection.refuse(ticket));
         assert_eq!(selection.shown(), "");
         assert!(!selection.is_confirmed());
+    }
+
+    /// While a save is pending, the confirmed value stays the last one saved;
+    /// the pending choice is only what the composer shows.
+    #[test]
+    fn a_pending_selection_does_not_replace_the_confirmed_configuration() {
+        let mut selection = loaded("sonnet");
+        let _ticket = selection.begin_save("haiku".to_string());
+        assert!(selection.is_pending());
+        assert_eq!(selection.confirmed(), Some("sonnet"));
+        assert_eq!(selection.shown(), "haiku");
+    }
+
+    /// An unresolved save has no confirmed configuration to show, and the
+    /// unconfirmed choice is not promoted to one.
+    #[test]
+    fn an_unresolved_save_leaves_no_confirmed_configuration() {
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("haiku".to_string());
+        assert!(selection.hold_unresolved(ticket));
+        assert_eq!(selection.confirmed(), None);
+        assert_eq!(selection.shown(), "haiku");
     }
 
     /// A load that started before a save must not overwrite the newer selection.

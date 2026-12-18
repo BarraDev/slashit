@@ -455,6 +455,32 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
         }
         await_coordinator_model(restarted.driver(), &project_id, Some("haiku")).await?;
 
+        // The rendered observed line names the provider-reported model, apart from the configured one.
+        let started = Instant::now();
+        loop {
+            let observed = ui::visible(
+                restarted.driver(),
+                "[data-testid=\"coordinator-model-observed\"]",
+            )
+            .await?
+            .text()
+            .await?;
+            let configured = ui::visible(
+                restarted.driver(),
+                "[data-testid=\"coordinator-model-configured\"]",
+            )
+            .await?
+            .text()
+            .await?;
+            if observed.contains(fake_agent::REPORTED_MODEL) && configured.contains("haiku") {
+                break;
+            }
+            if started.elapsed() > ui::ELEMENT_TIMEOUT {
+                bail!("the rendered observed model never appeared: observed {observed:?}, configured {configured:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
         context
             .close_session(restarted, "coordinator-model-selector-restart", &Ok(()))
             .await?;

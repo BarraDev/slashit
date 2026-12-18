@@ -485,6 +485,13 @@ fn materialize(payload: Payload) -> Result<Materialized, BundleError> {
         model: p.model,
         ..get_default_agent_config(&p.agent_type)
     };
+    // The same rule every front door applies to a chosen model, so a bundle
+    // cannot carry an identifier SlashIt would refuse to save.
+    let coordinator_model = match p.coordinator_model {
+        Some(model) => crate::domain::project::parse_coordinator_model(&model)
+            .map_err(BundleError::Malformed)?,
+        None => None,
+    };
     let project = Project {
         id: p.id,
         name: p.name,
@@ -501,9 +508,7 @@ fn materialize(payload: Payload) -> Result<Materialized, BundleError> {
         updated_at: p.updated_at,
         removed_at: None,
         pr_review_defaults: Default::default(),
-        // Not portable: a local runtime choice the bundle does not carry, so an
-        // imported Project uses its agent model until one is chosen.
-        coordinator_model: None,
+        coordinator_model,
     };
 
     let mut normalization = Vec::new();

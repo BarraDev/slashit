@@ -145,6 +145,11 @@ pub struct PortableProject {
     /// behaved.
     #[serde(default, skip_serializing_if = "BaseSync::is_local")]
     pub base_sync: BaseSync,
+    /// The Project Coordinator's model. Written only when a person chose one,
+    /// so a bundle of a Project without it is the same bytes as before the field
+    /// existed, and a bundle written before it imports with no choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_model: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

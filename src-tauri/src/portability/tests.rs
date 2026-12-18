@@ -547,24 +547,32 @@ fn unsettled_lifecycle_records_refuse_the_export() {
     }
 }
 
-/// The Coordinator model is a local runtime choice, like the Project's PR review
-/// defaults: a bundle never carries it, and an imported Project starts unset and
-/// falls back to its agent model. The bundle format refuses unknown fields, so a
-/// Coordinator model cannot be smuggled in either.
+/// The Coordinator model travels with the Project as an optional field, like
+/// `base_sync`: a chosen model round-trips, and a Project without one writes
+/// the same bytes as before the field existed.
 #[test]
-fn the_coordinator_model_is_not_exported_and_an_imported_project_starts_unset() {
+fn the_coordinator_model_round_trips_and_is_absent_when_unset() {
     let mut local = project(None);
     local.coordinator_model = Some("haiku".to_string());
-    local.agent_config.model = Some("opus".to_string());
     let payload = export::build_payload(&local, None, &[]).unwrap();
-    let encoded = String::from_utf8(bundle::encode(&payload, at(), "t").unwrap()).unwrap();
-    assert!(!encoded.contains("coordinator_model"), "{encoded}");
-    assert!(!encoded.contains("haiku"), "{encoded}");
+    let encoded = bundle::encode(&payload, at(), "t").unwrap();
+    let decoded = bundle::decode(&encoded).unwrap();
+    assert_eq!(
+        decoded.payload.project.coordinator_model.as_deref(),
+        Some("haiku")
+    );
+    assert!(!payload
+        .manifest()
+        .omitted
+        .iter()
+        .any(|field| field.contains("coordinator_model")));
 
-    let tampered = seal(&payload_json(|v| {
-        v["project"]["coordinator_model"] = serde_json::json!("haiku");
-    }));
-    assert!(matches!(bundle::decode(&tampered), Err(BundleError::Malformed(_))));
+    let unset = export::build_payload(&project(None), None, &[]).unwrap();
+    let unset_value = serde_json::to_value(&unset).unwrap();
+    assert!(
+        unset_value["project"].get("coordinator_model").is_none(),
+        "{unset_value}"
+    );
 }
 
 // ---------------------------------------------------------- rejected bundles

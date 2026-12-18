@@ -5082,14 +5082,31 @@ pub(crate) mod tests {
         let id = existing.id;
         let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing.clone())]));
 
-        let _fault = fail_config(slashit_durable_fs::Stage::SyncDirectory);
+        let fault = fail_config(slashit_durable_fs::Stage::SyncDirectory);
         let message = set_coordinator_model_committed(&projects, &storage, id, Some("haiku".to_string()))
             .await
             .expect_err("the caller must be told the durability is unconfirmed");
+        drop(fault);
 
         assert!(message.starts_with("[coordinator-model-unconfirmed] "), "{message}");
         assert!(message.contains("could not confirm"), "{message}");
         assert_eq!(projects.read().await.get(&id).unwrap().coordinator_model.as_deref(), Some("haiku"));
+        // The published write is what a restart reads from disk.
+        assert_eq!(
+            reopened(&storage).load_config().unwrap().projects[&id.to_string()].coordinator_model.as_deref(),
+            Some("haiku"),
+        );
+
+        // A later save, with the fault gone, persists its own choice.
+        let next = set_coordinator_model_committed(&projects, &storage, id, Some("opus".to_string()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.coordinator_model.as_deref(), Some("opus"));
+        assert_eq!(
+            reopened(&storage).load_config().unwrap().projects[&id.to_string()].coordinator_model.as_deref(),
+            Some("opus"),
+        );
     }
 
     #[tokio::test]
