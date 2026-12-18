@@ -21,6 +21,11 @@ use leptos::task::spawn_local;
 /// `agent_config.model` → `"sonnet"`.
 const UNSET_LABEL: &str = "Not set — using project fallback";
 
+/// Starts the error of a save that was published but not confirmed durable.
+/// The backend writes the same text (`COORDINATOR_MODEL_UNCONFIRMED_PREFIX` in
+/// `commands/project.rs`, pinned by a test there).
+pub const UNCONFIRMED_PREFIX: &str = "[coordinator-model-unconfirmed] ";
+
 /// The model identifier stored for the "not set" row that clears the selection.
 const UNSET_ID: &str = "";
 
@@ -41,6 +46,10 @@ pub struct ModelSelection {
     /// and Send are blocked meanwhile; the flag changes in the same update as
     /// the selection, so there is no window between the two.
     pending: bool,
+    /// True when a save was published but not confirmed durable. The effective
+    /// model is unknown until a readback resolves it; `pending` stays set, so
+    /// Send and every Retry stay blocked meanwhile.
+    unresolved: bool,
 }
 
 impl ModelSelection {
@@ -54,7 +63,26 @@ impl ModelSelection {
         self.version += 1;
         self.shown = chosen;
         self.pending = true;
+        self.unresolved = false;
         self.version
+    }
+
+    /// The save was published but not confirmed durable: the file may hold the
+    /// chosen model or, after a crash, the previous one. Nothing is confirmed
+    /// and the selection stays pending until a readback calls [`Self::confirm`].
+    pub fn hold_unresolved(&mut self, ticket: u64) -> bool {
+        if ticket != self.version {
+            return false;
+        }
+        self.confirmed = None;
+        self.unresolved = true;
+        self.pending = true;
+        true
+    }
+
+    /// Whether the effective model is unknown after a published, unconfirmed save.
+    pub fn is_unresolved(&self) -> bool {
+        self.unresolved
     }
 
     /// Records the Project's persisted model. Returns false, changing nothing,
@@ -66,6 +94,7 @@ impl ModelSelection {
         self.confirmed = Some(model.clone());
         self.shown = model;
         self.pending = false;
+        self.unresolved = false;
         true
     }
 
@@ -77,6 +106,7 @@ impl ModelSelection {
         }
         self.shown = self.confirmed.clone().unwrap_or_default();
         self.pending = false;
+        self.unresolved = false;
         true
     }
 
@@ -156,6 +186,32 @@ pub fn CoordinatorModelSelector(
         });
     });
 
+    // Reads the Project back to resolve a save that was published but not
+    // confirmed durable. Only a successful read releases Send and Retry.
+    let read_back = {
+        let pid = project_id.clone();
+        Callback::new(move |ticket: u64| {
+            let pid = pid.clone();
+            spawn_local(async move {
+                match get_project(pid).await {
+                    Ok(Some(project)) => {
+                        let model = project.coordinator_model.unwrap_or_default();
+                        if state.try_update(|s| s.confirm(ticket, model)).unwrap_or(false) {
+                            let _ = set_save_error.try_set(None);
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = set_save_error.try_set(Some("The saved Coordinator model could not be read: the Project was not found. Sending stays blocked.".to_string()));
+                    }
+                    Err(error) => {
+                        let _ = set_save_error.try_set(Some(format!("The saved Coordinator model could not be read: {error} Sending stays blocked.")));
+                    }
+                }
+                sync_pending();
+            });
+        })
+    };
+
     let save_project_id = project_id.clone();
     let on_model_change = Callback::new(move |chosen: String| {
         if state.with_untracked(ModelSelection::is_pending) {
@@ -174,8 +230,17 @@ pub fn CoordinatorModelSelector(
                     let _ = state.try_update(|s| s.confirm(ticket, model));
                     sync_pending();
                 }
+                Err(error) if error.starts_with(UNCONFIRMED_PREFIX) => {
+                    // Published, not durable: keep the model unconfirmed and
+                    // blocked, and let the readback decide what is effective.
+                    let _ = state.try_update(|s| s.hold_unresolved(ticket));
+                    sync_pending();
+                    let message = error.trim_start_matches(UNCONFIRMED_PREFIX).to_string();
+                    let _ = set_save_error.try_set(Some(message));
+                    read_back.run(ticket);
+                }
                 Err(error) => {
-                    // A refused save changed nothing: show the last confirmed value
+                    // Not published: nothing changed. Show the last confirmed value
                     // at once, then read the Project back as a separate best-effort step.
                     let _ = state.try_update(|s| s.refuse(ticket));
                     sync_pending();
@@ -235,7 +300,9 @@ pub fn CoordinatorModelSelector(
             })}
             <p data-testid="coordinator-model-identity" class="mt-1 text-xs text-white/50">
                 <span data-testid="coordinator-model-configured">{move || state.with(|s| {
-                    if !s.is_confirmed() {
+                    if s.is_unresolved() {
+                        "Configured: unconfirmed (the save is not confirmed durable)".to_string()
+                    } else if !s.is_confirmed() {
                         "Configured: not read from the Project".to_string()
                     } else if s.shown().is_empty() {
                         "Configured: not set (project fallback)".to_string()
@@ -251,6 +318,16 @@ pub fn CoordinatorModelSelector(
             </p>
             {move || save_error.get().map(|message| view! {
                 <p data-testid="coordinator-model-error" class="mt-1 text-xs text-red-300">{message}</p>
+            })}
+            {move || state.with(ModelSelection::is_unresolved).then(|| view! {
+                <button
+                    type="button"
+                    data-testid="coordinator-model-recheck"
+                    class="mt-1 text-xs text-white/70 underline"
+                    on:click=move |_| read_back.run(state.with_untracked(ModelSelection::ticket))
+                >
+                    "Check the saved Coordinator model"
+                </button>
             })}
         </div>
     }
@@ -372,5 +449,68 @@ mod tests {
         assert!(!selection.refuse(first));
         assert_eq!(selection.shown(), "opus");
         assert!(selection.confirm(second, "opus".to_string()));
+    }
+
+    /// A published but unconfirmed save keeps the model unconfirmed and blocks
+    /// Send and Retry; the refused-save restore must not happen.
+    #[test]
+    fn a_published_unconfirmed_save_stays_unconfirmed_and_blocks_retry_and_send() {
+        use crate::components::conversation_composer::can_retry;
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("haiku".to_string());
+        assert!(selection.hold_unresolved(ticket));
+        assert!(selection.is_unresolved());
+        assert!(!selection.is_confirmed());
+        assert!(selection.is_pending(), "the pending flag is the Send guard");
+        assert!(!can_retry(false, selection.is_pending()));
+        assert_eq!(selection.shown(), "haiku", "the prior selection is not restored");
+    }
+
+    /// A successful readback resolves the effective configuration and releases the guards.
+    #[test]
+    fn a_successful_readback_resolves_an_unconfirmed_save() {
+        use crate::components::conversation_composer::can_retry;
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("haiku".to_string());
+        assert!(selection.hold_unresolved(ticket));
+        assert!(selection.confirm(ticket, "haiku".to_string()));
+        assert!(!selection.is_unresolved());
+        assert!(selection.is_confirmed());
+        assert_eq!(selection.shown(), "haiku");
+        assert!(can_retry(false, selection.is_pending()));
+    }
+
+    /// A failed readback changes nothing, so no Send or Retry is admitted on stale configuration.
+    #[test]
+    fn a_failed_readback_cannot_admit_send_or_retry() {
+        use crate::components::conversation_composer::can_retry;
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("haiku".to_string());
+        assert!(selection.hold_unresolved(ticket));
+        // The readback failed: neither confirm nor refuse is called.
+        assert!(selection.is_pending());
+        assert!(selection.is_unresolved());
+        assert!(!can_retry(false, selection.is_pending()));
+        assert_ne!(selection.shown(), "sonnet");
+    }
+
+    /// A refusal (NotPublished) restores the prior selection and is not unresolved.
+    #[test]
+    fn a_not_published_refusal_restores_the_prior_selection() {
+        let mut selection = loaded("sonnet");
+        let ticket = selection.begin_save("haiku".to_string());
+        assert!(selection.refuse(ticket));
+        assert!(!selection.is_unresolved());
+        assert_eq!(selection.shown(), "sonnet");
+    }
+
+    /// A stale unresolved result cannot hold a newer save.
+    #[test]
+    fn a_stale_unresolved_result_is_ignored() {
+        let mut selection = loaded("sonnet");
+        let first = selection.begin_save("opus".to_string());
+        let _second = selection.begin_save("haiku".to_string());
+        assert!(!selection.hold_unresolved(first));
+        assert!(!selection.is_unresolved());
     }
 }

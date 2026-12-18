@@ -1333,6 +1333,11 @@ fn check_coordinator_model_available(model: &str, claude_installed: bool) -> Res
     Ok(())
 }
 
+/// Starts the error of a Coordinator model write that was published but not
+/// confirmed durable. The frontend keeps its own copy of this text
+/// (`coordinator_model_selector::UNCONFIRMED_PREFIX`); a test pins it here.
+pub(crate) const COORDINATOR_MODEL_UNCONFIRMED_PREFIX: &str = "[coordinator-model-unconfirmed] ";
+
 /// Core of [`set_coordinator_model`]; see [`create_project_committed`] for why
 /// the map is cloned first.
 async fn set_coordinator_model_committed(
@@ -1353,8 +1358,16 @@ async fn set_coordinator_model_committed(
     project.updated_at = chrono::Utc::now();
     let result = project.clone();
     let outcome = try_persist_projects(storage, &proposed);
-    crate::config::adopt_published(&mut *projects_w, proposed, outcome)
-        .map_err(|e| e.describe("persist coordinator model"))?;
+    crate::config::adopt_published(&mut *projects_w, proposed, outcome).map_err(|e| {
+        let message = e.describe("persist coordinator model");
+        // The composer tells the two outcomes apart by this prefix: a published
+        // write is in place and unconfirmed, not "nothing was saved".
+        if e.is_published() {
+            format!("{COORDINATOR_MODEL_UNCONFIRMED_PREFIX}{message}")
+        } else {
+            message
+        }
+    })?;
     Ok(Some(result))
 }
 
@@ -5055,6 +5068,7 @@ pub(crate) mod tests {
             .expect_err("the failure must be reported");
 
         assert!(!message.is_empty());
+        assert!(!message.starts_with(COORDINATOR_MODEL_UNCONFIRMED_PREFIX), "{message}");
         assert_eq!(projects.read().await.get(&id).unwrap().coordinator_model.as_deref(), Some("sonnet"));
     }
 
@@ -5073,6 +5087,7 @@ pub(crate) mod tests {
             .await
             .expect_err("the caller must be told the durability is unconfirmed");
 
+        assert!(message.starts_with("[coordinator-model-unconfirmed] "), "{message}");
         assert!(message.contains("could not confirm"), "{message}");
         assert_eq!(projects.read().await.get(&id).unwrap().coordinator_model.as_deref(), Some("haiku"));
     }
