@@ -2202,6 +2202,11 @@ async fn a_branch_moved_during_owner_settlement_with_an_unwritable_invalidation_
 
 /// Expiry is judged under the lifecycle lock: a request that expires while the
 /// call waits for the lock is refused when the lock is finally taken.
+///
+/// The handshake is deterministic, not timed. The test waits on the acquire
+/// probe, which fires inside the call's first poll of the held lock, and the
+/// current-thread runtime does not resume this test until the call has parked.
+/// So the expiry write happens only after the call is queued behind the lease.
 #[tokio::test]
 async fn a_request_that_expires_while_the_lifecycle_lock_is_held_decides_nothing() {
     let local = local_project().await;
@@ -2217,18 +2222,26 @@ async fn a_request_that_expires_while_the_lifecycle_lock_is_held_decides_nothing
     .await
     .expect("filed");
     let id = request.request.id;
-    let lease = local.state.task_lifecycle_locks.acquire(local.task_id).await.expect("lock held");
-    let state = local.state.clone();
     let task_id = local.task_id;
+    // The request is pending and bound to the shown tip before the call starts.
+    let before = local.on_disk();
+    let stored = before.agent_requests.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(stored.commit, shown);
+    assert!(stored.decision.is_none() && stored.invalidated_at.is_none());
+
+    let lease = local.state.task_lifecycle_locks.acquire(task_id).await.expect("lock held");
+    let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+    local.state.task_lifecycle_locks.install_acquire_probe(probe_tx);
+    let state = local.state.clone();
     let shown_for_call = shown.clone();
     let call = tokio::spawn(async move {
         request_changes_bound(&state, task_id, "fix it", Some(&shown_for_call), Some(id)).await
     });
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
+    // Parked behind the held lease: the probe fired from the call's own lock wait.
+    assert_eq!(probe_rx.recv().await, Some(task_id), "the call reached the held lock");
     assert!(!call.is_finished(), "the call waits for the lock");
-    crate::lifecycle::commit_task(&local.state.task.tasks, &local.state.storage, local.task_id, &|staged| {
+
+    crate::lifecycle::commit_task(&local.state.task.tasks, &local.state.storage, task_id, &|staged| {
         let t = staged.get_mut(&task_id).unwrap();
         t.agent_requests.iter_mut().find(|r| r.id == id).unwrap().expires_at =
             chrono::Utc::now() - chrono::Duration::seconds(1);
