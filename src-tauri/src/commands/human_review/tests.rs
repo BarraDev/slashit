@@ -2124,3 +2124,119 @@ async fn confirming_an_expired_request_decides_nothing() {
     assert!(disk.human_review.entries.is_empty());
     assert!(disk.agent_requests.iter().find(|r| r.id == id).unwrap().decision.is_none());
 }
+
+/// Files a Request Changes proposal for the branch tip, with an owner attached
+/// that moves the branch at the moment it is ended. The request therefore
+/// matches the branch when the call starts and stops matching while the owner
+/// settles.
+async fn filed_request_with_owner_that_moves_the_branch(local: &Local) -> (String, Uuid, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    let executor = crate::test_helpers::attach_test_executor(&local.state);
+    let worktree = local.worktree.clone();
+    let moved = executor
+        .register_fake_running_execution_with_effect_for_test(local.task_id, move || {
+            std::fs::write(worktree.join("during.txt"), "during\n").unwrap();
+            git(&worktree, &["add", "."]);
+            git(&worktree, &["commit", "-q", "-m", "during settlement"]);
+        })
+        .await;
+    (shown, request.request.id, moved)
+}
+
+fn assert_nothing_decided(local: &Local, id: Uuid) {
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview, "no Queue transition");
+    assert!(disk.human_review.entries.is_empty(), "no Human decision");
+    let stored = disk.agent_requests.iter().find(|r| r.id == id).unwrap();
+    assert!(stored.decision.is_none(), "the request was not decided");
+}
+
+/// A branch that moves while the owner is ended is caught by the second read:
+/// the request is durably invalid and nothing is decided or queued.
+#[tokio::test]
+async fn a_branch_moved_during_owner_settlement_invalidates_the_request_durably() {
+    let local = local_project().await;
+    let (shown, id, moved) = filed_request_with_owner_that_moves_the_branch(&local).await;
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    assert!(moved.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended, so the branch moved then");
+    assert_ne!(git(&local.worktree, &["rev-parse", "HEAD"]), shown);
+    assert!(refused.contains("no changes were requested"), "{refused}");
+    assert_nothing_decided(&local, id);
+    assert!(local.on_disk().agent_requests.iter().find(|r| r.id == id).unwrap().invalidated_at.is_some());
+    // The invalid request cannot be confirmed later, even against the new tip.
+    let tip = git(&local.worktree, &["rev-parse", "HEAD"]);
+    assert!(request_changes_bound(&local.state, local.task_id, "fix it", Some(&tip), Some(id)).await.is_err());
+    assert_nothing_decided(&local, id);
+}
+
+/// The same late mismatch with the invalidation write failing: the refusal says
+/// it could not be recorded, and still nothing is decided or queued.
+#[tokio::test]
+async fn a_branch_moved_during_owner_settlement_with_an_unwritable_invalidation_decides_nothing() {
+    let local = local_project().await;
+    let (shown, id, _moved) = filed_request_with_owner_that_moves_the_branch(&local).await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "fix it", Some(&shown), Some(id))
+        .await
+        .expect_err("refused");
+    drop(fault);
+    assert!(refused.contains("That could not be recorded"), "{refused}");
+    assert_nothing_decided(&local, id);
+    assert!(local.on_disk().agent_requests.iter().find(|r| r.id == id).unwrap().invalidated_at.is_none());
+}
+
+/// Expiry is judged under the lifecycle lock: a request that expires while the
+/// call waits for the lock is refused when the lock is finally taken.
+#[tokio::test]
+async fn a_request_that_expires_while_the_lifecycle_lock_is_held_decides_nothing() {
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some("fix it"),
+    )
+    .await
+    .expect("filed");
+    let id = request.request.id;
+    let lease = local.state.task_lifecycle_locks.acquire(local.task_id).await.expect("lock held");
+    let state = local.state.clone();
+    let task_id = local.task_id;
+    let shown_for_call = shown.clone();
+    let call = tokio::spawn(async move {
+        request_changes_bound(&state, task_id, "fix it", Some(&shown_for_call), Some(id)).await
+    });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!call.is_finished(), "the call waits for the lock");
+    crate::lifecycle::commit_task(&local.state.task.tasks, &local.state.storage, local.task_id, &|staged| {
+        let t = staged.get_mut(&task_id).unwrap();
+        t.agent_requests.iter_mut().find(|r| r.id == id).unwrap().expires_at =
+            chrono::Utc::now() - chrono::Duration::seconds(1);
+    })
+    .await
+    .expect("expired while waiting");
+    drop(lease);
+    let refused = call.await.expect("joined");
+    assert!(refused.is_err(), "{refused:?}");
+    assert_nothing_decided(&local, id);
+}

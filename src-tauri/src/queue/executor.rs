@@ -11508,11 +11508,23 @@ impl TaskExecutor {
         &self,
         task_id: Uuid,
     ) -> Arc<std::sync::atomic::AtomicBool> {
+        self.register_fake_running_execution_with_effect_for_test(task_id, || {}).await
+    }
+
+    /// [`Self::register_fake_running_execution_for_test`] whose owner also runs
+    /// `effect` after it observes cancellation and before it finishes, so a
+    /// test can change the world at the moment ownership settles.
+    pub(crate) async fn register_fake_running_execution_with_effect_for_test(
+        &self,
+        task_id: Uuid,
+        effect: impl FnOnce() + Send + 'static,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
         let cleaned_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         let flag = cleaned_up.clone();
         let handle = tokio::spawn(async move {
             let _ = cancelled.changed().await;
+            effect();
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         self.running_handles.write().await.insert(
