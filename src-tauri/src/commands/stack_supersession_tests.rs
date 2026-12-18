@@ -415,3 +415,75 @@ async fn a_separate_downstream_task_stacked_on_the_child_is_refused() {
     );
     assert!(f.child_wt.is_dir() && f.parent_wt.is_dir());
 }
+
+struct IpcApp(crate::AppState);
+
+impl crate::ipc::server::AppAccess for IpcApp {
+    fn state(&self) -> &crate::AppState {
+        &self.0
+    }
+
+    fn shows_requests_to_a_person(&self) -> bool {
+        false
+    }
+}
+
+/// A local agent on the control channel can only look. Recording the
+/// disposition needs the Human's confirmation in the desktop app, so the wire
+/// has no apply verb, and the confirmed path still works afterwards.
+#[tokio::test]
+async fn ipc_cannot_record_the_disposition_but_the_confirmed_path_still_does() {
+    let f = fixture().await;
+    let mut ctx = crate::test_helpers::ipc_test_context(f.state.paths.clone());
+    ctx.tasks = f.state.task.tasks.clone();
+    ctx.projects = f.state.project.projects.clone();
+    ctx.repositories = f.state.repository.repositories.clone();
+    ctx.storage = f.state.storage.clone();
+    ctx.worktree_manager = f.state.worktree_manager.clone();
+    ctx.task_lifecycle_locks = f.state.task_lifecycle_locks.clone();
+    ctx.executor = f.state.executor.clone();
+    ctx.app = Some(std::sync::Arc::new(IpcApp(f.state.clone())));
+    let peer = crate::ipc::server::PeerContext {
+        endpoint: slashit_ipc::Endpoint::Unix { path: PathBuf::from("/test/stack-supersession.sock") },
+        os_verified: true,
+    };
+
+    // The apply request a forging agent would send does not decode.
+    let forged = serde_json::json!({
+        "cmd": "apply_stack_supersession",
+        "task_id": f.child_id.to_string(),
+        "parent_task": f.parent_id.to_string(),
+        "replacement_task": f.replacement_id.to_string(),
+        "parent_tip": f.parent_tip,
+        "child_tip": f.child_tip,
+        "pr_number": 457,
+        "merge_commit": f.merge,
+        "target_branch": "main",
+    });
+    assert!(serde_json::from_value::<slashit_ipc::IpcRequest>(forged).is_err());
+
+    // The read-only preview is still served, and writes nothing.
+    let refs_before = f.refs();
+    let preview = crate::ipc::handlers::dispatch(
+        slashit_ipc::IpcRequest::PreviewStackSupersession {
+            task_id: f.child_id.to_string(),
+            parent_task: f.parent_id.to_string(),
+            replacement_task: f.replacement_id.to_string(),
+            pr_number: 457,
+            target_branch: None,
+        },
+        &ctx,
+        &peer,
+    )
+    .await
+    .response;
+    assert!(preview.ok, "{:?}", preview.error);
+    assert!(f.child().await.stack_supersession.is_none());
+    assert_eq!(f.refs(), refs_before);
+    assert!(f.verified().await.is_empty());
+
+    // The Human-confirmed path records it.
+    apply(&f.state, f.child_id, &f.expected()).await.unwrap();
+    let rec = f.child().await.stack_supersession.unwrap();
+    assert_eq!(rec.phase, StackSupersessionPhase::Superseded);
+}
