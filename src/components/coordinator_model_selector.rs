@@ -149,7 +149,11 @@ pub fn CoordinatorModelSelector(
     // Mirrors the selection's pending flag into the composer's guard right after
     // every change to it, never later.
     let sync_pending = move || {
-        let _ = pending.try_set(state.try_with_untracked(ModelSelection::is_pending).unwrap_or(false));
+        let _ = pending.try_set(
+            state
+                .try_with_untracked(ModelSelection::is_pending)
+                .unwrap_or(false),
+        );
     };
     on_cleanup(move || {
         let _ = pending.try_set(false);
@@ -202,7 +206,10 @@ pub fn CoordinatorModelSelector(
                 match get_project(pid).await {
                     Ok(Some(project)) => {
                         let model = project.coordinator_model.unwrap_or_default();
-                        if state.try_update(|s| s.confirm(ticket, model)).unwrap_or(false) {
+                        if state
+                            .try_update(|s| s.confirm(ticket, model))
+                            .unwrap_or(false)
+                        {
                             let _ = set_save_error.try_set(None);
                         }
                     }
@@ -503,7 +510,11 @@ mod tests {
         assert!(!selection.is_confirmed());
         assert!(selection.is_pending(), "the pending flag is the Send guard");
         assert!(!can_retry(false, selection.is_pending()));
-        assert_eq!(selection.shown(), "haiku", "the prior selection is not restored");
+        assert_eq!(
+            selection.shown(),
+            "haiku",
+            "the prior selection is not restored"
+        );
     }
 
     /// A successful readback resolves the effective configuration and releases the guards.
