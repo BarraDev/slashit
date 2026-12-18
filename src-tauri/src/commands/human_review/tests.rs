@@ -2401,3 +2401,88 @@ fn retained_feedback_is_bounded_in_a_review_answer() {
     assert!(list[0]["feedback"].is_null());
     assert_eq!(list[0]["feedback_omitted_chars"], text.chars().count());
 }
+
+/// Valid proposals whose text escapes on the wire (each control character is
+/// six bytes of JSON) keep the final serialized response within the frame
+/// limit, while the pending request, the candidate and the persisted feedback
+/// stay whole.
+#[tokio::test]
+async fn escape_heavy_feedback_keeps_the_serialized_review_answer_in_the_frame() {
+    use crate::domain::agent_request::{AgentRequest, HumanDecision, RequestedOperation};
+    use crate::domain::task::{HumanReviewDecision, HumanReviewEntry};
+
+    let local = local_project().await;
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let now = chrono::Utc::now();
+    // Each character serializes as `\u0001`: six bytes for one raw byte.
+    let escaped = "\u{1}".repeat(MAX_FEEDBACK_CHARS);
+    {
+        let mut tasks = local.state.task.tasks.write().await;
+        let task = tasks.get_mut(&local.task_id).unwrap();
+        let arrival = task.human_review.arrivals;
+        // Decisions from an earlier arrival, so they are history and do not
+        // decide the current arrival.
+        for sequence in 1..=40u32 {
+            task.human_review.entries.push(HumanReviewEntry {
+                sequence,
+                arrival: arrival - 1,
+                decision: HumanReviewDecision::ChangesRequested,
+                feedback: Some(escaped.clone()),
+                decided_at: now,
+                approved_tip: None,
+                tip_reconfirmed: false,
+            });
+        }
+        // Confirmed requests from the same arrival, each with its own decision.
+        for i in 0..49 {
+            let mut request = AgentRequest::new(
+                RequestedOperation::RequestChanges,
+                shown.clone(),
+                arrival,
+                format!("reviewer-{i}"),
+                now,
+            );
+            request.feedback = Some(escaped.clone());
+            request.decision = Some(HumanDecision {
+                authorized: true,
+                decided_at: now,
+                feedback: Some(escaped.clone()),
+                expires_at: None,
+            });
+            task.agent_requests.push(request);
+        }
+        local.state.storage.save_project_tasks(local.project_id, std::slice::from_ref(task)).unwrap();
+    }
+    let (_, pending_id) = filed_request(&local, &escaped).await;
+
+    let answer = crate::commands::agent_requests::review_state(&local.state, local.task_id)
+        .await
+        .expect("the review answer");
+    let wire = serde_json::to_string(&slashit_ipc::protocol::IpcResponse::success(answer.clone()))
+        .unwrap();
+    assert!(
+        (wire.len() as u64 + 1) <= slashit_ipc::protocol::MAX_REQUEST_BYTES,
+        "the serialized answer is {} bytes",
+        wire.len()
+    );
+
+    // The candidate is still the one the answer names.
+    assert_eq!(answer["approval"]["branch_tip"].as_str(), Some(shown.as_str()));
+    // The pending request is kept whole.
+    let requests = answer["requests"].as_array().unwrap();
+    let pending = requests.iter().find(|r| r["id"] == pending_id.to_string()).unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(pending["feedback"].as_str(), Some(escaped.as_str()));
+    // The bound did fire, so some retained feedback was reduced in the answer.
+    assert!(requests.iter().any(|r| r["feedback_omitted_chars"] == MAX_FEEDBACK_CHARS));
+    // Persisted records keep every proposal and decision whole.
+    let stored = on_disk(&local.state, local.project_id, local.task_id);
+    assert_eq!(stored.agent_requests.len(), 50);
+    assert!(stored.agent_requests.iter().all(|r| r.feedback.as_deref() == Some(escaped.as_str())));
+    assert_eq!(stored.human_review.entries.len(), 40);
+    assert!(stored
+        .human_review
+        .entries
+        .iter()
+        .all(|e| e.feedback.as_deref() == Some(escaped.as_str())));
+}

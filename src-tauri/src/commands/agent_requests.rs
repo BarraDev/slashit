@@ -517,18 +517,32 @@ pub(crate) async fn requests(
     Ok(task.agent_requests.iter().map(|r| view(&task, r, tip.as_deref())).collect())
 }
 
-/// Bytes of retained feedback text one review answer carries for requests and,
-/// separately, for recorded decisions. Fifty retained proposals of
-/// [`human_review::MAX_FEEDBACK_CHARS`] multibyte characters, each also copied
+/// Serialized bytes one review answer carries for retained feedback: the
+/// Human's requests and, separately, the recorded decisions. They are measured
+/// as the JSON the frame carries, so quotes and escapes count, not the raw UTF-8
+/// length: a control character alone takes six bytes. Fifty retained proposals
+/// of [`human_review::MAX_FEEDBACK_CHARS`] escaping characters, each also copied
 /// into its decision, would otherwise pass the transport's frame limit and make
 /// the answer, and with it the review preflight, unreadable.
 const REQUEST_FEEDBACK_REPLY_BUDGET: usize = 256 * 1024;
 const DECISION_FEEDBACK_REPLY_BUDGET: usize = 128 * 1024;
+/// Frame room left for the response envelope and everything else in the answer:
+/// the approval, the Task's own fields and the non-feedback parts of each record.
+const REPLY_FRAME_ROOM: usize = 256 * 1024;
+const _: () = assert!(
+    REQUEST_FEEDBACK_REPLY_BUDGET + DECISION_FEEDBACK_REPLY_BUDGET + REPLY_FRAME_ROOM
+        <= slashit_ipc::protocol::MAX_REQUEST_BYTES as usize
+);
+
+/// Bytes a feedback text takes as a JSON string, quotes and escapes included.
+fn serialized_bytes(text: &str) -> usize {
+    serde_json::to_string(text).map_or(text.len(), |json| json.len())
+}
 
 /// Replace the feedback text of the oldest retained entries with its length once
-/// `budget` bytes of text have been kept, newest first. The records stay whole
-/// on disk and in the desktop; pending requests are never reduced. An entry
-/// that was reduced says so with `feedback_omitted_chars`.
+/// `budget` serialized bytes of text have been kept, newest first. The records
+/// stay whole on disk and in the desktop; pending requests are never reduced.
+/// An entry that was reduced says so with `feedback_omitted_chars`.
 pub(crate) fn bound_retained_feedback(entries: &mut serde_json::Value, budget: usize) {
     use serde_json::Value;
     let Some(list) = entries.as_array_mut() else { return };
@@ -539,7 +553,7 @@ pub(crate) fn bound_retained_feedback(entries: &mut serde_json::Value, budget: u
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::len)
+            .map(serialized_bytes)
             .sum();
         if pending || kept + cost <= budget {
             kept += cost;
