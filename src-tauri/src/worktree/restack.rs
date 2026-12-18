@@ -301,12 +301,18 @@ async fn operation_in_progress(dir: &Path) -> Result<Option<&'static str>, Strin
 
 /// The [`WorktreeState`] of the worktree at `dir`, as its own `HEAD`, Git
 /// directory and `git status` report it.
+///
+/// Read-only: `--no-optional-locks` stops `status` from refreshing and
+/// rewriting the index (it takes `index.lock` only for that optional write).
 pub async fn worktree_state(dir: &Path) -> Result<WorktreeState, String> {
     let head_ref = run(dir, &["symbolic-ref", "-q", "HEAD"], &[]).await?;
     let head_ref = (head_ref.code == Some(0)).then_some(head_ref.stdout);
     let head = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
     let in_progress = operation_in_progress(dir).await?;
-    let uncommitted = git(dir, &["status", "--porcelain", "--untracked-files=all"])
+    let uncommitted = git(
+        dir,
+        &["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"],
+    )
         .await?
         .lines()
         .map(str::to_string)

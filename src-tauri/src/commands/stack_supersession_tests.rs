@@ -232,6 +232,26 @@ async fn success_archives_both_tips_and_changes_nothing_else() {
     assert_eq!(again.supersession.id, rec.id);
 }
 
+/// Preview reads the child checkout's status. Rewriting a tracked file with
+/// its own bytes leaves the index's stat data stale, which is when an
+/// unguarded `git status` refreshes and rewrites the index; Preview must
+/// leave the index byte-for-byte as it was.
+#[tokio::test]
+async fn preview_does_not_rewrite_the_checkout_index() {
+    let f = fixture().await;
+    // Same bytes, but an mtime far from the index's own: the stat data is
+    // stale without any same-second race that Git might treat differently.
+    let child_file = f.child_wt.join("c.txt");
+    let file = std::fs::OpenOptions::new().write(true).open(&child_file).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+    drop(file);
+    let index = f.child_wt.join(git(&f.child_wt, &["rev-parse", "--git-path", "index"]));
+    let before = std::fs::read(&index).unwrap();
+    let p = preview(&f.state, f.child_id, f.parent_id, f.replacement_id, 457, None).await.unwrap();
+    assert_eq!(p.state, PreviewState::Ready, "{:?}", p.refusals);
+    assert_eq!(std::fs::read(&index).unwrap(), before, "Preview rewrote the child checkout's index");
+}
+
 #[tokio::test]
 async fn unique_child_work_is_refused_before_any_mutation() {
     let f = fixture().await;
@@ -426,7 +446,9 @@ async fn a_separate_downstream_task_stacked_on_the_child_is_refused() {
 }
 
 /// A path that a lossy conversion or a glob would confuse with another is
-/// compared literally and byte for byte.
+/// compared literally and byte for byte. Unix only: the fixture names files
+/// with raw non-UTF-8 bytes, which `OsStr` can express only on Unix.
+#[cfg(unix)]
 #[tokio::test]
 async fn coverage_compares_literal_byte_exact_paths() {
     use std::os::unix::ffi::OsStrExt;
