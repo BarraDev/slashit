@@ -17,7 +17,8 @@ use uuid::Uuid;
 use crate::components::task_activity::{compact_time, local_offset_at, OffsetAt};
 use crate::components::toast;
 use crate::models::{
-    ChecksState, ExternalRef, Mergeability, PrKey, PrState, PrStatus, PrStatusEntry, ReviewDecision, Task,
+    ChecksState, ExternalRef, Mergeability, PrKey, PrState, PrStatus, PrStatusEntry, ReviewDecision,
+    Task, TaskStatus,
 };
 use crate::services::{list_pr_statuses, refresh_pr_status};
 
@@ -570,10 +571,14 @@ pub fn PullRequestSection(
     /// Read the task list again after a refresh, which may have finished the
     /// task.
     refresh_tasks: Callback<()>,
+    /// Apply the Task record returned by a successful reconciliation.
+    apply_task: Callback<Task>,
 ) -> impl IntoView {
     let board = PrStatusBoard::get();
     let pr = Memo::new(move |_| task.with(|t| t.as_ref().and_then(linked_pr)));
     let refreshing = RwSignal::new(false);
+    let reconciling = RwSignal::new(false);
+    let confirm_reconcile = RwSignal::new(false);
     // Bumped after a refresh, so the restack notice looks at the parent again.
     let restack_reload = RwSignal::new(0u32);
     let branch = Memo::new(move |_| task.with(|t| t.as_ref().and_then(|t| t.branch_name.clone())));
@@ -623,6 +628,43 @@ pub fn PullRequestSection(
                     .unwrap_or(if recorded_open { PrState::Open } else { PrState::Unknown })
             });
             let terminal = move || matches!(state.get(), PrState::Merged | PrState::Closed);
+            let task_is_pr_created = move || task.with(|t| {
+                t.as_ref().is_some_and(|t| t.status == TaskStatus::PrCreated)
+            });
+            let held_pr_url = url.clone();
+            let can_reconcile_merged = move || {
+                state.get() == PrState::Merged
+                    && task.with(|t| {
+                        t.as_ref().is_some_and(|t| {
+                            // The frontend Task projection does not expose the
+                            // durable Rule D hold. The backend rechecks its
+                            // exact PR identity and hold before changing state.
+                            t.status == TaskStatus::PrCreated && !held_pr_url.is_empty()
+                        })
+                    })
+            };
+            let is_closed_without_delivery = move || task_is_pr_created() && state.get() == PrState::Closed;
+            let reconcile_url = url.clone();
+            let confirm_action = Callback::new(move |_| {
+                if reconciling.get_untracked() {
+                    return;
+                }
+                confirm_reconcile.set(false);
+                reconciling.set(true);
+                let task_id = task_id.to_string();
+                let pr_url = Some(reconcile_url.clone());
+                spawn_local(async move {
+                    match crate::services::pr_service::reconcile_merged_delivery(task_id, pr_url).await {
+                        Ok(updated) => {
+                            apply_task.try_run(updated);
+                            refresh_tasks.try_run(());
+                            toast::success("Merged delivery verified and Task reconciled.".to_string());
+                        }
+                        Err(error) => toast::error(format!("Could not reconcile the merged delivery: {error}")),
+                    }
+                    reconciling.set(false);
+                });
+            });
 
             view! {
                 <section data-testid="task-drawer-pr" class="rounded-lg border border-white/10 bg-white/[0.03] p-3 space-y-2">
@@ -700,6 +742,37 @@ pub fn PullRequestSection(
                             </button>
                         </div>
                     </Show>
+
+                    <Show when=can_reconcile_merged>
+                        <div class="space-y-2 pt-1">
+                            <p class="text-xs text-white/60">
+                                "SlashIt will recheck the merged PR, approved commit, and remaining Task work before it marks this Task Done."
+                            </p>
+                            <button
+                                data-testid="task-drawer-reconcile-merged"
+                                class="px-3 py-1.5 rounded-lg text-sm bg-blue-500/15 text-blue-300 hover:bg-blue-500/25 disabled:opacity-50"
+                                disabled=move || reconciling.get()
+                                on:click=move |_| confirm_reconcile.set(true)
+                            >
+                                {move || if reconciling.get() { "Verifying…" } else { "Reconcile merged delivery" }}
+                            </button>
+                        </div>
+                    </Show>
+                    <Show when=is_closed_without_delivery>
+                        <p data-testid="task-drawer-closed-without-delivery" class="text-xs text-amber-200/80">
+                            "This pull request closed without a merge. SlashIt has no separate terminal state for undelivered work, so this Task remains open and its Checkout is preserved."
+                        </p>
+                    </Show>
+                    <crate::components::modals::ConfirmDialog
+                        show=Signal::derive(move || confirm_reconcile.get())
+                        set_show=confirm_reconcile.write_only()
+                        title="Reconcile merged delivery".to_string()
+                        message="SlashIt will refresh this pull request from GitHub and verify the exact approval, merged content, Project base, Task branch, and Checkout. It will finish the Task only if all evidence still matches. A refusal preserves the Task and its Checkout.".to_string()
+                        confirm_text="Verify and finish Task".to_string()
+                        cancel_text="Cancel".to_string()
+                        on_confirm=confirm_action
+                        loading=Signal::derive(move || reconciling.get())
+                    />
                 </section>
             }.into_any()
         })

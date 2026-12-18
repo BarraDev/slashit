@@ -426,6 +426,22 @@ pub async fn refresh_pr_status(task_id: String) -> Result<Vec<crate::models::PrS
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+/// Ask SlashIt to reverify a merged delivery before finishing its Task. The
+/// backend reads current GitHub state and rechecks the approved content and
+/// Task ownership; the drawer displays this as a separate Human action.
+pub async fn reconcile_merged_delivery(
+    task_id: String,
+    pr_url: Option<String>,
+) -> Result<crate::models::Task, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+        "taskId": task_id,
+        "prUrl": pr_url,
+    }))
+    .unwrap();
+    let response = invoke("reconcile_merged_delivery", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
 /// What the pull request section offers for the task's published stacked
 /// branch. Reads only.
 pub async fn get_published_restack_status(

@@ -219,13 +219,19 @@ pub fn TaskEditModal(
 
             spawn_local(async move {
                 match delete_task(task_id.to_string()).await {
-                    Ok(_) => {
+                    Ok(true) => {
                         on_delete.run(task_id);
                         set_deleting.set(false);
                         set_show.set(false);
                     }
+                    Ok(false) => {
+                        set_error_msg.set(Some("Task not found: nothing was deleted".to_string()));
+                        set_confirm_delete.set(false);
+                        set_deleting.set(false);
+                    }
                     Err(e) => {
                         set_error_msg.set(Some(e));
+                        set_confirm_delete.set(false);
                         set_deleting.set(false);
                     }
                 }
@@ -530,6 +536,7 @@ pub fn TaskEditModal(
                             {move || is_edit_mode().then(|| {
                                 view! {
                                     <button
+                                        data-testid="task-edit-delete"
                                         on:click=handle_delete
                                         class=move || format!(
                                             "px-4 py-2 rounded-lg transition-colors {}",

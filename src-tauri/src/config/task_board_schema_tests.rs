@@ -90,6 +90,20 @@ fn every_activity_kind() -> Vec<Kind> {
             commit: commit('9'),
             started_at: at(5),
         },
+        Kind::MergedDeliveryReconciled {
+            number: 1,
+            merged_head: commit('a'),
+            merge_commit: commit('b'),
+            approved_commit: commit('c'),
+            paths: 2,
+        },
+        Kind::ClosedWithoutDelivery {
+            number: 2,
+            head: Some(commit('a')),
+            branch_tip: Some(commit('d')),
+            reason: "superseded".into(),
+            superseded_by: Some("https://github.com/o/r/pull/3".into()),
+        },
     ];
     for kind in &kinds {
         match kind {
@@ -121,7 +135,9 @@ fn every_activity_kind() -> Vec<Kind> {
             | Kind::PrClosed { .. }
             | Kind::CompletedLocally {}
             | Kind::IntegratedLocally { .. }
-            | Kind::PrCreateUnconfirmedDiscarded { .. } => {}
+            | Kind::PrCreateUnconfirmedDiscarded { .. }
+            | Kind::MergedDeliveryReconciled { .. }
+            | Kind::ClosedWithoutDelivery { .. } => {}
         }
     }
     kinds

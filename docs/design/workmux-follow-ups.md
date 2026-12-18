@@ -143,7 +143,9 @@ running as the same OS user can already dispatch. The idea is therefore not
 
 `spawns_agent()` (`crates/slashit-ipc/src/protocol.rs`) covers CreateTask,
 MoveTask, EnqueueTask and also EditTask (editing a queued or running task
-rewrites the prompt a later run uses); DeleteTask is not in that set.
+rewrites the prompt a later run uses); DeleteTask is not in that set, and since v0.0.5
+it never deletes: the control channel answers with a refusal because a Task is
+deleted only after a person confirms it in the desktop app.
 `docs/architecture/ipc-security.md` lists the same four verbs.
 
 Gaps. No caller identity beyond "the owner"; any caller can edit or delete

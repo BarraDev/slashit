@@ -139,6 +139,77 @@ pub struct TerminalizeCtx<'a> {
     pub running: Option<&'a dyn ExecutionOwnership>,
 }
 
+/// Which source currently owns a Task's execution.
+///
+/// Each variant names the registry that holds the entry. These are the same
+/// sources [`TaskExecutor::is_task_running`] checks. The variant does not
+/// expose process IDs, prompts, environment variables, credentials, or any
+/// other private execution detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerCategory {
+    /// A coding Worker currently runs in `running_handles`.
+    Worker,
+    /// An AI reviewer or review-fix agent runs in `reviewing_handles`.
+    Reviewer,
+    /// A PR-helper invocation or PR side-effect reservation is registered in
+    /// `pr_helper_handles`.
+    PrHelper,
+    /// A process tree an earlier AI review could not confirm stopped is still
+    /// registered in `unconfirmed_trees` for this task. The tree has not been
+    /// confirmed gone by the supervisor.
+    RetainedUnconfirmedTree,
+}
+
+/// One live owner entry as reported by [`ExecutionOwnership::ownership_snapshot`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OwnerEntry {
+    pub category: OwnerCategory,
+    /// Stable, process-local identity assigned when this owner is registered.
+    /// A Worker uses its execution ID when known. Never contains prompts,
+    /// environment variables, credentials, or private data.
+    pub identity: String,
+}
+
+/// A read-only snapshot of which sources own a Task, taken under its lifecycle
+/// lease by [`ExecutionOwnership::ownership_snapshot`]. The snapshot settles
+/// confirmed retained trees (idempotently) before reading; any owner that
+/// remains is live or unconfirmed.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct OwnerSnapshot {
+    /// Every owner found after settlement, one entry per source that holds the
+    /// task. Empty means nothing owns the task.
+    pub owners: Vec<OwnerEntry>,
+    /// How many retained trees were confirmed gone and released in this call.
+    pub settled_count: usize,
+}
+
+impl OwnerSnapshot {
+    /// Whether nothing owns the Task after settlement.
+    pub fn is_clear(&self) -> bool {
+        self.owners.is_empty()
+    }
+
+    /// Human-readable lines naming each active owner, suitable for a refusal
+    /// message. Returns one line per owner entry.
+    pub fn describe(&self) -> Vec<String> {
+        self.owners
+            .iter()
+            .map(|e| {
+                let category = match e.category {
+                    OwnerCategory::Worker => "a Worker",
+                    OwnerCategory::Reviewer => "an AI reviewer",
+                    OwnerCategory::PrHelper => "a PR helper or side-effect reservation",
+                    OwnerCategory::RetainedUnconfirmedTree => {
+                        "a retained process tree whose termination is not confirmed"
+                    }
+                };
+                format!("{category} ({})", e.identity)
+            })
+            .collect()
+    }
+}
+
 /// Who currently owns a task's agent process.
 ///
 /// Implemented by [`crate::queue::TaskExecutor`], whose `running_handles` is
@@ -184,6 +255,34 @@ pub trait ExecutionOwnership: Send + Sync {
         Ok(())
     }
 
+    /// Read-only ownership snapshot under the caller's already-held lifecycle
+    /// lease, with idempotent settlement of retained trees whose supervisor
+    /// confirms they have ended.
+    ///
+    /// The caller must already hold `task_id`'s lifecycle lease before calling
+    /// this. This does not take it itself, for the same reason
+    /// [`Self::end_ownership_under_lease`] does not: it is called from inside
+    /// a critical section the caller already opened.
+    ///
+    /// Settlement: any retained process tree whose supervisor has confirmed
+    /// termination is released exactly as the existing poll pass does it.
+    /// Live owners and unconfirmed trees are left exactly as they are; nothing
+    /// is killed.
+    ///
+    /// Defaulted to an empty snapshot for implementors that have no ownership
+    /// of their own to report.
+    async fn ownership_snapshot(&self, _task_id: Uuid) -> OwnerSnapshot {
+        OwnerSnapshot::default()
+    }
+
+    /// Read-only ownership snapshot that makes no mutations and requires no
+    /// lifecycle lease. Safe to call from Preview's read path. Does not settle
+    /// retained trees; reports them as they are. Defaulted to an empty snapshot
+    /// for implementors that have no ownership of their own to report.
+    async fn ownership_read_only_snapshot(&self, _task_id: Uuid) -> OwnerSnapshot {
+        OwnerSnapshot::default()
+    }
+
     /// Drops the Stop that a refused Stop left pending for `task_id`, because a
     /// person's explicit lifecycle action (a status move, Run now or Queue,
     /// Complete Locally, Request Changes, or an accepted Worker Recovery result)
@@ -191,6 +290,13 @@ pub trait ExecutionOwnership: Send + Sync {
     /// [`supersede_pending_stop`], under the task's lease. Ending an owner, PR
     /// operations, system transitions, replays and refused operations never call it.
     fn supersede_pending_stop(&self, task_id: Uuid);
+
+    /// Whether a Stop for `task_id` was asked for and is not complete, including
+    /// one whose settled status is not yet confirmed durable. Diagnostic only:
+    /// it never authorizes ending or releasing anything.
+    fn has_pending_stop(&self, _task_id: Uuid) -> bool {
+        false
+    }
 
     /// A count that rises whenever a refused Stop is recorded. A Coordinator
     /// approval compares it before and after its write: a Stop recorded in
@@ -523,7 +629,8 @@ pub async fn record_typed(
 pub type Revise<'a> = &'a (dyn Fn(&mut HashMap<Uuid, Task>) -> bool + Send + Sync);
 
 /// A checked edit: `Err` refuses it, and nothing is written.
-pub type CheckedRevise<'a> = &'a (dyn Fn(&mut HashMap<Uuid, Task>) -> Result<(), String> + Send + Sync);
+pub type CheckedRevise<'a> =
+    &'a (dyn Fn(&mut HashMap<Uuid, Task>) -> Result<(), String> + Send + Sync);
 
 /// [`record`], for an observation that is often already on the record.
 ///
@@ -726,13 +833,18 @@ pub async fn commit_task_checked(
         match recovery.map_or_else(|| revise(staged), Err) {
             Ok(()) => true,
             Err(error) => {
-                *refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                *refusal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
                 false
             }
         }
     };
     let written = record_classified_if_changed(tasks, storage, task_id, &amend).await;
-    if let Some(error) = refusal.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    if let Some(error) = refusal
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return Err(error);
     }
     match written {
@@ -789,7 +901,10 @@ pub async fn create(
     project_id: Uuid,
     build: impl FnOnce(&HashMap<Uuid, Task>) -> Task,
 ) -> Result<Task, String> {
-    create_checked(gate, tasks, projects, storage, project_id, |existing| Ok(build(existing))).await
+    create_checked(gate, tasks, projects, storage, project_id, |existing| {
+        Ok(build(existing))
+    })
+    .await
 }
 
 /// [`create`] for a Task whose content must be checked against the Project's
@@ -805,7 +920,9 @@ pub async fn refuse_inactive_project(
 ) -> Result<(), String> {
     match projects.read().await.get(&project_id) {
         None => Err(missing()),
-        Some(project) if project.is_removed() => Err(crate::domain::project::PROJECT_REMOVED_REFUSAL.to_string()),
+        Some(project) if project.is_removed() => {
+            Err(crate::domain::project::PROJECT_REMOVED_REFUSAL.to_string())
+        }
         Some(_) => Ok(()),
     }
 }
@@ -836,7 +953,9 @@ pub async fn create_checked(
     // side of the pair -- no code knowingly holds a Project lock and then
     // waits on the Task map, which the review contract this file relies on.
     refuse_inactive_project(projects, project_id, || {
-        format!("Project {project_id} does not exist or was deleted, so no Task can be created for it")
+        format!(
+            "Project {project_id} does not exist or was deleted, so no Task can be created for it"
+        )
     })
     .await?;
 
@@ -941,7 +1060,10 @@ fn task_holds_checkout(task: &Task) -> bool {
 /// Whether `evidence` names the checkout `task` holds for the run it would
 /// start: the same Task and Project, the recorded checkout and branch, the
 /// Task's own base commit, and the run `next_run` would number.
-fn reuse_is_for_this_task(task: &Task, evidence: &crate::domain::conversation::ExistingCheckoutEvidence) -> bool {
+fn reuse_is_for_this_task(
+    task: &Task,
+    evidence: &crate::domain::conversation::ExistingCheckoutEvidence,
+) -> bool {
     evidence.task_id == task.id
         && evidence.project_id == task.project_id
         && task.worktree_path.as_deref() == Some(evidence.checkout_path.as_str())
@@ -1025,7 +1147,9 @@ fn queue_entry_check(
         return Err(EnqueueVerdict::OtherProject);
     }
     if project_removed {
-        return Err(EnqueueVerdict::Blocked(crate::domain::project::PROJECT_REMOVED_REFUSAL.into()));
+        return Err(EnqueueVerdict::Blocked(
+            crate::domain::project::PROJECT_REMOVED_REFUSAL.into(),
+        ));
     }
     if task.status == TaskStatus::Queue {
         return Err(EnqueueVerdict::AlreadyQueued(task.title.clone()));
@@ -1039,8 +1163,14 @@ fn queue_entry_check(
         }
         // Repeating an approval must never repeat its run. A run that
         // started under this approval is recorded, and outlives the binding.
-        if task.executed_approvals.iter().any(|e| e.approval_id == approval.id) {
-            return Err(EnqueueVerdict::Blocked("This approval already started a run of this Task".into()));
+        if task
+            .executed_approvals
+            .iter()
+            .any(|e| e.approval_id == approval.id)
+        {
+            return Err(EnqueueVerdict::Blocked(
+                "This approval already started a run of this Task".into(),
+            ));
         }
         // A checkout is named only by an approved request, and only when it
         // is the Task's own checkout as the Human saw it. An approval
@@ -1048,7 +1178,9 @@ fn queue_entry_check(
         // one proposed before evidence existed), and evidence for another
         // Task, checkout, branch, base or run are all refused here.
         if approval.checkout.is_some() && approval.request.is_none() {
-            return Err(EnqueueVerdict::Blocked("A Task Checkout can only be reused by an additional request".into()));
+            return Err(EnqueueVerdict::Blocked(
+                "A Task Checkout can only be reused by an additional request".into(),
+            ));
         }
         if approval.checkout.is_some() && !task_holds_checkout(task) {
             return Err(EnqueueVerdict::Blocked(
@@ -1059,7 +1191,10 @@ fn queue_entry_check(
             if let Some(reason) = task.settled_checkout_refusal() {
                 return Err(EnqueueVerdict::Blocked(reason));
             }
-            if !approval.checkout.is_some_and(|evidence| reuse_is_for_this_task(task, evidence)) {
+            if !approval
+                .checkout
+                .is_some_and(|evidence| reuse_is_for_this_task(task, evidence))
+            {
                 return Err(EnqueueVerdict::Blocked(
                     "This Task already has a Task Checkout, and the approved request does not name it, so it cannot run there".into(),
                 ));
@@ -1113,7 +1248,9 @@ pub async fn reopen_review_refusal(
     }
     if let Some(owner) = running {
         if owner.has_live_agent_run(task.id).await {
-            return Some("An agent is still running for this task. Stop the run first.".to_string());
+            return Some(
+                "An agent is still running for this task. Stop the run first.".to_string(),
+            );
         }
     }
     None
@@ -1185,7 +1322,13 @@ pub async fn enqueue_leased(
     let revise = |staged: &mut HashMap<Uuid, Task>| -> bool {
         let (found, changed) = match staged.get_mut(&task_id) {
             None => (EnqueueVerdict::Missing, false),
-            Some(task) => match queue_entry_check(task, project_id, project_removed, seen_in, approval.as_ref()) {
+            Some(task) => match queue_entry_check(
+                task,
+                project_id,
+                project_removed,
+                seen_in,
+                approval.as_ref(),
+            ) {
                 Err(refusal) => (refusal, false),
                 Ok(()) => {
                     let from = task.status.clone();
@@ -1200,13 +1343,16 @@ pub async fn enqueue_leased(
                     // After the move, which ends any earlier binding. The binding
                     // is for the run this Queue transition leads to, in this same
                     // write; a Task queued without an approval has none.
-                    task.approved_execution = approval.as_ref().map(|a| crate::domain::task::ApprovedExecution {
-                        approval_id: a.id,
-                        digest: a.digest.to_string(),
-                        for_run: task.next_run(),
-                        request: a.request.map(str::to_string),
-                        checkout: a.checkout.cloned(),
-                    });
+                    task.approved_execution =
+                        approval
+                            .as_ref()
+                            .map(|a| crate::domain::task::ApprovedExecution {
+                                approval_id: a.id,
+                                digest: a.digest.to_string(),
+                                for_run: task.next_run(),
+                                request: a.request.map(str::to_string),
+                                checkout: a.checkout.cloned(),
+                            });
                     let title = task.title.clone();
                     renumber_column(staged, project_id, task_id, &TaskStatus::Queue, 0);
                     (EnqueueVerdict::Queued(title), true)
@@ -1276,8 +1422,15 @@ pub async fn enqueue_current_refusing_human_review(
 
 /// Whether a Project is removed. A Project that is missing reads as not
 /// removed here; the Task's own Project check reports a missing one.
-pub async fn project_is_removed(projects: &RwLock<HashMap<Uuid, Project>>, project_id: Uuid) -> bool {
-    projects.read().await.get(&project_id).is_some_and(Project::is_removed)
+pub async fn project_is_removed(
+    projects: &RwLock<HashMap<Uuid, Project>>,
+    project_id: Uuid,
+) -> bool {
+    projects
+        .read()
+        .await
+        .get(&project_id)
+        .is_some_and(Project::is_removed)
 }
 
 /// The refusal for a status move of Task `task_id` to `target` when the Task's
@@ -1293,7 +1446,9 @@ pub async fn removed_project_queue_refusal(
         return None;
     }
     let project_id = tasks.read().await.get(&task_id)?.project_id;
-    project_is_removed(projects, project_id).await.then(|| crate::domain::project::PROJECT_REMOVED_REFUSAL.to_string())
+    project_is_removed(projects, project_id)
+        .await
+        .then(|| crate::domain::project::PROJECT_REMOVED_REFUSAL.to_string())
 }
 
 /// The body of [`enqueue_current`], for a caller that already holds the Task's
@@ -1321,14 +1476,25 @@ async fn enqueue_current_held(
         // Refused before any owner is ended: a removed Project keeps its
         // running owner, which is not this caller's to stop.
         if project_is_removed(projects, task.project_id).await {
-            return Ok(EnqueueVerdict::Blocked(crate::domain::project::PROJECT_REMOVED_REFUSAL.into()));
+            return Ok(EnqueueVerdict::Blocked(
+                crate::domain::project::PROJECT_REMOVED_REFUSAL.into(),
+            ));
         }
         end_active_ownership(running, task_id).await?;
     }
     let Some(seen_in) = tasks.read().await.get(&task_id).map(|t| t.status.clone()) else {
         return Ok(EnqueueVerdict::Missing);
     };
-    let verdict = enqueue_leased(tasks, storage, projects, task.project_id, task_id, &seen_in, None).await?;
+    let verdict = enqueue_leased(
+        tasks,
+        storage,
+        projects,
+        task.project_id,
+        task_id,
+        &seen_in,
+        None,
+    )
+    .await?;
     // Only a Task that actually entered Queue is a move: a request for Queue
     // while already there is `AlreadyQueued`, and that does not supersede.
     if matches!(verdict, EnqueueVerdict::Queued(_)) {
@@ -2674,17 +2840,23 @@ mod tests {
         let world = world(true);
         let wt = worktree_with_committed_work(&world, "task-abcd1234").await;
         let (id, _) = seed(&world, TaskStatus::InProgress, Some(&wt)).await;
-        world.ctx().tasks.write().await.get_mut(&id).unwrap().review_fix_residue =
-            Some(crate::domain::task::ReviewFixResidue {
-                attempt_id: uuid::Uuid::new_v4(),
-                branch: "task-abcd1234".to_string(),
-                checkout_path: wt.clone(),
-                base_head: "unused".to_string(),
-                reason: "test".to_string(),
-                apply_scope: false,
-                awaiting_commit: false,
-                commit_authorized: false,
-            });
+        world
+            .ctx()
+            .tasks
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .review_fix_residue = Some(crate::domain::task::ReviewFixResidue {
+            attempt_id: uuid::Uuid::new_v4(),
+            branch: "task-abcd1234".to_string(),
+            checkout_path: wt.clone(),
+            base_head: "unused".to_string(),
+            reason: "test".to_string(),
+            apply_scope: false,
+            awaiting_commit: false,
+            commit_authorized: false,
+        });
 
         let refusal = terminalize(
             world.ctx(),
@@ -2694,7 +2866,10 @@ mod tests {
         )
         .await
         .expect_err("an unresolved fix must not be removed");
-        assert!(matches!(refusal, TerminalizeRefusal::ReviewFixUnresolved), "{refusal:?}");
+        assert!(
+            matches!(refusal, TerminalizeRefusal::ReviewFixUnresolved),
+            "{refusal:?}"
+        );
 
         let after = world.task(id).await;
         assert_eq!(after.status, TaskStatus::InProgress);
@@ -4534,9 +4709,16 @@ mod tests {
         })
         .await;
 
-        let verdict = enqueue_current(&world.tasks, &world.storage, &world.projects, &world.authority, None, id)
-            .await
-            .expect("the enqueue is written");
+        let verdict = enqueue_current(
+            &world.tasks,
+            &world.storage,
+            &world.projects,
+            &world.authority,
+            None,
+            id,
+        )
+        .await
+        .expect("the enqueue is written");
         assert!(matches!(verdict, EnqueueVerdict::Queued(_)), "{verdict:?}");
 
         for task in [world.task(id).await, world.persisted(id)] {
@@ -4552,18 +4734,32 @@ mod tests {
     async fn queueing_a_reviewed_task_withdraws_its_approval() {
         let world = world(true);
         let id = add_task(&world, "reviewed", TaskStatus::HumanReview, 0, |task| {
-            task.human_review.approve(Some("a".repeat(40)), chrono::Utc::now());
+            task.human_review
+                .approve(Some("a".repeat(40)), chrono::Utc::now());
         })
         .await;
-        assert!(world.task(id).await.human_review.is_approved(), "the fixture is approved");
+        assert!(
+            world.task(id).await.human_review.is_approved(),
+            "the fixture is approved"
+        );
 
-        enqueue_current(&world.tasks, &world.storage, &world.projects, &world.authority, None, id)
-            .await
-            .expect("the enqueue is written");
+        enqueue_current(
+            &world.tasks,
+            &world.storage,
+            &world.projects,
+            &world.authority,
+            None,
+            id,
+        )
+        .await
+        .expect("the enqueue is written");
 
         for task in [world.task(id).await, world.persisted(id)] {
             assert_eq!(task.status, TaskStatus::Queue);
-            assert!(!task.human_review.is_approved(), "the approval of the changes no longer holds");
+            assert!(
+                !task.human_review.is_approved(),
+                "the approval of the changes no longer holds"
+            );
         }
     }
 
@@ -4575,9 +4771,16 @@ mod tests {
         // Its Backlog position collides with a position already in Queue.
         let entering = add_task(&world, "entering", TaskStatus::Backlog, 1, |_| {}).await;
 
-        enqueue_current(&world.tasks, &world.storage, &world.projects, &world.authority, None, entering)
-            .await
-            .expect("the enqueue is written");
+        enqueue_current(
+            &world.tasks,
+            &world.storage,
+            &world.projects,
+            &world.authority,
+            None,
+            entering,
+        )
+        .await
+        .expect("the enqueue is written");
 
         let mut queue: Vec<Task> = world
             .storage
@@ -4701,13 +4904,36 @@ mod tests {
         let id = add_task(&world, "contested", TaskStatus::Backlog, 0, |_| {}).await;
 
         let (first, second) = tokio::join!(
-            enqueue_current(&world.tasks, &world.storage, &world.projects, &world.authority, None, id),
-            enqueue_current(&world.tasks, &world.storage, &world.projects, &world.authority, None, id),
+            enqueue_current(
+                &world.tasks,
+                &world.storage,
+                &world.projects,
+                &world.authority,
+                None,
+                id
+            ),
+            enqueue_current(
+                &world.tasks,
+                &world.storage,
+                &world.projects,
+                &world.authority,
+                None,
+                id
+            ),
         );
-        let mut verdicts = [first.expect("first request"), second.expect("second request")];
+        let mut verdicts = [
+            first.expect("first request"),
+            second.expect("second request"),
+        ];
         verdicts.sort_by_key(|v| matches!(v, EnqueueVerdict::AlreadyQueued(_)));
-        assert!(matches!(verdicts[0], EnqueueVerdict::Queued(_)), "{verdicts:?}");
-        assert!(matches!(verdicts[1], EnqueueVerdict::AlreadyQueued(_)), "{verdicts:?}");
+        assert!(
+            matches!(verdicts[0], EnqueueVerdict::Queued(_)),
+            "{verdicts:?}"
+        );
+        assert!(
+            matches!(verdicts[1], EnqueueVerdict::AlreadyQueued(_)),
+            "{verdicts:?}"
+        );
 
         let moves = world
             .persisted(id)
@@ -4783,8 +5009,10 @@ mod tests {
     async fn an_unfinished_integration_refuses_queue_entry() {
         assert_queue_entry_refused(|task| {
             task.status = TaskStatus::HumanReview;
-            task.human_review.approve(Some("a".repeat(40)), chrono::Utc::now());
-            task.local_integration = Some(integration_record(crate::domain::IntegrationState::Pending));
+            task.human_review
+                .approve(Some("a".repeat(40)), chrono::Utc::now());
+            task.local_integration =
+                Some(integration_record(crate::domain::IntegrationState::Pending));
         })
         .await;
     }
@@ -4847,7 +5075,10 @@ mod tests {
             task.phase = TaskPhase::Coding;
         })
         .await;
-        assert!(world.task(id).await.queue_entry_refusal().is_none(), "the fixture passes the checks first");
+        assert!(
+            world.task(id).await.queue_entry_refusal().is_none(),
+            "the fixture passes the checks first"
+        );
         let owner = OwnerThatRecordsRecoveryWhenStopped {
             tasks: world.tasks.clone(),
             storage: world.storage.clone(),
@@ -4865,17 +5096,26 @@ mod tests {
         .await
         .expect("the refusal is answered");
 
-        assert!(owner.ended.load(std::sync::atomic::Ordering::SeqCst), "the owner was ended first");
+        assert!(
+            owner.ended.load(std::sync::atomic::Ordering::SeqCst),
+            "the owner was ended first"
+        );
         let EnqueueVerdict::Blocked(reason) = &verdict else {
             panic!("the post-end refusal must block the entry: {verdict:?}");
         };
         assert!(reason.contains("Worker recovery"), "{reason}");
         let memory = world.task(id).await;
         let disk = world.persisted(id);
-        assert_eq!(serde_json::to_value(&memory).unwrap(), serde_json::to_value(&disk).unwrap());
+        assert_eq!(
+            serde_json::to_value(&memory).unwrap(),
+            serde_json::to_value(&disk).unwrap()
+        );
         assert_eq!(disk.status, TaskStatus::InProgress);
         assert!(
-            !disk.activity.iter().any(|entry| matches!(entry.kind, slashit_activity::Kind::Moved { .. })),
+            !disk
+                .activity
+                .iter()
+                .any(|entry| matches!(entry.kind, slashit_activity::Kind::Moved { .. })),
             "no move is recorded for a refused entry"
         );
         assert!(matches!(
@@ -4890,7 +5130,13 @@ mod tests {
     #[tokio::test]
     async fn a_removed_projects_task_is_not_queued_and_its_owner_is_left_alone() {
         let world = world(true);
-        world.projects.write().await.get_mut(&world.project_id).expect("the Project").removed_at = Some(chrono::Utc::now());
+        world
+            .projects
+            .write()
+            .await
+            .get_mut(&world.project_id)
+            .expect("the Project")
+            .removed_at = Some(chrono::Utc::now());
         let id = add_task(&world, "removed", TaskStatus::Backlog, 0, |_| {}).await;
         let before = serde_json::to_value(world.task(id).await).unwrap();
         let owner = OwnerThatRecordsEnding::default();
@@ -4921,7 +5167,15 @@ mod tests {
         let id = add_task(&world, "backlog", TaskStatus::Backlog, 0, |_| {}).await;
         world.block_persistence();
 
-        let result = enqueue_current(&world.tasks, &world.storage, &world.projects, &world.authority, None, id).await;
+        let result = enqueue_current(
+            &world.tasks,
+            &world.storage,
+            &world.projects,
+            &world.authority,
+            None,
+            id,
+        )
+        .await;
 
         assert!(result.is_err(), "{result:?}");
         assert_eq!(world.task(id).await.status, TaskStatus::Backlog);
@@ -4938,7 +5192,15 @@ mod tests {
         let id = add_task(&world, "entering", TaskStatus::Backlog, 0, |_| {}).await;
 
         let fault = fault::fail_at(Stage::SyncDirectory, std::io::ErrorKind::Other);
-        let result = enqueue_current(&world.tasks, &world.storage, &world.projects, &world.authority, None, id).await;
+        let result = enqueue_current(
+            &world.tasks,
+            &world.storage,
+            &world.projects,
+            &world.authority,
+            None,
+            id,
+        )
+        .await;
         drop(fault);
 
         let error = result.expect_err("the durability is unconfirmed, so the caller is told");

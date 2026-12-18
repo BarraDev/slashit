@@ -51,7 +51,7 @@ pub const RATE_LIMIT_BACKOFF_CAP: Duration = Duration::from_secs(3600);
 pub const FAILING_NAMES_KEPT: usize = 3;
 
 /// The fields one status query asks for.
-const FIELDS: &str = "state,statusCheckRollup,reviewDecision,mergeable,mergeCommit,headRefOid";
+const FIELDS: &str = "state,statusCheckRollup,reviewDecision,mergeable,mergeCommit,headRefOid,baseRefName";
 
 /// A pull request, as GitHub identifies it.
 ///
@@ -139,6 +139,9 @@ pub struct PrStatus {
     /// pushed to is visible here and nowhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_oid: Option<String>,
+    /// The name of the branch the pull request targets, as GitHub reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,6 +348,11 @@ pub fn parse_pr_status(json: &Value) -> PrStatus {
         .and_then(Value::as_str)
         .filter(|oid| crate::worktree::restack::is_full_object_id(oid))
         .map(str::to_string);
+    let base_ref_name = json
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     PrStatus {
         state,
         checks,
@@ -354,6 +362,7 @@ pub fn parse_pr_status(json: &Value) -> PrStatus {
         mergeable: json.get("mergeable").and_then(Value::as_str).and_then(Mergeability::from_gh),
         merge_commit,
         head_oid,
+        base_ref_name,
     }
 }
 
@@ -1322,6 +1331,7 @@ mod tests {
                 mergeable: Some(Mergeability::Conflicting),
                 merge_commit: None,
                 head_oid: None,
+                base_ref_name: None,
             }
         );
 
@@ -1351,6 +1361,18 @@ mod tests {
 
         let missing = parse_pr_status(&json!({ "state": "OPEN" }));
         assert_eq!(missing.head_oid, None, "an answer without a head reads no head");
+    }
+
+    #[test]
+    fn base_ref_name_is_read_from_any_answer_and_absent_when_missing_or_empty() {
+        let with_base = parse_pr_status(&json!({ "state": "MERGED", "baseRefName": "main" }));
+        assert_eq!(with_base.base_ref_name.as_deref(), Some("main"));
+
+        let empty = parse_pr_status(&json!({ "state": "OPEN", "baseRefName": "" }));
+        assert_eq!(empty.base_ref_name, None, "an empty baseRefName is treated as absent");
+
+        let absent = parse_pr_status(&json!({ "state": "OPEN" }));
+        assert_eq!(absent.base_ref_name, None);
     }
 
     /// The merge commit is read only from a merged answer, and only when it is
@@ -1398,6 +1420,7 @@ mod tests {
                 mergeable: Some(Mergeability::Mergeable),
                 merge_commit: None,
                 head_oid: None,
+                base_ref_name: None,
             }),
             fetched_at: Some(at),
             attempted_at: at,
@@ -1719,7 +1742,7 @@ mod tests {
     }
 
     fn status(state: PrState, checks: ChecksState) -> PrStatus {
-        PrStatus { state, checks, failing_checks: vec![], failing_check_count: 0, review_decision: None, mergeable: None , merge_commit: None, head_oid: None}
+        PrStatus { state, checks, failing_checks: vec![], failing_check_count: 0, review_decision: None, mergeable: None, merge_commit: None, head_oid: None, base_ref_name: None }
     }
 
     #[tokio::test]
