@@ -7229,8 +7229,8 @@ fn refuse_unless_still_approved_now(state: &crate::AppState, task_id: Uuid) -> R
 /// Human Review without an approval. When the delivery was admitted against an
 /// approved commit (`bound`), the task's current approval must still cover
 /// exactly it; an approval that is gone is refused on that ground. `bound` is
-/// the approved commit, not the commit that was pushed: a restack publishes a
-/// rewritten tip while the approval keeps naming the commit it was given for.
+/// the approved commit. A restack closes the approval's arrival, so a delivery
+/// that restacked never reaches this step.
 /// Neither the push nor the lookups before this are an approval of this step.
 /// When the task map is locked at that instant the answer is unknown, so the
 /// step is refused. Nothing has been requested of GitHub when this refuses,
@@ -7910,7 +7910,7 @@ async fn create_pr_reserved(
     // A delivery with no re-authored tip is the approved path: its publish tip, when
     // there is one, is the commit a person approved and must be pushed by object ID.
     let approved_delivery = reauthored_tip.is_none();
-    let mut publish_tip = match reauthored_tip {
+    let publish_tip = match reauthored_tip {
         Some(tip) => Some(tip),
         None => approved_commit_for_delivery(state, task_uuid).await?,
     };
@@ -8018,16 +8018,24 @@ async fn create_pr_reserved(
         publish_tip.as_deref(),
     )
     .await?;
-    if matches!(restacked, RestackOutcome::Restacked) && publish_tip.is_some() {
-        // The restack replayed the approved commits onto the default branch;
-        // what it left is what is published.
-        publish_tip = git_branch_tip(&working_dir, &task_branch_name).await?;
-        if publish_tip.is_none() {
-            return Err(
-                "The task's branch is missing after it was restacked, so nothing was pushed."
-                    .to_string(),
-            );
-        }
+    if matches!(
+        restacked,
+        RestackOutcome::Restacked { past_superseded } if past_superseded || publish_tip.is_some()
+    ) {
+        // The restack replayed the approved commits onto the default branch.
+        // That is a different commit than the one approved, and the restack
+        // closed the approval's arrival, so nothing is pushed until a person
+        // approves the commit it left.
+        let restacked_tip = git_branch_tip(&working_dir, &task_branch_name).await?;
+        return Err(match restacked_tip {
+            Some(tip) => format!(
+                "The task's branch was restacked onto the default branch, so it is now at {tip}, \
+                 which is not the commit you approved. Nothing was pushed and no pull request was \
+                 opened. Review the restacked commit in Human Review and approve it to continue."
+            ),
+            None => "The task's branch is missing after it was restacked, so nothing was pushed."
+                .to_string(),
+        });
     }
     if let (RestackOutcome::Unchanged(why), Some(landed)) = (&restacked, &base.landed_parent) {
         eprintln!(
@@ -8919,7 +8927,12 @@ enum RestackOutcome {
     Unchanged(String),
     /// The branch was replayed onto the default branch, and the task
     /// records that it now starts there.
-    Restacked,
+    Restacked {
+        /// The restack went past a stacked child recorded as superseded, so
+        /// the rewritten candidate needs its own fresh review whatever the
+        /// Task's column or approval history.
+        past_superseded: bool,
+    },
 }
 
 /// The fields `gh pr view` is asked for about a landed parent's pull request.
@@ -9341,7 +9354,18 @@ async fn restack_onto_landed_parent(
              --head {branch} --base {default}`. {unchanged_note}"
         )
     };
-    if let Some((title, id, dependent_branch)) = stacked_dependent(state, task_uuid, branch).await {
+    // A stacked child recorded as superseded by a merged pull request does not
+    // block, while every identity that record names still holds exactly.
+    let superseded = crate::commands::stack_supersession::verified_superseded_children(
+        state, repo, task_uuid, branch, &tip, &onto,
+    )
+    .await?;
+    // Held until this function returns, so the children stay as verified
+    // through the rewrite.
+    let superseded_ids: Vec<Uuid> = superseded.iter().map(|c| c.id).collect();
+    if let Some((title, id, dependent_branch)) =
+        stacked_dependent(state, task_uuid, branch, &superseded_ids).await
+    {
         return Err(strands(format!(
             "task \"{title}\" ({id}) is stacked on it, on branch {dependent_branch}"
         )));
@@ -9349,7 +9373,12 @@ async fn restack_onto_landed_parent(
     if let Some(other) = restack::branches_containing(repo, &tip)
         .await?
         .into_iter()
-        .find(|b| b != &branch_ref)
+        .find(|b| {
+            b != &branch_ref
+                && !superseded
+                    .iter()
+                    .any(|c| *b == format!("refs/heads/{}", c.branch))
+        })
     {
         return Err(strands(format!(
             "branch {other} is built on it (it contains {branch}'s tip {tip})"
@@ -9424,6 +9453,13 @@ async fn restack_onto_landed_parent(
                 if let Some(admission) = admission_rebound.as_ref() {
                     task.checkout_admission = Some(admission.clone());
                 }
+                // The replay gave the branch a new tip, so an approval of the
+                // old one does not cover it. Closing the arrival keeps the
+                // approval in the history and leaves the new candidate
+                // undecided until a person approves that exact commit.
+                // Whatever column the Task is in: an approval of the old tip
+                // never stands for the rewritten one.
+                task.human_review.withdraw_approval();
                 recorded.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
@@ -9451,7 +9487,9 @@ async fn restack_onto_landed_parent(
             repo.display()
         );
     }
-    Ok(RestackOutcome::Restacked)
+    Ok(RestackOutcome::Restacked {
+        past_superseded: !superseded.is_empty(),
+    })
 }
 
 /// A task of the same repository, other than `task_uuid`, that is stacked on
@@ -9461,6 +9499,7 @@ async fn stacked_dependent(
     state: &crate::AppState,
     task_uuid: Uuid,
     branch: &str,
+    superseded: &[Uuid],
 ) -> Option<(String, Uuid, String)> {
     let tasks = state.task.tasks.read().await;
     let projects = state.project.projects.read().await;
@@ -9473,7 +9512,7 @@ async fn stacked_dependent(
     };
     tasks
         .values()
-        .filter(|t| t.id != task_uuid && t.branch_name.is_some())
+        .filter(|t| t.id != task_uuid && t.branch_name.is_some() && !superseded.contains(&t.id))
         .filter(same_repository)
         .find(|t| {
             matches!(&t.branch_origin, Some(BranchOrigin::Stacked { parent_branch }) if parent_branch == branch)
@@ -9655,6 +9694,25 @@ async fn recover_unfinished_restack(
 /// from this repository's `parent_branch`, into the default branch. It is
 /// what GitHub reports as `mergeCommit`: the merge commit itself, the
 /// squashed commit, or the last of the rebased commits.
+/// [`merged_pull_request`] for a caller that names the pull request itself:
+/// its merge commit once it is verified merged from `head` into `default`.
+pub(crate) async fn merged_pull_request_commit(
+    working_dir: &str,
+    number: u64,
+    head: &str,
+    default: &str,
+) -> Result<String, String> {
+    merged_pull_request(
+        working_dir,
+        &LandedParent {
+            parent_branch: head.to_string(),
+            number,
+            default_branch: default.to_string(),
+        },
+    )
+    .await
+}
+
 async fn merged_pull_request(working_dir: &str, landed: &LandedParent) -> Result<String, String> {
     let number = landed.number.to_string();
     let output = run_cmd(
@@ -9862,7 +9920,7 @@ async fn remote_branch_exists(working_dir: &str, branch: &str) -> Result<bool, S
 
 /// The commit `origin`'s branch `branch` is at, asked of the remote itself;
 /// `None` when the remote has no such branch.
-async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
+pub(crate) async fn remote_branch_commit(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
     let mut git_args: Vec<String> = Vec::new();
     if let Some(git_dir) = jj_git_dir_arg(working_dir).await? {
@@ -11589,7 +11647,7 @@ pub async fn refresh_task_pr_state(
 /// `gh` names in its working directory. A linked Issue or pull request may be
 /// in another repository, so it says nothing about where this Task's pull
 /// request belongs.
-async fn repo_slug_for_task(working_dir: &str) -> Result<String, String> {
+pub(crate) async fn repo_slug_for_task(working_dir: &str) -> Result<String, String> {
     let output = crate::host_process::tokio_command(program("gh"))
         .args(["repo", "view", "--json", "nameWithOwner"])
         .current_dir(working_dir)

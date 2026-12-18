@@ -210,6 +210,17 @@ pub enum IpcRequest {
     },
     /// Restore the original candidate before approval or publication.
     RollbackCandidateRecovery { task_id: String },
+    /// Show whether a stacked child Task is superseded by a merged pull
+    /// request. Writes nothing; recording it is the desktop app's confirmed
+    /// action only.
+    PreviewStackSupersession {
+        task_id: String,
+        parent_task: String,
+        replacement_task: String,
+        pr_number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
+    },
 }
 
 impl IpcRequest {
@@ -237,6 +248,7 @@ impl IpcRequest {
                 | Self::Ping
                 | Self::PreviewImport { .. }
                 | Self::PreviewCandidateRecovery { .. }
+                | Self::PreviewStackSupersession { .. }
         )
     }
 
@@ -270,6 +282,7 @@ impl IpcRequest {
                     | Self::PreviewCandidateRecovery { .. }
                     | Self::ApplyCandidateRecovery { .. }
                     | Self::RollbackCandidateRecovery { .. }
+                    | Self::PreviewStackSupersession { .. }
             )
     }
 
@@ -320,6 +333,7 @@ impl IpcRequest {
             Self::PreviewCandidateRecovery { .. } => "preview_candidate_recovery",
             Self::ApplyCandidateRecovery { .. } => "apply_candidate_recovery",
             Self::RollbackCandidateRecovery { .. } => "rollback_candidate_recovery",
+            Self::PreviewStackSupersession { .. } => "preview_stack_supersession",
         }
     }
 }

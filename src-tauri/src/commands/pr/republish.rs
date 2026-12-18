@@ -406,7 +406,7 @@ async fn observe(state: &crate::AppState, task_uuid: Uuid) -> Result<Option<Plan
             ))
         }
     }
-    if let Some((title, id, dependent_branch)) = stacked_dependent(state, task_uuid, &branch).await
+    if let Some((title, id, dependent_branch)) = stacked_dependent(state, task_uuid, &branch, &[]).await
     {
         return blocked(format!(
             "{context}, but task \"{title}\" ({id}) is stacked on {branch}, on branch \

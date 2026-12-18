@@ -352,10 +352,40 @@ enum Commands {
         #[command(subcommand)]
         command: RecoverCandidateCommands,
     },
+    /// Record that a stacked child Task is superseded by a merged pull request
+    ///
+    /// Lets the parent Task's restack onto the merged default branch proceed.
+    /// `preview` writes nothing. Recording the disposition needs the Human's
+    /// confirmation in the desktop app's Task drawer; there is no command-line
+    /// apply, so a local agent cannot record it on its own.
+    SupersedeStacked {
+        #[command(subcommand)]
+        command: SupersedeStackedCommands,
+    },
     /// Inspect the headless daemon
     Daemon {
         #[command(subcommand)]
         command: DaemonCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum SupersedeStackedCommands {
+    /// Show whether the child is superseded (read-only)
+    Preview {
+        /// The stacked child Task ID
+        task_id: String,
+        /// The Task whose branch the child is stacked on
+        #[arg(long)]
+        parent: String,
+        /// The Task whose own merged pull request replaces the child's work
+        #[arg(long)]
+        replacement: String,
+        /// The merged pull request number
+        #[arg(long)]
+        pr: u64,
+        #[arg(long)]
+        target_branch: Option<String>,
     },
 }
 
@@ -464,6 +494,7 @@ async fn main() -> Result<()> {
         | Commands::Request { .. }
         | Commands::OpenPr { .. }
         | Commands::RecoverCandidate { .. }
+        | Commands::SupersedeStacked { .. }
         | Commands::Quiesce { .. }
         | Commands::Resume { .. } => {
             println!("{}", serde_json::to_string_pretty(&response.data)?)
@@ -520,6 +551,11 @@ fn task_refs(command: &mut Commands) -> Vec<&mut String> {
             RecoverCandidateCommands::Preview { task_id, .. }
             | RecoverCandidateCommands::Apply { task_id, .. }
             | RecoverCandidateCommands::Rollback { task_id } => vec![task_id],
+        },
+        Commands::SupersedeStacked { command } => match command {
+            SupersedeStackedCommands::Preview { task_id, parent, replacement, .. } => {
+                vec![task_id, parent, replacement]
+            }
         },
         Commands::SetDependencies { task_id, dependencies } => {
             let mut refs = vec![task_id];
@@ -777,6 +813,17 @@ fn request_for(command: &Commands) -> Result<IpcRequest> {
             }
             RecoverCandidateCommands::Rollback { task_id } => {
                 IpcRequest::RollbackCandidateRecovery { task_id: task_id.clone() }
+            }
+        },
+        Commands::SupersedeStacked { command } => match command {
+            SupersedeStackedCommands::Preview { task_id, parent, replacement, pr, target_branch } => {
+                IpcRequest::PreviewStackSupersession {
+                    task_id: task_id.clone(),
+                    parent_task: parent.clone(),
+                    replacement_task: replacement.clone(),
+                    pr_number: *pr,
+                    target_branch: target_branch.clone(),
+                }
             }
         },
         Commands::Daemon { .. } => {

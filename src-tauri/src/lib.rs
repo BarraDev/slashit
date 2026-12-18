@@ -601,6 +601,8 @@ pub fn run() {
             get_published_restack_status,
             restack_published_task,
             discard_published_restack,
+            commands::stack_supersession::preview_stack_supersession,
+            commands::stack_supersession::apply_stack_supersession,
             get_pr_availability,
             bulk_create_prs,
             sync_existing_pr,

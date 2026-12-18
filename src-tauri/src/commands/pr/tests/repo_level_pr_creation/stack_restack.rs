@@ -605,22 +605,56 @@ fn creates(mock: &MockGh) -> usize {
     mock.read_log().matches("\npr\ncreate\n").count()
 }
 
-/// An approved delivery that restacks replays the approved commits
-/// and publishes the rewritten tip. The approval still names the
-/// commit it was given for, and that is the commit the delivery was
-/// admitted against, so the re-check before `gh pr create` holds and
-/// exactly one pull request is opened.
+/// An approved delivery that restacks replays the approved commits onto the
+/// default branch, which gives the branch a different tip. The approval of
+/// the old tip stays in the history but does not cover the new one: nothing
+/// is pushed and no pull request is opened until a person approves the
+/// restacked commit, and then exactly one pull request is opened.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_approved_delivery_that_restacks_opens_exactly_one_pull_request() {
+async fn a_restack_retires_the_approval_and_a_fresh_one_publishes_the_new_tip() {
     let _guard = PATH_LOCK.lock().await;
     let (landed, mock, state, _tmp, task_id) = approved_restackable_task().await;
 
+    let error = create_pr_inner(&state, &task_id.to_string())
+        .await
+        .expect_err("the old approval does not cover the restacked commit");
+
+    let tip = local_tip(&landed);
+    assert_ne!(tip, landed.child_tip, "the branch was restacked");
+    assert!(error.contains("restacked") && error.contains(&tip), "{error}");
+    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
+    assert_eq!(landed.repo.remote_has_branch("task-branch"), None);
+    {
+        let tasks = state.task.tasks.read().await;
+        let task = &tasks[&task_id];
+        assert_eq!(task.status, TaskStatus::HumanReview);
+        assert!(!task.human_review.is_approved(), "the new candidate is undecided");
+        assert_eq!(task.human_review.entries.len(), 1, "the old approval is history");
+        assert_eq!(
+            task.human_review.entries[0].approved_tip.as_deref(),
+            Some(landed.child_tip.as_str())
+        );
+    }
+
+    // The old approval cannot be used again, and nothing was published.
+    let again = create_pr_inner(&state, &task_id.to_string())
+        .await
+        .expect_err("still undecided");
+    assert_eq!(creates(&mock), 0, "{again}");
+
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&task_id)
+        .unwrap()
+        .human_review
+        .approve(Some(tip.clone()), chrono::Utc::now());
     let result = create_pr_inner(&state, &task_id.to_string()).await;
 
     assert_eq!(result.as_deref(), Ok(CHILD_PR_URL), "{}", mock.read_log());
     assert_eq!(creates(&mock), 1, "{}", mock.read_log());
-    let tip = local_tip(&landed);
-    assert_ne!(tip, landed.child_tip, "the branch was restacked");
     assert_eq!(
         landed.repo.remote_has_branch("task-branch").as_deref(),
         Some(tip.as_str())
@@ -628,73 +662,7 @@ async fn an_approved_delivery_that_restacks_opens_exactly_one_pull_request() {
     let task = state.task.tasks.read().await[&task_id].clone();
     assert_eq!(task.pr_url.as_deref(), Some(CHILD_PR_URL));
     assert_eq!(task.pr_create_unconfirmed, None);
-}
-
-/// The same delivery, with the approval withdrawn after the restack
-/// and the push: no pull request is opened, the pushed rewritten tip
-/// stays, and nothing is left recorded as sent.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_approval_withdrawn_after_the_restack_and_push_opens_no_pull_request() {
-    let _guard = PATH_LOCK.lock().await;
-    let (landed, mock, state, _tmp, task_id) = approved_restackable_task().await;
-    let tasks = state.task.tasks.clone();
-    crate::commands::pr::after_record_hook::arm(
-        landed.repo.checkout.to_str().unwrap(),
-        move || {
-            tasks
-                .try_write()
-                .expect("no reader holds the task map in the window")
-                .get_mut(&task_id)
-                .expect("the task")
-                .human_review
-                .withdraw_approval();
-        },
-    );
-
-    let error = create_pr_inner(&state, &task_id.to_string())
-        .await
-        .expect_err("the approval is gone");
-
-    assert!(error.contains("no longer in Human Review"), "{error}");
-    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
-    let tip = local_tip(&landed);
-    assert_ne!(tip, landed.child_tip, "the branch was restacked");
-    assert_eq!(
-        landed.repo.remote_has_branch("task-branch").as_deref(),
-        Some(tip.as_str()),
-        "the verified push stands"
-    );
-    let task = state.task.tasks.read().await[&task_id].clone();
-    assert_eq!((task.pr_url, task.pr_create_unconfirmed), (None, None));
-}
-
-/// A different approved commit in the window is still refused after a
-/// restack: the delivery was admitted against the commit that was
-/// approved, not against whatever is approved now.
-#[tokio::test(flavor = "multi_thread")]
-async fn another_approved_commit_after_the_restack_opens_no_pull_request() {
-    let _guard = PATH_LOCK.lock().await;
-    let (landed, mock, state, _tmp, task_id) = approved_restackable_task().await;
-    let other = remote_main(&landed);
-    let tasks = state.task.tasks.clone();
-    crate::commands::pr::after_record_hook::arm(
-        landed.repo.checkout.to_str().unwrap(),
-        move || {
-            let mut tasks = tasks
-                .try_write()
-                .expect("no reader holds the task map in the window");
-            let review = &mut tasks.get_mut(&task_id).expect("the task").human_review;
-            review.withdraw_approval();
-            review.approve(Some(other), chrono::Utc::now());
-        },
-    );
-
-    let error = create_pr_inner(&state, &task_id.to_string())
-        .await
-        .expect_err("the approval covers another commit");
-
-    assert!(error.contains("different commit"), "{error}");
-    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
+    assert_eq!(task.human_review.entries.len(), 2);
 }
 
 /// With a merge commit the parent's own commits are on `main`
@@ -3941,4 +3909,126 @@ mod published {
         assert!(republish::restack(&state, task_id).await.is_err());
         assert_eq!(local_tip(&landed), landed.child_tip);
     }
+}
+
+/// A stacked child recorded as superseded by the parent's landed pull request
+/// (whose head is the replacement Task's branch) no longer strands under the
+/// restack: the parent Task's branch is replayed onto the current default
+/// branch, only that Task's base moves, both Checkouts and the child's branch
+/// stay, and both original tips stay kept by the archive references.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_child_lets_the_parent_restack_and_nothing_else_moves() {
+    use crate::commands::stack_supersession as sup;
+    let _guard = PATH_LOCK.lock().await;
+    let landed = land(Spec::new(Landing::Squash));
+    let co = &landed.repo.checkout;
+    git(co, &["fetch", "-q", "origin"]);
+    let mut answers = merged_parent_answers(&landed);
+    answers.push((
+        "repo view --json nameWithOwner".to_string(),
+        r#"printf '%s' '{"nameWithOwner":"testorg/testrepo"}'"#.to_string(),
+    ));
+    let mock = MockGh::setup_answering(CHILD_PR_URL, r#"{"state":"OPEN"}"#, &answers);
+    let (state, _tmp) = build_test_state().await;
+    let parent_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
+    let project_id = state.task.tasks.read().await[&parent_id].project_id;
+
+    // The replacement Task owns the landed pull request #7 from `task-parent`.
+    let mut replacement = create_test_task_full("replacement", project_id, TaskStatus::Done, 1);
+    replacement.branch_name = Some("task-parent".to_string());
+    replacement.pr_url = Some("https://github.com/testorg/testrepo/pull/7".to_string());
+    let replacement_id = replacement.id;
+
+    // The child: its only change (m.txt) is what `main` holds from the merge.
+    let child_wt = landed.repo._tmp.path().join("child-worktree");
+    git(co, &["worktree", "add", "-q", "-b", "task-child", child_wt.to_str().unwrap(), "task-branch"]);
+    git(&child_wt, &["config", "user.name", "Test"]);
+    git(&child_wt, &["config", "user.email", "test@example.com"]);
+    commit_file(&child_wt, "m.txt", "m2\n", "child");
+    let child_tip = git(&child_wt, &["rev-parse", "HEAD"]);
+    let mut child = create_test_task_full("child", project_id, TaskStatus::HumanReview, 2);
+    child.branch_name = Some("task-child".to_string());
+    child.worktree_path = Some(child_wt.to_str().unwrap().to_string());
+    child.base_commit = Some(landed.child_tip.clone());
+    child.branch_origin = Some(crate::domain::BranchOrigin::Stacked {
+        parent_branch: "task-branch".to_string(),
+    });
+    let child_id = child.id;
+    {
+        let mut tasks = state.task.tasks.write().await;
+        tasks.insert(replacement_id, replacement);
+        tasks.insert(child_id, child);
+    }
+
+    // The parent is Done (not Human Review) and holds an approval of its old
+    // tip: the restack must still retire it.
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&parent_id)
+        .unwrap()
+        .human_review
+        .approve(Some(landed.child_tip.clone()), chrono::Utc::now());
+
+    // Without the disposition the child strands the restack.
+    let blocked = create_pr_inner(&state, &parent_id.to_string()).await.unwrap_err();
+    assert!(blocked.contains("child"), "{blocked}");
+    assert_eq!(local_tip(&landed), landed.child_tip);
+
+    let expected = sup::Expected {
+        parent_task: parent_id,
+        replacement_task: replacement_id,
+        parent_tip: landed.child_tip.clone(),
+        child_tip: child_tip.clone(),
+        pr_number: 7,
+        merge_commit: landed.merge_commit.clone(),
+        target_branch: "main".to_string(),
+    };
+    let preview = sup::preview(&state, child_id, parent_id, replacement_id, 7, Some("main"))
+        .await
+        .unwrap();
+    assert!(preview.can_apply, "{:?}", preview.refusals);
+    let outcome = sup::apply(&state, child_id, &expected).await.unwrap();
+    let rec = outcome.supersession;
+
+    // The restack consumed the disposition, but the rewritten candidate needs
+    // its own approval, whatever column the Task is in: nothing is published.
+    let refused = create_pr_inner(&state, &parent_id.to_string()).await.unwrap_err();
+    assert!(refused.contains("restacked") && refused.contains("approve"), "{refused}");
+    assert_eq!(creates(&mock), 0, "{}", mock.read_log());
+    assert_eq!(landed.repo.remote_has_branch("task-branch"), None);
+    {
+        let tasks = state.task.tasks.read().await;
+        assert_eq!(tasks[&parent_id].status, TaskStatus::Done);
+        assert!(!tasks[&parent_id].human_review.is_approved(), "the old approval was retired");
+    }
+    let new_tip = local_tip(&landed);
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&parent_id)
+        .unwrap()
+        .human_review
+        .approve(Some(new_tip.clone()), chrono::Utc::now());
+    let url = create_pr_inner(&state, &parent_id.to_string()).await;
+    assert_eq!(url.as_deref(), Ok(CHILD_PR_URL), "{}", mock.read_log());
+
+    // Only the parent Task's branch and base moved.
+    assert_ne!(local_tip(&landed), landed.child_tip);
+    assert_eq!(ref_at(co, "refs/heads/task-child").as_deref(), Some(child_tip.as_str()));
+    assert_eq!(ref_at(co, &rec.parent_ref).as_deref(), Some(landed.child_tip.as_str()));
+    assert_eq!(ref_at(co, &rec.child_ref).as_deref(), Some(child_tip.as_str()));
+    assert!(landed.worktree.is_dir() && child_wt.is_dir());
+    assert_eq!(git(&child_wt, &["rev-parse", "HEAD"]), child_tip);
+    assert_eq!(git(&landed.worktree, &["symbolic-ref", "HEAD"]), "refs/heads/task-branch");
+    let tasks = state.task.tasks.read().await;
+    assert_ne!(tasks[&parent_id].base_commit.as_deref(), Some(landed.base_commit.as_str()));
+    assert_eq!(tasks[&child_id].base_commit.as_deref(), Some(landed.child_tip.as_str()));
+    assert_eq!(tasks[&child_id].status, TaskStatus::HumanReview);
+    assert_eq!(tasks[&child_id].stack_supersession.as_ref(), Some(&rec));
+    assert!(tasks[&child_id].pr_url.is_none());
 }

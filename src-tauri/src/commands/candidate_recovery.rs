@@ -229,11 +229,11 @@ fn crash_after(stage: Stage) -> Result<(), String> {
     Ok(())
 }
 
-fn full_oid(value: &Option<String>) -> Option<&str> {
+pub(crate) fn full_oid(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|c| restack::is_full_object_id(c))
 }
 
-async fn task_of(state: &crate::AppState, task_id: Uuid) -> Result<Task, String> {
+pub(crate) async fn task_of(state: &crate::AppState, task_id: Uuid) -> Result<Task, String> {
     state
         .task
         .tasks
@@ -812,7 +812,7 @@ pub async fn preview(
 /// What ownership or an incomplete Stop would make Apply refuse, read without
 /// writing or settling anything. Empty with no executor attached. Apply
 /// re-reads the same facts under the Task's lease in [`reserve_under`].
-async fn ownership_blockers(state: &crate::AppState, task_id: Uuid) -> Vec<String> {
+pub(crate) async fn ownership_blockers(state: &crate::AppState, task_id: Uuid) -> Vec<String> {
     let Some(executor) = state.executor.get() else {
         return Vec::new();
     };
@@ -1021,7 +1021,7 @@ async fn reserve_under(
 
 /// Why a recovery write did not durably record its change.
 #[derive(Debug)]
-enum WriteFailure {
+pub(crate) enum WriteFailure {
     /// The board file was not replaced: nothing was recorded anywhere.
     NotPublished(String),
     /// The board file holds the change, and memory adopted it, but its
@@ -1033,7 +1033,7 @@ enum WriteFailure {
 }
 
 impl WriteFailure {
-    fn is_published(&self) -> bool {
+    pub(crate) fn is_published(&self) -> bool {
         matches!(self, Self::PublishedNotDurable(_))
     }
 }
@@ -1059,7 +1059,7 @@ impl std::fmt::Display for WriteFailure {
 /// that is gone, writes nothing and is an error. A write that replaced the
 /// board but could not confirm it durable is reported as such, never as
 /// success and never as "nothing was recorded".
-async fn write<F>(state: &crate::AppState, task_id: Uuid, change: F) -> Result<(), WriteFailure>
+pub(crate) async fn write<F>(state: &crate::AppState, task_id: Uuid, change: F) -> Result<(), WriteFailure>
 where
     F: Fn(&mut Task) -> bool + Send + Sync,
 {
@@ -1381,7 +1381,7 @@ impl Ctx {
 /// repository `repo`: both must share one git common directory, and `repo`'s
 /// worktree list must name `worktree` as other than its main worktree. An
 /// independent clone with the same branch and commit is not the Task Checkout.
-async fn checkout_of_repository(repo: &Path, worktree: &Path) -> Result<(), String> {
+pub(crate) async fn checkout_of_repository(repo: &Path, worktree: &Path) -> Result<(), String> {
     async fn common_dir(dir: &Path) -> Result<PathBuf, String> {
         let common = restack::git_text(
             dir,

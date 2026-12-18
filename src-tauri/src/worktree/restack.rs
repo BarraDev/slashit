@@ -131,6 +131,27 @@ pub async fn git_entries(dir: &Path, args: &[&str]) -> Result<Vec<String>, Strin
     Ok(entries)
 }
 
+/// `git <args>` in `dir` for a NUL-separated listing (`-z`), its entries as
+/// raw bytes: a path is not required to be UTF-8, and a lossy conversion would
+/// make two different paths look alike.
+pub async fn git_entries_bytes(dir: &Path, args: &[&str]) -> Result<Vec<Vec<u8>>, String> {
+    let output = run_unless_fetch(dir, args, &[])
+        .await
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let mut entries: Vec<Vec<u8>> = output.stdout.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+    if entries.last().is_some_and(Vec::is_empty) {
+        entries.pop();
+    }
+    Ok(entries)
+}
+
 /// `git <args>` in `dir`, its stdout on success and its stderr otherwise.
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let ran = run(dir, args, &[]).await?;
@@ -280,12 +301,18 @@ async fn operation_in_progress(dir: &Path) -> Result<Option<&'static str>, Strin
 
 /// The [`WorktreeState`] of the worktree at `dir`, as its own `HEAD`, Git
 /// directory and `git status` report it.
+///
+/// Read-only: `--no-optional-locks` stops `status` from refreshing and
+/// rewriting the index (it takes `index.lock` only for that optional write).
 pub async fn worktree_state(dir: &Path) -> Result<WorktreeState, String> {
     let head_ref = run(dir, &["symbolic-ref", "-q", "HEAD"], &[]).await?;
     let head_ref = (head_ref.code == Some(0)).then_some(head_ref.stdout);
     let head = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
     let in_progress = operation_in_progress(dir).await?;
-    let uncommitted = git(dir, &["status", "--porcelain", "--untracked-files=all"])
+    let uncommitted = git(
+        dir,
+        &["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"],
+    )
         .await?
         .lines()
         .map(str::to_string)

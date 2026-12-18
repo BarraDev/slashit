@@ -765,6 +765,9 @@ pub fn TaskDrawer(
                     </Show>
                     <ReviewAgainAction task_id=task_id task=task apply_task=apply_task refresh_tasks=refresh_tasks />
 
+                    // A stacked candidate a merged pull request already delivered.
+                    <crate::components::stack_supersession::StackSupersessionPanel task_id=task_id task=task refresh=refresh_tasks />
+
                     // What an external agent asked a person to decide.
                     <crate::components::agent_requests::AgentRequestsPanel task_id=task_id apply_task=apply_task viewed_tip=viewed_tip />
 

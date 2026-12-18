@@ -15,6 +15,7 @@ pub mod agent_requests;
 pub mod worker_recovery;
 pub mod integration;
 pub mod candidate_recovery;
+pub mod stack_supersession;
 pub mod delivery_reconciliation;
 #[cfg(test)]
 mod complete_and_integrate_tests;

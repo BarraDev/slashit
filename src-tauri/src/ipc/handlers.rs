@@ -170,6 +170,25 @@ pub async fn dispatch(req: IpcRequest, ctx: &IpcContext, peer: &PeerContext) -> 
                 .map(|o| serde_json::to_value(o).unwrap_or_default())
         })
         .await),
+        IpcRequest::PreviewStackSupersession { task_id, parent_task, replacement_task, pr_number, target_branch } => {
+            Dispatch::reply(handle_candidate_recovery(ctx, &task_id, |state, id| async move {
+                let parent = Uuid::parse_str(&parent_task)
+                    .map_err(|_| format!("Invalid parent Task: {parent_task}"))?;
+                let replacement = Uuid::parse_str(&replacement_task)
+                    .map_err(|_| format!("Invalid replacement Task: {replacement_task}"))?;
+                crate::commands::stack_supersession::preview(
+                    state,
+                    id,
+                    parent,
+                    replacement,
+                    pr_number,
+                    target_branch.as_deref(),
+                )
+                .await
+                .map(|p| serde_json::to_value(p).unwrap_or_default())
+            })
+            .await)
+        }
         IpcRequest::RollbackCandidateRecovery { task_id } => {
             Dispatch::reply(handle_candidate_recovery(ctx, &task_id, |state, id| async move {
                 crate::commands::candidate_recovery::rollback(state, id)

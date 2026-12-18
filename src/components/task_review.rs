@@ -845,12 +845,18 @@ pub fn HumanReviewPanel(
     let attempt = move || deliveries.and_then(|d| d.record(task_id));
 
     let apply_outcome = move |task: Task, pr: Option<PrDelivery>| {
+        let approved_now = task.human_review.is_approved();
         apply_task.try_run(task);
         if let Some(PrDelivery::Created { url }) = &pr {
             crate::components::toast::success(format!("Pull request created: {url}"));
         }
-        if let Some(PrDelivery::Failed { .. }) = &pr {
+        if let Some(PrDelivery::Failed { reason }) = &pr {
             crate::components::toast::error("The pull request was not created.".to_string());
+            // A refusal that withdrew the approval (a restack gave the branch a
+            // new commit) leaves no approved delivery box to show it in.
+            if !approved_now {
+                error.try_set(Some(reason.clone()));
+            }
         }
         if let Some(PrDelivery::Unavailable { reason }) = &pr {
             availability.try_set(Some(PrAvailability::Unavailable { reason: reason.clone() }));

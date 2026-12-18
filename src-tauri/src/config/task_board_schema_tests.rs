@@ -29,7 +29,7 @@ use crate::domain::task::{
     DependencyRequirement, ExecutedApproval, ExternalRef, FixEffect, FixedContent,
     HumanReviewDecision, NewAttemptDecision, PendingRepublish, PrCommentKind, PrReviewApplyResult,
     PrReviewComment, PrReviewDecision, PrReviewItem, PrReviewPlan, QaSignoff, QaStatus,
-    ReviewFixResidue, Subtask, Task, UnconfirmedPrCreate, WorkerHandoff, WorkerHandoffStage,
+    ReviewFixResidue, StackSupersession, StackSupersessionPhase, Subtask, Task, UnconfirmedPrCreate, WorkerHandoff, WorkerHandoffStage,
     WorkerResultAcceptance,
 };
 use crate::domain::{IntegrationState, IntegrationStrategy, LocalIntegration};
@@ -255,6 +255,25 @@ fn full_task(project_id: Uuid) -> Task {
         arrival_before: 4,
         started_at: at(16),
         finished_at: Some(at(17)),
+    });
+    task.stack_supersession = Some(StackSupersession {
+        id: Uuid::new_v4(),
+        phase: StackSupersessionPhase::Superseded,
+        parent_task: Uuid::new_v4(),
+        parent_branch: "task/parent".into(),
+        parent_tip: commit('1'),
+        child_branch: "task/full".into(),
+        child_tip: commit('2'),
+        child_base_commit: commit('3'),
+        replacement_task: Uuid::new_v4(),
+        pr_number: 457,
+        pr_head_branch: "task/replacement".into(),
+        merge_commit: commit('4'),
+        target_branch: "main".into(),
+        parent_ref: "refs/slashit/stack-supersession/t/s/parent".into(),
+        child_ref: "refs/slashit/stack-supersession/t/s/child".into(),
+        started_at: at(18),
+        finished_at: Some(at(19)),
     });
     task.pr_reply_records = vec![crate::domain::pr_reply_history::PrReplyRecord {
         host: "github.com".into(),

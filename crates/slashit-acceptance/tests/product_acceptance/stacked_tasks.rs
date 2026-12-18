@@ -64,6 +64,12 @@ impl GitFixture {
     /// branch's own commits. Done in a scratch clone, which is removed again,
     /// and returns the new commit.
     fn squash_merge_on_origin(&self, branch: &str, title: &str) -> Result<String> {
+        self.squash_merge_on_origin_with(branch, title, &[])
+    }
+
+    /// [`Self::squash_merge_on_origin`] where the pull request also carries
+    /// `extra` files (name, content), as a replacement that covers more work.
+    fn squash_merge_on_origin_with(&self, branch: &str, title: &str, extra: &[(&str, &str)]) -> Result<String> {
         let origin = self.origin.as_deref().context("this fixture was created without an origin")?;
         let origin = origin.to_str().context("the origin path is not UTF-8")?;
         let clone = self.state_root.join("github-side-clone");
@@ -73,6 +79,10 @@ impl GitFixture {
             git(&clone, &["config", "user.email", "noreply@localhost"])?;
             git(&clone, &["config", "commit.gpgsign", "false"])?;
             git(&clone, &["merge", "--squash", "--quiet", &format!("origin/{branch}")])?;
+            for (name, content) in extra {
+                std::fs::write(clone.join(name), content).with_context(|| format!("could not write {name}"))?;
+                git(&clone, &["add", name])?;
+            }
             git(&clone, &["commit", "--quiet", "-m", title])?;
             git(&clone, &["push", "--quiet", "origin", "main"])?;
             git_out(&clone, &["rev-parse", "HEAD"])
@@ -242,6 +252,14 @@ async fn stack_land_and_restack(
     }
 
     // --- The child's pull request ------------------------------------------------
+    open_board(driver, &project_id).await?;
+    open_reviewed_drawer(driver, &child).await?;
+    let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
+    if label != "Approve & Create PR" {
+        bail!("the drawer offers {label:?}, not Approve & Create PR");
+    }
+    click(driver, HR_APPROVE, "Approve & Create PR").await?;
+    refused_until_fresh_approval(driver, &child, gh, repository, &child_branch, &child_tip_before).await?;
     approve_and_open_the_pull_request(driver, &child, gh).await?;
     let settled = read_task(driver, &child).await?;
     if gh.create_attempts()? != 2 {
@@ -341,6 +359,42 @@ async fn approve_and_open_the_pull_request(driver: &WebDriver, task: &ExecutedTa
     Ok(())
 }
 
+/// After an approval whose branch was restacked: the approval is kept as
+/// history, the new candidate is undecided, nothing was pushed and no pull
+/// request was created. Leaves the task awaiting a fresh Human approval.
+async fn refused_until_fresh_approval(
+    driver: &WebDriver,
+    task: &ExecutedTask,
+    gh: &FakeGh,
+    repository: &GitFixture,
+    branch: &str,
+    old_tip: &str,
+) -> Result<()> {
+    let shown = await_text(driver, HR_ERROR, |t| t.contains("not the commit you approved"), "why the restacked candidate was not published").await?;
+    let now = read_task(driver, task).await?;
+    let new_tip = repository.branch_tip(branch)?.context("the restacked branch is gone")?;
+    let entries = now.pointer("/human_review/entries").and_then(Value::as_array).context("no review entries")?;
+    let arrivals = now.pointer("/human_review/arrivals").and_then(Value::as_u64).context("no arrivals")?;
+    if new_tip == old_tip
+        || !shown.contains(&new_tip)
+        || status_of(&now) != Some("human_review")
+        || entries.len() != 1
+        || entries[0].get("approved_tip").and_then(Value::as_str) != Some(old_tip)
+        || entries[0].get("arrival").and_then(Value::as_u64) == Some(arrivals)
+        || repository.remote_tip(branch)?.is_some()
+        || gh.pr_for(branch)?.is_some()
+    {
+        bail!("the old approval was not retired for the restacked candidate {new_tip}: {now}");
+    }
+    open_board(driver, &task.project_id).await?;
+    open_reviewed_drawer(driver, task).await?;
+    let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
+    if label != "Approve & Create PR" {
+        bail!("the restacked candidate is not awaiting a fresh approval: {label:?}");
+    }
+    Ok(())
+}
+
 /// Open the drawer of a task whose pull request is open.
 async fn open_reviewed_drawer_of_a_delivered_task(driver: &WebDriver, task: &ExecutedTask) -> Result<()> {
     open_drawer(driver, &task.id, &task.title).await?;
@@ -363,4 +417,208 @@ async fn restack_survives_a_restart(driver: &WebDriver, repository: &GitFixture,
         bail!("after a restart the child's branch and origin's disagree");
     }
     Ok(())
+}
+
+
+// --- A stacked candidate a merged pull request already delivered --------------
+
+const SUPERSESSION_NUMBER: &str = "[data-testid=\"task-drawer-supersession-number\"]";
+const SUPERSESSION_CHECK: &str = "[data-testid=\"task-drawer-supersession-preview\"]";
+const SUPERSESSION_APPLY: &str = "[data-testid=\"task-drawer-supersession-apply\"]";
+const SUPERSESSION_RECORDED: &str = "[data-testid=\"task-drawer-supersession-recorded\"]";
+const SUPERSESSION_ERROR: &str = "[data-testid=\"task-drawer-supersession-error\"]";
+const SUPERSESSION_PREVIEW: &str = "[data-testid=\"task-drawer-supersession-preview-result\"]";
+const HR_ERROR: &str = "[data-testid=\"human-review-error\"]";
+const HR_PR_ERROR: &str = "[data-testid=\"human-review-pr-error\"]";
+const HR_RETRY_PR: &str = "[data-testid=\"human-review-retry-pr\"]";
+
+/// A Task stacked on a Task that is itself stacked on a landed pull request
+/// cannot open its pull request while a third Task is stacked on it. When a
+/// merged pull request already carries that third Task's work, the person
+/// records that in its drawer, and the same Retry Create PR then restacks.
+/// Everything is synthetic: nothing here is a real Task or repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_stacked_candidate_unblocks_the_parents_pull_request_and_keeps_both_candidates() {
+    let context = TestContext::new("stack_supersession").expect("harness setup");
+    let outcome = supersession_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn supersession_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (_agent, gh) = install_fakes(context, &root)?;
+    context.set_child_env(fake_agent::WRITE_OWN_FILE_VAR, "1");
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    repository.serve_origin_as_github()?;
+    let session = context.start_session("supersession").await?;
+    let outcome = supersede_and_restack(session.driver(), &gh, &repository).await;
+    context.close_session(session, "supersession", &outcome).await?;
+    outcome
+}
+
+async fn supersede_and_restack(driver: &WebDriver, gh: &FakeGh, repository: &GitFixture) -> Result<()> {
+    let repo = repository.path_buf();
+    let project_id = register_project(driver, repository).await?;
+
+    // --- P: its pull request lands (the replacement) --------------------------
+    let (p_id, p_title) = create_task(driver, &project_id, "Replacement", &[]).await?;
+    let p = run_to_review(driver, &project_id, &p_id, &p_title).await?;
+    let p_branch = branch_name_of(&read_task(driver, &p).await?)?;
+    let p_tip = repository.branch_tip(&p_branch)?.context("the replacement branch is missing")?;
+    approve_and_open_the_pull_request(driver, &p, gh).await?;
+    let p_pr = gh.pr_for(&p_branch)?.context("gh opened no pull request for the replacement")?;
+    let p_number: u64 = p_pr.rsplit('/').next().and_then(|n| n.parse().ok()).context("no pull request number")?;
+
+    // --- A stacked on P, B stacked on A, both in Human Review ------------------
+    let (a_id, a_title) = create_task(driver, &project_id, "Stack parent", &[p_id.as_str()]).await?;
+    let a = run_to_review(driver, &project_id, &a_id, &a_title).await?;
+    let a_branch = branch_name_of(&read_task(driver, &a).await?)?;
+    let (b_id, b_title) = create_task(driver, &project_id, "Stack child", &[a_id.as_str()]).await?;
+    let b = run_to_review(driver, &project_id, &b_id, &b_title).await?;
+    let b_task = read_task(driver, &b).await?;
+    let b_branch = branch_name_of(&b_task)?;
+    if b_task.pointer("/branch_origin/parent_branch").and_then(Value::as_str) != Some(a_branch.as_str()) {
+        bail!("the child is not stacked on {a_branch}: {:?}", b_task.get("branch_origin"));
+    }
+    let a_tip = repository.branch_tip(&a_branch)?.context("the parent branch is missing")?;
+    let b_tip = repository.branch_tip(&b_branch)?.context("the child branch is missing")?;
+    let b_file = own_work_file_of(&b)?;
+
+    // --- P lands, and its pull request also carries B's work -------------------
+    let landed = repository.squash_merge_on_origin_with(
+        &p_branch,
+        &format!("{p_title} (#{p_number})"),
+        &[(b_file.as_str(), fake_agent::WORK_CONTENT)],
+    )?;
+    let p_commits = git_out(&repo, &["rev-list", "--reverse", &format!("main..{p_tip}")])?;
+    gh.script_pr_list_of(
+        &p_branch,
+        &json!([{ "number": p_number, "state": "MERGED", "baseRefName": "main", "isCrossRepository": false, "url": p_pr }]),
+    )?;
+    gh.script_pr_view_of(
+        p_number,
+        &json!({
+            "number": p_number, "state": "MERGED", "baseRefName": "main", "headRefName": p_branch,
+            "headRefOid": p_tip, "isCrossRepository": false, "mergeCommit": { "oid": landed },
+            "mergeable": "UNKNOWN", "reviewDecision": "", "statusCheckRollup": [],
+        }),
+    )?;
+    gh.script_pr_commits(p_number, &p_commits.lines().map(str::to_string).collect::<Vec<_>>())?;
+    open_board(driver, &project_id).await?;
+    open_reviewed_drawer_of_a_delivered_task(driver, &p).await?;
+    click(driver, DRAWER_PR_REFRESH, "the replacement's pull request Refresh").await?;
+    await_task(driver, &p, "Done after its pull request merged", |t| status_of(t) == Some("done")).await?;
+
+    // --- A's pull request is refused while B is stacked on it -----------------
+    let attempts = gh.create_attempts()?;
+    open_board(driver, &project_id).await?;
+    open_reviewed_drawer(driver, &a).await?;
+    let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
+    if label != "Approve & Create PR" {
+        bail!("the drawer offers {label:?}, not Approve & Create PR");
+    }
+    click(driver, HR_APPROVE, "Approve & Create PR").await?;
+    let shown = await_text(driver, HR_PR_ERROR, |t| !t.is_empty(), "why the pull request was refused").await?;
+    if !shown.contains(&b_title) || gh.create_attempts()? != attempts {
+        bail!("the refusal does not name the stacked child, or gh was asked to create: {shown:?}");
+    }
+    let a_after_refusal = read_task(driver, &a).await?;
+    if status_of(&a_after_refusal) != Some("human_review")
+        || repository.branch_tip(&a_branch)?.as_deref() != Some(a_tip.as_str())
+    {
+        bail!("the refusal moved the parent: {a_after_refusal}");
+    }
+    if !approved_once(&a_after_refusal) {
+        bail!("the refused attempt did not leave exactly one approval: {a_after_refusal}");
+    }
+
+    // --- B's drawer: a wrong pull request is refused, nothing changes ----------
+    open_board(driver, &project_id).await?;
+    open_drawer(driver, &b.id, &b.title).await?;
+    ui::visible(driver, SUPERSESSION_NUMBER).await?.send_keys("999999").await?;
+    click(driver, SUPERSESSION_CHECK, "Check").await?;
+    await_text(driver, SUPERSESSION_ERROR, |t| t.contains("999999"), "why pull request 999999 is refused").await?;
+    if count(driver, SUPERSESSION_APPLY).await? != 0 {
+        bail!("an unknown pull request offers the confirmation");
+    }
+    let refs_before = git_out(&repo, &["for-each-ref", "refs/slashit/stack-supersession"])?;
+    if !refs_before.is_empty() {
+        bail!("a refused preview created references: {refs_before}");
+    }
+
+    // --- The right one is previewed, then confirmed ----------------------------
+    ui::visible(driver, SUPERSESSION_NUMBER).await?.clear().await?;
+    ui::visible(driver, SUPERSESSION_NUMBER).await?.send_keys(&p_number.to_string()).await?;
+    click(driver, SUPERSESSION_CHECK, "Check").await?;
+    let preview = await_text(driver, SUPERSESSION_PREVIEW, |t| t.contains(&landed), "the preview").await?;
+    if !preview.contains(&b_file) || !preview.contains(&a_tip) || !preview.contains(&b_tip) {
+        bail!("the preview does not name the covered path and both tips: {preview:?}");
+    }
+    click(driver, SUPERSESSION_APPLY, "Confirm: record as superseded").await?;
+    await_text(driver, SUPERSESSION_RECORDED, |t| t.contains(&format!("#{p_number}")), "the recorded disposition").await?;
+
+    let b_now = read_task(driver, &b).await?;
+    if status_of(&b_now) != Some("human_review")
+        || b_now.get("pr_url").is_some_and(|v| !v.is_null())
+        || b_now.pointer("/stack_supersession/phase").and_then(Value::as_str) != Some("superseded")
+        || b_now.get("human_review") != b_task.get("human_review")
+    {
+        bail!("recording moved or approved the child: {b_now}");
+    }
+    let parent_ref = b_now.pointer("/stack_supersession/parent_ref").and_then(Value::as_str).context("no parent ref")?.to_string();
+    let child_ref = b_now.pointer("/stack_supersession/child_ref").and_then(Value::as_str).context("no child ref")?.to_string();
+    if git_out(&repo, &["rev-parse", &parent_ref])? != a_tip || git_out(&repo, &["rev-parse", &child_ref])? != b_tip {
+        bail!("the archive references do not hold the exact candidate tips");
+    }
+    if repository.branch_tip(&b_branch)?.as_deref() != Some(b_tip.as_str()) || gh.create_attempts()? != attempts {
+        bail!("recording moved the child's branch or opened a pull request");
+    }
+
+    // --- The existing flow: Retry Create PR restacks and opens A's pull request
+    open_board(driver, &project_id).await?;
+    open_reviewed_drawer(driver, &a).await?;
+    click(driver, HR_RETRY_PR, "Retry Create PR").await?;
+    // The restack gave the branch a new tip: the old approval does not publish it.
+    refused_until_fresh_approval(driver, &a, gh, repository, &a_branch, &a_tip).await?;
+    approve_and_open_the_pull_request(driver, &a, gh).await?;
+    let a_done = await_task(driver, &a, "PR Created", |t| status_of(t) == Some("pr_created")).await?;
+    let entries = a_done.pointer("/human_review/entries").and_then(Value::as_array).context("no review entries")?;
+    if entries.len() != 2
+        || entries[0].get("approved_tip").and_then(Value::as_str) != Some(a_tip.as_str())
+        || entries[1].get("approved_tip").and_then(Value::as_str) != repository.branch_tip(&a_branch)?.as_deref()
+    {
+        bail!("the old approval was not kept as history beside the fresh one: {a_done}");
+    }
+    if a_done.pointer("/branch_origin/kind").and_then(Value::as_str) != Some("default_base")
+        || a_done.get("base_commit").and_then(Value::as_str) != Some(landed.as_str())
+    {
+        bail!("the parent was not restacked onto what landed: {a_done}");
+    }
+    let a_new = repository.branch_tip(&a_branch)?.context("the parent branch is gone")?;
+    if a_new == a_tip || !git_is_ancestor(&repo, &landed, &a_new)? {
+        bail!("the parent's branch was not replayed onto {landed}");
+    }
+    // The original candidates stay readable and the child is untouched.
+    if !git_commit_exists(&repo, &a_tip)? || git_out(&repo, &["rev-parse", &parent_ref])? != a_tip {
+        bail!("the parent's original tip was lost");
+    }
+    if repository.branch_tip(&b_branch)?.as_deref() != Some(b_tip.as_str())
+        || git_out(&b.worktree_path, &["rev-parse", "HEAD"])? != b_tip
+        || !git_out(&b.worktree_path, &["status", "--porcelain"])?.is_empty()
+        || !a.worktree_path.is_dir()
+    {
+        bail!("the restack disturbed the child's branch or a Checkout");
+    }
+    let b_final = read_task(driver, &b).await?;
+    if status_of(&b_final) != Some("human_review") || b_final.get("stack_supersession") != b_now.get("stack_supersession") {
+        bail!("the child changed: {b_final}");
+    }
+    Ok(())
+}
+
+/// Whether the task's review record holds exactly one decision, an approval.
+fn approved_once(task: &Value) -> bool {
+    task.pointer("/human_review/entries")
+        .and_then(Value::as_array)
+        .is_some_and(|e| e.len() == 1 && e[0].get("decision").and_then(Value::as_str) == Some("approved"))
 }
