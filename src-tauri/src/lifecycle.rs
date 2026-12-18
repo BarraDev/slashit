@@ -2453,6 +2453,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
 
         World {
@@ -4565,6 +4566,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
         let ok = create(

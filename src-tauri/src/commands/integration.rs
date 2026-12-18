@@ -1294,6 +1294,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
         git(&repo, &["branch", "task-a"]);

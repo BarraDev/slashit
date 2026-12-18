@@ -125,6 +125,33 @@ pub async fn set_project_pr_review_defaults(
     updated.ok_or_else(|| "This Project no longer exists.".to_string())
 }
 
+/// Save the Coordinator model for a Project. An empty string clears the
+/// selection and reverts to the legacy fallback. Only the coordinator_model
+/// field changes; name, repository, agent configuration and everything else
+/// are kept.
+pub async fn set_coordinator_model(project_id: String, model: String) -> Result<Project, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+        "id": project_id,
+        "model": model,
+    }))
+    .unwrap();
+
+    let response = invoke_checked("set_coordinator_model", args).await?;
+    let updated: Option<Project> =
+        serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())?;
+    updated.ok_or_else(|| "This Project no longer exists.".to_string())
+}
+
+/// The model the Project's Coordinator last reported running on, or `None`
+/// before any Coordinator run in this session. This is the observed identity;
+/// the configured one is `Project::coordinator_model`.
+pub async fn get_coordinator_observed_model(project_id: String) -> Result<Option<String>, String> {
+    let args =
+        serde_wasm_bindgen::to_value(&serde_json::json!({ "projectId": project_id })).unwrap();
+    let response = invoke_checked("get_coordinator_observed_model", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
 /// Remove a Project from SlashIt's active Projects. Its folder, Tasks, history
 /// and identity are kept; opening the same folder again brings it back.
 pub async fn remove_project(project_id: String) -> Result<(), String> {

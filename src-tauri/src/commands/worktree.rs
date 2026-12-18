@@ -272,6 +272,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             };
             let project_id = project.id;
             state.project.projects.write().await.insert(project_id, project);
@@ -674,6 +675,7 @@ mod tests {
                     updated_at: chrono::Utc::now(),
                     removed_at: None,
                     pr_review_defaults: Default::default(),
+                    coordinator_model: None,
                 },
             );
 

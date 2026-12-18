@@ -79,6 +79,18 @@ pub fn claude_models() -> Vec<RuntimeModel> {
     ]
 }
 
+/// Whether Claude Code can be asked for `id` as a new Coordinator selection: one
+/// of its listed aliases other than `default`, which is the unset choice and
+/// never a requested model. No runtime catalog lists pinned Claude model IDs, so
+/// a pinned ID is refused rather than accepted on syntax alone (`claude-haiku-9-9`
+/// is refused even though it names a family). A value already saved before this
+/// rule is not re-checked here; it stays configured until it is replaced.
+pub fn is_supported_claude_model(id: &str) -> bool {
+    claude_models()
+        .iter()
+        .any(|m| m.id == id && m.id != "default")
+}
+
 /// Parses `opencode models` output: one `provider/model` per line. Blank lines
 /// and anything that is not a provider/model id are skipped, and a repeated id
 /// is kept once, in its first position.
@@ -289,6 +301,41 @@ async fn opencode_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_claude_choices_are_the_listed_aliases() {
+        for ok in ["sonnet", "opus", "haiku"] {
+            assert!(is_supported_claude_model(ok), "{ok}");
+        }
+        // Every alias the picker offers (other than the unset `default`) is accepted.
+        for model in claude_models().into_iter().filter(|m| m.id != "default") {
+            assert!(is_supported_claude_model(&model.id), "{}", model.id);
+        }
+    }
+
+    /// Syntactically valid pinned IDs, including ones inside a recognized family,
+    /// are refused because no authoritative catalog lists them.
+    #[test]
+    fn unsupported_claude_identifiers_are_refused_even_when_well_formed() {
+        for bad in [
+            "default",
+            "gpt-4",
+            "gemini",
+            "claude-",
+            "claude-foo-1",
+            "claude-haiku-9-9",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5[1m]",
+            "claude-opus-4-6",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "claude-sonnet-4-5@20250929",
+            "claude-sonnet",
+            "claude haiku",
+            "SONNET",
+        ] {
+            assert!(!is_supported_claude_model(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn opencode_output_keeps_provider_model_lines_once_in_order() {

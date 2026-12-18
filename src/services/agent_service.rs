@@ -19,6 +19,14 @@ pub struct ModelCatalog {
     pub provider: String,
     pub models: Vec<RuntimeModel>,
     pub error: Option<String>,
+    /// Whether the provider's CLI is found on this machine. Older replies
+    /// without the field are read as installed.
+    #[serde(default = "installed_by_default")]
+    pub installed: bool,
+}
+
+fn installed_by_default() -> bool {
+    true
 }
 
 /// The models for `provider` (`claude` or `opencode`). `refresh` runs discovery

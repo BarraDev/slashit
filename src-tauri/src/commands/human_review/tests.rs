@@ -591,6 +591,7 @@ async fn repo_and_project(
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         },
     );
     (repo, project_id, base)
@@ -1861,6 +1862,7 @@ async fn a_stale_approval_in_a_jj_repository_is_reported_against_the_bookmark() 
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         },
     );
     let mut task = create_test_task_full("stale in jj", project_id, TaskStatus::HumanReview, 0);

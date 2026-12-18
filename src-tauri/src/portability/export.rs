@@ -113,6 +113,7 @@ pub fn build_payload(
             model: project.agent_config.model.clone(),
             base: project.base.clone(),
             base_sync: project.base_sync,
+            coordinator_model: project.coordinator_model.clone(),
             created_at: project.created_at,
             updated_at: project.updated_at,
         },

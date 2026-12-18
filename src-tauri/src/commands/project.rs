@@ -156,6 +156,7 @@ pub async fn create_project(
         updated_at: now,
         removed_at: None,
         pr_review_defaults: Default::default(),
+        coordinator_model: None,
     };
 
     create_project_committed(&state.project.projects, &state.repository.repositories, &state.storage, project).await
@@ -1284,6 +1285,92 @@ async fn set_project_pr_review_defaults_committed(
     Ok(Some(result))
 }
 
+/// Saves the Coordinator model for a Project. Only that field changes; the
+/// name, repository, agent configuration and everything else are kept.
+#[tauri::command]
+pub async fn set_coordinator_model(
+    _gui: GuiMutation,
+    state: tauri::State<'_, crate::AppState>,
+    id: String,
+    model: String,
+) -> Result<Option<Project>, String> {
+    let id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    let parsed = crate::domain::project::parse_coordinator_model(&model)?;
+    if let Some(model) = &parsed {
+        let installed = crate::agents::model_catalog::catalog(
+            crate::domain::task::CodingProvider::Claude,
+            false,
+        )
+        .await
+        .installed;
+        check_coordinator_model_available(model, installed)?;
+    }
+    // A Coordinator turn reads the Project's model under this lock when it starts.
+    // Saving while one is active would leave it unclear which model that turn used,
+    // so the save is refused, not queued behind the run.
+    let conversation_lock = state.conversation.project_lock(id);
+    let _turn = conversation_lock.try_lock().map_err(|_| {
+        "A Coordinator turn is in progress, so the model was not changed. Choose it again when the turn ends.".to_string()
+    })?;
+    let _gate = state.task.project_gate.read(id).await;
+    set_coordinator_model_committed(&state.project.projects, &state.storage, id, parsed).await
+}
+
+/// Refuses a Coordinator model the Claude runtime cannot serve: an identifier
+/// outside its catalog, or a runtime that is not installed. The saved value is
+/// never replaced by another model.
+fn check_coordinator_model_available(model: &str, claude_installed: bool) -> Result<(), String> {
+    if !crate::agents::model_catalog::is_supported_claude_model(model) {
+        return Err(format!(
+            "\"{model}\" is not a model Claude Code supports, so it was not saved. Use sonnet, opus or haiku."
+        ));
+    }
+    if !claude_installed {
+        return Err(format!(
+            "Claude Code is not installed on this machine, so the Coordinator cannot run \"{model}\" and it was not saved."
+        ));
+    }
+    Ok(())
+}
+
+/// Starts the error of a Coordinator model write that was published but not
+/// confirmed durable. The frontend keeps its own copy of this text
+/// (`coordinator_model_selector::UNCONFIRMED_PREFIX`); a test pins it here.
+pub(crate) const COORDINATOR_MODEL_UNCONFIRMED_PREFIX: &str = "[coordinator-model-unconfirmed] ";
+
+/// Core of [`set_coordinator_model`]; see [`create_project_committed`] for why
+/// the map is cloned first.
+async fn set_coordinator_model_committed(
+    projects: &RwLock<HashMap<Uuid, Project>>,
+    storage: &Storage,
+    id: Uuid,
+    model: Option<String>,
+) -> Result<Option<Project>, String> {
+    let mut projects_w = projects.write().await;
+    let mut proposed = projects_w.clone();
+    let Some(project) = proposed.get_mut(&id) else {
+        return Ok(None);
+    };
+    if project.is_removed() {
+        return Err(crate::domain::project::PROJECT_REMOVED_REFUSAL.to_string());
+    }
+    project.coordinator_model = model;
+    project.updated_at = chrono::Utc::now();
+    let result = project.clone();
+    let outcome = try_persist_projects(storage, &proposed);
+    crate::config::adopt_published(&mut *projects_w, proposed, outcome).map_err(|e| {
+        let message = e.describe("persist coordinator model");
+        // The composer tells the two outcomes apart by this prefix: a published
+        // write is in place and unconfirmed, not "nothing was saved".
+        if e.is_published() {
+            format!("{COORDINATOR_MODEL_UNCONFIRMED_PREFIX}{message}")
+        } else {
+            message
+        }
+    })?;
+    Ok(Some(result))
+}
+
 #[tauri::command]
 pub async fn attach_project_to_workspace(
     _gui: GuiMutation,
@@ -1609,6 +1696,7 @@ pub(crate) mod tests {
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         }
     }
 
@@ -4887,6 +4975,204 @@ pub(crate) mod tests {
         assert_eq!(
             tasks.read().await[&task_id].status,
             crate::domain::TaskStatus::Queue
+        );
+    }
+
+    #[test]
+    fn an_unsupported_or_unavailable_coordinator_model_is_refused_without_substitution() {
+        assert!(check_coordinator_model_available("haiku", true).is_ok());
+        let unsupported = check_coordinator_model_available("gpt-4", true).unwrap_err();
+        assert!(
+            unsupported.contains("not a model Claude Code supports"),
+            "{unsupported}"
+        );
+        let missing = check_coordinator_model_available("haiku", false).unwrap_err();
+        assert!(missing.contains("not installed"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn setting_coordinator_model_persists_and_keeps_everything_else() {
+        let (storage, _temp) = create_test_storage();
+        let mut existing = make_test_project(Uuid::new_v4());
+        existing.agent_config.api_key = Some("secret-key".to_string());
+        existing.agent_config.model = Some("sonnet".to_string());
+        let id = existing.id;
+        let before = existing.clone();
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
+
+        let updated = set_coordinator_model_committed(
+            &projects,
+            &storage,
+            id,
+            Some("claude-haiku-4-5".to_string()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            updated.coordinator_model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
+
+        let stored = storage
+            .load_config()
+            .unwrap()
+            .projects
+            .remove(&id.to_string())
+            .unwrap();
+        assert_eq!(
+            stored.coordinator_model.as_deref(),
+            Some("claude-haiku-4-5")
+        );
+        assert_eq!(stored.name, before.name);
+        assert_eq!(stored.agent_config.api_key, before.agent_config.api_key);
+        assert_eq!(stored.agent_config.model, before.agent_config.model);
+    }
+
+    #[tokio::test]
+    async fn clearing_coordinator_model_stores_none_and_keeps_everything_else() {
+        let (storage, _temp) = create_test_storage();
+        let mut existing = make_test_project(Uuid::new_v4());
+        existing.coordinator_model = Some("claude-haiku-4-5".to_string());
+        let id = existing.id;
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
+
+        let updated = set_coordinator_model_committed(&projects, &storage, id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.coordinator_model, None);
+
+        let stored = storage
+            .load_config()
+            .unwrap()
+            .projects
+            .remove(&id.to_string())
+            .unwrap();
+        assert_eq!(stored.coordinator_model, None);
+    }
+
+    /// A write that fails before publication leaves the stored and in-memory model unchanged.
+    #[tokio::test]
+    async fn a_coordinator_model_write_that_failed_before_publication_changes_nothing() {
+        let (storage, _temp) = create_test_storage();
+        let mut existing = make_test_project(Uuid::new_v4());
+        existing.coordinator_model = Some("sonnet".to_string());
+        let id = existing.id;
+        storage.save_config(&AppConfig::default()).unwrap();
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
+
+        let _fault = fail_config(slashit_durable_fs::Stage::Replace);
+        let message = set_coordinator_model_committed(&projects, &storage, id, Some("haiku".to_string()))
+            .await
+            .expect_err("the failure must be reported");
+
+        assert!(!message.is_empty());
+        assert!(!message.starts_with(COORDINATOR_MODEL_UNCONFIRMED_PREFIX), "{message}");
+        assert_eq!(projects.read().await.get(&id).unwrap().coordinator_model.as_deref(), Some("sonnet"));
+    }
+
+    /// A write that published but could not confirm durability is visible in memory and on disk,
+    /// and the caller is told it is unconfirmed.
+    #[tokio::test]
+    async fn a_coordinator_model_write_that_could_not_confirm_durability_is_visible_and_reported() {
+        let (storage, _temp) = create_test_storage();
+        storage.save_config(&AppConfig::default()).unwrap();
+        let existing = make_test_project(Uuid::new_v4());
+        let id = existing.id;
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing.clone())]));
+
+        let fault = fail_config(slashit_durable_fs::Stage::SyncDirectory);
+        let message = set_coordinator_model_committed(&projects, &storage, id, Some("haiku".to_string()))
+            .await
+            .expect_err("the caller must be told the durability is unconfirmed");
+        drop(fault);
+
+        assert!(message.starts_with("[coordinator-model-unconfirmed] "), "{message}");
+        assert!(message.contains("could not confirm"), "{message}");
+        assert_eq!(projects.read().await.get(&id).unwrap().coordinator_model.as_deref(), Some("haiku"));
+        // The published write is what a restart reads from disk.
+        assert_eq!(
+            reopened(&storage).load_config().unwrap().projects[&id.to_string()].coordinator_model.as_deref(),
+            Some("haiku"),
+        );
+
+        // A later save, with the fault gone, persists its own choice.
+        let next = set_coordinator_model_committed(&projects, &storage, id, Some("opus".to_string()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.coordinator_model.as_deref(), Some("opus"));
+        assert_eq!(
+            reopened(&storage).load_config().unwrap().projects[&id.to_string()].coordinator_model.as_deref(),
+            Some("opus"),
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_coordinator_model_on_absent_project_returns_none() {
+        let (storage, _temp) = create_test_storage();
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::new());
+
+        let result = set_coordinator_model_committed(
+            &projects,
+            &storage,
+            Uuid::new_v4(),
+            Some("sonnet".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn setting_coordinator_model_on_removed_project_is_refused() {
+        let (storage, _temp) = create_test_storage();
+        let mut existing = make_test_project(Uuid::new_v4());
+        existing.removed_at = Some(chrono::Utc::now());
+        let id = existing.id;
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
+
+        let error =
+            set_coordinator_model_committed(&projects, &storage, id, Some("sonnet".to_string()))
+                .await
+                .unwrap_err();
+        assert!(error.contains("removed"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn coordinator_model_isolation_from_worker_model_survives_round_trip() {
+        let (storage, _temp) = create_test_storage();
+        let mut existing = make_test_project(Uuid::new_v4());
+        existing.agent_config.model = Some("sonnet".to_string());
+        let id = existing.id;
+        let projects: RwLock<HashMap<Uuid, Project>> = RwLock::new(HashMap::from([(id, existing)]));
+
+        set_coordinator_model_committed(
+            &projects,
+            &storage,
+            id,
+            Some("claude-haiku-4-5".to_string()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let stored = storage
+            .load_config()
+            .unwrap()
+            .projects
+            .remove(&id.to_string())
+            .unwrap();
+        assert_eq!(
+            stored.coordinator_model.as_deref(),
+            Some("claude-haiku-4-5"),
+            "coordinator model is set"
+        );
+        assert_eq!(
+            stored.agent_config.model.as_deref(),
+            Some("sonnet"),
+            "worker model is unchanged"
         );
     }
 }

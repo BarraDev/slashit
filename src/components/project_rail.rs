@@ -612,6 +612,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         }
     }
 

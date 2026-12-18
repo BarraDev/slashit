@@ -3634,6 +3634,7 @@ baz = 123
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         }
     }
 
@@ -3689,6 +3690,7 @@ baz = 123
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
         config.projects.insert(project_id.to_string(), project);
         
@@ -4191,6 +4193,7 @@ user_name = "Test"
                 updated_at: chrono::Utc::now(),
                 removed_at: None,
                 pr_review_defaults: Default::default(),
+                coordinator_model: None,
             },
         );
 
@@ -4290,6 +4293,7 @@ user_name = "Test"
             updated_at: chrono::Utc::now(),
             removed_at: None,
             pr_review_defaults: Default::default(),
+            coordinator_model: None,
         };
 
         let mut config = AppConfig::default();
