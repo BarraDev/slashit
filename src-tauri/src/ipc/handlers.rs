@@ -1761,17 +1761,16 @@ async fn handle_edit_task(
 /// disk, and reported success -- and, holding no lease, it could do it while a
 /// cleanup was mid-removal, overwriting the `cleanup_in_flight` stamp that the
 /// next start relies on. There is one delete now, and both front doors call it.
-async fn handle_delete_task(ctx: &IpcContext, task_id: String) -> IpcResponse {
-    let task_uuid = match Uuid::parse_str(&task_id) {
-        Ok(id) => id,
-        Err(_) => return IpcResponse::error(format!("Invalid task_id: {task_id}")),
-    };
-
-    match crate::lifecycle::delete(terminalize_ctx(ctx), task_uuid).await {
-        Ok(true) => IpcResponse::success(serde_json::json!({"deleted": task_id})),
-        Ok(false) => IpcResponse::error(format!("Task {task_id} not found")),
-        Err(refusal) => IpcResponse::error(refusal.to_string()),
-    }
+async fn handle_delete_task(_ctx: &IpcContext, task_id: String) -> IpcResponse {
+    // Deleting is irreversible and removes the Task's Checkout, so it needs a
+    // Human decision. The control channel cannot carry one: the desktop's
+    // delete command (context menu, Task Edit, bulk Delete) asks first and
+    // calls `lifecycle::delete`, which keeps every refusal. Nothing is changed.
+    IpcResponse::error(format!(
+        "Task {task_id} was not deleted: deleting a Task needs a person's confirmation in the \
+         SlashIt desktop app (Task context menu, Edit Task, or bulk Delete). The command line \
+         and agents cannot delete a Task."
+    ))
 }
 
 /// Set a Task's Worker model from the command line.
@@ -2269,60 +2268,35 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn ipc_delete_refuses_a_checkout_git_will_not_remove_and_keeps_the_record() {
-        let (_tmp, ctx, task_id, checkout) = world(true).await;
+    async fn ipc_delete_never_deletes_and_leaves_the_task_and_checkout_alone() {
+        for dirty in [false, true] {
+            let (_tmp, ctx, task_id, checkout) = world(dirty).await;
 
-        let answer = dispatch(
-            IpcRequest::DeleteTask {
-                task_id: task_id.to_string(),
-            },
-            &ctx,
-            &peer(),
-        )
-        .await
-        .response;
-
-        assert!(
-            !answer.ok,
-            "the handler answered success for a delete whose cleanup git refused: {answer:?}"
-        );
-
-        // The record is the only thing naming this checkout and this branch.
-        // Removing it after a refusal is what strands the directory.
-        let task = ctx
-            .tasks
-            .read()
+            let answer = dispatch(
+                IpcRequest::DeleteTask {
+                    task_id: task_id.to_string(),
+                },
+                &ctx,
+                &peer(),
+            )
             .await
-            .get(&task_id)
-            .cloned()
-            .expect("the record has to survive a refused delete");
-        assert_eq!(task.worktree_path.as_deref(), Some(checkout.as_str()));
-        assert!(
-            Path::new(&checkout).join("unsaved.txt").exists(),
-            "and the work the refusal was protecting must survive with it"
-        );
-    }
+            .response;
 
-    #[tokio::test]
-    async fn ipc_delete_removes_the_task_once_its_checkout_is_safely_gone() {
-        let (_tmp, ctx, task_id, checkout) = world(false).await;
-
-        let answer = dispatch(
-            IpcRequest::DeleteTask {
-                task_id: task_id.to_string(),
-            },
-            &ctx,
-            &peer(),
-        )
-        .await
-        .response;
-
-        assert!(answer.ok, "a clean checkout must delete: {answer:?}");
-        assert!(!ctx.tasks.read().await.contains_key(&task_id));
-        assert!(
-            !Path::new(&checkout).exists(),
-            "the checkout goes with the record it belonged to"
-        );
+            assert!(!answer.ok, "the control channel must not delete: {answer:?}");
+            assert!(
+                answer.error.as_deref().unwrap_or_default().contains("confirmation"),
+                "the refusal says why: {answer:?}"
+            );
+            let task = ctx
+                .tasks
+                .read()
+                .await
+                .get(&task_id)
+                .cloned()
+                .expect("the record survives");
+            assert_eq!(task.worktree_path.as_deref(), Some(checkout.as_str()));
+            assert!(Path::new(&checkout).exists(), "the checkout survives");
+        }
     }
 
     /// Front-door parity: `MoveTask` used to write `task.status` directly for

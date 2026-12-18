@@ -28,6 +28,13 @@ pub fn TaskContextMenu(
     on_request_close: Callback<Task>,
 ) -> impl IntoView {
     let (show_move_submenu, set_show_move_submenu) = signal(false);
+    // Deleting asks first: the first click only opens the confirmation.
+    let (confirm_delete, set_confirm_delete) = signal(false);
+    Effect::new(move |_| {
+        if !show.get() {
+            set_confirm_delete.set(false);
+        }
+    });
     
     // Close menu when clicking outside
     let menu_ref = NodeRef::<leptos::html::Div>::new();
@@ -57,6 +64,9 @@ pub fn TaskContextMenu(
         }
     };
 
+    let on_delete_request = move |_: web_sys::MouseEvent| set_confirm_delete.set(true);
+    let on_delete_cancel = move |_: web_sys::MouseEvent| set_confirm_delete.set(false);
+
     let on_delete_click = {
         move |_: web_sys::MouseEvent| {
             if let Some(t) = task.get() {
@@ -70,7 +80,7 @@ pub fn TaskContextMenu(
                             on_delete.run(task_id);
                         }
                         Ok(false) => {
-                            toast::error("Task not found".to_string());
+                            toast::error("Task not found: nothing was deleted".to_string());
                         }
                         Err(e) => {
                             toast::error(format!("Failed to delete: {}", e));
@@ -92,9 +102,9 @@ pub fn TaskContextMenu(
                     // expecting the task where this card showed it.
                     let seen_in = task_clone.status.clone();
                     match enqueue_task(task_clone.id.to_string(), seen_in).await {
-                        Ok(EnqueueOutcome::Queued(_)) => {
+                        Ok(EnqueueOutcome::Queued(queued)) => {
                             toast::success(format!("'{}' added to queue", task_clone.title));
-                            on_move.run((task_clone, TaskStatus::Queue));
+                            on_move.run((queued, TaskStatus::Queue));
                         }
                         // The card was behind: nothing was changed. Show the
                         // task where it really is.
@@ -180,9 +190,9 @@ pub fn TaskContextMenu(
                 
                 spawn_local(async move {
                     match reorder_task(task_clone.id.to_string(), Some(status.clone()), 0).await {
-                        Ok(Some(_)) => {
+                        Ok(Some(updated)) => {
                             toast::success(format!("Moved to {}", column_title(&status)));
-                            on_move.run((task_clone, status));
+                            on_move.run((updated, status));
                         }
                         _ => {
                             toast::error("Failed to move task".to_string());
@@ -238,6 +248,7 @@ pub fn TaskContextMenu(
             >
                 // Edit
                 <button
+                    data-testid="task-menu-edit"
                     class="w-full px-3 py-2 text-left text-sm text-white/80 hover:bg-white/10 flex items-center gap-2 transition-colors"
                     on:click=on_edit_click
                 >
@@ -405,16 +416,44 @@ pub fn TaskContextMenu(
                 // Divider
                 <div class="my-1.5 border-t border-white/5"></div>
 
-                // Delete
-                <button
-                    class="w-full px-3 py-2 text-left text-sm text-red-400 hover:bg-red-500/10 flex items-center gap-2 transition-colors"
-                    on:click=on_delete_click
+                // Delete, after an explicit confirmation naming the Task.
+                <Show
+                    when=move || confirm_delete.get()
+                    fallback=move || view! {
+                        <button
+                            data-testid="task-menu-delete"
+                            class="w-full px-3 py-2 text-left text-sm text-red-400 hover:bg-red-500/10 flex items-center gap-2 transition-colors"
+                            on:click=on_delete_request
+                        >
+                            "Delete Task"
+                        </button>
+                    }
                 >
-                    <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                    </svg>
-                    "Delete Task"
-                </button>
+                    <div class="px-3 py-2 space-y-2" data-testid="task-menu-delete-prompt">
+                        <p class="text-xs text-red-300 max-w-[220px] whitespace-normal">
+                            {move || format!(
+                                "Delete '{}' and its checkout? A running or unsafe-to-remove Task is refused. This cannot be undone.",
+                                task.get().map(|t| t.title).unwrap_or_default()
+                            )}
+                        </p>
+                        <div class="flex gap-2">
+                            <button
+                                data-testid="task-menu-delete-confirm"
+                                class="px-2 py-0.5 rounded bg-red-500 hover:bg-red-600 text-white text-xs font-medium"
+                                on:click=on_delete_click
+                            >
+                                "Confirm Delete"
+                            </button>
+                            <button
+                                data-testid="task-menu-delete-cancel"
+                                class="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white/70 text-xs"
+                                on:click=on_delete_cancel
+                            >
+                                "Cancel"
+                            </button>
+                        </div>
+                    </div>
+                </Show>
             </div>
         </Show>
     }

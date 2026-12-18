@@ -4901,6 +4901,7 @@ mod pr_command_ownership {
             mergeable: None,
             merge_commit: None,
             head_oid: Some(head.to_string()),
+            base_ref_name: None,
         }
     }
 
@@ -5233,6 +5234,7 @@ mod pr_command_ownership {
                         mergeable: None,
                         merge_commit: None,
                         head_oid: Some(OTHER_HEAD.to_string()),
+                        base_ref_name: None,
                     },
                 );
                 drop(lease);
@@ -5297,6 +5299,7 @@ mod pr_command_ownership {
             mergeable: None,
             merge_commit: None,
             head_oid: Some(OTHER_HEAD.to_string()),
+            base_ref_name: None,
         };
         state.pr_statuses.remember_at(
             &PrKey::new("testorg/testrepo", 9),
@@ -5525,6 +5528,7 @@ mod pr_command_ownership {
                 mergeable: None,
                 merge_commit: None,
                 head_oid: Some(OTHER_HEAD.to_string()),
+                base_ref_name: None,
             },
         );
         gated

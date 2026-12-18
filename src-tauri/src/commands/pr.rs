@@ -13500,6 +13500,7 @@ mod tests {
             mergeable: None,
             merge_commit: None,
             head_oid: None,
+            base_ref_name: None,
         };
         statuses.remember(&crate::pr_status::PrKey::new("o/r", 5), status.clone());
         statuses.remember(&crate::pr_status::PrKey::new("o/r", 6), status.clone());

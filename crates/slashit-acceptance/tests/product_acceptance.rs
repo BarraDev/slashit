@@ -127,6 +127,10 @@ mod board_viewport;
 mod task_search;
 #[path = "product_acceptance/task_sort.rs"]
 mod task_sort;
+#[path = "product_acceptance/done_window.rs"]
+mod done_window;
+#[path = "product_acceptance/task_deletion.rs"]
+mod task_deletion;
 
 /// How long the board gets to render the finished task.
 const RENDER_DEADLINE: Duration = Duration::from_secs(30);

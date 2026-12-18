@@ -27,15 +27,6 @@ pub fn matches(task: &Task, query: &str) -> bool {
         || matches_pull_request(task, &query)
 }
 
-/// The Tasks that match, in the order they came in.
-pub fn filter(tasks: &[Task], query: &str) -> Vec<Task> {
-    tasks
-        .iter()
-        .filter(|t| matches(t, query))
-        .cloned()
-        .collect()
-}
-
 /// The one Task an Enter in the search box opens: the only match of an active
 /// (non-blank) query. None for no match, several, or no query.
 pub fn sole_match<'a>(shown: &'a [Task], query: &str) -> Option<&'a Task> {
@@ -128,28 +119,45 @@ fn matches_pull_request(task: &Task, query: &str) -> bool {
 }
 
 /// What the search says about its result, if there is anything to say.
-/// `hidden_selected` counts selected Tasks the search is not showing: bulk
-/// actions still apply to them.
+/// `hidden_selected_search` counts selected Tasks the query does not match, so
+/// the search hides them. `hidden_selected_window` counts selected Tasks the
+/// query matches but the recent-Done window hides. Bulk actions still apply to
+/// both. `hidden_done` counts older Done Tasks the query matches that the window
+/// hides.
 pub fn status_text(
     query: &str,
     shown: usize,
     total: usize,
-    hidden_selected: usize,
+    hidden_selected_search: usize,
+    hidden_selected_window: usize,
+    hidden_done: usize,
 ) -> Option<String> {
-    if query.trim().is_empty() || total == 0 {
+    if total == 0 {
         return None;
     }
-    let mut text = if shown == 0 {
-        format!("No tasks match \u{201c}{}\u{201d}.", query.trim())
-    } else {
-        format!("{shown} of {total} tasks match.")
-    };
-    if hidden_selected > 0 {
-        text.push_str(&format!(
-            " {hidden_selected} selected hidden by the search."
-        ));
+    let searching = !query.trim().is_empty();
+    if !searching && hidden_selected_window == 0 {
+        return None;
     }
-    Some(text)
+    let mut parts = Vec::new();
+    if searching {
+        parts.push(match (shown, hidden_done) {
+            (0, 0) => format!("No tasks match \u{201c}{}\u{201d}.", query.trim()),
+            (0, _) => format!("No recent tasks match \u{201c}{}\u{201d}.", query.trim()),
+            _ => format!("{shown} of {total} tasks match."),
+        });
+    }
+    if hidden_selected_search > 0 {
+        parts.push(format!("{hidden_selected_search} selected hidden by the search."));
+    }
+    if hidden_selected_window > 0 {
+        parts.push(format!("{hidden_selected_window} selected hidden by the 24-hour window."));
+    }
+    if hidden_done > 0 {
+        let (noun, verb) = if hidden_done == 1 { ("task", "matches") } else { ("tasks", "match") };
+        parts.push(format!("{hidden_done} older done {noun} also {verb}, hidden by the 24-hour window."));
+    }
+    Some(parts.join(" "))
 }
 
 /// Whether a key press is the platform's Find shortcut: Ctrl+F, or Cmd+F on
@@ -480,35 +488,58 @@ mod tests {
     }
 
     #[test]
-    fn filtering_keeps_the_order_and_a_cleared_query_restores_every_task() {
-        let first = task(serde_json::json!({ "title": "alpha one" }));
-        let second = task(
-            serde_json::json!({ "title": "beta", "id": Uuid::from_u128(2), "description": null }),
-        );
-        let third = task(serde_json::json!({ "title": "alpha two", "id": Uuid::from_u128(3) }));
-        let all = vec![first.clone(), second, third.clone()];
-        assert_eq!(filter(&all, "alpha"), vec![first, third]);
-        assert!(filter(&all, "nothing like this").is_empty());
-        assert_eq!(filter(&all, ""), all);
-    }
-
-    #[test]
     fn the_status_line_tells_an_empty_project_from_a_search_with_no_match() {
-        assert_eq!(status_text("", 0, 0, 0), None);
-        assert_eq!(status_text("  ", 3, 3, 0), None);
+        assert_eq!(status_text("", 0, 0, 0, 0, 0), None);
+        assert_eq!(status_text("  ", 3, 3, 0, 0, 0), None);
         // A Project with no Tasks is empty, not unmatched.
-        assert_eq!(status_text("x", 0, 0, 0), None);
+        assert_eq!(status_text("x", 0, 0, 0, 0, 0), None);
         assert_eq!(
-            status_text("x", 0, 3, 0).as_deref(),
+            status_text("x", 0, 3, 0, 0, 0).as_deref(),
             Some("No tasks match \u{201c}x\u{201d}.")
         );
         assert_eq!(
-            status_text("x", 2, 3, 0).as_deref(),
+            status_text("x", 2, 3, 0, 0, 0).as_deref(),
             Some("2 of 3 tasks match.")
         );
         assert_eq!(
-            status_text("x", 2, 3, 1).as_deref(),
+            status_text("x", 2, 3, 1, 0, 0).as_deref(),
             Some("2 of 3 tasks match. 1 selected hidden by the search.")
+        );
+    }
+
+    #[test]
+    fn the_status_line_discloses_older_done_matches_the_window_hides() {
+        assert_eq!(
+            status_text("x", 2, 5, 0, 0, 1).as_deref(),
+            Some("2 of 5 tasks match. 1 older done task also matches, hidden by the 24-hour window.")
+        );
+        assert_eq!(
+            status_text("x", 2, 5, 0, 0, 2).as_deref(),
+            Some("2 of 5 tasks match. 2 older done tasks also match, hidden by the 24-hour window.")
+        );
+        // Only hidden matches: the line says the recent Tasks match nothing, not that none match.
+        assert_eq!(
+            status_text("x", 0, 5, 0, 0, 1).as_deref(),
+            Some("No recent tasks match \u{201c}x\u{201d}. 1 older done task also matches, hidden by the 24-hour window.")
+        );
+    }
+
+    #[test]
+    fn a_selected_task_the_window_hides_is_not_attributed_to_the_search() {
+        // The query matches it, so only the window can be hiding it.
+        assert_eq!(
+            status_text("x", 2, 3, 0, 1, 0).as_deref(),
+            Some("2 of 3 tasks match. 1 selected hidden by the 24-hour window.")
+        );
+        // A selected Task the query does not match is hidden by the search.
+        assert_eq!(
+            status_text("x", 2, 3, 1, 0, 0).as_deref(),
+            Some("2 of 3 tasks match. 1 selected hidden by the search.")
+        );
+        // With no query, the window can still hide a selected Task: say so.
+        assert_eq!(
+            status_text("", 3, 3, 0, 1, 0).as_deref(),
+            Some("1 selected hidden by the 24-hour window.")
         );
     }
 

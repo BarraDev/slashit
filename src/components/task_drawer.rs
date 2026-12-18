@@ -22,7 +22,7 @@ use crate::components::task_live::{
     RunBadge, StartRequest,
 };
 use crate::components::pr_publication::PublishToPrPanel;
-use crate::components::task_review::{AiReviewSection, HumanReviewPanel};
+use crate::components::task_review::{AiReviewSection, HumanReviewPanel, ReviewAgainAction};
 use crate::components::toast;
 use crate::models::{AgentStatus, LogLevel, Task, TaskPhase, TaskRunSnapshot, TaskStatus};
 use crate::services::task_run_service::{get_task_run, listen_agent_events, stop_task_execution};
@@ -763,6 +763,7 @@ pub fn TaskDrawer(
                     }>
                         <HumanReviewPanel task_id=task_id task=task apply_task=apply_task viewed_tip=viewed_tip on_stale=reload_changes unsaved=review_unsaved />
                     </Show>
+                    <ReviewAgainAction task_id=task_id task=task apply_task=apply_task refresh_tasks=refresh_tasks />
 
                     // What an external agent asked a person to decide.
                     <crate::components::agent_requests::AgentRequestsPanel task_id=task_id apply_task=apply_task viewed_tip=viewed_tip />
@@ -772,7 +773,7 @@ pub fn TaskDrawer(
                     <crate::components::unconfirmed_pr::UnconfirmedPrPanel task_id=task_id task=task apply_task=apply_task />
 
                     // Its pull request, when it has one.
-                    <PullRequestSection task_id=task_id task=task now=now refresh_tasks=refresh_tasks />
+                    <PullRequestSection task_id=task_id task=task now=now refresh_tasks=refresh_tasks apply_task=apply_task />
 
                     // Publishing a commit to that pull request: its own decision, never an approval.
                     <Show when=move || task.with(|t| t.as_ref().is_some_and(|t| t.pr_url.is_some() && t.branch_name.is_some()))>

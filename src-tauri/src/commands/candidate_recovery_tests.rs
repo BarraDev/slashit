@@ -2756,3 +2756,528 @@ async fn outgoing_ancestry_refuses_intermediate_commits_with_changes_the_diff_hi
     let err = f.outgoing(&tip).await.unwrap_err();
     assert!(err.contains("not the exact recovered candidate"), "{err}");
 }
+
+// --- Ownership diagnostic regression tests ---
+//
+// Each of the four ownership sources (Worker, reviewer, PR helper, retained
+// unconfirmed tree) must block Apply with a category-specific error and leave
+// every piece of Task, Checkout, and Git state exactly as it was.  A confirmed
+// retained tree must be settled on the first Apply attempt so the second
+// attempt succeeds.  Preview must report live owners as refusals but must
+// never settle or mutate ownership state.
+
+#[tokio::test]
+async fn preview_refuses_while_a_stop_is_pending_without_mutation() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    executor.mark_stop_pending_for_test(f.task_id);
+    let (task_before, refs_before) = (f.task().await, f.refs());
+
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+
+    assert!(
+        p.refusals.iter().any(|r| r.contains("Stop")),
+        "{:?}",
+        p.refusals
+    );
+    assert!(!p.can_apply);
+    assert_eq!(p.state, PreviewState::Refused);
+    assert!(executor.stop_pending_for_test(f.task_id), "preview settles nothing");
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        serde_json::to_value(task_before).unwrap()
+    );
+    assert_eq!(f.refs(), refs_before);
+}
+
+#[tokio::test]
+async fn preview_reports_live_owner_as_refusal_without_mutation() {
+    // Preview with an active Worker: the refusal names the category and
+    // leaves every piece of Task and Git state exactly as it was.
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let (task_before, refs_before) = (f.task().await, f.refs());
+
+    let _owner = executor
+        .register_fake_running_execution_for_test(f.task_id)
+        .await;
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+
+    assert!(
+        p.refusals.iter().any(|r| r.contains("a Worker")),
+        "preview must name the Worker category: {:?}",
+        p.refusals
+    );
+    assert!(!p.can_apply, "preview must not offer apply while owned");
+    assert_eq!(
+        p.state,
+        PreviewState::Refused,
+        "a candidate that ownership blocks must not preview as Ready"
+    );
+    assert_eq!(
+        serde_json::to_value(f.task().await).unwrap(),
+        serde_json::to_value(task_before).unwrap(),
+        "preview must not mutate Task state"
+    );
+    assert_eq!(f.refs(), refs_before, "preview must not move any ref");
+}
+
+#[tokio::test]
+async fn preview_does_not_settle_confirmed_retained_tree() {
+    // Preview reads a confirmed retained tree via the read-only snapshot,
+    // reports it as a potential owner, and leaves it in the registry.
+    // Apply reads ownership the same way, so it refuses until the poll pass
+    // releases the confirmed tree; then the recovery succeeds.
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+
+    // Preview sees the retained tree and reports it as blocking.
+    let p = preview(&f.state, f.task_id, None).await.unwrap();
+    assert!(
+        p.refusals.iter().any(|r| r.contains("retained")),
+        "preview must report the confirmed retained tree: {:?}",
+        p.refusals
+    );
+
+    let refused = apply(&f.state, f.task_id, &f.expected()).await.unwrap_err();
+    assert!(refused.contains("retained"), "{refused}");
+    executor.release_confirmed_retained_for_test(f.task_id).await;
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(
+        !out.already_done && !out.resumed,
+        "first apply after preview must succeed fresh"
+    );
+    assert!(
+        f.task().await.candidate_recovery.unwrap().is_recovered(),
+        "recovery must be complete"
+    );
+}
+
+#[tokio::test]
+async fn apply_refused_while_a_worker_owns_the_task() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _owner = executor
+        .register_fake_running_execution_for_test(f.task_id)
+        .await;
+    // Task, refs, and checkout tip are preserved; error names the category.
+    f.assert_refused_without_change(&f.expected(), "a Worker")
+        .await;
+}
+
+#[tokio::test]
+async fn apply_refuses_a_reconstructed_live_reviewer_on_a_fresh_executor() {
+    let f = fixture().await;
+    // The state has no executor until this point. Attach a fresh executor,
+    // then reconstruct a live owner in its process-local map as startup and
+    // recovery code may do after restoring the Task record.
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _owner = executor
+        .register_fake_reviewing_owner_for_test(f.task_id)
+        .await;
+    let task_before = f.task().await;
+    let checkout_before = git(&f.worktree, &["status", "--porcelain=v1"]);
+    let snapshot = executor.ownership_read_only_snapshot(f.task_id).await;
+    assert!(snapshot.owners.iter().any(|owner| {
+        owner.category == crate::lifecycle::OwnerCategory::Reviewer && !owner.identity.is_empty()
+    }));
+    f.assert_refused_without_change(&f.expected(), "an AI reviewer")
+        .await;
+    assert_eq!(
+        git(&f.worktree, &["status", "--porcelain=v1"]),
+        checkout_before
+    );
+    let task_after = f.task().await;
+    assert_eq!(task_after.human_review, task_before.human_review);
+    assert_eq!(task_after.pr_publication, task_before.pr_publication);
+    assert_eq!(
+        task_after.candidate_recovery,
+        task_before.candidate_recovery
+    );
+}
+
+#[tokio::test]
+async fn ownership_identities_survive_snapshots_and_unrelated_tree_settlement() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _reviewer = executor
+        .register_fake_reviewing_owner_for_test(f.task_id)
+        .await;
+    let _helper = executor.register_fake_pr_helper_for_test(f.task_id);
+    let settle = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+    let settle_identity = settle.identity().to_string();
+    let retained = executor.register_fake_retained_unconfirmed_tree_for_test(f.task_id);
+    let retained_identity = retained.identity().to_string();
+
+    let first = executor.ownership_read_only_snapshot(f.task_id).await;
+    let second = executor.ownership_read_only_snapshot(f.task_id).await;
+    let identity = |snapshot: &crate::lifecycle::OwnerSnapshot, category| {
+        snapshot
+            .owners
+            .iter()
+            .find(|owner| {
+                owner.category == category
+                    && category != crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree
+            })
+            .map(|owner| owner.identity.clone())
+    };
+    let reviewer_id = identity(&first, crate::lifecycle::OwnerCategory::Reviewer)
+        .expect("reviewer identity is present");
+    let helper_id = identity(&first, crate::lifecycle::OwnerCategory::PrHelper)
+        .expect("helper identity is present");
+    assert_eq!(
+        identity(&second, crate::lifecycle::OwnerCategory::Reviewer),
+        Some(reviewer_id.clone())
+    );
+    assert_eq!(
+        identity(&second, crate::lifecycle::OwnerCategory::PrHelper),
+        Some(helper_id.clone())
+    );
+    assert!(first.owners.iter().any(|owner| {
+        owner.category == crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree
+            && owner.identity == retained_identity
+    }));
+
+    // The poll pass releases the confirmed tree on its own; the unconfirmed one stays.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while retained_identities(&executor, f.task_id)
+            .await
+            .contains(&settle_identity)
+        {
+            executor.spawn_retained_rechecks_for_test();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the unrelated confirmed tree was released");
+    let after = executor.ownership_read_only_snapshot(f.task_id).await;
+    assert_eq!(
+        identity(&after, crate::lifecycle::OwnerCategory::Reviewer),
+        Some(reviewer_id)
+    );
+    assert_eq!(
+        identity(&after, crate::lifecycle::OwnerCategory::PrHelper),
+        Some(helper_id)
+    );
+    assert!(after.owners.iter().any(|owner| {
+        owner.category == crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree
+            && owner.identity == retained_identity
+    }));
+}
+
+#[tokio::test]
+async fn apply_refused_while_a_pr_helper_owns_the_task() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _lease = executor.register_fake_pr_helper_for_test(f.task_id);
+    f.assert_refused_without_change(&f.expected(), "a PR helper or side-effect reservation")
+        .await;
+}
+
+#[tokio::test]
+async fn apply_refused_while_a_retained_unconfirmed_tree_owns_the_task() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _attempt = executor.register_fake_retained_unconfirmed_tree_for_test(f.task_id);
+    f.assert_refused_without_change(&f.expected(), "retained process tree")
+        .await;
+}
+
+#[tokio::test]
+async fn apply_succeeds_after_a_confirmed_retained_tree_is_settled() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    // A confirmed tree is released by the poll pass, not by Apply's read-only
+    // eligibility check; after that the snapshot is clear.
+    let _attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+    executor.release_confirmed_retained_for_test(f.task_id).await;
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(
+        !out.already_done && !out.resumed,
+        "first apply after settlement must succeed fresh"
+    );
+
+    // A second apply with an already-settled (and gone) confirmed tree is
+    // idempotent: no owner remains and Apply is already done.
+    let again = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(
+        again.already_done,
+        "repeated apply after settlement must be already-done"
+    );
+}
+
+#[tokio::test]
+async fn fresh_apply_with_a_stale_candidate_keeps_a_retained_owner_until_the_identity_matches() {
+    // A fresh Apply whose expected candidate is stale is refused, and the
+    // retained owner stays registered. The matching candidate is the positive
+    // control: it is still refused while the tree is retained, and recovers once
+    // the poll pass has released the confirmed tree.
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+    let mut stale = f.expected();
+    stale.candidate = "1".repeat(40);
+
+    f.assert_refused_without_change(&stale, "no longer matches")
+        .await;
+    let snapshot = executor.ownership_read_only_snapshot(f.task_id).await;
+    assert!(
+        snapshot
+            .describe()
+            .iter()
+            .any(|line| line.contains("retained")),
+        "the refused Apply must not settle the retained owner: {:?}",
+        snapshot.describe()
+    );
+
+    let owned = apply(&f.state, f.task_id, &f.expected()).await.unwrap_err();
+    assert!(owned.contains("retained"), "{owned}");
+    assert!(
+        !retained_identities(&executor, f.task_id).await.is_empty(),
+        "a refused Apply must not settle the retained owner"
+    );
+    executor.release_confirmed_retained_for_test(f.task_id).await;
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(
+        !out.already_done && !out.resumed,
+        "the matching candidate recovers fresh"
+    );
+    assert!(f.task().await.candidate_recovery.unwrap().is_recovered());
+    assert!(
+        executor
+            .ownership_read_only_snapshot(f.task_id)
+            .await
+            .owners
+            .is_empty(),
+        "the released tree leaves nothing owning the Task"
+    );
+}
+
+#[tokio::test]
+async fn apply_and_rollback_refuse_while_a_stop_is_pending() {
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    executor.mark_stop_pending_for_test(f.task_id);
+    f.assert_refused_without_change(&f.expected(), "Stop")
+        .await;
+    assert!(executor.stop_pending_for_test(f.task_id));
+
+    let (g, _recovered) = recovered_fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&g.state);
+    executor.mark_stop_pending_for_test(g.task_id);
+    let err = rollback(&g.state, g.task_id).await.unwrap_err();
+    assert!(err.contains("Stop"), "{err}");
+    assert!(executor.stop_pending_for_test(g.task_id));
+    assert!(g.task().await.candidate_recovery.unwrap().is_recovered());
+}
+
+#[tokio::test]
+async fn apply_does_not_block_when_no_executor_is_attached() {
+    // After an application restart the process-local retained-tree registry is
+    // empty: state.executor is None and the ownership check is skipped. This
+    // is a regression guard: a post-restart refusal must never be attributed
+    // to old retained entries that do not exist in the new process.
+    let f = fixture().await;
+    // No attach_test_executor call: state.executor.get() returns None.
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(
+        !out.already_done && !out.resumed,
+        "apply must succeed with no executor attached"
+    );
+}
+
+#[tokio::test]
+async fn ownership_snapshot_settled_count_is_accurate() {
+    // The settled_count in OwnerSnapshot must equal the number of retained
+    // trees actually released in this call. With exactly one confirmed tree
+    // and no other owners, settled_count must be 1 and the snapshot must be
+    // clear after settlement.
+    let f = fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let _attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+
+    let snapshot = executor.ownership_snapshot(f.task_id).await;
+    assert_eq!(
+        snapshot.settled_count, 1,
+        "exactly one retained tree should be settled"
+    );
+    assert!(
+        snapshot.is_clear(),
+        "snapshot must be clear after the confirmed tree is settled: {:?}",
+        snapshot.owners
+    );
+}
+
+/// Retained-tree identities the read-only snapshot reports for `task_id`.
+async fn retained_identities(executor: &crate::queue::TaskExecutor, task_id: Uuid) -> Vec<String> {
+    executor
+        .ownership_read_only_snapshot(task_id)
+        .await
+        .owners
+        .into_iter()
+        .filter(|owner| owner.category == crate::lifecycle::OwnerCategory::RetainedUnconfirmedTree)
+        .map(|owner| owner.identity)
+        .collect()
+}
+
+#[tokio::test]
+async fn refused_apply_does_not_settle_a_confirmed_retained_tree() {
+    // Settling a retained tree can end its processes. An Apply that is refused
+    // on the record alone must refuse before that settlement.
+    let (f, _recovered) = recovered_fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+    let mut expected = f.expected();
+    expected.candidate = "0".repeat(40);
+
+    let err = apply(&f.state, f.task_id, &expected).await.unwrap_err();
+    assert!(err.contains("different identities"), "{err}");
+    assert!(
+        retained_identities(&executor, f.task_id)
+            .await
+            .contains(&attempt.identity().to_string()),
+        "a refused Apply must leave the retained tree registered and unsettled"
+    );
+}
+
+#[tokio::test]
+async fn refused_rollback_does_not_settle_a_confirmed_retained_tree() {
+    let (f, _recovered) = recovered_fixture().await;
+    let executor = crate::test_helpers::attach_test_executor(&f.state);
+    let attempt = executor.register_fake_retained_confirmed_tree_for_test(f.task_id);
+
+    // Move the Task out of Human Review, so Rollback refuses on the record alone.
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .status = TaskStatus::AiReview;
+    let err = rollback(&f.state, f.task_id).await.unwrap_err();
+    assert!(err.contains("Human Review"), "{err}");
+    assert!(
+        retained_identities(&executor, f.task_id)
+            .await
+            .contains(&attempt.identity().to_string()),
+        "a refused Rollback must leave the retained tree registered and unsettled"
+    );
+}
+
+// Preview and Apply share one ownership and pending-Stop rule. For every
+// Recovery state Apply could act on, Preview advertises Apply only when the
+// rule is clear, and never writes or settles anything while reporting it.
+#[tokio::test]
+async fn preview_eligibility_matches_apply_admission_in_every_recovery_state() {
+    #[derive(Clone, Copy, Debug)]
+    enum Blocker {
+        None,
+        PendingStop,
+        Worker,
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Fresh,
+        InProgress,
+        HeldResolved,
+        HeldUnresolved,
+        RollingBack,
+    }
+
+    for case in [
+        Case::Fresh,
+        Case::InProgress,
+        Case::HeldResolved,
+        Case::HeldUnresolved,
+        Case::RollingBack,
+    ] {
+        for blocker in [Blocker::None, Blocker::PendingStop, Blocker::Worker] {
+            let label = format!("{case:?}/{blocker:?}");
+            let f = match case {
+                Case::Fresh => fixture().await,
+                Case::InProgress => {
+                    let f = fixture().await;
+                    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterIntent)));
+                    apply(&f.state, f.task_id, &f.expected())
+                        .await
+                        .expect_err("crash");
+                    CRASH_AFTER.with(|c| c.set(None));
+                    f
+                }
+                Case::HeldResolved => {
+                    let f = held_fixture().await;
+                    git(&f.worktree, &["reset", "-q", "--hard", &f.candidate]);
+                    f
+                }
+                Case::HeldUnresolved => held_fixture().await,
+                Case::RollingBack => {
+                    let (f, _) = recovered_fixture().await;
+                    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterRollbackIntent)));
+                    rollback(&f.state, f.task_id).await.expect_err("crash");
+                    CRASH_AFTER.with(|c| c.set(None));
+                    f
+                }
+            };
+            let executor = crate::test_helpers::attach_test_executor(&f.state);
+            let _owner = match blocker {
+                Blocker::None => None,
+                Blocker::PendingStop => {
+                    executor.mark_stop_pending_for_test(f.task_id);
+                    None
+                }
+                Blocker::Worker => Some(
+                    executor
+                        .register_fake_running_execution_for_test(f.task_id)
+                        .await,
+                ),
+            };
+            let (task_before, refs_before) = (f.task().await, f.refs());
+
+            let p = preview(&f.state, f.task_id, None).await.unwrap();
+
+            let positive = matches!(blocker, Blocker::None)
+                && matches!(case, Case::Fresh | Case::InProgress | Case::HeldResolved);
+            assert_eq!(p.can_apply, positive, "{label}: {p:?}");
+            if !matches!(blocker, Blocker::None) {
+                let needle = if matches!(blocker, Blocker::Worker) {
+                    "a Worker"
+                } else {
+                    "Stop"
+                };
+                assert!(
+                    p.refusals.iter().any(|r| r.contains(needle)),
+                    "{label}: {:?}",
+                    p.refusals
+                );
+            }
+            if !positive {
+                assert!(!p.refusals.is_empty(), "{label}: refusals explain it");
+            }
+            // Preview is read-only: no termination, no Stop settlement, no write.
+            assert_eq!(
+                executor.stop_pending_for_test(f.task_id),
+                matches!(blocker, Blocker::PendingStop),
+                "{label}"
+            );
+            assert_eq!(
+                serde_json::to_value(f.task().await).unwrap(),
+                serde_json::to_value(&task_before).unwrap(),
+                "{label}"
+            );
+            assert_eq!(f.refs(), refs_before, "{label}");
+
+            // Apply revalidates under the lease and agrees with what was offered.
+            if !matches!(case, Case::RollingBack) {
+                let applied = apply(&f.state, f.task_id, &f.expected()).await;
+                if !matches!(blocker, Blocker::None) {
+                    assert!(applied.is_err(), "{label}: apply must refuse");
+                    assert_eq!(f.refs(), refs_before, "{label}");
+                } else if positive {
+                    assert!(applied.is_ok(), "{label}: {applied:?}");
+                }
+            }
+        }
+    }
+}

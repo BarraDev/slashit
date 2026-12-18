@@ -5,8 +5,14 @@
 
 use leptos::prelude::*;
 
+use crate::components::task_sort::{SortDirection, SortField, TaskSort};
+
 const LAYOUT_KEY: &str = "slashit_tasks_layout";
 const DENSITY_KEY: &str = "slashit_tasks_card_density";
+const SHOW_ALL_DONE_KEY: &str = "slashit_tasks_show_all_done";
+/// Key prefixes; the Project's ID is appended.
+const SEARCH_QUERY_KEY: &str = "slashit_tasks_search_query:";
+const TASK_SORT_KEY: &str = "slashit_tasks_sort:";
 
 /// Columns side by side, or the same columns stacked as one list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,11 +104,65 @@ pub fn save_density(store: &impl PrefStore, density: CardDensity) {
     store.set(DENSITY_KEY, density.as_str());
 }
 
+/// Off by default: Done Tasks older than a day are hidden until this is on.
+pub fn load_show_all_done(store: &impl PrefStore) -> bool {
+    store.get(SHOW_ALL_DONE_KEY).as_deref() == Some("true")
+}
+
+pub fn save_show_all_done(store: &impl PrefStore, show_all: bool) {
+    store.set(SHOW_ALL_DONE_KEY, if show_all { "true" } else { "false" });
+}
+
+/// The search query and sort are kept per Project, so each Project's board
+/// reopens with the search and sort it last had.
+fn project_key(prefix: &str, project_id: &str) -> String {
+    format!("{prefix}{project_id}")
+}
+
+pub fn load_search_query(store: &impl PrefStore, project_id: &str) -> String {
+    store.get(&project_key(SEARCH_QUERY_KEY, project_id)).unwrap_or_default()
+}
+
+pub fn save_search_query(store: &impl PrefStore, project_id: &str, query: &str) {
+    store.set(&project_key(SEARCH_QUERY_KEY, project_id), query);
+}
+
+/// The sort as `field:direction`. A missing or unrecognised value is the default.
+pub fn load_task_sort(store: &impl PrefStore, project_id: &str) -> TaskSort {
+    let saved = store.get(&project_key(TASK_SORT_KEY, project_id));
+    let (field, direction) = saved.as_deref().unwrap_or_default().split_once(':').unwrap_or_default();
+    let field = match field {
+        "status" => SortField::Status,
+        "priority" => SortField::Priority,
+        _ => SortField::BoardOrder,
+    };
+    let direction = match direction {
+        "descending" => SortDirection::Descending,
+        _ => SortDirection::Ascending,
+    };
+    TaskSort { field, direction }
+}
+
+pub fn save_task_sort(store: &impl PrefStore, project_id: &str, sort: TaskSort) {
+    let field = match sort.field {
+        SortField::BoardOrder => "board",
+        SortField::Status => "status",
+        SortField::Priority => "priority",
+    };
+    let direction = match sort.direction {
+        SortDirection::Ascending => "ascending",
+        SortDirection::Descending => "descending",
+    };
+    store.set(&project_key(TASK_SORT_KEY, project_id), &format!("{field}:{direction}"));
+}
+
 /// The board's current presentation, shared with its columns and cards.
 #[derive(Clone, Copy)]
 pub struct BoardPrefs {
     pub layout: RwSignal<BoardLayout>,
     pub density: RwSignal<CardDensity>,
+    /// Whether Done Tasks older than a day are shown too.
+    pub show_all_done: RwSignal<bool>,
 }
 
 impl BoardPrefs {
@@ -111,7 +171,13 @@ impl BoardPrefs {
         Self {
             layout: RwSignal::new(load_layout(&LocalPrefStore)),
             density: RwSignal::new(load_density(&LocalPrefStore)),
+            show_all_done: RwSignal::new(load_show_all_done(&LocalPrefStore)),
         }
+    }
+
+    pub fn set_show_all_done(self, show_all: bool) {
+        self.show_all_done.set(show_all);
+        save_show_all_done(&LocalPrefStore, show_all);
     }
 
     pub fn set_layout(self, layout: BoardLayout) {
@@ -225,12 +291,48 @@ mod tests {
     }
 
     #[test]
+    fn done_tasks_are_recent_only_until_show_all_is_saved() {
+        let store = MemoryStore::default();
+        assert!(!load_show_all_done(&store));
+        save_show_all_done(&store, true);
+        assert!(load_show_all_done(&store));
+        // The choice survives being switched back, and a stray value reads as off.
+        save_show_all_done(&store, false);
+        assert!(!load_show_all_done(&store));
+        store.set(SHOW_ALL_DONE_KEY, "yes");
+        assert!(!load_show_all_done(&store));
+    }
+
+    #[test]
     fn the_two_choices_are_kept_apart() {
         let store = MemoryStore::default();
         save_layout(&store, BoardLayout::List);
         assert_eq!(load_density(&store), CardDensity::Detailed);
         save_density(&store, CardDensity::Compact);
         assert_eq!(load_layout(&store), BoardLayout::List);
+    }
+
+    #[test]
+    fn a_saved_search_and_sort_are_kept_for_each_project() {
+        let store = MemoryStore::default();
+        assert_eq!(load_search_query(&store, "p1"), "");
+        assert_eq!(load_task_sort(&store, "p1"), TaskSort::default());
+
+        let sort = TaskSort { field: SortField::Priority, direction: SortDirection::Descending };
+        save_search_query(&store, "p1", "older");
+        save_task_sort(&store, "p1", sort);
+        assert_eq!(load_search_query(&store, "p1"), "older");
+        assert_eq!(load_task_sort(&store, "p1"), sort);
+        // Another Project's board keeps its own choices.
+        assert_eq!(load_search_query(&store, "p2"), "");
+        assert_eq!(load_task_sort(&store, "p2"), TaskSort::default());
+    }
+
+    #[test]
+    fn an_unrecognised_saved_sort_falls_back_to_the_default() {
+        let store = MemoryStore::default();
+        store.set(&format!("{TASK_SORT_KEY}p1"), "colour:sideways");
+        assert_eq!(load_task_sort(&store, "p1"), TaskSort::default());
     }
 
     #[test]

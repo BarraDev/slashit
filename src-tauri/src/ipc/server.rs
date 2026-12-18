@@ -2213,7 +2213,7 @@ pub(crate) mod tests {
     /// `git worktree remove` until the parent says to let it go.
     ///
     /// It runs the production supervisor over a real listener and serves a
-    /// real `DeleteTask` for a Task with a real checkout. Once the handler is
+    /// real `MoveTask` to Done for a Task with a real checkout. Once the handler is
     /// inside the held `git`, the task that runs the server panics, and the
     /// supervisor does what the desktop and the daemon do next. A no-op in an
     /// ordinary test run.
@@ -2263,8 +2263,10 @@ pub(crate) mod tests {
             async move {
                 let stream = transport::connect(&local).await.expect("connect");
                 let (reader, mut writer) = stream.into_halves();
-                let delete = slashit_ipc::IpcEnvelope::new(IpcRequest::DeleteTask {
+                // Finishing a Task removes its Checkout through the same held `git`.
+                let delete = slashit_ipc::IpcEnvelope::new(IpcRequest::MoveTask {
                     task_id: task_id.to_string(),
+                    status: "done".to_string(),
                 });
                 slashit_ipc::framing::write_json_frame(&mut writer, &delete).await.unwrap();
                 slashit_ipc::framing::read_frame(reader, MAX_REQUEST_BYTES).await
@@ -2305,7 +2307,10 @@ pub(crate) mod tests {
         let response: IpcResponse = serde_json::from_str(&line).unwrap();
         assert!(response.ok, "{response:?}");
         assert!(!std::path::Path::new(&checkout).exists(), "the checkout is gone");
-        assert!(!ctx.tasks.read().await.contains_key(&task_id));
+        assert_eq!(
+            ctx.tasks.read().await.get(&task_id).map(|t| t.status.clone()),
+            Some(TaskStatus::Done)
+        );
         std::fs::write(root.join("quiesced"), b"").unwrap();
     }
 

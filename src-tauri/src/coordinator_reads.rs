@@ -1187,6 +1187,7 @@ mod tests {
                 mergeable: None,
                 merge_commit: None,
                 head_oid: None,
+                base_ref_name: None,
             },
         );
         let result =

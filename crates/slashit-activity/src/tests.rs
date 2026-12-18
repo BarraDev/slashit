@@ -380,6 +380,20 @@ fn a_rows_kind_name_is_its_stored_type() {
         Kind::CompletedLocally {},
         Kind::IntegratedLocally { target: "main".into(), strategy: "fast_forward".into(), commit: "a".repeat(40) },
         Kind::PrCreateUnconfirmedDiscarded { branch: "task-branch".into(), commit: "a".repeat(40), started_at: t(0) },
+        Kind::MergedDeliveryReconciled {
+            number: 1,
+            merged_head: "a".repeat(40),
+            merge_commit: "b".repeat(40),
+            approved_commit: "c".repeat(40),
+            paths: 2,
+        },
+        Kind::ClosedWithoutDelivery {
+            number: 2,
+            head: None,
+            branch_tip: None,
+            reason: "superseded".into(),
+            superseded_by: None,
+        },
     ];
     let entries: Vec<Entry> =
         kinds.iter().enumerate().map(|(i, kind)| Entry { seq: i as u32 + 1, at: t(1), kind: kind.clone() }).collect();
@@ -788,6 +802,38 @@ fn no_verdict_reports_a_failed_review_as_failed() {
     );
 }
 
+/// A failure belongs to the arrival its run carried into Human Review. A later
+/// arrival with no run of its own (a manual move after the first arrival)
+/// does not inherit that failure, which stays in the history.
+#[test]
+fn no_verdict_does_not_carry_an_earlier_arrivals_failure_into_a_later_one() {
+    let mut entries = Vec::new();
+    record(&mut entries, t(1), Kind::RunStarted { run: 1, addressing_feedback: false });
+    record(
+        &mut entries,
+        t(2),
+        Kind::AiReviewFailed { review: 1, reason: "could not read the changes".into() },
+    );
+    record(&mut entries, t(3), Kind::ReadyForReview { arrival: 1 });
+    assert_eq!(
+        no_verdict(&entries),
+        Some(NoVerdict::Failed("could not read the changes")),
+        "the failure belongs to the arrival its run carried"
+    );
+
+    record(&mut entries, t(4), Kind::Moved { from: Column::PrCreated, to: Column::HumanReview });
+    record(&mut entries, t(5), Kind::ReadyForReview { arrival: 2 });
+    assert_eq!(
+        no_verdict(&entries),
+        None,
+        "arrival 2 ran no review, so the old failure is history only"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(e.kind, Kind::AiReviewFailed { .. })),
+        "the failure stays in the record"
+    );
+}
+
 #[test]
 fn a_discarded_unconfirmed_request_is_the_persons_decision_and_claims_no_proof() {
     let kind = |started: u32| Kind::PrCreateUnconfirmedDiscarded {
@@ -922,4 +968,56 @@ fn the_oldest_tool_rows_are_dropped_first() {
     let expected: Vec<String> = (5..15).map(|i| format!("f{i}")).collect();
     assert_eq!(tools, expected);
     assert_eq!(entries.iter().filter(|e| !e.kind.is_tool()).count(), 190);
+}
+
+#[test]
+fn a_reconciled_merge_is_recorded_once_and_names_its_evidence() {
+    let kind = Kind::MergedDeliveryReconciled {
+        number: 9,
+        merged_head: "a".repeat(40),
+        merge_commit: "b".repeat(40),
+        approved_commit: "c".repeat(40),
+        paths: 1,
+    };
+    let mut entries = Vec::new();
+    assert!(record(&mut entries, t(1), kind.clone()));
+    assert!(!record(&mut entries, t(2), kind), "one reconciliation per pull request");
+    let items = timeline(t(0), [], &entries);
+    let row = items.last().unwrap();
+    assert_eq!(row.kind_name(), "merged_delivery_reconciled");
+    assert_eq!(row.tone(), Tone::Good);
+    let detail = row.detail().unwrap();
+    for short in ["a".repeat(12), "b".repeat(12), "c".repeat(12)] {
+        assert!(detail.contains(&short), "{detail}");
+    }
+    assert!(detail.contains("1 path it changed"), "{detail}");
+    assert!(!closed_without_delivery(&entries));
+}
+
+#[test]
+fn a_closed_without_delivery_decision_never_reads_as_a_delivery() {
+    let mut entries = Vec::new();
+    assert!(record(
+        &mut entries,
+        t(1),
+        Kind::ClosedWithoutDelivery {
+            number: 417,
+            head: Some("a".repeat(40)),
+            branch_tip: Some("d".repeat(40)),
+            reason: "token ghp_0123456789abcdefghijklmnopqrstuvwxyzAB\nsuperseded".into(),
+            superseded_by: Some("https://github.com/o/r/pull/423".into()),
+        },
+    ));
+    assert!(closed_without_delivery(&entries));
+    assert!(!completed_locally(&entries));
+    let items = timeline(t(0), [], &entries);
+    let row = items.last().unwrap();
+    assert_eq!(row.title(), "Closed without delivery");
+    assert_eq!(row.tone(), Tone::Neutral);
+    let detail = row.detail().unwrap();
+    assert!(detail.contains("nothing was delivered"), "{detail}");
+    assert!(detail.contains("pull/423"), "{detail}");
+    assert!(detail.contains(&"d".repeat(12)), "{detail}");
+    assert!(!detail.contains("ghp_0123456789"), "the reason is sanitized: {detail}");
+    assert!(!detail.contains('\n'), "{detail}");
 }

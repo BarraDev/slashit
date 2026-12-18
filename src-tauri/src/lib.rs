@@ -564,6 +564,8 @@ pub fn run() {
             resolve_unconfirmed_pr_create,
             get_unconfirmed_pr_repository,
             complete_task_locally,
+            reconcile_merged_delivery,
+            close_task_without_delivery,
             approve_task_again,
             list_agent_requests,
             decide_agent_request,

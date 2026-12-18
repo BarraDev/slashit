@@ -140,6 +140,36 @@ Rules:
   bookmarks either. The operation log (`jj op log`) already records every
   prior state, and extra bookmarks clutter the shared repository.
 
+### Coordinate parallel deliveries
+
+Before running units in parallel, record each unit's base, the responsibility
+it owns, the shared interfaces or persistence contracts it reads or changes,
+and any unit it depends on. Units are independent when these are disjoint and
+dependent when one unit changes a contract another consumes.
+
+- **File overlap is a signal, not a conflict.** Two units editing the same file
+  conflict only when they change the same behavior, structural boundary, or
+  test expectation. Check the diffs before serializing work, and do not
+  serialize units that merely touch neighboring code.
+- **Semantic conflicts can merge cleanly.** A renamed command, a changed
+  persisted field, a moved type, or an altered invariant can break another unit
+  without any textual conflict. Before integrating, compare each unit with the
+  current base and with recently integrated work, and rerun the validation that
+  applies to the combined result.
+- **Integrate in dependency order.** Integrate a unit before the units built on
+  it. Rebase onto a newer base when the new base changes what the unit depends
+  on, not as a reflex, and validate the rebased result.
+
+Sequence modularization with feature ownership:
+
+- Extract a boundary before a feature when the extraction simplifies that
+  feature. Integrate the feature first when the extraction would disturb an
+  in-flight unit. Run both in parallel only when their behavior and structural
+  ownership are disjoint.
+- Keep mechanical moves (relocating code, renaming modules, splitting files
+  without behavior change) in their own changes, separate from behavior changes,
+  so reviewers can verify each kind on its own.
+
 ## 5. JJ workspace lifecycle
 
 ### Preflight

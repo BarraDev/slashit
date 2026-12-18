@@ -154,7 +154,7 @@ slashit set-model TASK_ID MODEL             # Set the model a Task's runs use
 slashit set-reviewer-model TASK_ID MODEL    # Set the AI Reviewer model (empty clears it)
 slashit set-review-mode TASK_ID manual      # Set how finished runs are reviewed (automatic needs a reviewer)
 slashit set-dependencies TASK_ID DEP_TASK   # Set or clear a structured dependency
-slashit delete TASK_ID                      # Delete task
+slashit delete TASK_ID                      # Refused: delete from the desktop app, which asks first
 slashit queue                               # Queue status
 slashit enqueue TASK_ID                     # Add task to queue
 slashit terminals                           # List active terminals
