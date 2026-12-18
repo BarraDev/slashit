@@ -1059,18 +1059,45 @@ pub(crate) async fn request_changes_bound(
         renumber_column(staged, project_id, task_id, &TaskStatus::Queue, i32::MAX);
         *decided_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
     };
-    let task = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_id, &amend)
-        .await
-        .map_err(|e| {
-            format!("Your feedback was not saved and the task was not queued to run again: {e}")
-        })?
-        .ok_or("Task not found")?;
-    let now = *decided_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let recorded = task.status == TaskStatus::Queue
-        && task.human_review.entries.last().is_some_and(|e| {
-            e.decision == HumanReviewDecision::ChangesRequested && Some(e.decided_at) == now
-        });
-    if !recorded {
+    let landed = |t: &Task| {
+        let now = *decided_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        t.status == TaskStatus::Queue
+            && t.human_review.entries.last().is_some_and(|e| {
+                e.decision == HumanReviewDecision::ChangesRequested && Some(e.decided_at) == now
+            })
+    };
+    let written =
+        crate::lifecycle::commit_task_typed(&state.task.tasks, &state.storage, task_id, &amend)
+            .await;
+    let task = match written {
+        Ok(task) => task.ok_or("Task not found")?,
+        Err(
+            CommitTaskError::Refused(e) | CommitTaskError::Write(RecordWriteError::NotPublished(e)),
+        ) => {
+            return Err(format!(
+                "Your feedback was not saved and the task was not queued to run again: {e}"
+            ));
+        }
+        // The board file holds the write and memory adopted it: say what is in
+        // place, not that nothing happened.
+        Err(CommitTaskError::Write(RecordWriteError::PublishedNotDurable(e))) => {
+            let now = current(state, task_id).await;
+            if !now.as_ref().is_some_and(landed) {
+                return Err(format!(
+                    "The task changed while the feedback was being saved, so nothing was \
+                     recorded and the task was not queued. Saving the board could not be \
+                     confirmed on disk: {e}"
+                ));
+            }
+            crate::lifecycle::supersede_pending_stop(running, task_id);
+            return Err(format!(
+                "Your feedback was recorded and the task is queued to run again, but the change \
+                 could not be confirmed on disk: {e}. Do not request the changes again; if the \
+                 task is back in Human Review after the next start, this change was lost."
+            ));
+        }
+    };
+    if !landed(&task) {
         return Err(
             "The task changed while the feedback was being saved, so nothing was recorded and \
              the task was not queued."

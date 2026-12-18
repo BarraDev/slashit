@@ -286,8 +286,11 @@ mod agent_delivery {
         assert_eq!(saved.human_review.entries.len(), 1);
 
         // A retried click answers the same decision, and changes nothing.
-        let again = fx.person_confirms(id, "other").await.expect("a retried click");
+        let again = fx.person_confirms(id, "fix the lexer instead").await.expect("a retried click");
         assert_eq!(again.request.decision, confirmed.request.decision);
+        let conflicting = fx.person_confirms(id, "other").await.expect_err("different text");
+        assert!(conflicting.contains("different feedback"), "{conflicting}");
+        assert_eq!(fx.saved().await.agent_requests[0].decision, confirmed.request.decision);
         assert!(fx.person(id, false).await.is_err(), "already decided");
         assert_eq!(fx.saved().await.human_review.entries.len(), 1);
         fx.nothing_was_published();

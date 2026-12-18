@@ -2298,3 +2298,106 @@ async fn approving_with_a_pull_request_for_a_linked_task_is_refused_and_records_
     assert!(refused.contains("already has a pull request"), "{refused}");
     assert_eq!(as_value(&local.on_disk()), before);
 }
+
+async fn filed_request(local: &Local, feedback: &str) -> (String, Uuid) {
+    let shown = git(&local.worktree, &["rev-parse", "HEAD"]);
+    let request = crate::commands::agent_requests::create_request(
+        &local.state,
+        local.task_id,
+        crate::domain::agent_request::RequestedOperation::RequestChanges,
+        &shown,
+        "reviewer-bot",
+        Some(feedback),
+    )
+    .await
+    .expect("filed");
+    (shown, request.request.id)
+}
+
+/// A confirmation whose write did not publish leaves the Task, the request and
+/// the Human decision exactly as they were, and says nothing was saved.
+#[tokio::test]
+async fn a_confirmation_that_did_not_publish_changes_nothing() {
+    let local = local_project().await;
+    let (shown, id) = filed_request(&local, "proposed").await;
+    let before = as_value(&current(&local.state, local.task_id).await.unwrap());
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    let refused = request_changes_bound(&local.state, local.task_id, "edited", Some(&shown), Some(id))
+        .await
+        .expect_err("not published");
+    drop(fault);
+    assert!(refused.starts_with("Your feedback was not saved"), "{refused}");
+    assert_eq!(as_value(&current(&local.state, local.task_id).await.unwrap()), before);
+    let disk = local.on_disk();
+    assert_eq!(disk.status, TaskStatus::HumanReview);
+    assert!(disk.human_review.entries.is_empty());
+    assert!(disk.agent_requests.iter().all(|r| r.decision.is_none()));
+}
+
+/// A confirmation published but not confirmed durable is reported as in place:
+/// memory and disk hold the decision and the Queue move, and a replay with the
+/// same text answers with that decision while other text is refused.
+#[tokio::test]
+async fn a_confirmation_published_but_not_durable_reports_it_is_in_place() {
+    let local = local_project().await;
+    let (shown, id) = filed_request(&local, "proposed").await;
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::SyncDirectory,
+        std::io::ErrorKind::Other,
+    );
+    let failed = request_changes_bound(&local.state, local.task_id, "edited", Some(&shown), Some(id))
+        .await
+        .expect_err("unconfirmed");
+    drop(fault);
+    assert!(failed.starts_with("Your feedback was recorded"), "{failed}");
+    assert!(!failed.contains("was not saved"), "{failed}");
+    let memory = current(&local.state, local.task_id).await.unwrap();
+    for task in [&memory, &local.on_disk()] {
+        assert_eq!(task.status, TaskStatus::Queue);
+        assert_eq!(task.human_review.entries.last().unwrap().feedback.as_deref(), Some("edited"));
+        let stored = task.agent_requests.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(stored.decision.as_ref().unwrap().feedback.as_deref(), Some("edited"));
+    }
+
+    let same = crate::commands::agent_requests::decide(&local.state, local.task_id, id, &shown, true, Some(" edited "))
+        .await
+        .expect("identical replay");
+    assert_eq!(same.task.human_review.entries.len(), 1);
+    let other = crate::commands::agent_requests::decide(&local.state, local.task_id, id, &shown, true, Some("different"))
+        .await
+        .expect_err("conflicting replay");
+    assert!(other.contains("different feedback"), "{other}");
+    let after = current(&local.state, local.task_id).await.unwrap();
+    assert_eq!(after.human_review.entries.len(), 1);
+    let stored = after.agent_requests.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(stored.decision.as_ref().unwrap().feedback.as_deref(), Some("edited"));
+}
+
+/// Retained multibyte proposals cannot push the review answer past the
+/// transport frame limit, and the current approval and candidate stay in it.
+#[test]
+fn retained_feedback_is_bounded_in_a_review_answer() {
+    let text = "é".repeat(crate::commands::human_review::MAX_FEEDBACK_CHARS);
+    let mut requests = serde_json::Value::Array(
+        (0..50)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i, "state": if i == 49 { "pending" } else { "confirmed" },
+                    "feedback": text, "decision": { "feedback": text },
+                })
+            })
+            .collect(),
+    );
+    let unbounded = serde_json::to_string(&requests).unwrap().len();
+    assert!(unbounded as u64 > slashit_ipc::protocol::MAX_REQUEST_BYTES);
+    crate::commands::agent_requests::bound_retained_feedback(&mut requests, 256 * 1024);
+    let bounded = serde_json::to_string(&requests).unwrap().len();
+    assert!((bounded as u64) < slashit_ipc::protocol::MAX_REQUEST_BYTES / 2, "{bounded}");
+    let list = requests.as_array().unwrap();
+    assert_eq!(list[49]["feedback"].as_str().unwrap().chars().count(), text.chars().count());
+    assert!(list[0]["feedback"].is_null());
+    assert_eq!(list[0]["feedback_omitted_chars"], text.chars().count());
+}

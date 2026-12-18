@@ -306,6 +306,16 @@ pub(crate) async fn decide(
         if decision.authorized != authorize {
             return Err("This request was already decided.".to_string());
         }
+        // The original decision stands. A replay carrying other edited
+        // feedback is refused instead of being answered as if it had won.
+        if authorize && request.operation == RequestedOperation::RequestChanges {
+            let recorded = decision.feedback.as_deref().map(str::trim);
+            if feedback.map(str::trim) != recorded {
+                return Err("This request was already confirmed with different feedback. The \
+                            original decision stands."
+                    .to_string());
+            }
+        }
         let request = view(&task, request, None);
         return Ok(DecisionOutcome { task, request });
     }
@@ -507,6 +517,45 @@ pub(crate) async fn requests(
     Ok(task.agent_requests.iter().map(|r| view(&task, r, tip.as_deref())).collect())
 }
 
+/// Bytes of retained feedback text one review answer carries for requests and,
+/// separately, for recorded decisions. Fifty retained proposals of
+/// [`human_review::MAX_FEEDBACK_CHARS`] multibyte characters, each also copied
+/// into its decision, would otherwise pass the transport's frame limit and make
+/// the answer, and with it the review preflight, unreadable.
+const REQUEST_FEEDBACK_REPLY_BUDGET: usize = 256 * 1024;
+const DECISION_FEEDBACK_REPLY_BUDGET: usize = 128 * 1024;
+
+/// Replace the feedback text of the oldest retained entries with its length once
+/// `budget` bytes of text have been kept, newest first. The records stay whole
+/// on disk and in the desktop; pending requests are never reduced. An entry
+/// that was reduced says so with `feedback_omitted_chars`.
+pub(crate) fn bound_retained_feedback(entries: &mut serde_json::Value, budget: usize) {
+    use serde_json::Value;
+    let Some(list) = entries.as_array_mut() else { return };
+    let mut kept = 0usize;
+    for entry in list.iter_mut().rev() {
+        let pending = entry.get("state").and_then(Value::as_str) == Some("pending");
+        let cost: usize = [entry.get("feedback"), entry.pointer("/decision/feedback")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::len)
+            .sum();
+        if pending || kept + cost <= budget {
+            kept += cost;
+            continue;
+        }
+        let mut chars = 0;
+        for path in ["/feedback", "/decision/feedback"] {
+            if let Some(slot) = entry.pointer_mut(path) {
+                chars = chars.max(slot.as_str().map_or(0, |t| t.chars().count()));
+                *slot = Value::Null;
+            }
+        }
+        entry["feedback_omitted_chars"] = Value::from(chars);
+    }
+}
+
 /// What an agent can know about a task's review. Reads only.
 pub(crate) async fn review_state(
     state: &crate::AppState,
@@ -525,7 +574,13 @@ pub(crate) async fn review_state(
         Err(e) => (None, Some(e)),
     };
     let tip = approval.as_ref().and_then(|a| a.branch_tip.as_deref());
-    let requests: Vec<_> = task.agent_requests.iter().map(|r| view(&task, r, tip)).collect();
+    let mut requests = serde_json::to_value(
+        task.agent_requests.iter().map(|r| view(&task, r, tip)).collect::<Vec<_>>(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut decisions = serde_json::to_value(&task.human_review.entries).map_err(|e| e.to_string())?;
+    bound_retained_feedback(&mut requests, REQUEST_FEEDBACK_REPLY_BUDGET);
+    bound_retained_feedback(&mut decisions, DECISION_FEEDBACK_REPLY_BUDGET);
     Ok(serde_json::json!({
         "task_id": task.id,
         "title": task.title,
@@ -534,7 +589,7 @@ pub(crate) async fn review_state(
         "ai_review": task.qa_signoff,
         "approval": approval,
         "approval_error": approval_error,
-        "decisions": task.human_review.entries,
+        "decisions": decisions,
         "requests": requests,
     }))
 }
