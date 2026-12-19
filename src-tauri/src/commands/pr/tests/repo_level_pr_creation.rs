@@ -16707,6 +16707,82 @@ esac"#
         }
     }
 
+    const OTHER_PR_URL: &str = "https://github.com/testorg/testrepo/pull/7";
+
+    async fn link_task(state: &crate::AppState, task_id: Uuid, url: &str) {
+        let url = url.to_string();
+        crate::lifecycle::record(&state.task.tasks, &state.storage, task_id, &move |staged| {
+            staged.get_mut(&task_id).expect("the seeded task").pr_url = Some(url.clone());
+        })
+        .await
+        .expect("the link is recorded");
+    }
+
+    /// (a) An empty listing is no reason to open a second pull request
+    /// while the task is linked to one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_listing_with_a_linked_pr_is_refused_before_any_mutation() {
+        let (repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+        link_task(&state, task_id, OTHER_PR_URL).await;
+
+        let error = create(&state, task_id, None)
+            .await
+            .expect_err("the linked pull request is not replaced");
+
+        assert!(error.contains(OTHER_PR_URL), "{error}");
+        assert_eq!(gh.creates(), 0, "{}", gh.fake.invocations());
+        assert_eq!(repo.remote_has_branch(BRANCH), None, "nothing was pushed");
+        let task = in_memory(&state, task_id).await;
+        assert_eq!(task.pr_url.as_deref(), Some(OTHER_PR_URL));
+        assert_eq!(task.pr_create_unconfirmed, None);
+    }
+
+    /// (b) Discovery naming another pull request than the linked one is
+    /// refused, and the link is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_of_a_different_pr_than_the_linked_one_is_refused() {
+        let (repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+        gh.set("created", "");
+        link_task(&state, task_id, OTHER_PR_URL).await;
+
+        let error = create(&state, task_id, None)
+            .await
+            .expect_err("the link is not overwritten");
+
+        assert!(error.contains(OTHER_PR_URL) && error.contains(PR_URL), "{error}");
+        assert_eq!(gh.creates(), 0, "{}", gh.fake.invocations());
+        assert_eq!(repo.remote_has_branch(BRANCH), None, "nothing was pushed");
+        assert_eq!(
+            in_memory(&state, task_id).await.pr_url.as_deref(),
+            Some(OTHER_PR_URL)
+        );
+    }
+
+    /// (c) With no linked pull request, first publication still opens one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_publication_without_a_linked_pr_still_opens_one() {
+        let (_repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+        assert_eq!(create(&state, task_id, None).await.as_deref(), Ok(PR_URL));
+        assert_eq!(gh.creates(), 1, "{}", gh.fake.invocations());
+        assert_delivered(&state, task_id).await;
+    }
+
+    /// (d) Discovery naming the linked pull request is the supported
+    /// same-pull-request path and still succeeds, with no second one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discovery_of_the_linked_pr_still_publishes_to_it() {
+        let (_repo, _sha, gh, state, _tmp, task_id, _bin) = setup().await;
+        gh.set("created", "");
+        link_task(&state, task_id, PR_URL).await;
+
+        assert_eq!(create(&state, task_id, None).await.as_deref(), Ok(PR_URL));
+        assert_eq!(gh.creates(), 0, "{}", gh.fake.invocations());
+        assert_eq!(
+            in_memory(&state, task_id).await.pr_url.as_deref(),
+            Some(PR_URL)
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_empty_pr_listing_cannot_bypass_an_unresolved_publication() {
         let (repo, sha, gh, state, _tmp, task_id, _bin) = setup().await;
