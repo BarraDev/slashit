@@ -3223,7 +3223,7 @@ fn KanbanColumn(
                     "min-w-[200px] w-[200px] min-[1000px]:min-w-[240px] min-[1000px]:w-[240px] h-full min-h-0 flex-shrink-0 snap-start"
                 };
                 format!(
-                    "{size} rounded-xl border-2 transition-all duration-300 flex flex-col {} {}",
+                    "{size} rounded-xl border-2 transition-[border-color,box-shadow,transform] duration-300 flex flex-col {} {}",
                     if is_drag_over {
                         format!("border-white/30 {} scale-[1.01] shadow-xl", column_bg)
                     } else {
