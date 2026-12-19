@@ -38,6 +38,9 @@ const DEFAULT_BRANCH: &str = "trunk-xyz";
 
 struct Environment {
     _root: TempDir,
+    /// The `jj` found on the original `PATH`, so fixtures stay buildable while
+    /// a world puts a recording fake first.
+    jj: Option<PathBuf>,
 }
 
 static ENVIRONMENT: LazyLock<Environment> = LazyLock::new(|| {
@@ -70,7 +73,12 @@ static ENVIRONMENT: LazyLock<Environment> = LazyLock::new(|| {
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         std::env::set_var("JJ_CONFIG", &jj_config);
     }
-    Environment { _root: root }
+    let jj = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("jj"))
+            .find(|candidate| candidate.is_file())
+    });
+    Environment { _root: root, jj }
 });
 
 fn run(program: &str, dir: &Path, args: &[&str]) -> String {
@@ -95,7 +103,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn jj(dir: &Path, args: &[&str]) -> String {
     let mut all = vec!["--color=never"];
     all.extend_from_slice(args);
-    run("jj", dir, &all)
+    let real = ENVIRONMENT.jj.as_ref().expect("jj is installed");
+    run(&real.to_string_lossy(), dir, &all)
 }
 
 /// Every ref and `HEAD` of a repository: what a mutation of it would change.
@@ -129,11 +138,45 @@ fn fingerprint(repo: &Path) -> String {
 struct World {
     tmp: TempDir,
     app: tauri::App<tauri::test::MockRuntime>,
+    /// Experimental Jujutsu support is a process-wide gate, set when the
+    /// application state starts from this world's own `features.toml`. Worlds
+    /// therefore run one at a time, so no test sees another's gate; the
+    /// production default (off) is never overridden.
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    paths: Arc<AppPaths>,
+    /// With the gate off: a `jj` that records every start and fails, first on
+    /// `PATH`, so any execution is observable whether or not Jujutsu is installed.
+    fake_jj_log: Option<PathBuf>,
+    original_path: Option<std::ffi::OsString>,
+}
+
+static GATE: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(path) = self.original_path.take() {
+            // Safety: worlds are serialized by `GATE`, which this still holds.
+            unsafe { std::env::set_var("PATH", path) };
+        }
+    }
 }
 
 impl World {
+    /// Experimental Jujutsu support enabled through this world's own
+    /// `features.toml`.
     async fn new() -> Self {
+        Self::with_jj(true).await
+    }
+
+    /// The production default: experimental Jujutsu support off.
+    async fn jj_disabled() -> Self {
+        Self::with_jj(false).await
+    }
+
+    async fn with_jj(jj_enabled: bool) -> Self {
         LazyLock::force(&ENVIRONMENT);
+        let gate = GATE.clone().lock_owned().await;
         let tmp = TempDir::new().unwrap();
         let paths = Arc::new(AppPaths::with_roots(
             tmp.path().join("config"),
@@ -141,7 +184,52 @@ impl World {
             tmp.path().join("cache"),
             tmp.path().join("runtime"),
         ));
-        let (mut state, _) = slashit_ui_lib::app_core::build_state_with_paths(paths)
+        let mut world = World {
+            tmp,
+            app: tauri::test::mock_app(),
+            _gate: gate,
+            paths,
+            fake_jj_log: None,
+            original_path: None,
+        };
+        world.start(jj_enabled).await;
+        world
+    }
+
+    /// Start the application state over this world's state root, with the
+    /// gate configured the way a user's `features.toml` would.
+    async fn start(&mut self, jj_enabled: bool) {
+        let mut flags = slashit_ui_lib::config::features::FeatureFlags::default();
+        assert!(flags.set("experimental_jj", jj_enabled));
+        flags
+            .save(&self.paths)
+            .expect("isolated feature configuration");
+        if jj_enabled {
+            if let Some(path) = self.original_path.take() {
+                // Safety: worlds are serialized by `GATE`.
+                unsafe { std::env::set_var("PATH", path) };
+            }
+        } else if self.original_path.is_none() {
+            let bin = self.tmp.path().join("fake-bin");
+            fs::create_dir_all(&bin).unwrap();
+            let log = self.tmp.path().join("jj-invocations.log");
+            let script = bin.join("jj");
+            fs::write(
+                &script,
+                format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 97\n", log.display()),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let old = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs = vec![bin];
+            dirs.extend(std::env::split_paths(&old));
+            // Safety: worlds are serialized by `GATE`.
+            unsafe { std::env::set_var("PATH", std::env::join_paths(dirs).unwrap()) };
+            self.original_path = Some(old);
+            self.fake_jj_log = Some(log);
+        }
+        let (mut state, _) = slashit_ui_lib::app_core::build_state_with_paths(self.paths.clone())
             .await
             .expect("state");
         // Not about disk pressure: independent of the host's free space.
@@ -151,7 +239,19 @@ impl World {
         slashit_ui_lib::test_helpers::attach_test_executor(&state);
         let app = tauri::test::mock_app();
         app.manage(state);
-        World { tmp, app }
+        self.app = app;
+    }
+
+    /// Reopen the application over the same state root with the gate changed:
+    /// what quitting and starting SlashIt after toggling the setting does.
+    async fn restart(&mut self, jj_enabled: bool) {
+        self.start(jj_enabled).await;
+    }
+
+    /// Every time `jj` was started while the gate was off.
+    fn jj_invocations(&self) -> String {
+        let log = self.fake_jj_log.as_ref().expect("a jj-disabled world");
+        fs::read_to_string(log).unwrap_or_default()
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -773,4 +873,144 @@ async fn a_colocated_jj_repository_whose_trunk_names_a_bookmark_captures_it() {
     assert_eq!(report["project_base"], "stable", "{report:#}");
     let task = world.start_task(&project).await.expect("task starts");
     assert_eq!(task.base_commit.as_deref(), Some(stable.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// Experimental Jujutsu support disabled: the production default.
+// ---------------------------------------------------------------------------
+
+/// Every file under `dir` (path and bytes), `.git` and `.jj` included: what a
+/// change to the repository would alter.
+fn digest(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
+            // Git's own index is refreshed by read-only `git` commands.
+            if name == ".git/index" || name.ends_with("/index.lock") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push((name, fs::read(&path).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// A colocated Jujutsu repository, with the gate off, is still identified as
+/// one; its Task Checkouts are refused truthfully, `jj` is never started, and
+/// nothing in the repository changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_colocated_jj_repository_is_refused_truthfully_when_experimental_jj_is_disabled() {
+    let mut world = World::new().await;
+    let repo = world.dir("jj-repo");
+    fs::write(repo.join("lib.rs"), "// base\n").unwrap();
+    jj(&repo, &["git", "init", "--colocate"]);
+    jj(&repo, &["describe", "-m", "base"]);
+    jj(&repo, &["bookmark", "create", "trunk", "-r", "@"]);
+    jj(&repo, &["new"]);
+    fs::write(repo.join("wip.rs"), "// work in progress\n").unwrap();
+    jj(&repo, &["status"]);
+    // An existing Project, registered while support was enabled.
+    let project = world.register(&repo, None).await.unwrap();
+    let before = digest(&repo);
+
+    // Reopened with the production default.
+    world.restart(false).await;
+    let report = world.readiness(&project).await;
+    assert_eq!(report["vcs"]["kind"], "jj_colocated", "identity is kept: {report:#}");
+    let blocked = report["blocked"].as_str().expect("blocked");
+    assert!(blocked.contains("experimental Jujutsu support is disabled"), "{blocked}");
+    assert!(!blocked.contains("  "), "no stray whitespace: {blocked}");
+    let refused = world.start_task(&project).await.expect_err("refused");
+    assert!(
+        refused.contains("experimental Jujutsu support is disabled") && refused.contains("experimental_jj"),
+        "{refused}"
+    );
+    let state = world.state();
+    assert_eq!(state.project.projects.read().await.len(), 1, "the Project is still there");
+    drop(state);
+
+    assert_eq!(digest(&repo), before, "no byte of the repository changed");
+    assert_eq!(world.jj_invocations(), "", "jj was never started");
+    assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+}
+
+/// A Jujutsu repository whose Git store is inside `.jj` is refused for the
+/// disabled gate (not converted to Git, not colocated).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jj_only_repository_is_refused_and_not_converted_when_experimental_jj_is_disabled() {
+    let mut world = World::new().await;
+    let repo = world.dir("jj-only");
+    fs::write(repo.join("lib.rs"), "// base\n").unwrap();
+    jj(&repo, &["git", "init", "--no-colocate"]);
+    jj(&repo, &["describe", "-m", "base"]);
+    let project = world.register(&repo, None).await.unwrap();
+    let before = digest(&repo);
+
+    world.restart(false).await;
+    let report = world.readiness(&project).await;
+    assert_eq!(report["vcs"]["kind"], "jj_not_colocated", "{report:#}");
+    let refused = world.start_task(&project).await.expect_err("refused");
+    assert!(refused.contains("experimental Jujutsu support is disabled"), "{refused}");
+    assert!(!repo.join(".git").exists(), "no Git repository was created");
+    assert_eq!(digest(&repo), before);
+    assert_eq!(world.jj_invocations(), "");
+}
+
+/// Registering a Jujutsu folder while the gate is off works (the Project is
+/// kept, never inaccessible), and the Initialize action never creates a
+/// Jujutsu repository, while Git initialization still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn initialization_never_creates_jujutsu_when_experimental_jj_is_disabled() {
+    let world = World::jj_disabled().await;
+    let folder = world.dir("plain");
+    fs::write(folder.join("notes.md"), "notes\n").unwrap();
+    let project = world.register(&folder, None).await.unwrap();
+
+    let refused = slashit_ui_lib::commands::initialize_project_vcs(
+        GuiMutation::untracked(),
+        world.state(),
+        project.clone(),
+        serde_json::from_value(Value::String("jujutsu".into())).unwrap(),
+        None,
+    )
+    .await
+    .expect_err("jujutsu initialization is refused");
+    assert!(refused.contains("experimental"), "{refused}");
+    assert!(!folder.join(".jj").exists() && !folder.join(".git").exists());
+
+    slashit_ui_lib::commands::initialize_project_vcs(
+        GuiMutation::untracked(),
+        world.state(),
+        project.clone(),
+        serde_json::from_value(Value::String("git".into())).unwrap(),
+        Some(1),
+    )
+    .await
+    .expect("git initialization works");
+    assert!(folder.join(".git").is_dir() && !folder.join(".jj").exists());
+    assert_eq!(world.jj_invocations(), "");
+}
+
+/// Ordinary Git runs its whole checkout lifecycle with a `jj` on `PATH` that
+/// fails and records every start: it is never started.
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_git_runs_tasks_without_starting_jj_when_experimental_jj_is_disabled() {
+    let world = World::jj_disabled().await;
+    let repo = world.dir("git-repo");
+    git_repo(&repo);
+    let project = world.register(&repo, None).await.unwrap();
+    let report = world.readiness(&project).await;
+    assert_eq!(report["vcs"]["kind"], "git", "{report:#}");
+    let task = world.start_task(&project).await.expect("task starts");
+    let worktree = task.worktree_path.clone().expect("a checkout");
+    assert!(Path::new(&worktree).join("README.md").is_file());
+    assert_eq!(world.jj_invocations(), "", "jj was never started");
 }

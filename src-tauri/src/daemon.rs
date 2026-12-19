@@ -198,9 +198,8 @@ pub async fn run(options: DaemonOptions) -> anyhow::Result<()> {
             }
         }
 
-        let mut flags = state.features.write().await;
-        resolved.apply_to(&mut flags);
-        drop(flags);
+        crate::config::features::apply_overrides(&state.features, &resolved, &crate::worktree::vcs::EXPERIMENTAL_JJ)
+            .await;
 
         Some(info)
     };

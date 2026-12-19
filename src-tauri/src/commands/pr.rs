@@ -249,6 +249,12 @@ fn jj_exact_bookmark_revset(branch: &str) -> String {
 /// still finds the outer workspace, but a bookmark of the same name there is
 /// a different branch.
 async fn is_jj_repo(working_dir: &str) -> bool {
+    // With experimental Jujutsu support off, `jj` is never started: the
+    // Jujutsu publication paths below stay unreachable, and Task Checkouts of
+    // a Jujutsu repository are refused before a branch can be published.
+    if !crate::worktree::vcs::experimental_jj_enabled() {
+        return false;
+    }
     let in_jj = crate::host_process::tokio_command(program("jj"))
         .args(["root"])
         .current_dir(working_dir)
@@ -259,6 +265,24 @@ async fn is_jj_repo(working_dir: &str) -> bool {
         .unwrap_or(false);
     in_jj
         && !matches!(git_and_jj_roots(working_dir).await, Some((git, jj)) if git != jj && git.starts_with(&jj))
+}
+
+/// Refuses a Jujutsu repository root while experimental Jujutsu support is off.
+///
+/// [`is_jj_repo`] answers `false` with the gate off, and its callers read that
+/// as "Git", so every publication path that would then push, export or rewrite
+/// from the repository root asks here first: a Jujutsu workspace is never
+/// handed Git semantics. A Task Checkout is a Git worktree with no `.jj` of its
+/// own and is not refused; this is the same marker `vcs::detect` uses.
+fn ensure_jj_not_disabled(working_dir: &str) -> Result<(), String> {
+    ensure_jj_not_disabled_with(working_dir, crate::worktree::vcs::experimental_jj_enabled())
+}
+
+fn ensure_jj_not_disabled_with(working_dir: &str, jj_enabled: bool) -> Result<(), String> {
+    if !jj_enabled && std::path::Path::new(working_dir).join(".jj").is_dir() {
+        return Err(crate::worktree::vcs::jj_disabled_message(working_dir));
+    }
+    Ok(())
 }
 
 /// Git's top level and the jj workspace root for `working_dir`, both
@@ -372,6 +396,7 @@ async fn rewrite_branch_tip_author(
     new_email: &str,
 ) -> Result<(), String> {
     let branch = checked_task_branch(branch)?;
+    ensure_jj_not_disabled(working_dir)?;
     if is_jj_repo(working_dir).await {
         let author = format!("{} <{}>", plan.author_name, new_email);
         run_cmd(
@@ -12034,6 +12059,7 @@ async fn push_task_branch(
 ) -> Result<String, PushFailure> {
     use PushFailure::{NotSent, Rejected, Unconfirmed};
     let branch = checked_task_branch(branch).map_err(NotSent)?;
+    ensure_jj_not_disabled(working_dir).map_err(NotSent)?;
     let mut git_args: Vec<String> = Vec::new();
     if is_jj_repo(working_dir).await {
         run_cmd(
@@ -12148,6 +12174,7 @@ async fn push_commit_gated(
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<String, String> {
     let branch = checked_task_branch(branch)?;
+    ensure_jj_not_disabled(working_dir)?;
     if is_jj_repo(working_dir).await {
         run_cmd(
             "jj",
@@ -12277,6 +12304,7 @@ pub(crate) async fn task_branch_tip(
 ) -> Result<Option<String>, String> {
     let branch = task_branch(state, task_id).await?;
     let working_dir = resolve_repository_dir(state, task_id).await?;
+    ensure_jj_not_disabled(&working_dir)?;
     if is_jj_repo(&working_dir).await {
         run_cmd(
             "jj",
@@ -12495,6 +12523,23 @@ async fn jj_backing_git_dir(working_dir: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_jj_root_is_refused_with_the_gate_off_and_a_git_checkout_is_not() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let jj_root = temp.path().join("jj");
+        std::fs::create_dir_all(jj_root.join(".jj")).unwrap();
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let jj_root = jj_root.to_string_lossy().to_string();
+        let checkout = checkout.to_string_lossy().to_string();
+
+        let refusal = super::ensure_jj_not_disabled_with(&jj_root, false).unwrap_err();
+        assert!(refusal.contains("experimental_jj"), "{refusal}");
+        assert!(super::ensure_jj_not_disabled_with(&jj_root, true).is_ok());
+        assert!(super::ensure_jj_not_disabled_with(&checkout, false).is_ok());
+        assert!(temp.path().join("jj/.jj").is_dir(), "nothing was changed");
+    }
+
     use super::*;
     use crate::domain::task::ExternalRef;
     use crate::test_helpers::create_test_task;
