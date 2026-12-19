@@ -8,19 +8,50 @@ repeat them.
 
 Each step is labelled:
 
-- **[CLI]** runs the `slashit` command in a terminal.
-- **[GUI]** needs the desktop app's window. The daemon (`slashitd`) has no window.
+- **[GUI]** needs the desktop app's window.
+- **[CLI]** runs the `slashit` command in a terminal. It needs the CLI installed.
 - **[SHELL]** is any other shell command, such as installing a package.
 
 Steps marked **GUI gate** cannot be done from the CLI. Stop there until you have
 done them in the desktop app.
 
-## 1. Install [SHELL]
+## Which path to take
+
+- **Desktop-first (no CLI needed).** Use the desktop app for everything. This works
+  on every installer, including the AppImage, macOS and Windows, which do not
+  include the CLI. Go to [Path A](#path-a-desktop-only).
+- **CLI path.** Use the desktop app for the steps marked GUI, and `slashit` for
+  the rest. You need the CLI, which the `.deb` and `.rpm` packages install. Go to
+  [Path B](#path-b-with-the-cli).
+
+Both paths need the desktop app or the daemon running, because the CLI talks to
+a running instance.
+
+## Path A: desktop only
+
+Every step here is **[GUI]**.
+
+1. Launch SlashIt. Follow [`installation.md`](installation.md) for your platform.
+2. Click **Add project** in the project rail, choose **Open Folder** and select a
+   local Git repository. Choose **Create Project** to start from a new folder.
+3. Create a Task on the board for that Project.
+4. Open the Task's card menu and choose **Add to Queue**, or open the Task Drawer
+   and use **Start**. The Task then runs in its own Task Checkout.
+5. Watch the Task. When the run finishes it moves to AI Review or Human Review.
+6. Review it in the Task Drawer: read the diff, then approve or request changes.
+   Opening a pull request needs `gh` (see step 6 of Path B).
+
+Path A is complete when the Task has a finished run and you have made a review
+decision in the Task Drawer.
+
+## Path B: with the CLI
+
+### 1. Install [SHELL]
 
 Follow [`installation.md`](installation.md) for your platform. SlashIt needs
 `git` on the machine. It does not need Jujutsu.
 
-## 2. Validate the install [SHELL]
+### 2. Validate the install [SHELL]
 
 The command depends on which package you installed.
 
@@ -30,33 +61,36 @@ The command depends on which package you installed.
 | AppImage, macOS or Windows | Build the CLI from source, then `./target/release/slashit --version` | These installers do not include the CLI. Run `cargo build -p slashit --release` in a checkout of the repository. |
 
 `slashit --version` prints `slashit` followed by the version. If the command is
-not found, the CLI is not installed on this machine. The validate step does not
-show that the app itself launches. Launch the app to check that (see step 3).
+not found, the CLI is not installed on this machine. Use [Path A](#path-a-desktop-only)
+instead, or build the CLI as shown above. The validate step does not show that
+the app itself launches. Launch the app to check that (see step 3).
 
-## 3. Start the app or the daemon
+### 3. Start the app or the daemon
 
 Choose one.
 
 - **[GUI]** Start the SlashIt desktop app. It runs the queue and the IPC server
   in its window.
 - **[SHELL]** Start the headless daemon with `slashitd` in a terminal. It runs
-  the queue and the IPC server with no window. The Linux packages install it;
-  elsewhere, build it with `cargo build -p slashit-ui --bin slashitd --release`.
+  the queue and the IPC server with no window. If `slashitd` is not on your
+  `PATH`, build it with `cargo build -p slashit-ui --bin slashitd --release`.
+  [`installation.md`](installation.md) states which packages include it.
   Because the daemon has no window, review, approval and pull request steps need
   the desktop app (see step 8).
 
-## 4. Check that an instance answers [CLI]
+### 4. Check that an instance answers [CLI]
 
 ```bash
-slashit ping
+slashit ping                      # reports which instance answered, and its endpoint
+slashit daemon status             # reports whether a headless daemon is the one answering
 ```
 
-`ping` reports which instance answered (the desktop app or the daemon) and on
-which endpoint. If nothing is running, it prints
-`SlashIt is not running` and exits with status 1. Use `--wait` to wait for the
-app to start (the default wait is 30 seconds; `--timeout` changes it).
+If nothing is running, `slashit ping` prints
+`Error: SlashIt is not running` and exits with status 1. Start the app or the
+daemon, or use `--wait` to wait for it to start. The default wait is 30 seconds;
+`--timeout SECONDS` changes it.
 
-## 5. Open a local Git Project [GUI]
+### 5. Open a local Git Project [GUI]
 
 **GUI gate.** The CLI has no verb that creates a Project. Create one in the
 desktop app.
@@ -74,10 +108,11 @@ Once the Project exists, list it from the CLI and keep its ID:
 slashit projects                  # [CLI] the first column is the Project ID
 ```
 
-## 6. Check provider availability [CLI]
+### 6. Check provider availability
 
-A Task runs on one coding provider. A new Task uses Claude Code. No `slashit`
-verb sets a Task's provider, so choose OpenCode for a Task in the desktop app.
+A Task runs on one coding provider. A new Task uses Claude Code. The `slashit`
+CLI has no verb that sets a Task's provider, so choose OpenCode for a Task in
+the desktop app's Task editor.
 
 - **Claude Code (default).** SlashIt starts the `claude` program on your
   machine. Install Claude Code and sign in to it before you run a Task.
@@ -96,30 +131,30 @@ slashit models                    # [CLI] add --provider claude or --provider op
 This lists catalog entries only. SlashIt does not check provider authentication
 from the command line, so a model in this list does not show that you can use it.
 
-## 7. Create and queue a first Task [CLI]
+### 7. Create and queue a first Task [CLI]
 
 ```bash
 slashit create --project PROJECT_ID "Add a short note to the README"
-slashit tasks --project PROJECT_ID     # [CLI] find the new Task's ID
-slashit enqueue TASK_ID                # [CLI] add the Task to the queue
-slashit queue                          # [CLI] show the queue
+slashit tasks --project PROJECT_ID     # find the new Task's ID
+slashit enqueue TASK_ID                # add the Task to the queue
+slashit queue                          # show the queue
 ```
 
 Replace `PROJECT_ID` with the Project ID from step 5. `create` takes an optional
 `--description`, `--priority` and `--review-mode` (`manual` or `automatic`). The
 default review mode is `automatic`. An automatic Task with no AI Reviewer model
 does not start an AI Review. Its finished run waits in Human Review with that
-skip recorded. Task arguments also accept a unique prefix of the ID. A prefix that matches more
-than one Task is refused.
+skip recorded. Task arguments also accept a unique prefix of the ID. A prefix that
+matches more than one Task is refused.
 
 Follow the run:
 
 ```bash
-slashit runs TASK_ID                   # [CLI] recent execution evidence
-slashit inspect TASK_ID                # [CLI] the Task's full record as JSON
+slashit runs TASK_ID                   # recent execution evidence
+slashit inspect TASK_ID                # the Task's full record as JSON
 ```
 
-## 8. Review and deliver the change [GUI]
+### 8. Review and deliver the change [GUI]
 
 **GUI gate.** This is desktop only.
 
@@ -135,9 +170,9 @@ From the CLI you can read the review and delivery state, but you cannot approve
 or publish:
 
 ```bash
-slashit review TASK_ID                 # [CLI] review state as JSON (read-only)
-slashit delivery TASK_ID               # [CLI] delivery state as JSON (read-only)
-slashit pr-review TASK_ID              # [CLI] PR Comment Review findings (read-only)
+slashit review TASK_ID                 # review state as JSON (read-only)
+slashit delivery TASK_ID               # delivery state as JSON (read-only)
+slashit pr-review TASK_ID              # PR Comment Review findings (read-only)
 ```
 
 `slashit request` and `slashit request-changes` file a request only. A person
