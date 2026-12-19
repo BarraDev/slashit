@@ -590,6 +590,10 @@ async fn restack_reserved(
                 .to_string(),
         );
     };
+    if plan.rewrites {
+        // Refuse before the restack is even recorded as pending.
+        ensure_jj_not_disabled(&plan.working_dir)?;
+    }
     if !plan.rewrites {
         let Some(pr_number) = plan.pr_number else {
             return Err(
@@ -712,6 +716,9 @@ async fn advance(
     mut pending: PendingRepublish,
     reservation: &Option<crate::queue::PrHelperLease>,
 ) -> Result<RepublishOutcome, String> {
+    // Before any rewrite, backup ref or push, for an initial and a resumed
+    // restack alike. Discard does not come through here and stays available.
+    ensure_jj_not_disabled(&ctx.working_dir)?;
     let repo = Path::new(&ctx.working_dir);
     let branch = ctx.branch.as_str();
     let branch_ref = format!("refs/heads/{branch}");

@@ -13,9 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `jj`, hides the Jujutsu choices when creating a Project, and refuses a
   Jujutsu repository (for example for Task Checkouts) with a message that says
   how to enable it. Existing Jujutsu repositories and Projects are not changed
-  or converted. Opt in under Settings > Jujutsu, with
-  `SLASHIT_FEATURE_EXPERIMENTAL_JJ=1`, or `slashit features`. Git needs no `jj`
-  installed.
+  or converted. Opt in under Settings > Jujutsu, or start the daemon with
+  `slashitd --feature experimental_jj=true` (`slashit features` only shows the
+  current state). Git needs no `jj` installed.
 
 ### Added
 

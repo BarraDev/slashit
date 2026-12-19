@@ -89,6 +89,11 @@ pub async fn task_diff(working_dir: &str, base_commit: Option<&str>) -> Result<T
     // nothing if that ever changes. Only a *successful* jj exit is trusted;
     // an inapplicable jj (no repo found) must not be mistaken for "ran
     // successfully and found nothing".
+    // A JJ workspace with the experimental gate off is refused, never diffed
+    // with Git semantics.
+    if !super::vcs::experimental_jj_enabled() && Path::new(working_dir).join(".jj").exists() {
+        return Err(TaskDiffError::Failed(super::vcs::jj_disabled_message(working_dir)));
+    }
     if let Some(diff) = jj_task_diff(working_dir).await {
         return Ok(diff);
     }

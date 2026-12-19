@@ -115,11 +115,24 @@ pub fn Settings(
     let jj_error = RwSignal::new(None::<String>);
     // One toggle at a time, and the box always shows what the backend reports.
     let jj_pending = RwSignal::new(false);
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Ok(flags) = crate::services::feature_service::get_feature_flags().await {
-            jj_enabled.set(crate::services::feature_service::experimental_jj_from(&flags));
-        }
-    });
+    // None until loaded; Some(error) when the effective value is unknown, so the
+    // unchecked default is never presented as the backend's value.
+    let jj_load_error = RwSignal::new(None::<String>);
+    let jj_loading = RwSignal::new(true);
+    let load_flags = move || {
+        jj_loading.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match crate::services::feature_service::get_feature_flags().await {
+                Ok(flags) => {
+                    jj_enabled.set(crate::services::feature_service::experimental_jj_from(&flags));
+                    jj_load_error.set(None);
+                }
+                Err(e) => jj_load_error.set(Some(e)),
+            }
+            jj_loading.set(false);
+        });
+    };
+    load_flags();
 
     // Repository and Storage act on one Project. Outside Project context they are
     // hidden rather than shown as Workspace settings. A Project removed or
@@ -263,7 +276,16 @@ pub fn Settings(
                                         <div>
                                             <h2 class="text-lg font-semibold text-white/90 mb-4">"Jujutsu (experimental)"</h2>
                                             <div class="space-y-4">
-                                                <div class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20">
+                                                {move || jj_load_error.get().map(|e| view! {
+                                                    <div class="p-4 rounded-xl bg-red-500/10 border border-red-500/20" data-testid="experimental-jj-unavailable">
+                                                        <p class="text-sm text-red-300">"The experimental Jujutsu setting is unavailable: its current value could not be loaded. "{e}</p>
+                                                        <button class="mt-2 text-sm underline text-white/80" data-testid="experimental-jj-retry"
+                                                            prop:disabled=move || jj_loading.get()
+                                                            on:click=move |_| load_flags()>"Retry"</button>
+                                                    </div>
+                                                })}
+                                                <div class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20"
+                                                    style:display=move || if jj_load_error.get().is_some() { "none" } else { "block" }>
                                                     <label class="flex items-start gap-3 cursor-pointer">
                                                         <input type="checkbox" data-testid="experimental-jj-toggle"
                                                             prop:checked=move || jj_enabled.get()
@@ -296,8 +318,8 @@ pub fn Settings(
                                                             <span class="block text-sm text-white/60 mt-1">
                                                                 "Git is the supported workflow. Jujutsu is experimental and off by default: while it is off, SlashIt never runs jj and refuses Jujutsu repositories without changing them. Applies immediately; it is also the feature flag "
                                                                 <code class="text-xs font-mono">"experimental_jj"</code>
-                                                                " (environment: "
-                                                                <code class="text-xs font-mono">"SLASHIT_FEATURE_EXPERIMENTAL_JJ=1"</code>
+                                                                " (daemon: "
+                                                                <code class="text-xs font-mono">"slashitd --feature experimental_jj=true"</code>
                                                                 ")."
                                                             </span>
                                                         </span>
