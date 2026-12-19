@@ -1156,6 +1156,10 @@ pub struct PrStatus {
     pub failing_check_count: u32,
     pub review_decision: Option<ReviewDecision>,
     pub mergeable: Option<Mergeability>,
+    /// The full head commit GitHub reported; what a closed-unmerged
+    /// disposition is confirmed against.
+    #[serde(default)]
+    pub head_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

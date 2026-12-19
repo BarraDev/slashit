@@ -238,6 +238,16 @@ pub(crate) async fn set_task_status(
         if let Some(old_status) = &previous {
             refuse_unconfirmed_close(old_status, close_without_merge)?;
         }
+        if let Some(refusal) = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .and_then(Task::done_move_refusal)
+        {
+            return Err(refusal);
+        }
         let moves = previous.is_some_and(|old| old != TaskStatus::Done);
         return match crate::lifecycle::terminalize_leased(
             terminalize_ctx(state),
@@ -1181,6 +1191,16 @@ pub async fn reorder_task(
 
     if effect == StatusTransitionEffect::CleanUpWorktree {
         refuse_unconfirmed_close(&old_status, close_without_merge)?;
+        if let Some(refusal) = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .and_then(Task::done_move_refusal)
+        {
+            return Err(refusal);
+        }
         let moves = old_status != target_status;
         let column = target_status.clone();
         let reposition = move |staged: &mut HashMap<Uuid, Task>| {
@@ -2539,25 +2559,100 @@ mod lifecycle_ownership {
         assert_eq!(closed.status, TaskStatus::Done);
     }
 
-    /// Only Human Review is guarded: every other move to Done is unchanged.
+    /// Human Review is guarded by confirmation, and PR Created by its delivery
+    /// evidence. Other columns, and a PR Created Task with no delivery to
+    /// resolve or one recorded as merged, still move to Done.
     #[tokio::test]
-    async fn done_from_any_other_column_needs_no_confirmation() {
+    async fn done_from_pr_created_is_refused_while_delivery_is_unresolved() {
         let (_tmp, state) = test_state().await;
         let from_backlog = seed(&state, TaskStatus::Backlog).await;
         let from_pr = seed(&state, TaskStatus::PrCreated).await;
+        let unlinked_pr = seed(&state, TaskStatus::PrCreated).await;
+        let merged_pr = seed(&state, TaskStatus::PrCreated).await;
+        let url = "https://github.com/BarraDev/slashit/pull/9".to_string();
+        {
+            let mut tasks = state.task.tasks.write().await;
+            for id in [from_pr, merged_pr] {
+                let t = tasks.get_mut(&id).unwrap();
+                t.pr_url = Some(url.clone());
+                t.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
+                    url: url.clone(),
+                    number: 9,
+                    repo: "BarraDev/slashit".into(),
+                    state: Some(if id == merged_pr { "MERGED" } else { "OPEN" }.into()),
+                    merge_commit: None,
+                });
+            }
+        }
+        // A held merge, and an unrelated historical PR marked merged beside an
+        // authoritative PR that is still open, do not prove verified delivery.
+        let held = seed(&state, TaskStatus::PrCreated).await;
+        let unrelated_merged = seed(&state, TaskStatus::PrCreated).await;
+        {
+            let mut tasks = state.task.tasks.write().await;
+            let t = tasks.get_mut(&held).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
+                url: url.clone(),
+                number: 9,
+                repo: "BarraDev/slashit".into(),
+                state: Some("MERGED".into()),
+                merge_commit: None,
+            });
+            t.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: url.clone(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            let t = tasks.get_mut(&unrelated_merged).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
+                url: "https://github.com/BarraDev/slashit/pull/3".into(),
+                number: 3,
+                repo: "BarraDev/slashit".into(),
+                state: Some("MERGED".into()),
+                merge_commit: None,
+            });
+        }
         let app = tauri::test::mock_app();
         app.manage(state);
+
+        for id in [held, unrelated_merged] {
+            let refused = update_task_status(GuiMutation::untracked(), app.state(), id.to_string(), TaskStatus::Done, None)
+                .await
+                .expect_err("not verified delivery");
+            assert!(refused.contains("delivery is not resolved"), "{refused}");
+            let refused = reorder_task(GuiMutation::untracked(), app.state(), id.to_string(), Some(TaskStatus::Done), 0, None, None)
+                .await
+                .expect_err("not verified delivery");
+            assert!(refused.contains("delivery is not resolved"), "{refused}");
+            let still = app.state::<crate::AppState>().task.tasks.read().await.get(&id).cloned().unwrap();
+            assert_eq!(still.status, TaskStatus::PrCreated);
+        }
 
         let done = update_task_status(GuiMutation::untracked(), app.state(), from_backlog.to_string(), TaskStatus::Done, None)
             .await
             .expect("no guard")
             .expect("exists");
         assert_eq!(done.status, TaskStatus::Done);
-        let done = reorder_task(GuiMutation::untracked(), app.state(), from_pr.to_string(), Some(TaskStatus::Done), 0, None, None)
+        let refused = update_task_status(GuiMutation::untracked(), app.state(), from_pr.to_string(), TaskStatus::Done, None)
             .await
-            .expect("no guard")
-            .expect("exists");
-        assert_eq!(done.status, TaskStatus::Done);
+            .expect_err("delivery unresolved");
+        assert!(refused.contains("delivery is not resolved"), "{refused}");
+        let refused = reorder_task(GuiMutation::untracked(), app.state(), from_pr.to_string(), Some(TaskStatus::Done), 0, None, None)
+            .await
+            .expect_err("delivery unresolved");
+        assert!(refused.contains("delivery is not resolved"), "{refused}");
+        let still = app.state::<crate::AppState>().task.tasks.read().await.get(&from_pr).cloned().unwrap();
+        assert_eq!(still.status, TaskStatus::PrCreated);
+        for id in [unlinked_pr, merged_pr] {
+            let done = reorder_task(GuiMutation::untracked(), app.state(), id.to_string(), Some(TaskStatus::Done), 0, None, None)
+                .await
+                .expect("nothing unresolved")
+                .expect("exists");
+            assert_eq!(done.status, TaskStatus::Done);
+        }
     }
 
     /// The Task as the board file holds it.

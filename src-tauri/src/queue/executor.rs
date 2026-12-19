@@ -5663,6 +5663,20 @@ impl TaskExecutor {
                         )),
                     );
                 };
+                // A Task closed without delivery (cancelled, superseded, or its
+                // pull request closed unmerged) did not implement its work. Its
+                // terminal status, kept branch or activity entry never satisfy
+                // a dependency; only a recorded merge or integration does.
+                if slashit_activity::closed_without_success(&dep_task.activity) {
+                    return (
+                        existing_branch,
+                        Err(format!(
+                            "it depends on Task {dependency_id}, which was closed without \
+                             delivering its work, so nothing shows that work exists to build on; \
+                             clear or replace the dependency before starting this Task"
+                        )),
+                    );
+                }
                 // Dependency must have a branch
                 dep_task.branch_name.clone().map(|branch| {
                     (
@@ -6055,6 +6069,12 @@ impl TaskExecutor {
                 let tasks = self.tasks.read().await;
                 match tasks.get(dependency_id) {
                     Some(dependency) => {
+                        if slashit_activity::closed_without_success(&dependency.activity) {
+                            return Err(format!(
+                                "it depends on several Tasks, and Task {dependency_id} was \
+                                 closed without delivering its work; nothing was started"
+                            ));
+                        }
                         (dependency.branch_name.clone(), RecordedPr::of(dependency))
                     }
                     None => {
@@ -21560,6 +21580,54 @@ mod tests {
         assert_eq!(what_happened, "Created stacked worktree");
         let worktree = std::path::Path::new(&info.path);
         assert!(worktree.join("dependency.txt").exists());
+    }
+
+    /// A dependency closed without delivery (cancelled, superseded, or its pull
+    /// request closed unmerged) is terminal and keeps its branch with unique
+    /// work, yet a dependent Task must not start on it as if it were delivered.
+    #[tokio::test]
+    async fn a_dependent_of_a_task_closed_without_delivery_is_refused_not_satisfied() {
+        use crate::domain::ActivityKind;
+        let kinds = [
+            ActivityKind::Cancelled { reason: "no longer needed".into(), branch_tip: None },
+            ActivityKind::Superseded {
+                reason: "replaced".into(),
+                branch_tip: None,
+                superseded_by: Some("https://github.com/BarraDev/slashit/pull/457".into()),
+            },
+        ];
+        for kind in kinds {
+            let (executor, temps) = test_executor();
+            let (repo, task_id, dependency_id) =
+                stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-closed01")
+                    .await;
+            commit_unmerged_work(&repo, "task-closed01", "dependency.txt");
+            publish_default_base(&repo);
+            executor
+                .tasks
+                .write()
+                .await
+                .get_mut(&dependency_id)
+                .unwrap()
+                .record_activity(kind);
+            let refs_before = refs_of(&repo);
+
+            let (_, acquired) = executor
+                .acquire_task_worktree(task_id, repo.to_str().unwrap())
+                .await;
+            let refused = acquired.err().expect("a closed dependency is not delivered work");
+            assert!(refused.to_string().contains("closed without"), "{refused}");
+            assert_eq!(refs_of(&repo), refs_before, "the dependency's branch is preserved");
+
+            // The same refusal when the Task names several dependencies.
+            let other = Uuid::new_v4();
+            set_recorded_dependencies(&executor, task_id, vec![dependency_id, other]).await;
+            let refused = executor
+                .spawn_task_execution(task_id, None)
+                .await
+                .expect_err("a closed dependency among several refuses the start");
+            assert!(refused.contains("closed without"), "{refused}");
+        }
     }
 
     /// The app's state, wired as `lib.rs` wires it at startup: the executor

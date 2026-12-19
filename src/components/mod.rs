@@ -20,6 +20,7 @@ pub mod pr_publication_state;
 pub mod unconfirmed_pr;
 pub mod unconfirmed_pr_state;
 pub mod pr_status;
+pub mod task_disposition;
 pub mod restack_published;
 pub mod stack_supersession;
 pub mod task_activity;

@@ -778,6 +778,14 @@ pub fn TaskDrawer(
                     // Its pull request, when it has one.
                     <PullRequestSection task_id=task_id task=task now=now refresh_tasks=refresh_tasks apply_task=apply_task />
 
+                    // A Task with no pull request that was cancelled or superseded.
+                    <Show when=move || task.with(|t| t.as_ref().is_some_and(crate::components::task_disposition::offers_unlinked_close))>
+                        <section data-testid="task-drawer-unlinked-disposition" class="rounded-lg border border-white/10 bg-white/[0.03] p-3 space-y-2">
+                            <h3 class="text-xs font-semibold uppercase tracking-wide text-white/50">"Close without delivery"</h3>
+                            <crate::components::task_disposition::TaskDispositionPanel task_id=task_id pr=None apply_task=apply_task refresh_tasks=refresh_tasks />
+                        </section>
+                    </Show>
+
                     // Publishing a commit to that pull request: its own decision, never an approval.
                     <Show when=move || task.with(|t| t.as_ref().is_some_and(|t| t.pr_url.is_some() && t.branch_name.is_some()))>
                         <PublishToPrPanel task_id=task_id task=task refresh_tasks=refresh_tasks />

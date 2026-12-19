@@ -97,6 +97,23 @@ fn every_activity_kind() -> Vec<Kind> {
             approved_commit: commit('c'),
             paths: 2,
         },
+        Kind::MergedDeliveryAcknowledged {
+            number: 4,
+            merged_head: commit('a'),
+            merge_commit: commit('b'),
+            approved_commit: commit('c'),
+            published_commit: Some(commit('d')),
+            differing_paths: 3,
+        },
+        Kind::Cancelled {
+            reason: "obsolete".into(),
+            branch_tip: Some(commit('d')),
+        },
+        Kind::Superseded {
+            reason: "replaced".into(),
+            branch_tip: Some(commit('e')),
+            superseded_by: Some("https://github.com/o/r/pull/3".into()),
+        },
         Kind::ClosedWithoutDelivery {
             number: 2,
             head: Some(commit('a')),
@@ -137,6 +154,9 @@ fn every_activity_kind() -> Vec<Kind> {
             | Kind::IntegratedLocally { .. }
             | Kind::PrCreateUnconfirmedDiscarded { .. }
             | Kind::MergedDeliveryReconciled { .. }
+            | Kind::MergedDeliveryAcknowledged { .. }
+            | Kind::Cancelled { .. }
+            | Kind::Superseded { .. }
             | Kind::ClosedWithoutDelivery { .. } => {}
         }
     }

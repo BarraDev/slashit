@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The explicit Human entry point for reconciling a merged pull request when
-//! Rule D could not finish the Task. Closed-unmerged Tasks remain open because
-//! the lifecycle has no separate truthful terminal state. The rules are in
+//! The explicit Human entry points for finishing a Task truthfully when the
+//! automatic delivery path cannot: reconciling a merged pull request (from
+//! verified content, or by acknowledging work that evolved after approval),
+//! and closing a Task without delivery (a closed-unmerged pull request, a
+//! cancellation, or a supersession). The rules are in
 //! [`crate::domain::delivery_reconciliation`]; this module observes GitHub
 //! and the repository and asks them.
 //!
@@ -27,8 +29,6 @@ use std::time::Duration;
 /// A GitHub object fetch is network work and must not hold a Task lease.
 const FETCH_DEADLINE: Duration = Duration::from_secs(60);
 const FETCH_OUTPUT_LIMIT: u64 = 32 * 1024;
-
-const CLOSED_WITHOUT_DELIVERY_UNSUPPORTED: &str = "SlashIt cannot close a Task as Done when its pull request was not merged. The current lifecycle has no separate closed-without-delivery state, so the Task and its work remain unchanged.";
 
 /// Starting, locking and releasing the ref transaction are each bounded.
 const TRANSACTION_DEADLINE: Duration = Duration::from_secs(10);
@@ -208,27 +208,81 @@ pub async fn reconcile_merged_delivery(
     state: tauri::State<'_, crate::AppState>,
     task_id: String,
     pr_url: Option<String>,
+    acknowledgment: Option<rules::EvolvedAcknowledgment>,
 ) -> Result<Task, String> {
     let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
     let (pr_url, observation) = observe(&state, task_id, pr_url).await?;
-    reconcile_merged(&state, task_id, &pr_url, &observation).await
+    reconcile_merged_with(&state, task_id, &pr_url, &observation, acknowledgment.as_ref()).await
 }
 
-/// Record that a Task's pull request was closed without being merged, and
-/// close the Task without delivery. `confirmed_head` is the head the person
-/// was shown; `reason` is kept on the Task's record.
+/// What a person is shown before acknowledging a merge whose approved work
+/// evolved: the exact identities, and every path that differs between the
+/// approved commit and the merged head.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EvolvedAcknowledgmentPreview {
+    pub acknowledgment: rules::EvolvedAcknowledgment,
+    pub differing_paths: Vec<String>,
+    pub task_branch_tip: Option<String>,
+}
+
+/// Verify, from fresh GitHub evidence and local Git, that a merged Task's
+/// approved work evolved and was integrated, and say what changed since the
+/// approval. Writes nothing; confirming is `reconcile_merged_delivery` with
+/// the returned acknowledgment.
+#[tauri::command]
+pub async fn preview_merged_acknowledgment(
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    pr_url: Option<String>,
+) -> Result<EvolvedAcknowledgmentPreview, String> {
+    let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
+    let (pr_url, observation) = observe(&state, task_id, pr_url).await?;
+    let pre = preflight(&state, task_id, &pr_url, &observation, true).await?;
+    Ok(EvolvedAcknowledgmentPreview {
+        acknowledgment: rules::EvolvedAcknowledgment {
+            approved_commit: pre.plan.approved_commit.clone(),
+            published_commit: pre.plan.published_commit.clone(),
+            merged_head: pre.plan.merged_head.clone(),
+            merge_commit: pre.plan.merge_commit.clone(),
+        },
+        differing_paths: pre.differences,
+        task_branch_tip: pre.tip,
+    })
+}
+
+/// Close a Task without delivery: its linked pull request was closed
+/// unmerged (`confirmed_head` is the head the person was shown), or it links
+/// none and is cancelled, or superseded when `superseded_by` names the pull
+/// request that replaced it. `reason` is kept on the Task's record. The
+/// Task's branch is preserved and nothing is claimed as delivered.
 #[tauri::command]
 pub async fn close_task_without_delivery(
     _gui: GuiMutation,
-    _state: tauri::State<'_, crate::AppState>,
-    _task_id: String,
-    _pr_url: Option<String>,
-    _confirmed_head: Option<String>,
-    _reason: String,
-    _superseded_by: Option<String>,
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    pr_url: Option<String>,
+    confirmed_head: Option<String>,
+    reason: String,
+    superseded_by: Option<String>,
 ) -> Result<Task, String> {
-    Err(CLOSED_WITHOUT_DELIVERY_UNSUPPORTED.to_string())
+    let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
+    if current(&state, task_id).await?.authoritative_pr_url().is_none() {
+        return close_unlinked(&state, task_id, &reason, superseded_by.as_deref()).await;
+    }
+    let (pr_url, observation) = observe(&state, task_id, pr_url).await?;
+    close_without_delivery(
+        &state,
+        task_id,
+        &pr_url,
+        &observation,
+        confirmed_head.as_deref(),
+        &reason,
+        superseded_by.as_deref(),
+    )
+    .await
 }
 
 /// GitHub's answer about the named pull request. The URL must be the Task's
@@ -630,48 +684,173 @@ async fn verify_base_branch(
     })
 }
 
-/// [`reconcile_merged_delivery`] with GitHub's answer already read.
-///
-/// Network and potentially slow git operations (commit fetches, diff,
-/// ancestry) run before the lifecycle lease. After reacquiring the lease the
-/// call verifies identities and that the observation is still the latest
-/// reading before writing.
+/// Everything verified before the Task's lease is taken.
+struct Preflight {
+    pre_task: Task,
+    repo: String,
+    plan: rules::MergedReconciliation,
+    base: BaseEvidence,
+    /// Paths the approved change touched (verified mode) or that differ
+    /// between the approved commit and the merged head (evolved mode).
+    differences: Vec<String>,
+    paths: u32,
+    tip: Option<String>,
+}
+
+/// Network and slow git checks, outside the lease. `evolved` selects the
+/// Human acknowledgment evidence instead of the automatic content check.
+async fn preflight(
+    state: &crate::AppState,
+    task_id: Uuid,
+    pr_url: &str,
+    observation: &PrObservation,
+    evolved: bool,
+) -> Result<Preflight, String> {
+    let pre_task = current(state, task_id).await?;
+    let repo = crate::commands::integration::repo_path_of(state, pre_task.project_id).await?;
+    let plan = if evolved {
+        rules::evolved_reconciliation(&pre_task, pr_url, &observation.status)?
+    } else {
+        rules::merged_reconciliation(&pre_task, pr_url, &observation.status)?
+    };
+    // The branch name returned is the one the PR base, the local ref and the
+    // ancestry were all checked against; it may fetch the merge commit.
+    let base = verify_base_branch(
+        state,
+        Path::new(&repo),
+        pre_task.project_id,
+        &plan.merge_commit,
+        observation.status.base_ref_name.as_deref(),
+    )
+    .await?;
+    let repo_path = Path::new(&repo);
+    ensure_commit(repo_path, &plan.approved_commit, "approved commit").await?;
+    ensure_commit(repo_path, &plan.base_commit, "Task base commit").await?;
+    if evolved {
+        if let Some(published) = plan.published_commit.as_deref() {
+            ensure_commit(repo_path, published, "published commit").await?;
+        }
+        ensure_commit(repo_path, &plan.merged_head, "merged head").await?;
+        let (differences, tip) = verify_evolved(repo_path, &pre_task, &plan).await?;
+        let paths = u32::try_from(differences.len()).unwrap_or(u32::MAX);
+        return Ok(Preflight { pre_task, repo, plan, base, differences, paths, tip });
+    }
+    let (paths, tip) = verify_integrated(repo_path, &pre_task, &plan).await?;
+    Ok(Preflight { pre_task, repo, plan, base, differences: Vec::new(), paths, tip })
+}
+
+/// The evidence for acknowledging evolved work: the approval is an ancestor
+/// of the published commit, which is an ancestor of the merged head; the
+/// merged head's tree is exactly the integrated (merge commit) tree; and the
+/// Task keeps no committed or uncommitted work the merge does not hold.
+/// Returns the paths that differ since the approval, and the branch tip read.
+async fn verify_evolved(
+    repo: &Path,
+    task: &Task,
+    plan: &rules::MergedReconciliation,
+) -> Result<(Vec<String>, Option<String>), String> {
+    refuse_grafts(repo).await?;
+    if let Some(published) = plan.published_commit.as_deref() {
+        if !is_ancestor(repo, &plan.approved_commit, published).await? {
+            return Err(format!(
+                "The published commit {published} does not descend from the approved commit {}, \
+                 so the publication is not the approved work evolved. Nothing was changed.",
+                plan.approved_commit
+            ));
+        }
+        if !is_ancestor(repo, published, &plan.merged_head).await? {
+            return Err(format!(
+                "The merged head {} does not descend from the published commit {published}. \
+                 Nothing was changed.",
+                plan.merged_head
+            ));
+        }
+    } else if !is_ancestor(repo, &plan.approved_commit, &plan.merged_head).await? {
+        // No publication record exists (a historical delivery): ancestry of the
+        // approved commit in the merged head is the remaining link.
+        return Err(format!(
+            "The merged head {} does not descend from the approved commit {}. Nothing was \
+             changed.",
+            plan.merged_head, plan.approved_commit
+        ));
+    }
+    let tree_of = |commit: String| async move {
+        restack::git_text(
+            repo,
+            &[NO_REPLACE, "rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+        )
+        .await
+    };
+    let head_tree = tree_of(plan.merged_head.clone()).await?;
+    let merge_tree = tree_of(plan.merge_commit.clone()).await?;
+    if head_tree != merge_tree {
+        return Err(format!(
+            "The merged head's tree ({head_tree}) is not the integrated tree ({merge_tree}) of \
+             merge commit {}, so the integration cannot be shown equivalent. Nothing was \
+             changed.",
+            plan.merge_commit
+        ));
+    }
+    let differences = diff_names(repo, &plan.approved_commit, &plan.merged_head).await?;
+    let tip = branch_tip(repo, task).await?;
+    if let Some(tip) = tip.as_deref() {
+        if !is_ancestor(repo, tip, &plan.merged_head).await? {
+            return Err(format!(
+                "The Task branch is at {tip}, which the merged head does not contain. It may hold \
+                 work nothing delivered; recover it separately. Nothing was changed."
+            ));
+        }
+    }
+    if let Some(refusal) = rules::checkout_refusal(&checkout_state(task).await?) {
+        return Err(refusal);
+    }
+    Ok((differences, tip))
+}
+
+/// [`reconcile_merged_delivery`] with GitHub's answer already read, for the
+/// automatic content verification.
+#[cfg(test)]
 pub(crate) async fn reconcile_merged(
     state: &crate::AppState,
     task_id: Uuid,
     pr_url: &str,
     observation: &PrObservation,
 ) -> Result<Task, String> {
+    reconcile_merged_with(state, task_id, pr_url, observation, None).await
+}
+
+/// Network and potentially slow git operations run before the lifecycle
+/// lease. After reacquiring the lease the call verifies identities and that
+/// the observation is still the latest reading before writing. With an
+/// acknowledgment the evolved-work evidence applies instead, and the
+/// acknowledgment must name exactly the identities observed now.
+pub(crate) async fn reconcile_merged_with(
+    state: &crate::AppState,
+    task_id: Uuid,
+    pr_url: &str,
+    observation: &PrObservation,
+    acknowledgment: Option<&rules::EvolvedAcknowledgment>,
+) -> Result<Task, String> {
     // --- PRE-FLIGHT (outside the lifecycle lease) ---
-    // Read task and project without holding any exclusive lock.
-    let pre_task = current(state, task_id).await?;
-    let repo = crate::commands::integration::repo_path_of(state, pre_task.project_id).await?;
-
-    // Run domain checks on the current task state.
-    let pre_plan = rules::merged_reconciliation(&pre_task, pr_url, &observation.status)?;
-
-    // Verify base branch; may fetch the merge commit from origin. The branch
-    // name it returns is the one the PR base, the local ref and the ancestry
-    // were all checked against.
-    let base = verify_base_branch(
-        state,
-        Path::new(&repo),
-        pre_task.project_id,
-        &pre_plan.merge_commit,
-        observation.status.base_ref_name.as_deref(),
-    )
-    .await?;
-
-    // Fetch approved and base commits if not already present, then verify
-    // content. All of this may hit the network or be slow.
-    ensure_commit(
-        Path::new(&repo),
-        &pre_plan.approved_commit,
-        "approved commit",
-    )
-    .await?;
-    ensure_commit(Path::new(&repo), &pre_plan.base_commit, "Task base commit").await?;
-    let (paths, pre_tip) = verify_integrated(Path::new(&repo), &pre_task, &pre_plan).await?;
+    let evolved = acknowledgment.is_some();
+    let Preflight {
+        pre_task,
+        repo,
+        plan: pre_plan,
+        base,
+        paths,
+        tip: pre_tip,
+        ..
+    } = preflight(state, task_id, pr_url, observation, evolved).await?;
+    if let Some(ack) = acknowledgment {
+        if !pre_plan.matches_acknowledgment(ack) {
+            return Err(
+                "The identities you acknowledged no longer match what GitHub and the repository \
+                 show now. Review the work again. Nothing was changed."
+                    .to_string(),
+            );
+        }
+    }
     #[cfg(test)]
     test_pause(task_id, PausePoint::AfterVerify).await;
     let pre_base = base.branch.clone();
@@ -735,10 +914,19 @@ pub(crate) async fn reconcile_merged(
     }
 
     // Re-verify domain checks under the lease to catch any identity change.
-    let plan = rules::merged_reconciliation(&task, pr_url, &observation.status)?;
+    let plan = if evolved {
+        rules::evolved_reconciliation(&task, pr_url, &observation.status)?
+    } else {
+        rules::merged_reconciliation(&task, pr_url, &observation.status)?
+    };
 
     // The commit IDs the content was verified against must still match.
-    if plan.approved_commit != pre_plan.approved_commit || plan.base_commit != pre_plan.base_commit
+    if plan.approved_commit != pre_plan.approved_commit
+        || plan.base_commit != pre_plan.base_commit
+        || plan.published_commit != pre_plan.published_commit
+        || plan.merged_head != pre_plan.merged_head
+        || plan.merge_commit != pre_plan.merge_commit
+        || acknowledgment.is_some_and(|ack| !plan.matches_acknowledgment(ack))
     {
         return Err(
             "The Task's approval or base changed between verification and terminalization. \
@@ -810,12 +998,22 @@ pub(crate) async fn reconcile_merged(
             record_pr_reference(t, &key, "MERGED", Some(&merge_commit));
         }
     };
-    let entry = ActivityKind::MergedDeliveryReconciled {
-        number: plan.key.number,
-        merged_head: plan.merged_head.clone(),
-        merge_commit: plan.merge_commit.clone(),
-        approved_commit: plan.approved_commit.clone(),
-        paths,
+    let entry = match plan.evolved.then(|| plan.published_commit.clone()) {
+        Some(published_commit) => ActivityKind::MergedDeliveryAcknowledged {
+            number: plan.key.number,
+            merged_head: plan.merged_head.clone(),
+            merge_commit: plan.merge_commit.clone(),
+            approved_commit: plan.approved_commit.clone(),
+            published_commit,
+            differing_paths: paths,
+        },
+        None => ActivityKind::MergedDeliveryReconciled {
+            number: plan.key.number,
+            merged_head: plan.merged_head.clone(),
+            merge_commit: plan.merge_commit.clone(),
+            approved_commit: plan.approved_commit.clone(),
+            paths,
+        },
     };
     let complete = move |staged: &mut HashMap<Uuid, Task>| {
         if let Some(t) = staged.get_mut(&task_id) {
@@ -847,21 +1045,173 @@ pub(crate) async fn reconcile_merged(
     Ok(done)
 }
 
-/// [`close_task_without_delivery`] with GitHub's answer already read.
-///
-/// The current lifecycle cannot represent closed-without-delivery truthfully,
-/// so refuse without changing the Task or its work.
-#[cfg(test)]
+/// [`close_task_without_delivery`] for a Task whose linked pull request
+/// GitHub's answer says was closed unmerged.
 pub(crate) async fn close_without_delivery(
-    _state: &crate::AppState,
-    _task_id: Uuid,
-    _pr_url: &str,
-    _observation: &PrObservation,
-    _confirmed_head: Option<&str>,
-    _reason: &str,
-    _superseded_by: Option<&str>,
+    state: &crate::AppState,
+    task_id: Uuid,
+    pr_url: &str,
+    observation: &PrObservation,
+    confirmed_head: Option<&str>,
+    reason: &str,
+    superseded_by: Option<&str>,
 ) -> Result<Task, String> {
-    Err(CLOSED_WITHOUT_DELIVERY_UNSUPPORTED.to_string())
+    let decide = |task: &Task, branch_tip: Option<String>| {
+        let d = rules::closed_disposition(
+            task,
+            pr_url,
+            &observation.status,
+            confirmed_head,
+            reason,
+            superseded_by,
+        )?;
+        Ok((
+            ActivityKind::ClosedWithoutDelivery {
+                number: d.key.number,
+                head: d.head,
+                branch_tip,
+                reason: d.reason,
+                superseded_by: d.superseded_by,
+            },
+            Some(d.key),
+        ))
+    };
+    close_with(state, task_id, Some(observation), &decide).await
+}
+
+/// Cancel (no replacement named) or supersede (one named) a Task that links
+/// no pull request.
+pub(crate) async fn close_unlinked(
+    state: &crate::AppState,
+    task_id: Uuid,
+    reason: &str,
+    superseded_by: Option<&str>,
+) -> Result<Task, String> {
+    let decide = |task: &Task, branch_tip: Option<String>| {
+        let d = rules::unlinked_disposition(task, reason, superseded_by)?;
+        Ok((
+            match d.superseded_by {
+                Some(by) => ActivityKind::Superseded {
+                    reason: d.reason,
+                    branch_tip,
+                    superseded_by: Some(by),
+                },
+                None => ActivityKind::Cancelled {
+                    reason: d.reason,
+                    branch_tip,
+                },
+            },
+            None,
+        ))
+    };
+    close_with(state, task_id, None, &decide).await
+}
+
+type Decision = Result<(ActivityKind, Option<PrKey>), String>;
+
+/// The one terminal write for a close without delivery. Everything that can
+/// be refused is judged under the Task's lease, immediately before the write:
+/// the rules, a still-latest GitHub reading, an unchanged branch and Checkout,
+/// no uncommitted work, and a Checkout that can safely go. Terminalization
+/// itself refuses a live run or other owner and keeps a Checkout it cannot
+/// remove. The branch is never touched.
+async fn close_with(
+    state: &crate::AppState,
+    task_id: Uuid,
+    observation: Option<&PrObservation>,
+    decide: &(dyn Fn(&Task, Option<String>) -> Decision + Sync),
+) -> Result<Task, String> {
+    let pre_task = current(state, task_id).await?;
+    let repo = crate::commands::integration::repo_path_of(state, pre_task.project_id).await?;
+    let repo = Path::new(&repo);
+    let pre_tip = branch_tip(repo, &pre_task).await?;
+
+    let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
+    let task = current(state, task_id).await?;
+    if task.branch_name != pre_task.branch_name || task.worktree_path != pre_task.worktree_path {
+        return Err(
+            "The Task's branch or Checkout changed while this was prepared. Nothing was changed."
+                .to_string(),
+        );
+    }
+    if task.cleanup_in_flight {
+        return Err(
+            "The cleanup of this Task's checkout was interrupted and is unfinished. Recover that \
+             cleanup first. Nothing was changed."
+                .to_string(),
+        );
+    }
+    if let Some(observation) = observation {
+        if !state.pr_statuses.admit(observation).await {
+            return Err(
+                "The pull request status observation was superseded; refresh and try again. \
+                 Nothing was changed."
+                    .to_string(),
+            );
+        }
+    }
+    let tip = branch_tip(repo, &task).await?;
+    if tip != pre_tip {
+        return Err(
+            "The Task branch moved while this was prepared. Nothing was changed.".to_string(),
+        );
+    }
+    let (entry, closed_pr) = decide(&task, tip.clone())?;
+    if let Some(refusal) = rules::checkout_refusal(&checkout_state(&task).await?) {
+        return Err(refusal);
+    }
+    // A Checkout whose branch is gone is removed only when a recovery ref
+    // preserves exactly the commit checked out there.
+    if tip.is_none() {
+        if let Some(checkout) = task
+            .worktree_path
+            .as_deref()
+            .filter(|path| Path::new(path).is_dir())
+        {
+            let head = restack::git_text(
+                Path::new(checkout),
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+            )
+            .await
+            .map_err(|e| format!("Could not verify the Task Checkout's commit: {e}"))?;
+            let recovery = restack::exact_ref(repo, &restack::backup_ref(task_id))
+                .await
+                .map_err(|e| format!("Could not verify the recovery ref: {e}"))?;
+            if recovery.as_deref() != Some(head.as_str()) {
+                return Err(format!(
+                    "The Task branch is absent and no verified recovery ref preserves Checkout \
+                     commit {head}. The Checkout was kept. Nothing was changed."
+                ));
+            }
+        }
+    }
+
+    let record_closed = move |staged: &mut HashMap<Uuid, Task>| {
+        if let (Some(t), Some(key)) = (staged.get_mut(&task_id), closed_pr.as_ref()) {
+            record_pr_reference(t, key, "CLOSED", None);
+        }
+    };
+    let complete = move |staged: &mut HashMap<Uuid, Task>| {
+        if let Some(t) = staged.get_mut(&task_id) {
+            t.record_activity(entry.clone());
+        }
+    };
+    let mut request = crate::lifecycle::TerminalizeRequest::new(TaskStatus::Done);
+    request.record_first = Some(&record_closed);
+    request.on_success = Some(&complete);
+    let terminalized = crate::lifecycle::terminalize_leased(
+        crate::commands::task::terminalize_ctx(state),
+        task_id,
+        crate::lifecycle::Origin::User,
+        request,
+    )
+    .await;
+    let done = terminalized.map_err(|refusal| match refusal {
+        crate::lifecycle::TerminalizeRefusal::NotRecorded(message) => message,
+        other => format!("The Task was not closed: {other}"),
+    })?;
+    crate::lifecycle::supersede_pending_stop(crate::commands::task::executor_of(state), task_id);
+    Ok(done)
 }
 
 #[cfg(test)]

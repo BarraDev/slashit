@@ -68,7 +68,9 @@ pub use resource_recovery::{accept_resource_recovery_risk, list_resource_recover
 pub mod worker_new_attempt;
 pub use worker_new_attempt::{authorize_new_attempt, get_new_attempt_evidence, start_new_attempt};
 pub use integration::*;
-pub use delivery_reconciliation::{close_task_without_delivery, reconcile_merged_delivery};
+pub use delivery_reconciliation::{
+    close_task_without_delivery, preview_merged_acknowledgment, reconcile_merged_delivery,
+};
 pub use attention::get_attention_summary;
 pub use storage_usage::{get_new_work_pause, get_storage_usage, refresh_storage_usage};
 pub use orphans::{reclaim_orphan_branch, reclaim_orphan_checkout, scan_orphans};
