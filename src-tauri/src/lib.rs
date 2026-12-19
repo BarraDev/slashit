@@ -24,6 +24,8 @@ pub mod source_provenance;
 mod update_feed;
 /// What GitHub last said about the pull requests linked to tasks.
 pub mod pr_status;
+/// Which prerequisite of a GitHub action is missing, if any.
+pub mod github_availability;
 /// Building `AppState` once, for whichever front end wants it.
 pub mod lifecycle;
 pub mod conversation_actions;
@@ -630,6 +632,7 @@ pub fn run() {
             list_files,
             read_file,
             get_issues,
+            github_availability::check_github_availability,
             get_issue,
             create_task_from_issue,
             get_prs,

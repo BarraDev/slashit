@@ -32,27 +32,15 @@ impl Default for GithubState {
     }
 }
 
-/// Check if `gh` CLI is available and authenticated.
+/// Check if `gh` CLI is available and authenticated. The error says which
+/// prerequisite is missing and what to do about it.
 async fn check_gh() -> Result<(), String> {
-    let output = Command::new("gh")
-        .args(["auth", "status"])
-        .output()
-        .await
-        .map_err(|e| {
-            format!(
-                "gh CLI not found: {}. Install with: sudo pacman -S github-cli",
-                e
-            )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "gh not authenticated: {}. Run: gh auth login",
-            stderr
-        ));
+    let availability = crate::github_availability::check_gh_status().await;
+    if availability.is_ready() {
+        Ok(())
+    } else {
+        Err(availability.message)
     }
-    Ok(())
 }
 
 /// Run a gh command and parse JSON output.
