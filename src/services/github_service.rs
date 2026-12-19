@@ -44,3 +44,15 @@ pub async fn create_task_from_issue(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+
+/// Re-verify GitHub's prerequisites (the recheck action). With a repository
+/// path the remote is classified too; an unreadable answer is an error, never
+/// a "ready" state.
+pub async fn check_github_availability(
+    repo_path: Option<String>,
+) -> Result<crate::models::github::GithubAvailability, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "repoPath": repo_path }))
+        .map_err(|e| e.to_string())?;
+    let response = project_service::invoke_checked("check_github_availability", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}

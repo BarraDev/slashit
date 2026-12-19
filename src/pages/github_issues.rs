@@ -100,6 +100,7 @@ fn issue_record(list: &[GithubIssue], number: i32) -> Option<&GithubIssue> {
 
 #[component]
 pub fn GithubIssues(project_id: String) -> impl IntoView {
+    let project_id_for_check = project_id.clone();
     let initial_repo = get_persisted_repo();
     let initial = (!initial_repo.is_empty())
         .then(|| github_issue_cache::cached(&CacheKey::github(&initial_repo, IssueFilter::Open)))
@@ -451,8 +452,11 @@ pub fn GithubIssues(project_id: String) -> impl IntoView {
 
             // Error. Earlier results stay on screen beneath it.
             {move || error.get().map(|err| view! {
-                <div role="alert" class="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm whitespace-pre-wrap break-words">
-                    {err}
+                <div class="space-y-3">
+                    <div role="alert" class="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm whitespace-pre-wrap break-words">
+                        {err}
+                    </div>
+                    <crate::components::github_availability::GithubAvailabilityPanel project_id=Signal::stored(project_id_for_check.clone()) />
                 </div>
             })}
 

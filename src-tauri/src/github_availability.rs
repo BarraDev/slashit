@@ -243,7 +243,12 @@ pub async fn check_gh_status() -> GithubAvailability {
 
 /// Read the `origin` URL of `repo_path`, or classify why it cannot be read.
 async fn origin_of(repo_path: &str) -> Result<Option<String>, GithubAvailability> {
-    match tokio::process::Command::new("git")
+    origin_of_with("git", repo_path).await
+}
+
+/// [`origin_of`] with the Git executable named, so a missing one is testable.
+async fn origin_of_with(git: &str, repo_path: &str) -> Result<Option<String>, GithubAvailability> {
+    match tokio::process::Command::new(git)
         .args(["remote", "get-url", "origin"])
         .current_dir(repo_path)
         .stdin(std::process::Stdio::null())
@@ -287,6 +292,25 @@ pub async fn check_github_availability(repo_path: Option<String>) -> GithubAvail
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_missing_git_executable_is_classified_not_read_as_no_remote() {
+        let err = origin_of_with("slashit-no-such-git-executable", ".").await.unwrap_err();
+        assert_eq!(err.state, GithubPrerequisite::GitMissing);
+        assert_eq!(err.help_url.as_deref(), Some(GIT_INSTALL_URL));
+    }
+
+    #[tokio::test]
+    async fn a_repository_without_origin_is_no_remote_and_git_is_not_missing() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target").join(format!("slashit-avail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = std::process::Command::new("git").arg("init").arg("-q").arg(&dir).status();
+        if init.map(|s| s.success()).unwrap_or(false) {
+            let origin = origin_of(dir.to_str().unwrap()).await.unwrap();
+            assert_eq!(classify_remote(origin.as_deref()).state, GithubPrerequisite::NoRemote);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const ALL: [Platform; 4] = [Platform::Linux, Platform::MacOs, Platform::Windows, Platform::Other];
 

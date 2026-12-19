@@ -45,7 +45,7 @@ fn persist_pr_filter(filter: &str) {
 
 #[component]
 pub fn GithubPrs(project_id: String) -> impl IntoView {
-    let _project_id = project_id;
+    let project_id = Signal::stored(project_id);
     let (repo, set_repo) = signal(get_persisted_repo());
     let (prs, set_prs) = signal(Vec::<PullRequest>::new());
     let (loading, set_loading) = signal(false);
@@ -169,8 +169,11 @@ pub fn GithubPrs(project_id: String) -> impl IntoView {
 
             // Error message
             {move || error.get().map(|err| view! {
-                <div class="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm">
-                    {err}
+                <div class="space-y-3">
+                    <div class="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm">
+                        {err}
+                    </div>
+                    <crate::components::github_availability::GithubAvailabilityPanel project_id=project_id />
                 </div>
             })}
 

@@ -211,6 +211,8 @@ pub fn Settings(
                                             </div>
                                         </div>
 
+                                        <crate::components::github_availability::GithubAvailabilityPanel project_id=project_id />
+
                                         <crate::components::conversation_settings::ConversationSendSettings />
 
                                         <crate::components::resource_recovery::ResourceRecovery />

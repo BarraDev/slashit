@@ -83,6 +83,7 @@ pub use log_viewer::*;
 pub mod storage_settings;
 pub mod disk_usage;
 pub mod repository_setup;
+pub mod github_availability;
 pub mod local_integration;
 pub mod orphan_reclaim;
 pub mod task_board_notice;
