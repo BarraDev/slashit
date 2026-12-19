@@ -18,7 +18,7 @@ use crate::components::board_prefs::{
 };
 use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
-use crate::components::task_sort::{compare_tasks, TaskSort, TaskSortControls};
+use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
 use crate::components::task_live::{activity_from_event, changes_task_record, ActivityUpdate, LiveRuns};
@@ -749,17 +749,17 @@ pub fn Kanban(
     };
 
     view! {
-        <div data-testid="kanban-board" class="flex flex-col h-full">
+        <div data-testid="kanban-board" class="flex flex-col h-full min-w-0">
             // Header
-            <div class="flex items-center justify-between mb-6 flex-shrink-0">
-                <div class="flex items-center gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 mb-6 flex-shrink-0 min-w-0">
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-2 min-w-0">
                     <div>
                         <h1 class="text-2xl font-bold text-white/90" style="text-align: left">"Tasks"</h1>
                         {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| view! {
                             <p class="text-sm text-white/40 mt-0.5">"Drag and drop tasks to change status"</p>
                         })}
                     </div>
-                    <div class="flex items-center gap-3 ml-4">
+                    <div class="flex flex-wrap items-center gap-3 sm:ml-4">
                         // One button for the board's lifetime, so keyboard focus
                         // stays on it as the count changes.
                         <button
@@ -797,9 +797,8 @@ pub fn Kanban(
                         }}
                     </div>
                 </div>
-                <div class="flex items-center gap-3">
+                <div class="flex flex-wrap items-center gap-3">
                 <TaskSearchToggle open=search_open query=search />
-                <TaskSortControls sort=task_sort />
                 <BoardPrefsToggle prefs=board_prefs />
                 <button
                     data-testid="new-task-button"
@@ -820,6 +819,7 @@ pub fn Kanban(
                 status=search_status
                 shown=Signal::derive(move || shown_tasks.get())
                 on_open=on_task_click
+                sort=task_sort
             />
 
             // Kanban columns. On the board they fill the height left below the
@@ -3220,7 +3220,7 @@ fn KanbanColumn(
                 let size = if list_layout() {
                     "w-full flex-shrink-0"
                 } else {
-                    "min-w-[240px] w-[240px] h-full min-h-0 flex-shrink-0 snap-start"
+                    "min-w-[200px] w-[200px] min-[1000px]:min-w-[240px] min-[1000px]:w-[240px] h-full min-h-0 flex-shrink-0 snap-start"
                 };
                 format!(
                     "{size} rounded-xl border-2 transition-all duration-300 flex flex-col {} {}",

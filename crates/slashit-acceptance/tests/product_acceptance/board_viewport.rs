@@ -171,7 +171,101 @@ async fn viewport_journey(driver: &WebDriver, repository: &GitFixture) -> Result
         .await
         .context("could not press the Board view")?;
     await_layout(driver, "board").await?;
-    assert_board_bounded(driver, "the board restored after a reload").await
+    assert_board_bounded(driver, "the board restored after a reload").await?;
+
+    // Narrow windows: the toolbar wraps inside the Board region and the
+    // columns row stays the only horizontal scroll owner, in both
+    // presentations and both densities.
+    for width in [960, 720] {
+        set_window(driver, width, 800).await?;
+        for density in ["compact", "detailed"] {
+            ui::visible(driver, &format!("[data-testid=\"tasks-density-{density}\"]"))
+                .await?
+                .click()
+                .await
+                .with_context(|| format!("could not press the {density} density"))?;
+            await_density(driver, density).await?;
+            let when = format!("the {density} board at {width}px");
+            assert_board_bounded(driver, &when).await?;
+            assert_single_scroll_owner(driver, &when, true).await?;
+
+            ui::visible(driver, "[data-testid=\"tasks-view-list\"]")
+                .await?
+                .click()
+                .await
+                .context("could not press the List view")?;
+            await_layout(driver, "list").await?;
+            let when = format!("the {density} list at {width}px");
+            assert_list_bounded(driver, &when).await?;
+            assert_single_scroll_owner(driver, &when, false).await?;
+
+            ui::visible(driver, "[data-testid=\"tasks-view-board\"]")
+                .await?
+                .click()
+                .await
+                .context("could not press the Board view")?;
+            await_layout(driver, "board").await?;
+        }
+    }
+    set_window(driver, 1280, 800).await?;
+    assert_board_bounded(driver, "the board after the narrow windows").await
+}
+
+/// The header stays inside the Board region and the page has no horizontal
+/// scroll of its own: the only horizontal scroll boundary is the Board's
+/// columns row (and none at all in the List).
+async fn assert_single_scroll_owner(driver: &WebDriver, when: &str, board: bool) -> Result<()> {
+    let g = page(
+        driver,
+        r#"
+          const main = document.querySelector('main');
+          const boardNode = document.querySelector('[data-testid="kanban-board"]');
+          const columns = document.querySelector('[data-testid="kanban-columns"]');
+          const mainRect = main.getBoundingClientRect();
+          // Every direct child of the board region other than the columns: the
+          // header rows. Their right edges must stay inside the region.
+          const header = [...boardNode.children].filter((n) => n !== columns);
+          let headerRight = 0;
+          for (const row of header) {
+            for (const n of [row, ...row.querySelectorAll('*')]) {
+              const r = n.getBoundingClientRect();
+              if (r.width > 0) headerRight = Math.max(headerRight, r.right);
+            }
+          }
+          return {
+            innerWidth: window.innerWidth,
+            documentScrollWidth: document.documentElement.scrollWidth,
+            mainScrollWidth: main.scrollWidth, mainClientWidth: main.clientWidth,
+            mainRight: mainRect.right,
+            boardRight: boardNode.getBoundingClientRect().right,
+            columnsRight: columns.getBoundingClientRect().right,
+            columnsScrollWidth: columns.scrollWidth, columnsClientWidth: columns.clientWidth,
+            headerRight: headerRight,
+          };
+        "#,
+        vec![],
+    )
+    .await?;
+    let n = |key: &str| number(&g, key, when);
+    if n("documentScrollWidth")? > n("innerWidth")? + 1.0 {
+        bail!("{when}: the document is wider than the window; the page scrolls horizontally: {g}");
+    }
+    if n("mainScrollWidth")? > n("mainClientWidth")? + 1.0 {
+        bail!("{when}: the content area scrolls horizontally alongside the board: {g}");
+    }
+    for edge in ["headerRight", "boardRight", "columnsRight"] {
+        if n(edge)? > n("mainRight")? + 1.0 {
+            bail!("{when}: {edge} reaches past the content area; the header widened the page: {g}");
+        }
+    }
+    let overflow = n("columnsScrollWidth")? > n("columnsClientWidth")? + 1.0;
+    if board && !overflow {
+        bail!("{when}: the columns row does not own a horizontal scroll at this width: {g}");
+    }
+    if !board && overflow {
+        bail!("{when}: the list overflows horizontally inside its container: {g}");
+    }
+    Ok(())
 }
 
 /// Seed one backlog Task through the product's own command surface.

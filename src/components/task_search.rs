@@ -6,6 +6,7 @@
 use leptos::prelude::*;
 
 use crate::models::task::ExternalRef;
+use crate::components::task_sort::{TaskSort, TaskSortControls};
 use crate::models::Task;
 
 /// The fewest characters of a Task ID that count as naming it. Shorter hex
@@ -236,6 +237,8 @@ pub fn TaskSearch(
     shown: Signal<Vec<Task>>,
     /// Opens a Task's drawer.
     on_open: Callback<Task>,
+    /// The sort choices, shown beside the search only while it is open.
+    sort: RwSignal<TaskSort>,
 ) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
     let focus_input = move || {
@@ -355,6 +358,7 @@ pub fn TaskSearch(
                         "Close"
                     </button>
                 </div>
+                <TaskSortControls sort=sort />
                 // Present while open, so a screen reader hears its text change.
                 <p role="status" data-testid="task-search-status" class="text-xs text-white/60 min-w-0 break-words">
                     {move || status.get()}
