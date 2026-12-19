@@ -6,7 +6,10 @@ truth.
 
 **Status.** Nothing here is published. The package is not in the AUR, and no
 `pacman -S` or AUR helper command is available yet. Build it locally as described
-below. SlashIt 0.0.3 is an experimental prerelease; read
+below. This recipe packages SlashIt 0.0.3, an experimental prerelease. The
+latest published prerelease is 0.0.4, and this recipe does not package it yet;
+the steps for moving it are in
+[`release-sync-plan.md`](release-sync-plan.md). Read
 [the installation guide](../../docs/installation.md) before you install it.
 
 ## Packages
@@ -25,7 +28,9 @@ There is no source package in this repository yet. A source recipe built from th
 classifies any process started with an inherited `APPIMAGE` variable as an
 AppImage. The tag does not contain the guard added in PR #335, so a source build
 from it could replace a package-managed binary. Reconsider a source package only
-after an official tagged release contains that guard.
+after an official tagged release contains that guard. The `v0.0.4` tag does
+contain it (commit `8d6979b`), and so does the published 0.0.4 `slashit-ui`, so
+that condition is met for 0.0.4. No source package is created by this change.
 
 ## Build locally with makepkg
 
