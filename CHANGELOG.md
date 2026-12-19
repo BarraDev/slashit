@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **A public pull request description, separate from the Task's instructions.**
+  A Task's own instructions are never published. The Human Review panel shows
+  exactly the description a new pull request would get (the repository's
+  template and the Issue references, or the text you saved) and lets you edit
+  it before you create the pull request. A pull request that already exists
+  keeps its description.
+  "Prepare description" asks one short read-only agent (Claude Haiku) to
+  summarize the exact change; it runs only when you click it. The proposal is
+  tied to the commit it describes and a pull request is not opened with it
+  once the branch has moved. If it fails, the template and Issue references
+  remain to edit by hand.
 - **Agent review and delivery from the CLI.** `slashit review` and
   `slashit delivery` read a Task's state as JSON. `slashit request` asks a
   person to approve a commit or to authorize opening its pull request, decided

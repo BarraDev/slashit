@@ -38,6 +38,9 @@ pub use publication::*;
 mod unconfirmed;
 pub use unconfirmed::*;
 
+mod description;
+pub use description::*;
+
 mod url;
 use url::parse_pr_url;
 pub(crate) use url::parse_pr_url_to_ref;
@@ -6707,8 +6710,10 @@ async fn run_claude_pr_helper(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
 ) -> Result<String, String> {
-    run_claude_pr_helper_with_task(prompt, working_dir, can_edit, cancel_rx, lease, None, None)
-        .await
+    run_claude_pr_helper_with_task(
+        prompt, working_dir, can_edit, cancel_rx, lease, None, None, None,
+    )
+    .await
 }
 
 async fn run_claude_pr_helper_for_task(
@@ -6728,10 +6733,12 @@ async fn run_claude_pr_helper_for_task(
         lease,
         Some(task_id),
         Some(resource_recovery),
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_claude_pr_helper_with_task(
     prompt: String,
     working_dir: String,
@@ -6740,6 +6747,7 @@ async fn run_claude_pr_helper_with_task(
     lease: Option<crate::agents::provider_lease::ProviderLease>,
     task_id: Option<Uuid>,
     resource_recovery: Option<std::sync::Arc<crate::resource_recovery::ResourceRecovery>>,
+    model: Option<&str>,
 ) -> Result<String, String> {
     eprintln!(
         "[pr-review] spawning claude helper (can_edit={}, prompt_chars={})",
@@ -6751,7 +6759,8 @@ async fn run_claude_pr_helper_with_task(
         return Err("PR helper cancelled before it could start: task ownership changed".into());
     }
 
-    let config = pr_helper_run_config(prompt, working_dir, can_edit);
+    let mut config = pr_helper_run_config(prompt, working_dir, can_edit);
+    config.model = model.map(str::to_string);
 
     let runner = match task_id {
         Some(task_id) => {
@@ -8063,6 +8072,9 @@ async fn create_pr_reserved(
     // A push the gate or the preparation refused never reached the remote, and
     // what the remote holds then proves nothing about this request: a commit an
     // earlier attempt pushed must not stand in for a push that was refused.
+    // An agent-prepared description describes one commit; it is never
+    // published for another. Refused before anything is pushed.
+    refuse_stale_description(&pr_source, expected.as_deref())?;
     let push_started = std::sync::atomic::AtomicBool::new(false);
     let pushed = push_branch_pinned_gated(
         &working_dir,
@@ -11724,22 +11736,14 @@ fn apply_pr_description(task: &mut Task, text: Option<String>) -> Result<(), Str
     if task.authoritative_pr_url().is_some() {
         return Err("This Task already has a pull request; its published description is not rewritten.".into());
     }
-    task.pr_description = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let text = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // Only the unedited proposal stays bound to the commit it describes; a
+    // person's own words are theirs to publish.
+    if text != task.pr_description {
+        task.pr_description_for = None;
+    }
+    task.pr_description = text;
     Ok(())
-}
-
-/// Exactly what would become the pull request description if it were opened now.
-#[tauri::command]
-pub async fn preview_pr_description(
-    state: tauri::State<'_, crate::AppState>,
-    task_id: String,
-) -> Result<String, String> {
-    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
-    let task = state.task.tasks.read().await.get(&task_uuid).cloned().ok_or("Task not found")?;
-    let dir = resolve_repository_dir(&state, task_uuid).await?;
-    let repo = repo_slug_for_task(&dir).await.unwrap_or_default();
-    let template = read_pr_template(&dir).await;
-    Ok(build_public_pr_body(&task, &repo, template.as_deref()))
 }
 
 /// Set (or clear, with `None`) the public pull request description.
@@ -11770,6 +11774,7 @@ pub async fn set_task_pr_description(
 /// The reference lines for this Task's Issues. An Issue of `pr_repo` gets a
 /// closing keyword; an Issue of any other repository gets a plain reference,
 /// which links it without closing it.
+#[cfg(test)]
 fn build_pr_body(task: &Task, pr_repo: &str) -> String {
     build_public_pr_body(task, pr_repo, None)
 }
@@ -11807,6 +11812,9 @@ fn build_public_pr_body(task: &Task, pr_repo: &str, template: Option<&str>) -> S
         }
     }
 
+    // A description the person saved from the preview already carries its
+    // reference lines; they are not added twice.
+    let present: Vec<&str> = body.lines().map(str::trim).collect();
     let lines: Vec<String> = issues
         .iter()
         .map(|(repo, number)| {
@@ -11816,6 +11824,7 @@ fn build_public_pr_body(task: &Task, pr_repo: &str, template: Option<&str>) -> S
                 format!("Related to {}#{}", repo, number)
             }
         })
+        .filter(|line| !present.contains(&line.as_str()))
         .collect();
 
     if !lines.is_empty() {
@@ -13420,7 +13429,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_body_excludes_internal_instructions_and_private_paths() {
+    fn pr_body_without_public_description_is_empty_not_the_internal_instruction() {
         let mut task = create_test_task("Fix");
         task.description = Some("Run /home/me/private/report.md steps; as the agent, do X".to_string());
         let body = build_pr_body(&task, "org/repo");
@@ -13442,6 +13451,21 @@ mod tests {
         assert_eq!(body, "## Summary\n\n## Testing\n\nFixes #2");
         task.pr_description = Some("  Mine  ".to_string());
         assert!(super::build_public_pr_body(&task, "org/repo", Some("## T")).starts_with("Mine\n"));
+    }
+
+    #[test]
+    fn saved_preview_does_not_repeat_issue_references() {
+        let mut task = create_test_task("Fix");
+        task.external_refs = vec![ExternalRef::GithubIssue {
+            url: "https://github.com/org/repo/issues/2".to_string(),
+            number: 2,
+            repo: "org/repo".to_string(),
+            state: None,
+        }];
+        let first = super::build_public_pr_body(&task, "org/repo", None);
+        assert_eq!(first, "Fixes #2");
+        task.pr_description = Some(first.clone());
+        assert_eq!(super::build_public_pr_body(&task, "org/repo", None), first);
     }
 
     #[test]
