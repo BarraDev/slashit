@@ -7959,9 +7959,9 @@ async fn create_pr_reserved(
         return Err(NOT_THE_AUTHORIZED_COMMIT.to_string());
     }
 
-    if let Some(existing_pr_url) =
-        find_existing_pr_for_branch(&working_dir, &task_branch_name).await?
-    {
+    let discovered = find_existing_pr_for_branch(&working_dir, &task_branch_name).await?;
+    refuse_if_discovery_disagrees_with_linked_pr(state, task_uuid, discovered.as_deref()).await?;
+    if let Some(existing_pr_url) = discovered {
         // A pull request that already exists does not mean its branch has the
         // approved commit. Publish it to that branch first, by object ID and
         // without force, so an approved fix held locally reaches the pull
@@ -8121,6 +8121,7 @@ async fn create_pr_reserved(
     let existing = find_existing_pr_for_branch(&working_dir, &branch)
         .await
         .map_err(|e| format!("{branch} is on the remote at {commit}, but {e}"))?;
+    refuse_if_discovery_disagrees_with_linked_pr(state, task_uuid, existing.as_deref()).await?;
     if let Some(existing_pr_url) = existing {
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
@@ -8221,6 +8222,40 @@ async fn create_pr_reserved(
         }
     }
     Ok(pr_url)
+}
+
+/// Refuse, before anything is pushed or opened, when the Task is linked to a
+/// pull request and discovery by branch does not name that same pull request.
+///
+/// An empty listing, or one naming another pull request, must neither open a
+/// duplicate nor overwrite the link. A Task with no linked pull request is
+/// unaffected.
+async fn refuse_if_discovery_disagrees_with_linked_pr(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    discovered: Option<&str>,
+) -> Result<(), String> {
+    let linked = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_uuid)
+        .and_then(|t| t.authoritative_pr_url().map(str::to_string));
+    let Some(linked) = linked else {
+        return Ok(());
+    };
+    match discovered {
+        Some(found) if crate::pr_status::same_pr_url(found, &linked) => Ok(()),
+        Some(found) => Err(format!(
+            "This task is linked to {linked}, but GitHub lists {found} for its branch. Nothing was \
+             pushed and no pull request was opened or relinked. Fix the link or the branch first."
+        )),
+        None => Err(format!(
+            "This task is linked to {linked}, but GitHub lists no pull request for its branch. \
+             Nothing was pushed and no pull request was opened. Fix the link or the branch first."
+        )),
+    }
 }
 
 /// Record on the task that a pull request for `attempt` is about to be asked
