@@ -7586,23 +7586,28 @@ async fn publish_approved_to_existing_pr(
         .await?;
         return Err("The push destination changed before publication. Nothing was pushed; try again after reviewing the destination.".into());
     }
-    let pushed = push_task_branch(working_dir, branch, Some(tip), None, Some(&push_url), &|| {
-        if let Err(reason) = refuse_unless_still_approved_now(state, task_id)
-            .and_then(|()| refuse_if_pr_operation_cancelled(reservation, "pushing the branch"))
-        {
-            stopped_before_push.store(true, std::sync::atomic::Ordering::SeqCst);
-            return Err(reason);
-        }
-        if let Some(authorized) = exact {
-            authorized.reached(PublicationReach::PushStarted);
-        }
-        Ok(())
-    })
+    let pushed = push_task_branch(
+        working_dir,
+        branch,
+        Some(tip),
+        None,
+        Some(&push_url),
+        &|| {
+            if let Err(reason) = refuse_unless_still_approved_now(state, task_id)
+                .and_then(|()| refuse_if_pr_operation_cancelled(reservation, "pushing the branch"))
+            {
+                stopped_before_push.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(reason);
+            }
+            if let Some(authorized) = exact {
+                authorized.reached(PublicationReach::PushStarted);
+            }
+            Ok(())
+        },
+    )
     .await;
     if let Err(failure) = pushed {
-        if stopped_before_push.load(std::sync::atomic::Ordering::SeqCst)
-            || matches!(failure, PushFailure::NotSent(_))
-        {
+        if stopped_before_push.load(std::sync::atomic::Ordering::SeqCst) {
             let error = failure.into_message();
             publication::refuse_approved_publication_before_push(
                 state,
@@ -7612,6 +7617,12 @@ async fn publish_approved_to_existing_pr(
             )
             .await?;
             return Err(explain_refused_publication(error));
+        }
+        // Other never-sent failures (and a push whose subprocess may not have
+        // started) keep the pending record: they are not proof that nothing was
+        // sent, so the next publish attempt reconciles them against the remote.
+        if matches!(failure, PushFailure::NotSent(_)) {
+            return Err(explain_refused_publication(failure.into_message()));
         }
         // Git says the push failed, but it was sent: read the destination back
         // now instead of leaving the record pending until the next request.

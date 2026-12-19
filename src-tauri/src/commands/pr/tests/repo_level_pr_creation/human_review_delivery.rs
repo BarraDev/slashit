@@ -3160,6 +3160,11 @@ fn install_receive_hook(repo: &RepoFixture, name: &str, script: &str) {
     crate::test_helpers::write_executable(&repo.remote.join("hooks").join(name), script);
 }
 
+#[cfg(unix)]
+fn install_pre_push_hook(repo: &RepoFixture, script: &str) {
+    crate::test_helpers::write_executable(&repo.checkout.join(".git/hooks/pre-push"), script);
+}
+
 async fn push_to_existing_pr(
     state: &crate::AppState,
     repo: &RepoFixture,
@@ -3315,4 +3320,99 @@ async fn a_push_stopped_before_it_was_sent_settles_refused_immediately() {
         record.state,
         crate::domain::publication::PublicationState::Refused { .. }
     ));
+}
+
+/// A push that landed before the request was interrupted leaves a Pending
+/// record behind. The next publish settles it from the remote, and pushes
+/// nothing again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_record_whose_push_landed_is_settled_without_pushing() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    point_origin_at_github(&repo);
+    let sha = create_branch(&repo, "task-pending-landed");
+    let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+    let (state, _tmp) = build_test_state().await;
+    let task_id = approved_task_for_push(&repo, &state, "task-pending-landed", &sha).await;
+    let destination = origin_push_destination(repo.checkout.to_str().unwrap())
+        .await
+        .expect("the push destination")
+        .1;
+    publication::begin_approved_publication(
+        &state,
+        task_id,
+        "task-pending-landed",
+        &sha,
+        PR_URL,
+        None,
+        destination,
+    )
+    .await
+    .expect("the pending record");
+    git(
+        &repo.checkout,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{sha}:refs/heads/task-pending-landed"),
+        ],
+    );
+    let marker = repo.checkout.parent().unwrap().join("pre-push-ran");
+    install_pre_push_hook(&repo, &format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
+
+    push_to_existing_pr(&state, &repo, task_id, "task-pending-landed", &sha)
+        .await
+        .expect("a publication that already landed is settled as success");
+
+    assert!(!marker.exists(), "the landed commit was not pushed again");
+    let record = state.task.tasks.read().await[&task_id]
+        .pr_publication
+        .clone()
+        .expect("a publication record");
+    assert_eq!(
+        record.state,
+        crate::domain::publication::PublicationState::Published {}
+    );
+}
+
+/// A push that could not start for a reason other than the gate (here the
+/// branch moved after approval) is not proof that nothing was sent. The
+/// record stays Pending for the next publish to reconcile, and nothing is pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_could_not_start_leaves_the_publication_pending() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    point_origin_at_github(&repo);
+    let sha = create_branch(&repo, "task-not-started");
+    let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+    let (state, _tmp) = build_test_state().await;
+    let task_id = approved_task_for_push(&repo, &state, "task-not-started", &sha).await;
+    let moved = git(
+        &repo.checkout,
+        &["commit-tree", "main^{tree}", "-p", &sha, "-m", "moved"],
+    );
+    git(
+        &repo.checkout,
+        &["update-ref", "refs/heads/task-not-started", moved.trim()],
+    );
+
+    push_to_existing_pr(&state, &repo, task_id, "task-not-started", &sha)
+        .await
+        .expect_err("a branch that moved after approval is not published");
+
+    assert_eq!(repo.remote_has_branch("task-not-started"), None);
+    let record = state.task.tasks.read().await[&task_id]
+        .pr_publication
+        .clone()
+        .expect("a publication record");
+    assert!(
+        matches!(
+            record.state,
+            crate::domain::publication::PublicationState::Pending {}
+        ),
+        "{:?}",
+        record.state
+    );
 }
