@@ -19,6 +19,8 @@ pub fn ConfirmDialog(
     #[prop(default = false)] is_destructive: bool,
     #[prop(into)] on_confirm: Callback<()>,
     #[prop(optional, into)] loading: Option<Signal<bool>>,
+    /// A stable hook for the confirm button, for acceptance journeys.
+    #[prop(optional, into)] confirm_testid: Option<String>,
 ) -> impl IntoView 
 {
     let is_loading = move || loading.map(|l| l.get()).unwrap_or(false);
@@ -78,6 +80,7 @@ pub fn ConfirmDialog(
                         </button>
                         <button
                             on:click=handle_confirm
+                            data-testid=confirm_testid.clone()
                             class=move || format!(
                                 "flex items-center gap-2 px-4 py-2 rounded-lg font-medium transition-colors {}",
                                 if is_destructive {

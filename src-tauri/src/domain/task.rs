@@ -1462,6 +1462,53 @@ impl Task {
         })
     }
 
+    /// Whether the authoritative pull request of this Task is recorded as
+    /// merged. A merged reference to some other pull request proves nothing.
+    pub fn pr_recorded_merged(&self) -> bool {
+        let Some(authoritative) = self.authoritative_pr_url() else {
+            return false;
+        };
+        self.external_refs.iter().any(|r| {
+            matches!(
+                r,
+                ExternalRef::GithubPr { url, state: Some(s), .. }
+                    if s.eq_ignore_ascii_case("MERGED")
+                        && crate::pr_status::same_pr_url(url, authoritative)
+            )
+        })
+    }
+
+    /// Why a person's plain move of this Task to Done is refused, or `None`.
+    ///
+    /// A Task in PR Created whose delivery is unresolved (a linked pull
+    /// request not recorded as merged, an unsettled publication, or a pull
+    /// request request whose outcome is unknown) has not delivered anything,
+    /// so Done would claim it did. Merged deliveries finish through Rule D or
+    /// reconciliation; a pull request closed unmerged is closed through
+    /// `close_task_without_delivery`. Other columns, and local completion
+    /// (which reaches Done from Human Review), are not judged here.
+    pub fn done_move_refusal(&self) -> Option<String> {
+        if self.status != TaskStatus::PrCreated {
+            return None;
+        }
+        let unsettled = self.pr_create_unconfirmed.is_some()
+            || self
+                .pr_publication
+                .as_ref()
+                .is_some_and(|p| p.needs_reconciliation());
+        let unresolved_pr = self.authoritative_pr_url().is_some() && !self.pr_recorded_merged();
+        // A recorded merge does not prove verified delivery while the hold
+        // that says the merged evidence disagrees is still unresolved.
+        let held = self.merged_delivery_hold.is_some();
+        (unsettled || unresolved_pr || held).then(|| {
+            "This Task's delivery is not resolved: its authoritative pull request is not recorded as merged, or a \
+             merged delivery is held unverified. Done would claim a delivery that did not happen. Wait for the merge, reconcile a \
+             merged delivery, or close the Task without delivery with a reason. Nothing was \
+             changed."
+                .to_string()
+        })
+    }
+
     /// Whether a person completed this task locally: approved changes finished
     /// without a pull request. Done says the task is finished; this says the
     /// branch was never merged by SlashIt.

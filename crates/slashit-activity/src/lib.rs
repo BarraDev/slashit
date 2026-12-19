@@ -365,6 +365,39 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         superseded_by: Option<String>,
     },
+    /// A person acknowledged a merged pull request whose approved work
+    /// evolved before it merged. Unlike [`Kind::MergedDeliveryReconciled`],
+    /// the approved content is not wholly in the merge: `differing_paths`
+    /// paths differ between the approved commit and the merged head, and the
+    /// person saw and acknowledged them. Approval and publication history are
+    /// kept.
+    MergedDeliveryAcknowledged {
+        number: u32,
+        merged_head: String,
+        merge_commit: String,
+        approved_commit: String,
+        /// `None` when the Task had no publication record (a historical
+        /// delivery), so no local publication evidence existed.
+        #[serde(default)]
+        published_commit: Option<String>,
+        differing_paths: u32,
+    },
+    /// A person cancelled the Task. Nothing was delivered. `branch_tip` is
+    /// the commit the Task branch kept, when it has one.
+    Cancelled {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_tip: Option<String>,
+    },
+    /// A person closed the Task because other work replaced it. Nothing
+    /// here was delivered; `superseded_by` names the replacement when given.
+    Superseded {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_tip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superseded_by: Option<String>,
+    },
 }
 
 fn one() -> u32 {
@@ -402,6 +435,10 @@ impl Kind {
             Self::IntegratedLocally { commit, .. } => Identity::IntegratedLocally(commit),
             Self::MergedDeliveryReconciled { number, .. } => Identity::MergedDeliveryReconciled(*number),
             Self::ClosedWithoutDelivery { number, .. } => Identity::ClosedWithoutDelivery(*number),
+            Self::MergedDeliveryAcknowledged { number, .. } => {
+                Identity::MergedDeliveryAcknowledged(*number)
+            }
+            Self::Cancelled { .. } | Self::Superseded { .. } => Identity::Disposition,
             Self::Moved { .. }
             | Self::ToolUsed { .. }
             | Self::ToolsOmitted { .. }
@@ -439,6 +476,8 @@ enum Identity<'a> {
     IntegratedLocally(&'a str),
     MergedDeliveryReconciled(u32),
     ClosedWithoutDelivery(u32),
+    MergedDeliveryAcknowledged(u32),
+    Disposition,
 }
 
 /// Append `kind` at `at`, unless it is a once-only milestone already
@@ -572,12 +611,18 @@ fn sanitize_text(kind: &mut Kind) {
             reason,
             superseded_by,
             ..
+        }
+        | Kind::Superseded {
+            reason,
+            superseded_by,
+            ..
         } => {
             *reason = sanitize(reason, MAX_REASON_CHARS);
             if let Some(url) = superseded_by {
                 *url = sanitize(url, MAX_DETAIL_CHARS);
             }
         }
+        Kind::Cancelled { reason, .. } => *reason = sanitize(reason, MAX_REASON_CHARS),
         Kind::RunResult { result, .. } => *result = result.sanitized(),
         _ => {}
     }
@@ -607,6 +652,18 @@ pub fn closed_without_delivery(entries: &[Entry]) -> bool {
     entries
         .iter()
         .any(|e| matches!(e.kind, Kind::ClosedWithoutDelivery { .. }))
+}
+
+/// Whether a person closed the task without it delivering anything: a
+/// closed-unmerged pull request, a cancellation or a supersession. Such a
+/// task never satisfies a dependency that needs its work.
+pub fn closed_without_success(entries: &[Entry]) -> bool {
+    entries.iter().any(|e| {
+        matches!(
+            e.kind,
+            Kind::ClosedWithoutDelivery { .. } | Kind::Cancelled { .. } | Kind::Superseded { .. }
+        )
+    })
 }
 
 /// The number the next coding run gets: one past any run recorded. Milestones
@@ -832,7 +889,9 @@ impl Item<'_> {
                 | Kind::DeliveryFailed { .. }
                 | Kind::RecoveryRequired { .. }
                 | Kind::PrClosed { .. } => Tone::Bad,
-                Kind::ClosedWithoutDelivery { .. } => Tone::Neutral,
+                Kind::ClosedWithoutDelivery { .. }
+                | Kind::Cancelled { .. }
+                | Kind::Superseded { .. } => Tone::Neutral,
                 Kind::RunCompleted { .. }
                 | Kind::AiReviewApproved { .. }
                 | Kind::AiFixApplied { .. }
@@ -840,7 +899,8 @@ impl Item<'_> {
                 | Kind::PrMerged { .. }
                 | Kind::CompletedLocally {}
                 | Kind::IntegratedLocally { .. }
-                | Kind::MergedDeliveryReconciled { .. } => Tone::Good,
+                | Kind::MergedDeliveryReconciled { .. }
+                | Kind::MergedDeliveryAcknowledged { .. } => Tone::Good,
                 Kind::ReadyForReview { .. } => Tone::Attention,
                 Kind::Moved {
                     to: Column::Done, ..
@@ -914,6 +974,9 @@ impl Item<'_> {
                 Kind::PrCreateUnconfirmedDiscarded { .. } => "pr_create_unconfirmed_discarded",
                 Kind::MergedDeliveryReconciled { .. } => "merged_delivery_reconciled",
                 Kind::ClosedWithoutDelivery { .. } => "closed_without_delivery",
+                Kind::MergedDeliveryAcknowledged { .. } => "merged_delivery_acknowledged",
+                Kind::Cancelled { .. } => "cancelled",
+                Kind::Superseded { .. } => "superseded",
             },
         }
     }
@@ -993,6 +1056,11 @@ fn kind_title(kind: &Kind) -> String {
             "Merged delivery reconciled from its content".to_string()
         }
         Kind::ClosedWithoutDelivery { .. } => "Closed without delivery".to_string(),
+        Kind::MergedDeliveryAcknowledged { .. } => {
+            "Merged delivery acknowledged after later changes".to_string()
+        }
+        Kind::Cancelled { .. } => "Cancelled, nothing delivered".to_string(),
+        Kind::Superseded { .. } => "Superseded, nothing delivered".to_string(),
     }
 }
 
@@ -1049,6 +1117,45 @@ fn kind_detail(kind: &Kind) -> Option<String> {
                 short(approved_commit),
                 if *paths == 1 { "" } else { "s" }
             ))
+        }
+        Kind::MergedDeliveryAcknowledged {
+            number,
+            merged_head,
+            merge_commit,
+            approved_commit,
+            published_commit,
+            differing_paths,
+        } => {
+            let short = |c: &str| c.chars().take(12).collect::<String>();
+            Some(format!(
+                "#{number} merged {} as {}. The approved commit {} and {} \
+                 evolved before the merge, which differs on {differing_paths} path{}; you \
+                 acknowledged those later changes. Your decision, not an automatic verification.",
+                short(merged_head),
+                short(merge_commit),
+                short(approved_commit),
+                match published_commit {
+                    Some(p) => format!("published commit {}", short(p)),
+                    None => "historical local publication evidence is unavailable, so the work"
+                        .to_string(),
+                },
+                if *differing_paths == 1 { "" } else { "s" }
+            ))
+        }
+        Kind::Cancelled { reason, branch_tip } | Kind::Superseded { reason, branch_tip, .. } => {
+            let mut detail = format!("Nothing was delivered. {reason}");
+            if let Kind::Superseded {
+                superseded_by: Some(by),
+                ..
+            } = kind
+            {
+                detail.push_str(&format!(" Superseded by {by}."));
+            }
+            if let Some(tip) = branch_tip {
+                let short: String = tip.chars().take(12).collect();
+                detail.push_str(&format!(" The branch keeps {short}."));
+            }
+            Some(detail)
         }
         Kind::ClosedWithoutDelivery {
             number,

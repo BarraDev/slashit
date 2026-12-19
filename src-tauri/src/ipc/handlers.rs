@@ -1481,6 +1481,15 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
         if current == Some(crate::domain::TaskStatus::HumanReview) {
             return IpcResponse::error(CLI_FROM_HUMAN_REVIEW_REFUSAL.to_string());
         }
+        if let Some(refusal) = ctx
+            .tasks
+            .read()
+            .await
+            .get(&task_uuid)
+            .and_then(crate::domain::Task::done_move_refusal)
+        {
+            return IpcResponse::error(refusal);
+        }
         return match crate::lifecycle::terminalize_leased(
             terminalize_ctx(ctx),
             task_uuid,
@@ -2923,6 +2932,81 @@ mod lifecycle_ownership {
 
         assert!(answer.ok, "{answer:?}");
         assert!(!executor.stop_pending_for_test(task_id), "the move supersedes the Stop");
+    }
+
+    /// Done from PR Created is refused while the pull request's delivery is
+    /// unresolved, and the Task is left exactly as it was.
+    #[tokio::test]
+    async fn ipc_move_to_done_from_pr_created_is_refused_while_delivery_is_unresolved() {
+        let (_tmp, ctx) = test_ctx().await;
+        let task_id = seed(&ctx, TaskStatus::PrCreated).await;
+        let url = "https://github.com/BarraDev/slashit/pull/9".to_string();
+        {
+            let mut tasks = ctx.tasks.write().await;
+            let t = tasks.get_mut(&task_id).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
+                url,
+                number: 9,
+                repo: "BarraDev/slashit".into(),
+                state: Some("OPEN".into()),
+                merge_commit: None,
+            });
+        }
+        let answer = dispatch(
+            IpcRequest::MoveTask { task_id: task_id.to_string(), status: "done".to_string() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(!answer.ok, "{answer:?}");
+        assert!(format!("{answer:?}").contains("delivery is not resolved"), "{answer:?}");
+        assert_eq!(ctx.tasks.read().await[&task_id].status, TaskStatus::PrCreated);
+    }
+
+    /// A merged pull request does not authorize Done while its Rule D hold is
+    /// unresolved, and a merged reference to another pull request never does.
+    #[tokio::test]
+    async fn ipc_move_to_done_is_refused_for_a_held_merge_and_an_unrelated_merged_pr() {
+        let (_tmp, ctx) = test_ctx().await;
+        let url = "https://github.com/BarraDev/slashit/pull/9".to_string();
+        let merged_ref = |url: &str, number: u32| crate::domain::task::ExternalRef::GithubPr {
+            url: url.to_string(),
+            number,
+            repo: "BarraDev/slashit".into(),
+            state: Some("MERGED".into()),
+            merge_commit: None,
+        };
+        let held = seed(&ctx, TaskStatus::PrCreated).await;
+        let unrelated = seed(&ctx, TaskStatus::PrCreated).await;
+        {
+            let mut tasks = ctx.tasks.write().await;
+            let t = tasks.get_mut(&held).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(merged_ref(&url, 9));
+            t.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: url.clone(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            let t = tasks.get_mut(&unrelated).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(merged_ref("https://github.com/BarraDev/slashit/pull/3", 3));
+        }
+        for id in [held, unrelated] {
+            let answer = dispatch(
+                IpcRequest::MoveTask { task_id: id.to_string(), status: "done".to_string() },
+                &ctx,
+                &peer(),
+            )
+            .await
+            .response;
+            assert!(!answer.ok, "{answer:?}");
+            assert!(format!("{answer:?}").contains("delivery is not resolved"), "{answer:?}");
+            assert_eq!(ctx.tasks.read().await[&id].status, TaskStatus::PrCreated);
+        }
     }
 
     #[tokio::test]
