@@ -91,14 +91,20 @@ pub async fn task_diff(working_dir: &str, base_commit: Option<&str>) -> Result<T
     // successfully and found nothing".
     // A JJ workspace with the experimental gate off is refused, never diffed
     // with Git semantics.
-    if !super::vcs::experimental_jj_enabled() && Path::new(working_dir).join(".jj").exists() {
-        return Err(TaskDiffError::Failed(super::vcs::jj_disabled_message(working_dir)));
+    if let Some(refusal) = jj_refusal(super::vcs::experimental_jj_enabled(), working_dir) {
+        return Err(refusal);
     }
     if let Some(diff) = jj_task_diff(working_dir).await {
         return Ok(diff);
     }
 
     git_task_diff(working_dir, base).await
+}
+
+/// The refusal for a JJ workspace while the experimental gate is off.
+fn jj_refusal(jj_enabled: bool, working_dir: &str) -> Option<TaskDiffError> {
+    (!jj_enabled && Path::new(working_dir).join(".jj").exists())
+        .then(|| TaskDiffError::Failed(super::vcs::jj_disabled_message(working_dir)))
 }
 
 /// The approved part of a completed local task, after its checkout was
@@ -447,6 +453,39 @@ mod tests {
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn jj_workspace_is_refused_when_the_gate_is_off_and_git_checkout_is_not() {
+        let jj = tempfile::tempdir().unwrap();
+        std::fs::create_dir(jj.path().join(".jj")).unwrap();
+        let jj_path = jj.path().to_str().unwrap();
+        match jj_refusal(false, jj_path) {
+            Some(TaskDiffError::Failed(msg)) => {
+                assert!(msg.contains("experimental Jujutsu support is disabled"), "{msg}");
+                assert!(msg.contains("Nothing in the repository was changed"), "{msg}");
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        assert_eq!(jj_refusal(true, jj_path), None, "enabled gate does not refuse");
+
+        let git_dir = tempfile::tempdir().unwrap();
+        init_repo(git_dir.path());
+        assert_eq!(jj_refusal(false, git_dir.path().to_str().unwrap()), None);
+    }
+
+    #[tokio::test]
+    async fn git_checkout_diff_is_unchanged_with_the_gate_off() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        commit_all(dir.path(), "base");
+        let base = head(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        // The gate-off path never consults jj for a directory without `.jj`.
+        assert!(jj_refusal(false, dir.path().to_str().unwrap()).is_none());
+        let diff = git_task_diff(dir.path().to_str().unwrap(), &base).await.unwrap();
+        assert!(diff.patch.contains("+two"), "{}", diff.patch);
     }
 
     #[tokio::test]

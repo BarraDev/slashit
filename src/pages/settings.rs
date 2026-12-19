@@ -65,6 +65,22 @@ fn tab_for_context(active: SettingsTab, has_project: bool) -> SettingsTab {
     }
 }
 
+/// What the experimental Jujutsu setting presents: the toggle only when the
+/// backend's effective value is known, otherwise the unavailable panel with Retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JjSettingPanel {
+    Toggle,
+    Unavailable,
+}
+
+fn jj_setting_panel(load_error: Option<&str>) -> JjSettingPanel {
+    if load_error.is_some() {
+        JjSettingPanel::Unavailable
+    } else {
+        JjSettingPanel::Toggle
+    }
+}
+
 impl SettingsTab {
     fn title(&self) -> &'static str {
         match self {
@@ -285,7 +301,7 @@ pub fn Settings(
                                                     </div>
                                                 })}
                                                 <div class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20"
-                                                    style:display=move || if jj_load_error.get().is_some() { "none" } else { "block" }>
+                                                    style:display=move || if jj_setting_panel(jj_load_error.get().as_deref()) == JjSettingPanel::Toggle { "block" } else { "none" }>
                                                     <label class="flex items-start gap-3 cursor-pointer">
                                                         <input type="checkbox" data-testid="experimental-jj-toggle"
                                                             prop:checked=move || jj_enabled.get()
@@ -716,6 +732,28 @@ fn UpdatesTab() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_initial_feature_load_shows_unavailable_panel_not_a_toggle() {
+        // The unchecked default is not the backend's value: with a load error
+        // the toggle must not be presented, and the Retry panel is.
+        let failed = Some("backend unreachable".to_string());
+        assert_eq!(jj_setting_panel(failed.as_deref()), JjSettingPanel::Unavailable);
+        assert_eq!(jj_setting_panel(None), JjSettingPanel::Toggle);
+    }
+
+    #[test]
+    fn unavailable_panel_and_retry_are_rendered_from_the_load_error() {
+        let src = include_str!("settings.rs");
+        for needle in [
+            "data-testid=\"experimental-jj-unavailable\"",
+            "data-testid=\"experimental-jj-retry\"",
+            "on:click=move |_| load_flags()",
+            "jj_setting_panel(jj_load_error.get().as_deref()) == JjSettingPanel::Toggle",
+        ] {
+            assert!(src.contains(needle), "missing {needle}");
+        }
+    }
 
     #[test]
     fn project_tabs_are_hidden_outside_project_context() {
