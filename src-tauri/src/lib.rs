@@ -598,6 +598,8 @@ pub fn run() {
             cleanup_worktree,
             check_worktree_exists,
             create_pr,
+            preview_pr_description,
+            set_task_pr_description,
             get_published_restack_status,
             restack_published_task,
             discard_published_restack,
