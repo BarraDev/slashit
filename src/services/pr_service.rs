@@ -598,3 +598,39 @@ pub async fn apply_stack_supersession(task_id: String, preview: &StackSupersessi
     invoke("apply_stack_supersession", args).await?;
     Ok(())
 }
+
+/// What a pull request opened now would publish, and whether it can.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PrDescriptionPreview {
+    pub text: String,
+    /// An unedited agent proposal.
+    pub generated: bool,
+    /// Written for another commit than the branch is at now.
+    pub stale: bool,
+}
+
+/// Exactly the description a pull request opened now would get. Reads only.
+pub async fn preview_pr_description(task_id: String) -> Result<PrDescriptionPreview, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+    let response = invoke("preview_pr_description", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// Ask for a description to be prepared for the branch as it is now. One short
+/// read-only agent run; `replace` allows it to replace text the person saved.
+pub async fn generate_pr_description(task_id: String, replace: bool) -> Result<PrDescriptionPreview, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "replace": replace })).unwrap();
+    let response = invoke("generate_pr_description", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// Save (or clear, with `None`) the person's public pull request description.
+/// Refused by the backend once a pull request is linked.
+pub async fn set_task_pr_description(
+    task_id: String,
+    text: Option<String>,
+) -> Result<Option<crate::models::Task>, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "text": text })).unwrap();
+    let response = invoke("set_task_pr_description", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}

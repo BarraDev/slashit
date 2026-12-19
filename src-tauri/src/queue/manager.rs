@@ -231,6 +231,7 @@ mod tests {
                 linear_ticket_id: None,
                 jira_issue_key: None,
                 pr_description: None,
+                pr_description_for: None,
                 pr_url: None,
                 external_refs: Vec::new(),
                 qa_signoff: None,

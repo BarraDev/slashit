@@ -134,6 +134,12 @@ pub struct Task {
     /// is never published. Absent on records written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_description: Option<String>,
+    /// The commit an agent-prepared `pr_description` describes. Present only
+    /// while the text is the unedited proposal; a person's edit makes it theirs
+    /// and clears it. A description bound to another commit than the one being
+    /// published is refused, never published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_description_for: Option<String>,
     pub status: TaskStatus,
     /// The configured model policy: a model identifier, or an empty or
     /// `"default"` value for provider default. Only a person's explicit
@@ -1221,6 +1227,7 @@ impl Task {
             linear_ticket_id: new.linear_ticket_id,
             jira_issue_key: None,
             pr_description: None,
+            pr_description_for: None,
             pr_url: None,
             external_refs: Vec::new(),
             qa_signoff: None,

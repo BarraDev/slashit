@@ -194,6 +194,7 @@ pub async fn import_jira_issues(
             linear_ticket_id: None,
             jira_issue_key: Some(issue.key.clone()),
             pr_description: None,
+            pr_description_for: None,
             pr_url: None,
             external_refs: vec![ExternalRef::JiraTicket {
                 project: issue.key.split('-').next().unwrap_or("").to_string(),
