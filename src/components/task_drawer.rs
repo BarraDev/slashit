@@ -8,6 +8,7 @@
 //! for or be shown against another.
 
 use leptos::prelude::*;
+use crate::components::task_card::{card_progress, run_pulses, TaskProgress};
 use leptos::task::spawn_local;
 use uuid::Uuid;
 
@@ -610,10 +611,16 @@ pub fn TaskDrawer(
                             <section class="space-y-2">
                                 <div class="flex items-center gap-3 text-xs text-white/60">
                                     <span data-testid="task-drawer-phase">{phase_label(&t.phase)}</span>
-                                    <div class="flex-1 h-1.5 bg-white/[0.06] rounded-full overflow-hidden">
-                                        <div class="h-full bg-blue-500 rounded-full transition-all duration-500" style=format!("width: {}%", t.overall_progress)></div>
+                                    <div class="flex-1" data-testid="task-drawer-progress">
+                                        {
+                                            let phase = t.phase.clone();
+                                            let overall = t.overall_progress;
+                                            move || {
+                                                let run = badge.get();
+                                                view! { <TaskProgress progress=card_progress(run, &phase, overall) animate=run_pulses(run) /> }
+                                            }
+                                        }
                                     </div>
-                                    <span data-testid="task-drawer-progress">{format!("{}%", t.overall_progress)}</span>
                                     {started.map(|started| view! {
                                         <span data-testid="task-drawer-elapsed" class="tabular-nums">
                                             {move || format_elapsed((now.get() - started).num_seconds())}
