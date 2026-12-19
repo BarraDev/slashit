@@ -208,6 +208,19 @@ impl FakeGh {
         std::fs::rename(&staged, &target).with_context(|| format!("could not replace {}", target.display()))
     }
 
+    /// Make `gh auth status` fail with `stderr` (a signed-out or offline CLI),
+    /// or succeed again with `None`.
+    pub fn script_auth_failure(&self, stderr: Option<&str>) -> Result<()> {
+        match stderr {
+            Some(text) => self.replace("auth-status-failure", text),
+            None => match std::fs::remove_file(self.dir.join("auth-status-failure")) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).context("could not remove the scripted auth failure"),
+            },
+        }
+    }
+
     /// Make every following `pr view` take `seconds` before answering, or
     /// answer at once again with `None`.
     pub fn delay_pr_view(&self, seconds: Option<u32>) -> Result<()> {
