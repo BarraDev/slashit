@@ -3127,3 +3127,192 @@ fn github_remotes_are_recognised_by_host_alone() {
         assert!(!is_github_remote(url), "{url}");
     }
 }
+
+/// A task in Human Review whose approval records `sha`, ready for
+/// `publish_approved_to_existing_pr`.
+async fn approved_task_for_push(
+    repo: &RepoFixture,
+    state: &crate::AppState,
+    branch: &str,
+    sha: &str,
+) -> Uuid {
+    let task_id = seed_task(
+        state,
+        repo.checkout.to_str().unwrap(),
+        Some(branch),
+        TaskStatus::HumanReview,
+    )
+    .await;
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&task_id)
+        .expect("the seeded task")
+        .human_review
+        .approve(Some(sha.to_string()), chrono::Utc::now());
+    task_id
+}
+
+#[cfg(unix)]
+fn install_receive_hook(repo: &RepoFixture, name: &str, script: &str) {
+    crate::test_helpers::write_executable(&repo.remote.join("hooks").join(name), script);
+}
+
+async fn push_to_existing_pr(
+    state: &crate::AppState,
+    repo: &RepoFixture,
+    task_id: Uuid,
+    branch: &str,
+    sha: &str,
+) -> Result<(), String> {
+    publish_approved_to_existing_pr(
+        state,
+        task_id,
+        repo.checkout.to_str().unwrap(),
+        branch,
+        sha,
+        PR_URL,
+        &None,
+        None,
+    )
+    .await
+}
+
+/// The push reaches the remote, then the receiving side dies before git can
+/// report it: git says "failed", the commit is on the remote.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_but_failed_push_whose_commit_landed_is_recorded_as_published() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    point_origin_at_github(&repo);
+    let sha = create_branch(&repo, "task-landed");
+    let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+    let (state, _tmp) = build_test_state().await;
+    let task_id = approved_task_for_push(&repo, &state, "task-landed", &sha).await;
+    install_receive_hook(&repo, "post-receive", "#!/bin/sh\nkill -9 $PPID\n");
+
+    push_to_existing_pr(&state, &repo, task_id, "task-landed", &sha)
+        .await
+        .expect("a push that landed is reported as success");
+
+    assert_eq!(
+        repo.remote_has_branch("task-landed").as_deref(),
+        Some(sha.as_str())
+    );
+    let record = state.task.tasks.read().await[&task_id]
+        .pr_publication
+        .clone()
+        .expect("a publication record");
+    assert_eq!(
+        record.state,
+        crate::domain::publication::PublicationState::Published {}
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_but_failed_push_with_the_remote_unchanged_settles_refused() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    point_origin_at_github(&repo);
+    let sha = create_branch(&repo, "task-declined");
+    let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+    let (state, _tmp) = build_test_state().await;
+    let task_id = approved_task_for_push(&repo, &state, "task-declined", &sha).await;
+    install_receive_hook(&repo, "pre-receive", "#!/bin/sh\nexit 1\n");
+
+    let error = push_to_existing_pr(&state, &repo, task_id, "task-declined", &sha)
+        .await
+        .expect_err("a declined push is refused");
+
+    assert!(!error.contains("not confirmed as published"), "{error}");
+    assert_eq!(repo.remote_has_branch("task-declined"), None);
+    let record = state.task.tasks.read().await[&task_id]
+        .pr_publication
+        .clone()
+        .expect("a publication record");
+    assert!(
+        matches!(
+            record.state,
+            crate::domain::publication::PublicationState::Refused { .. }
+        ),
+        "{:?}",
+        record.state
+    );
+}
+
+/// The push fails and the remote disappears, so the read-back cannot answer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sent_but_failed_push_with_an_unreadable_remote_settles_unknown() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    point_origin_at_github(&repo);
+    let sha = create_branch(&repo, "task-unreadable");
+    let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+    let (state, _tmp) = build_test_state().await;
+    let task_id = approved_task_for_push(&repo, &state, "task-unreadable", &sha).await;
+    let remote = repo.remote.display().to_string();
+    install_receive_hook(
+        &repo,
+        "pre-receive",
+        &format!("#!/bin/sh\nmv '{remote}' '{remote}.gone'\nexit 1\n"),
+    );
+
+    let error = push_to_existing_pr(&state, &repo, task_id, "task-unreadable", &sha)
+        .await
+        .expect_err("an unconfirmed push is not reported as success");
+
+    assert!(error.contains("not confirmed as published"), "{error}");
+    let record = state.task.tasks.read().await[&task_id]
+        .pr_publication
+        .clone()
+        .expect("a publication record");
+    assert!(
+        matches!(
+            record.state,
+            crate::domain::publication::PublicationState::Unknown { .. }
+        ),
+        "{:?}",
+        record.state
+    );
+}
+
+/// The gate stops the push before git is spawned: settled Refused at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_stopped_before_it_was_sent_settles_refused_immediately() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    point_origin_at_github(&repo);
+    let sha = create_branch(&repo, "task-gated");
+    let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
+    let (state, _tmp) = build_test_state().await;
+    let task_id = approved_task_for_push(&repo, &state, "task-gated", &sha).await;
+    let tasks = state.task.tasks.clone();
+    super::before_gate_hook::arm(repo.checkout.to_str().unwrap(), move || {
+        tasks
+            .try_write()
+            .expect("no reader holds the task map at the gate")
+            .get_mut(&task_id)
+            .expect("the task")
+            .human_review
+            .withdraw_approval();
+    });
+
+    push_to_existing_pr(&state, &repo, task_id, "task-gated", &sha)
+        .await
+        .expect_err("an approval withdrawn at the gate stops the push");
+
+    assert_eq!(repo.remote_has_branch("task-gated"), None);
+    let record = state.task.tasks.read().await[&task_id]
+        .pr_publication
+        .clone()
+        .expect("a publication record");
+    assert!(matches!(
+        record.state,
+        crate::domain::publication::PublicationState::Refused { .. }
+    ));
+}
