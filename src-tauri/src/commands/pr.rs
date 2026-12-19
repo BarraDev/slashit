@@ -12,8 +12,8 @@ use crate::domain::pr_reply_stage::{
     FixTestEvidence, TestEvidenceSource, TestedState,
 };
 use crate::domain::publication::{
-    merged_delivery_for_pr, pr_observation_effect, MergedDelivery, MergedDeliveryHold,
-    PrObservationEffect, PushFailure,
+    classify_outcome, merged_delivery_for_pr, pr_observation_effect, MergedDelivery,
+    MergedDeliveryHold, PrObservationEffect, PublicationState, PushFailure,
 };
 use crate::domain::task::{
     ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision,
@@ -7593,7 +7593,7 @@ async fn publish_approved_to_existing_pr(
         branch,
         tip,
         pr_url,
-        remote_before,
+        remote_before.clone(),
         push_destination.clone(),
     )
     .await?;
@@ -7611,8 +7611,13 @@ async fn publish_approved_to_existing_pr(
         .await?;
         return Err("The push destination changed before publication. Nothing was pushed; try again after reviewing the destination.".into());
     }
-    let pushed =
-        push_branch_pinned_to_url_gated(working_dir, branch, Some(tip), &push_url, &|| {
+    let pushed = push_task_branch(
+        working_dir,
+        branch,
+        Some(tip),
+        None,
+        Some(&push_url),
+        &|| {
             if let Err(reason) = refuse_unless_still_approved_now(state, task_id)
                 .and_then(|()| refuse_if_pr_operation_cancelled(reservation, "pushing the branch"))
             {
@@ -7623,10 +7628,12 @@ async fn publish_approved_to_existing_pr(
                 authorized.reached(PublicationReach::PushStarted);
             }
             Ok(())
-        })
-        .await;
-    if let Err(error) = pushed {
+        },
+    )
+    .await;
+    if let Err(failure) = pushed {
         if stopped_before_push.load(std::sync::atomic::Ordering::SeqCst) {
+            let error = failure.into_message();
             publication::refuse_approved_publication_before_push(
                 state,
                 task_id,
@@ -7634,8 +7641,53 @@ async fn publish_approved_to_existing_pr(
                 error.clone(),
             )
             .await?;
+            return Err(explain_refused_publication(error));
         }
-        return Err(explain_refused_publication(error));
+        // Other never-sent failures (and a push whose subprocess may not have
+        // started) keep the pending record: they are not proof that nothing was
+        // sent, so the next publish attempt reconciles them against the remote.
+        if matches!(failure, PushFailure::NotSent(_)) {
+            return Err(explain_refused_publication(failure.into_message()));
+        }
+        // Git says the push failed, but it was sent: read the destination back
+        // now instead of leaving the record pending until the next request.
+        let read_back = remote_branch_relation_at(working_dir, branch, tip, &push_url).await;
+        if let Ok((RemoteBranchRelation::At | RemoteBranchRelation::Contains, remote_after)) =
+            &read_back
+        {
+            if let Some(authorized) = exact {
+                authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
+            }
+            return publication::record_approved_publication_on_observed_remote(
+                state,
+                task_id,
+                branch,
+                tip,
+                pr_url,
+                remote_after.clone(),
+                &push_destination,
+            )
+            .await;
+        }
+        let remote_after = read_back.map(|(_, head)| head);
+        let settled = classify_outcome(
+            tip,
+            remote_before.as_deref(),
+            &remote_after,
+            &Err(failure.clone()),
+        );
+        let unconfirmed = matches!(settled, PublicationState::Unknown { .. });
+        publication::settle_unpublished_approved_publication(state, task_id, &pending, settled)
+            .await?;
+        let error = failure.into_message();
+        return Err(if unconfirmed {
+            format!(
+                "The push was reported as failed and the approved commit is not confirmed as \
+                 published: {error}"
+            )
+        } else {
+            explain_refused_publication(error)
+        });
     }
     // The push landed at `tip`: record the outcome before the caller links the
     // pull request. A failed record holds the link, and the retry finds the
@@ -11988,18 +12040,6 @@ async fn push_branch_pinned_gated(
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<String, String> {
     push_task_branch(working_dir, branch, pinned, None, None, before_push)
-        .await
-        .map_err(PushFailure::into_message)
-}
-
-async fn push_branch_pinned_to_url_gated(
-    working_dir: &str,
-    branch: &str,
-    pinned: Option<&str>,
-    url: &str,
-    before_push: &(dyn Fn() -> Result<(), String> + Sync),
-) -> Result<String, String> {
-    push_task_branch(working_dir, branch, pinned, None, Some(url), before_push)
         .await
         .map_err(PushFailure::into_message)
 }
