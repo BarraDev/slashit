@@ -89,6 +89,21 @@ Rust end to end — a [Leptos](https://leptos.dev/) 0.8 frontend compiled to WAS
 
 Experimental prereleases are published to [GitHub Releases](https://github.com/BarraDev/slashit/releases). The current installation guide, [`docs/installation.md`](docs/installation.md), names each installer, what was verified for it, and its known limitations. To build from source instead, see [build from source](#build-from-source).
 
+Copy the line for your platform. Replace `<version>` with the version named in [`docs/installation.md`](docs/installation.md), and download the file from the Releases page first:
+
+```bash
+# Debian / Ubuntu
+sudo apt install ./SlashIt_<version>_amd64.deb
+# Fedora / RHEL-like
+sudo dnf install ./SlashIt-<version>-1.x86_64.rpm
+# Linux AppImage
+chmod +x SlashIt_<version>_amd64.AppImage && ./SlashIt_<version>_amd64.AppImage
+# macOS: open SlashIt_<version>_aarch64.dmg (Apple silicon) or SlashIt_<version>_x64.dmg (Intel)
+# Windows: run SlashIt_<version>_x64-setup.exe or SlashIt_<version>_x64_en-US.msi
+```
+
+Then follow [`docs/quickstart.md`](docs/quickstart.md) to validate the install and run a first Task.
+
 | Platform | Format |
 |----------|--------|
 | Linux | `.AppImage`, `.deb`, `.rpm` |
