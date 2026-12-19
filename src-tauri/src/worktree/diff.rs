@@ -144,7 +144,7 @@ async fn jj_task_diff(working_dir: &str) -> Option<TaskDiff> {
     // ancestor -- makes "this worktree is jj-managed" an explicit check
     // rather than an accident of where `WorktreeManager` happens to place
     // worktrees today.
-    if !Path::new(working_dir).join(".jj").exists() {
+    if !super::vcs::experimental_jj_enabled() || !Path::new(working_dir).join(".jj").exists() {
         return None;
     }
     let patch = run_output("jj", &["diff", "--git"], working_dir).await.ok()?;

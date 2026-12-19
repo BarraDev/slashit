@@ -9,6 +9,7 @@ pub mod agent_request_service;
 pub mod agent_service;
 pub mod session_service;
 pub mod jj_service;
+pub mod feature_service;
 pub mod queue_service;
 pub mod worktree_service;
 pub mod roadmap_service;

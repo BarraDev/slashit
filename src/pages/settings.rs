@@ -110,6 +110,17 @@ pub fn Settings(
 
     let show_about = RwSignal::new(false);
 
+    // Experimental Jujutsu support. Off until the backend says otherwise.
+    let jj_enabled = RwSignal::new(false);
+    let jj_error = RwSignal::new(None::<String>);
+    // One toggle at a time, and the box always shows what the backend reports.
+    let jj_pending = RwSignal::new(false);
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(flags) = crate::services::feature_service::get_feature_flags().await {
+            jj_enabled.set(crate::services::feature_service::experimental_jj_from(&flags));
+        }
+    });
+
     // Repository and Storage act on one Project. Outside Project context they are
     // hidden rather than shown as Workspace settings. A Project removed or
     // selected while Settings is open updates the rail and moves a hidden tab.
@@ -250,8 +261,51 @@ pub fn Settings(
                                 SettingsTab::Jujutsu => view! {
                                     <div class="space-y-6">
                                         <div>
-                                            <h2 class="text-lg font-semibold text-white/90 mb-4">"Jujutsu Configuration"</h2>
+                                            <h2 class="text-lg font-semibold text-white/90 mb-4">"Jujutsu (experimental)"</h2>
                                             <div class="space-y-4">
+                                                <div class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20">
+                                                    <label class="flex items-start gap-3 cursor-pointer">
+                                                        <input type="checkbox" data-testid="experimental-jj-toggle"
+                                                            prop:checked=move || jj_enabled.get()
+                                                            prop:disabled=move || jj_pending.get()
+                                                            on:change=move |ev| {
+                                                                let wanted = event_target_checked(&ev);
+                                                                if jj_pending.get_untracked() {
+                                                                    return;
+                                                                }
+                                                                jj_pending.set(true);
+                                                                wasm_bindgen_futures::spawn_local(async move {
+                                                                    let result = crate::services::feature_service::set_feature_flag(
+                                                                        crate::services::feature_service::EXPERIMENTAL_JJ, wanted).await;
+                                                                    jj_error.set(result.as_ref().err().cloned());
+                                                                    // A failed or overridden write can still have
+                                                                    // changed what is in force: show the backend's
+                                                                    // value, not the requested one.
+                                                                    let reported = match result {
+                                                                        Ok(flags) => Ok(flags),
+                                                                        Err(_) => crate::services::feature_service::get_feature_flags().await,
+                                                                    };
+                                                                    if let Ok(flags) = reported {
+                                                                        jj_enabled.set(crate::services::feature_service::experimental_jj_from(&flags));
+                                                                    }
+                                                                    jj_pending.set(false);
+                                                                });
+                                                            } />
+                                                        <span>
+                                                            <span class="block font-medium text-white/90">"Experimental Jujutsu support"</span>
+                                                            <span class="block text-sm text-white/60 mt-1">
+                                                                "Git is the supported workflow. Jujutsu is experimental and off by default: while it is off, SlashIt never runs jj and refuses Jujutsu repositories without changing them. Applies immediately; it is also the feature flag "
+                                                                <code class="text-xs font-mono">"experimental_jj"</code>
+                                                                " (environment: "
+                                                                <code class="text-xs font-mono">"SLASHIT_FEATURE_EXPERIMENTAL_JJ=1"</code>
+                                                                ")."
+                                                            </span>
+                                                        </span>
+                                                    </label>
+                                                    {move || jj_error.get().map(|e| view! { <p class="text-xs text-red-400 mt-2" data-testid="experimental-jj-error">{e}</p> })}
+                                                </div>
+                                            </div>
+                                            <div class="space-y-4 mt-4" style:display=move || if jj_enabled.get() { "block" } else { "none" } data-testid="jj-config">
                                                 <div class="p-4 rounded-xl bg-blue-500/10 border border-blue-500/20">
                                                     <p class="text-sm text-blue-300 font-medium mb-2">"User configuration"</p>
                                                     <p class="text-sm text-white/60">

@@ -311,6 +311,14 @@ async fn initialize_git(dir: &Path, path: &str, create: bool) -> Result<InitOutc
 }
 
 async fn initialize_jj(dir: &Path, path: &str, files: &[String]) -> Result<InitOutcome, String> {
+    if !vcs::experimental_jj_enabled() {
+        return Err(
+            "Jujutsu initialization is an experimental feature and is disabled. Enable \
+             \"Experimental Jujutsu support\" in Settings > Jujutsu, or initialize with Git. \
+             Nothing was changed."
+                .to_string(),
+        );
+    }
     if !vcs::jj_available().await {
         return Err("Jujutsu (`jj`) is not installed or cannot be run.".to_string());
     }

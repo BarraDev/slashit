@@ -14,6 +14,12 @@ it. The verification recorded for 0.0.3 and 0.0.2 applies to those builds only. 
 [the 0.0.3 section](#verification-of-003-2026-10-29) of this page and in the
 [0.0.2 guide](https://github.com/BarraDev/slashit/blob/v0.0.2/docs/installation.md).
 
+## Version control requirements
+
+SlashIt needs `git`. It does not need Jujutsu (`jj`): Jujutsu support is
+experimental and off by default. See the `experimental_jj` feature flag
+(Settings > Jujutsu) if you want to opt in.
+
 ## Choose an installer
 
 | Platform | File | Architecture | Verified for 0.0.4 |
