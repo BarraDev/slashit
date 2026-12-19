@@ -560,14 +560,25 @@ pub(super) async fn restack(
     state: &crate::AppState,
     task_uuid: Uuid,
 ) -> Result<RepublishOutcome, String> {
+    restack_with(state, task_uuid, crate::worktree::vcs::experimental_jj_enabled()).await
+}
+
+/// [`restack`] with the experimental Jujutsu gate given, so a test can run it
+/// disabled without changing the process-wide gate.
+pub(super) async fn restack_with(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    jj_enabled: bool,
+) -> Result<RepublishOutcome, String> {
     let reservation = reserve_task_for_republish(state, task_uuid).await?;
-    restack_reserved(state, task_uuid, &reservation).await
+    restack_reserved(state, task_uuid, &reservation, jj_enabled).await
 }
 
 async fn restack_reserved(
     state: &crate::AppState,
     task_uuid: Uuid,
     reservation: &Option<crate::queue::PrHelperLease>,
+    jj_enabled: bool,
 ) -> Result<RepublishOutcome, String> {
     let pending = state
         .task
@@ -580,6 +591,9 @@ async fn restack_reserved(
         let ctx = Context::of(state, task_uuid).await?;
         return advance(state, task_uuid, &ctx, pending, reservation).await;
     }
+    // `observe` fetches the default branch, which moves a remote-tracking ref,
+    // so a Jujutsu repository is refused before it runs.
+    ensure_jj_not_disabled_with(&resolve_repository_dir(state, task_uuid).await?, jj_enabled)?;
     let Some(plan) = observe(state, task_uuid)
         .await
         .map_err(Refusal::into_message)?
@@ -590,10 +604,6 @@ async fn restack_reserved(
                 .to_string(),
         );
     };
-    if plan.rewrites {
-        // Refuse before the restack is even recorded as pending.
-        ensure_jj_not_disabled(&plan.working_dir)?;
-    }
     if !plan.rewrites {
         let Some(pr_number) = plan.pr_number else {
             return Err(

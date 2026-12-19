@@ -2414,6 +2414,33 @@ mod published {
         assert_eq!(task.branch_origin, stacked_on_parent(), "{name}");
     }
 
+    /// With experimental Jujutsu support off, a restack of a repository holding
+    /// `.jj` is refused before `observe` fetches the default branch, so no
+    /// remote-tracking ref moves and nothing is recorded or rewritten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restack_with_jj_disabled_refuses_before_fetching_anything() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        let co = p.landed.repo.checkout.clone();
+        std::fs::create_dir_all(co.join(".jj")).unwrap();
+        let tracking = || ref_at(&co, "refs/remotes/origin/main");
+        let before = tracking();
+        assert_ne!(
+            before,
+            Some(remote_main(&p.landed)),
+            "the remote default branch is ahead, so a fetch would move the ref"
+        );
+
+        let refusal = republish::restack_with(&p.state, p.task_id, false)
+            .await
+            .unwrap_err();
+
+        assert!(refusal.contains("experimental_jj"), "{refusal}");
+        assert_eq!(tracking(), before, "no fetch moved the remote-tracking ref");
+        assert_unchanged(&p, "jj disabled").await;
+        assert!(co.join(".jj").is_dir());
+    }
+
     /// 1 and 3: a squash or a rebase landing leaves the parent's
     /// commits on the published child; restacking replaces the
     /// remote branch with the child's own commits, then
