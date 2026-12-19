@@ -39,7 +39,6 @@ pub mod log_viewer;
 pub mod markdown;
 pub mod badge;
 pub mod progress_bar;
-pub mod phase_badge;
 pub mod subtask_list;
 pub mod about_dialog;
 pub mod queue_settings;
@@ -89,7 +88,6 @@ pub mod task_board_notice;
 
 pub use badge::*;
 pub use progress_bar::*;
-pub use phase_badge::*;
 pub use subtask_list::*;
 pub use queue_settings::*;
 pub use queue_settings_modal::*;
