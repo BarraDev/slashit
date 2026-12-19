@@ -111,6 +111,15 @@ pub static REGISTRY: &[FeatureDef] = &[
         read: |flags: &FeatureFlags| flags.auto_update,
         write: |flags: &mut FeatureFlags, value: bool| flags.auto_update = value,
     },
+    FeatureDef {
+        id: "experimental_jj",
+        description: "Experimental: let SlashIt work with Jujutsu (jj) repositories. Git is the supported workflow; with this off, SlashIt never runs jj and refuses Jujutsu projects.",
+        area: "vcs",
+        owner: "core",
+        default: false,
+        read: |flags: &FeatureFlags| flags.experimental_jj,
+        write: |flags: &mut FeatureFlags, value: bool| flags.experimental_jj = value,
+    },
 ];
 
 /// The flags actually in force at startup.
@@ -137,6 +146,34 @@ pub fn resolve_startup_flags(paths: &AppPaths) -> FeatureFlags {
         .resolve_and_report()
         .apply_to(&mut flags);
     flags
+}
+
+/// Make the operational gates follow `flags`, the resolved set in force.
+///
+/// The one place a resolved set becomes behavior. Startup, the daemon's
+/// command-line overrides and runtime toggles all call it, and the latter two
+/// while still holding the write guard of `AppState.features`, so the gate and
+/// the reported configuration change in one serialized step.
+pub fn publish_runtime_gates(flags: &FeatureFlags) {
+    publish_runtime_gates_to(flags, &crate::worktree::vcs::EXPERIMENTAL_JJ);
+}
+
+/// [`publish_runtime_gates`] onto explicit gates, so tests need not touch the
+/// process-wide ones.
+pub fn publish_runtime_gates_to(flags: &FeatureFlags, jj_gate: &std::sync::atomic::AtomicBool) {
+    jj_gate.store(flags.experimental_jj, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Apply command-line overrides to the shared resolved set and the gates in one
+/// step under the write guard, so what the daemon does matches what it reports.
+pub async fn apply_overrides(
+    features: &tokio::sync::RwLock<FeatureFlags>,
+    resolved: &ResolvedFlags,
+    jj_gate: &std::sync::atomic::AtomicBool,
+) {
+    let mut flags = features.write().await;
+    resolved.apply_to(&mut flags);
+    publish_runtime_gates_to(&flags, jj_gate);
 }
 
 /// Look up a flag definition by its stable id.
@@ -298,6 +335,10 @@ pub struct FeatureFlags {
     /// registry entry for how a missing stable release is handled.
     pub auto_update: bool,
 
+    /// Experimental Jujutsu support. Off by default: Git is the supported
+    /// workflow. See `worktree::vcs::experimental_jj_enabled`.
+    pub experimental_jj: bool,
+
     /// Unrecognised keys, kept so a downgrade does not drop them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
@@ -316,6 +357,7 @@ impl Default for FeatureFlags {
             daemon_mode: false,
             remote_access: false,
             auto_update: false,
+            experimental_jj: false,
             extra: BTreeMap::new(),
         };
         for def in REGISTRY {
@@ -1152,5 +1194,44 @@ mod tests {
 
         assert_eq!(resolved.get("daemon_mode"), Some(true));
         assert_eq!(resolved.source("daemon_mode"), Some(FlagSource::Env));
+    }
+
+    #[test]
+    fn experimental_jj_is_off_by_default_and_persists_when_toggled() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("features.toml");
+        assert!(!FeatureFlags::load_from(&file).experimental_jj);
+        assert!(!definition("experimental_jj").unwrap().default);
+        std::fs::write(&file, "experimental_jj = true\n").unwrap();
+        assert!(FeatureFlags::load_from(&file).experimental_jj);
+        let mut flags = FeatureFlags::default();
+        assert!(flags.set("experimental_jj", true));
+        assert!(flags.experimental_jj);
+    }
+
+    #[tokio::test]
+    async fn cli_overrides_move_the_gate_with_the_reported_flags_in_both_directions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = AtomicBool::new(false);
+        let features = tokio::sync::RwLock::new(FeatureFlags::default());
+        // The config file says off; the CLI turns it on, then (config on) off.
+        let on = FeatureResolver::new()
+            .with_config(FeatureFlags::default())
+            .with_cli_args(["experimental_jj=on"])
+            .unwrap()
+            .resolve_and_report();
+        apply_overrides(&features, &on, &gate).await;
+        assert!(features.read().await.experimental_jj);
+        assert!(gate.load(Ordering::SeqCst));
+
+        let persisted = FeatureFlags { experimental_jj: true, ..FeatureFlags::default() };
+        let off = FeatureResolver::new()
+            .with_config(persisted)
+            .with_cli_args(["experimental_jj=off"])
+            .unwrap()
+            .resolve_and_report();
+        apply_overrides(&features, &off, &gate).await;
+        assert!(!features.read().await.experimental_jj);
+        assert!(!gate.load(Ordering::SeqCst));
     }
 }

@@ -31,7 +31,14 @@ pub async fn set_feature_flag(
     name: String,
     enabled: bool,
 ) -> Result<FeatureFlags, String> {
-    set_feature_flag_on(&state.features, &state.paths, &name, enabled).await
+    set_feature_flag_on(
+        &state.features,
+        &state.paths,
+        &name,
+        enabled,
+        &crate::worktree::vcs::EXPERIMENTAL_JJ,
+    )
+    .await
 }
 
 /// The logic behind `set_feature_flag`, factored out so it can be exercised
@@ -52,6 +59,7 @@ async fn set_feature_flag_on(
     paths: &AppPaths,
     name: &str,
     enabled: bool,
+    jj_gate: &std::sync::atomic::AtomicBool,
 ) -> Result<FeatureFlags, String> {
     let mut flags = features.write().await;
 
@@ -72,6 +80,10 @@ async fn set_feature_flag_on(
     // confirming it durable: memory follows the file, and the error below
     // still says what could not be confirmed.
     *flags = crate::config::features::resolve_startup_flags(paths);
+    // Still under the write guard, and before the save error is returned: the
+    // gate follows the published configuration even when durability was not
+    // confirmed, and a later toggle cannot be overtaken by this one.
+    crate::config::features::publish_runtime_gates_to(&flags, jj_gate);
     saved.map_err(|e| e.describe("save the feature flags"))?;
     Ok(flags.clone())
 }
@@ -79,6 +91,7 @@ async fn set_feature_flag_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
     use tokio::sync::RwLock;
 
@@ -106,7 +119,7 @@ mod tests {
 
         assert!(!features.read().await.daemon_mode);
 
-        let result = set_feature_flag_on(&features, &paths, "daemon_mode", true).await;
+        let result = set_feature_flag_on(&features, &paths, "daemon_mode", true, &AtomicBool::new(false)).await;
 
         assert!(result.is_err(), "save should fail against an unwritable config dir");
         assert!(
@@ -130,7 +143,7 @@ mod tests {
             slashit_durable_fs::Stage::SyncDirectory,
             std::io::ErrorKind::Other,
         );
-        let error = set_feature_flag_on(&features, &paths, "daemon_mode", true)
+        let error = set_feature_flag_on(&features, &paths, "daemon_mode", true, &AtomicBool::new(false))
             .await
             .expect_err("the durability is unconfirmed");
 
@@ -150,7 +163,7 @@ mod tests {
         );
         let features = RwLock::new(FeatureFlags::default());
 
-        let result = set_feature_flag_on(&features, &paths, "daemon_mode", true).await;
+        let result = set_feature_flag_on(&features, &paths, "daemon_mode", true, &AtomicBool::new(false)).await;
 
         assert!(result.is_ok());
         assert!(features.read().await.daemon_mode);
@@ -192,7 +205,7 @@ mod tests {
             "the environment override should already be in force"
         );
 
-        let result = set_feature_flag_on(&features, &paths, "auto_update", true).await;
+        let result = set_feature_flag_on(&features, &paths, "auto_update", true, &AtomicBool::new(false)).await;
 
         // SAFETY: as above.
         match &previous {
@@ -224,10 +237,84 @@ mod tests {
         );
         let features = RwLock::new(FeatureFlags::default());
 
-        let result = set_feature_flag_on(&features, &paths, "nonexistent", true).await;
+        let result = set_feature_flag_on(&features, &paths, "nonexistent", true, &AtomicBool::new(false)).await;
 
         assert!(result.is_err());
         assert_eq!(*features.read().await, FeatureFlags::default());
+    }
+
+    fn temp_paths(temp: &TempDir) -> AppPaths {
+        AppPaths::with_roots(
+            temp.path().join("config"),
+            temp.path().join("data"),
+            temp.path().join("cache"),
+            temp.path().join("runtime"),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_jj_gate_follows_each_toggle_and_the_persisted_default_is_off() {
+        let temp = TempDir::new().unwrap();
+        let paths = temp_paths(&temp);
+        let features = RwLock::new(FeatureFlags::default());
+        let gate = AtomicBool::new(false);
+
+        set_feature_flag_on(&features, &paths, "experimental_jj", true, &gate).await.unwrap();
+        assert!(gate.load(Ordering::SeqCst) && features.read().await.experimental_jj);
+        assert!(FeatureFlags::load(&paths).experimental_jj);
+
+        set_feature_flag_on(&features, &paths, "experimental_jj", false, &gate).await.unwrap();
+        assert!(!gate.load(Ordering::SeqCst) && !features.read().await.experimental_jj);
+    }
+
+    #[tokio::test]
+    async fn the_jj_gate_follows_a_published_but_unconfirmed_write() {
+        let temp = TempDir::new().unwrap();
+        let paths = temp_paths(&temp);
+        let features = RwLock::new(FeatureFlags::default());
+        let gate = AtomicBool::new(false);
+
+        let _fault = slashit_durable_fs::fault::fail_at(
+            slashit_durable_fs::Stage::SyncDirectory,
+            std::io::ErrorKind::Other,
+        );
+        set_feature_flag_on(&features, &paths, "experimental_jj", true, &gate)
+            .await
+            .expect_err("durability unconfirmed");
+        assert!(features.read().await.experimental_jj);
+        assert!(gate.load(Ordering::SeqCst), "the gate matches the published file");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_leaves_the_jj_gate_alone() {
+        let temp = TempDir::new().unwrap();
+        let paths = paths_that_cannot_be_saved_to(&temp);
+        let features = RwLock::new(FeatureFlags::default());
+        let gate = AtomicBool::new(false);
+        set_feature_flag_on(&features, &paths, "experimental_jj", true, &gate)
+            .await
+            .expect_err("unwritable");
+        assert!(!gate.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn concurrent_toggles_leave_the_gate_equal_to_the_final_flags() {
+        let temp = TempDir::new().unwrap();
+        let paths = std::sync::Arc::new(temp_paths(&temp));
+        let features = std::sync::Arc::new(RwLock::new(FeatureFlags::default()));
+        let gate = std::sync::Arc::new(AtomicBool::new(false));
+        let mut tasks = Vec::new();
+        for i in 0..16 {
+            let (p, f, g) = (paths.clone(), features.clone(), gate.clone());
+            tasks.push(tokio::spawn(async move {
+                let _ = set_feature_flag_on(&f, &p, "experimental_jj", i % 2 == 0, &g).await;
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(gate.load(Ordering::SeqCst), features.read().await.experimental_jj);
+        assert_eq!(gate.load(Ordering::SeqCst), FeatureFlags::load(&paths).experimental_jj);
     }
 }
 

@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Git is the default supported workflow; Jujutsu is experimental and off by
+  default.** With the `experimental_jj` feature flag off, SlashIt never starts
+  `jj`, hides the Jujutsu choices when creating a Project, and refuses a
+  Jujutsu repository (for example for Task Checkouts) with a message that says
+  how to enable it. Existing Jujutsu repositories and Projects are not changed
+  or converted. Opt in under Settings > Jujutsu, or start the daemon with
+  `slashitd --feature experimental_jj=true` (`slashit features` only shows the
+  current state). Git needs no `jj` installed.
+
 ### Added
 
 - **Agent review and delivery from the CLI.** `slashit review` and
