@@ -2,8 +2,8 @@
 
 This file lists what must change before `slashit-bin` packages a newer release,
 where each value comes from, and what has already been checked. It is a plan.
-The recipe stays pinned to 0.0.3 until the artifacts for the target release
-exist and are published.
+The recipe is pinned to the latest published release (0.0.4) and moves only when the artifacts for the target release
+exist. The exact sequence is in `README.md` (Release-day sequence).
 
 ## Status (2026-12-19)
 
@@ -34,6 +34,15 @@ They must finish before any field below can change.
    publish the draft release. A draft is not an artifact a recipe can pin.
 
 ## Fields to change when the sync happens
+
+`scripts/sync-arch-package.sh` automates the `PKGBUILD` and `.SRCINFO` rows of
+the table below. After the release is published, run
+`scripts/sync-arch-package.sh --apply X.Y.Z --deb <downloaded .deb>` (or pass the
+SHA-256 instead of `--deb`). It sets `pkgver`, resets `pkgrel`, updates the
+comment and `sha256sums`, rewrites the matching `.SRCINFO` lines and verifies the
+two files agree. `--check` verifies agreement without changing anything. The
+README, `docs/installation.md`, the `depends` review and the PR #335 guard checks
+stay manual. `scripts/test-sync-arch-package.sh` tests the script.
 
 Target version `X.Y.Z` is the tag without `v`, read from the published release.
 Every value below comes from the source in the last column.
