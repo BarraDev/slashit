@@ -10,6 +10,13 @@ pub use slashit_activity::{
     Column as ActivityColumn, Entry as ActivityEntry, Kind as ActivityKind,
 };
 
+/// The state recorded on a pull request reference when GitHub was heard to
+/// have merged it while the Task was outside the delivery lifecycle. It is
+/// information only: no reader treats it as `MERGED`, so it consumes no Rule D
+/// delivery evaluation, completes nothing and does not make the merge final.
+/// A later real merged reading, judged by Rule D, replaces it.
+pub const PR_STATE_MERGE_OBSERVED: &str = "MERGED_OBSERVED";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "ref_type", deny_unknown_fields)]
 pub enum ExternalRef {
@@ -1887,6 +1894,11 @@ pub struct PrReviewPlan {
     /// When the analysis that recorded `analyzed_head_oid` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The pull request's state (`OPEN`, `MERGED` or `CLOSED`) when this plan
+    /// was analyzed. Informational: Apply reads the state again at mutation
+    /// time and never trusts this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzed_pr_state: Option<String>,
     /// Counts the saved writes that changed a Human override. A copy of the
     /// plan whose count differs from the stored one was loaded before such a
     /// write and is refused, so it cannot silently drop or replace the

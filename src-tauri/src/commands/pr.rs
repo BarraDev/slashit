@@ -1179,13 +1179,38 @@ pub async fn analyze_pr_comments(
         pr_log_label(&pr_url),
         task_uuid
     );
-    let (head_oid, review_decision, comments) = fetch_pr_review_data(&pr_url).await?;
+    let (head_oid, pr_state, review_decision, comments) = fetch_pr_review_data(&pr_url).await?;
     eprintln!(
         "[pr-review] {} comments fetched (decision={:?})",
         comments.len(),
         review_decision,
     );
     let generated_at = chrono::Utc::now();
+    // A merged or closed pull request is read for its history only. No
+    // corrective triage is started for it, and the review records already
+    // saved are returned as they are, not rewritten.
+    if matches!(pr_state.as_deref(), Some("MERGED" | "CLOSED")) {
+        eprintln!("[pr-review] pull request is not open; returning history without triage");
+        return Ok(history_only_plan(
+            prior_plan,
+            PrReviewPlan {
+                generated_at,
+                pr_url,
+                review_decision,
+                comments,
+                items: Vec::new(),
+                raw_plan: String::new(),
+                last_apply: None,
+                fixed_content: Vec::new(),
+                analyzed_head_oid: Some(head_oid),
+                analyzed_pr_state: pr_state,
+                analyzed_worktree_oid: Some(facts.tip),
+                analyzed_worktree_fingerprint: Some(facts.fingerprint),
+                analyzed_at: Some(generated_at),
+                human_edit_revision: 0,
+            },
+        ));
+    }
     if comments.is_empty() {
         // Don't cache empty plans — reviewers can still leave comments later
         // and the user shouldn't have to remember to hit Re-analyze. A pending
@@ -1205,6 +1230,7 @@ pub async fn analyze_pr_comments(
             last_apply: prior_plan.as_ref().and_then(|p| p.last_apply.clone()),
             fixed_content: prior_plan.map(|p| p.fixed_content).unwrap_or_default(),
             analyzed_head_oid: Some(head_oid),
+            analyzed_pr_state: pr_state,
             analyzed_worktree_oid: Some(facts.tip.clone()),
             analyzed_worktree_fingerprint: Some(facts.fingerprint.clone()),
             analyzed_at: Some(generated_at),
@@ -1284,6 +1310,7 @@ pub async fn analyze_pr_comments(
         last_apply: prior_plan.and_then(|p| p.last_apply),
         fixed_content,
         analyzed_head_oid: Some(head_oid),
+        analyzed_pr_state: pr_state,
         analyzed_worktree_oid: Some(facts.tip),
         analyzed_worktree_fingerprint: Some(facts.fingerprint),
         analyzed_at: Some(generated_at),
@@ -1301,6 +1328,20 @@ pub async fn analyze_pr_comments(
     )
     .await?;
     Ok(plan)
+}
+
+/// What a read of a merged or closed pull request returns instead of a
+/// triage: the review records already saved, untouched except for the state
+/// just read, or, when there are none, the comments with no items. Neither is
+/// saved, so historical access never rewrites a record.
+fn history_only_plan(prior: Option<PrReviewPlan>, fresh: PrReviewPlan) -> PrReviewPlan {
+    match prior {
+        Some(mut prior) => {
+            prior.analyzed_pr_state = fresh.analyzed_pr_state;
+            prior
+        }
+        None => fresh,
+    }
 }
 
 /// Triage `comments` in up to two read-only helper runs: one given only
@@ -2109,7 +2150,8 @@ pub async fn address_pr_review(
     Ok(result)
 }
 
-/// The head commit GitHub reports for `pr_url` now.
+/// The head commit GitHub reports for `pr_url` now, once the pull request is
+/// confirmed open. A merged, closed or unreadable state is a refusal.
 async fn current_pr_head_oid(pr_url: &str) -> Result<String, String> {
     let (repo, number) = parse_pr_url(pr_url)?;
     // An admitted read: shutdown does not stop it, so its stop never fires.
@@ -2122,7 +2164,7 @@ async fn current_pr_head_oid(pr_url: &str) -> Result<String, String> {
         "--repo",
         repo.as_str(),
         "--json",
-        "headRefOid",
+        "headRefOid,state",
     ];
     let stdout = crate::pr_status::run_bounded(
         &std::ffi::OsString::from("gh"),
@@ -2132,7 +2174,35 @@ async fn current_pr_head_oid(pr_url: &str) -> Result<String, String> {
     )
     .await
     .map_err(|e| e.to_string())?;
-    pr_head_oid_from_json(&String::from_utf8_lossy(&stdout))
+    let answer = String::from_utf8_lossy(&stdout);
+    refuse_unless_pr_open(pr_state_from_json(&answer).as_deref())?;
+    pr_head_oid_from_json(&answer)
+}
+
+/// The state a `gh pr view --json state` answer names, upper-cased, or `None`
+/// when it names none of OPEN, MERGED or CLOSED.
+fn pr_state_from_json(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let state = value.get("state")?.as_str()?.trim().to_uppercase();
+    matches!(state.as_str(), "OPEN" | "MERGED" | "CLOSED").then_some(state)
+}
+
+/// Refuses a corrective operation unless the pull request is open. A squash
+/// merge leaves the head unchanged, so the head check cannot see it. Nothing
+/// is inferred from a merge: no approval moves and no outcome is recorded.
+fn refuse_unless_pr_open(state: Option<&str>) -> Result<(), String> {
+    let found = match state {
+        Some("OPEN") => return Ok(()),
+        Some("MERGED") => "merged",
+        Some("CLOSED") => "closed",
+        _ => "unavailable (its state could not be read)",
+    };
+    // Says only what the state prevented. What was or was not changed locally
+    // depends on the stage the caller was at, and the caller says that.
+    Err(format!(
+        "The pull request is {found}, so it is not updated. A correction for it is made as a \
+         separately reviewed supplemental change from the integrated base."
+    ))
 }
 
 /// Refuses a plan that was not analyzed at `current_head`. A plan saved
@@ -2933,8 +3003,10 @@ pub async fn address_pr_review_inner(
     }
 
     // Nothing is edited, committed, pushed or replied to for a plan the PR
-    // head has moved away from.
-    ensure_plan_matches_pr_head(&pr_url, &plan).await?;
+    // head has moved away from or a pull request that is not open.
+    ensure_plan_matches_pr_head(&pr_url, &plan)
+        .await
+        .map_err(|e| format!("No fix was started and nothing was changed. {e}"))?;
 
     // We mutate the plan in place to record per-item lifecycle. `updated_plan`
     // is what we hand back to the caller; the in-loop snapshot of an item is
@@ -3763,7 +3835,13 @@ pub async fn address_pr_review_inner(
             // not analyze.
             // The push publishes the newest commit the plan owes a push, never the
             // tip: a commit above it was not made for these fixes.
-            let gated_push = match ensure_plan_matches_pr_head(&pr_url, &updated_plan).await {
+            let gated_push = match ensure_plan_matches_pr_head(&pr_url, &updated_plan)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "The fixes were made and kept in the checkout, but were not pushed: {e}"
+                    )
+                }) {
                 Ok(()) => match owed_push_commit(&working_dir, &updated_plan, &to_push).await {
                     Ok(commit) => {
                         push_commit_gated(&working_dir, &branch, &commit, &stop_if_cancelled).await
@@ -5363,7 +5441,7 @@ fn parse_gh_ts(v: Option<&serde_json::Value>) -> Option<chrono::DateTime<chrono:
 /// thread is left out, because there is nothing left in it to fix.
 async fn fetch_pr_review_data(
     pr_url: &str,
-) -> Result<(String, Option<String>, Vec<PrReviewComment>), String> {
+) -> Result<(String, Option<String>, Option<String>, Vec<PrReviewComment>), String> {
     let (repo, number) = parse_pr_url(pr_url)?;
     let mut comments: Vec<PrReviewComment> = Vec::new();
 
@@ -5376,13 +5454,20 @@ async fn fetch_pr_review_data(
             "--repo",
             &repo,
             "--json",
-            "headRefOid,reviews,comments,reviewDecision,createdAt,updatedAt",
+            "headRefOid,state,reviews,comments,reviewDecision,createdAt,updatedAt",
         ],
     )
     .await?;
     let head_oid = pr_head_oid_from_json(&review_json)?;
     let json: serde_json::Value = serde_json::from_str(&review_json)
         .map_err(|e| format!("GitHub's review answer is not JSON: {e}"))?;
+    // Historical review access is unchanged for a merged or closed PR; the
+    // state is recorded so the overview can say what the PR is now.
+    let pr_state = json
+        .get("state")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| matches!(s.as_str(), "OPEN" | "MERGED" | "CLOSED"));
     let review_decision = match json.get("reviewDecision") {
         Some(v) if v.is_null() => None,
         Some(v) => Some(
@@ -5575,7 +5660,7 @@ async fn fetch_pr_review_data(
     }
     withhold_unusable_comment_ids(&mut comments);
 
-    Ok((head_oid, review_decision, comments))
+    Ok((head_oid, pr_state, review_decision, comments))
 }
 
 /// Largest integer a JavaScript number holds exactly. The webview parses the
@@ -12763,6 +12848,7 @@ mod tests {
             analyzed_worktree_oid: None,
             analyzed_worktree_fingerprint: None,
             analyzed_at: None,
+            analyzed_pr_state: None,
             human_edit_revision: 0,
             generated_at: chrono::Utc::now(),
             pr_url: "https://github.com/org/repo/pull/1".to_string(),
@@ -14332,6 +14418,7 @@ mod tests {
             analyzed_worktree_oid: None,
             analyzed_worktree_fingerprint: None,
             analyzed_at: None,
+            analyzed_pr_state: None,
             human_edit_revision: 0,
             generated_at: at("2024-05-31T00:00:00Z"),
             pr_url: String::new(),
@@ -15735,6 +15822,7 @@ mod review_plan_provenance {
             analyzed_worktree_oid: head.map(str::to_string),
             analyzed_worktree_fingerprint: None,
             analyzed_at: head.map(|_| chrono::Utc::now()),
+            analyzed_pr_state: None,
             human_edit_revision: 0,
         }
     }
@@ -15861,13 +15949,98 @@ mod review_plan_provenance {
     async fn apply_is_refused_when_the_pr_head_moved_between_analysis_and_apply() {
         let _gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{MOVED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{MOVED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         let plan = plan_analyzed_at(Some(ANALYZED));
         let current = current_pr_head_oid(PR_URL).await.expect("head is read");
         assert_eq!(current, MOVED);
         assert!(check_plan_matches_pr_head(&plan, &current).is_err());
+    }
+
+    #[test]
+    fn a_pull_request_that_is_not_open_keeps_its_saved_review_and_starts_no_triage() {
+        let mut saved = plan_analyzed_at(Some(ANALYZED));
+        saved.raw_plan = "saved triage".to_string();
+        saved.analyzed_pr_state = Some("OPEN".to_string());
+        let mut fresh = plan_analyzed_at(Some(MOVED));
+        fresh.analyzed_pr_state = Some("MERGED".to_string());
+        let shown = history_only_plan(Some(saved.clone()), fresh.clone());
+        assert_eq!(shown.raw_plan, "saved triage");
+        assert_eq!(shown.analyzed_head_oid, saved.analyzed_head_oid);
+        assert_eq!(shown.analyzed_pr_state.as_deref(), Some("MERGED"));
+        let none_saved = history_only_plan(None, fresh.clone());
+        assert_eq!(none_saved.analyzed_head_oid, fresh.analyzed_head_oid);
+        assert!(none_saved.items.is_empty());
+    }
+
+    #[test]
+    fn only_an_open_pull_request_admits_a_correction() {
+        assert!(refuse_unless_pr_open(Some("OPEN")).is_ok());
+        for (state, word) in [
+            (Some("MERGED"), "merged"),
+            (Some("CLOSED"), "closed"),
+            (None, "unavailable"),
+        ] {
+            let err = refuse_unless_pr_open(state).unwrap_err();
+            assert!(err.contains(word), "{err}");
+            assert!(err.contains("supplemental"), "{err}");
+        }
+        assert_eq!(
+            pr_state_from_json(r#"{"state":"merged"}"#).as_deref(),
+            Some("MERGED")
+        );
+        assert_eq!(pr_state_from_json(r#"{"headRefOid":"x"}"#), None);
+    }
+
+    /// A squash merge leaves the head where the analysis saw it, so only the
+    /// state read at mutation time can refuse: the analysis fetched an OPEN
+    /// pull request, and it merged before Apply.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_refuses_when_the_pr_merged_after_the_analysis_was_fetched() {
+        let _gh = crate::test_helpers::FakeProgram::install(
+            "gh",
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"MERGED\"}}'"),
+        )
+        .await;
+        let mut plan = plan_analyzed_at(Some(ANALYZED));
+        plan.analyzed_pr_state = Some("OPEN".to_string());
+        // Head identity alone would pass.
+        assert!(check_plan_matches_pr_head(&plan, ANALYZED).is_ok());
+        let err = ensure_plan_matches_pr_head(PR_URL, &plan).await.unwrap_err();
+        assert!(err.contains("merged") && err.contains("supplemental"), "{err}");
+        // The message names the state only; it claims nothing about local work.
+        assert!(!err.contains("Nothing was changed"), "{err}");
+    }
+
+    /// Auto-push re-reads the head through the same admission, and the reply
+    /// delivery check does too: merged, closed and unreadable all refuse.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_push_and_auto_reply_refuse_a_pr_that_is_not_open() {
+        for (answer, word) in [
+            (format!("{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"MERGED\"}}"), "merged"),
+            (format!("{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"CLOSED\"}}"), "closed"),
+            (format!("{{\"headRefOid\":\"{ANALYZED}\"}}"), "unavailable"),
+        ] {
+            let _gh = crate::test_helpers::FakeProgram::install(
+                "gh",
+                &format!("printf '%s' '{answer}'"),
+            )
+            .await;
+            let plan = plan_analyzed_at(Some(ANALYZED));
+            let push = ensure_plan_matches_pr_head(PR_URL, &plan).await.unwrap_err();
+            assert!(push.contains(word), "auto-push: {push}");
+            let reply = check_pr_head_is_remote_tip(PR_URL, Some(ANALYZED))
+                .await
+                .unwrap_err();
+            assert!(reply.contains(word), "auto-reply: {reply}");
+        }
+        let _failing = crate::test_helpers::FakeProgram::install("gh", "exit 1").await;
+        let plan = plan_analyzed_at(Some(ANALYZED));
+        assert!(ensure_plan_matches_pr_head(PR_URL, &plan).await.is_err());
+        assert!(check_pr_head_is_remote_tip(PR_URL, Some(ANALYZED)).await.is_err());
     }
 
     /// The apply path, given a plan analyzed at `ANALYZED` while the PR head
@@ -15880,7 +16053,7 @@ mod review_plan_provenance {
         let gh = crate::test_helpers::FakeProgram::install(
             "gh",
             &format!(
-                "case \"$1 $2\" in\n  \"pr view\") printf '%s' '{{\"headRefOid\":\"{MOVED}\"}}' ;;\n  *) exit 1 ;;\nesac"
+                "case \"$1 $2\" in\n  \"pr view\") printf '%s' '{{\"headRefOid\":\"{MOVED}\",\"state\":\"OPEN\"}}' ;;\n  *) exit 1 ;;\nesac"
             ),
         )
         .await;
@@ -16009,7 +16182,7 @@ mod review_plan_provenance {
         let inline = format!("[{},{}]", inline_comment(11, "fix this"), own_thread_reply);
         let _gh = fake_gh_reads_with(&pr, "[]", "[]", &inline, &open_threads()).await;
 
-        let (_, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let inline_ids: Vec<Option<u64>> = comments
             .iter()
             .filter(|c| c.kind == PrCommentKind::Inline)
@@ -16046,7 +16219,7 @@ mod review_plan_provenance {
         )
         .await;
 
-        let (head, decision, comments) =
+        let (head, _state, decision, comments) =
             fetch_pr_review_data(PR_URL).await.expect("review is read");
         assert_eq!(head, ANALYZED);
         assert_eq!(decision, None);
@@ -16242,6 +16415,7 @@ mod review_plan_provenance {
             analyzed_worktree_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_fingerprint: None,
             analyzed_at: Some(chrono::Utc::now()),
+            analyzed_pr_state: None,
             human_edit_revision: 0,
         }
     }
@@ -16275,7 +16449,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let review = comments
             .iter()
             .find(|c| c.kind == PrCommentKind::Review)
@@ -16309,7 +16483,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let id_of =
             |kind: PrCommentKind| comments.iter().find(|c| c.kind == kind).and_then(|c| c.id);
         assert_eq!(id_of(PrCommentKind::Review), Some(101));
@@ -16327,7 +16501,7 @@ mod review_plan_provenance {
         }));
         let _gh =
             fake_gh_reads_with(&pr, r#"[{"node_id":"PRR_1"}]"#, "[]", "[]", &open_threads()).await;
-        let (_, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
             .await
             .expect("display still works");
         let review = comments
@@ -16598,7 +16772,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
             .await
             .expect("display still works");
         let inline: Vec<_> = comments
@@ -16623,7 +16797,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
             .await
             .expect("both pages are read");
         let ids: Vec<_> = comments
@@ -17036,7 +17210,7 @@ mod review_plan_provenance {
     async fn apply_preflight_refuses_changed_content_before_any_gh_call() {
         let gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         gh.add("claude", "exit 0");
@@ -17066,7 +17240,7 @@ mod review_plan_provenance {
     async fn apply_preflight_refuses_a_stale_stored_plan_and_runs_no_agent() {
         let gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{MOVED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{MOVED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         gh.add("claude", "exit 0");
@@ -17091,7 +17265,7 @@ mod review_plan_provenance {
         // spawns it and compares heads without touching this value.
         let _gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -17110,7 +17284,7 @@ mod review_plan_provenance {
     async fn apply_preflight_refuses_a_moved_checkout_and_touches_nothing() {
         let gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         gh.add("claude", "exit 0");
@@ -17147,7 +17321,7 @@ mod review_plan_provenance {
     async fn apply_preflight_refuses_when_the_uncommitted_edits_content_changed() {
         let gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         gh.add("claude", "exit 0");
@@ -17184,7 +17358,7 @@ mod review_plan_provenance {
         // never read, because the unknown-provenance check runs first.
         let _gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -17361,7 +17535,7 @@ mod review_plan_provenance {
     async fn apply_preflight_refuses_a_client_approval_without_identity_before_any_side_effect() {
         let gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         gh.add("claude", "exit 0");
@@ -17468,7 +17642,7 @@ mod review_plan_provenance {
     async fn worktree_fingerprint_refusal_still_fires_with_an_override_present() {
         let gh = crate::test_helpers::FakeProgram::install(
             "gh",
-            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\"}}'"),
+            &format!("printf '%s' '{{\"headRefOid\":\"{ANALYZED}\",\"state\":\"OPEN\"}}'"),
         )
         .await;
         gh.add("claude", "exit 0");

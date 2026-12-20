@@ -2288,6 +2288,7 @@ async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
         analyzed_at: None,
+        analyzed_pr_state: None,
         human_edit_revision: 0,
         generated_at: chrono::Utc::now(),
         pr_url: "https://github.com/testorg/testrepo/pull/405".to_string(),
@@ -3433,7 +3434,7 @@ mod pr_command_ownership {
         assert_eq!(
             task.status,
             TaskStatus::InProgress,
-            "new merges outside delivery stay unrecorded"
+            "a merge outside delivery moves nothing"
         );
         let evidence: Vec<_> = task
             .external_refs
@@ -3448,6 +3449,8 @@ mod pr_command_ownership {
             vec![
                 Some("1111111111111111111111111111111111111111".into()),
                 Some("1111111111111111111111111111111111111111".into()),
+                // The merge outside delivery is only noted, not recorded as
+                // merged, so there is no recorded merge to repair.
                 None
             ]
         );
@@ -4176,7 +4179,7 @@ mod pr_command_ownership {
     const OTHER_HEAD: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 
     fn open_at(head: &str) -> String {
-        format!(r#"{{"state":"OPEN","headRefOid":"{head}"}}"#)
+        format!(r#"{{"state":"OPEN","headRefOid":"{head}","state":"OPEN"}}"#)
     }
 
     /// The sentinel a real temporary Task Checkout holds, which every
@@ -8165,6 +8168,7 @@ mod pr_command_ownership {
             analyzed_worktree_oid: None,
             analyzed_worktree_fingerprint: None,
             analyzed_at: None,
+            analyzed_pr_state: None,
             human_edit_revision: 0,
             generated_at: chrono::Utc::now(),
             pr_url: "https://github.com/testorg/testrepo/pull/321".to_string(),
@@ -8761,6 +8765,7 @@ mod pr_command_ownership {
             analyzed_worktree_oid: None,
             analyzed_worktree_fingerprint: None,
             analyzed_at: None,
+            analyzed_pr_state: None,
             human_edit_revision: 0,
             generated_at: chrono::Utc::now(),
             pr_url: pr_url.to_string(),
@@ -8958,7 +8963,7 @@ mod pr_command_ownership {
             // a fix was pushed at.
             write_executable(
                 &gh,
-                &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else printf '{\"headRefOid\":\"%s\"}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\"; fi ;;\n  *) echo 4242 ;;\nesac\n"
+                &"#!/bin/sh\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}]' ;;\n  *'--paginate'*) echo '[]' ;;\n  *'pr view'*) if [ -f HEAD_FILE ]; then cat HEAD_FILE; else printf '{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\"; fi ;;\n  *) echo 4242 ;;\nesac\n"
                     .replace("HEAD_FILE", &bin_dir.join("pr_head.json").display().to_string())
                     .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(remote)),
             );
@@ -9083,6 +9088,7 @@ mod pr_command_ownership {
             analyzed_worktree_oid: None,
             analyzed_worktree_fingerprint: None,
             analyzed_at: None,
+            analyzed_pr_state: None,
             human_edit_revision: 0,
             generated_at: chrono::Utc::now(),
             pr_url: pr_url.to_string(),
@@ -11207,7 +11213,7 @@ mod pr_command_ownership {
     fn sync_gh(claude: &EditingClaude, log: &Path, worktree: &Path, post: &str, existing: &str) {
         let head_file = log.with_file_name("pr_head.json");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login:?} ;;\n  *'-X POST'*) {post} ;;\n  *'pr comment'*) echo done ;;\n  *'pr view'*) if [ -f {head_file:?} ]; then cat {head_file:?}; else printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {wt:?} rev-parse HEAD)\"; fi ;;\n  *'--paginate'*) printf '%s' '{existing}' ;;\n  *) echo 4242 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login:?} ;;\n  *'-X POST'*) {post} ;;\n  *'pr comment'*) echo done ;;\n  *'pr view'*) if [ -f {head_file:?} ]; then cat {head_file:?}; else printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git -C {wt:?} rev-parse HEAD)\"; fi ;;\n  *'--paginate'*) printf '%s' '{existing}' ;;\n  *) echo 4242 ;;\nesac\n",
             login = SYNC_FIXTURE_LOGIN,
             wt = worktree,
         );
@@ -11416,7 +11422,7 @@ mod pr_command_ownership {
         sync_gh(&claude, &log, &worktree, "echo 9001", "[]");
         std::fs::write(
             tmp.path().join("pr_head.json"),
-            format!(r#"{{"headRefOid":"{}"}}"#, "0".repeat(40)),
+            format!(r#"{{"headRefOid":"{}","state":"OPEN"}}"#, "0".repeat(40)),
         )
         .unwrap();
 
@@ -12083,7 +12089,7 @@ mod pr_command_ownership {
         let before_fix = git(&repo.remote, &["rev-parse", "refs/heads/task-branch~1"]);
         let remote = &repo.remote;
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in *{trigger:?}*) git --git-dir={remote:?} update-ref refs/heads/task-branch {before_fix} || exit 9 ;; esac\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir={remote:?} rev-parse refs/heads/task-branch)\" ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in *{trigger:?}*) git --git-dir={remote:?} update-ref refs/heads/task-branch {before_fix} || exit 9 ;; esac\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo {login} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git --git-dir={remote:?} rev-parse refs/heads/task-branch)\" ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
             login = SYNC_FIXTURE_LOGIN,
         );
         write_executable(&claude.gh, &script);
@@ -12363,7 +12369,7 @@ mod pr_command_ownership {
         // `pr view` answers the head the fix is pushed at, as the head check
         // Apply and Sync make requires. Installed before the first Apply.
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
             worktree = worktree,
         );
         write_executable(&claude.gh, &script);
@@ -12400,7 +12406,7 @@ mod pr_command_ownership {
     /// for a test that must see what Apply itself sends.
     fn logging_default_gh(claude: &EditingClaude, log: &Path, worktree: &Path) {
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git -C {worktree:?} rev-parse HEAD)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n",
             worktree = worktree,
         );
         write_executable(&claude.gh, &script);
@@ -12595,7 +12601,7 @@ mod pr_command_ownership {
         }]);
         std::fs::write(&listing, reply.to_string()).unwrap();
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'-X POST'*) touch {stored:?}; echo 'connection reset' >&2; exit 1 ;;\n  *'--paginate'*) if [ -f {stored:?} ]; then cat {listing:?}; else printf '%s' '[]'; fi ;;\n  *) echo 4242 ;;\nesac\n",
         )
         .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
         write_executable(&claude.gh, &script);
@@ -12655,7 +12661,7 @@ mod pr_command_ownership {
         // The first PR-level POST fails after it may have landed; later ones succeed.
         let attempted = log.with_extension("attempted");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
         )
         .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
         write_executable(&claude.gh, &script);
@@ -12861,7 +12867,7 @@ mod pr_command_ownership {
         sync_gh(&claude, &log, &worktree, "echo 777", "[]");
         std::fs::write(
             log.with_file_name("pr_head.json"),
-            "{\"headRefOid\":\"0000000000000000000000000000000000000000\"}",
+            "{\"headRefOid\":\"0000000000000000000000000000000000000000\",\"state\":\"OPEN\"}",
         )
         .unwrap();
         let dir = worktree.to_str().unwrap().to_string();
@@ -13010,7 +13016,7 @@ mod pr_command_ownership {
         // The first PR-level POST fails after it may have landed.
         let attempted = log.with_extension("attempted");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/405\",\"isCrossRepository\":false}}]' ;;\n  *'api user --jq .login'*) echo slashit-fixture ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'pr comment'*) if [ -f {attempted:?} ]; then echo done; else touch {attempted:?}; echo 'timeout' >&2; exit 1; fi ;;\n  *'--paginate'*) printf '%s' '[]' ;;\n  *) echo 4242 ;;\nesac\n",
         )
         .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(&repo.remote));
         write_executable(&claude.gh, &script);
@@ -14077,7 +14083,7 @@ mod pr_command_ownership {
         // The remote head is not the fix: the earlier publication is not a read now.
         std::fs::write(
             tmp.path().join("pr_head.json"),
-            format!(r#"{{"headRefOid":"{}"}}"#, "0".repeat(40)),
+            format!(r#"{{"headRefOid":"{}","state":"OPEN"}}"#, "0".repeat(40)),
         )
         .unwrap();
         let (synced, _) = sync_plan(&published, &worktree, plan.clone())
@@ -14203,7 +14209,7 @@ mod pr_command_ownership {
         let revert = revert_fix_on_remote(&repo);
         std::fs::write(
             tmp.path().join("pr_head.json"),
-            format!("{{\"headRefOid\":\"{revert}\"}}"),
+            format!("{{\"headRefOid\":\"{revert}\",\"state\":\"OPEN\"}}"),
         )
         .unwrap();
 
@@ -14238,7 +14244,7 @@ mod pr_command_ownership {
         revert_fix_on_remote(&repo);
         std::fs::write(
             tmp.path().join("pr_head.json"),
-            format!("{{\"headRefOid\":\"{fix_tip}\"}}"),
+            format!("{{\"headRefOid\":\"{fix_tip}\",\"state\":\"OPEN\"}}"),
         )
         .unwrap();
 
@@ -14590,7 +14596,7 @@ mod pr_command_ownership {
         pr_comment: &str,
     ) {
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \"$*\" in\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/testorg/testrepo/pull/{pr}\",\"isCrossRepository\":false}}]' ;;\n  *'pr comment'*) {pr_comment} ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}' \"$(git --git-dir=REMOTE_PATH rev-parse refs/heads/task-branch 2>/dev/null)\" ;;\n  *'--paginate'*) echo '[]' ;;\n  *) echo 4242 ;;\nesac\n"
         )
         .replace("REMOTE_PATH", &crate::test_helpers::shell_single_quote(remote));
         write_executable(&claude.gh, &script);
@@ -15232,7 +15238,7 @@ mod pr_command_ownership {
         // GitHub's head is the branch tip just pushed.
         std::fs::write(
             _claude.gh.with_file_name("pr_head.json"),
-            format!("{{\"headRefOid\":\"{tip}\"}}"),
+            format!("{{\"headRefOid\":\"{tip}\",\"state\":\"OPEN\"}}"),
         )
         .unwrap();
         assert!(!plan.items[0].reply_posted && !plan.items[0].fix_uncommitted);
@@ -15575,7 +15581,7 @@ mod pr_command_ownership {
         let pushed_tip = git(&worktree, &["rev-parse", "task-branch"]);
         std::fs::write(
             _claude.gh.with_file_name("pr_head.json"),
-            format!("{{\"headRefOid\":\"{pushed_tip}\"}}"),
+            format!("{{\"headRefOid\":\"{pushed_tip}\",\"state\":\"OPEN\"}}"),
         )
         .unwrap();
 
@@ -18570,7 +18576,7 @@ exec {real} "$@"
             let cases: Vec<(&str, String, String, &str)> = vec![
 ("another branch", PR_URL.to_string(), pr_json(PR_URL, "other-branch", &"a".repeat(40), "false"), "task-branch"),
 ("a fork's pull request", PR_URL.to_string(), pr_json(PR_URL, BRANCH, &"a".repeat(40), "true"), "another repository"),
-("no repository flag", PR_URL.to_string(), r#"{"number":41,"url":"https://github.com/testorg/testrepo/pull/41","state":"OPEN","headRefName":"task-branch","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.to_string(), "another repository"),
+("no repository flag", PR_URL.to_string(), r#"{"number":41,"url":"https://github.com/testorg/testrepo/pull/41","state":"OPEN","headRefName":"task-branch","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"OPEN"}"#.to_string(), "another repository"),
 ("another repository", "https://github.com/testorg/other/pull/41".to_string(), pr_json("https://github.com/testorg/other/pull/41", BRANCH, &"a".repeat(40), "false"), "testorg/other"),
 ("a different pull request than named", PR_URL.to_string(), pr_json("https://github.com/testorg/testrepo/pull/42", BRANCH, &"a".repeat(40), "false"), "different pull request"),
 ("not a pull request URL", "https://github.com/testorg/testrepo/pull/41/files".to_string(), pr_json(PR_URL, BRANCH, &"a".repeat(40), "false"), "pull request URL"),

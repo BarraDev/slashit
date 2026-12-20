@@ -1160,6 +1160,7 @@ pub fn create_test_pr_review_setup() -> (Task, crate::domain::task::PrReviewPlan
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
         analyzed_at: None,
+        analyzed_pr_state: None,
         human_edit_revision: 0,
     };
 
