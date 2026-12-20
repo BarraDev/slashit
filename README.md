@@ -92,9 +92,9 @@ Paste this into Codex, Claude Code, OpenCode or another coding agent on the mach
 ```text
 Install SlashIt on this machine from its public repository, https://github.com/BarraDev/slashit.
 
-1. Read the installation guide, https://github.com/BarraDev/slashit/blob/main/docs/installation.md. It is the single authority for versions, asset names, checksums and what has been verified. Do not rely on any version number or hash I give you; use the ones in that guide.
+1. Read the installation guide, https://github.com/BarraDev/slashit/blob/main/docs/installation.md. It is the single authority for versions, asset names and what has been verified, including the verification the guide records. Do not rely on any version number or hash I give you; use the ones in that guide.
 2. Identify my operating system and CPU architecture, and choose the matching installer from the guide's table.
-3. Download that installer from the GitHub Releases page, verify it the way the guide describes, and check its file name against the guide.
+3. Download that installer from the GitHub Releases page, and check its file name against the guide. The guide records no installer checksums; if I ask for verification, say so.
 4. Before any system-wide change (installing a package, running sudo, changing system or security settings, or installing build tools), show me the exact command and wait for my confirmation.
 5. After installing, verify it. If the `slashit` CLI is in the package, run `slashit --version`. If it is not, say so and offer to build it from source with `cargo build -p slashit --release`.
 6. Explain the optional dependencies. `git` is required. Claude Code or OpenCode is needed to run a Task. The GitHub CLI `gh` is only needed for pull request features. Ask before installing any of them.
@@ -105,7 +105,7 @@ Do not invent steps that the guide does not state. Tell me what you could not ve
 
 ### Pre-built Binaries
 
-Experimental prereleases are published to [GitHub Releases](https://github.com/BarraDev/slashit/releases). The current installation guide, [`docs/installation.md`](docs/installation.md), names each installer, what was verified for it, and its known limitations. To build from source instead, see [build from source](#build-from-source).
+Experimental prereleases are published to [GitHub Releases](https://github.com/BarraDev/slashit/releases). The current installation guide, [`docs/installation.md`](docs/installation.md), names each installer, what was verified for it, and its known limitations. If SlashIt is already installed, follow the backup procedure in [`docs/installation.md`](docs/installation.md) (Your data) before installing. The Linux artifacts are x86-64; ARM Linux needs a [source build](#build-from-source). To build from source instead, see [build from source](#build-from-source).
 
 Copy the line for your platform. Replace `<version>` with the version named in [`docs/installation.md`](docs/installation.md), and download the file from the Releases page first:
 

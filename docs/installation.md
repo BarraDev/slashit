@@ -249,8 +249,9 @@ Not verified for 0.0.4. Expected installers:
 - `SlashIt_0.0.4_aarch64.dmg` for Apple silicon
 - `SlashIt_0.0.4_x64.dmg` for Intel
 
-Open the disk image, drag SlashIt to Applications, and start it from the
-Gatekeeper procedure described above. The command-line client is not part of the
+Open the disk image, drag SlashIt to Applications, and start it. On the
+first launch, expect the Gatekeeper warning and follow the procedure described
+above. The command-line client is not part of the
 macOS installer. Whether `slashitd` is included has not been checked.
 
 ## Updates
