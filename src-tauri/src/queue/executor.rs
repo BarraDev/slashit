@@ -1389,8 +1389,8 @@ pub(crate) fn pr_url_only_key(task: &Task) -> Option<crate::pr_status::PrKey> {
 ///   and not watched for a reopening;
 /// - the task is outside [`in_pr_lifecycle`] and this process already heard
 ///   GitHub say merged. Nothing durable follows from that there (see
-///   [`TaskExecutor::apply_polled_pr_state`]), and the card already shows
-///   it, so asking again changes nothing until the task moves or SlashIt
+///   [`TaskExecutor::apply_polled_pr_state`] records it on the reference
+///   alone), and the card already shows it, so asking again changes nothing until the task moves or SlashIt
 ///   restarts. A closure heard there is recorded, which the previous rule
 ///   covers; one whose recording failed is asked about again, so the write
 ///   is retried.
@@ -4702,10 +4702,56 @@ impl TaskExecutor {
                 self.complete_merged_task(task_id, observation, recorded)
                     .await
             }
-            PrState::Merged => {}
+            PrState::Merged => self.record_merge_observation_only(task_id, observation).await?,
             _ => self.record_pr_poll_state(task_id, observation).await?,
         }
         Ok(())
+    }
+
+    /// Record a merged answer for a Task outside the PR lifecycle (for example
+    /// one stranded in the Queue after an external merge) on its pull request
+    /// reference, so the board stops claiming the pull request is open.
+    ///
+    /// Informational only: the status, the approval and every delivery record
+    /// stay as they are, and nothing is completed. A merge observed here
+    /// proves nothing about the Task's own work.
+    async fn record_merge_observation_only(
+        &self,
+        task_id: Uuid,
+        observation: &crate::pr_status::PrObservation,
+    ) -> Result<(), String> {
+        let key = &observation.key;
+        let Some(_lease) = self.lifecycle.try_acquire(task_id).await else {
+            return Ok(());
+        };
+        if self.task_project_removed(task_id).await {
+            return Ok(());
+        }
+        if !self.pr_statuses.admit(observation).await {
+            return Ok(());
+        }
+        let key_owned = key.clone();
+        let revise = move |staged: &mut HashMap<Uuid, Task>| {
+            let Some(t) = staged.get_mut(&task_id) else {
+                return false;
+            };
+            // Decided on the staged Task: one that entered the PR lifecycle
+            // meanwhile is finished by the lifecycle path, not by this note.
+            if t.cleanup_in_flight || in_pr_lifecycle(t) {
+                return false;
+            }
+            record_observed_pr_state(t, &key_owned, "MERGED")
+        };
+        crate::lifecycle::record_if_changed(&self.tasks, &self.storage, task_id, &revise)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "Observed merged pull request {key} for task {task_id}, but recording it \
+                     failed and will be retried: {e}",
+                    key = key.number
+                )
+            })
     }
 
     /// Whether the task records `key`'s pull request as merged already.
@@ -15469,7 +15515,9 @@ mod tests {
             .expect("observation applies");
 
         let task = executor.tasks.read().await[&id].clone();
-        assert_eq!(recorded_pr_state(&task).as_deref(), Some("OPEN"));
+        // The observation is recorded as information; the commit is not.
+        assert_eq!(recorded_pr_state(&task).as_deref(), Some("MERGED"));
+        assert_eq!(task.status, TaskStatus::InProgress);
         assert_eq!(recorded_merge_commits(&task), vec![None]);
     }
 
@@ -16399,6 +16447,51 @@ mod tests {
         );
     }
 
+    /// A merged answer for a Task outside the PR lifecycle (stranded in the
+    /// Queue after an external merge) is recorded on its reference so the
+    /// board shows the truth. Nothing else changes: not the status, not the
+    /// approval, and the Task is not completed.
+    #[tokio::test]
+    async fn a_merged_answer_for_a_queued_task_is_recorded_without_moving_it() {
+        use crate::pr_status::{PrKey, PrState};
+        let (executor, _temps) = test_executor();
+        let (id, _project_id) = seed_with_pr(
+            &executor,
+            TaskStatus::Queue,
+            pr_ref("o/r", 7, Some("OPEN")),
+        )
+        .await;
+        let before = executor.tasks.read().await[&id].clone();
+        let (head, merge) = ("a".repeat(40), "b".repeat(40));
+        let merged = executor.pr_statuses.observe(
+            &PrKey::new("o/r", 7),
+            crate::pr_status::PrStatus {
+                state: PrState::Merged,
+                checks: crate::pr_status::ChecksState::Passing,
+                failing_checks: vec![],
+                failing_check_count: 0,
+                review_decision: None,
+                mergeable: None,
+                merge_commit: Some(merge),
+                head_oid: Some(head),
+                base_ref_name: None,
+            },
+        );
+        executor
+            .apply_polled_pr_state(id, &merged)
+            .await
+            .expect("the observation is recorded");
+        let task = executor.tasks.read().await[&id].clone();
+        assert!(
+            matches!(&task.external_refs[0], ExternalRef::GithubPr { state, .. } if state.as_deref() == Some("MERGED")),
+            "the reference records the remote merge"
+        );
+        assert_eq!(task.status, TaskStatus::Queue, "no status change");
+        assert_eq!(task.human_review, before.human_review, "no approval change");
+        assert!(task.merged_delivery_hold.is_none(), "no Rule D hold is latched");
+        assert_eq!(task.pr_url, before.pr_url);
+    }
+
     /// A Task linked by `pr_url` alone has no reference, so the poll asked
     /// about it never. It is asked by its address now, and still held back
     /// when its Project is removed or its reference is recorded final.
@@ -16871,10 +16964,10 @@ mod tests {
             TaskStatus::InProgress,
             "a poll does not take a task back from work"
         );
-        assert_eq!(recorded_pr_state(&after).as_deref(), Some("OPEN"));
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
         assert_eq!(
             recorded_pr_state(&on_disk_task(&executor, project_id, id)).as_deref(),
-            Some("OPEN")
+            Some("MERGED")
         );
         let key = crate::pr_status::PrKey::new("o/r", 3);
         assert_eq!(

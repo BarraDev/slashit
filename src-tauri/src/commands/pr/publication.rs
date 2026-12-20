@@ -1327,6 +1327,7 @@ mod orchestration {
                 analyzed_worktree_oid: None,
                 analyzed_worktree_fingerprint: None,
                 analyzed_at: None,
+                analyzed_pr_state: None,
                 human_edit_revision: 0,
                 generated_at: chrono::Utc::now(),
                 pr_url: PR.to_string(),

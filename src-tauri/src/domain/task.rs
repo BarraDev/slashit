@@ -1887,6 +1887,11 @@ pub struct PrReviewPlan {
     /// When the analysis that recorded `analyzed_head_oid` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The pull request's state (`OPEN`, `MERGED` or `CLOSED`) when this plan
+    /// was analyzed. Informational: Apply reads the state again at mutation
+    /// time and never trusts this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzed_pr_state: Option<String>,
     /// Counts the saved writes that changed a Human override. A copy of the
     /// plan whose count differs from the stored one was loaded before such a
     /// write and is refused, so it cannot silently drop or replace the

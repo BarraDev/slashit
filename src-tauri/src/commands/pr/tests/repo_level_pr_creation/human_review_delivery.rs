@@ -1138,6 +1138,7 @@ async fn discussing_a_removed_projects_review_questions_makes_no_github_call() {
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
         analyzed_at: None,
+        analyzed_pr_state: None,
         human_edit_revision: 0,
     };
     let app = tauri::test::mock_app();
@@ -1180,7 +1181,7 @@ async fn saving_instructions_on_a_moved_head_makes_no_github_call() {
     use tauri::Manager;
 
     let _guard = PATH_LOCK.lock().await;
-    let moved = format!(r#"{{"headRefOid":"{}"}}"#, "b".repeat(40));
+    let moved = format!(r#"{{"headRefOid":"{}","state":"OPEN"}}"#, "b".repeat(40));
     let mock = MockGh::setup("unused", &moved);
     let (state, _tmp) = build_test_state().await;
     let task_id = seed_task(
