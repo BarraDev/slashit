@@ -93,8 +93,10 @@ lacks the guard, and the 0.0.4 binary has it.
    `./usr/bin/slashit-ui` into an empty directory, and search it with
    `grep -a -c`. Do not run it.
 
-If (1) holds and (2) fails, the tag does not carry the guard, and the recipe's
-updater text must say so instead of promising pacman advice.
+If (2) fails, do not conclude from that alone that the tag lacks the guard:
+check (2) reads the published `.deb` binary, not the tag. Check (1)'s ancestry
+result is the tag-side evidence. Either way the sync stays blocked, and the
+recipe's updater text must not promise pacman advice until both hold.
 
 The README claim that `slashit-bin` carries the Debian bundle marker, which the
 updater checks before `APPIMAGE`, has not been verified on any artifact here. It

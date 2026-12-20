@@ -3,8 +3,8 @@
 This guide takes you from an installed SlashIt to one Task that an agent has
 run. It is for the experimental prerelease described in
 [`installation.md`](installation.md). That page is the single authority for
-versions, asset names, checksums and what has been verified. This guide does not
-repeat them.
+versions, asset names, the verification the guide records and what has been
+verified. This guide does not repeat them.
 
 Each step is labelled:
 
@@ -35,7 +35,9 @@ Every step here is **[GUI]**.
 2. Click **Add project** in the project rail, choose **Open Folder** and select a
    local Git repository. Choose **Create Project** to start from a new folder.
 3. Create a Task on the board for that Project.
-4. Open the Task's card menu and choose **Add to Queue**, or open the Task Drawer
+4. A Task runs on a coding provider. A new Task uses Claude Code: install it and
+   sign in before you run a Task (see step 6 of Path B).
+   Then open the Task's card menu and choose **Add to Queue**, or open the Task Drawer
    and use **Start**. The Task then runs in its own Task Checkout.
 5. Watch the Task. When the run finishes it moves to AI Review or Human Review.
 6. Review it in the Task Drawer: read the diff, then approve or request changes.
@@ -65,6 +67,10 @@ not found, the CLI is not installed on this machine. Use [Path A](#path-a-deskto
 instead, or build the CLI as shown above. The validate step does not show that
 the app itself launches. Launch the app to check that (see step 3).
 
+After building, add `target/release` to your `PATH` or invoke
+`./target/release/slashit` in the following commands (Windows:
+`target\release\slashit.exe`).
+
 ### 3. Start the app or the daemon
 
 Choose one.
@@ -73,10 +79,15 @@ Choose one.
   in its window.
 - **[SHELL]** Start the headless daemon with `slashitd` in a terminal. It runs
   the queue and the IPC server with no window. If `slashitd` is not on your
-  `PATH`, build it with `cargo build -p slashit-ui --bin slashitd --release`.
+  `PATH`, build it with `cargo build -p slashit-ui --bin slashitd --release`,
+  then run `./target/release/slashitd`.
   [`installation.md`](installation.md) states which packages include it.
   Because the daemon has no window, review, approval and pull request steps need
   the desktop app (see step 8).
+
+Only one instance can run at a time. Stop the daemon before starting the
+desktop app, and quit the desktop app before restarting the daemon; the second
+instance exits on startup.
 
 ### 4. Check that an instance answers [CLI]
 
