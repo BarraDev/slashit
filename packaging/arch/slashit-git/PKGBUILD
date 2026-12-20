@@ -1,0 +1,93 @@
+# Maintainer: Rui Andrada <shingonoide at gmail dot com>
+#
+# VCS package: builds SlashIt from the head of the default branch of the
+# upstream repository. Every build is of whatever `main` is at that moment, so
+# it is a development snapshot, not a release. See packaging/arch/README.md.
+
+pkgname=slashit-git
+pkgver=0.0.4.r0.g0000000
+pkgrel=1
+pkgdesc='AI agent workspace manager (Tauri desktop app, built from the git head)'
+arch=('x86_64')
+url='https://github.com/BarraDev/slashit'
+license=('MPL-2.0')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'libsoup3'
+  'libayatana-appindicator'
+  'dbus'
+)
+makedepends=(
+  'git'
+  'rust'
+  'rust-wasm'
+  'trunk'
+  'tauri-cli'
+)
+provides=("slashit=${pkgver%%.r*}")
+conflicts=('slashit' 'slashit-bin')
+# Rust keeps its own symbols; stripping is left to makepkg's defaults.
+options=('!lto')
+source=("${pkgname}::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/$pkgname"
+  # v0.0.4-12-gabcdef0 -> 0.0.4.r12.gabcdef0
+  git describe --long --tags --abbrev=7 --match 'v[0-9]*' |
+    sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+}
+
+prepare() {
+  cd "$srcdir/$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  cargo fetch --locked --target wasm32-unknown-unknown
+}
+
+build() {
+  cd "$srcdir/$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Trunk downloads the pinned Tailwind CLI and wasm-bindgen on first use.
+  # Keep that cache inside the build directory instead of the user's home.
+  export XDG_CACHE_HOME="$srcdir/cache"
+
+  # `cargo tauri build` runs `trunk build` (beforeBuildCommand) and embeds the
+  # result; a plain `cargo build` would produce a binary with no frontend.
+  # --no-bundle: pacman packages the files, so no .deb/.rpm/AppImage is made.
+  # That also leaves the binary without a bundle marker, so the in-app updater
+  # classifies it as unpackaged and refuses to replace it.
+  cargo tauri build --no-bundle --locked
+  # slashit-ui and slashitd are built by the step above; the CLI is separate.
+  cargo build --release --locked -p slashit
+}
+
+package() {
+  cd "$srcdir/$pkgname"
+
+  install -Dm755 target/release/slashit-ui "$pkgdir/usr/bin/slashit-ui"
+  install -Dm755 target/release/slashitd "$pkgdir/usr/bin/slashitd"
+  install -Dm755 target/release/slashit "$pkgdir/usr/bin/slashit"
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/SlashIt.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=SlashIt
+Comment=AI agent workspace manager
+Exec=slashit-ui
+Icon=slashit-ui
+Terminal=false
+Categories=Development;
+DESKTOP
+
+  install -Dm644 src-tauri/icons/32x32.png \
+    "$pkgdir/usr/share/icons/hicolor/32x32/apps/slashit-ui.png"
+  install -Dm644 src-tauri/icons/128x128.png \
+    "$pkgdir/usr/share/icons/hicolor/128x128/apps/slashit-ui.png"
+  install -Dm644 src-tauri/icons/128x128@2x.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/slashit-ui.png"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

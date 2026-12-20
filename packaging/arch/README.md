@@ -16,20 +16,49 @@ below. Read
 | Directory | Package | Contents | Build input |
 |---|---|---|---|
 | `slashit-bin/` | `slashit-bin` | The upstream `SlashIt_0.0.4_amd64.deb` release asset, unpacked and installed without changes. | Pinned `.deb` URL and SHA-256 on GitHub Releases. Nothing is compiled. |
+| `slashit-git/` | `slashit-git` | A development snapshot built from the head of the upstream default branch. | `git+https://github.com/BarraDev/slashit.git`, branch `main` (`#branch=main`; `SKIP` checksum, as for any VCS source). Compiled locally. |
 
-`slashit-bin` provides and conflicts with the name `slashit`, which is reserved
-for a future source package. Do not install another SlashIt package alongside it.
+`slashit-bin` and `slashit-git` both provide and conflict with the name
+`slashit`, which is reserved for a future release source package. Do not install
+more than one SlashIt package at a time.
 
-### Deferred: source package
+### `slashit-git`
 
-There is no source package in this repository yet. A source recipe built from the
+`slashit-git` is the VCS (development) package. Each build compiles whatever
+`main` is at that moment, so it is not a release and carries no release
+verification. `pkgver` is computed by `pkgver()` from `git describe` on the
+newest `v*` tag, for example `0.0.4.r12.gabcdef0`.
+
+- It needs `git`, `rust`, `rust-wasm`, `trunk` and `tauri-cli` to build. The
+  build runs `cargo tauri build --no-bundle --locked`, which runs `trunk build`
+  and embeds the frontend, then `cargo build --release --locked -p slashit` for
+  the command-line client. Trunk downloads its pinned Tailwind CLI and
+  `wasm-bindgen` during the build, so the build needs network access.
+- It installs `slashit-ui`, `slashitd`, `slashit`, a desktop entry, three icon
+  sizes and `LICENSE`, the same layout as `slashit-bin`.
+- The build is not bundled, so the binary carries no bundle marker. The in-app
+  updater classifies it as unpackaged and refuses to replace it. Update by
+  rebuilding the package.
+- The source is not pinned, so builds are not reproducible and the source is not
+  checksummed. Use `slashit-bin` if you want a published artifact.
+
+Build it the same way as `slashit-bin`, from `packaging/arch/slashit-git`. The
+clone goes to `SRCDEST`, so reuse the scratch directories below. Run
+`makepkg -od` first if you only want to see the `pkgver` it will produce.
+This recipe has been checked with `bash -n`, `namcap PKGBUILD` and
+`makepkg --printsrcinfo`; it has not been built or installed.
+
+### Deferred: release source package
+
+There is no release source package in this repository yet. A release source recipe built from the
 `v0.0.3` tag would install the updater as it stands on that tag. That code
 classifies any process started with an inherited `APPIMAGE` variable as an
 AppImage. The tag does not contain the guard added in PR #335, so a source build
 from it could replace a package-managed binary. Reconsider a source package only
 after an official tagged release contains that guard. The `v0.0.4` tag does
 contain it (commit `8d6979b`), and so does the published 0.0.4 `slashit-ui`, so
-that condition is met for 0.0.4. No source package is created by this change.
+that condition is met for 0.0.4. `slashit-git` is a development snapshot and does not replace a release source
+package.
 
 ## Build locally with makepkg
 
@@ -50,7 +79,7 @@ SRCPKGDEST="$SLASHIT_SCRATCH/srcpkgdest" \
   makepkg -f --noconfirm
 ```
 
-Regenerate `.SRCINFO` after any change to the PKGBUILD, with
+Regenerate `.SRCINFO` in either package directory after any change to the PKGBUILD, with
 `makepkg --printsrcinfo > .SRCINFO`. The AUR reads `.SRCINFO`, not the PKGBUILD.
 
 Check the recipe and inspect the package it produced:
