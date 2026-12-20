@@ -1186,6 +1186,31 @@ pub async fn analyze_pr_comments(
         review_decision,
     );
     let generated_at = chrono::Utc::now();
+    // A merged or closed pull request is read for its history only. No
+    // corrective triage is started for it, and the review records already
+    // saved are returned as they are, not rewritten.
+    if matches!(pr_state.as_deref(), Some("MERGED" | "CLOSED")) {
+        eprintln!("[pr-review] pull request is not open; returning history without triage");
+        return Ok(history_only_plan(
+            prior_plan,
+            PrReviewPlan {
+                generated_at,
+                pr_url,
+                review_decision,
+                comments,
+                items: Vec::new(),
+                raw_plan: String::new(),
+                last_apply: None,
+                fixed_content: Vec::new(),
+                analyzed_head_oid: Some(head_oid),
+                analyzed_pr_state: pr_state,
+                analyzed_worktree_oid: Some(facts.tip),
+                analyzed_worktree_fingerprint: Some(facts.fingerprint),
+                analyzed_at: Some(generated_at),
+                human_edit_revision: 0,
+            },
+        ));
+    }
     if comments.is_empty() {
         // Don't cache empty plans — reviewers can still leave comments later
         // and the user shouldn't have to remember to hit Re-analyze. A pending
@@ -1303,6 +1328,20 @@ pub async fn analyze_pr_comments(
     )
     .await?;
     Ok(plan)
+}
+
+/// What a read of a merged or closed pull request returns instead of a
+/// triage: the review records already saved, untouched except for the state
+/// just read, or, when there are none, the comments with no items. Neither is
+/// saved, so historical access never rewrites a record.
+fn history_only_plan(prior: Option<PrReviewPlan>, fresh: PrReviewPlan) -> PrReviewPlan {
+    match prior {
+        Some(mut prior) => {
+            prior.analyzed_pr_state = fresh.analyzed_pr_state;
+            prior
+        }
+        None => fresh,
+    }
 }
 
 /// Triage `comments` in up to two read-only helper runs: one given only
@@ -2158,10 +2197,11 @@ fn refuse_unless_pr_open(state: Option<&str>) -> Result<(), String> {
         Some("CLOSED") => "closed",
         _ => "unavailable (its state could not be read)",
     };
+    // Says only what the state prevented. What was or was not changed locally
+    // depends on the stage the caller was at, and the caller says that.
     Err(format!(
-        "The pull request is {found}, so this correction was not applied. Nothing was changed. \
-         A pull request that is not open is not updated; make the correction as a separately \
-         reviewed supplemental change from the integrated base."
+        "The pull request is {found}, so it is not updated. A correction for it is made as a \
+         separately reviewed supplemental change from the integrated base."
     ))
 }
 
@@ -2963,8 +3003,10 @@ pub async fn address_pr_review_inner(
     }
 
     // Nothing is edited, committed, pushed or replied to for a plan the PR
-    // head has moved away from.
-    ensure_plan_matches_pr_head(&pr_url, &plan).await?;
+    // head has moved away from or a pull request that is not open.
+    ensure_plan_matches_pr_head(&pr_url, &plan)
+        .await
+        .map_err(|e| format!("No fix was started and nothing was changed. {e}"))?;
 
     // We mutate the plan in place to record per-item lifecycle. `updated_plan`
     // is what we hand back to the caller; the in-loop snapshot of an item is
@@ -3793,7 +3835,13 @@ pub async fn address_pr_review_inner(
             // not analyze.
             // The push publishes the newest commit the plan owes a push, never the
             // tip: a commit above it was not made for these fixes.
-            let gated_push = match ensure_plan_matches_pr_head(&pr_url, &updated_plan).await {
+            let gated_push = match ensure_plan_matches_pr_head(&pr_url, &updated_plan)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "The fixes were made and kept in the checkout, but were not pushed: {e}"
+                    )
+                }) {
                 Ok(()) => match owed_push_commit(&working_dir, &updated_plan, &to_push).await {
                     Ok(commit) => {
                         push_commit_gated(&working_dir, &branch, &commit, &stop_if_cancelled).await
@@ -15911,6 +15959,22 @@ mod review_plan_provenance {
     }
 
     #[test]
+    fn a_pull_request_that_is_not_open_keeps_its_saved_review_and_starts_no_triage() {
+        let mut saved = plan_analyzed_at(Some(ANALYZED));
+        saved.raw_plan = "saved triage".to_string();
+        saved.analyzed_pr_state = Some("OPEN".to_string());
+        let mut fresh = plan_analyzed_at(Some(MOVED));
+        fresh.analyzed_pr_state = Some("MERGED".to_string());
+        let shown = history_only_plan(Some(saved.clone()), fresh.clone());
+        assert_eq!(shown.raw_plan, "saved triage");
+        assert_eq!(shown.analyzed_head_oid, saved.analyzed_head_oid);
+        assert_eq!(shown.analyzed_pr_state.as_deref(), Some("MERGED"));
+        let none_saved = history_only_plan(None, fresh.clone());
+        assert_eq!(none_saved.analyzed_head_oid, fresh.analyzed_head_oid);
+        assert!(none_saved.items.is_empty());
+    }
+
+    #[test]
     fn only_an_open_pull_request_admits_a_correction() {
         assert!(refuse_unless_pr_open(Some("OPEN")).is_ok());
         for (state, word) in [
@@ -15945,7 +16009,9 @@ mod review_plan_provenance {
         // Head identity alone would pass.
         assert!(check_plan_matches_pr_head(&plan, ANALYZED).is_ok());
         let err = ensure_plan_matches_pr_head(PR_URL, &plan).await.unwrap_err();
-        assert!(err.contains("merged") && err.contains("Nothing was changed"), "{err}");
+        assert!(err.contains("merged") && err.contains("supplemental"), "{err}");
+        // The message names the state only; it claims nothing about local work.
+        assert!(!err.contains("Nothing was changed"), "{err}");
     }
 
     /// Auto-push re-reads the head through the same admission, and the reply

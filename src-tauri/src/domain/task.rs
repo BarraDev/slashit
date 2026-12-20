@@ -10,6 +10,13 @@ pub use slashit_activity::{
     Column as ActivityColumn, Entry as ActivityEntry, Kind as ActivityKind,
 };
 
+/// The state recorded on a pull request reference when GitHub was heard to
+/// have merged it while the Task was outside the delivery lifecycle. It is
+/// information only: no reader treats it as `MERGED`, so it consumes no Rule D
+/// delivery evaluation, completes nothing and does not make the merge final.
+/// A later real merged reading, judged by Rule D, replaces it.
+pub const PR_STATE_MERGE_OBSERVED: &str = "MERGED_OBSERVED";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "ref_type", deny_unknown_fields)]
 pub enum ExternalRef {

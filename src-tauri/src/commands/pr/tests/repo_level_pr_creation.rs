@@ -3449,9 +3449,9 @@ mod pr_command_ownership {
             vec![
                 Some("1111111111111111111111111111111111111111".into()),
                 Some("1111111111111111111111111111111111111111".into()),
-                // The merge outside delivery is now recorded as merged, so its
-                // evidence is repaired like any other recorded merge.
-                Some("1111111111111111111111111111111111111111".into())
+                // The merge outside delivery is only noted, not recorded as
+                // merged, so there is no recorded merge to repair.
+                None
             ]
         );
         let _ = executor;

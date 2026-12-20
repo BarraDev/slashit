@@ -1388,10 +1388,10 @@ pub(crate) fn pr_url_only_key(task: &Task) -> Option<crate::pr_status::PrKey> {
 /// - the task records the pull request as merged, which is final, or as closed
 ///   and not watched for a reopening;
 /// - the task is outside [`in_pr_lifecycle`] and this process already heard
-///   GitHub say merged. Nothing durable follows from that there (see
-///   [`TaskExecutor::apply_polled_pr_state`] records it on the reference
-///   alone), and the card already shows it, so asking again changes nothing until the task moves or SlashIt
-///   restarts. A closure heard there is recorded, which the previous rule
+///   GitHub say merged. Only an informational note on the reference follows
+///   from that there (see [`TaskExecutor::apply_polled_pr_state`]), and the
+///   card already shows it, so asking again changes nothing until the task
+///   moves or SlashIt restarts. A closure heard there is recorded, which the previous rule
 ///   covers; one whose recording failed is asked about again, so the write
 ///   is retried.
 fn polled_pull_requests(
@@ -4714,7 +4714,11 @@ impl TaskExecutor {
     ///
     /// Informational only: the status, the approval and every delivery record
     /// stay as they are, and nothing is completed. A merge observed here
-    /// proves nothing about the Task's own work.
+    /// proves nothing about the Task's own work. The note is
+    /// [`crate::domain::task::PR_STATE_MERGE_OBSERVED`], not `MERGED`, so it
+    /// is not a consumed Rule D evaluation: a later merged reading, once the
+    /// Task is in the PR lifecycle, is judged by Rule D as if it were the
+    /// first.
     async fn record_merge_observation_only(
         &self,
         task_id: Uuid,
@@ -4740,7 +4744,11 @@ impl TaskExecutor {
             if t.cleanup_in_flight || in_pr_lifecycle(t) {
                 return false;
             }
-            record_observed_pr_state(t, &key_owned, "MERGED")
+            record_observed_pr_state(
+                t,
+                &key_owned,
+                crate::domain::task::PR_STATE_MERGE_OBSERVED,
+            )
         };
         crate::lifecycle::record_if_changed(&self.tasks, &self.storage, task_id, &revise)
             .await
@@ -15516,7 +15524,7 @@ mod tests {
 
         let task = executor.tasks.read().await[&id].clone();
         // The observation is recorded as information; the commit is not.
-        assert_eq!(recorded_pr_state(&task).as_deref(), Some("MERGED"));
+        assert_eq!(recorded_pr_state(&task).as_deref(), Some(crate::domain::task::PR_STATE_MERGE_OBSERVED));
         assert_eq!(task.status, TaskStatus::InProgress);
         assert_eq!(recorded_merge_commits(&task), vec![None]);
     }
@@ -16483,13 +16491,71 @@ mod tests {
             .expect("the observation is recorded");
         let task = executor.tasks.read().await[&id].clone();
         assert!(
-            matches!(&task.external_refs[0], ExternalRef::GithubPr { state, .. } if state.as_deref() == Some("MERGED")),
+            matches!(&task.external_refs[0], ExternalRef::GithubPr { state, .. } if state.as_deref() == Some(crate::domain::task::PR_STATE_MERGE_OBSERVED)),
             "the reference records the remote merge"
         );
         assert_eq!(task.status, TaskStatus::Queue, "no status change");
         assert_eq!(task.human_review, before.human_review, "no approval change");
         assert!(task.merged_delivery_hold.is_none(), "no Rule D hold is latched");
         assert_eq!(task.pr_url, before.pr_url);
+    }
+
+    /// The informational merged note is not a consumed Rule D evaluation: once
+    /// the Task is in the PR lifecycle with a current approval of the merged
+    /// head, the same merge completes it. Without that approval it still
+    /// latches Held. Nothing is transferred from the earlier note.
+    #[tokio::test]
+    async fn a_merge_noted_outside_the_lifecycle_does_not_pre_empt_rule_d_later() {
+        use crate::pr_status::{PrKey, PrState};
+        for approved in [true, false] {
+            let (executor, _temps) = test_executor();
+            let (id, _) = task_with_open_pr(&executor, None).await;
+            executor.tasks.write().await.get_mut(&id).unwrap().status = TaskStatus::Queue;
+            let key = PrKey::new("owner/repo", 7);
+            let merge = "1".repeat(40);
+            let heard = executor.pr_statuses.observe(
+                &key,
+                test_pr_status(PrState::Merged, Some(APPROVED_HEAD), Some(&merge)),
+            );
+            executor
+                .apply_polled_pr_state(id, &heard)
+                .await
+                .expect("the note is recorded");
+            let noted = executor.tasks.read().await[&id].clone();
+            assert_eq!(
+                recorded_pr_state(&noted).as_deref(),
+                Some(crate::domain::task::PR_STATE_MERGE_OBSERVED)
+            );
+            assert!(!noted.pr_recorded_merged(), "a note is not a recorded merge");
+            assert_eq!(noted.status, TaskStatus::Queue);
+
+            // The Task later reaches Human Review; the merge is read again.
+            {
+                let mut tasks = executor.tasks.write().await;
+                let t = tasks.get_mut(&id).unwrap();
+                t.status = TaskStatus::HumanReview;
+                t.human_review.record_arrival();
+            }
+            if approved {
+                approve_tip(&executor, id, APPROVED_HEAD).await;
+            }
+            let again = executor.pr_statuses.observe(
+                &key,
+                test_pr_status(PrState::Merged, Some(APPROVED_HEAD), Some(&merge)),
+            );
+            executor
+                .apply_polled_pr_state(id, &again)
+                .await
+                .expect("the merge is judged");
+            let after = executor.tasks.read().await[&id].clone();
+            if approved {
+                assert_eq!(after.status, TaskStatus::Done);
+                assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+            } else {
+                assert_ne!(after.status, TaskStatus::Done);
+                assert!(after.merged_delivery_hold.is_some(), "no approval latches Held");
+            }
+        }
     }
 
     /// A Task linked by `pr_url` alone has no reference, so the poll asked
@@ -16964,10 +17030,10 @@ mod tests {
             TaskStatus::InProgress,
             "a poll does not take a task back from work"
         );
-        assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some(crate::domain::task::PR_STATE_MERGE_OBSERVED));
         assert_eq!(
             recorded_pr_state(&on_disk_task(&executor, project_id, id)).as_deref(),
-            Some("MERGED")
+            Some(crate::domain::task::PR_STATE_MERGE_OBSERVED)
         );
         let key = crate::pr_status::PrKey::new("o/r", 3);
         assert_eq!(

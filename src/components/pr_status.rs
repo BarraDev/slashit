@@ -342,12 +342,18 @@ impl CardSignal {
     }
 }
 
+/// Mirrors the backend's `PR_STATE_MERGE_OBSERVED`.
+const MERGE_OBSERVED: &str = "MERGED_OBSERVED";
+
 /// The card's signal. `recorded` is the state the task records for the pull
 /// request; `status` is the last good reading, if any.
 pub fn card_signal(recorded: Option<&str>, status: Option<&PrStatus>) -> CardSignal {
     match recorded {
         Some(s) if s.eq_ignore_ascii_case("MERGED") => return CardSignal::Merged,
         Some(s) if s.eq_ignore_ascii_case("CLOSED") => return CardSignal::Closed,
+        // Informational note the backend keeps for a merge heard while the
+        // Task was outside delivery: shown as merged, not a delivery record.
+        Some(MERGE_OBSERVED) => return CardSignal::Merged,
         _ => {}
     }
     let Some(status) = status else {
@@ -629,7 +635,13 @@ pub fn PullRequestSection(
             let state = Memo::new(move |_| {
                 recorded_terminal
                     .or_else(|| shown.with(|s| s.as_ref().and_then(|s| s.entry.status.as_ref().map(|st| st.state))))
-                    .unwrap_or(if recorded_open { PrState::Open } else { PrState::Unknown })
+                    .unwrap_or(if recorded.as_deref() == Some(MERGE_OBSERVED) {
+                        PrState::Merged
+                    } else if recorded_open {
+                        PrState::Open
+                    } else {
+                        PrState::Unknown
+                    })
             });
             let terminal = move || matches!(state.get(), PrState::Merged | PrState::Closed);
             let held_pr_url = url.clone();
