@@ -1232,6 +1232,9 @@ pub fn DiffViewer(
 }
 
 #[cfg(test)]
+mod single_large_file;
+
+#[cfg(test)]
 mod tests {
     use super::{anchor_at, current_file, current_in_view, normalize_stat, parse_diff, restored_scroll_top, split_path, DiffAnchor};
 
