@@ -9,7 +9,10 @@
 #       Sets pkgver, resets pkgrel to 1, updates the release comment and
 #       sha256sums in the PKGBUILD, and rewrites the matching .SRCINFO lines.
 #   scripts/sync-arch-package.sh --apply <X.Y.Z> --deb <file> [repo-root]
-#       Same, with the digest computed from a downloaded .deb.
+#       Same, with the digest computed from a downloaded .deb. The .deb's control
+#       data must say Version X.Y.Z and Architecture amd64, or nothing changes.
+#   scripts/sync-arch-package.sh --dry-run <same arguments as --apply>
+#       Applies to a scratch copy, prints the diff, leaves the repository alone.
 #
 # The digest must come from the published release asset; there is no default and
 # no placeholder. This script never downloads, builds, commits or publishes.
@@ -30,12 +33,18 @@ shift
 
 case "$mode" in
   --check) root="${1:-.}" ;;
-  --apply)
+  --apply|--dry-run)
     [ $# -ge 2 ] || die "--apply needs a version and a sha256 or --deb <file>"
     version="$1"; shift
     if [ "$1" = "--deb" ]; then
       [ $# -ge 2 ] || die "--deb needs a file"
       [ -f "$2" ] || die "no such file: $2"
+      control="$(bsdtar -xOf "$2" 'control.tar.*' | bsdtar -xOf - ./control)" \
+        || die "cannot read control data from $2"
+      [ "$(sed -n 's/^Version: //p' <<<"$control")" = "$version" ] \
+        || die "$2 is not version $version"
+      [ "$(sed -n 's/^Architecture: //p' <<<"$control")" = "amd64" ] \
+        || die "$2 is not an amd64 package"
       sha="$(sha256sum "$2" | cut -d' ' -f1)"; shift 2
     else
       sha="$1"; shift
@@ -47,6 +56,13 @@ case "$mode" in
   *) die "unknown mode: $mode" ;;
 esac
 
+if [ "$mode" = "--dry-run" ]; then
+  orig="$root/packaging/arch/slashit-bin"
+  scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
+  mkdir -p "$scratch/packaging/arch"
+  cp -R "$orig" "$scratch/packaging/arch/"
+  root="$scratch"; mode="--apply"
+fi
 dir="$root/packaging/arch/slashit-bin"
 pkgbuild="$dir/PKGBUILD"
 info="$dir/.SRCINFO"
@@ -78,3 +94,4 @@ bad=0
 [ "$(srcinfo "$info" sha256sums)" = "$s" ] || { echo "sha256sums differs" >&2; bad=1; }
 [ "$bad" = 0 ] || die "PKGBUILD and .SRCINFO disagree"
 echo "slashit-bin $v-$r: PKGBUILD and .SRCINFO agree"
+[ -z "${orig:-}" ] || diff -ru "$orig" "$dir" || true

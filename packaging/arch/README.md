@@ -6,17 +6,16 @@ truth.
 
 **Status.** Nothing here is published. The package is not in the AUR, and no
 `pacman -S` or AUR helper command is available yet. Build it locally as described
-below. This recipe packages SlashIt 0.0.3, an experimental prerelease. The
-latest published prerelease is 0.0.4, and this recipe does not package it yet;
-the steps for moving it are in
-[`release-sync-plan.md`](release-sync-plan.md). Read
+below. This recipe packages SlashIt 0.0.4, an experimental prerelease, the latest
+published one. Moving it to a newer release follows the release-day sequence
+below. Read
 [the installation guide](../../docs/installation.md) before you install it.
 
 ## Packages
 
 | Directory | Package | Contents | Build input |
 |---|---|---|---|
-| `slashit-bin/` | `slashit-bin` | The upstream `SlashIt_0.0.3_amd64.deb` release asset, unpacked and installed without changes. | Pinned `.deb` URL and SHA-256 on GitHub Releases. Nothing is compiled. |
+| `slashit-bin/` | `slashit-bin` | The upstream `SlashIt_0.0.4_amd64.deb` release asset, unpacked and installed without changes. | Pinned `.deb` URL and SHA-256 on GitHub Releases. Nothing is compiled. |
 
 `slashit-bin` provides and conflicts with the name `slashit`, which is reserved
 for a future source package. Do not install another SlashIt package alongside it.
@@ -58,8 +57,8 @@ Check the recipe and inspect the package it produced:
 
 ```bash
 namcap PKGBUILD
-namcap "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.3-1-x86_64.pkg.tar.zst"
-bsdtar -tvf "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.3-1-x86_64.pkg.tar.zst"
+namcap "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.4-1-x86_64.pkg.tar.zst"
+bsdtar -tvf "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.4-1-x86_64.pkg.tar.zst"
 ```
 
 `namcap` reports the binaries as unstripped. That is intentional: the PKGBUILD
@@ -94,7 +93,7 @@ pacman installs them when you install the package.
 After a local build, install the package file with pacman:
 
 ```bash
-sudo pacman -U "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.3-1-x86_64.pkg.tar.zst"
+sudo pacman -U "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.4-1-x86_64.pkg.tar.zst"
 ```
 
 Remove it with:
@@ -118,14 +117,58 @@ wrote into the binary. The marker is checked before the `APPIMAGE` variable, so
 an inherited `APPIMAGE` cannot change the classification. The updater refuses to
 update and does not replace the package-managed files.
 
-The packaged `v0.0.3` binary does not contain the updater guard added in PR #335.
-Its refusal says "Update it with apt or dpkg", which is wrong on Arch. The
-refusal names `pacman` only in builds from `main` after PR #335. Do not rely on
-the updater's advice for `slashit-bin` until an official tagged release contains
-that change.
+The packaged `v0.0.4` binary contains the updater guard added in PR #335: its
+`.deb` refusal names `pacman` on Arch Linux. `scripts/arch-release-deb.sh fetch`
+refuses any `.deb` whose `slashit-ui` lacks that text. The guard is in the
+desktop app only; `slashitd` does not carry it. The updater skips draft
+releases (`update_feed::select`), so a draft never reaches a user.
 
 On Arch, update by building a newer recipe and installing it with `pacman -U`.
 The updater does not replace `/usr/bin/slashit-ui`.
+
+## Release-day sequence (slashit-bin)
+
+The recipe pins the SHA-256 of the released `.deb`, so it can be finalized only
+from that artifact. It is never part of the commit that produces the binary, and
+the recipe commit made after the tag is never a tag target. Every step is local
+and read-only towards the system: no sudo, no `pacman -U`, no AUR push, no tag or
+release creation. `gh` must be authenticated with read access to releases.
+
+1. Tag and build as in `docs/releasing.md`; the release workflow leaves a draft.
+2. **Prepare from the draft.** Download and verify the draft's `.deb` into an
+   empty scratch directory outside the repository, preview, then apply:
+   ```bash
+   scripts/arch-release-deb.sh fetch X.Y.Z "$SCRATCH/draft" --draft
+   scripts/sync-arch-package.sh --dry-run X.Y.Z --deb "$SCRATCH/draft/SlashIt_X.Y.Z_amd64.deb"
+   scripts/sync-arch-package.sh --apply   X.Y.Z --deb "$SCRATCH/draft/SlashIt_X.Y.Z_amd64.deb"
+   (cd packaging/arch/slashit-bin && makepkg --printsrcinfo | diff - .SRCINFO)
+   ```
+   Then build with the scratch directories above and run `namcap`. Keep the
+   result as a local, unpushed change; a public recipe must not point at an
+   unpublished asset.
+3. Publish the release (maintainer decision, after macOS validation).
+4. **Synchronize the public recipe.** Fetch the published asset into a new empty
+   directory and require identical bytes to the draft:
+   ```bash
+   scripts/arch-release-deb.sh fetch X.Y.Z "$SCRATCH/public"
+   cmp "$SCRATCH/draft/SlashIt_X.Y.Z_amd64.deb" "$SCRATCH/public/SlashIt_X.Y.Z_amd64.deb"
+   scripts/sync-arch-package.sh --check
+   ```
+   If the digests differ, re-apply from the published file. Then update the
+   README and `docs/installation.md` versions and open the recipe PR against
+   `main`.
+5. `scripts/arch-release-deb.sh completed` (the scheduled "Arch recipe release
+   check" workflow, `.github/workflows/arch-recipe-release.yml`) fails only while
+   a published release is newer than the recipe's `pkgver`. It does not run on
+   push or pull request, so unreleased versions never turn main CI red.
+
+Guards: `fetch` refuses zero or several matching releases or assets, a draft
+state other than the one requested, a size or GitHub digest that differs from
+the bytes, a control `Version` other than `X.Y.Z`, an architecture other than
+`amd64`, a payload missing a file the PKGBUILD installs, and a `slashit-ui`
+without the Arch updater refusal. `sync-arch-package.sh --deb` repeats the
+version and architecture check, and there is no default checksum. Run
+`scripts/test-sync-arch-package.sh` to exercise these guards against a fake `gh`.
 
 ## Known gaps
 
@@ -134,7 +177,6 @@ The updater does not replace `/usr/bin/slashit-ui`.
   The desktop UI started under Xvfb, and its tray initialized. Window rendering
   and interaction were not checked.
 - The updater refusal was not run on an installed package.
-- The `v0.0.3` binary does not contain the PR #335 guard (see above).
 - The icon directory `256x256@2` is non-standard. Whether icon lookup uses it was
   not checked.
 

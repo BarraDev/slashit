@@ -2,10 +2,10 @@
 #
 # Binary package: repackages the upstream SlashIt .deb release asset. The
 # binaries are the ones CI built and the release published; nothing is rebuilt.
-# This is a prerelease (v0.0.3, experimental). See packaging/arch/README.md.
+# This is a prerelease (v0.0.4, experimental). See packaging/arch/README.md.
 
 pkgname=slashit-bin
-pkgver=0.0.3
+pkgver=0.0.4
 pkgrel=1
 pkgdesc='AI agent workspace manager (Tauri desktop app, upstream precompiled binaries)'
 arch=('x86_64')
@@ -25,7 +25,7 @@ conflicts=('slashit')
 options=('!strip' '!debug')
 _deb="SlashIt_${pkgver}_amd64.deb"
 source=("${_deb}::https://github.com/BarraDev/slashit/releases/download/v${pkgver}/${_deb}")
-sha256sums=('a17357f71c21b54d2ba61f98a1f9d82bb386d4cc608bcc894f1741cfb44daa15')
+sha256sums=('8f7707baedf3d1ed6c859b268573c6378b478b5b82d841425e94f09d767f374a')
 
 prepare() {
   # A .deb is an ar archive holding control.tar.* and data.tar.*; only the

@@ -2,8 +2,8 @@
 
 This file lists what must change before `slashit-bin` packages a newer release,
 where each value comes from, and what has already been checked. It is a plan.
-The recipe stays pinned to 0.0.3 until the artifacts for the target release
-exist and are published.
+The recipe is pinned to the latest published release (0.0.4) and moves only when the artifacts for the target release
+exist. The exact sequence is in `README.md` (Release-day sequence).
 
 ## Status (2026-12-19)
 
