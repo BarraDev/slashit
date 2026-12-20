@@ -113,10 +113,11 @@ refuses to replace files it does not own. The refusal happens before any file is
 changed. Source: `src-tauri/src/commands/updater.rs`, `install_kind` and
 `unsupported_reason`.
 
-`slashit-bin` carries the Debian bundle marker that the upstream `.deb` build
-wrote into the binary. The marker is checked before the `APPIMAGE` variable, so
-an inherited `APPIMAGE` cannot change the classification. The updater refuses to
-update and does not replace the package-managed files.
+`slashit-bin` is expected to carry the Debian bundle marker that the upstream
+`.deb` build writes into the binary. The updater checks the marker before the
+`APPIMAGE` variable, so an inherited `APPIMAGE` should not change the
+classification, and the updater should refuse to update and leave the
+package-managed files alone. This has not been verified on a packaged binary.
 
 The packaged `v0.0.3` binary does not contain the updater guard added in PR #335.
 Its refusal says "Update it with apt or dpkg", which is wrong on Arch. The
