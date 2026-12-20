@@ -397,6 +397,13 @@ pub(super) async fn open_reviewed_drawer(driver: &WebDriver, executed: &Executed
 /// reviewed commit to be on screen.
 pub(super) async fn open_reviewed_drawer_to_approve(driver: &WebDriver, executed: &ExecutedTask) -> Result<()> {
     open_reviewed_drawer(driver, executed).await?;
+    view_changes_to_approve(driver).await
+}
+
+/// Opens the Changes view of a drawer that is already open on its overview,
+/// the step a person takes before approving. Approval waits for the reviewed
+/// commit to be on screen, so a drawer that was re-reviewed needs this again.
+pub(super) async fn view_changes_to_approve(driver: &WebDriver) -> Result<()> {
     click(driver, HR_VIEW_CHANGES, "View Changes").await?;
     ui::visible(driver, DRAWER_CHANGES).await.context("the Changes view did not open")?;
     Ok(())
