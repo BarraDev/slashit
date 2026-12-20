@@ -37,11 +37,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `slashit storage --json` prints the same status as JSON. It only reads: it
   never measures, deletes or moves anything, and its reclaimable figure is
   informational.
-- **Storage report from the CLI.** `slashit storage` shows how much disk
-  SlashIt uses, from the latest measurement the running instance holds, and
-  `slashit storage --json` prints the same status as JSON. It only reads: it
-  never measures, deletes or moves anything, and its reclaimable figure is
-  informational.
 - **Agent review and delivery from the CLI.** `slashit review` and
   `slashit delivery` read a Task's state as JSON. `slashit request` asks a
   person to approve a commit or to authorize opening its pull request, decided
