@@ -178,6 +178,8 @@ fn full_task(project_id: Uuid) -> Task {
     task.linear_ticket_id = Some("LIN-1".into());
     task.jira_issue_key = Some("PLAT-1".into());
     task.pr_url = Some("https://github.com/o/r/pull/1".into());
+    task.pr_description = Some("Adds the feature.".into());
+    task.pr_description_for = Some(commit('a'));
     task.external_refs = vec![
         ExternalRef::GithubIssue {
             url: "https://github.com/o/r/issues/1".into(),
