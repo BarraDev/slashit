@@ -280,6 +280,19 @@ async fn drag_through_an_update(driver: &WebDriver, repository: &GitFixture) -> 
     assert_dragging_style(driver, "an update during the drag").await?;
     page(driver, DRAG_EVENT, vec![json!(BACKLOG_COLUMN), json!("dragend")]).await?;
 
+    // The In Progress group is empty, yet its AI Review and Error sections
+    // stay in the column as their own drop targets.
+    let sections = page(
+        driver,
+        "const g = document.querySelector('[data-testid=\"column-inprogress\"]');\
+         return ['column-aireview', 'column-error'].map((id) => !!g.querySelector('[data-testid=\"' + id + '\"]'));",
+        vec![],
+    )
+    .await?;
+    if sections != json!([true, true]) {
+        bail!("an empty In Progress group lost its AI Review or Error drop section: {sections}");
+    }
+
     // The drag is over, so a drop now carries nothing: nothing moves.
     page(driver, DRAG_EVENT, vec![json!(HUMAN_REVIEW_COLUMN), json!("drop")]).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -306,6 +319,22 @@ async fn drag_through_an_update(driver: &WebDriver, repository: &GitFixture) -> 
             bail!("a drop after an update mid-drag did not move the dragged task");
         }
         tokio::time::sleep(POLL).await;
+    }
+    page(driver, DRAG_EVENT, vec![json!(BACKLOG_COLUMN), json!("dragend")]).await?;
+
+    // A drop on the empty AI Review section is handled once, by that section:
+    // the shell's own In Progress handler must not also take it.
+    page(driver, DRAG_EVENT, vec![json!(BACKLOG_COLUMN), json!("dragstart")]).await?;
+    page(
+        driver,
+        DRAG_EVENT,
+        vec![json!("[data-testid=\"column-inprogress\"] [data-testid=\"column-aireview\"]"), json!("drop")],
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = status_in_store(driver, &project_id, &task_id).await?;
+    if status == "in_progress" {
+        bail!("a drop on the AI Review section was also taken by the In Progress shell");
     }
     page(driver, DRAG_EVENT, vec![json!(BACKLOG_COLUMN), json!("dragend")]).await?;
     Ok(())

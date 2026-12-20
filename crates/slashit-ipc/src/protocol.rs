@@ -178,6 +178,11 @@ pub enum IpcRequest {
     Features,
     /// Report what kind of instance is answering, and on which endpoint.
     Ping,
+    /// Report the storage accounting the desktop Storage view shows: the
+    /// latest measurement, whether one is running, and why the last one
+    /// failed. Answers the measurement already held and never measures; the
+    /// reclaimable figure is informational and authorizes nothing. Never writes.
+    StorageStatus,
     /// Write one Project's portable export to a new file. `path` must be
     /// absolute. Refused while a Task of the Project is queued, running or in
     /// automatic AI Review, or has an unsettled lifecycle record.
@@ -246,6 +251,7 @@ impl IpcRequest {
                 | Self::ListTerminals
                 | Self::Features
                 | Self::Ping
+                | Self::StorageStatus
                 | Self::PreviewImport { .. }
                 | Self::PreviewCandidateRecovery { .. }
                 | Self::PreviewStackSupersession { .. }
@@ -327,6 +333,7 @@ impl IpcRequest {
             Self::Resume { .. } => "resume",
             Self::Features => "features",
             Self::Ping => "ping",
+            Self::StorageStatus => "storage_status",
             Self::ExportProject { .. } => "export_project",
             Self::PreviewImport { .. } => "preview_import",
             Self::ApplyImport { .. } => "apply_import",
@@ -692,6 +699,7 @@ mod tests {
             IpcRequest::Quit,
             IpcRequest::Features,
             IpcRequest::Ping,
+            IpcRequest::StorageStatus,
         ];
         for req in &all {
             if req.spawns_agent() {
@@ -779,11 +787,25 @@ mod tests {
             IpcRequest::Quit.verb(),
             IpcRequest::Features.verb(),
             IpcRequest::Ping.verb(),
+            IpcRequest::StorageStatus.verb(),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for v in all {
             assert!(seen.insert(v), "duplicate verb {v}");
         }
+    }
+
+    /// The storage report is a read: it changes nothing, starts nothing, and
+    /// needs no OS-verified peer, like the other status reads.
+    #[test]
+    fn storage_status_is_a_read_that_needs_no_verified_peer() {
+        let req = IpcRequest::StorageStatus;
+        assert!(!req.is_mutating());
+        assert!(!req.spawns_agent());
+        assert!(!req.needs_verified_peer());
+        assert_eq!(req.verb(), "storage_status");
+        let line = serde_json::to_string(&IpcEnvelope::new(req)).unwrap();
+        assert!(line.contains(r#""cmd":"storage_status""#), "{line}");
     }
 
     /// Task configuration writes carry no agent-launching reach — they only

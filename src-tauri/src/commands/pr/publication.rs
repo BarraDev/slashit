@@ -751,6 +751,23 @@ pub(in crate::commands::pr) async fn refuse_approved_publication_before_push(
         .map_err(record_write_failure)
 }
 
+/// Settle a request whose push was sent and reported failed, once the remote
+/// was read back and the approved commit was not on it. `settled` is the
+/// classified `Refused` or `Unknown` outcome.
+pub(in crate::commands::pr) async fn settle_unpublished_approved_publication(
+    state: &crate::AppState,
+    task_id: Uuid,
+    pending: &PrPublication,
+    settled: PublicationState,
+) -> Result<(), String> {
+    let mut finished = pending.clone();
+    finished.state = settled;
+    finished.updated_at = chrono::Utc::now();
+    write_publication(state, task_id, Some(pending), &finished)
+        .await
+        .map_err(record_write_failure)
+}
+
 /// Refuse while the task is queued, being worked on, in AI review, or while
 /// an agent run is live. Checked before the reservation, because the
 /// reservation ends an existing run's ownership and would cancel it.
@@ -1310,6 +1327,7 @@ mod orchestration {
                 analyzed_worktree_oid: None,
                 analyzed_worktree_fingerprint: None,
                 analyzed_at: None,
+                analyzed_pr_state: None,
                 human_edit_revision: 0,
                 generated_at: chrono::Utc::now(),
                 pr_url: PR.to_string(),

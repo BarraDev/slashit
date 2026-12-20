@@ -117,6 +117,14 @@
   animation: shimmer 2s infinite;
 }
 
+/* Reduced motion: execution indicators stay readable but do not move. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse,
+  .animate-shimmer {
+    animation: none;
+  }
+}
+
 @keyframes fade-in {
   from {
     opacity: 0;

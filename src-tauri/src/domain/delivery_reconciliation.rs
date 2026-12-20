@@ -50,6 +50,36 @@ pub struct MergedReconciliation {
     pub approved_commit: String,
     /// The Task's recorded fork point, the base of the approved change.
     pub base_commit: String,
+    /// Whether this is a Human acknowledgment of evolved work.
+    pub evolved: bool,
+    /// The commit the publication record says reached the pull request.
+    /// `None` for an evolved acknowledgment means the Task has no publication
+    /// record at all (historical delivery); the local publication evidence is
+    /// then unavailable and is never invented.
+    pub published_commit: Option<String>,
+}
+
+/// The exact identities a person was shown and acknowledged when the
+/// approved work evolved before it merged. Every field must still match what
+/// is observed at confirmation time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EvolvedAcknowledgment {
+    pub approved_commit: String,
+    #[serde(default)]
+    pub published_commit: Option<String>,
+    pub merged_head: String,
+    pub merge_commit: String,
+}
+
+impl MergedReconciliation {
+    /// Whether `ack` names exactly this plan's identities.
+    pub fn matches_acknowledgment(&self, ack: &EvolvedAcknowledgment) -> bool {
+        self.approved_commit == ack.approved_commit
+            && self.evolved
+            && self.published_commit == ack.published_commit
+            && self.merged_head == ack.merged_head
+            && self.merge_commit == ack.merge_commit
+    }
 }
 
 /// What a closed-without-delivery disposition is recorded with.
@@ -65,8 +95,8 @@ pub struct ClosedDisposition {
 /// The longest reason a person may give for a disposition, in characters.
 pub const MAX_DISPOSITION_REASON_CHARS: usize = 300;
 
-/// Conditions both paths share: the Task is a pull request delivery still on
-/// the board, and nothing else owns its branch or record right now.
+/// Conditions the merged path shares: the Task is a pull request delivery
+/// still on the board, and nothing else owns its branch or record right now.
 fn shared_refusal(task: &Task) -> Option<String> {
     if !matches!(task.status, TaskStatus::PrCreated | TaskStatus::HumanReview) {
         return Some(format!(
@@ -75,6 +105,44 @@ fn shared_refusal(task: &Task) -> Option<String> {
             task.status
         ));
     }
+    blocking_refusal(task)
+}
+
+/// Why a Task may not be closed without delivery, or `None`. Any status but
+/// Done may be closed once nothing else owns the Task's branch, record or
+/// recovery evidence. A live run or active owner is refused by
+/// terminalization, which also keeps a Checkout it cannot safely remove.
+pub fn closure_refusal(task: &Task) -> Option<String> {
+    if task.status == TaskStatus::Done {
+        return Some(
+            "This Task is already Done; a finished Task is not closed again. Nothing was changed."
+                .to_string(),
+        );
+    }
+    if let Some(refusal) = blocking_refusal(task) {
+        return Some(refusal);
+    }
+    if task.pr_publication.as_ref().is_some_and(|p| p.needs_reconciliation()) {
+        return Some(
+            "The publication of this Task is not settled, so what reached its pull request is \
+             unknown. Nothing was changed."
+                .to_string(),
+        );
+    }
+    if matches!(
+        task.worker_handoff.as_ref().map(|h| &h.stage),
+        Some(super::task::WorkerHandoffStage::RecoveryRequired { .. })
+    ) {
+        return Some(
+            "This Task's Worker outcome is uncertain and its Checkout is the only evidence. \
+             Resolve the recovery first. Nothing was changed."
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn blocking_refusal(task: &Task) -> Option<String> {
     if let Some(refusal) = task.republish_pending_refusal() {
         return Some(refusal);
     }
@@ -132,6 +200,26 @@ pub fn merged_reconciliation(
     task: &Task,
     pr_url: &str,
     observed: &PrStatus,
+) -> Result<MergedReconciliation, String> {
+    plan_merged(task, pr_url, observed, false)
+}
+
+/// The plan for a Human acknowledgment of a merge whose approved work evolved
+/// before it merged. The publication record must show a published commit that
+/// differs from, or equals, the approval; content is judged by the caller.
+pub fn evolved_reconciliation(
+    task: &Task,
+    pr_url: &str,
+    observed: &PrStatus,
+) -> Result<MergedReconciliation, String> {
+    plan_merged(task, pr_url, observed, true)
+}
+
+fn plan_merged(
+    task: &Task,
+    pr_url: &str,
+    observed: &PrStatus,
+    evolved: bool,
 ) -> Result<MergedReconciliation, String> {
     if let Some(refusal) = shared_refusal(task) {
         return Err(refusal);
@@ -202,9 +290,9 @@ pub fn merged_reconciliation(
                 record.commit
             ));
         }
+        let commit_disagrees = record.commit != approved_commit && !evolved;
         if matches!(record.state, PublicationState::Published {})
-            && (record.commit != approved_commit
-                || !crate::pr_status::same_pr_url(&record.pr_url, pr_url))
+            && (commit_disagrees || !crate::pr_status::same_pr_url(&record.pr_url, pr_url))
         {
             return Err(format!(
                 "The publication record shows {} published to {}, not the approved commit \
@@ -221,7 +309,31 @@ pub fn merged_reconciliation(
                 .to_string(),
         );
     };
+    // A Task with a publication record keeps every check above; the record must
+    // be settled and name a full commit. A Task with none (a historical delivery)
+    // is judged on the merge, ancestry, tree and Checkout evidence alone.
+    let published_commit = if evolved {
+        match task.pr_publication.as_ref() {
+            None => None,
+            Some(record) => Some(
+                Some(record)
+                    .filter(|r| matches!(r.state, PublicationState::Published {}))
+                    .filter(|r| is_full_object_id(&r.commit))
+                    .ok_or_else(|| {
+                        "No settled publication record names the commit that reached this pull \
+                         request, so the published work cannot be compared. Nothing was changed."
+                            .to_string()
+                    })?
+                    .commit
+                    .clone(),
+            ),
+        }
+    } else {
+        None
+    };
     Ok(MergedReconciliation {
+        evolved,
+        published_commit,
         pr_url: pr_url.to_string(),
         key,
         merged_head: head.to_string(),
@@ -303,6 +415,69 @@ pub fn checkout_refusal(state: &CheckoutState) -> Option<String> {
     }
 }
 
+/// The reason and optional replacement a person gave, trimmed and checked.
+/// `own_pr` is the pull request being closed, which cannot supersede itself.
+fn clean_reason(
+    reason: &str,
+    superseded_by: Option<&str>,
+    own_pr: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(
+            "Say why this Task is closed without delivery; the reason is kept on its record. \
+             Nothing was changed."
+                .to_string(),
+        );
+    }
+    if reason.chars().count() > MAX_DISPOSITION_REASON_CHARS {
+        return Err(format!(
+            "The reason is longer than {MAX_DISPOSITION_REASON_CHARS} characters. Nothing was \
+             changed."
+        ));
+    }
+    let superseded_by = superseded_by.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(by) = superseded_by {
+        if PrKey::from_pr_url(by).is_none() {
+            return Err(format!(
+                "{by} is not a GitHub pull request URL. Nothing was changed."
+            ));
+        }
+        if own_pr.is_some_and(|own| crate::pr_status::same_pr_url(by, own)) {
+            return Err("A pull request cannot supersede itself. Nothing was changed.".to_string());
+        }
+    }
+    Ok((reason.to_string(), superseded_by.map(str::to_string)))
+}
+
+/// What a disposition of a Task with no linked pull request is recorded with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlinkedDisposition {
+    pub reason: String,
+    pub superseded_by: Option<String>,
+}
+
+/// Whether a Task that links no pull request may be cancelled (no
+/// replacement named) or superseded (one named). A Task that links one needs
+/// GitHub's answer about it and goes through [`closed_disposition`].
+pub fn unlinked_disposition(
+    task: &Task,
+    reason: &str,
+    superseded_by: Option<&str>,
+) -> Result<UnlinkedDisposition, String> {
+    if let Some(refusal) = closure_refusal(task) {
+        return Err(refusal);
+    }
+    if let Some(url) = task.authoritative_pr_url() {
+        return Err(format!(
+            "This Task links {url}, so GitHub must say what became of it first. Nothing was \
+             changed."
+        ));
+    }
+    let (reason, superseded_by) = clean_reason(reason, superseded_by, None)?;
+    Ok(UnlinkedDisposition { reason, superseded_by })
+}
+
 /// Whether a person's disposition of a pull request closed without merge
 /// may be recorded. `confirmed_head` is the head the person was shown and
 /// confirmed; it must be GitHub's fresh answer, so the decision is bound to
@@ -315,7 +490,7 @@ pub fn closed_disposition(
     reason: &str,
     superseded_by: Option<&str>,
 ) -> Result<ClosedDisposition, String> {
-    if let Some(refusal) = shared_refusal(task) {
+    if let Some(refusal) = closure_refusal(task) {
         return Err(refusal);
     }
     let key = authoritative_key(task, pr_url)?;
@@ -352,31 +527,8 @@ pub fn closed_disposition(
             confirmed_head.unwrap_or("unknown head")
         ));
     }
-    let reason = reason.trim();
-    if reason.is_empty() {
-        return Err(
-            "Say why this Task is closed without delivery; the reason is kept on its record. \
-             Nothing was changed."
-                .to_string(),
-        );
-    }
-    if reason.chars().count() > MAX_DISPOSITION_REASON_CHARS {
-        return Err(format!(
-            "The reason is longer than {MAX_DISPOSITION_REASON_CHARS} characters. Nothing was \
-             changed."
-        ));
-    }
-    let superseded_by = superseded_by.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(by) = superseded_by {
-        if PrKey::from_pr_url(by).is_none() {
-            return Err(format!(
-                "{by} is not a GitHub pull request URL. Nothing was changed."
-            ));
-        }
-        if crate::pr_status::same_pr_url(by, pr_url) {
-            return Err("A pull request cannot supersede itself. Nothing was changed.".to_string());
-        }
-    }
+    let (reason, superseded_by) = clean_reason(reason, superseded_by, Some(pr_url))?;
+    let superseded_by = superseded_by.as_deref();
     Ok(ClosedDisposition {
         pr_url: pr_url.to_string(),
         key,

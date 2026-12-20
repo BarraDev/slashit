@@ -88,13 +88,62 @@ pub(crate) enum CardProgress {
 ///
 /// "Running" means any run the card's badge reports as working, so an
 /// auxiliary run keeps its progress region visible. Only the lifecycle phase
-/// dot is gated on the phase (see `phase_pulses`).
+/// phase indicator is gated separately (see `phase_indicator_visible`).
 pub(crate) fn card_progress(run: Option<RunBadge>, phase: &TaskPhase, progress: u8) -> CardProgress {
     let measured = matches!(phase, TaskPhase::Planning | TaskPhase::Coding);
     match run {
         None => CardProgress::Hidden,
         Some(_) if measured && progress > 0 => CardProgress::Measured(progress),
         Some(_) => CardProgress::Indeterminate,
+    }
+}
+
+/// The label of a Task's run badge. A working run on an active lifecycle phase
+/// names that phase ("Planning", "Coding", "AI Review", "Fixing") in place of a
+/// generic "Working", so one badge says both that the Task runs and what it is
+/// doing. Without a useful phase it stays "Working"; Starting and Stopping keep
+/// their own labels.
+pub(crate) fn run_badge_text(badge: RunBadge, phase: &TaskPhase) -> &'static str {
+    match (badge, phase) {
+        (RunBadge::Working, TaskPhase::Planning) => "Planning",
+        (RunBadge::Working, TaskPhase::Coding) => "Coding",
+        (RunBadge::Working, TaskPhase::QaReview) => "AI Review",
+        (RunBadge::Working, TaskPhase::QaFixing) => "Fixing",
+        _ => badge.label(),
+    }
+}
+
+/// Whether the lifecycle phase indicator is shown beside a run badge. Idle
+/// says nothing the column does not, and an active phase is already named by
+/// the Working badge (see `run_badge_text`).
+pub(crate) fn phase_indicator_visible(phase: &TaskPhase, badge: Option<RunBadge>) -> bool {
+    match phase {
+        TaskPhase::Idle => false,
+        p if phase_is_active(p) => badge != Some(RunBadge::Working),
+        _ => true,
+    }
+}
+
+/// Progress for places with no live run, such as the List: a percentage only
+/// for an in-progress Task in a phase where the Worker reports one.
+pub(crate) fn listed_progress(status: &TaskStatus, phase: &TaskPhase, progress: u8) -> Option<u8> {
+    (*status == TaskStatus::InProgress && matches!(phase, TaskPhase::Planning | TaskPhase::Coding) && progress > 0)
+        .then_some(progress)
+}
+
+/// A Task's progress as one shared presentation: nothing, a measured bar, or an
+/// indeterminate bar. The bar moves only while the run is working.
+#[component]
+pub(crate) fn TaskProgress(
+    progress: CardProgress,
+    #[prop(default = false)] animate: bool,
+) -> impl IntoView {
+    match progress {
+        CardProgress::Hidden => ().into_any(),
+        CardProgress::Measured(progress) => view! {
+            <div data-testid="task-progress"><CompactProgressBar progress=progress animate=animate /></div>
+        }.into_any(),
+        CardProgress::Indeterminate => view! { <IndeterminateProgressBar animate=animate /> }.into_any(),
     }
 }
 
@@ -167,16 +216,18 @@ pub fn TaskCard(
             view! { <CompactTaskCardContent task=task.clone() badge=run_badge attention=attention /> }.into_any()
         } else {
             let progress_phase = task.phase.clone();
+            let badge_phase = task.phase.clone();
+            let indicator_phase = task.phase.clone();
             view! {
                 <div class="contents">
             // Running indicator (subtle glow bar at top)
             {move || badge().map(|_| view! {
-                <div class="absolute top-0 left-2 right-2 h-0.5 bg-gradient-to-r from-blue-500 via-blue-400 to-blue-500 rounded-full animate-pulse"></div>
+                <div class="absolute top-0 left-2 right-2 h-0.5 bg-gradient-to-r from-blue-500 via-blue-400 to-blue-500 rounded-full"></div>
             })}
             
             // Stuck indicator
             {is_stuck.then(|| view! {
-                <div class="absolute top-0 left-2 right-2 h-0.5 bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 rounded-full animate-pulse"></div>
+                <div class="absolute top-0 left-2 right-2 h-0.5 bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 rounded-full"></div>
             })}
 
             // Title - clean and prominent
@@ -202,7 +253,7 @@ pub fn TaskCard(
             <div class="flex items-center gap-1.5 mb-2.5">
                 <CategoryBadge category=task.category.clone() />
                 <PriorityBadge priority=task.priority.clone() />
-                {move || badge().map(|badge| view! { <RunBadgeLabel badge=badge /> })}
+                {move || badge().map(|badge| view! { <RunBadgeLabel badge=badge phase=badge_phase.clone() pulse=false /> })}
             </div>
 
             // What the agent is doing right now, in one line.
@@ -216,23 +267,17 @@ pub fn TaskCard(
             }))}
 
             // Progress only while the Task is being worked on; an idle Task has none.
-            {move || match card_progress(run_badge.get(), &progress_phase, overall_progress) {
-                CardProgress::Hidden => None,
-                CardProgress::Measured(progress) => Some(view! {
-                    <div data-testid="task-progress"><CompactProgressBar progress=progress /></div>
-                }.into_any()),
-                CardProgress::Indeterminate => Some(view! { <IndeterminateProgressBar /> }.into_any()),
+            // This bar is the card's one animated indicator, and it moves only while working.
+            {move || {
+                let run = run_badge.get();
+                view! { <TaskProgress progress=card_progress(run, &progress_phase, overall_progress) animate=run_pulses(run) /> }
             }}
 
-            // Phase + subtasks inline. Only an active phase with a working run pulses.
+            // Phase + subtasks inline. The phase is hidden when the run badge or the column already says it.
             <div class="flex items-center justify-between mt-2.5">
-                <CompactPhaseIndicator
-                    phase=task.phase.clone()
-                    pulse=Signal::derive({
-                        let phase = task.phase.clone();
-                        move || phase_pulses(&phase, run_badge.get())
-                    })
-                />
+                {move || phase_indicator_visible(&indicator_phase, run_badge.get()).then(|| view! {
+                    <CompactPhaseIndicator phase=indicator_phase.clone() pulse=false />
+                })}
                 <div class="flex items-center gap-2 text-[10px]">
                     {(!task.subtasks.is_empty()).then(|| {
                         let completed = task.subtasks.iter().filter(|s| s.completed).count();
@@ -425,6 +470,7 @@ fn CompactTaskCardContent(
     attention: Signal<Option<AttentionReason>>,
 ) -> impl IntoView {
     let line = CompactCardLine::of(&task);
+    let phase = task.phase.clone();
     let full_title = line.title.clone();
     view! {
         <span data-testid="task-title" title=full_title class="block min-w-0 truncate text-[12px] font-medium text-white/90">
@@ -433,7 +479,7 @@ fn CompactTaskCardContent(
         <span class="flex items-center gap-1.5 min-w-0">
             <PriorityBadge priority=task.priority.clone() />
             {move || attention.get().map(|reason| view! { <AttentionChip reason=reason /> })}
-            {move || badge.get().map(|badge| view! { <RunBadgeLabel badge=badge /> })}
+            {move || badge.get().map(|badge| view! { <RunBadgeLabel badge=badge phase=phase.clone() pulse=run_pulses(Some(badge)) /> })}
         </span>
     }
 }
@@ -442,15 +488,6 @@ fn CompactTaskCardContent(
 /// starting or stopping one is shown still.
 pub(crate) fn run_pulses(badge: Option<RunBadge>) -> bool {
     badge == Some(RunBadge::Working)
-}
-
-/// Whether a Board card's lifecycle phase dot pulses. The phase is the Task's
-/// lifecycle, so it pulses only while the Task is in an active phase and its
-/// run is working. A complete, failed, or idle Task stays still even when a
-/// run is working on it, such as an auxiliary PR-comment analysis, which has
-/// its own Working badge.
-pub(crate) fn phase_pulses(phase: &TaskPhase, badge: Option<RunBadge>) -> bool {
-    phase_is_active(phase) && run_pulses(badge)
 }
 
 /// Whether a lifecycle phase is one the Task is actively moving through.
@@ -464,22 +501,23 @@ pub(crate) fn phase_is_active(phase: &TaskPhase) -> bool {
 /// A run's state as a label. Only a working run pulses; a stopping or
 /// starting one is shown still.
 #[component]
-fn RunBadgeLabel(badge: RunBadge) -> impl IntoView {
-    let pulse = if run_pulses(Some(badge)) { " animate-pulse" } else { "" };
+fn RunBadgeLabel(badge: RunBadge, phase: TaskPhase, pulse: bool) -> impl IntoView {
+    let pulse = if pulse && run_pulses(Some(badge)) { " animate-pulse" } else { "" };
     view! {
         <span
             data-testid="task-run-badge"
             data-run=badge.label().to_lowercase()
             class=format!("px-1.5 py-0.5 text-[10px] font-medium rounded-md bg-blue-500/20 text-blue-300{pulse}")
         >
-            {badge.label()}
+            {run_badge_text(badge, &phase)}
         </span>
     }
 }
 
 /// Activity with no measured progress yet: a bar that moves, with no percentage.
 #[component]
-fn IndeterminateProgressBar() -> impl IntoView {
+fn IndeterminateProgressBar(#[prop(default = false)] animate: bool) -> impl IntoView {
+    let motion = if animate { " animate-pulse" } else { "" };
     view! {
         <div
             data-testid="task-progress"
@@ -488,7 +526,7 @@ fn IndeterminateProgressBar() -> impl IntoView {
             aria-label="Task in progress"
             class="relative h-1.5 bg-white/[0.06] rounded-full overflow-hidden"
         >
-            <div class="absolute top-0 left-0 h-full w-1/3 rounded-full bg-gradient-to-r from-blue-600 to-blue-500 animate-pulse"></div>
+            <div class=format!("absolute top-0 left-0 h-full w-1/3 rounded-full bg-gradient-to-r from-blue-600 to-blue-500{motion}")></div>
         </div>
     }
 }
@@ -598,13 +636,20 @@ pub(crate) fn PriorityBadge(priority: TaskPriority) -> impl IntoView {
 
 /// Compact progress bar for task cards - cleaner design
 #[component]
-pub(crate) fn CompactProgressBar(progress: u8) -> impl IntoView {
+pub(crate) fn CompactProgressBar(progress: u8, #[prop(default = false)] animate: bool) -> impl IntoView {
     let percentage = progress as f32;
     let is_complete = progress >= 100;
 
     view! {
         <div class="flex items-center gap-2">
-            <div class="flex-1 relative h-1.5 bg-white/[0.06] rounded-full overflow-hidden">
+            <div
+                class="flex-1 relative h-1.5 bg-white/[0.06] rounded-full overflow-hidden"
+                role="progressbar"
+                aria-label="Task progress"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow=progress.min(100).to_string()
+            >
                 <div
                     class=move || format!(
                         "absolute top-0 left-0 h-full rounded-full transition-all duration-500 {}",
@@ -618,8 +663,10 @@ pub(crate) fn CompactProgressBar(progress: u8) -> impl IntoView {
                     )
                     style=format!("width: {}%", percentage)
                 >
-                    // Shimmer effect for running tasks
-                    <div class="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent -translate-x-full animate-shimmer"></div>
+                    // Shimmer only while the run is working.
+                    {animate.then(|| view! {
+                        <div class="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent -translate-x-full animate-shimmer"></div>
+                    })}
                 </div>
             </div>
             <span class=move || format!(
@@ -681,7 +728,7 @@ pub(crate) fn CompactPhaseIndicator(
 
     view! {
         <div class=format!("flex items-center gap-1.5 px-2 py-0.5 rounded-md {} {}", bg_class, color_class)>
-            <span class=move || if pulse.get() { "w-1.5 h-1.5 rounded-full bg-current animate-pulse" } else { "w-1.5 h-1.5 rounded-full bg-current" }></span>
+            <span aria-hidden="true" class=move || if pulse.get() { "w-1.5 h-1.5 rounded-full bg-current animate-pulse" } else { "w-1.5 h-1.5 rounded-full bg-current" }></span>
             <span class="text-[10px] font-medium">{label}</span>
         </div>
     }
@@ -745,28 +792,46 @@ mod compact_card_tests {
     }
 
     #[test]
-    fn a_complete_task_with_an_auxiliary_run_keeps_its_lifecycle_dot_still_and_its_run_working() {
-        assert!(!phase_pulses(&TaskPhase::Complete, Some(RunBadge::Working)));
+    fn a_complete_task_with_an_auxiliary_run_stays_working_with_indeterminate_progress() {
         assert!(run_pulses(Some(RunBadge::Working)));
         assert_eq!(card_progress(Some(RunBadge::Working), &TaskPhase::Complete, 100), CardProgress::Indeterminate);
+        assert_eq!(run_badge_text(RunBadge::Working, &TaskPhase::Complete), "Working");
     }
 
     #[test]
-    fn an_inactive_task_shows_a_still_lifecycle_dot_with_or_without_a_run() {
-        for phase in [TaskPhase::Idle, TaskPhase::Complete, TaskPhase::Failed] {
-            assert!(!phase_pulses(&phase, None));
-            assert!(!phase_pulses(&phase, Some(RunBadge::Working)));
+    fn a_working_badge_names_an_active_phase_and_the_phase_indicator_is_then_hidden() {
+        for (phase, text) in [
+            (TaskPhase::Planning, "Planning"),
+            (TaskPhase::Coding, "Coding"),
+            (TaskPhase::QaReview, "AI Review"),
+            (TaskPhase::QaFixing, "Fixing"),
+        ] {
+            assert_eq!(run_badge_text(RunBadge::Working, &phase), text);
+            assert!(!phase_indicator_visible(&phase, Some(RunBadge::Working)));
+            // Starting and stopping keep their labels and the phase stays visible.
+            assert_eq!(run_badge_text(RunBadge::Starting, &phase), RunBadge::Starting.label());
+            assert_eq!(run_badge_text(RunBadge::Stopping, &phase), RunBadge::Stopping.label());
+            assert!(phase_indicator_visible(&phase, Some(RunBadge::Stopping)));
+            assert!(phase_indicator_visible(&phase, None));
         }
     }
 
     #[test]
-    fn an_active_phase_pulses_only_while_its_run_is_working() {
-        for phase in [TaskPhase::Planning, TaskPhase::Coding, TaskPhase::QaReview, TaskPhase::QaFixing] {
-            assert!(phase_pulses(&phase, Some(RunBadge::Working)));
-            assert!(!phase_pulses(&phase, Some(RunBadge::Starting)));
-            assert!(!phase_pulses(&phase, Some(RunBadge::Stopping)));
-            assert!(!phase_pulses(&phase, None));
+    fn idle_is_never_a_badge_and_complete_and_failed_stay_visible() {
+        assert!(!phase_indicator_visible(&TaskPhase::Idle, None));
+        for phase in [TaskPhase::Complete, TaskPhase::Failed] {
+            assert!(phase_indicator_visible(&phase, None));
+            assert!(phase_indicator_visible(&phase, Some(RunBadge::Working)));
         }
+    }
+
+    #[test]
+    fn the_list_shows_only_worker_measured_progress() {
+        assert_eq!(listed_progress(&TaskStatus::InProgress, &TaskPhase::Coding, 40), Some(40));
+        assert_eq!(listed_progress(&TaskStatus::InProgress, &TaskPhase::Coding, 0), None);
+        assert_eq!(listed_progress(&TaskStatus::InProgress, &TaskPhase::QaReview, 80), None);
+        assert_eq!(listed_progress(&TaskStatus::Done, &TaskPhase::Complete, 100), None);
+        assert_eq!(listed_progress(&TaskStatus::Backlog, &TaskPhase::Coding, 40), None);
     }
 
     #[test]
@@ -800,17 +865,105 @@ mod compact_card_tests {
     }
 
     #[test]
-    fn a_rendered_complete_card_keeps_its_dot_still_while_the_auxiliary_run_stays_working() {
+    fn a_rendered_complete_card_with_an_auxiliary_run_shows_working_and_no_percentage() {
         let html = render_card("complete", Some(AgentStatus::Running));
-        // The auxiliary operation's own badge is visible and pulses.
         assert!(html.contains("data-testid=\"task-run-badge\""), "{html}");
         assert!(html.contains("data-run=\"working\""), "{html}");
-        assert!(html.contains("px-1.5 py-0.5 text-[10px] font-medium rounded-md bg-blue-500/20 text-blue-300 animate-pulse"), "{html}");
-        // The lifecycle dot is static and no percentage is claimed.
+        assert!(html.contains(">Working<"), "{html}");
         assert!(html.contains("Complete"), "{html}");
-        assert!(html.contains("w-1.5 h-1.5 rounded-full bg-current\""), "{html}");
-        assert!(!html.contains("w-1.5 h-1.5 rounded-full bg-current animate-pulse"), "{html}");
         assert!(!html.contains("100%"), "{html}");
+        // The progress bar is the one animated indicator.
+        assert_eq!(html.matches("animate-pulse").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn a_rendered_active_card_has_one_animation_and_names_the_phase_once() {
+        for (phase, text) in [("planning", "Planning"), ("coding", "Coding"), ("qa_review", "AI Review"), ("qa_fixing", "Fixing")] {
+            let html = render_card(phase, Some(AgentStatus::Running));
+            assert_eq!(html.matches("animate-").count(), 1, "{phase}: {html}");
+            assert!(html.contains(&format!(">{text}<")), "{phase}: {html}");
+            assert_eq!(html.matches(&format!(">{text}<")).count(), 1, "{phase}: {html}");
+            assert!(!html.contains("bg-current"), "{phase}: {html}");
+            assert!(html.contains("role=\"progressbar\""), "{phase}: {html}");
+        }
+    }
+
+    #[test]
+    fn a_rendered_stopping_card_is_still_and_keeps_its_phase() {
+        let html = render_card("coding", Some(AgentStatus::Stopping));
+        assert!(html.contains("data-run=\"stopping\""), "{html}");
+        assert!(!html.contains("animate-pulse"), "{html}");
+        assert!(!html.contains("animate-shimmer"), "{html}");
+        assert!(html.contains("bg-current"), "{html}");
+    }
+
+    #[test]
+    fn a_rendered_starting_card_is_still() {
+        let html = render_card("idle", Some(AgentStatus::Starting));
+        assert!(html.contains("data-run=\"starting\""), "{html}");
+        assert!(!html.contains("animate-pulse"), "{html}");
+        assert!(!html.contains(">Idle<"), "{html}");
+    }
+
+    #[test]
+    fn a_rendered_idle_card_has_no_idle_badge_and_no_motion() {
+        let html = render_card("idle", None);
+        assert!(!html.contains(">Idle<"), "{html}");
+        assert!(!html.contains("animate-"), "{html}");
+    }
+
+    #[test]
+    fn a_rendered_failed_card_keeps_its_failed_phase_and_error() {
+        use leptos::tachys::view::RenderHtml;
+        let owner = leptos::reactive::owner::Owner::new();
+        let html = owner.with(|| {
+            let mut task = task("Broken", "error", "high");
+            task.phase = TaskPhase::Failed;
+            task.error_message = Some("build failed".into());
+            view! { <TaskCard task=task compact=false /> }.to_html()
+        });
+        assert!(html.contains(">Failed<"), "{html}");
+        assert!(html.contains("build failed"), "{html}");
+        assert!(!html.contains("animate-"), "{html}");
+    }
+
+    #[test]
+    fn a_rendered_blocked_card_keeps_its_stuck_indicator_without_motion() {
+        use leptos::tachys::view::RenderHtml;
+        let owner = leptos::reactive::owner::Owner::new();
+        let html = owner.with(|| {
+            let mut task = task("Stuck", "in_progress", "high");
+            task.stuck_since = Some(chrono::Utc::now());
+            view! { <TaskCard task=task compact=false /> }.to_html()
+        });
+        assert!(html.contains("via-amber-400"), "{html}");
+        assert!(!html.contains("animate-"), "{html}");
+    }
+
+    #[test]
+    fn a_rendered_compact_working_card_has_one_pulsing_badge_naming_the_phase() {
+        use leptos::tachys::view::RenderHtml;
+        let owner = leptos::reactive::owner::Owner::new();
+        let html = owner.with(|| {
+            let run = Signal::stored(Some(AgentStatus::Running));
+            view! { <TaskCard task=task("Compact", "in_progress", "high") run=Some(run) compact=true /> }.to_html()
+        });
+        assert_eq!(html.matches("animate-pulse").count(), 1, "{html}");
+        assert!(html.contains(">Coding<"), "{html}");
+    }
+
+    #[test]
+    fn the_shared_progress_never_invents_a_percentage() {
+        use leptos::tachys::view::RenderHtml;
+        let owner = leptos::reactive::owner::Owner::new();
+        owner.with(|| {
+            let hidden = view! { <TaskProgress progress=card_progress(None, &TaskPhase::Complete, 100) /> }.to_html();
+            assert!(!hidden.contains("progressbar") && !hidden.contains("100%"), "{hidden}");
+            let estimate = view! { <TaskProgress progress=card_progress(Some(RunBadge::Working), &TaskPhase::QaReview, 80) animate=true /> }.to_html();
+            assert!(estimate.contains("data-progress=\"indeterminate\"") && !estimate.contains("80%"), "{estimate}");
+            let measured = view! { <TaskProgress progress=card_progress(Some(RunBadge::Working), &TaskPhase::Coding, 40) /> }.to_html();
+            assert!(measured.contains("40%") && measured.contains("aria-valuenow=\"40\""), "{measured}");
+        });
     }
 
     #[test]

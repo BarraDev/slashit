@@ -1,6 +1,6 @@
 pkgbase = slashit-bin
 	pkgdesc = AI agent workspace manager (Tauri desktop app, upstream precompiled binaries)
-	pkgver = 0.0.3
+	pkgver = 0.0.4
 	pkgrel = 1
 	url = https://github.com/BarraDev/slashit
 	arch = x86_64
@@ -14,7 +14,7 @@ pkgbase = slashit-bin
 	conflicts = slashit
 	options = !strip
 	options = !debug
-	source = SlashIt_0.0.3_amd64.deb::https://github.com/BarraDev/slashit/releases/download/v0.0.3/SlashIt_0.0.3_amd64.deb
-	sha256sums = a17357f71c21b54d2ba61f98a1f9d82bb386d4cc608bcc894f1741cfb44daa15
+	source = SlashIt_0.0.4_amd64.deb::https://github.com/BarraDev/slashit/releases/download/v0.0.4/SlashIt_0.0.4_amd64.deb
+	sha256sums = 8f7707baedf3d1ed6c859b268573c6378b478b5b82d841425e94f09d767f374a
 
 pkgname = slashit-bin

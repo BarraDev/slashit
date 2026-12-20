@@ -177,7 +177,7 @@ impl MockEnv {
         // the task branch, answers a full comment listing with an empty
         // array, and returns successful empty JSON for other calls.
         let gh_script = format!(
-            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'api user'*) printf '%s\\n' '{GH_LOGIN}' ;;\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/test-org/test-repo/pull/42\",\"isCrossRepository\":false}}]' ;;\n  *'pulls/42/comments?per_page=100'*) printf '%s\\n' '[]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\"}}\\n' \"$(git --git-dir={origin_q} rev-parse refs/heads/test-branch)\" ;;\n  *) printf '%s\\n' '{{}}' ;;\nesac\n",
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n  *'api user'*) printf '%s\\n' '{GH_LOGIN}' ;;\n  *'pr list'*) printf '%s\\n' '[{{\"url\":\"https://github.com/test-org/test-repo/pull/42\",\"isCrossRepository\":false}}]' ;;\n  *'pulls/42/comments?per_page=100'*) printf '%s\\n' '[]' ;;\n  *'pr view'*) printf '{{\"headRefOid\":\"%s\",\"state\":\"OPEN\"}}\\n' \"$(git --git-dir={origin_q} rev-parse refs/heads/test-branch)\" ;;\n  *) printf '%s\\n' '{{}}' ;;\nesac\n",
             log = gh_log,
             origin_q = format!("'{origin}'"),
         );
@@ -669,6 +669,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
         analyzed_at: None,
+        analyzed_pr_state: None,
         human_edit_revision: 0,
         generated_at: chrono::Utc::now(),
         pr_url: task.pr_url.clone().unwrap(),
@@ -949,6 +950,7 @@ fn create_test_two_fix_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
         analyzed_at: None,
+        analyzed_pr_state: None,
         human_edit_revision: 0,
         generated_at: chrono::Utc::now(),
         pr_url: task.pr_url.clone().unwrap(),
@@ -1486,6 +1488,7 @@ fn backfill_lifecycle_from_last_apply_marks_fixed_items_and_skips_failed_replies
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
         analyzed_at: None,
+        analyzed_pr_state: None,
         human_edit_revision: 0,
         generated_at: chrono::Utc::now(),
         pr_url: "x".to_string(),
