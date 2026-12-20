@@ -5,7 +5,7 @@
 #   scripts/measure-diff-responsiveness.sh fixture OUT.patch
 #       Writes the deterministic single-large-file patch (about 7 MiB, 124,240
 #       added lines, 115,126 of them in ONE file, plus 7 normal files).
-#   scripts/measure-diff-responsiveness.sh host [--runs N] [--scratch DIR] [REV[=label]...]
+#   scripts/measure-diff-responsiveness.sh host [--runs N] [--scratch PARENT_DIR] [REV[=label]...]
 #       Host-side numbers for the fixture and each REV: patch bytes, git
 #       show/stat time, frontend parse time. Delegates REV timing to
 #       scripts/measure-diff-loading.sh when that script exists.
@@ -63,7 +63,11 @@
 # Validation runbook for the next authorized dogfood refresh: docs/design/large-diff-validation.md
 set -euo pipefail
 
-root="$(git rev-parse --show-toplevel)"
+# Resolve the script's own path and the caller's directory before changing
+# directory, so relative invocations and relative arguments keep working.
+self="$(realpath "${BASH_SOURCE[0]}")"
+caller_pwd="$PWD"
+root="$(cd "$(dirname "$self")/.." && pwd -P)"
 cd "$root"
 
 cmd="${1:-}"
@@ -72,23 +76,29 @@ cmd="${1:-}"
 case "$cmd" in
   fixture)
     out="${1:?usage: $0 fixture OUT.patch}"
-    SLASHIT_FIXTURE_OUT="$(realpath -m "$out")" \
+    case "$out" in /*) ;; *) out="$caller_pwd/$out" ;; esac
+    out="$(realpath -m "$out")"
+    SLASHIT_FIXTURE_OUT="$out" \
       cargo test -q -p slashit-frontend write_single_large_file_patch -- --ignored >/dev/null
     printf 'wrote %s bytes=%s sha256=%s\n' "$out" "$(wc -c < "$out")" "$(sha256sum "$out" | cut -d' ' -f1)"
     ;;
   host)
     runs=2
-    scratch="$root/.measure-scratch"
+    scratch_base="${TMPDIR:-/tmp}"
     specs=()
     while [ $# -gt 0 ]; do
       case "$1" in
         --runs) runs="$2"; shift 2 ;;
-        --scratch) scratch="$2"; shift 2 ;;
+        --scratch) scratch_base="$2"; shift 2 ;;
         *) specs+=("$1"); shift ;;
       esac
     done
-    mkdir -p "$scratch"
-    trap 'rm -rf "$scratch"' EXIT
+    case "$scratch_base" in /*) ;; *) scratch_base="$caller_pwd/$scratch_base" ;; esac
+    # --scratch names a parent directory the caller owns. Work happens in a
+    # fresh subdirectory created here; only that subdirectory is ever removed.
+    mkdir -p "$scratch_base"
+    scratch="$(mktemp -d "$scratch_base/measure-diff-responsiveness.XXXXXX")"
+    trap 'rm -rf -- "$scratch"' EXIT
     printf 'payload\trun\tbytes\tparse_ms\n'
     for run in $(seq 1 "$runs"); do
       line=$(cargo test -q -p slashit-frontend single_large_file_parse_timing -- --ignored --nocapture 2>/dev/null \
@@ -104,10 +114,10 @@ case "$cmd" in
     fi
     ;;
   metrics)
-    sed -n '/^# Desktop metrics/,/^# Validation runbook/p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '/^# Desktop metrics/,/^# Validation runbook/p' "$self" | sed 's/^# \{0,1\}//'
     ;;
   *)
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$self" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

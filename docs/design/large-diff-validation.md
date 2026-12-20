@@ -14,11 +14,11 @@ in 8 new files, 115,126 of them in one generated text file.
 
 ## Payloads
 
-1. **The held Task's real Changes view**: the Task whose candidate is
-   `d3a47f7a2274ed7e57a56384ffeaf694fd1fb46b`. That Task, its branch, Checkout
-   and scratch files are protected: open its Changes view only, and do not
-   close, clean, modify or rerun it. Host numbers for the patch can be had
-   read-only with `git show` from any checkout that has the object.
+1. **The held Task's real Changes view**: a Task whose candidate is a single
+   exceptionally large generated file (about 7.4 MiB) plus a few normal files.
+   Use a Task that is held for this purpose: open its Changes view only, and do
+   not close, clean, modify or rerun it. Host numbers for its patch can be had
+   read-only with `git show` from any checkout that has the candidate commit.
 2. **The single-large-file fixture**: deterministic and fixed-seed, from
    `src/components/diff_viewer/single_large_file.rs`.
    `scripts/measure-diff-responsiveness.sh fixture OUT.patch` writes it
@@ -30,7 +30,7 @@ in 8 new files, 115,126 of them in one generated text file.
 
 - **Baseline**: the current `target/dogfood` build. It has no Drawer overview
   change: opening Human Review loads Changes immediately.
-- **Comparison**: the dogfood bridge rebuilt after `126cd64` integrates. Human
+- **Comparison**: the dogfood bridge rebuilt after the Drawer overview change integrates. Human
   Review opens an overview and loads Changes on request (View Changes).
 
 Record the exact commit of each build. Do not compare across other changes.
