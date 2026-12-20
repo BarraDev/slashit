@@ -1295,6 +1295,7 @@ async fn still_completed_after_restart(
 const REVIEW_COMMIT: &str = "[data-testid=\"review-changes-commit\"]";
 const REVIEW_PENDING: &str = "[data-testid=\"review-changes-pending\"]";
 const HR_CURRENT_COMMIT: &str = "[data-testid=\"human-review-approval-commit\"]";
+const HR_VIEW_CHANGES: &str = "[data-testid=\"human-review-view-changes\"]";
 
 /// What a person is shown while deciding is the commit an approval records,
 /// with uncommitted edits listed apart; a branch that moves after the tab was
@@ -1339,9 +1340,12 @@ async fn changes_scope(driver: &WebDriver, agent: &FakeAgent, repository: &GitFi
     std::fs::remove_file(executed.worktree_path.join(&work_file))?;
 
     open_reviewed_drawer(driver, &executed).await?;
-    // Nobody opens the Changes tab: the committed diff must appear on its own,
-    // since approval needs it on screen.
-    let shown = await_text(driver, REVIEW_COMMIT, |t| !t.is_empty(), "the commit the changes are for, shown without opening the tab").await?;
+    // Human Review opens to the overview: no diff is loaded until the person asks,
+    // and approval waits for the reviewed commit on screen.
+    ui::visible(driver, HR_VIEW_CHANGES).await?;
+    assert_not_offered(driver, REVIEW_COMMIT, "the Changes view before View Changes is pressed").await?;
+    click(driver, HR_VIEW_CHANGES, "View Changes").await?;
+    let shown = await_text(driver, REVIEW_COMMIT, |t| !t.is_empty(), "the commit the changes are for, shown after View Changes").await?;
     if shown != tip[..12] {
         bail!("the Changes tab names commit {shown}, the branch is at {tip}");
     }
