@@ -426,6 +426,9 @@ fn execution_card(execution: ConversationExecution, approval: &'static str) -> i
     }
 }
 
+/// Placeholder text of the Conversation composer.
+const COMPOSER_PLACEHOLDER: &str = "Ask about your project, investigate Tasks, or plan your next steps…";
+
 #[component]
 pub fn ProjectConversation(project_id: String) -> impl IntoView {
     let (snapshot, set_snapshot) = signal(None::<ConversationSnapshot>);
@@ -945,7 +948,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
                     pending=set_model_pending
                 />
                 <form class="flex shrink-0 items-end gap-2" on:submit=move |event: web_sys::SubmitEvent| { event.prevent_default(); on_send.run(()); }>
-                    <textarea data-testid="conversation-message-input" class="min-h-16 flex-1 rounded-lg border border-white/10 bg-black/30 p-3 text-sm text-white" placeholder="Ask about this Project…" aria-describedby="conversation-send-hint" attr:aria-keyshortcuts=move || shortcut_keys(shortcut.get(), composer::is_macos()) prop:value=draft disabled=move || snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value)) on:input=move |event| { let text = event_target_value(&event); composer::set_draft_text(&key_project, text.clone()); set_draft.set(text); } on:keydown=on_key_down></textarea>
+                    <textarea data-testid="conversation-message-input" class="min-h-16 flex-1 rounded-lg border border-white/10 bg-black/30 p-3 text-sm text-white" placeholder=COMPOSER_PLACEHOLDER aria-describedby="conversation-send-hint" attr:aria-keyshortcuts=move || shortcut_keys(shortcut.get(), composer::is_macos()) prop:value=draft disabled=move || snapshot.get().is_some_and(|value| has_unmediated_worker_result(&value)) on:input=move |event| { let text = event_target_value(&event); composer::set_draft_text(&key_project, text.clone()); set_draft.set(text); } on:keydown=on_key_down></textarea>
                     <button data-testid="conversation-send" type="submit" class="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium" disabled=move || {
                     // Every reactive read comes first. A short-circuit before the snapshot read would leave the button
                     // without that subscription, so it would never re-enable once the draft loads.
@@ -995,6 +998,11 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_placeholder_invites_investigation_and_planning() {
+        assert_eq!(COMPOSER_PLACEHOLDER, "Ask about your project, investigate Tasks, or plan your next steps…");
+    }
 
     #[test]
     fn polling_continues_until_a_live_run_is_absent_from_the_snapshot() {
