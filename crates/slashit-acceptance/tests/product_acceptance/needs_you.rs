@@ -9,9 +9,9 @@
 //! sends.
 
 use super::human_review::{
-    attribute, await_approval, await_task, click, install_fakes, open_reviewed_drawer, persisted_review, read_task,
-    HR_APPROVE, HR_APPROVED, HR_DELIVERY, HR_FEEDBACK, HR_REQUEST_CHANGES, HR_RETRY_PR,
-    HR_SEND_FEEDBACK, FEEDBACK,
+    attribute, await_approval, await_task, click, install_fakes, open_reviewed_drawer, open_reviewed_drawer_to_approve,
+    persisted_review, read_task, view_changes_to_approve, HR_APPROVE, HR_APPROVED, HR_DELIVERY, HR_FEEDBACK,
+    HR_REQUEST_CHANGES, HR_RETRY_PR, HR_SEND_FEEDBACK, FEEDBACK,
 };
 use super::*;
 use slashit_acceptance::fake_gh::{self, FakeGh};
@@ -363,7 +363,7 @@ async fn fail_delivery_twice(
     await_reason(driver, &executed.id, Some("review")).await?;
     await_header(driver, 1).await?;
 
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     let label = await_approval(driver, HR_APPROVE, "Approve & Create PR").await?;
     if label != "Approve & Create PR" {
         bail!("the drawer offers {label:?}, not Approve & Create PR");
@@ -553,9 +553,11 @@ async fn decide_twice(driver: &WebDriver, agent: &FakeAgent, repository: &GitFix
         tokio::time::sleep(POLL).await;
     }
 
-    // Back in Human Review with new changes: undecided again.
+    // Back in Human Review with new changes: undecided again. Approval covers
+    // the commit on screen, so the person opens the new changes first.
     await_reason(driver, &executed.id, Some("review")).await?;
     await_header(driver, 1).await?;
+    view_changes_to_approve(driver).await?;
 
     let label = await_approval(driver, HR_APPROVE, "Approve").await?;
     if label != "Approve" {

@@ -1235,6 +1235,97 @@ pub fn DiffViewer(
 mod tests {
     use super::{anchor_at, current_file, current_in_view, normalize_stat, parse_diff, restored_scroll_top, split_path, DiffAnchor};
 
+    /// A deterministic patch for large-diff regression: `files` modified files
+    /// of `lines` changed lines each, from a fixed-seed generator, so every run
+    /// and every machine parses the same bytes. Returns the patch and its
+    /// number of added lines.
+    pub(super) fn synthetic_patch(files: usize, lines: usize, seed: u64) -> (String, usize) {
+        let mut state = seed;
+        let mut next = move || {
+            // SplitMix64: a fixed, dependency-free generator.
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut patch = String::new();
+        let mut additions = 0;
+        for file in 0..files {
+            let path = format!("synthetic/dir{}/file{file:05}.txt", file % 17);
+            patch.push_str(&format!(
+                "diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n@@ -1,{lines} +1,{lines} @@\n"
+            ));
+            for line in 0..lines {
+                let word = next() % 1000;
+                if line % 4 == 0 {
+                    patch.push_str(&format!("-old line {line} value {word}\n"));
+                    patch.push_str(&format!("+new line {line} value {}\n", word + 1));
+                    additions += 1;
+                } else {
+                    patch.push_str(&format!(" context line {line} value {word}\n"));
+                }
+            }
+        }
+        (patch, additions)
+    }
+
+    #[test]
+    fn a_synthetic_patch_is_the_same_bytes_every_time() {
+        let (first, _) = synthetic_patch(3, 12, 7);
+        let (second, _) = synthetic_patch(3, 12, 7);
+        assert_eq!(first, second);
+        assert_ne!(first, synthetic_patch(3, 12, 8).0);
+    }
+
+    #[test]
+    fn a_synthetic_patch_parses_to_every_file_and_every_added_line() {
+        let (patch, additions) = synthetic_patch(40, 60, 42);
+        let files = parse_diff(&patch);
+        assert_eq!(files.len(), 40);
+        assert_eq!(files.iter().map(|f| f.additions).sum::<usize>(), additions);
+        assert!(files.iter().all(|f| f.path.starts_with("synthetic/")));
+    }
+
+    /// Times the parse of the patch file named by `SLASHIT_MEASURE_PATCH`, for
+    /// `scripts/measure-diff-loading.sh`. Without the variable it does nothing.
+    #[test]
+    #[ignore = "measurement only; run by scripts/measure-diff-loading.sh"]
+    fn patch_file_parse_timing() {
+        let Ok(path) = std::env::var("SLASHIT_MEASURE_PATCH") else {
+            return;
+        };
+        let patch = std::fs::read_to_string(&path).expect("the measured patch file is readable");
+        let started = std::time::Instant::now();
+        let files = parse_diff(&patch);
+        let elapsed = started.elapsed();
+        println!(
+            "patch-file bytes={} files={} parse_ms={:.2}",
+            patch.len(),
+            files.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
+    /// Times the synthetic large diff's parse on this host. It never runs in CI:
+    /// run it with `cargo test -p slashit-frontend large_synthetic_parse_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement only; run by scripts/measure-diff-loading.sh"]
+    fn large_synthetic_parse_timing() {
+        let (patch, additions) = synthetic_patch(400, 300, 2026);
+        let started = std::time::Instant::now();
+        let files = parse_diff(&patch);
+        let elapsed = started.elapsed();
+        println!(
+            "synthetic-large bytes={} files={} additions={} parse_ms={:.2}",
+            patch.len(),
+            files.len(),
+            additions,
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert_eq!(files.len(), 400);
+    }
+
     fn only_path(raw: &str) -> String {
         let files = parse_diff(raw);
         assert_eq!(

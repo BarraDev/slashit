@@ -493,35 +493,39 @@ pub fn TaskDrawer(
             generation.update_value(|n| *n += 1);
         }
     };
-    // The decision panel found the tab out of date. Open the Changes tab on the
-    // branch's current commit. Nothing can be approved until it is on screen.
+    // The decision panel found the tab out of date. A Changes view the person
+    // has opened follows the branch's current commit. One never opened stays
+    // unloaded: the person opens it with View Changes, and approval waits for it.
     let reload_changes = Callback::new(move |()| {
+        let opened = changes_opened(tab.get_untracked() == Tab::Changes, changes.with_untracked(Option::is_some));
+        if !opened {
+            // Nothing is shown, but a load begun for the old candidate may still
+            // be in flight (the person left the tab while it ran). It must not
+            // land as the reviewable diff, so it is overtaken here.
+            generation.update_value(|n| *n += 1);
+            return;
+        }
         viewed_tip.set(None);
         changes.set(None);
         tab.set(Tab::Changes);
         load_changes();
     });
-    let open_changes = move |_| {
+    // Opens the Changes view on the exact candidate and loads it only if nothing
+    // is loaded yet, so reopening it keeps the reader's place and does not
+    // compute the diff again.
+    let open_changes = move || {
         tab.set(Tab::Changes);
         if changes.get_untracked().is_none() {
             load_changes();
         }
     };
+    let view_changes = Callback::new(move |()| open_changes());
     Effect::new(move |previous: Option<Option<TaskStatus>>| {
         let current = status.get();
         if previous.is_some_and(|p| p != current) {
             invalidate_changes();
         }
         current
-    });
-    // Approval needs the committed changes on screen, so a Human Review task opens
-    // its Changes tab and loads them. The tab is switched only while nothing is
-    // loaded, so a failed load stays an error and is not retried in a loop.
-    Effect::new(move |_| {
-        if status.get() == Some(TaskStatus::HumanReview) && changes.with(Option::is_none) {
-            tab.set(Tab::Changes);
-            load_changes();
-        }
     });
     // A task that no longer has changes to show falls back to its output.
     Effect::new(move |_| {
@@ -739,7 +743,7 @@ pub fn TaskDrawer(
                         </section>
                     })}
                     <crate::components::worker_recovery::WorkerRecoveryPanel task_id=task_id task=task apply_task=apply_task />
-                    <crate::components::review_fix_recovery::ReviewFixRecoveryPanel task_id=task_id task=task apply_task=apply_task />
+                    <crate::components::review_fix_recovery::ReviewFixRecoveryPanel task_id=task_id task=task apply_task=apply_task running=Signal::derive(move || run_status.with(|r| r.as_ref().and_then(RunBadge::from_status).is_some())) />
                     <crate::components::new_attempt::NewAttemptPanel task_id=task_id task=task apply_task=apply_task />
                     {move || previous_error.get().filter(|_| !run.with(|r| r.live)).map(|message| view! {
                         <section data-testid="task-drawer-previous-error" class="rounded-lg border border-white/10 bg-white/[0.03] p-3 space-y-2">
@@ -768,7 +772,7 @@ pub fn TaskDrawer(
                                 || t.completed_locally()
                         }))
                     }>
-                        <HumanReviewPanel task_id=task_id task=task apply_task=apply_task viewed_tip=viewed_tip on_stale=reload_changes unsaved=review_unsaved />
+                        <HumanReviewPanel task_id=task_id task=task apply_task=apply_task viewed_tip=viewed_tip on_stale=reload_changes on_view_changes=view_changes unsaved=review_unsaved />
                     </Show>
                     <ReviewAgainAction task_id=task_id task=task apply_task=apply_task refresh_tasks=refresh_tasks />
 
@@ -804,7 +808,7 @@ pub fn TaskDrawer(
                         <div role="tablist" class="flex items-center gap-1 border-b border-white/10">
                             <TabButton label="Output" testid="task-drawer-tab-output" active=Signal::derive(move || tab.get() == Tab::Output) on_click=Callback::new(move |_| tab.set(Tab::Output)) />
                             <Show when=move || actions.get().changes>
-                                <TabButton label="Changes" testid="task-drawer-tab-changes" active=Signal::derive(move || tab.get() == Tab::Changes) on_click=Callback::new(open_changes) />
+                                <TabButton label="Changes" testid="task-drawer-tab-changes" active=Signal::derive(move || tab.get() == Tab::Changes) on_click=Callback::new(move |_| open_changes()) />
                             </Show>
                         </div>
 
@@ -1076,6 +1080,13 @@ fn drawer_width_class(changes_open: bool) -> &'static str {
     }
 }
 
+/// Whether the person has opened the Changes view: it is on screen, or a diff
+/// is loaded behind another tab. A diff still in flight behind another tab is
+/// not opened, so a reload does not follow it.
+fn changes_opened(on_changes_tab: bool, loaded: bool) -> bool {
+    on_changes_tab || loaded
+}
+
 /// The commit a person has been shown, given the one seen before, whether the
 /// Changes tab is open, and the commit of the diff that is loaded. A diff that
 /// is still loading, failed, or arrived behind another tab shows nothing.
@@ -1167,6 +1178,14 @@ mod tests {
         .expect("a failed task");
         task.worktree_path = worktree.map(str::to_string);
         task
+    }
+
+    #[test]
+    fn a_load_left_in_flight_behind_another_tab_is_not_an_opened_view() {
+        assert!(changes_opened(true, false));
+        assert!(changes_opened(true, true));
+        assert!(changes_opened(false, true));
+        assert!(!changes_opened(false, false));
     }
 
     #[test]
