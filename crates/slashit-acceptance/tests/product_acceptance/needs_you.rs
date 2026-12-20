@@ -221,9 +221,9 @@ async fn current_project_journey(context: &TestContext) -> Result<()> {
 
 async fn walk_to_what_needs_you(driver: &WebDriver, repository: &GitFixture) -> Result<()> {
     ui::assert_frontend_is_real(driver).await?;
-    // Narrow enough that Human Review, the sixth column, starts off-screen.
+    // Narrow enough that Human Review, the fourth column, starts off-screen.
     // Best effort: the precondition below is what the journey relies on.
-    let _ = driver.set_window_rect(0, 0, 1200, 860).await;
+    let _ = driver.set_window_rect(0, 0, 800, 860).await;
 
     let Prerequisites { project_id, task_id: failed, .. } =
         create_prerequisites(driver, repository, "Needs you failed", "Never runs.").await?;

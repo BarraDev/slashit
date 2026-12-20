@@ -172,6 +172,24 @@ const COLUMNS: [ColumnData; 8] = [
     },
 ];
 
+/// One Board column: the shell's own `ColumnData` (header, colour) and the
+/// statuses it holds, primary first. In Progress also holds AI Review and Error
+/// as stacked sections; every other shell holds just its own status.
+struct BoardGroup {
+    shell: usize,
+    members: &'static [usize],
+}
+
+/// Indexes into `COLUMNS`, in the Board's left-to-right order.
+const BOARD_GROUPS: [BoardGroup; 6] = [
+    BoardGroup { shell: 0, members: &[0] },       // Backlog
+    BoardGroup { shell: 2, members: &[2] },       // Queue
+    BoardGroup { shell: 3, members: &[3, 4, 1] }, // In Progress, AI Review, Error
+    BoardGroup { shell: 5, members: &[5] },       // Human Review
+    BoardGroup { shell: 6, members: &[6] },       // PR Open
+    BoardGroup { shell: 7, members: &[7] },       // Done
+];
+
 #[component]
 pub fn Kanban(
     tasks: ReadSignal<Vec<Task>>,
@@ -848,7 +866,9 @@ pub fn Kanban(
                         set_context_menu_task=set_context_menu_task
                     />
                 })}
-                {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| COLUMNS.iter().map(|column| {
+                {move || (board_prefs.layout.get() == BoardLayout::Board).then(|| BOARD_GROUPS.iter().map(|group| {
+                    let column = &COLUMNS[group.shell];
+                    let sections: Vec<ColumnData> = group.members.iter().map(|&i| COLUMNS[i].clone()).collect();
                     let status = column.status.clone();
                     let tasks = tasks_signal;
                     let drag_over = drag_over_column;
@@ -857,6 +877,7 @@ pub fn Kanban(
                         <KanbanColumn
                             status=status
                             column=column.clone()
+                            sections=sections
                             tasks=tasks.into()
                             shown=shown_tasks.into()
                             query=search.into()
@@ -2968,6 +2989,9 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
 fn KanbanColumn(
     status: TaskStatus,
     column: ColumnData,
+    /// The statuses the column holds, primary first. More than one stacks them
+    /// as sections under the one header.
+    sections: Vec<ColumnData>,
     /// Every Task of the Project: drop positions are counted over these.
     tasks: Signal<Vec<Task>>,
     /// The Tasks the search shows: the cards, count and select-all use these.
@@ -3010,13 +3034,15 @@ fn KanbanColumn(
     /// Ask for confirmation before a card leaves Human Review for Done.
     request_close: Callback<(String, i32)>,
 ) -> impl IntoView {
-    let status_drop = status.clone();
-    let status_tasks = status.clone();
     let column_clone = column.clone();
-    let tasks_signal = tasks;
+    let multi = sections.len() > 1;
+    let shell_statuses: Vec<TaskStatus> = sections.iter().map(|c| c.status.clone()).collect();
 
-    let on_drop = move |e: leptos::ev::DragEvent| {
+    // A drop on a section lands in that section's status; the section stops the
+    // event so the shell's own handler (its primary status) does not also fire.
+    let make_on_drop = move |status_drop: TaskStatus| move |e: leptos::ev::DragEvent| {
         e.prevent_default();
+        e.stop_propagation();
         
         // Get the drop position before clearing state
         let drop_position = drag_over_position.get();
@@ -3084,10 +3110,10 @@ fn KanbanColumn(
         }
     };
 
-    let on_drag_over = {
-        let status = status.clone();
+    let make_on_drag_over = move |status: TaskStatus| {
         move |e: leptos::ev::DragEvent| {
             e.prevent_default();
+            e.stop_propagation();
             // Set drop effect to fix "denied" cursor
             if let Some(dt) = e.data_transfer() {
                 dt.set_drop_effect("move");
@@ -3104,31 +3130,35 @@ fn KanbanColumn(
         set_drag_over_position.set(None);
     };
 
-    // Helper function to get column tasks - can be called multiple times
-    let get_column_tasks = {
-        let status_tasks = status_tasks.clone();
-        move || {
-            let sort = sort.get();
-            let mut tasks_list: Vec<Task> = shown.get();
-            tasks_list = tasks_list.iter()
-                .filter(|t| t.status == status_tasks.clone())
-                .cloned()
-                .collect();
-            tasks_list.sort_by(|a, b| compare_tasks(a, b, sort, false));
-            tasks_list
-        }
-    };
-
-    // The column's tasks in display order. The board renders from these, so a
+    // Each section's tasks in display order. The board renders from these, so a
     // change elsewhere on the list does not touch this column's cards.
-    let column_tasks = Memo::new({
-        let get_column_tasks = get_column_tasks.clone();
-        move |_| get_column_tasks()
+    let section_tasks: Vec<(ColumnData, Memo<Vec<Task>>)> = sections
+        .iter()
+        .map(|section| {
+            let section_status = section.status.clone();
+            let memo = Memo::new(move |_| {
+                let sort = sort.get();
+                let mut tasks_list: Vec<Task> = shown.get();
+                tasks_list.retain(|t| t.status == section_status);
+                tasks_list.sort_by(|a, b| compare_tasks(a, b, sort, false));
+                tasks_list
+            });
+            (section.clone(), memo)
+        })
+        .collect();
+    let column_tasks = section_tasks[0].1;
+    let all_memos: Vec<Memo<Vec<Task>>> = section_tasks.iter().map(|(_, m)| *m).collect();
+    // Every card of the column, across its sections.
+    let get_column_tasks = {
+        let all_memos = all_memos.clone();
+        move || -> Vec<Task> { all_memos.iter().flat_map(|m| m.get()).collect() }
+    };
+    let column_is_empty = Memo::new({
+        let all_memos = all_memos.clone();
+        move |_| all_memos.iter().all(|m| m.with(|tasks| tasks.is_empty()))
     });
-    let column_is_empty = Memo::new(move |_| column_tasks.with(|tasks| tasks.is_empty()));
 
     // Select all handler for this column
-    let status_for_select_all = status.clone();
     let get_column_tasks_for_select = get_column_tasks.clone();
     let on_select_all = move |_| {
         let column_task_ids: Vec<Uuid> = get_column_tasks_for_select().iter().map(|t| t.id).collect();
@@ -3176,11 +3206,16 @@ fn KanbanColumn(
         selected_count > 0 && selected_count < column_task_ids.len()
     });
 
-    let task_count = move || column_tasks.with(Vec::len);
+    let task_count = {
+        let all_memos = all_memos.clone();
+        move || all_memos.iter().map(|m| m.with(Vec::len)).sum::<usize>()
+    };
+    // Errors in the column, for the header's alert chip (In Progress only).
+    let error_count = move || shown.with(|all| all.iter().filter(|t| t.status == TaskStatus::Error).count());
     // Empty because of the search, not because the column has no Tasks.
-    let all_hidden_status = status.clone();
+    let all_hidden_statuses = shell_statuses.clone();
     let all_hidden = Memo::new(move |_| {
-        column_is_empty.get() && tasks.with(|all| all.iter().any(|t| t.status == all_hidden_status))
+        column_is_empty.get() && tasks.with(|all| all.iter().any(|t| all_hidden_statuses.contains(&t.status)))
     });
     // The column is empty only because the recent-Done window hides an older
     // Done Task the search matches. Show all clears it, since the column then has cards.
@@ -3200,113 +3235,11 @@ fn KanbanColumn(
             })
     });
 
-    let is_done_column = status == TaskStatus::Done;
-    let status_for_drag = status.clone();
-    let status_for_class = status.clone();
-    let status_for_testid = format!("{:?}", status).to_lowercase();
-    let column_bg = column_clone.bg_class;
-    let list_layout = {
-        let prefs = use_context::<BoardPrefs>();
-        move || prefs.is_some_and(|p| p.layout.get() == BoardLayout::List)
-    };
-    let empty_icon = column_clone.empty_icon;
-    let empty_msg = column_clone.empty_message;
-
-    view! {
-        <div
-            data-testid=format!("column-{}", status_for_testid)
-            class=move || {
-                let is_drag_over = drag_over_column.get() == Some(status_for_class.clone());
-                let size = if list_layout() {
-                    "w-full flex-shrink-0"
-                } else {
-                    "min-w-[200px] w-[200px] min-[1000px]:min-w-[240px] min-[1000px]:w-[240px] h-full min-h-0 flex-shrink-0 snap-start"
-                };
-                format!(
-                    "{size} rounded-xl border-2 transition-[border-color,box-shadow,transform] duration-300 flex flex-col {} {}",
-                    if is_drag_over {
-                        format!("border-white/30 {} scale-[1.01] shadow-xl", column_bg)
-                    } else {
-                        "border-white/5 bg-white/[0.01] hover:border-white/10".to_string()
-                    },
-                    column_clone.color_class
-                )
-            }
-            on:dragover=on_drag_over
-            on:drop=on_drop
-            on:dragleave=on_drag_leave
-        >
-            // Column header
-            <div class="sticky top-0 z-10 rounded-t-xl">
-                <div class=format!(
-                    "px-4 py-4 border-b border-white/5 rounded-t-xl {}",
-                    column_clone.bg_class
-                )>
-                    <div class="flex items-center justify-between">
-                        <div class="flex items-center gap-3">
-                            // Select all checkbox
-                            <label 
-                                class="flex items-center cursor-pointer group/selectall"
-                                data-testid="select-all-column"
-                            >
-                                <input
-                                    type="checkbox"
-                                    class="sr-only peer"
-                                    prop:checked=move || all_column_selected.get()
-                                    prop:indeterminate=move || some_column_selected.get()
-                                    on:change=on_select_all.clone()
-                                />
-                                <div class=move || format!(
-                                    "w-4 h-4 rounded border-2 transition-all flex items-center justify-center {}",
-                                    if all_column_selected.get() {
-                                        "bg-yellow-500 border-yellow-500"
-                                    } else if some_column_selected.get() {
-                                        "bg-yellow-500/50 border-yellow-500"
-                                    } else {
-                                        "border-white/20 group-hover/selectall:border-white/40"
-                                    }
-                                )>
-                                    {move || (all_column_selected.get() || some_column_selected.get()).then(|| view! {
-                                        <svg class="w-3 h-3 text-black" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
-                                        </svg>
-                                    })}
-                                </div>
-                            </label>
-                            <h3 class="font-semibold text-white/90">{column_clone.title}</h3>
-                            <span class=format!(
-                                "px-2.5 py-1 rounded-full text-sm font-bold min-w-[28px] text-center {}",
-                                column_clone.count_bg_class
-                            )>
-                                {task_count}
-                            </span>
-                        </div>
-                    </div>
-                    <p class="text-xs text-white/40 mt-1">{column_clone.description}</p>
-                    {(status == TaskStatus::Queue).then(|| view! { <NewWorkPauseNotice testid="new-work-paused"/> })}
-                </div>
-            </div>
-
-            // Column content - compact spacing
-            <div class=move || if list_layout() { "p-2" } else { "p-2 flex-1 min-h-0 overflow-y-auto" }>
-                <div class="space-y-1">
-                    {move || {
-                        if column_is_empty.get() {
-                            view! {
-                                <div class="flex flex-col items-center justify-center h-32 rounded-xl border-2 border-dashed border-white/10 bg-white/[0.01]">
-                                    <svg class="w-6 h-6 text-white/15 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
-                                    </svg>
-                                    <p class="text-xs text-white/25 text-center px-4">
-                                        {move || if window_hidden.get() { "Older tasks are hidden" } else if all_hidden.get() { "No matching tasks" } else { empty_msg }}
-                                    </p>
-                                </div>
-                            }.into_any()
-                        } else {
-                            let set_drag = set_dragged_task;
-                            let on_click = on_task_click;
-                            let column_status = status.clone();
-                            let column_status_end = status.clone();
+    // The cards of one section, with its end-of-section drop indicator.
+    let render_cards = move |column_status: TaskStatus, column_tasks: Memo<Vec<Task>>| -> AnyView {
+        let set_drag = set_dragged_task;
+        let on_click = on_task_click;
+        let column_status_end = column_status.clone();
                             view! {
                                 <>
                                     // Keyed by task id, so a card's DOM node follows its task
@@ -3399,7 +3332,155 @@ fn KanbanColumn(
                                         <div class="w-full h-full rounded-full animate-pulse bg-white/30"></div>
                                     </div>
                                 </>
+        }.into_any()
+    };
+
+    let is_done_column = status == TaskStatus::Done;
+    let status_for_class = shell_statuses.clone();
+    let on_drop = make_on_drop(status.clone());
+    let on_drag_over = make_on_drag_over(status.clone());
+    let status_for_testid = format!("{:?}", status).to_lowercase();
+    let column_bg = column_clone.bg_class;
+    let list_layout = {
+        let prefs = use_context::<BoardPrefs>();
+        move || prefs.is_some_and(|p| p.layout.get() == BoardLayout::List)
+    };
+    let empty_icon = column_clone.empty_icon;
+    let empty_msg = column_clone.empty_message;
+
+    view! {
+        <div
+            data-testid=format!("column-{}", status_for_testid)
+            class=move || {
+                let is_drag_over = drag_over_column.get().is_some_and(|s| status_for_class.contains(&s));
+                let size = if list_layout() {
+                    "w-full flex-shrink-0"
+                } else {
+                    "min-w-[200px] w-[200px] min-[1000px]:min-w-[240px] min-[1000px]:w-[240px] h-full min-h-0 flex-shrink-0 snap-start"
+                };
+                format!(
+                    "{size} rounded-xl border-2 transition-[border-color,box-shadow,transform] duration-300 flex flex-col {} {}",
+                    if is_drag_over {
+                        format!("border-white/30 {} scale-[1.01] shadow-xl", column_bg)
+                    } else {
+                        "border-white/5 bg-white/[0.01] hover:border-white/10".to_string()
+                    },
+                    column_clone.color_class
+                )
+            }
+            on:dragover=on_drag_over
+            on:drop=on_drop
+            on:dragleave=on_drag_leave
+        >
+            // Column header
+            <div class="sticky top-0 z-10 rounded-t-xl">
+                <div class=format!(
+                    "px-4 py-4 border-b border-white/5 rounded-t-xl {}",
+                    column_clone.bg_class
+                )>
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-3">
+                            // Select all checkbox
+                            <label 
+                                class="flex items-center cursor-pointer group/selectall"
+                                data-testid="select-all-column"
+                            >
+                                <input
+                                    type="checkbox"
+                                    class="sr-only peer"
+                                    prop:checked=move || all_column_selected.get()
+                                    prop:indeterminate=move || some_column_selected.get()
+                                    on:change=on_select_all.clone()
+                                />
+                                <div class=move || format!(
+                                    "w-4 h-4 rounded border-2 transition-all flex items-center justify-center {}",
+                                    if all_column_selected.get() {
+                                        "bg-yellow-500 border-yellow-500"
+                                    } else if some_column_selected.get() {
+                                        "bg-yellow-500/50 border-yellow-500"
+                                    } else {
+                                        "border-white/20 group-hover/selectall:border-white/40"
+                                    }
+                                )>
+                                    {move || (all_column_selected.get() || some_column_selected.get()).then(|| view! {
+                                        <svg class="w-3 h-3 text-black" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3" d="M5 13l4 4L19 7" />
+                                        </svg>
+                                    })}
+                                </div>
+                            </label>
+                            <h3 class="font-semibold text-white/90">{column_clone.title}</h3>
+                            <span class=format!(
+                                "px-2.5 py-1 rounded-full text-sm font-bold min-w-[28px] text-center {}",
+                                column_clone.count_bg_class
+                            )>
+                                {task_count}
+                            </span>
+                            {multi.then(|| view! {
+                                <span
+                                    data-testid="error-count-chip"
+                                    class=move || if error_count() == 0 {
+                                        "hidden"
+                                    } else {
+                                        "px-2 py-0.5 rounded-full text-xs font-bold bg-red-500/20 text-red-300"
+                                    }
+                                >
+                                    {move || format!("{} failed", error_count())}
+                                </span>
+                            })}
+                        </div>
+                    </div>
+                    <p class="text-xs text-white/40 mt-1">{column_clone.description}</p>
+                    {(status == TaskStatus::Queue).then(|| view! { <NewWorkPauseNotice testid="new-work-paused"/> })}
+                </div>
+            </div>
+
+            // Column content - compact spacing
+            <div class=move || if list_layout() { "p-2" } else { "p-2 flex-1 min-h-0 overflow-y-auto" }>
+                <div class="space-y-1">
+                    {move || {
+                        if column_is_empty.get() {
+                            view! {
+                                <div class="flex flex-col items-center justify-center h-32 rounded-xl border-2 border-dashed border-white/10 bg-white/[0.01]">
+                                    <svg class="w-6 h-6 text-white/15 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
+                                    </svg>
+                                    <p class="text-xs text-white/25 text-center px-4">
+                                        {move || if window_hidden.get() { "Older tasks are hidden" } else if all_hidden.get() { "No matching tasks" } else { empty_msg }}
+                                    </p>
+                                </div>
                             }.into_any()
+                        } else {
+                            if multi {
+                                section_tasks.iter().map(|(section, memo)| {
+                                    let section_status = section.status.clone();
+                                    let memo = *memo;
+                                    let section_empty = Memo::new(move |_| memo.with(Vec::is_empty));
+                                    let on_section_drop = make_on_drop(section_status.clone());
+                                    let on_section_over = make_on_drag_over(section_status.clone());
+                                    let testid_status = section_status.clone();
+                                    view! {
+                                        <div
+                                            data-testid=format!("column-{}", format!("{:?}", testid_status).to_lowercase())
+                                            class="space-y-1"
+                                            on:dragover=on_section_over
+                                            on:drop=on_section_drop
+                                        >
+                                            {(section_status != TaskStatus::InProgress).then(|| view! {
+                                                <div class="flex items-center gap-2 pt-2 px-1">
+                                                    <span class="text-xs font-semibold text-white/60">{section.title}</span>
+                                                    <span class=format!("px-2 py-0.5 rounded-full text-xs font-bold {}", section.count_bg_class)>
+                                                        {move || memo.with(Vec::len)}
+                                                    </span>
+                                                </div>
+                                            })}
+                                            {move || (!section_empty.get()).then(|| render_cards(section_status.clone(), memo))}
+                                        </div>
+                                    }
+                                }).collect::<Vec<_>>().into_any()
+                            } else {
+                                render_cards(status.clone(), column_tasks)
+                            }
                         }
                     }}
                 </div>
@@ -4153,6 +4234,25 @@ mod tests {
     use leptos::prelude::{GetUntracked, RwSignal, Set};
     use leptos::reactive::owner::Owner;
     use uuid::Uuid;
+
+    /// The Board folds AI Review and Error into In Progress: six columns that
+    /// together hold every status exactly once.
+    #[test]
+    fn the_board_groups_cover_every_status_once_in_six_columns() {
+        use super::BOARD_GROUPS;
+        assert_eq!(BOARD_GROUPS.len(), 6);
+        let mut seen: Vec<TaskStatus> = BOARD_GROUPS
+            .iter()
+            .flat_map(|g| g.members.iter().map(|&i| COLUMNS[i].status.clone()))
+            .collect();
+        assert_eq!(seen.len(), COLUMNS.len());
+        seen.sort_by_key(|s| s.clone() as i32);
+        seen.dedup();
+        assert_eq!(seen.len(), COLUMNS.len());
+        let progress = BOARD_GROUPS.iter().find(|g| COLUMNS[g.shell].status == TaskStatus::InProgress).unwrap();
+        let members: Vec<TaskStatus> = progress.members.iter().map(|&i| COLUMNS[i].status.clone()).collect();
+        assert_eq!(members, vec![TaskStatus::InProgress, TaskStatus::AiReview, TaskStatus::Error]);
+    }
 
     /// The List orders rows by board column, so a status sorts before every status
     /// to its right and the board's eight statuses all have distinct places.
