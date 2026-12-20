@@ -3439,7 +3439,7 @@ fn KanbanColumn(
             <div class=move || if list_layout() { "p-2" } else { "p-2 flex-1 min-h-0 overflow-y-auto" }>
                 <div class="space-y-1">
                     {move || {
-                        if column_is_empty.get() {
+                        if column_is_empty.get() && !multi {
                             view! {
                                 <div class="flex flex-col items-center justify-center h-32 rounded-xl border-2 border-dashed border-white/10 bg-white/[0.01]">
                                     <svg class="w-6 h-6 text-white/15 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -3473,6 +3473,17 @@ fn KanbanColumn(
                                                         {move || memo.with(Vec::len)}
                                                     </span>
                                                 </div>
+                                            })}
+                                            // The whole group is empty: keep every section as a drop
+                                            // target and show the shared placeholder in the primary one.
+                                            {(section_status == TaskStatus::InProgress).then(|| view! {
+                                                {move || column_is_empty.get().then(|| view! {
+                                                    <div class="flex flex-col items-center justify-center h-24 rounded-xl border-2 border-dashed border-white/10 bg-white/[0.01]">
+                                                        <p class="text-xs text-white/25 text-center px-4">
+                                                            {move || if all_hidden.get() { "No matching tasks" } else { empty_msg }}
+                                                        </p>
+                                                    </div>
+                                                })}
                                             })}
                                             {move || (!section_empty.get()).then(|| render_cards(section_status.clone(), memo))}
                                         </div>
