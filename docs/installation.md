@@ -183,21 +183,22 @@ sudo apt install ./SlashIt_0.0.4_amd64.deb
 slashit --version
 ```
 
-Not verified for 0.0.4. The 0.0.2 package was inspected and declared dependencies on
-`libwebkit2gtk-4.1-0`, `libgtk-3-0`, and `libayatana-appindicator3-1`, without
-version constraints. The 0.0.3 and 0.0.4 packages were not inspected the same way.
-Not verified: the dependencies of the 0.0.4 package, an actual install, and the
-commands above on a real system.
+Not verified for 0.0.4: an actual install, and the commands above on a real
+system. The published 0.0.4 package was read without being installed. Its control
+data declares `libwebkit2gtk-4.1-0`, `libgtk-3-0`, and `libayatana-appindicator3-1`,
+without version constraints, the same as the 0.0.2 package. The 0.0.3 package was
+not inspected.
 
-The 0.0.4 package is expected to install:
+The 0.0.4 package contains:
 
 - `/usr/bin/slashit` (the command-line client)
 - `/usr/bin/slashitd` (the headless daemon)
 - `/usr/bin/slashit-ui` (the desktop app)
 - a desktop entry, `SlashIt`, which starts `slashit-ui`, and its icons
 
-The 0.0.2 package had no install or removal scripts, and the 0.0.4 package is
-expected to have none. Removing it does not touch your data:
+The 0.0.2 package had no install or removal scripts. The 0.0.4 package has none
+either: its control archive holds only the control file and `md5sums`. Removing it
+does not touch your data:
 
 ```bash
 sudo apt remove slash-it
@@ -212,9 +213,10 @@ sudo dnf install ./SlashIt-0.0.4-1.x86_64.rpm
 slashit --version
 ```
 
-Not tested. The package is expected to contain `/usr/bin/slashit`,
-`/usr/bin/slashitd`, `/usr/bin/slashit-ui`, the desktop entry and the license.
-Its system dependencies were not checked, so they may differ from the `.deb`.
+Not tested. The published 0.0.4 package contains `/usr/bin/slashit`,
+`/usr/bin/slashitd`, `/usr/bin/slashit-ui`, the desktop entry, the icons and the
+license. That was read from its payload without installing it. Its system
+dependencies were not checked, so they may differ from the `.deb`.
 The commands above are not verified on any distribution.
 
 Remove it with `sudo dnf remove slash-it`. That command is not tested either.
@@ -224,6 +226,8 @@ Remove it with `sudo dnf remove slash-it`. That command is not tested either.
 Arch users can build the local `slashit-bin` recipe in
 [`packaging/arch/`](../packaging/arch/README.md). That recipe still packages the
 0.0.3 `.deb`. It is not yet a 0.0.4 package, and it is not published to the AUR.
+Its sync to a newer release is planned in
+[`packaging/arch/release-sync-plan.md`](../packaging/arch/release-sync-plan.md).
 
 ## Windows
 
