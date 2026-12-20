@@ -30,8 +30,8 @@ verification. `pkgver` is computed by `pkgver()` from `git describe` on the
 newest `v*` tag, for example `0.0.4.r12.gabcdef0`.
 
 - It needs `git`, `rust`, `rust-wasm`, `trunk` and `tauri-cli` to build. The
-  build runs `cargo tauri build --no-bundle -- --locked`, which runs `trunk build`
-  and embeds the frontend, then `cargo build --release --locked -p slashit` for
+  build runs `cargo tauri build --no-bundle -- --locked` with `beforeBuildCommand`
+  overridden to `trunk build --release`, and embeds the frontend, then `cargo build --release --locked -p slashit` for
   the command-line client. Trunk downloads its pinned Tailwind CLI and
   `wasm-bindgen` during the build, so the build needs network access.
 - It installs `slashit-ui`, `slashitd`, `slashit`, a desktop entry, three icon
@@ -39,8 +39,8 @@ newest `v*` tag, for example `0.0.4.r12.gabcdef0`.
 - The build is not bundled, so the binary carries no bundle marker. The in-app
   updater classifies it as unpackaged and refuses to replace it. Update by
   rebuilding the package.
-- The source is not pinned, so builds are not reproducible and the source is not
-  checksummed. Use `slashit-bin` if you want a published artifact.
+- The source follows `main`, so builds are not reproducible and the git source is
+  not checksummed (`SKIP`, as for any VCS source). Use `slashit-bin` if you want a published artifact.
 
 Build it the same way as `slashit-bin`, from `packaging/arch/slashit-git`. The
 clone goes to `SRCDEST`, so reuse the scratch directories below. Run
@@ -54,15 +54,20 @@ clone goes to `SRCDEST`, so reuse the scratch directories below. Run
 - The recipe uses the system `rust` toolchain, not the toolchain pinned by the
   repository, so the compiler can differ from the one CI uses.
 
-Validation: `makepkg -fd` was run for real (dependency check skipped because
-this host provides `trunk`, `tauri-cli` and the wasm target through mise and
-rustup rather than pacman packages). It compiled the frontend, `slashit-ui`,
-`slashitd` and `slashit`, and produced
-`slashit-git-0.0.4.r90.g7dab95c-1-x86_64.pkg.tar.zst` (about 24 MB) holding
-the three binaries, `SlashIt.desktop`, three icon sizes and `LICENSE`. Under
-Xvfb the unpacked `slashit-ui` started and stayed running until stopped, `slashit --version`
-printed `slashit 0.0.4` and `slashitd --help` printed usage. It has not been
-installed with pacman or built in a clean chroot.
+Validation: a real `makepkg -fd` build (dependency check skipped because the
+host provides `trunk`, `tauri-cli` and the wasm target through mise and rustup
+rather than pacman packages) compiled the frontend, `slashit-ui`, `slashitd` and
+`slashit`. The r93 run produced
+`slashit-git-0.0.4.r93.g8053ef3-1-x86_64.pkg.tar.zst` (23,989,098 bytes),
+SHA-256 `c04538ddde55ac46f3acdd317874f0d6eb307361f9b448bad7363b5d985ee741`. Its
+listing holds three binaries (`slashit-ui`, `slashitd`, `slashit`),
+`SlashIt.desktop`, three icon sizes and `LICENSE`. An earlier r90 build started
+under Xvfb, and `slashit --version` and `slashitd --help` ran. The r93 build log
+showed the frontend compiled in the dev profile, because `tauri.conf.json` runs a
+plain `trunk build`. The recipe now overrides that to `trunk build --release`;
+that change was not rebuilt, so the release-profile frontend is not yet
+verified by a build. The package has not been installed with pacman or built in
+a clean chroot.
 
 ### Deferred: release source package
 

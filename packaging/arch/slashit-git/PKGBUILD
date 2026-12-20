@@ -59,7 +59,11 @@ build() {
   # --no-bundle: pacman packages the files, so no .deb/.rpm/AppImage is made.
   # That also leaves the binary without a bundle marker, so the in-app updater
   # classifies it as unpackaged and refuses to replace it.
-  cargo tauri build --no-bundle -- --locked
+  # tauri.conf.json runs a plain `trunk build`, which compiles the frontend in
+  # the dev profile; override it so the embedded frontend is a release build.
+  cargo tauri build --no-bundle \
+    --config '{"build":{"beforeBuildCommand":"trunk build --release"}}' \
+    -- --locked
   # slashit-ui and slashitd are built by the step above; the CLI is separate.
   cargo build --release --locked -p slashit
 }
