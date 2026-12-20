@@ -11,8 +11,9 @@
 #                   release-free host test (`patch_file_parse_timing`)
 #
 # --synthetic adds the deterministic generated large-diff fixture
-# (`large_synthetic_parse_timing`). Nothing is written outside --scratch,
-# and the scratch patch files are removed when the script ends.
+# (`large_synthetic_parse_timing`). Each invocation works in a fresh
+# subdirectory it creates under --scratch and removes only that subdirectory
+# when it ends, so a caller's directory and its contents are never deleted.
 #
 # Not measured here, and why: IPC transfer and deserialization inside the
 # running app, DOM rendering and layout, time until the Drawer is interactive,
@@ -36,8 +37,11 @@ done
 
 repo_root="$(git rev-parse --show-toplevel)"
 scratch="${scratch:-$repo_root/.measure-scratch}"
-mkdir -p "$scratch"
-trap 'rm -rf "$scratch"' EXIT
+mkdir -p -- "$scratch"
+scratch="$(cd -- "$scratch" && pwd -P)"
+# The invocation owns this subdirectory; only it is removed, on success or failure.
+work="$(mktemp -d "$scratch/measure.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
 
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 
@@ -57,7 +61,7 @@ for spec in "${specs[@]}"; do
   label="${spec#*=}"
   [ "$label" = "$spec" ] && label="$rev"
   full="$(git rev-parse --verify "$rev^{commit}")"
-  patch="$scratch/$full.patch"
+  patch="$work/$full.patch"
   for run in $(seq 1 "$runs"); do
     t0=$(now_ms); git show --format= --patch "$full" > "$patch"; t1=$(now_ms)
     git show --stat --format= "$full" > /dev/null; t2=$(now_ms)

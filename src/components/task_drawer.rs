@@ -497,8 +497,12 @@ pub fn TaskDrawer(
     // has opened follows the branch's current commit. One never opened stays
     // unloaded: the person opens it with View Changes, and approval waits for it.
     let reload_changes = Callback::new(move |()| {
-        let opened = tab.get_untracked() == Tab::Changes || changes.with_untracked(Option::is_some);
+        let opened = changes_opened(tab.get_untracked() == Tab::Changes, changes.with_untracked(Option::is_some));
         if !opened {
+            // Nothing is shown, but a load begun for the old candidate may still
+            // be in flight (the person left the tab while it ran). It must not
+            // land as the reviewable diff, so it is overtaken here.
+            generation.update_value(|n| *n += 1);
             return;
         }
         viewed_tip.set(None);
@@ -1076,6 +1080,13 @@ fn drawer_width_class(changes_open: bool) -> &'static str {
     }
 }
 
+/// Whether the person has opened the Changes view: it is on screen, or a diff
+/// is loaded behind another tab. A diff still in flight behind another tab is
+/// not opened, so a reload does not follow it.
+fn changes_opened(on_changes_tab: bool, loaded: bool) -> bool {
+    on_changes_tab || loaded
+}
+
 /// The commit a person has been shown, given the one seen before, whether the
 /// Changes tab is open, and the commit of the diff that is loaded. A diff that
 /// is still loading, failed, or arrived behind another tab shows nothing.
@@ -1167,6 +1178,14 @@ mod tests {
         .expect("a failed task");
         task.worktree_path = worktree.map(str::to_string);
         task
+    }
+
+    #[test]
+    fn a_load_left_in_flight_behind_another_tab_is_not_an_opened_view() {
+        assert!(changes_opened(true, false));
+        assert!(changes_opened(true, true));
+        assert!(changes_opened(false, true));
+        assert!(!changes_opened(false, false));
     }
 
     #[test]

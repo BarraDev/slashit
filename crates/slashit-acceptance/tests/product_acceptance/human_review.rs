@@ -392,6 +392,16 @@ pub(super) async fn open_reviewed_drawer(driver: &WebDriver, executed: &Executed
     Ok(())
 }
 
+/// Opens the reviewed drawer and then its Changes view, the way a person
+/// approves: Human Review opens to an overview, and approval waits for the
+/// reviewed commit to be on screen.
+pub(super) async fn open_reviewed_drawer_to_approve(driver: &WebDriver, executed: &ExecutedTask) -> Result<()> {
+    open_reviewed_drawer(driver, executed).await?;
+    click(driver, HR_VIEW_CHANGES, "View Changes").await?;
+    ui::visible(driver, DRAWER_CHANGES).await.context("the Changes view did not open")?;
+    Ok(())
+}
+
 // --- Journey A ----------------------------------------------------------------
 
 /// Approve & Create PR: the approval is recorded, the existing pull request
@@ -449,7 +459,7 @@ pub(super) async fn approve_and_open_the_pull_request(
         bail!("a task that was never reviewed already has decisions: {task}");
     }
 
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     // Decision-ready: the AI review's outcome in words, then the choices.
     let verdict = await_text(driver, DRAWER_REVIEW_VERDICT, |t| !t.is_empty(), "the AI review").await?;
     if verdict.contains("Rejected") || verdict.contains("FixesApplied") {
@@ -576,7 +586,7 @@ async fn approve_while_github_fails(
 ) -> Result<ExecutedTask> {
     let executed = execute_one_task(driver, agent, repository).await?;
     let main_before = repository.branch_tip("main")?;
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     let label = await_approval(driver, HR_APPROVE, "Approve & Create PR").await?;
     if label != "Approve & Create PR" {
         bail!("the drawer offers {label:?}, not Approve & Create PR");
@@ -688,7 +698,7 @@ async fn approve_without_github(
     let main_before = repository.branch_tip("main")?;
     let origin_main_before = repository.origin_tip("main")?;
 
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve" || attribute(driver, HR_APPROVE, "data-creates-pr").await?.as_deref() != Some("false") {
         bail!("without GitHub the drawer should offer a plain Approve, it offers {label:?}");
@@ -1162,7 +1172,7 @@ async fn complete_approved_changes_locally(
     let origin_main_before = repository.origin_tip("main")?;
 
     // Nothing to complete until someone has approved.
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     await_approval(driver, HR_APPROVE, "the approve action").await?;
     assert_not_offered(driver, HR_COMPLETE_LOCALLY, "Complete locally before any decision").await?;
     let refusal = ui::invoke_expecting_refusal(driver, "complete_task_locally", json!({ "taskId": executed.id })).await?;
@@ -1858,7 +1868,7 @@ async fn unverified_journey(context: &TestContext) -> Result<()> {
 async fn unverified(driver: &WebDriver, agent: &FakeAgent, repository: &GitFixture) -> Result<()> {
     release_coverage_poll(driver).await?;
     let executed = execute_one_task(driver, agent, repository).await?;
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     await_approval(driver, HR_APPROVE, "Approve the commit on screen").await?;
     click(driver, HR_APPROVE, "Approve the commit on screen").await?;
     await_data_approval(driver, "current", "the approval before the repository is unreadable").await?;
@@ -2026,7 +2036,7 @@ async fn refuse_review_again_without_a_pull_request(
     repository: &GitFixture,
 ) -> Result<ExecutedTask> {
     let executed = execute_one_task(driver, agent, repository).await?;
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     await_approval(driver, HR_APPROVE_LOCAL, "the local approval").await?;
     click(driver, HR_APPROVE_LOCAL, "Approve for local delivery").await?;
     ui::visible(driver, HR_APPROVED).await.context("the drawer does not say Approved")?;
@@ -2087,7 +2097,7 @@ async fn review_again_from_linked_approval(
     repository: &GitFixture,
 ) -> Result<ExecutedTask> {
     let executed = execute_one_task(driver, agent, repository).await?;
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     await_approval(driver, HR_APPROVE_LOCAL, "the local approval").await?;
     click(driver, HR_APPROVE_LOCAL, "Approve for local delivery").await?;
     ui::visible(driver, HR_APPROVED).await.context("the drawer does not say Approved")?;

@@ -15,7 +15,7 @@
 //! other: the product's own `list_tasks`, the task file, git (the fixture and
 //! its bare `origin`), and the arguments `gh` was called with.
 
-use super::human_review::{await_approval, await_task, click, install_fakes, open_reviewed_drawer, read_task, HR_APPROVE};
+use super::human_review::{await_approval, await_task, click, install_fakes, open_reviewed_drawer, open_reviewed_drawer_to_approve, read_task, HR_APPROVE};
 use super::task_runs::{branch_name_of, create_task, git_commit_exists, git_is_ancestor, git_out, register_project, run_to_review};
 use super::*;
 use slashit_acceptance::fake_gh::FakeGh;
@@ -253,7 +253,7 @@ async fn stack_land_and_restack(
 
     // --- The child's pull request ------------------------------------------------
     open_board(driver, &project_id).await?;
-    open_reviewed_drawer(driver, &child).await?;
+    open_reviewed_drawer_to_approve(driver, &child).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("the drawer offers {label:?}, not Approve & Create PR");
@@ -346,7 +346,7 @@ fn own_work_file_of(task: &ExecutedTask) -> Result<String> {
 async fn approve_and_open_the_pull_request(driver: &WebDriver, task: &ExecutedTask, gh: &FakeGh) -> Result<()> {
     let before = gh.create_attempts()?;
     open_board(driver, &task.project_id).await?;
-    open_reviewed_drawer(driver, task).await?;
+    open_reviewed_drawer_to_approve(driver, task).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("a GitHub project should offer Approve & Create PR, the drawer offers {label:?}");
@@ -387,7 +387,7 @@ async fn refused_until_fresh_approval(
         bail!("the old approval was not retired for the restacked candidate {new_tip}: {now}");
     }
     open_board(driver, &task.project_id).await?;
-    open_reviewed_drawer(driver, task).await?;
+    open_reviewed_drawer_to_approve(driver, task).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("the restacked candidate is not awaiting a fresh approval: {label:?}");
@@ -512,7 +512,7 @@ async fn supersede_and_restack(driver: &WebDriver, gh: &FakeGh, repository: &Git
     // --- A's pull request is refused while B is stacked on it -----------------
     let attempts = gh.create_attempts()?;
     open_board(driver, &project_id).await?;
-    open_reviewed_drawer(driver, &a).await?;
+    open_reviewed_drawer_to_approve(driver, &a).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("the drawer offers {label:?}, not Approve & Create PR");

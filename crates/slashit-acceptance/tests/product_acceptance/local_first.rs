@@ -11,7 +11,7 @@
 //! usable through Settings > Repository.
 
 use super::human_review::{
-    attribute, await_approval, click, install_fakes, open_reviewed_drawer, read_task, HR_APPROVE, HR_APPROVED,
+    attribute, await_approval, click, install_fakes, open_reviewed_drawer_to_approve, read_task, HR_APPROVE, HR_APPROVED,
     HR_DELIVERY,
 };
 use super::*;
@@ -148,7 +148,7 @@ pub(super) async fn run_and_approve_locally(
         bail!("running the task moved {LOCAL_BRANCH}");
     }
 
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve"
         || attribute(driver, HR_APPROVE, "data-creates-pr")

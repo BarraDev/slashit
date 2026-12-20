@@ -9,7 +9,7 @@
 //! sends.
 
 use super::human_review::{
-    attribute, await_approval, await_task, click, install_fakes, open_reviewed_drawer, persisted_review, read_task,
+    attribute, await_approval, await_task, click, install_fakes, open_reviewed_drawer, open_reviewed_drawer_to_approve, persisted_review, read_task,
     HR_APPROVE, HR_APPROVED, HR_DELIVERY, HR_FEEDBACK, HR_REQUEST_CHANGES, HR_RETRY_PR,
     HR_SEND_FEEDBACK, FEEDBACK,
 };
@@ -363,7 +363,7 @@ async fn fail_delivery_twice(
     await_reason(driver, &executed.id, Some("review")).await?;
     await_header(driver, 1).await?;
 
-    open_reviewed_drawer(driver, &executed).await?;
+    open_reviewed_drawer_to_approve(driver, &executed).await?;
     let label = await_approval(driver, HR_APPROVE, "Approve & Create PR").await?;
     if label != "Approve & Create PR" {
         bail!("the drawer offers {label:?}, not Approve & Create PR");
