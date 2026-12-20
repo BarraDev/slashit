@@ -29,7 +29,7 @@ provides=("slashit=${pkgver%%.r*}")
 conflicts=('slashit' 'slashit-bin')
 # Rust keeps its own symbols; stripping is left to makepkg's defaults.
 options=('!lto')
-source=("${pkgname}::git+${url}.git")
+source=("${pkgname}::git+${url}.git#branch=main")
 sha256sums=('SKIP')
 
 pkgver() {
@@ -49,7 +49,7 @@ prepare() {
 build() {
   cd "$srcdir/$pkgname"
   export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
+  export CARGO_TARGET_DIR="$PWD/target"
   # Trunk downloads the pinned Tailwind CLI and wasm-bindgen on first use.
   # Keep that cache inside the build directory instead of the user's home.
   export XDG_CACHE_HOME="$srcdir/cache"
@@ -59,7 +59,7 @@ build() {
   # --no-bundle: pacman packages the files, so no .deb/.rpm/AppImage is made.
   # That also leaves the binary without a bundle marker, so the in-app updater
   # classifies it as unpackaged and refuses to replace it.
-  cargo tauri build --no-bundle --locked
+  cargo tauri build --no-bundle -- --locked
   # slashit-ui and slashitd are built by the step above; the CLI is separate.
   cargo build --release --locked -p slashit
 }
@@ -79,6 +79,7 @@ Comment=AI agent workspace manager
 Exec=slashit-ui
 Icon=slashit-ui
 Terminal=false
+StartupWMClass=slashit-ui
 Categories=Development;
 DESKTOP
 
