@@ -23,7 +23,7 @@ makedepends=(
   'rust'
   'rust-wasm'
   'trunk'
-  'tauri-cli'
+  'cargo-tauri'
 )
 provides=("slashit=${pkgver%%.r*}")
 conflicts=('slashit' 'slashit-bin')
