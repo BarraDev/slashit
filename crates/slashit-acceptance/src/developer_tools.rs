@@ -58,6 +58,12 @@ pub fn requested_path(child_env: &[(OsString, OsString)], inherited: Option<OsSt
 /// Fails rather than returning a `PATH` that still resolves one of them: a
 /// journey that cannot be isolated must not run with the real tool instead.
 pub fn isolate(path: &OsStr, parent: &Path) -> Result<OsString> {
+    isolate_names(path, parent, ISOLATED)
+}
+
+/// [`isolate`] for an explicit list of names, so a journey can also hide a
+/// tool whose absence it is about (the GitHub CLI).
+pub fn isolate_names(path: &OsStr, parent: &Path, names: &[&str]) -> Result<OsString> {
     let mut scratch: Option<PathBuf> = None;
     // `PATH` commonly names one directory several times; one mirror each.
     let mut mirrors: HashMap<PathBuf, PathBuf> = HashMap::new();
@@ -66,7 +72,7 @@ pub fn isolate(path: &OsStr, parent: &Path) -> Result<OsString> {
         if !dir.is_absolute() {
             continue;
         }
-        if !holds_isolated(&dir) {
+        if !holds_isolated(&dir, names) {
             entries.push(dir);
             continue;
         }
@@ -83,13 +89,13 @@ pub fn isolate(path: &OsStr, parent: &Path) -> Result<OsString> {
                 root
             }
         };
-        let mirror = mirror_without_isolated(&dir, &root.join(mirrors.len().to_string()))?;
+        let mirror = mirror_without_isolated(&dir, &root.join(mirrors.len().to_string()), names)?;
         mirrors.insert(key, mirror.clone());
         entries.push(mirror);
     }
 
     let isolated = std::env::join_paths(&entries).context("could not rebuild PATH")?;
-    for name in ISOLATED {
+    for name in names {
         if let Some(found) = resolve_on_path(name, &isolated) {
             bail!(
                 "the application's PATH still resolves {name} to {} -- refusing to launch it with \
@@ -104,8 +110,8 @@ pub fn isolate(path: &OsStr, parent: &Path) -> Result<OsString> {
 /// Whether `dir` has an entry under any isolated name, executable or not.
 /// Mirroring a directory that did not need it costs nothing; missing one
 /// that did would be the whole failure.
-fn holds_isolated(dir: &Path) -> bool {
-    ISOLATED
+fn holds_isolated(dir: &Path, names: &[&str]) -> bool {
+    names
         .iter()
         .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
 }
@@ -132,7 +138,7 @@ fn claim_fresh(parent: &Path) -> Result<PathBuf> {
 ///
 /// Links point at the original path, not its resolved target, so an entry
 /// that is itself a link behaves exactly as it did.
-fn mirror_without_isolated(source: &Path, mirror: &Path) -> Result<PathBuf> {
+fn mirror_without_isolated(source: &Path, mirror: &Path, names: &[&str]) -> Result<PathBuf> {
     std::fs::create_dir(mirror).with_context(|| format!("could not create {}", mirror.display()))?;
     let entries = std::fs::read_dir(source).with_context(|| {
         format!(
@@ -144,7 +150,7 @@ fn mirror_without_isolated(source: &Path, mirror: &Path) -> Result<PathBuf> {
         let name = entry
             .with_context(|| format!("could not read an entry of {}", source.display()))?
             .file_name();
-        if ISOLATED.iter().any(|isolated| name == OsStr::new(isolated)) {
+        if names.iter().any(|isolated| name == OsStr::new(isolated)) {
             continue;
         }
         std::os::unix::fs::symlink(source.join(&name), mirror.join(&name)).with_context(|| {

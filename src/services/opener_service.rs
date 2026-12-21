@@ -100,7 +100,19 @@ pub fn route_external_links() {
 
 #[cfg(test)]
 mod tests {
-    use super::opens_link;
+    use super::{is_safe_link_destination, opens_link};
+
+    #[test]
+    fn known_github_urls_open_in_the_browser_without_gh() {
+        // Opening goes through the opener plugin; nothing here consults `gh`.
+        for url in [
+            "https://github.com/BarraDev/slashit/pull/1",
+            "https://github.com/BarraDev/slashit/issues/2",
+            "https://cli.github.com/",
+        ] {
+            assert!(is_safe_link_destination(url), "{url}");
+        }
+    }
 
     #[test]
     fn each_button_opens_a_link_only_on_its_own_event() {

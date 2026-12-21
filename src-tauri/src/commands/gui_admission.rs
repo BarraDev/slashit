@@ -112,6 +112,7 @@ const READ_ONLY: &[&str] = &[
     // the Task branch's remote-tracking reference, a cache (see READ_ONLY above).
     "get_pr_reply_stages",
     "check_acli_available",
+    "check_github_availability",
     "list_jira_projects",
     "check_claude_cli",
     "list_runtime_models",

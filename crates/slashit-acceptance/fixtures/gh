@@ -160,6 +160,12 @@ case "$1 $2" in
         ;;
     "auth status")
         # The Issues page checks the sign-in before it reads. The fake is always signed in.
+        # A file `auth-status-failure` holding text makes it fail with that text on
+        # stderr, the way a signed-out or offline `gh` does.
+        if [ -f "$dir/auth-status-failure" ]; then
+            cat "$dir/auth-status-failure" >&2
+            exit 1
+        fi
         printf 'github.com\n  Logged in to github.com account acceptance\n'
         ;;
     "issue list")

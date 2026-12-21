@@ -54,7 +54,7 @@ async fn issue_link_journey(context: &TestContext) -> Result<()> {
 /// A stand-in `xdg-open`, first on the application's `PATH`. It appends each
 /// address it is given to a log, which is what the product's open action
 /// reaches on Linux.
-fn install_url_opener(context: &TestContext, root: &Path, agent: &FakeAgent) -> Result<PathBuf> {
+pub(super) fn install_url_opener(context: &TestContext, root: &Path, agent: &FakeAgent) -> Result<PathBuf> {
     let bin = root.join("opener-bin");
     std::fs::create_dir_all(&bin)?;
     let log = root.join("opened-urls.txt");
@@ -218,7 +218,7 @@ async fn await_error_naming(driver: &WebDriver, needle: &str) -> Result<String> 
 }
 
 /// Wait for the opener's log to name `url`, then require it to name nothing else.
-async fn await_opened(log: &Path, url: &str) -> Result<()> {
+pub(super) async fn await_opened(log: &Path, url: &str) -> Result<()> {
     let started = Instant::now();
     loop {
         let opened = std::fs::read_to_string(log).unwrap_or_default();

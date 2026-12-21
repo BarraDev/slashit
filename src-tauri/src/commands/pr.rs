@@ -735,7 +735,7 @@ pub async fn get_pr_availability(
 /// git accepts: `https://github.com/o/r`, `ssh://git@github.com/o/r` or the
 /// scp-like `git@github.com:o/r`. Only the host decides; a GitHub Enterprise
 /// host is a different forge as far as this is concerned.
-fn is_github_remote(url: &str) -> bool {
+pub(crate) fn is_github_remote(url: &str) -> bool {
     let url = url.trim();
     let authority = if let Some((scheme, rest)) = url.split_once("://") {
         if !matches!(
