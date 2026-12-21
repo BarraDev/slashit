@@ -19,6 +19,7 @@ pkgbase = slashit-git
 	conflicts = slashit
 	conflicts = slashit-bin
 	options = !lto
+	options = !debug
 	source = slashit-git::git+https://github.com/BarraDev/slashit.git#branch=main
 	sha256sums = SKIP
 

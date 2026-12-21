@@ -28,7 +28,9 @@ makedepends=(
 provides=("slashit=${pkgver%%.r*}")
 conflicts=('slashit' 'slashit-bin')
 # Rust keeps its own symbols; stripping is left to makepkg's defaults.
-options=('!lto')
+# !debug: the release profile builds without debug info, so makepkg's debug
+# split would only produce an empty slashit-git-debug package.
+options=('!lto' '!debug')
 source=("${pkgname}::git+${url}.git#branch=main")
 sha256sums=('SKIP')
 
