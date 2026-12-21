@@ -227,6 +227,8 @@ Arch users can build the local `slashit-bin` recipe in
 [`packaging/arch/`](../packaging/arch/README.md). That recipe packages the
 0.0.4 `.deb` and is not published to the AUR. Its release-day sync is described in
 [`packaging/arch/README.md`](../packaging/arch/README.md).
+`packaging/arch/slashit-git` builds a development snapshot from `main` instead; it is
+not a release and is not published either.
 
 ## Windows
 

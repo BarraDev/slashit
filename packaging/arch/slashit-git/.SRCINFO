@@ -1,0 +1,25 @@
+pkgbase = slashit-git
+	pkgdesc = AI agent workspace manager (Tauri desktop app, built from the git head)
+	pkgver = 0.0.4.r0.g0000000
+	pkgrel = 1
+	url = https://github.com/BarraDev/slashit
+	arch = x86_64
+	license = MPL-2.0
+	makedepends = git
+	makedepends = rust
+	makedepends = rust-wasm
+	makedepends = trunk
+	makedepends = tauri-cli
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libsoup3
+	depends = libayatana-appindicator
+	depends = dbus
+	provides = slashit=0.0.4
+	conflicts = slashit
+	conflicts = slashit-bin
+	options = !lto
+	source = slashit-git::git+https://github.com/BarraDev/slashit.git#branch=main
+	sha256sums = SKIP
+
+pkgname = slashit-git
