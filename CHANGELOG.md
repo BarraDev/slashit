@@ -19,6 +19,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **A public pull request description, separate from the Task's instructions.**
+  A Task's own instructions are never published. The Human Review panel shows
+  exactly the description a new pull request would get (the repository's
+  template and the Issue references, or the text you saved) and lets you edit
+  it before you create the pull request. A pull request that already exists
+  keeps its description.
+  "Prepare description" asks one short read-only agent, using the Task's
+  configured model, to summarize the exact change; it runs only when you
+  click it. Other providers fall back to the deterministic template and
+  manual editing. The proposal is
+  tied to the commit it describes and a pull request is not opened with it
+  once the branch has moved. If it fails, the template and Issue references
+  remain to edit by hand.
 - **Storage report from the CLI.** `slashit storage` shows how much disk
   SlashIt uses, from the latest measurement the running instance holds, and
   `slashit storage --json` prints the same status as JSON. It only reads: it

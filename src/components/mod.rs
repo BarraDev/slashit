@@ -15,6 +15,7 @@ pub mod done_window;
 pub mod task_list;
 pub mod task_search;
 pub mod task_sort;
+pub mod pr_description;
 pub mod pr_publication;
 pub mod pr_publication_state;
 pub mod unconfirmed_pr;

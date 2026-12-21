@@ -38,6 +38,9 @@ pub use publication::*;
 mod unconfirmed;
 pub use unconfirmed::*;
 
+mod description;
+pub use description::*;
+
 mod url;
 use url::parse_pr_url;
 pub(crate) use url::parse_pr_url_to_ref;
@@ -6817,8 +6820,10 @@ async fn run_claude_pr_helper(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     lease: Option<crate::agents::provider_lease::ProviderLease>,
 ) -> Result<String, String> {
-    run_claude_pr_helper_with_task(prompt, working_dir, can_edit, cancel_rx, lease, None, None)
-        .await
+    run_claude_pr_helper_with_task(
+        prompt, working_dir, can_edit, cancel_rx, lease, None, None, None,
+    )
+    .await
 }
 
 async fn run_claude_pr_helper_for_task(
@@ -6838,10 +6843,12 @@ async fn run_claude_pr_helper_for_task(
         lease,
         Some(task_id),
         Some(resource_recovery),
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_claude_pr_helper_with_task(
     prompt: String,
     working_dir: String,
@@ -6850,6 +6857,7 @@ async fn run_claude_pr_helper_with_task(
     lease: Option<crate::agents::provider_lease::ProviderLease>,
     task_id: Option<Uuid>,
     resource_recovery: Option<std::sync::Arc<crate::resource_recovery::ResourceRecovery>>,
+    model: Option<&str>,
 ) -> Result<String, String> {
     eprintln!(
         "[pr-review] spawning claude helper (can_edit={}, prompt_chars={})",
@@ -6861,7 +6869,8 @@ async fn run_claude_pr_helper_with_task(
         return Err("PR helper cancelled before it could start: task ownership changed".into());
     }
 
-    let config = pr_helper_run_config(prompt, working_dir, can_edit);
+    let mut config = pr_helper_run_config(prompt, working_dir, can_edit);
+    config.model = model.map(str::to_string);
 
     let runner = match task_id {
         Some(task_id) => {
@@ -8225,6 +8234,9 @@ async fn create_pr_reserved(
     // A push the gate or the preparation refused never reached the remote, and
     // what the remote holds then proves nothing about this request: a commit an
     // earlier attempt pushed must not stand in for a push that was refused.
+    // An agent-prepared description describes one commit; it is never
+    // published for another. Refused before anything is pushed.
+    refuse_stale_description(&pr_source, expected.as_deref())?;
     let push_started = std::sync::atomic::AtomicBool::new(false);
     let pushed = push_branch_pinned_gated(
         &working_dir,
@@ -8328,7 +8340,8 @@ async fn create_pr_reserved(
     if let Err(refused) = refuse_now() {
         return Err(retract_pr_create_attempt(state, task_uuid, &attempt, refused).await);
     }
-    let pr_body = build_pr_body(&pr_source, &pr_repo);
+    let template = read_pr_template(&working_dir).await;
+    let pr_body = build_public_pr_body(&pr_source, &pr_repo, template.as_deref());
     let mut create_args = vec![
         "pr", "create", "--title", &pr_title, "--body", &pr_body, "--head", &branch,
     ];
@@ -11897,11 +11910,85 @@ fn closed_task_issues(pr: &serde_json::Value, task_issues: &[IssueAddress]) -> V
         .unwrap_or_default()
 }
 
+/// The repository's pull request template, when it has one in a conventional
+/// place. Read only; a missing or unreadable file is no template.
+async fn read_pr_template(repo_dir: &str) -> Option<String> {
+    for rel in [
+        ".github/pull_request_template.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "pull_request_template.md",
+        "docs/pull_request_template.md",
+    ] {
+        if let Ok(text) = tokio::fs::read_to_string(std::path::Path::new(repo_dir).join(rel)).await {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Store the person's public pull request description. It is refused once a
+/// pull request is linked: that description is already published, and this
+/// never rewrites it.
+fn apply_pr_description(task: &mut Task, text: Option<String>) -> Result<(), String> {
+    if task.authoritative_pr_url().is_some() {
+        return Err("This Task already has a pull request; its published description is not rewritten.".into());
+    }
+    let text = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    // Only the unedited proposal stays bound to the commit it describes; a
+    // person's own words are theirs to publish.
+    if text != task.pr_description {
+        task.pr_description_for = None;
+    }
+    task.pr_description = text;
+    Ok(())
+}
+
+/// Set (or clear, with `None`) the public pull request description.
+#[tauri::command]
+pub async fn set_task_pr_description(
+    _gui: GuiMutation,
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    text: Option<String>,
+) -> Result<Option<Task>, String> {
+    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let _lease = crate::commands::project::lease_active_task(&state, task_uuid).await?;
+    let refusal = std::sync::Mutex::new(None);
+    let amend = |staged: &mut std::collections::HashMap<Uuid, Task>| {
+        if let Some(task) = staged.get_mut(&task_uuid) {
+            if let Err(e) = apply_pr_description(task, text.clone()) {
+                *refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+            }
+        }
+    };
+    let result = crate::lifecycle::commit_task(&state.task.tasks, &state.storage, task_uuid, &amend).await;
+    if let Some(e) = refusal.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
+    }
+    result
+}
+
 /// The reference lines for this Task's Issues. An Issue of `pr_repo` gets a
 /// closing keyword; an Issue of any other repository gets a plain reference,
 /// which links it without closing it.
+#[cfg(test)]
 fn build_pr_body(task: &Task, pr_repo: &str) -> String {
-    let mut body = task.description.clone().unwrap_or_default();
+    build_public_pr_body(task, pr_repo, None)
+}
+
+/// The public pull request description. `Task::description` is the Worker's
+/// internal instruction and is never read here. The text is the person's
+/// `pr_description`; with none, the repository's pull request template when
+/// there is one, else nothing but the Issue references.
+fn build_public_pr_body(task: &Task, pr_repo: &str, template: Option<&str>) -> String {
+    let mut body = task
+        .pr_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .or_else(|| template.map(str::trim).filter(|t| !t.is_empty()))
+        .unwrap_or_default()
+        .to_string();
 
     let mut issues: Vec<(String, u32)> = task
         .external_refs
@@ -11922,6 +12009,9 @@ fn build_pr_body(task: &Task, pr_repo: &str) -> String {
         }
     }
 
+    // A description the person saved from the preview already carries its
+    // reference lines; they are not added twice.
+    let present: Vec<&str> = body.lines().map(str::trim).collect();
     let lines: Vec<String> = issues
         .iter()
         .map(|(repo, number)| {
@@ -11931,6 +12021,7 @@ fn build_pr_body(task: &Task, pr_repo: &str) -> String {
                 format!("Related to {}#{}", repo, number)
             }
         })
+        .filter(|line| !present.contains(&line.as_str()))
         .collect();
 
     if !lines.is_empty() {
@@ -13192,7 +13283,7 @@ mod tests {
     #[test]
     fn pr_body_one_github_issue_ref() {
         let mut task = create_test_task("Fix login bug");
-        task.description = Some("Login fails on Safari".to_string());
+        task.pr_description = Some("Login fails on Safari".to_string());
         task.external_refs = vec![ExternalRef::GithubIssue {
             url: "https://github.com/org/repo/issues/123".to_string(),
             number: 123,
@@ -13208,7 +13299,7 @@ mod tests {
     #[test]
     fn pr_body_multiple_github_issue_refs() {
         let mut task = create_test_task("Fix multiple bugs");
-        task.description = Some("Addresses several issues".to_string());
+        task.pr_description = Some("Addresses several issues".to_string());
         task.external_refs = vec![
             ExternalRef::GithubIssue {
                 url: "https://github.com/org/repo/issues/10".to_string(),
@@ -13295,7 +13386,7 @@ mod tests {
     #[test]
     fn pr_body_github_pr_refs_only_no_fixes() {
         let mut task = create_test_task("Follow-up PR");
-        task.description = Some("Follow-up changes".to_string());
+        task.pr_description = Some("Follow-up changes".to_string());
         task.external_refs = vec![ExternalRef::GithubPr {
             url: "https://github.com/org/repo/pull/50".to_string(),
             number: 50,
@@ -13311,7 +13402,7 @@ mod tests {
     #[test]
     fn pr_body_no_refs_no_fixes() {
         let mut task = create_test_task("New feature");
-        task.description = Some("Brand new feature".to_string());
+        task.pr_description = Some("Brand new feature".to_string());
 
         let body = build_pr_body(&task, "org/repo");
         assert!(!body.contains("Fixes"));
@@ -13321,7 +13412,7 @@ mod tests {
     #[test]
     fn pr_body_mixed_refs_only_github_issues_get_fixes() {
         let mut task = create_test_task("Mixed refs task");
-        task.description = Some("Mixed references".to_string());
+        task.pr_description = Some("Mixed references".to_string());
         task.external_refs = vec![
             ExternalRef::GithubIssue {
                 url: "https://github.com/org/repo/issues/7".to_string(),
@@ -13359,7 +13450,7 @@ mod tests {
     #[test]
     fn pr_body_legacy_github_issue_url_fallback() {
         let mut task = create_test_task("Legacy task");
-        task.description = Some("Uses legacy field".to_string());
+        task.pr_description = Some("Uses legacy field".to_string());
         // No external_refs, so falls back to github_issue_url
         task.github_issue_url = Some("https://github.com/org/repo/issues/55".to_string());
 
@@ -13501,7 +13592,7 @@ mod tests {
     #[test]
     fn pr_body_never_carries_continuation_instructions() {
         let mut task = create_test_task("Recovered");
-        task.description = Some("The original description".to_string());
+        task.pr_description = Some("The original description".to_string());
         task.continuation_instructions = vec![crate::domain::task::ContinuationInstructions {
             run: 2,
             follows_run: 1,
@@ -13531,7 +13622,7 @@ mod tests {
     #[test]
     fn pr_body_description_separated_from_fixes_by_blank_line() {
         let mut task = create_test_task("Separator check");
-        task.description = Some("Some description".to_string());
+        task.pr_description = Some("Some description".to_string());
         task.external_refs = vec![ExternalRef::GithubIssue {
             url: "https://github.com/org/repo/issues/5".to_string(),
             number: 5,
@@ -13541,6 +13632,66 @@ mod tests {
 
         let body = build_pr_body(&task, "org/repo");
         assert!(body.contains("Some description\n\nFixes #5"));
+    }
+
+    #[test]
+    fn pr_body_without_public_description_is_empty_not_the_internal_instruction() {
+        let mut task = create_test_task("Fix");
+        task.description = Some("Run /home/me/private/report.md steps; as the agent, do X".to_string());
+        let body = build_pr_body(&task, "org/repo");
+        assert_eq!(body, "");
+        assert!(!body.contains("/home/me"));
+    }
+
+    #[test]
+    fn pr_body_falls_back_to_template_and_keeps_issue_refs() {
+        let mut task = create_test_task("Fix");
+        task.description = Some("internal".to_string());
+        task.external_refs = vec![ExternalRef::GithubIssue {
+            url: "https://github.com/org/repo/issues/2".to_string(),
+            number: 2,
+            repo: "org/repo".to_string(),
+            state: None,
+        }];
+        let body = super::build_public_pr_body(&task, "org/repo", Some("## Summary\n\n## Testing\n"));
+        assert_eq!(body, "## Summary\n\n## Testing\n\nFixes #2");
+        task.pr_description = Some("  Mine  ".to_string());
+        assert!(super::build_public_pr_body(&task, "org/repo", Some("## T")).starts_with("Mine\n"));
+    }
+
+    #[test]
+    fn saved_preview_does_not_repeat_issue_references() {
+        let mut task = create_test_task("Fix");
+        task.external_refs = vec![ExternalRef::GithubIssue {
+            url: "https://github.com/org/repo/issues/2".to_string(),
+            number: 2,
+            repo: "org/repo".to_string(),
+            state: None,
+        }];
+        let first = super::build_public_pr_body(&task, "org/repo", None);
+        assert_eq!(first, "Fixes #2");
+        task.pr_description = Some(first.clone());
+        assert_eq!(super::build_public_pr_body(&task, "org/repo", None), first);
+    }
+
+    #[test]
+    fn setting_pr_description_keeps_link_and_refuses_after_publication() {
+        let mut task = create_test_task("Fix");
+        super::apply_pr_description(&mut task, Some(" Mine ".into())).unwrap();
+        assert_eq!(task.pr_description.as_deref(), Some("Mine"));
+        task.pr_url = Some("https://github.com/org/repo/pull/3".into());
+        assert!(super::apply_pr_description(&mut task, Some("Other".into())).is_err());
+        assert_eq!(task.pr_description.as_deref(), Some("Mine"));
+        assert_eq!(task.pr_url.as_deref(), Some("https://github.com/org/repo/pull/3"));
+    }
+
+    #[test]
+    fn older_task_record_without_pr_description_loads() {
+        let task = create_test_task("Old");
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("pr_description");
+        let back: Task = serde_json::from_value(value).unwrap();
+        assert!(back.pr_description.is_none());
     }
 
     // ──────────────────────────────────────────────

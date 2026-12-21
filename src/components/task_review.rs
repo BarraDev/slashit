@@ -1183,6 +1183,12 @@ pub fn HumanReviewPanel(
                         }
                     }}
                 </p>
+                // What a new pull request would publish, editable first. Not
+                // offered once a pull request exists: its description stays.
+                <Show when=move || matches!(availability.get(), Some(PrAvailability::Available))
+                    && !task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()))>
+                    <crate::components::pr_description::PrDescriptionEditor task_id=task_id apply_task=apply_task />
+                </Show>
                 // The diff is not loaded until the person asks for it. Approval
                 // waits for the reviewed commit on screen, and says so here.
                 <div class="flex flex-wrap items-center gap-2">
