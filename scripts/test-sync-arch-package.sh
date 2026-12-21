@@ -81,7 +81,13 @@ rel false SlashIt_0.0.6_amd64.deb ',{"id":8,"name":"SlashIt_0.0.6_amd64.deb","si
 rel false SlashIt_0.0.6_arm64.deb
 "$a" fetch 0.0.6 "$tmp/o7" 2>/dev/null && fail "missing asset accepted"
 rel false SlashIt_0.0.6_amd64.deb
-sed -i 's/sha256:[0-9a-f]/sha256:0/' "$FAKE_DIR/releases.json"
+# Replace the whole recorded digest with a fixed wrong value, then prove it changed:
+# rewriting one hex digit is a no-op whenever the real digest already starts with it.
+real="$(sha256sum "$tmp/a.deb" | cut -d' ' -f1)"
+wrong="$(printf '0%.0s' {1..64})"; [ "$real" != "$wrong" ] || wrong="$(printf 'f%.0s' {1..64})"
+sed -i -E "s/sha256:[0-9a-f]{64}/sha256:$wrong/" "$FAKE_DIR/releases.json"
+grep -q "\"digest\":\"sha256:$wrong\"" "$FAKE_DIR/releases.json" || fail "digest corruption not applied"
+grep -q "$real" "$FAKE_DIR/releases.json" && fail "corrupted digest still equals the original"
 "$a" fetch 0.0.6 "$tmp/o8" 2>/dev/null && fail "digest mismatch accepted"
 mkdeb "$tmp/a.deb" 0.0.5 amd64; rel false SlashIt_0.0.6_amd64.deb
 "$a" fetch 0.0.6 "$tmp/o9" 2>/dev/null && fail "deb of another version accepted"
