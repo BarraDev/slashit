@@ -173,6 +173,22 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: scripts/test-release-bump.sh
 
+      # The Arch slashit-bin recipe sync regenerates PKGBUILD and .SRCINFO from a
+      # release asset, and its release check reads the releases listing. Its
+      # suite works on a copy of the recipe with fixture .deb files and a fake
+      # `gh`, so it needs no network, no token and no published release. The
+      # sync reads .deb control data with bsdtar (libarchive-tools).
+      - name: Arch package recipe sync and release check
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          if ! command -v bsdtar >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y libarchive-tools
+          fi
+          scripts/test-sync-arch-package.sh
+
       # A Windows runner runs a step in PowerShell unless the step names
       # `shell:`. A step with POSIX syntax and no `shell:` fails only there, after
       # the rest of its job has run, so every workflow is checked here.

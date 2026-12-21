@@ -53,6 +53,10 @@ clone goes to `SRCDEST`, so reuse the scratch directories below. Run
   risk. The validation build below used trunk 0.21.14.
 - The recipe uses the system `rust` toolchain, not the toolchain pinned by the
   repository, so the compiler can differ from the one CI uses.
+- The recipe sets `!debug`, as `slashit-bin` does. The release profile builds
+  without debug information, so makepkg's debug split would only produce an
+  empty `slashit-git-debug` package whose build-id links point at nothing. This
+  option was added after the validation build below and has not been rebuilt.
 
 Validation: a real `makepkg -fd` build (dependency check skipped because the
 host provides `trunk`, `tauri-cli` and the wasm target through mise and rustup

@@ -182,10 +182,9 @@ Paths below are relative to the canonical repository root. Its parent directory 
 - A PR is a semantic delivery unit, not one PR per review finding. Stack PRs
   only for real dependencies, and keep every PR in a stack independently
   truthful.
-- PR titles and bodies, commit messages, and source comments must stay useful
-  to a future reader. They must not contain internal work-tracking labels,
-  session narration, temporary verification SHAs, private report paths, or AI
-  attribution (see below).
+- This repository is public. Every public artifact (PR title/body, commit or squash message, CHANGELOG entry, release note, PR or issue comment, source comment) states what changed, why it matters, relevant implementation details, validation performed and material limitations.
+  It never contains internal task instructions, private prompts, human review feedback, private paths, internal operational references, work-tracking labels, session narration, temporary verification SHAs, or AI attribution (see below).
+  Validate it before publication; read the published text back afterwards.
 - Do not post transient agent-status comments on PRs. Before requesting a CodeRabbit review, follow section 18 of `docs/development-workflow.md`.
 
 ### Authorization

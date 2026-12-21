@@ -5,18 +5,17 @@ where each value comes from, and what has already been checked. It is a plan.
 The recipe is pinned to the latest published release (0.0.4) and moves only when the artifacts for the target release
 exist. The exact sequence is in `README.md` (Release-day sequence).
 
-## Status (2026-12-19)
+## Status (2026-12-21)
 
-- The recipe packages **0.0.3**: `slashit-bin/PKGBUILD` has `pkgver=0.0.3`, and
-  its `sha256sums` entry is the digest it currently pins. That digest was not
-  re-checked against the 0.0.3 asset in this change.
+- The recipe packages **0.0.4**: `slashit-bin/PKGBUILD` has `pkgver=0.0.4` and
+  pins a SHA-256 for `SlashIt_0.0.4_amd64.deb`. This change did not re-check
+  that digest against the published asset.
 - The latest published release is **v0.0.4**, a prerelease published on
-  2026-11-18 with 17 assets. Its `.deb` is not yet packaged by this recipe.
-- **No v0.0.5 release exists.** There is no `v0.0.5` tag, no `v0.0.5` GitHub
-  release, no `## [0.0.5]` section in `CHANGELOG.md`, no `0.0.5` line in
-  `.github/release-channels.txt`, and `src-tauri/tauri.conf.json` still says
-  `"version": "0.0.4"`. Every file this plan lists as a source for 0.0.5 is
-  therefore still 0.0.4 or absent.
+  2026-11-18 with 17 assets.
+- **0.0.5 is prepared in the repository but not released.** `CHANGELOG.md` has
+  its `## [0.0.5]` section and link, `.github/release-channels.txt` declares
+  `0.0.5 prerelease`, and every version manifest says `0.0.5`. There is no
+  `v0.0.5` tag and no `v0.0.5` GitHub release, so the recipe stays at 0.0.4.
 - **Gate:** the `sha256sums` value can be set only from a published
   `SlashIt_<version>_amd64.deb` asset of a real release. No checksum for 0.0.5
   is recorded or pre-computed here, and no placeholder is used.
