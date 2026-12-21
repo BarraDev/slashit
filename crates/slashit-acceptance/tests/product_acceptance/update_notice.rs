@@ -19,7 +19,22 @@ use tokio::net::{TcpListener, TcpStream};
 const WIDE_WINDOW: (u32, u32) = (1280, 800);
 const NARROW_WINDOW: (u32, u32) = (900, 760);
 const RELEASE: &str = "2026-11-17T10:00:00Z";
-const AVAILABLE: &str = "SlashIt 0.0.5 is available";
+/// The version of the app under test, from the same lockstep source the release bump maintains.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A release strictly newer than the app under test: the minor component bumped, the patch reset.
+fn release_version() -> String {
+    let mut parts = APP_VERSION
+        .split(['.', '-', '+'])
+        .map(|part| part.parse::<u64>().expect("numeric app version component"));
+    let major = parts.next().expect("major version");
+    let minor = parts.next().expect("minor version");
+    format!("{major}.{}.0", minor + 1)
+}
+
+fn available_text() -> String {
+    format!("SlashIt {} is available", release_version())
+}
 /// One line of text-xs with padding. A taller button has wrapped.
 const MAX_BUTTON_HEIGHT: f64 = 40.0;
 /// Buttons on one row share a top edge; this absorbs subpixel rounding only.
@@ -278,8 +293,8 @@ async fn press_notice_button(driver: &WebDriver, label: &str) -> Result<()> {
 async fn settings_offers_update(driver: &WebDriver) -> Result<bool> {
     let value = page(
         driver,
-        "return Array.from(document.querySelectorAll('h2, p')).some(e => e.textContent === 'SlashIt 0.0.5 is available');",
-        vec![],
+        "return Array.from(document.querySelectorAll('h2, p')).some(e => e.textContent === arguments[0]);",
+        vec![json!(available_text())],
     )
     .await?;
     Ok(value == json!(true))
@@ -308,7 +323,7 @@ async fn read_notice(driver: &WebDriver) -> Result<Option<Notice>> {
             })),
         };
         "#,
-        vec![json!(AVAILABLE)],
+        vec![json!(available_text())],
     )
     .await?;
     Ok((!value.is_null()).then(|| Notice(value)))
@@ -368,7 +383,7 @@ async fn screenshot(driver: &WebDriver, name: &str) -> Result<()> {
         .with_context(|| format!("could not save {name}"))
 }
 
-/// A loopback release feed that always offers `v0.0.5`, released at `RELEASE`.
+/// A loopback release feed that always offers a release one minor newer than the app, released at `RELEASE`.
 struct Feed {
     address: SocketAddr,
 }
@@ -416,20 +431,22 @@ async fn answer(mut socket: TcpStream, download_base: &str) -> std::io::Result<(
     if path == "/repos/x/y/releases" {
         tokio::time::sleep(LISTING_DELAY).await;
     }
+    let version = release_version();
+    let manifest_path = format!("/download/v{version}/latest.json");
     let (status, body) = match path.as_str() {
         "/repos/x/y/releases" => (
             "200 OK",
-            json!([{ "tag_name": "v0.0.5", "draft": false, "prerelease": false, "assets": [{ "name": "latest.json" }] }])
+            json!([{ "tag_name": format!("v{version}"), "draft": false, "prerelease": false, "assets": [{ "name": "latest.json" }] }])
                 .to_string(),
         ),
-        "/download/v0.0.5/latest.json" => {
+        p if p == manifest_path => {
             (
                 "200 OK",
                 json!({
-                    "version": "0.0.5",
+                    "version": version,
                     "notes": "## Changes\n\n- Scratch test release for layout checks.",
                     "pub_date": RELEASE,
-                    "platforms": { "linux-x86_64": { "signature": "ZHVtbXk=", "url": format!("{download_base}/SlashIt_0.0.5.AppImage") } }
+                    "platforms": { "linux-x86_64": { "signature": "ZHVtbXk=", "url": format!("{download_base}/SlashIt_{version}.AppImage") } }
                 })
                 .to_string(),
             )
