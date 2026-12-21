@@ -3281,3 +3281,118 @@ async fn preview_eligibility_matches_apply_admission_in_every_recovery_state() {
         }
     }
 }
+
+/// Replay done and recorded, bookkeeping unfinished.
+async fn replayed_unfinished() -> Fixture {
+    let f = fixture().await;
+    CRASH_AFTER.with(|c| c.set(Some(Stage::AfterReplayRecorded)));
+    apply(&f.state, f.task_id, &f.expected())
+        .await
+        .expect_err("crash");
+    CRASH_AFTER.with(|c| c.set(None));
+    f
+}
+
+#[tokio::test]
+async fn finish_keeps_an_approval_of_the_recovered_tip_and_adds_no_arrival() {
+    let f = replayed_unfinished().await;
+    let recovered = f.tip();
+    let tip = recovered.clone();
+    f.mutate(move |t| {
+        t.human_review
+            .approve(Some(tip.clone()), chrono::Utc::now())
+    })
+    .await;
+    let before = f.task().await;
+    let out = apply(&f.state, f.task_id, &f.expected()).await.unwrap();
+    assert!(!out.already_done);
+    let t = f.task().await;
+    let rec = t.candidate_recovery.as_ref().unwrap();
+    assert_eq!(rec.phase, CandidateRecoveryPhase::Recovered);
+    assert!(rec.hold.is_none() && rec.finished_at.is_some());
+    assert_eq!(t.base_commit.as_deref(), Some(f.target.as_str()));
+    assert_eq!(t.human_review.arrivals, before.human_review.arrivals);
+    assert_eq!(
+        serde_json::to_value(&t.human_review).unwrap(),
+        serde_json::to_value(&before.human_review).unwrap()
+    );
+    assert!(t.human_review.is_approved());
+    assert_eq!(t.human_review.approved_tip(), Some(recovered.as_str()));
+    assert!(arrival_milestones(&t, before.human_review.arrivals + 1).is_empty());
+    // Applying again is a no-op success; rollback stays forward-only.
+    assert!(
+        apply(&f.state, f.task_id, &f.expected())
+            .await
+            .unwrap()
+            .already_done
+    );
+    assert!(rollback(&f.state, f.task_id)
+        .await
+        .unwrap_err()
+        .contains("forward-only"));
+}
+
+/// Apply refuses and records nothing: the Task (bar its save stamp), the refs
+/// and the checkout are as they were, and the recovery stays unfinished.
+async fn refused_unchanged(f: &Fixture) {
+    let strip = |t: Task| {
+        let mut v = serde_json::to_value(t).unwrap();
+        v.as_object_mut().unwrap().remove("updated_at");
+        v
+    };
+    let (task, refs, tip) = (strip(f.task().await), f.refs(), f.tip());
+    apply(&f.state, f.task_id, &f.expected())
+        .await
+        .expect_err("must refuse");
+    assert_eq!(strip(f.task().await), task);
+    assert_eq!(f.refs(), refs);
+    assert_eq!(f.tip(), tip);
+    assert!(f.task().await.candidate_recovery.unwrap().is_unfinished());
+}
+
+#[tokio::test]
+async fn finish_refuses_an_approval_of_another_tip_or_drifted_state() {
+    let f = replayed_unfinished().await;
+    let other = f.candidate.clone();
+    f.mutate(move |t| {
+        t.human_review
+            .approve(Some(other.clone()), chrono::Utc::now())
+    })
+    .await;
+    refused_unchanged(&f).await;
+    assert!(f.task().await.candidate_recovery.unwrap().is_unfinished());
+
+    let f = replayed_unfinished().await;
+    let tip = f.tip();
+    f.mutate(move |t| {
+        t.human_review
+            .approve(Some(tip.clone()), chrono::Utc::now());
+        t.branch_name = Some("elsewhere".into());
+    })
+    .await;
+    refused_unchanged(&f).await;
+
+    let f = replayed_unfinished().await;
+    let tip = f.tip();
+    f.mutate(move |t| {
+        t.human_review
+            .approve(Some(tip.clone()), chrono::Utc::now());
+        t.candidate_recovery.as_mut().unwrap().arrival_before += 1;
+    })
+    .await;
+    refused_unchanged(&f).await;
+}
+
+#[tokio::test]
+async fn approving_again_while_a_recovery_is_unfinished_is_refused() {
+    let f = replayed_unfinished().await;
+    let tip = f.tip();
+    let t2 = tip.clone();
+    f.mutate(move |t| t.human_review.approve(Some(t2.clone()), chrono::Utc::now()))
+        .await;
+    let refusal = f.task().await.candidate_recovery_refusal().unwrap();
+    let err = crate::commands::human_review::approve_again(&f.state, f.task_id, &tip)
+        .await
+        .unwrap_err();
+    assert_eq!(err, refusal);
+}

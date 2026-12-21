@@ -1655,7 +1655,6 @@ async fn advance(
         if r.id != id
             || r.phase != CandidateRecoveryPhase::Replayed
             || t.status != TaskStatus::HumanReview
-            || t.human_review.current_decision().is_some()
             || t.human_review.arrivals != r.arrival_before
             || t.branch_name.as_deref() != Some(r.branch.as_str())
             || t.base_commit != r.original_base_commit
@@ -1663,12 +1662,24 @@ async fn advance(
         {
             return false;
         }
+        // A decision made before the finish blocks it, except the approval of
+        // exactly the recovered candidate: that approval is the approval of
+        // record, kept as it is, with no new arrival or milestone.
+        let approved_recovered = t.human_review.is_approved()
+            && r.recovered_tip.is_some()
+            && t.human_review.approved_tip() == r.recovered_tip.as_deref();
+        if t.human_review.current_decision().is_some() && !approved_recovered {
+            return false;
+        }
         t.base_commit = Some(r.target_oid.clone());
         t.branch_origin = Some(BranchOrigin::DefaultBase { branch: Some(r.target_branch.clone()) });
-        t.human_review.record_arrival();
         r.phase = CandidateRecoveryPhase::Recovered;
         r.hold = None;
         r.finished_at = Some(now);
+        if approved_recovered {
+            return true;
+        }
+        t.human_review.record_arrival();
         // The new arrival's timeline milestone, stamped with the recovery's
         // finish time: that is how a rollback tells it apart from any other
         // record of this arrival. Recording is once-only per arrival.
@@ -1681,7 +1692,7 @@ async fn advance(
         if e.is_published() {
             format!("The branch holds the recovered candidate {recovered} and the Task records its base, origin and review arrival, but {e}; apply again to confirm it.")
         } else {
-            format!("The branch holds the recovered candidate {recovered} but the Task's base, origin and review arrival were not recorded ({e}); apply again to continue.")
+            format!("The branch holds the recovered candidate {recovered} but the Task's base, origin and review arrival were not recorded ({e}). A review decision blocks the finish unless it approves exactly the recovered candidate; if one does, rolling back is also closed, so resolve that decision first.")
         }
     })?;
     #[cfg(test)]
