@@ -68,8 +68,11 @@ It names each file, says what was checked for it, and says what was not.
 - **Candidate recovery after dependency integration.** When a Task's dependency
   was squash-integrated, its unpublished candidate can be previewed, recovered
   onto the integrated base and rolled back. The original candidate is preserved,
-  and the recovered commit needs a fresh approval before it is published.
-  Read-only Task-ownership diagnostics show what blocks a recovery.
+  and a recovery interrupted before it finished completes when the review has
+  already approved exactly the recovered commit; that approval remains the
+  approval of record. Any decision that is not an approval of exactly the
+  recovered commit still blocks. Read-only Task-ownership diagnostics show
+  what blocks a recovery.
 - **Stacked candidates onto current main.** When a parent Task's pull request was
   squash-integrated while a stacked child Task still holds unique work, the
   desktop app can record the child as superseded and restack the parent onto
@@ -175,6 +178,13 @@ It names each file, says what was checked for it, and says what was not.
 
 ### Fixed
 
+- Finishing an interrupted candidate recovery no longer deadlocks when the
+  review already approved the recovered candidate. Review decisions now
+  serialize with the recovery, and refusal messages name the real blocker
+  instead of recommending an impossible "apply again".
+- The `slashit-git` AUR recipe's `makedepends` now names `cargo-tauri` instead
+  of `tauri-cli`, with the generated `.SRCINFO` and the packaging README
+  matching, so an AUR build resolves the tool the release flow builds with.
 - Corrective pull-request operations no longer act on stale pull-request state.
   Apply, auto-push and auto-reply check the pull request's state when they run
   and refuse a merged, closed or unavailable pull request, naming the state and
