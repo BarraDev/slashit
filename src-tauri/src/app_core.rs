@@ -188,9 +188,13 @@ async fn build_state_from_paths(
         worktree_manager: Arc::new(worktree::WorktreeManager::new(paths.clone())),
         // The resolved set, not the persisted one: what the application does
         // has to match what it reports.
-        features: Arc::new(tokio::sync::RwLock::new(
-            config::features::resolve_startup_flags(&paths),
-        )),
+        features: Arc::new(tokio::sync::RwLock::new({
+            let flags = config::features::resolve_startup_flags(&paths);
+            // Unit tests share one process, so they keep the gate's test default.
+            #[cfg(not(test))]
+            config::features::publish_runtime_gates(&flags);
+            flags
+        })),
         paths,
         executor,
         state_location_locks: Arc::new(commands::state_location::StateLocationLocks::new()),

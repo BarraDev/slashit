@@ -45,7 +45,7 @@ It's built for people who've already outgrown a single terminal tab and a stack 
 - The PR review assistant pulls every reviewer comment, asks the agent for a per-comment recommendation, lets you edit the reasoning and the proposed change, then applies approved fixes in one pass and posts replies back on the PR.
 
 **Stay in flow**
-- Works with whatever version-control setup you already have — plain Git is fine, and [Jujutsu](https://github.com/jj-vcs/jj) (`jj`) gets first-class treatment for stacked changes if you use it.
+- Works with whatever version-control setup you already have — Git is the supported workflow. [Jujutsu](https://github.com/jj-vcs/jj) (`jj`) support is experimental and off by default; opt in under Settings > Jujutsu (feature flag `experimental_jj`, or start the daemon with `slashitd --feature experimental_jj=true`; `slashit features` only shows the state). With it off, SlashIt never runs `jj` and refuses a Jujutsu repository without changing it.
 - A `slashit` CLI controls the running app from any terminal — handy for shell scripts and for other agents to talk to. The `.deb` and `.rpm` packages include it; elsewhere, build it from source.
 - System tray keeps agents and terminals alive when the window closes, and a headless `slashitd` keeps them running with no window at all — see [`docs/architecture/daemon.md`](docs/architecture/daemon.md).
 - Updates are downloaded from GitHub Releases and verified against a signing key before they are applied. The installers themselves are not yet code-signed by Windows or Apple, so the first launch of a fresh install shows an OS warning — see [`docs/releasing.md`](docs/releasing.md).
@@ -85,9 +85,42 @@ Rust end to end — a [Leptos](https://leptos.dev/) 0.8 frontend compiled to WAS
 
 ## Installation
 
+### Install with your AI coding agent
+
+Paste this into Codex, Claude Code, OpenCode or another coding agent on the machine where you want SlashIt:
+
+```text
+Install SlashIt on this machine from its public repository, https://github.com/BarraDev/slashit.
+
+1. Read the installation guide, https://github.com/BarraDev/slashit/blob/main/docs/installation.md. It is the single authority for versions, asset names and what has been verified, including the verification the guide records. Do not rely on any version number or hash I give you; use the ones in that guide.
+2. Identify my operating system and CPU architecture, and choose the matching installer from the guide's table.
+3. Download that installer from the GitHub Releases page, and check its file name against the guide. The guide records no installer checksums; if I ask for verification, say so.
+4. Before any system-wide change (installing a package, running sudo, changing system or security settings, or installing build tools), show me the exact command and wait for my confirmation.
+5. After installing, verify it. If the `slashit` CLI is in the package, run `slashit --version`. If it is not, say so and offer to build it from source with `cargo build -p slashit --release`.
+6. Explain the optional dependencies. `git` is required. Claude Code or OpenCode is needed to run a Task. The GitHub CLI `gh` is only needed for pull request features. Ask before installing any of them.
+7. Then help me with first use by following https://github.com/BarraDev/slashit/blob/main/docs/quickstart.md. Start with the desktop app, and tell me which steps need me to act in its window.
+
+Do not invent steps that the guide does not state. Tell me what you could not verify.
+```
+
 ### Pre-built Binaries
 
-Experimental prereleases are published to [GitHub Releases](https://github.com/BarraDev/slashit/releases). The current installation guide, [`docs/installation.md`](docs/installation.md), names each installer, what was verified for it, and its known limitations. To build from source instead, see [build from source](#build-from-source).
+Experimental prereleases are published to [GitHub Releases](https://github.com/BarraDev/slashit/releases). The current installation guide, [`docs/installation.md`](docs/installation.md), names each installer, what was verified for it, and its known limitations. If SlashIt is already installed, follow the backup procedure in [`docs/installation.md`](docs/installation.md) (Your data) before installing. The Linux artifacts are x86-64; ARM Linux needs a [source build](#build-from-source). To build from source instead, see [build from source](#build-from-source).
+
+Copy the line for your platform. Replace `<version>` with the version named in [`docs/installation.md`](docs/installation.md), and download the file from the Releases page first:
+
+```bash
+# Debian / Ubuntu
+sudo apt install ./SlashIt_<version>_amd64.deb
+# Fedora / RHEL-like
+sudo dnf install ./SlashIt-<version>-1.x86_64.rpm
+# Linux AppImage
+chmod +x SlashIt_<version>_amd64.AppImage && ./SlashIt_<version>_amd64.AppImage
+# macOS: open SlashIt_<version>_aarch64.dmg (Apple silicon) or SlashIt_<version>_x64.dmg (Intel)
+# Windows: run SlashIt_<version>_x64-setup.exe or SlashIt_<version>_x64_en-US.msi
+```
+
+Then follow [`docs/quickstart.md`](docs/quickstart.md) to validate the install and run a first Task.
 
 | Platform | Format |
 |----------|--------|
@@ -95,7 +128,7 @@ Experimental prereleases are published to [GitHub Releases](https://github.com/B
 | macOS | `.dmg` |
 | Windows | `.msi`, `.exe` |
 
-The Linux packages (`.deb`, `.rpm` and `.AppImage`) include the `slashitd` daemon. The `.deb` and `.rpm` packages also install the `slashit` CLI at `/usr/bin/slashit`. The AppImage, macOS and Windows installers do not include the CLI; build it with `cargo build -p slashit --release` (see [Build from Source](#build-from-source)). On macOS and Windows, build `slashitd` from source as well.
+The `.deb` and `.rpm` packages install the `slashit` CLI at `/usr/bin/slashit`. The AppImage, macOS and Windows installers do not include it; build it with `cargo build -p slashit --release` (see [Build from Source](#build-from-source)). Whether a package also contains the `slashitd` daemon is stated in [`docs/installation.md`](docs/installation.md); if it is not there, build it with `cargo build -p slashit-ui --bin slashitd --release`.
 
 Installers are not code-signed yet, so the first launch will show a SmartScreen or Gatekeeper warning. [`docs/releasing.md`](docs/releasing.md) explains exactly what is and is not signed.
 

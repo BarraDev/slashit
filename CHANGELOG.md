@@ -6,20 +6,250 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.0.5]
+
+An experimental prerelease. It is not production-ready. It keeps the startup
+mitigation for the Linux AppImage failure tracked in
+[issue #269](https://github.com/BarraDev/slashit/issues/269), which remains open
+until the official artifact of this release has been validated. Git is now the
+default supported workflow, and Jujutsu support is experimental and off by
+default. It adds Workspaces with non-destructive Project removal, a clearer
+Project Conversation, a public pull-request description kept apart from the
+Task's own instructions, recovery of Task candidates after a dependency was
+integrated, and command-line access to review, delivery, PR Comment Review,
+storage and reviewer models. A Task is completed as merged only on a verified
+approved delivery, the Board has six columns, and corrective pull-request
+operations refuse a merged or closed pull request.
+
+**Before you install this version, read the known issues below.** A board that
+this version writes can be unreadable by 0.0.4 when one of its Tasks uses a
+field this version added.
+
+**Installing.** Choose the installer for your platform and follow
+[`docs/installation.md`](https://github.com/BarraDev/slashit/blob/v0.0.5/docs/installation.md).
+It names each file, says what was checked for it, and says what was not.
+
 ### Added
 
+- **Workspaces.** Projects can be grouped into Workspaces. A Workspace Task runs
+  in its own Task Checkout and receives the Workspace's instructions as a copied
+  file.
+- **Non-destructive Project removal.** Removing a Project keeps its Tasks,
+  Conversations, configuration, files and Git references. A removed Project is
+  read-only: no Task, Worker, queue, review or pull-request operation can change
+  it, and its history can still be inspected.
+- **A clearer Project Conversation.** Coordinator replies render as Markdown.
+  The composer supports the usual send keys, keeps a durable draft and shows run
+  status more clearly. The Coordinator's model is configured in the Project
+  Conversation. The Coordinator can read earlier Conversation entries, bounded
+  and read-only, and completes the read-only investigations available to it
+  before it responds.
+- **A public pull request description, separate from the Task's instructions.**
+  A Task's own instructions are never published. The Human Review panel shows
+  exactly the description a new pull request would get (the repository's
+  template and the Issue references, or the text you saved) and lets you edit
+  it before you create the pull request. A pull request that already exists
+  keeps its description. "Prepare description" asks one short read-only agent,
+  using the Task's configured model, to summarize the exact change; it runs
+  only when you click it. Other providers fall back to the deterministic
+  template and manual editing. The proposal is tied to the commit it describes,
+  and a pull request is not opened with it once the branch has moved. If it
+  fails, the template and Issue references remain to edit by hand.
+- **The exact publication diff.** Before a commit is published to a pull
+  request, Human Review shows its changes and its differences from the approved
+  revision and from the pull request head GitHub reported, each labeled.
+- **Moving between Tasks in Human Review.** The Human Review drawer moves to the
+  previous or next Task of the same Review column without closing.
+- **Review again for published Tasks.** The Task Drawer can start a fresh Human
+  Review for a published Task. The Checkout, branch, linked pull request and
+  earlier approval history are kept, Request Changes is available as usual, and
+  no new pull request is created. Approving and publishing stay separate
+  actions.
+- **Candidate recovery after dependency integration.** When a Task's dependency
+  was squash-integrated, its unpublished candidate can be previewed, recovered
+  onto the integrated base and rolled back. The original candidate is preserved,
+  and the recovered commit needs a fresh approval before it is published.
+  Read-only Task-ownership diagnostics show what blocks a recovery.
+- **Stacked candidates onto current main.** When a parent Task's pull request was
+  squash-integrated while a stacked child Task still holds unique work, the
+  desktop app can record the child as superseded and restack the parent onto
+  current `main`. Both candidate tips are archived first, and the restacked
+  candidate needs a fresh Human Review.
+- **Run continuation instructions.** A recovery Run can carry its own
+  continuation instructions. They are stored apart from the Task description and
+  never enter a pull-request description.
+- **A fresh base for new Task Checkouts.** A Project can make each new,
+  non-stacked Task Checkout start from the commit just fetched from `origin`'s
+  default branch. A failed fetch refuses the new checkout instead of falling
+  back. Existing checkouts are reused without fetching, and stacked Tasks
+  continue from their dependency's work.
+- **A per-Project pull-request auto-push default.** A Project sets whether PR
+  Comment Review fixes are pushed automatically. It is off by default, and each
+  Apply can override it.
+- **Short Task IDs.** Task cards and the Task Drawer show an eight-character Task
+  ID with a control that copies the full ID, and the CLI accepts a unique ID
+  prefix wherever it takes a Task ID.
+- **Find Tasks.** The Board and List views share a local Task search.
+- **Recent completed Tasks.** Done shows the Tasks completed in the last 24
+  hours, with a Show all option. A search also finds hidden matches.
 - **Agent review and delivery from the CLI.** `slashit review` and
   `slashit delivery` read a Task's state as JSON. `slashit request` asks a
   person to approve a commit or to authorize opening its pull request, decided
   only in the desktop app, and `slashit open-pr` uses that authorization once.
-  A moved branch invalidates it. A Task board that holds such a request cannot
-  be read by an earlier version.
+  A moved branch invalidates it. `slashit request-changes` proposes correction
+  feedback on a published Task, which a person confirms in the Task Drawer; the
+  requester cannot record the decision or authorize publication.
 - **PR Comment Review from the CLI.** `slashit pr-review` reads a Task's stored
   PR Comment Review: each finding with a stable ID, the reviewer's comment, the
   agent's summary and reasoning, the original proposal, any Human override and
   the effective instruction, the decision and approval, and what was fixed and
-  replied. `--json` prints it in full and `--markdown FILE` exports it to a new
-  file. It only reads.
+  replied. It reports whether the review is stale against the pull request.
+  `--json` prints it in full and `--markdown FILE` exports it to a new file. It
+  only reads.
+- **Reviewer models from the CLI.** `slashit models` lists each provider's
+  models from its catalog, without checking authentication, and
+  `slashit set-reviewer-model` sets or clears a Task's AI Reviewer model.
+- **Storage report from the CLI.** `slashit storage` shows how much disk
+  SlashIt uses, from the latest measurement the running instance holds, and
+  `slashit storage --json` prints the same status as JSON. It only reads: it
+  never measures, deletes or moves anything, and its reclaimable figure is
+  informational.
+- **An official Agent Skill.** `skills/slashit/` holds a SlashIt Agent Skill
+  and a public agent-setup prompt.
+- **Arch Linux recipes for maintainers.** `scripts/sync-arch-package.sh`
+  regenerates the `slashit-bin` recipe (PKGBUILD and .SRCINFO) from the
+  published release asset, checks its size and SHA-256, and refuses a version
+  or digest mismatch; a scheduled workflow re-checks the recipe against the
+  published releases. A `slashit-git` recipe builds a development snapshot from
+  `main`. Neither is published to the AUR. See `packaging/arch/README.md`.
+
+### Changed
+
+- **Git is the default supported workflow; Jujutsu is experimental and off by
+  default.** With the `experimental_jj` feature flag off, SlashIt never starts
+  `jj`, hides the Jujutsu choices when creating a Project, and refuses a
+  Jujutsu repository (for example for Task Checkouts) with a message that says
+  how to enable it. Existing Jujutsu repositories and Projects are not changed
+  or converted. Opt in under Settings > Jujutsu, or start the daemon with
+  `slashitd --feature experimental_jj=true` (`slashit features` only shows the
+  current state). Git needs no `jj` installed.
+- **A Task is completed as merged only on a verified approved delivery.** A
+  person can acknowledge a Task whose work changed before its merge, after
+  fresh checks against GitHub and the repository; it is recorded apart from a
+  verified delivery. A Task can be closed without delivery as cancelled, as
+  closed unmerged or as superseded, with a reason, keeping its branch and
+  work. Moving a Task to Done is refused while its delivery evidence is
+  unresolved.
+- A pull request observed merged outside its Task's delivery lifecycle is
+  recorded on the Task as an observation: no status change, no approval change,
+  and no automatic completion. It does not divert a later eligible,
+  evidence-verified delivery evaluation.
+- **The Board has six columns.** AI Review and Error are sections of the In
+  Progress group, with their own drop targets and badge counts, so every state
+  stays visible and the Board fits narrow windows. The group header shows a red
+  "N failed" chip, and a Task can still be dragged into the AI Review or Error
+  section when the whole group is empty. This changes only the presentation;
+  when Tasks enter or leave a state is unchanged.
+- **The Board and List are easier to scan.** They have Detailed and Compact
+  density, simpler cards with fewer redundant status and execution indicators,
+  and simplified sorting controls, including sorting by status and priority.
+- **The Diff Viewer reads better.** Changed files can be navigated, the reading
+  space and the code comparison are easier to read, and Activity comes after
+  Output and Changes.
+- **The Task Drawer's review area tells what the last execution produced apart
+  from what the next one will do.** It summarizes the current candidate and its
+  Changes state, with an explicit View Changes action, and tells loading,
+  empty, ready and failure states apart. The reading position is kept while the
+  candidate is unchanged. Changes are no longer loaded automatically, and
+  Approve is enabled only after Changes were opened on the candidate being
+  approved.
+- **Deleting a Task asks for confirmation** in the Task menu, the Edit Task
+  dialog and bulk actions. `slashit delete` and control-channel deletion
+  requests are refused; delete from the desktop app.
+- **Automatic AI Review needs a reviewer.** Creating or updating a Task with an
+  explicit Automatic review mode and no effective reviewer model is refused. A
+  Task saved earlier with that combination still loads, records that no review
+  ran and goes to Human Review.
+- A person can edit the correction instruction of a PR Comment Review finding;
+  the original proposal is kept beside the edit.
+
+### Fixed
+
+- Corrective pull-request operations no longer act on stale pull-request state.
+  Apply, auto-push and auto-reply check the pull request's state when they run
+  and refuse a merged, closed or unavailable pull request, naming the state and
+  the supported continuation. A refusal tells "nothing was changed" apart from
+  "fixes were produced and kept in the checkout, but not pushed". Publication is
+  refused when pull-request discovery disagrees with the Task's linked pull
+  request, and PR review replies are posted only after the remote publication
+  is verified.
+- A diff load that finishes after the drawer was left, or after the candidate
+  changed, no longer replaces what is on screen.
+- The Human Review approval message no longer contradicts a recorded Human
+  approval.
+- CodeRabbit CLI reviews work again, and a failed review is reported.
+- Pull-request status checks stop at shutdown, and a Task linked only by its
+  pull-request URL is polled until GitHub reports the pull request merged or
+  closed.
+- The integrated terminal no longer passes on XDG base-directory variables
+  redirected for the SlashIt process, so its shell resolves the user's own
+  configuration and tools.
+- Workspace Home refreshes after a rename or a root change, and a stale
+  Workspace recovers instead of breaking its panel.
+- Board scrolling stays within the window again. A Kanban card's action tabs sit
+  below the card and stay out of its drag image. Clicks reach the Project
+  organizer again, and its name field keeps focus while the rail updates.
+- The update notice keeps its actions on one line and shows dates in local
+  time.
+- The installation guide, the README and the new quickstart were corrected and
+  completed: the 0.0.4 asset list, the provider a first Task needs, stopping
+  the daemon before starting the desktop app, the `slashitd` command, the
+  backup procedure for existing installations, and Linux artifacts being
+  x86-64 only.
+
+### Known issues
+
+- **A board can be unreadable by 0.0.4.** A board this version writes loads in
+  0.0.4 without loss as long as none of its Tasks uses a field this version
+  added. Once one Task uses such a field, for example a saved pull-request
+  description, an agent review or delivery request, continuation instructions,
+  or a candidate-recovery, supersession or delivery-disposition record, 0.0.4
+  refuses that Project's whole board at startup, loads none of its Tasks and
+  saves nothing to it. The file is not changed, so the data is preserved, not
+  destroyed. Other Projects are unaffected. Project settings this version
+  added, such as the Coordinator model or the auto-push default, are ignored
+  by 0.0.4. Back up your SlashIt data before you install this version (see
+  [Your data](docs/installation.md#your-data)). Restoring that backup to go
+  back to 0.0.4 does **not** preserve work created after the upgrade: Tasks,
+  Runs and review records created with this version are not in it. The
+  rollback procedure has not been tested with a 0.0.4 binary.
+- **Activity can be lost on a downgrade.** A Task's Activity can exceed 200
+  entries, because lifecycle milestones are kept. An older build keeps such a
+  board as it is until it records a new Activity entry. Then it removes the
+  oldest tool entries first, and the oldest entries of any kind when none is a
+  tool entry.
+- **The Linux AppImage may fail to start.** This release keeps the mitigation for
+  [issue #269](https://github.com/BarraDev/slashit/issues/269). The official
+  artifact of this release has not been validated yet, and the bundled WebKitGTK
+  version of this release's build has not been confirmed.
+- **The AppImage's Git over HTTPS fix is not yet confirmed** in a packaged build.
+- **Terminal processes inherit a reduced realtime-priority limit.** While the
+  mitigation is active, the SlashIt GUI process and the terminals and agents it
+  starts have a soft `RLIMIT_RTPRIO` of 0. The hard limit is unchanged. The
+  `slashitd` daemon and the `slashit` command-line client do not apply it.
+- **The upstream WebKitGTK behavior is not fixed.** The mitigation works in
+  SlashIt's own process.
+- **The installers are not code-signed.** Windows SmartScreen and macOS
+  Gatekeeper warn on first launch. The updater's signatures are a different
+  mechanism and do not remove those warnings.
+- **Installation and launch are not verified on every platform.** The release
+  guide lists what was checked for each file, and treats an unverified platform as
+  untested.
+- **Updates have not been run end to end for this version.** An update interrupted
+  by a crash or a power loss has not been tested.
+- **Media playback was not tested for this build.**
+- The product acceptance checks use fake agent providers. A real agent provider
+  has not been run against this build.
 
 ## [0.0.4]
 
@@ -446,8 +676,9 @@ Known gaps in this prerelease:
 - The product acceptance checks use fake agent providers. A real provider has
   not been run against this build.
 
+[0.0.5]: https://github.com/BarraDev/slashit/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/BarraDev/slashit/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/BarraDev/slashit/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/BarraDev/slashit/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/BarraDev/slashit/releases/tag/v0.0.1
-[Unreleased]: https://github.com/BarraDev/slashit/compare/v0.0.4...HEAD
+[Unreleased]: https://github.com/BarraDev/slashit/compare/v0.0.5...HEAD

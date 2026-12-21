@@ -359,6 +359,8 @@ pub async fn create_task_from_issue(
         gitlab_issue_url: None,
         linear_ticket_id: None,
         jira_issue_key: None,
+        pr_description: None,
+        pr_description_for: None,
         pr_url: None,
         external_refs: vec![ExternalRef::GithubIssue {
             url: format!("https://github.com/{}/issues/{}", repo, issue_number),

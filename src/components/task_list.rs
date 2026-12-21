@@ -12,7 +12,7 @@ use crate::components::board_prefs::{BoardPrefs, CardDensity};
 use crate::components::done_window::DoneWindowFooter;
 use crate::components::kanban::{column_title, menu_anchor};
 use crate::components::task_sort::{compare_tasks, TaskSort};
-use crate::components::task_card::{CategoryBadge, CompactPhaseIndicator, CompactProgressBar, PriorityBadge};
+use crate::components::task_card::{CategoryBadge, CompactPhaseIndicator, CompactProgressBar, PriorityBadge, listed_progress};
 use crate::components::task_context_menu::MoreVerticalIcon;
 use crate::models::{Task, TaskStatus};
 
@@ -169,7 +169,10 @@ fn TaskRow(
                 <>
                     <td class=CELL>{task.with(|t| view! { <CompactPhaseIndicator phase=t.phase.clone() /> })}</td>
                     <td class="px-3 py-2 align-middle border-b border-white/[0.06] min-w-[140px]">
-                        {task.with(|t| view! { <CompactProgressBar progress=t.overall_progress /> })}
+                        {task.with(|t| match listed_progress(&t.status, &t.phase, t.overall_progress) {
+                            Some(progress) => view! { <CompactProgressBar progress=progress /> }.into_any(),
+                            None => view! { <span class="text-xs text-white/40" aria-label="No measured progress">"\u{2014}"</span> }.into_any(),
+                        })}
                     </td>
                 </>
             })}

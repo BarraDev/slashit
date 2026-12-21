@@ -426,19 +426,80 @@ pub async fn refresh_pr_status(task_id: String) -> Result<Vec<crate::models::PrS
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+/// The identities a person acknowledges when a merged pull request's head
+/// evolved past the approved work. Sent back exactly as previewed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EvolvedAcknowledgment {
+    pub approved_commit: String,
+    #[serde(default)]
+    pub published_commit: Option<String>,
+    pub merged_head: String,
+    pub merge_commit: String,
+}
+
+/// What the backend verified about an evolved merge, shown before the person
+/// acknowledges it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct EvolvedAcknowledgmentPreview {
+    pub acknowledgment: EvolvedAcknowledgment,
+    #[serde(default)]
+    pub differing_paths: Vec<String>,
+    pub task_branch_tip: Option<String>,
+}
+
 /// Ask SlashIt to reverify a merged delivery before finishing its Task. The
 /// backend reads current GitHub state and rechecks the approved content and
 /// Task ownership; the drawer displays this as a separate Human action.
+/// `acknowledgment` is the person's explicit confirmation of an evolved merge.
 pub async fn reconcile_merged_delivery(
     task_id: String,
     pr_url: Option<String>,
+    acknowledgment: Option<EvolvedAcknowledgment>,
 ) -> Result<crate::models::Task, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+        "taskId": task_id,
+        "prUrl": pr_url,
+        "acknowledgment": acknowledgment,
+    }))
+    .unwrap();
+    let response = invoke("reconcile_merged_delivery", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// Verify against fresh GitHub evidence that a merged Task's approved work
+/// evolved and was integrated. Writes nothing.
+pub async fn preview_merged_acknowledgment(
+    task_id: String,
+    pr_url: Option<String>,
+) -> Result<EvolvedAcknowledgmentPreview, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({
         "taskId": task_id,
         "prUrl": pr_url,
     }))
     .unwrap();
-    let response = invoke("reconcile_merged_delivery", args).await?;
+    let response = invoke("preview_merged_acknowledgment", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// Close a Task without delivery: its pull request closed unmerged
+/// (`confirmed_head` is the head the person was shown), or it links none and
+/// is cancelled, or superseded when `superseded_by` names the replacement.
+pub async fn close_task_without_delivery(
+    task_id: String,
+    pr_url: Option<String>,
+    confirmed_head: Option<String>,
+    reason: String,
+    superseded_by: Option<String>,
+) -> Result<crate::models::Task, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({
+        "taskId": task_id,
+        "prUrl": pr_url,
+        "confirmedHead": confirmed_head,
+        "reason": reason,
+        "supersededBy": superseded_by,
+    }))
+    .unwrap();
+    let response = invoke("close_task_without_delivery", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
@@ -597,4 +658,40 @@ pub async fn apply_stack_supersession(task_id: String, preview: &StackSupersessi
     .unwrap();
     invoke("apply_stack_supersession", args).await?;
     Ok(())
+}
+
+/// What a pull request opened now would publish, and whether it can.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PrDescriptionPreview {
+    pub text: String,
+    /// An unedited agent proposal.
+    pub generated: bool,
+    /// Written for another commit than the branch is at now.
+    pub stale: bool,
+}
+
+/// Exactly the description a pull request opened now would get. Reads only.
+pub async fn preview_pr_description(task_id: String) -> Result<PrDescriptionPreview, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+    let response = invoke("preview_pr_description", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// Ask for a description to be prepared for the branch as it is now. One short
+/// read-only agent run; `replace` allows it to replace text the person saved.
+pub async fn generate_pr_description(task_id: String, replace: bool) -> Result<PrDescriptionPreview, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "replace": replace })).unwrap();
+    let response = invoke("generate_pr_description", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+/// Save (or clear, with `None`) the person's public pull request description.
+/// Refused by the backend once a pull request is linked.
+pub async fn set_task_pr_description(
+    task_id: String,
+    text: Option<String>,
+) -> Result<Option<crate::models::Task>, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "text": text })).unwrap();
+    let response = invoke("set_task_pr_description", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }

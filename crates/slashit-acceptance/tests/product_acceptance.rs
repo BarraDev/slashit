@@ -857,8 +857,8 @@ async fn fail_and_retry_in_the_drawer(
         );
     }
     await_drawer_status(driver, "humanreview").await?;
-    // Human Review opens the Changes tab, which holds no output lines; read the
-    // output from its own tab, as the person would.
+    // Human Review opens to its overview, not the Output tab; read the output
+    // from its own tab, as the person would.
     ui::visible(driver, DRAWER_OUTPUT_TAB)
         .await?
         .click()

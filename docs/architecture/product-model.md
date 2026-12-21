@@ -33,7 +33,12 @@ implementation-neutral product term.
 **JJ workspace.** A Jujutsu concept: an additional working copy of a
 Jujutsu repository. It is **not** a Task Checkout backend. SlashIt's
 Jujutsu integration (status and change operations such as new, describe and
-abandon) is separate from Task Checkouts.
+abandon) is separate from Task Checkouts. Jujutsu support is experimental and
+disabled by default (feature flag `experimental_jj`, Settings > Jujutsu). With
+it off, SlashIt still recognizes a Jujutsu repository, but never runs `jj`,
+never initializes one, and refuses Task Checkouts in it with a message naming
+the flag; it does not apply Git semantics to the workspace or convert it.
+Git is the supported workflow.
 
 **Developer workspace.** The isolated checkout a maintainer or agent uses
 while developing SlashIt itself, normally a JJ workspace. It is part of the

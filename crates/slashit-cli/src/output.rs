@@ -203,6 +203,112 @@ pub fn print_features(data: &serde_json::Value) {
     }
 }
 
+pub fn print_storage(data: &serde_json::Value) {
+    match storage_report(data) {
+        Some(report) => print!("{report}"),
+        None => print_raw(data),
+    }
+}
+
+/// Bytes as MiB or GiB, for a column.
+fn human_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else {
+        format!("{:.1} MiB", b / MIB)
+    }
+}
+
+/// The text `slashit storage` prints for a `StorageStatus`, or `None` when the
+/// answer does not have that shape. Formats the figures the instance computed;
+/// it adds no measurement of its own.
+fn storage_report(data: &serde_json::Value) -> Option<String> {
+    let measuring = data.get("measuring")?.as_bool()?;
+    let mut out = String::from("SlashIt storage\n---------------\n");
+    if measuring {
+        out.push_str("A measurement is running now.\n");
+    }
+    if let Some(error) = data.get("last_error").and_then(|e| e.as_str()) {
+        out.push_str(&format!("Last measurement failed: {}\n", escape_terminal(error)));
+    }
+    let summary = match data.get("summary") {
+        Some(s) if !s.is_null() => s,
+        _ => {
+            out.push_str("No measurement has been taken yet.\n");
+            return Some(out);
+        }
+    };
+
+    let bytes = |key: &str| summary.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let row = |label: &str, value: String| format!("  {label:<30}{value}\n");
+
+    out.push_str(&format!(
+        "Measured:  {} ({} ms)\n",
+        escape_terminal(summary.get("measured_at").and_then(|v| v.as_str()).unwrap_or("unknown time")),
+        bytes("duration_ms"),
+    ));
+    match summary.get("filesystem").filter(|f| f.is_object()) {
+        Some(fs) => {
+            let total = fs.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let free = fs.get("available_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let pressure = summary.get("pressure").and_then(|v| v.as_str()).unwrap_or("unknown");
+            out.push_str(&format!(
+                "Filesystem: {} free of {} (pressure: {pressure})\n",
+                human_bytes(free),
+                human_bytes(total),
+            ));
+        }
+        None => {
+            let reason = summary
+                .get("filesystem_error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("not measured");
+            out.push_str(&format!("Filesystem: unavailable ({})\n", escape_terminal(reason)));
+        }
+    }
+    out.push_str("SlashIt-owned:\n");
+    out.push_str(&row("total", human_bytes(bytes("slashit_owned_bytes"))));
+    out.push_str(&row("active Task Checkouts", human_bytes(bytes("active_workspace_bytes"))));
+    out.push_str(&row("rebuildable (build, cache)", human_bytes(bytes("rebuildable_bytes"))));
+    out.push_str(&row(
+        "reclaimable (informational)",
+        human_bytes(bytes("reclaimable_bytes")),
+    ));
+    out.push_str(&row("unclassified under SlashIt", human_bytes(bytes("unknown_managed_bytes"))));
+    out.push_str(&row(
+        "external Task Checkouts",
+        summary.get("external_checkouts").and_then(|v| v.as_u64()).unwrap_or(0).to_string(),
+    ));
+    if summary.get("incomplete").and_then(|v| v.as_bool()) == Some(true) {
+        out.push_str("Some consumers were not fully measured: every total above is a lower bound.\n");
+    }
+
+    let consumers = summary.get("largest_consumers").and_then(|v| v.as_array());
+    if let Some(consumers) = consumers.filter(|c| !c.is_empty()) {
+        out.push_str("Largest consumers:\n");
+        for c in consumers.iter().take(10) {
+            let label = c.get("label").and_then(|v| v.as_str()).unwrap_or("?");
+            let size = c.get("bytes").and_then(|v| v.as_u64()).map(human_bytes);
+            let class = c.get("classification").and_then(|v| v.as_str()).unwrap_or("?");
+            let flag = if c.get("reclaimable").and_then(|v| v.as_bool()) == Some(true) {
+                " [reclaimable, informational]"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  {:>10}  {:<20} {}{flag}\n",
+                size.unwrap_or_else(|| "unmeasured".to_string()),
+                escape_terminal(class),
+                escape_terminal(&truncate(label, 60)),
+            ));
+        }
+    }
+    Some(out)
+}
+
 /// One free-text value made safe to print into a terminal.
 ///
 /// Everything this report echoes that the Task, the provider or a run shaped —
@@ -882,6 +988,110 @@ mod runs_report_tests {
     #[test]
     fn an_error_line_escapes_the_message() {
         assert_eq!(error_line("bad\x1b[2J"), "Error: bad\\u{1b}[2J");
+    }
+}
+
+#[cfg(test)]
+mod storage_report_tests {
+    use super::storage_report;
+    use serde_json::json;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// The `StorageStatus` shape the instance serves, with one measurement.
+    fn measured() -> serde_json::Value {
+        json!({
+            "summary": {
+                "measured_at": "2026-12-19T10:00:00Z",
+                "duration_ms": 42,
+                "filesystem": {"total_bytes": 500 * GIB, "available_bytes": 120 * GIB},
+                "filesystem_error": null,
+                "pressure": "normal",
+                "thresholds": {"warning_below_bytes": 120 * GIB, "critical_below_bytes": 40 * GIB},
+                "slashit_owned_bytes": 3 * GIB,
+                "active_workspace_bytes": GIB,
+                "rebuildable_bytes": 2 * GIB,
+                "reclaimable_bytes": GIB,
+                "unknown_managed_bytes": 0,
+                "incomplete": true,
+                "links_not_followed": 0,
+                "mounts_not_entered": 0,
+                "external_checkouts": 2,
+                "largest_consumers": [{
+                    "kind": "build_output",
+                    "label": "task \u{1b}[31mred\u{1b}[0m build",
+                    "detail": null,
+                    "bytes": 2 * GIB,
+                    "classification": "rebuildable",
+                    "lifecycle": null,
+                    "reclaimable": true,
+                    "measurement": {"state": "measured"}
+                }],
+                "unmeasured": []
+            },
+            "measuring": false,
+            "last_error": null
+        })
+    }
+
+    #[test]
+    fn a_measured_status_prints_the_figures_it_holds() {
+        let report = storage_report(&measured()).expect("a StorageStatus");
+        assert!(report.contains("Measured:  2026-12-19T10:00:00Z (42 ms)"), "{report}");
+        assert!(report.contains("120.0 GiB free of 500.0 GiB (pressure: normal)"), "{report}");
+        let row = |label: &str| {
+            report
+                .lines()
+                .find(|l| l.trim_start().starts_with(label))
+                .unwrap_or_else(|| panic!("no {label} row in {report}"))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(row("total"), "total 3.0 GiB");
+        assert_eq!(row("active Task Checkouts"), "active Task Checkouts 1.0 GiB");
+        assert_eq!(row("reclaimable (informational)"), "reclaimable (informational) 1.0 GiB");
+        assert_eq!(row("external Task Checkouts"), "external Task Checkouts 2");
+        assert!(report.contains("every total above is a lower bound"), "{report}");
+        assert!(report.contains("[reclaimable, informational]"), "{report}");
+    }
+
+    #[test]
+    fn consumer_labels_are_escaped_before_printing() {
+        let report = storage_report(&measured()).expect("a StorageStatus");
+        assert!(!report.contains('\u{1b}'), "a raw escape reached the terminal: {report:?}");
+        assert!(report.contains("task \\u{1b}[31mred"), "{report}");
+    }
+
+    #[test]
+    fn no_measurement_says_so_without_inventing_figures() {
+        let status = json!({"summary": null, "measuring": false, "last_error": null});
+        let report = storage_report(&status).expect("a StorageStatus");
+        assert_eq!(report, "SlashIt storage\n---------------\nNo measurement has been taken yet.\n");
+    }
+
+    #[test]
+    fn a_running_or_failed_measurement_is_reported() {
+        let status = json!({"summary": null, "measuring": true, "last_error": "statvfs failed"});
+        let report = storage_report(&status).expect("a StorageStatus");
+        assert!(report.contains("A measurement is running now."), "{report}");
+        assert!(report.contains("Last measurement failed: statvfs failed"), "{report}");
+    }
+
+    #[test]
+    fn a_filesystem_that_could_not_be_asked_is_named_as_such() {
+        let mut status = measured();
+        status["summary"]["filesystem"] = serde_json::Value::Null;
+        status["summary"]["filesystem_error"] = json!("statvfs failed");
+        status["summary"]["pressure"] = serde_json::Value::Null;
+        let report = storage_report(&status).expect("a StorageStatus");
+        assert!(report.contains("Filesystem: unavailable (statvfs failed)"), "{report}");
+    }
+
+    #[test]
+    fn anything_else_is_not_a_storage_status() {
+        assert!(storage_report(&json!({"unrelated": true})).is_none());
+        assert!(storage_report(&json!([1, 2, 3])).is_none());
     }
 }
 

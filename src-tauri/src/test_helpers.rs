@@ -1003,6 +1003,8 @@ pub fn create_test_task(title: &str) -> Task {
         gitlab_issue_url: None,
         linear_ticket_id: None,
         jira_issue_key: None,
+        pr_description: None,
+        pr_description_for: None,
         pr_url: None,
         external_refs: Vec::new(),
         qa_signoff: None,
@@ -1160,6 +1162,7 @@ pub fn create_test_pr_review_setup() -> (Task, crate::domain::task::PrReviewPlan
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
         analyzed_at: None,
+        analyzed_pr_state: None,
         human_edit_revision: 0,
     };
 

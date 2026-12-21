@@ -131,6 +131,7 @@ pub async fn dispatch(req: IpcRequest, ctx: &IpcContext, peer: &PeerContext) -> 
         IpcRequest::Resume { operation } => Dispatch::reply(handle_resume(ctx, operation)),
         IpcRequest::Features => Dispatch::reply(handle_features(ctx).await),
         IpcRequest::Ping => Dispatch::reply(handle_ping(ctx, peer)),
+        IpcRequest::StorageStatus => Dispatch::reply(handle_storage_status(ctx)),
         IpcRequest::ExportProject { project_id, path } => {
             Dispatch::reply(handle_export_project(ctx, project_id, path).await)
         }
@@ -1480,6 +1481,15 @@ async fn handle_move_task(ctx: &IpcContext, task_id: String, status: String) -> 
         if current == Some(crate::domain::TaskStatus::HumanReview) {
             return IpcResponse::error(CLI_FROM_HUMAN_REVIEW_REFUSAL.to_string());
         }
+        if let Some(refusal) = ctx
+            .tasks
+            .read()
+            .await
+            .get(&task_uuid)
+            .and_then(crate::domain::Task::done_move_refusal)
+        {
+            return IpcResponse::error(refusal);
+        }
         return match crate::lifecycle::terminalize_leased(
             terminalize_ctx(ctx),
             task_uuid,
@@ -2099,6 +2109,21 @@ fn handle_ping(ctx: &IpcContext, peer: &PeerContext) -> IpcResponse {
         admission_control: true,
     };
     IpcResponse::success(serde_json::to_value(info).unwrap_or_default())
+}
+
+/// The storage accounting the desktop Storage view shows.
+///
+/// This is the same read as the desktop's `get_storage_usage`: the latest
+/// measurement, without measuring. The filesystem is not asked and nothing is
+/// refreshed, so an answer is `summary: null` until a measurement has run.
+fn handle_storage_status(ctx: &IpcContext) -> IpcResponse {
+    match ctx.app.as_deref() {
+        Some(app) => {
+            let status = app.state().storage_accounting.status();
+            IpcResponse::success(serde_json::to_value(status).unwrap_or_default())
+        }
+        None => IpcResponse::error("This instance cannot report storage."),
+    }
 }
 
 // --- Helper functions ---
@@ -2907,6 +2932,81 @@ mod lifecycle_ownership {
 
         assert!(answer.ok, "{answer:?}");
         assert!(!executor.stop_pending_for_test(task_id), "the move supersedes the Stop");
+    }
+
+    /// Done from PR Created is refused while the pull request's delivery is
+    /// unresolved, and the Task is left exactly as it was.
+    #[tokio::test]
+    async fn ipc_move_to_done_from_pr_created_is_refused_while_delivery_is_unresolved() {
+        let (_tmp, ctx) = test_ctx().await;
+        let task_id = seed(&ctx, TaskStatus::PrCreated).await;
+        let url = "https://github.com/BarraDev/slashit/pull/9".to_string();
+        {
+            let mut tasks = ctx.tasks.write().await;
+            let t = tasks.get_mut(&task_id).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(crate::domain::task::ExternalRef::GithubPr {
+                url,
+                number: 9,
+                repo: "BarraDev/slashit".into(),
+                state: Some("OPEN".into()),
+                merge_commit: None,
+            });
+        }
+        let answer = dispatch(
+            IpcRequest::MoveTask { task_id: task_id.to_string(), status: "done".to_string() },
+            &ctx,
+            &peer(),
+        )
+        .await
+        .response;
+        assert!(!answer.ok, "{answer:?}");
+        assert!(format!("{answer:?}").contains("delivery is not resolved"), "{answer:?}");
+        assert_eq!(ctx.tasks.read().await[&task_id].status, TaskStatus::PrCreated);
+    }
+
+    /// A merged pull request does not authorize Done while its Rule D hold is
+    /// unresolved, and a merged reference to another pull request never does.
+    #[tokio::test]
+    async fn ipc_move_to_done_is_refused_for_a_held_merge_and_an_unrelated_merged_pr() {
+        let (_tmp, ctx) = test_ctx().await;
+        let url = "https://github.com/BarraDev/slashit/pull/9".to_string();
+        let merged_ref = |url: &str, number: u32| crate::domain::task::ExternalRef::GithubPr {
+            url: url.to_string(),
+            number,
+            repo: "BarraDev/slashit".into(),
+            state: Some("MERGED".into()),
+            merge_commit: None,
+        };
+        let held = seed(&ctx, TaskStatus::PrCreated).await;
+        let unrelated = seed(&ctx, TaskStatus::PrCreated).await;
+        {
+            let mut tasks = ctx.tasks.write().await;
+            let t = tasks.get_mut(&held).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(merged_ref(&url, 9));
+            t.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: url.clone(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            let t = tasks.get_mut(&unrelated).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs.push(merged_ref("https://github.com/BarraDev/slashit/pull/3", 3));
+        }
+        for id in [held, unrelated] {
+            let answer = dispatch(
+                IpcRequest::MoveTask { task_id: id.to_string(), status: "done".to_string() },
+                &ctx,
+                &peer(),
+            )
+            .await
+            .response;
+            assert!(!answer.ok, "{answer:?}");
+            assert!(format!("{answer:?}").contains("delivery is not resolved"), "{answer:?}");
+            assert_eq!(ctx.tasks.read().await[&id].status, TaskStatus::PrCreated);
+        }
     }
 
     #[tokio::test]
@@ -6781,5 +6881,131 @@ mod pr_comment_review_read {
                 .response;
             assert!(!reply.ok);
         }
+    }
+}
+
+#[cfg(test)]
+mod storage_status_tests {
+    use super::*;
+    use crate::domain::storage_usage::{FilesystemSpace, PressurePolicy, StorageSummary, GIB};
+    use crate::storage_accounting::StorageAccounting;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct StorageApp(crate::AppState);
+
+    impl crate::ipc::server::AppAccess for StorageApp {
+        fn state(&self) -> &crate::AppState {
+            &self.0
+        }
+
+        fn shows_requests_to_a_person(&self) -> bool {
+            false
+        }
+    }
+
+    fn peer() -> PeerContext {
+        PeerContext {
+            endpoint: slashit_ipc::Endpoint::Unix {
+                path: std::path::PathBuf::from("/nonexistent-for-tests"),
+            },
+            os_verified: true,
+        }
+    }
+
+    fn summary() -> StorageSummary {
+        let space = FilesystemSpace {
+            total_bytes: 500 * GIB,
+            available_bytes: 120 * GIB,
+        };
+        StorageSummary {
+            measured_at: chrono::Utc::now(),
+            duration_ms: 7,
+            filesystem: Some(space),
+            filesystem_error: None,
+            pressure: Some(PressurePolicy::default().classify(space)),
+            thresholds: Some(PressurePolicy::default().thresholds(500 * GIB)),
+            slashit_owned_bytes: 3 * GIB,
+            active_workspace_bytes: GIB,
+            rebuildable_bytes: 2 * GIB,
+            reclaimable_bytes: GIB,
+            unknown_managed_bytes: 0,
+            incomplete: false,
+            links_not_followed: 0,
+            mounts_not_entered: 0,
+            external_checkouts: 0,
+            largest_consumers: Vec::new(),
+            unmeasured: Vec::new(),
+        }
+    }
+
+    /// A state whose storage accounting counts its measurements, so a test
+    /// can tell a read from a measurement.
+    async fn app_state(measurements: Arc<AtomicUsize>) -> (tempfile::TempDir, crate::AppState) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = Arc::new(crate::config::paths::AppPaths::with_roots(
+            tmp.path().join("config"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            tmp.path().join("runtime"),
+        ));
+        let (mut state, _report) = crate::app_core::build_state_with_paths(paths)
+            .await
+            .expect("state should build under a fresh tempdir");
+        state.storage_accounting = Arc::new(StorageAccounting::new(Box::new(move || {
+            let measurements = measurements.clone();
+            Box::pin(async move {
+                measurements.fetch_add(1, Ordering::SeqCst);
+                Ok(summary())
+            })
+        })));
+        (tmp, state)
+    }
+
+    async fn storage(ctx: &IpcContext) -> IpcResponse {
+        dispatch(IpcRequest::StorageStatus, ctx, &peer()).await.response
+    }
+
+    #[tokio::test]
+    async fn reports_the_held_measurement_and_never_measures() {
+        let measurements = Arc::new(AtomicUsize::new(0));
+        let (_tmp, state) = app_state(measurements.clone()).await;
+        let mut ctx = crate::test_helpers::ipc_test_context(state.paths.clone());
+        let app = Arc::new(StorageApp(state));
+        ctx.app = Some(app.clone());
+
+        let before = storage(&ctx).await;
+        assert!(before.ok, "{:?}", before.error);
+        assert!(before.data["summary"].is_null(), "nothing measured yet");
+        assert_eq!(before.data["measuring"], false);
+        assert_eq!(measurements.load(Ordering::SeqCst), 0, "a read must not measure");
+
+        app.0.storage_accounting.refresh().await;
+        let reply = storage(&ctx).await;
+        assert!(reply.ok, "{:?}", reply.error);
+        assert_eq!(measurements.load(Ordering::SeqCst), 1, "only the refresh measured");
+        assert_eq!(reply.data["summary"]["slashit_owned_bytes"], 3 * GIB);
+        assert_eq!(reply.data["summary"]["pressure"], "normal");
+        assert_eq!(reply.data["summary"]["filesystem"]["available_bytes"], 120 * GIB);
+        assert_eq!(
+            reply.data,
+            serde_json::to_value(app.0.storage_accounting.status()).unwrap(),
+            "the answer is the service's own StorageStatus, unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_instance_without_application_state_refuses() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = Arc::new(crate::config::paths::AppPaths::with_roots(
+            tmp.path().join("config"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            tmp.path().join("runtime"),
+        ));
+        let ctx = crate::test_helpers::ipc_test_context(paths);
+        let reply = storage(&ctx).await;
+        assert!(!reply.ok);
+        assert!(reply.error.is_some());
     }
 }

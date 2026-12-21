@@ -321,7 +321,7 @@ mod tests {
         use PrCommentReviewHeadState::{Current, Stale, Unavailable, Unknown};
 
         async fn gh_answering(head: &str) -> FakeProgram {
-            FakeProgram::install("gh", &format!("printf '%s' '{{\"headRefOid\":\"{head}\"}}'"))
+            FakeProgram::install("gh", &format!("printf '%s' '{{\"headRefOid\":\"{head}\",\"state\":\"OPEN\"}}'"))
                 .await
         }
 

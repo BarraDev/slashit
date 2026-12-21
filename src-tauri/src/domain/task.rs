@@ -10,6 +10,13 @@ pub use slashit_activity::{
     Column as ActivityColumn, Entry as ActivityEntry, Kind as ActivityKind,
 };
 
+/// The state recorded on a pull request reference when GitHub was heard to
+/// have merged it while the Task was outside the delivery lifecycle. It is
+/// information only: no reader treats it as `MERGED`, so it consumes no Rule D
+/// delivery evaluation, completes nothing and does not make the merge final.
+/// A later real merged reading, judged by Rule D, replaces it.
+pub const PR_STATE_MERGE_OBSERVED: &str = "MERGED_OBSERVED";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "ref_type", deny_unknown_fields)]
 pub enum ExternalRef {
@@ -129,6 +136,17 @@ pub struct Task {
     pub project_id: Uuid,
     pub title: String,
     pub description: Option<String>,
+    /// The text a person wrote for the public pull request description. Kept
+    /// apart from `description`, which is the Worker's internal instruction and
+    /// is never published. Absent on records written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_description: Option<String>,
+    /// The commit an agent-prepared `pr_description` describes. Present only
+    /// while the text is the unedited proposal; a person's edit makes it theirs
+    /// and clears it. A description bound to another commit than the one being
+    /// published is refused, never published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_description_for: Option<String>,
     pub status: TaskStatus,
     /// The configured model policy: a model identifier, or an empty or
     /// `"default"` value for provider default. Only a person's explicit
@@ -1215,6 +1233,8 @@ impl Task {
             gitlab_issue_url: new.gitlab_issue_url,
             linear_ticket_id: new.linear_ticket_id,
             jira_issue_key: None,
+            pr_description: None,
+            pr_description_for: None,
             pr_url: None,
             external_refs: Vec::new(),
             qa_signoff: None,
@@ -1459,6 +1479,53 @@ impl Task {
                 ExternalRef::GithubPr { url, .. } => Some(url.as_str()),
                 _ => None,
             })
+        })
+    }
+
+    /// Whether the authoritative pull request of this Task is recorded as
+    /// merged. A merged reference to some other pull request proves nothing.
+    pub fn pr_recorded_merged(&self) -> bool {
+        let Some(authoritative) = self.authoritative_pr_url() else {
+            return false;
+        };
+        self.external_refs.iter().any(|r| {
+            matches!(
+                r,
+                ExternalRef::GithubPr { url, state: Some(s), .. }
+                    if s.eq_ignore_ascii_case("MERGED")
+                        && crate::pr_status::same_pr_url(url, authoritative)
+            )
+        })
+    }
+
+    /// Why a person's plain move of this Task to Done is refused, or `None`.
+    ///
+    /// A Task in PR Created whose delivery is unresolved (a linked pull
+    /// request not recorded as merged, an unsettled publication, or a pull
+    /// request request whose outcome is unknown) has not delivered anything,
+    /// so Done would claim it did. Merged deliveries finish through Rule D or
+    /// reconciliation; a pull request closed unmerged is closed through
+    /// `close_task_without_delivery`. Other columns, and local completion
+    /// (which reaches Done from Human Review), are not judged here.
+    pub fn done_move_refusal(&self) -> Option<String> {
+        if self.status != TaskStatus::PrCreated {
+            return None;
+        }
+        let unsettled = self.pr_create_unconfirmed.is_some()
+            || self
+                .pr_publication
+                .as_ref()
+                .is_some_and(|p| p.needs_reconciliation());
+        let unresolved_pr = self.authoritative_pr_url().is_some() && !self.pr_recorded_merged();
+        // A recorded merge does not prove verified delivery while the hold
+        // that says the merged evidence disagrees is still unresolved.
+        let held = self.merged_delivery_hold.is_some();
+        (unsettled || unresolved_pr || held).then(|| {
+            "This Task's delivery is not resolved: its authoritative pull request is not recorded as merged, or a \
+             merged delivery is held unverified. Done would claim a delivery that did not happen. Wait for the merge, reconcile a \
+             merged delivery, or close the Task without delivery with a reason. Nothing was \
+             changed."
+                .to_string()
         })
     }
 
@@ -1840,6 +1907,11 @@ pub struct PrReviewPlan {
     /// When the analysis that recorded `analyzed_head_oid` ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The pull request's state (`OPEN`, `MERGED` or `CLOSED`) when this plan
+    /// was analyzed. Informational: Apply reads the state again at mutation
+    /// time and never trusts this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzed_pr_state: Option<String>,
     /// Counts the saved writes that changed a Human override. A copy of the
     /// plan whose count differs from the stored one was loaded before such a
     /// write and is refused, so it cannot silently drop or replace the

@@ -396,6 +396,9 @@ pub struct PrReviewPlan {
     pub analyzed_head_oid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Mirrors the backend field: the PR state when the plan was analyzed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzed_pr_state: Option<String>,
     /// Mirrors the backend fields of the same names: the checkout state the
     /// analysis read. They must survive a round trip, because Apply is
     /// refused unless the checkout is still the state the analysis recorded;
@@ -1156,6 +1159,10 @@ pub struct PrStatus {
     pub failing_check_count: u32,
     pub review_decision: Option<ReviewDecision>,
     pub mergeable: Option<Mergeability>,
+    /// The full head commit GitHub reported; what a closed-unmerged
+    /// disposition is confirmed against.
+    #[serde(default)]
+    pub head_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

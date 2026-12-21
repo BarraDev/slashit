@@ -15,7 +15,7 @@
 //! other: the product's own `list_tasks`, the task file, git (the fixture and
 //! its bare `origin`), and the arguments `gh` was called with.
 
-use super::human_review::{await_approval, await_task, click, install_fakes, open_reviewed_drawer, read_task, HR_APPROVE};
+use super::human_review::{await_approval, await_task, click, install_fakes, open_reviewed_drawer, open_reviewed_drawer_to_approve, read_task, HR_APPROVE};
 use super::task_runs::{branch_name_of, create_task, git_commit_exists, git_is_ancestor, git_out, register_project, run_to_review};
 use super::*;
 use slashit_acceptance::fake_gh::FakeGh;
@@ -253,7 +253,7 @@ async fn stack_land_and_restack(
 
     // --- The child's pull request ------------------------------------------------
     open_board(driver, &project_id).await?;
-    open_reviewed_drawer(driver, &child).await?;
+    open_reviewed_drawer_to_approve(driver, &child).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("the drawer offers {label:?}, not Approve & Create PR");
@@ -346,7 +346,7 @@ fn own_work_file_of(task: &ExecutedTask) -> Result<String> {
 async fn approve_and_open_the_pull_request(driver: &WebDriver, task: &ExecutedTask, gh: &FakeGh) -> Result<()> {
     let before = gh.create_attempts()?;
     open_board(driver, &task.project_id).await?;
-    open_reviewed_drawer(driver, task).await?;
+    open_reviewed_drawer_to_approve(driver, task).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("a GitHub project should offer Approve & Create PR, the drawer offers {label:?}");
@@ -387,7 +387,7 @@ async fn refused_until_fresh_approval(
         bail!("the old approval was not retired for the restacked candidate {new_tip}: {now}");
     }
     open_board(driver, &task.project_id).await?;
-    open_reviewed_drawer(driver, task).await?;
+    open_reviewed_drawer_to_approve(driver, task).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("the restacked candidate is not awaiting a fresh approval: {label:?}");
@@ -512,7 +512,7 @@ async fn supersede_and_restack(driver: &WebDriver, gh: &FakeGh, repository: &Git
     // --- A's pull request is refused while B is stacked on it -----------------
     let attempts = gh.create_attempts()?;
     open_board(driver, &project_id).await?;
-    open_reviewed_drawer(driver, &a).await?;
+    open_reviewed_drawer_to_approve(driver, &a).await?;
     let label = await_approval(driver, HR_APPROVE, "the approve action").await?;
     if label != "Approve & Create PR" {
         bail!("the drawer offers {label:?}, not Approve & Create PR");
@@ -621,4 +621,121 @@ fn approved_once(task: &Value) -> bool {
     task.pointer("/human_review/entries")
         .and_then(Value::as_array)
         .is_some_and(|e| e.len() == 1 && e[0].get("decision").and_then(Value::as_str) == Some("approved"))
+}
+
+
+// --- Closing a stacked parent and child without delivery -----------------------
+
+const DISPOSITION_OPEN: &str = "[data-testid=\"task-drawer-disposition-open\"]";
+const DISPOSITION_REASON: &str = "[data-testid=\"task-drawer-disposition-reason\"]";
+const DISPOSITION_SUPERSEDED_BY: &str = "[data-testid=\"task-drawer-disposition-superseded-by\"]";
+const DISPOSITION_REVIEW: &str = "[data-testid=\"task-drawer-disposition-confirm\"]";
+const DISPOSITION_DIALOG_CONFIRM: &str = "[data-testid=\"task-drawer-disposition-dialog-confirm\"]";
+const REPLACEMENT_PR: &str = "https://github.com/slashit-acceptance/fixture/pull/457";
+
+/// A stacked parent and child, both in Human Review with no pull request, are
+/// closed from their drawers as superseded by a replacement. Both keep their
+/// branches and unique work, neither is recorded as delivered or approved on
+/// the other's behalf, and a Task that depends on the child is still refused
+/// its start. Everything is synthetic: nothing here is a real Task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stacked_parent_and_child_are_superseded_from_the_drawer_without_satisfying_a_dependent() {
+    let context = TestContext::new("stack_disposition").expect("harness setup");
+    let outcome = disposition_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn disposition_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (_agent, _gh) = install_fakes(context, &root)?;
+    context.set_child_env(fake_agent::WRITE_OWN_FILE_VAR, "1");
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    let session = context.start_session("stack-disposition").await?;
+    let outcome = supersede_parent_and_child(session.driver(), &repository).await;
+    context.close_session(session, "stack-disposition", &outcome).await?;
+    outcome
+}
+
+/// Close `task` from its drawer as superseded by [`REPLACEMENT_PR`], and
+/// return the Task as the product lists it afterwards.
+async fn supersede_from_the_drawer(driver: &WebDriver, project_id: &str, task: &ExecutedTask) -> Result<Value> {
+    open_board(driver, project_id).await?;
+    open_drawer(driver, &task.id, &task.title).await?;
+    click(driver, DISPOSITION_OPEN, "Cancel or supersede").await?;
+    // A reason is required: the review action is not offered without one.
+    let review = ui::visible(driver, DISPOSITION_REVIEW).await?;
+    if review.is_enabled().await? {
+        bail!("{} can be closed with no reason", task.title);
+    }
+    ui::visible(driver, DISPOSITION_REASON).await?.send_keys("Replaced by the merged delivery").await?;
+    ui::visible(driver, DISPOSITION_SUPERSEDED_BY).await?.send_keys(REPLACEMENT_PR).await?;
+    click(driver, DISPOSITION_REVIEW, "Review and close").await?;
+    click(driver, DISPOSITION_DIALOG_CONFIRM, "the explicit confirmation").await?;
+    await_task(driver, task, "Done after being superseded", |t| status_of(t) == Some("done")).await
+}
+
+fn superseded_without_delivery(task: &Value) -> bool {
+    let entries = task.get("activity").and_then(Value::as_array);
+    let has = |kind: &str| entries.is_some_and(|e| e.iter().any(|e| e.pointer("/kind/type").and_then(Value::as_str) == Some(kind)));
+    has("superseded")
+        && !has("merged_delivery_reconciled")
+        && !has("merged_delivery_acknowledged")
+        && !has("closed_without_delivery")
+}
+
+fn no_approval(task: &Value) -> bool {
+    task.pointer("/human_review/entries")
+        .and_then(Value::as_array)
+        .is_none_or(|e| e.iter().all(|e| e.get("decision").and_then(Value::as_str) != Some("approved")))
+}
+
+async fn supersede_parent_and_child(driver: &WebDriver, repository: &GitFixture) -> Result<()> {
+    let repo = repository.path_buf();
+    let project_id = register_project(driver, repository).await?;
+
+    let (p_id, p_title) = create_task(driver, &project_id, "Disposition parent", &[]).await?;
+    let p = run_to_review(driver, &project_id, &p_id, &p_title).await?;
+    let p_branch = branch_name_of(&read_task(driver, &p).await?)?;
+    let (c_id, c_title) = create_task(driver, &project_id, "Disposition child", &[p_id.as_str()]).await?;
+    let c = run_to_review(driver, &project_id, &c_id, &c_title).await?;
+    let c_task = read_task(driver, &c).await?;
+    let c_branch = branch_name_of(&c_task)?;
+    if c_task.pointer("/branch_origin/parent_branch").and_then(Value::as_str) != Some(p_branch.as_str()) {
+        bail!("the child is not stacked on {p_branch}: {:?}", c_task.get("branch_origin"));
+    }
+    let p_tip = repository.branch_tip(&p_branch)?.context("the parent branch is missing")?;
+    let c_tip = repository.branch_tip(&c_branch)?.context("the child branch is missing")?;
+    let (d_id, d_title) = create_task(driver, &project_id, "Disposition dependent", &[c_id.as_str()]).await?;
+
+    // --- The child, then the parent, are closed as superseded -----------------
+    let c_done = supersede_from_the_drawer(driver, &project_id, &c).await?;
+    let p_done = supersede_from_the_drawer(driver, &project_id, &p).await?;
+    for (name, done) in [("child", &c_done), ("parent", &p_done)] {
+        if !superseded_without_delivery(done) || !no_approval(done) || done.get("pr_url").is_some_and(|v| !v.is_null()) {
+            bail!("the {name} is not recorded as superseded without delivery or approval: {done}");
+        }
+    }
+
+    // --- Unique work is preserved, and nothing was published ------------------
+    if repository.branch_tip(&p_branch)?.as_deref() != Some(p_tip.as_str())
+        || repository.branch_tip(&c_branch)?.as_deref() != Some(c_tip.as_str())
+        || !git_is_ancestor(&repo, &p_tip, &c_tip)?
+    {
+        bail!("closing moved or removed a candidate branch");
+    }
+    if repository.remote_tip(&p_branch).ok().flatten().is_some() || repository.remote_tip(&c_branch).ok().flatten().is_some() {
+        bail!("closing published a branch");
+    }
+
+    // --- A Task depending on the child is not started on it -------------------
+    ui::invoke(driver, "update_task_status", json!({ "taskId": d_id, "status": "in_progress" })).await?;
+    let settled = await_status(driver, &project_id, &d_id, &["human_review", "error", "backlog", "done"]).await?;
+    let message = settled.get("error_message").and_then(Value::as_str).unwrap_or_default();
+    if matches!(status_of(&settled), Some("human_review" | "done")) || !message.contains("closed without") {
+        bail!("{d_title} was started on work that was never delivered: {settled}");
+    }
+    if settled.get("branch_name").is_some_and(|v| !v.is_null()) {
+        bail!("{d_title} got a branch from an undelivered dependency: {settled}");
+    }
+    Ok(())
 }

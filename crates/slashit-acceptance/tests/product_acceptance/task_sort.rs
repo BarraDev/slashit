@@ -63,13 +63,15 @@ async fn sort_journey(driver: &WebDriver) -> Result<()> {
 
     // Priority ascending: Urgent first, Low last. The two Urgent Tasks keep
     // their position order, and so do the two Medium Tasks.
+    // The sort controls sit beside the search and exist only while it is open.
+    press(driver, SEARCH_TOGGLE).await?;
     press(driver, SORT_PRIORITY).await?;
     await_view(
         driver,
         "the Board by priority, ascending",
         Expect {
             layout: "board",
-            query: Value::Null,
+            query: json!(""),
             pressed: &["tasks-sort-priority"],
             direction: "Ascending",
             titles: &[
@@ -91,7 +93,7 @@ async fn sort_journey(driver: &WebDriver) -> Result<()> {
         "the Board by priority, descending",
         Expect {
             layout: "board",
-            query: Value::Null,
+            query: json!(""),
             pressed: &["tasks-sort-priority"],
             direction: "Descending",
             titles: &[

@@ -71,7 +71,9 @@ impl<'de, R: Runtime> CommandArg<'de, R> for GuiMutation {
 /// drains, and nothing waits for them.
 #[cfg(test)]
 const READ_ONLY: &[&str] = &[
+    "preview_merged_acknowledgment",
     "preview_stack_supersession",
+    "preview_pr_description",
     "get_conversation_draft",
     "get_coordinator_observed_model",
     "greet",
