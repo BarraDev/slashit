@@ -29,7 +29,7 @@ more than one SlashIt package at a time.
 verification. `pkgver` is computed by `pkgver()` from `git describe` on the
 newest `v*` tag, for example `0.0.4.r12.gabcdef0`.
 
-- It needs `git`, `rust`, `rust-wasm`, `trunk` and `tauri-cli` to build. The
+- It needs `git`, `rust`, `rust-wasm`, `trunk` and `cargo-tauri` to build. The
   build runs `cargo tauri build --no-bundle -- --locked` with `beforeBuildCommand`
   overridden to `trunk build --release`, and embeds the frontend, then `cargo build --release --locked -p slashit` for
   the command-line client. Trunk downloads its pinned Tailwind CLI and
@@ -59,7 +59,7 @@ clone goes to `SRCDEST`, so reuse the scratch directories below. Run
   option was added after the validation build below and has not been rebuilt.
 
 Validation: a real `makepkg -fd` build (dependency check skipped because the
-host provides `trunk`, `tauri-cli` and the wasm target through mise and rustup
+host provides `trunk`, the `cargo tauri` CLI and the wasm target through mise and rustup
 rather than pacman packages) compiled the frontend, `slashit-ui`, `slashitd` and
 `slashit`. The r93 run produced
 `slashit-git-0.0.4.r93.g8053ef3-1-x86_64.pkg.tar.zst` (23,989,098 bytes),
