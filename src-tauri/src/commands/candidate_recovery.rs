@@ -1692,7 +1692,7 @@ async fn advance(
         if e.is_published() {
             format!("The branch holds the recovered candidate {recovered} and the Task records its base, origin and review arrival, but {e}; apply again to confirm it.")
         } else {
-            format!("The branch holds the recovered candidate {recovered} but the Task's base, origin and review arrival were not recorded ({e}). A review decision blocks the finish unless it approves exactly the recovered candidate; if one does, rolling back is also closed, so resolve that decision first.")
+            format!("The branch holds the recovered candidate {recovered} but the Task's base, origin and review arrival were not recorded ({e}). A review decision that does not approve exactly the recovered candidate blocks the finish. An approval of a different candidate leaves no supported action that clears it; a change request is resolved by rolling the recovery back.")
         }
     })?;
     #[cfg(test)]
