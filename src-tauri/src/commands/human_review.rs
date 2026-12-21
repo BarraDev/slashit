@@ -872,9 +872,6 @@ async fn record_approval(
 
     let task = current(state, task_id).await.ok_or("Task not found")?;
     check_reviewable(&task, "approved")?;
-    if let Some(refusal) = task.candidate_recovery_refusal() {
-        return Err(refusal);
-    }
     match task.human_review.current_decision().map(|e| e.decision) {
         // Asked twice, recorded once.
         Some(HumanReviewDecision::Approved) => return Ok(task),
@@ -1177,6 +1174,12 @@ fn check_reviewable(task: &Task, what: &str) -> Result<(), String> {
         return Err(format!(
             "Only a task in Human Review can be {what}; this one is not in Human Review."
         ));
+    }
+    // Every review decision goes through here: none may land while a recovery
+    // of the candidate is unfinished, so decisions and the recovery's finish
+    // serialize.
+    if let Some(refusal) = task.candidate_recovery_refusal() {
+        return Err(refusal);
     }
     Ok(())
 }
