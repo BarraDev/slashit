@@ -65,6 +65,22 @@ fn tab_for_context(active: SettingsTab, has_project: bool) -> SettingsTab {
     }
 }
 
+/// What the experimental Jujutsu setting presents: the toggle only when the
+/// backend's effective value is known, otherwise the unavailable panel with Retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JjSettingPanel {
+    Toggle,
+    Unavailable,
+}
+
+fn jj_setting_panel(load_error: Option<&str>) -> JjSettingPanel {
+    if load_error.is_some() {
+        JjSettingPanel::Unavailable
+    } else {
+        JjSettingPanel::Toggle
+    }
+}
+
 impl SettingsTab {
     fn title(&self) -> &'static str {
         match self {
@@ -109,6 +125,30 @@ pub fn Settings(
     let (active_tab, set_active_tab) = signal(SettingsTab::General);
 
     let show_about = RwSignal::new(false);
+
+    // Experimental Jujutsu support. Off until the backend says otherwise.
+    let jj_enabled = RwSignal::new(false);
+    let jj_error = RwSignal::new(None::<String>);
+    // One toggle at a time, and the box always shows what the backend reports.
+    let jj_pending = RwSignal::new(false);
+    // None until loaded; Some(error) when the effective value is unknown, so the
+    // unchecked default is never presented as the backend's value.
+    let jj_load_error = RwSignal::new(None::<String>);
+    let jj_loading = RwSignal::new(true);
+    let load_flags = move || {
+        jj_loading.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match crate::services::feature_service::get_feature_flags().await {
+                Ok(flags) => {
+                    jj_enabled.set(crate::services::feature_service::experimental_jj_from(&flags));
+                    jj_load_error.set(None);
+                }
+                Err(e) => jj_load_error.set(Some(e)),
+            }
+            jj_loading.set(false);
+        });
+    };
+    load_flags();
 
     // Repository and Storage act on one Project. Outside Project context they are
     // hidden rather than shown as Workspace settings. A Project removed or
@@ -250,8 +290,60 @@ pub fn Settings(
                                 SettingsTab::Jujutsu => view! {
                                     <div class="space-y-6">
                                         <div>
-                                            <h2 class="text-lg font-semibold text-white/90 mb-4">"Jujutsu Configuration"</h2>
+                                            <h2 class="text-lg font-semibold text-white/90 mb-4">"Jujutsu (experimental)"</h2>
                                             <div class="space-y-4">
+                                                {move || jj_load_error.get().map(|e| view! {
+                                                    <div class="p-4 rounded-xl bg-red-500/10 border border-red-500/20" data-testid="experimental-jj-unavailable">
+                                                        <p class="text-sm text-red-300">"The experimental Jujutsu setting is unavailable: its current value could not be loaded. "{e}</p>
+                                                        <button class="mt-2 text-sm underline text-white/80" data-testid="experimental-jj-retry"
+                                                            prop:disabled=move || jj_loading.get()
+                                                            on:click=move |_| load_flags()>"Retry"</button>
+                                                    </div>
+                                                })}
+                                                <div class="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20"
+                                                    style:display=move || if jj_setting_panel(jj_load_error.get().as_deref()) == JjSettingPanel::Toggle { "block" } else { "none" }>
+                                                    <label class="flex items-start gap-3 cursor-pointer">
+                                                        <input type="checkbox" data-testid="experimental-jj-toggle"
+                                                            prop:checked=move || jj_enabled.get()
+                                                            prop:disabled=move || jj_pending.get()
+                                                            on:change=move |ev| {
+                                                                let wanted = event_target_checked(&ev);
+                                                                if jj_pending.get_untracked() {
+                                                                    return;
+                                                                }
+                                                                jj_pending.set(true);
+                                                                wasm_bindgen_futures::spawn_local(async move {
+                                                                    let result = crate::services::feature_service::set_feature_flag(
+                                                                        crate::services::feature_service::EXPERIMENTAL_JJ, wanted).await;
+                                                                    jj_error.set(result.as_ref().err().cloned());
+                                                                    // A failed or overridden write can still have
+                                                                    // changed what is in force: show the backend's
+                                                                    // value, not the requested one.
+                                                                    let reported = match result {
+                                                                        Ok(flags) => Ok(flags),
+                                                                        Err(_) => crate::services::feature_service::get_feature_flags().await,
+                                                                    };
+                                                                    if let Ok(flags) = reported {
+                                                                        jj_enabled.set(crate::services::feature_service::experimental_jj_from(&flags));
+                                                                    }
+                                                                    jj_pending.set(false);
+                                                                });
+                                                            } />
+                                                        <span>
+                                                            <span class="block font-medium text-white/90">"Experimental Jujutsu support"</span>
+                                                            <span class="block text-sm text-white/60 mt-1">
+                                                                "Git is the supported workflow. Jujutsu is experimental and off by default: while it is off, SlashIt never runs jj and refuses Jujutsu repositories without changing them. Applies immediately; it is also the feature flag "
+                                                                <code class="text-xs font-mono">"experimental_jj"</code>
+                                                                " (daemon: "
+                                                                <code class="text-xs font-mono">"slashitd --feature experimental_jj=true"</code>
+                                                                ")."
+                                                            </span>
+                                                        </span>
+                                                    </label>
+                                                    {move || jj_error.get().map(|e| view! { <p class="text-xs text-red-400 mt-2" data-testid="experimental-jj-error">{e}</p> })}
+                                                </div>
+                                            </div>
+                                            <div class="space-y-4 mt-4" style:display=move || if jj_enabled.get() { "block" } else { "none" } data-testid="jj-config">
                                                 <div class="p-4 rounded-xl bg-blue-500/10 border border-blue-500/20">
                                                     <p class="text-sm text-blue-300 font-medium mb-2">"User configuration"</p>
                                                     <p class="text-sm text-white/60">
@@ -640,6 +732,28 @@ fn UpdatesTab() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_initial_feature_load_shows_unavailable_panel_not_a_toggle() {
+        // The unchecked default is not the backend's value: with a load error
+        // the toggle must not be presented, and the Retry panel is.
+        let failed = Some("backend unreachable".to_string());
+        assert_eq!(jj_setting_panel(failed.as_deref()), JjSettingPanel::Unavailable);
+        assert_eq!(jj_setting_panel(None), JjSettingPanel::Toggle);
+    }
+
+    #[test]
+    fn unavailable_panel_and_retry_are_rendered_from_the_load_error() {
+        let src = include_str!("settings.rs");
+        for needle in [
+            "data-testid=\"experimental-jj-unavailable\"",
+            "data-testid=\"experimental-jj-retry\"",
+            "on:click=move |_| load_flags()",
+            "jj_setting_panel(jj_load_error.get().as_deref()) == JjSettingPanel::Toggle",
+        ] {
+            assert!(src.contains(needle), "missing {needle}");
+        }
+    }
 
     #[test]
     fn project_tabs_are_hidden_outside_project_context() {

@@ -407,7 +407,7 @@ async fn a_merge_that_disagrees_with_the_hold_is_refused_unchanged() {
 }
 
 #[tokio::test]
-async fn a_closed_pull_request_cannot_be_marked_done_without_delivery() {
+async fn a_closed_unmerged_pull_request_is_closed_without_delivery() {
     let f = fixture(Followup::OtherPath).await;
     f.state
         .task
@@ -418,6 +418,7 @@ async fn a_closed_pull_request_cannot_be_marked_done_without_delivery() {
         .unwrap()
         .merged_delivery_hold = None;
     let before = serde_json::to_value(f.task().await).unwrap();
+    let before_task: Task = serde_json::from_value(before.clone()).unwrap();
 
     // A merge is never disposed of as closed, and a head the person did not
     // confirm is refused.
@@ -445,7 +446,7 @@ async fn a_closed_pull_request_cannot_be_marked_done_without_delivery() {
     .is_err());
     assert_eq!(f.task().await.status, TaskStatus::PrCreated);
 
-    let err = close_without_delivery(
+    let done = close_without_delivery(
         &f.state,
         f.task_id,
         PR,
@@ -455,18 +456,34 @@ async fn a_closed_pull_request_cannot_be_marked_done_without_delivery() {
         Some(SUPERSEDING),
     )
     .await
-    .unwrap_err();
+    .expect("closed unmerged is closed without delivery");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(!done.completed_locally(), "nothing was completed");
+    assert!(!done.pr_recorded_merged());
+    assert!(slashit_activity::closed_without_success(&done.activity));
+    assert!(done.activity.iter().any(|e| matches!(
+        &e.kind,
+        ActivityKind::ClosedWithoutDelivery { number: 417, branch_tip: Some(tip), superseded_by: Some(by), .. }
+            if *tip == f.approved && by == SUPERSEDING
+    )));
     assert!(
-        err.contains("no separate closed-without-delivery state"),
-        "{err}"
+        !done.activity.iter().any(|e| matches!(
+            e.kind,
+            ActivityKind::MergedDeliveryReconciled { .. }
+                | ActivityKind::MergedDeliveryAcknowledged { .. }
+        )),
+        "never recorded as a delivery"
     );
-    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
     assert_eq!(f.tip(), f.approved, "the branch and its work remain");
-    assert!(f.worktree.is_dir(), "the Task Checkout is preserved");
+    // Approval history is preserved, not retired or edited.
+    assert_eq!(
+        serde_json::to_value(&done.human_review).unwrap(),
+        serde_json::to_value(&before_task.human_review).unwrap()
+    );
 }
 
 #[tokio::test]
-async fn unsupported_closed_disposition_preserves_uncommitted_work() {
+async fn closing_without_delivery_refuses_uncommitted_work() {
     let f = fixture(Followup::OtherPath).await;
     std::fs::write(f.worktree.join("notes.txt"), "unsaved\n").unwrap();
     let before = serde_json::to_value(f.task().await).unwrap();
@@ -481,10 +498,7 @@ async fn unsupported_closed_disposition_preserves_uncommitted_work() {
     )
     .await
     .unwrap_err();
-    assert!(
-        err.contains("no separate closed-without-delivery state"),
-        "{err}"
-    );
+    assert!(err.contains("uncommitted work"), "{err}");
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
     assert!(f.worktree.join("notes.txt").is_file());
 }
@@ -697,19 +711,168 @@ async fn a_missing_base_ref_name_is_refused_unchanged() {
 }
 
 #[tokio::test]
-async fn closed_disposition_is_refused_even_with_a_verified_head() {
+async fn a_cancellation_with_no_pull_request_is_recorded_distinctly() {
     let f = fixture(Followup::OtherPath).await;
-    f.state
-        .task
-        .tasks
-        .write()
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let t = tasks.get_mut(&f.task_id).unwrap();
+        t.merged_delivery_hold = None;
+        t.pr_url = None;
+        t.external_refs.clear();
+        t.status = TaskStatus::Backlog;
+    }
+    assert!(close_unlinked(&f.state, f.task_id, "  ", None).await.is_err());
+    assert!(close_unlinked(&f.state, f.task_id, "x", Some("nonsense")).await.is_err());
+    let done = close_unlinked(&f.state, f.task_id, "No longer wanted", None)
         .await
-        .get_mut(&f.task_id)
-        .unwrap()
-        .merged_delivery_hold = None;
-    let before = serde_json::to_value(f.task().await).unwrap();
+        .expect("cancelled");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(done
+        .activity
+        .iter()
+        .any(|e| matches!(e.kind, ActivityKind::Cancelled { .. })));
+    assert!(!done
+        .activity
+        .iter()
+        .any(|e| matches!(e.kind, ActivityKind::Superseded { .. })));
+    assert!(slashit_activity::closed_without_success(&done.activity));
+    assert!(!done.completed_locally());
+    assert_eq!(f.tip(), f.approved, "the branch is preserved");
+    // A finished Task is not closed again.
+    assert!(close_unlinked(&f.state, f.task_id, "again", None).await.is_err());
+}
 
-    let err = close_without_delivery(
+#[tokio::test]
+async fn a_supersession_with_no_pull_request_names_its_replacement() {
+    let f = fixture(Followup::OtherPath).await;
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let t = tasks.get_mut(&f.task_id).unwrap();
+        t.merged_delivery_hold = None;
+        t.pr_url = None;
+        t.external_refs.clear();
+        t.status = TaskStatus::HumanReview;
+    }
+    let done = close_unlinked(&f.state, f.task_id, "Replaced", Some(SUPERSEDING))
+        .await
+        .expect("superseded");
+    assert!(done.activity.iter().any(|e| matches!(
+        &e.kind,
+        ActivityKind::Superseded { superseded_by: Some(by), .. } if by == SUPERSEDING
+    )));
+    // The approval is retired with the record, not transferred.
+    assert!(done.human_review.current_decision().is_some());
+}
+
+/// The protected stacked family: a Backlog parent with no pull request whose
+/// candidate is preserved, and a Human Review child stacked on it. Both reach
+/// a truthful superseded disposition; neither candidate's work is lost, the
+/// child's approval is its own and is not transferred from the parent, and
+/// neither satisfies an implementation dependency.
+#[tokio::test]
+async fn a_stacked_parent_and_child_are_both_superseded_without_losing_work_or_transferring_approval() {
+    let f = fixture(Followup::OtherPath).await;
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let t = tasks.get_mut(&f.task_id).unwrap();
+        t.merged_delivery_hold = None;
+        t.pr_url = None;
+        t.external_refs.clear();
+        t.status = TaskStatus::Backlog;
+    }
+    let parent_tip = f.tip();
+    let parent_approved = f.task().await.human_review.current_decision().cloned();
+
+    // The child: its own branch and Checkout off the parent's tip, with work
+    // the parent does not have, approved on its own tip.
+    let child_id = Uuid::new_v4();
+    let child_branch = crate::worktree::WorktreeManager::branch_for_task(child_id);
+    let child_checkout = f._tmp.path().join("child-checkout");
+    git(
+        &f.repo,
+        &["worktree", "add", "-q", "-b", &child_branch, child_checkout.to_str().unwrap(), &parent_tip],
+    );
+    let child_tip = commit(&child_checkout, "child.txt", "child\n", "child work");
+    let project_id = f.task().await.project_id;
+    {
+        let mut child = create_test_task_full("child", project_id, TaskStatus::HumanReview, 1);
+        child.id = child_id;
+        child.branch_name = Some(child_branch.clone());
+        child.worktree_path = Some(child_checkout.to_str().unwrap().to_string());
+        child.dependencies = vec![f.task_id];
+        child.base_commit = Some(parent_tip.clone());
+        child.human_review.record_arrival();
+        child.human_review.approve(Some(child_tip.clone()), chrono::Utc::now());
+        f.state.task.tasks.write().await.insert(child_id, child);
+    }
+
+    let child_done = close_unlinked(&f.state, child_id, "Replaced by the merged delivery", Some(SUPERSEDING))
+        .await
+        .expect("child superseded");
+    let parent_done = close_unlinked(&f.state, f.task_id, "Replaced by the merged delivery", Some(SUPERSEDING))
+        .await
+        .expect("parent superseded");
+
+    for done in [&child_done, &parent_done] {
+        assert_eq!(done.status, TaskStatus::Done);
+        assert!(slashit_activity::closed_without_success(&done.activity));
+        assert!(done.activity.iter().any(|e| matches!(
+            &e.kind,
+            ActivityKind::Superseded { superseded_by: Some(by), .. } if by == SUPERSEDING
+        )));
+        assert!(!done.activity.iter().any(|e| matches!(
+            e.kind,
+            ActivityKind::MergedDeliveryReconciled { .. } | ActivityKind::MergedDeliveryAcknowledged { .. }
+        )));
+        assert!(!done.completed_locally());
+    }
+    // Unique work survives on both branches.
+    assert_eq!(f.tip(), parent_tip);
+    assert_eq!(
+        git(&f.repo, &["rev-parse", &format!("refs/heads/{child_branch}")]),
+        child_tip
+    );
+    // Approval is each Task's own: the child's names its tip, not the parent's.
+    let child_decision = child_done.human_review.current_decision().cloned().expect("child approval kept in history");
+    assert_eq!(child_decision.approved_tip.as_deref(), Some(child_tip.as_str()));
+    assert_ne!(child_decision.approved_tip, parent_approved.and_then(|d| d.approved_tip));
+    assert_eq!(parent_done.dependencies, Vec::<Uuid>::new());
+    assert_eq!(child_done.dependencies, vec![f.task_id], "the dependency edge is kept, never rewritten as satisfied");
+}
+
+#[tokio::test]
+async fn a_task_that_links_a_pull_request_cannot_be_cancelled_without_github() {
+    let f = fixture(Followup::OtherPath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = close_unlinked(&f.state, f.task_id, "x", None).await.unwrap_err();
+    assert!(err.contains("GitHub must say"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+#[tokio::test]
+async fn closing_refuses_unresolved_publication_and_worker_recovery() {
+    let f = fixture(Followup::OtherPath).await;
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let t = tasks.get_mut(&f.task_id).unwrap();
+        t.pr_url = None;
+        t.external_refs.clear();
+        t.pr_create_unconfirmed = Some(crate::domain::task::UnconfirmedPrCreate {
+            branch: f.branch.clone(),
+            commit: f.approved.clone(),
+            started_at: chrono::Utc::now(),
+        });
+    }
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = close_unlinked(&f.state, f.task_id, "x", None).await.unwrap_err();
+    assert!(err.contains("never learned the outcome"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_task_closed_without_delivery_does_not_satisfy_a_dependency() {
+    let f = fixture(Followup::OtherPath).await;
+    let done = close_without_delivery(
         &f.state,
         f.task_id,
         PR,
@@ -719,19 +882,12 @@ async fn closed_disposition_is_refused_even_with_a_verified_head() {
         None,
     )
     .await
-    .unwrap_err();
-    assert!(
-        err.contains("no separate closed-without-delivery state"),
-        "{err}"
-    );
-    assert_eq!(
-        serde_json::to_value(f.task().await).unwrap(),
-        before,
-        "nothing was written"
-    );
-    assert!(f.worktree.is_dir(), "the checkout is kept");
-
-    assert_eq!(f.task().await.status, TaskStatus::PrCreated);
+    .unwrap();
+    // Terminal status and a surviving branch are not delivered work.
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(done.branch_name.is_some());
+    assert!(slashit_activity::closed_without_success(&done.activity));
+    assert!(done.needs_you(false).is_none(), "nothing is asked of the user");
 }
 
 /// A stale observation (one superseded by a newer reading) is refused.
@@ -775,7 +931,7 @@ async fn a_superseded_observation_is_refused_unchanged() {
 /// The unsupported terminal disposition is refused whether or not a Checkout
 /// and branch tip remain, preserving the work for a later truthful workflow.
 #[tokio::test]
-async fn unsupported_closed_disposition_never_removes_a_checkout_or_branch() {
+async fn closing_without_delivery_never_deletes_the_branch() {
     let f = fixture(Followup::OtherPath).await;
     f.state
         .task
@@ -799,7 +955,8 @@ async fn unsupported_closed_disposition_never_removes_a_checkout_or_branch() {
         .worktree_path = Some(f.worktree.to_str().unwrap().to_string()); // path set but dir gone
 
     let before = serde_json::to_value(f.task().await).unwrap();
-    let err = close_without_delivery(
+    let _ = before;
+    close_without_delivery(
         &f.state,
         f.task_id,
         PR,
@@ -809,16 +966,7 @@ async fn unsupported_closed_disposition_never_removes_a_checkout_or_branch() {
         None,
     )
     .await
-    .unwrap_err();
-    assert!(
-        err.contains("no separate closed-without-delivery state"),
-        "{err}"
-    );
-    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
-    assert!(
-        !f.worktree.exists(),
-        "the fixture checkout was already absent"
-    );
+    .expect("nothing to remove, so nothing to refuse");
     assert_eq!(f.tip(), f.approved, "the branch remains");
 
     // Now try with a fresh fixture where both checkout and branch are removed.
@@ -847,7 +995,8 @@ async fn unsupported_closed_disposition_never_removes_a_checkout_or_branch() {
         .unwrap()
         .worktree_path = Some(f2.worktree.to_str().unwrap().to_string());
 
-    let err = close_without_delivery(
+    let _ = before2;
+    close_without_delivery(
         &f2.state,
         f2.task_id,
         PR,
@@ -857,16 +1006,7 @@ async fn unsupported_closed_disposition_never_removes_a_checkout_or_branch() {
         None,
     )
     .await
-    .unwrap_err();
-    assert!(
-        err.contains("no separate closed-without-delivery state"),
-        "{err}"
-    );
-    assert_eq!(
-        serde_json::to_value(f2.task().await).unwrap(),
-        before2,
-        "nothing was written"
-    );
+    .expect("an absent branch and Checkout leave nothing to remove");
 }
 
 /// A missing Task branch does not authorize deleting its still-present
@@ -1497,4 +1637,192 @@ async fn a_failed_terminalization_keeps_the_task_and_releases_the_locks() {
         &f.repo,
         &["update-ref", "refs/heads/main", &f.merge, &f.merge]
     ));
+}
+
+/// Record a settled publication of `commit` to `PR` on the Task.
+async fn publish(f: &Fixture, commit: &str) {
+    let mut tasks = f.state.task.tasks.write().await;
+    let t = tasks.get_mut(&f.task_id).unwrap();
+    let mut record = crate::domain::publication::PrPublication::pending(
+        Uuid::new_v4(),
+        commit.to_string(),
+        f.branch.clone(),
+        PR.to_string(),
+        None,
+        chrono::Utc::now(),
+    );
+    record.state = crate::domain::publication::PublicationState::Published {};
+    t.pr_publication = Some(record);
+}
+
+fn acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
+    rules::EvolvedAcknowledgment {
+        approved_commit: f.approved.clone(),
+        published_commit: Some(f.head.clone()),
+        merged_head: f.head.clone(),
+        merge_commit: f.merge.clone(),
+    }
+}
+
+#[tokio::test]
+async fn evolved_work_is_acknowledged_by_a_person_and_recorded_distinctly() {
+    let f = fixture(Followup::SamePath).await;
+    publish(&f, &f.head).await;
+    // The automatic verification still refuses this merge.
+    f.assert_reconcile_refused("evidence disagrees").await;
+
+    let obs = f.merged();
+    let pre = preflight(&f.state, f.task_id, PR, &obs, true).await.unwrap();
+    assert_eq!(pre.differences, vec!["a.txt".to_string()]);
+    let before: Task = f.task().await;
+
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&acknowledgment(&f)))
+        .await
+        .expect("acknowledged");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(done.activity.iter().any(|e| matches!(
+        &e.kind,
+        ActivityKind::MergedDeliveryAcknowledged { number: 417, differing_paths: 1, .. }
+    )));
+    assert!(!done
+        .activity
+        .iter()
+        .any(|e| matches!(e.kind, ActivityKind::MergedDeliveryReconciled { .. })));
+    assert!(done.pr_recorded_merged());
+    assert_eq!(
+        serde_json::to_value(&done.human_review).unwrap(),
+        serde_json::to_value(&before.human_review).unwrap(),
+        "approval history is preserved"
+    );
+    assert_eq!(done.pr_publication, before.pr_publication, "publication history is preserved");
+    assert_eq!(f.tip(), f.approved, "the branch is preserved");
+}
+
+#[tokio::test]
+async fn an_acknowledgment_must_name_the_identities_observed_now() {
+    let f = fixture(Followup::SamePath).await;
+    publish(&f, &f.head).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let mut stale = acknowledgment(&f);
+    stale.merge_commit = "f".repeat(40);
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&stale))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no longer match"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+fn historical_acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
+    rules::EvolvedAcknowledgment {
+        published_commit: None,
+        ..acknowledgment(f)
+    }
+}
+
+#[tokio::test]
+async fn a_historical_task_with_no_publication_record_is_acknowledged_end_to_end() {
+    let f = fixture(Followup::SamePath).await;
+    assert!(f.task().await.pr_publication.is_none());
+    let obs = f.merged();
+    // Read-only preview: shows that no publication evidence exists.
+    let pre = preflight(&f.state, f.task_id, PR, &obs, true).await.unwrap();
+    assert_eq!(pre.plan.published_commit, None);
+    assert_eq!(pre.differences, vec!["a.txt".to_string()]);
+    let before = f.task().await;
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), serde_json::to_value(&before).unwrap());
+
+    // A confirmation naming an invented publication commit is refused.
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&acknowledgment(&f)))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no longer match"), "{err}");
+    assert_eq!(f.task().await.status, TaskStatus::PrCreated);
+
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&historical_acknowledgment(&f)))
+        .await
+        .expect("acknowledged");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert!(done.activity.iter().any(|e| matches!(
+        &e.kind,
+        ActivityKind::MergedDeliveryAcknowledged { number: 417, published_commit: None, .. }
+    )));
+    assert!(!done
+        .activity
+        .iter()
+        .any(|e| matches!(e.kind, ActivityKind::MergedDeliveryReconciled { .. })));
+    assert!(done.pr_publication.is_none(), "no publication record is invented");
+    assert_eq!(
+        serde_json::to_value(&done.human_review).unwrap(),
+        serde_json::to_value(&before.human_review).unwrap()
+    );
+    assert_eq!(f.tip(), f.approved, "the branch is preserved");
+}
+
+#[tokio::test]
+async fn no_record_acknowledgment_refuses_stale_or_contradictory_github_evidence() {
+    let f = fixture(Followup::SamePath).await;
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let ack = historical_acknowledgment(&f);
+    // Not merged (closed).
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.closed(), Some(&ack))
+        .await
+        .unwrap_err();
+    assert!(err.contains("not report"), "{err}");
+    // GitHub now reports a different merge commit than the one acknowledged.
+    let mut status = f.merged_status();
+    status.merge_commit = Some("f".repeat(40));
+    let obs = publish_observation(&f.state, status);
+    assert!(reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&ack))
+        .await
+        .is_err());
+    // No merge commit at all.
+    let mut status = f.merged_status();
+    status.merge_commit = None;
+    let obs = publish_observation(&f.state, status);
+    assert!(reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&ack))
+        .await
+        .is_err());
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_pending_publication_record_still_refuses_acknowledgment() {
+    let f = fixture(Followup::SamePath).await;
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let t = tasks.get_mut(&f.task_id).unwrap();
+        t.pr_publication = Some(crate::domain::publication::PrPublication::pending(
+            Uuid::new_v4(),
+            f.head.clone(),
+            f.branch.clone(),
+            PR.to_string(),
+            None,
+            chrono::Utc::now(),
+        ));
+    }
+    let before = serde_json::to_value(f.task().await).unwrap();
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f)))
+        .await
+        .unwrap_err();
+    assert!(err.contains("not settled"), "{err}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+}
+
+#[tokio::test]
+async fn acknowledgment_refuses_unique_branch_work_and_uncommitted_work() {
+    let f = fixture(Followup::SamePath).await;
+    publish(&f, &f.head).await;
+    std::fs::write(f.worktree.join("notes.txt"), "unsaved\n").unwrap();
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f)))
+        .await
+        .unwrap_err();
+    assert!(err.contains("uncommitted work"), "{err}");
+    std::fs::remove_file(f.worktree.join("notes.txt")).unwrap();
+    // Work on the branch the merged head does not contain is unique.
+    commit(&f.worktree, "unique.txt", "u\n", "unique");
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f)))
+        .await
+        .unwrap_err();
+    assert!(err.contains("does not contain"), "{err}");
+    assert_eq!(f.task().await.status, TaskStatus::PrCreated);
 }

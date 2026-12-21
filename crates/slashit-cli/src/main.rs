@@ -307,6 +307,12 @@ enum Commands {
     Ping,
     /// Show every feature flag with the value in force and where it came from
     Features,
+    /// Show how much disk SlashIt uses, from the latest measurement
+    ///
+    /// Read-only: it reports the measurement the running instance already holds
+    /// and never measures, deletes or moves anything. "Reclaimable" is an
+    /// estimate for information only; it authorizes no cleanup.
+    Storage,
     /// Write one Project's portable export to a new file
     ///
     /// The bundle holds the Project, its Repository identity (never its local
@@ -506,6 +512,7 @@ async fn main() -> Result<()> {
         Commands::Terminals => output::print_terminals(&response.data),
         Commands::Ping => output::print_instance(&response.data),
         Commands::Features => output::print_features(&response.data),
+        Commands::Storage => output::print_storage(&response.data),
         Commands::Runs { .. } => output::print_runs(&response.data),
         Commands::Models { .. } => output::print_models(&response.data),
         Commands::PrReview { .. } => {
@@ -783,6 +790,7 @@ fn request_for(command: &Commands) -> Result<IpcRequest> {
         },
         Commands::Ping => IpcRequest::Ping,
         Commands::Features => IpcRequest::Features,
+        Commands::Storage => IpcRequest::StorageStatus,
         Commands::Export { project, path } => IpcRequest::ExportProject {
             project_id: project.clone(),
             path: absolute_path(path)?,
@@ -931,6 +939,17 @@ mod dispatch_tests {
             IpcRequest::GetTaskEvidence { task_id } => assert_eq!(task_id, TASK),
             other => panic!("runs mapped to {other:?}"),
         }
+    }
+
+    /// `slashit storage` sends the read-only status request, with or without
+    /// the global `--json` flag, and takes no arguments.
+    #[test]
+    fn storage_sends_the_read_only_status_request() {
+        assert!(matches!(request_for_args(&["slashit", "storage"]), IpcRequest::StorageStatus));
+        let cli = Cli::try_parse_from(["slashit", "--json", "storage"]).expect("parses");
+        assert!(cli.json);
+        assert!(matches!(request_for(&cli.command), Ok(IpcRequest::StorageStatus)));
+        assert!(Cli::try_parse_from(["slashit", "storage", "--cleanup"]).is_err());
     }
 
     #[test]

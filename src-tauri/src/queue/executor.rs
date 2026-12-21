@@ -1388,10 +1388,10 @@ pub(crate) fn pr_url_only_key(task: &Task) -> Option<crate::pr_status::PrKey> {
 /// - the task records the pull request as merged, which is final, or as closed
 ///   and not watched for a reopening;
 /// - the task is outside [`in_pr_lifecycle`] and this process already heard
-///   GitHub say merged. Nothing durable follows from that there (see
-///   [`TaskExecutor::apply_polled_pr_state`]), and the card already shows
-///   it, so asking again changes nothing until the task moves or SlashIt
-///   restarts. A closure heard there is recorded, which the previous rule
+///   GitHub say merged. Only an informational note on the reference follows
+///   from that there (see [`TaskExecutor::apply_polled_pr_state`]), and the
+///   card already shows it, so asking again changes nothing until the task
+///   moves or SlashIt restarts. A closure heard there is recorded, which the previous rule
 ///   covers; one whose recording failed is asked about again, so the write
 ///   is retried.
 fn polled_pull_requests(
@@ -4702,10 +4702,64 @@ impl TaskExecutor {
                 self.complete_merged_task(task_id, observation, recorded)
                     .await
             }
-            PrState::Merged => {}
+            PrState::Merged => self.record_merge_observation_only(task_id, observation).await?,
             _ => self.record_pr_poll_state(task_id, observation).await?,
         }
         Ok(())
+    }
+
+    /// Record a merged answer for a Task outside the PR lifecycle (for example
+    /// one stranded in the Queue after an external merge) on its pull request
+    /// reference, so the board stops claiming the pull request is open.
+    ///
+    /// Informational only: the status, the approval and every delivery record
+    /// stay as they are, and nothing is completed. A merge observed here
+    /// proves nothing about the Task's own work. The note is
+    /// [`crate::domain::task::PR_STATE_MERGE_OBSERVED`], not `MERGED`, so it
+    /// is not a consumed Rule D evaluation: a later merged reading, once the
+    /// Task is in the PR lifecycle, is judged by Rule D as if it were the
+    /// first.
+    async fn record_merge_observation_only(
+        &self,
+        task_id: Uuid,
+        observation: &crate::pr_status::PrObservation,
+    ) -> Result<(), String> {
+        let key = &observation.key;
+        let Some(_lease) = self.lifecycle.try_acquire(task_id).await else {
+            return Ok(());
+        };
+        if self.task_project_removed(task_id).await {
+            return Ok(());
+        }
+        if !self.pr_statuses.admit(observation).await {
+            return Ok(());
+        }
+        let key_owned = key.clone();
+        let revise = move |staged: &mut HashMap<Uuid, Task>| {
+            let Some(t) = staged.get_mut(&task_id) else {
+                return false;
+            };
+            // Decided on the staged Task: one that entered the PR lifecycle
+            // meanwhile is finished by the lifecycle path, not by this note.
+            if t.cleanup_in_flight || in_pr_lifecycle(t) {
+                return false;
+            }
+            record_observed_pr_state(
+                t,
+                &key_owned,
+                crate::domain::task::PR_STATE_MERGE_OBSERVED,
+            )
+        };
+        crate::lifecycle::record_if_changed(&self.tasks, &self.storage, task_id, &revise)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                format!(
+                    "Observed merged pull request {key} for task {task_id}, but recording it \
+                     failed and will be retried: {e}",
+                    key = key.number
+                )
+            })
     }
 
     /// Whether the task records `key`'s pull request as merged already.
@@ -5663,6 +5717,20 @@ impl TaskExecutor {
                         )),
                     );
                 };
+                // A Task closed without delivery (cancelled, superseded, or its
+                // pull request closed unmerged) did not implement its work. Its
+                // terminal status, kept branch or activity entry never satisfy
+                // a dependency; only a recorded merge or integration does.
+                if slashit_activity::closed_without_success(&dep_task.activity) {
+                    return (
+                        existing_branch,
+                        Err(format!(
+                            "it depends on Task {dependency_id}, which was closed without \
+                             delivering its work, so nothing shows that work exists to build on; \
+                             clear or replace the dependency before starting this Task"
+                        )),
+                    );
+                }
                 // Dependency must have a branch
                 dep_task.branch_name.clone().map(|branch| {
                     (
@@ -6055,6 +6123,12 @@ impl TaskExecutor {
                 let tasks = self.tasks.read().await;
                 match tasks.get(dependency_id) {
                     Some(dependency) => {
+                        if slashit_activity::closed_without_success(&dependency.activity) {
+                            return Err(format!(
+                                "it depends on several Tasks, and Task {dependency_id} was \
+                                 closed without delivering its work; nothing was started"
+                            ));
+                        }
                         (dependency.branch_name.clone(), RecordedPr::of(dependency))
                     }
                     None => {
@@ -15449,7 +15523,9 @@ mod tests {
             .expect("observation applies");
 
         let task = executor.tasks.read().await[&id].clone();
-        assert_eq!(recorded_pr_state(&task).as_deref(), Some("OPEN"));
+        // The observation is recorded as information; the commit is not.
+        assert_eq!(recorded_pr_state(&task).as_deref(), Some(crate::domain::task::PR_STATE_MERGE_OBSERVED));
+        assert_eq!(task.status, TaskStatus::InProgress);
         assert_eq!(recorded_merge_commits(&task), vec![None]);
     }
 
@@ -16379,6 +16455,109 @@ mod tests {
         );
     }
 
+    /// A merged answer for a Task outside the PR lifecycle (stranded in the
+    /// Queue after an external merge) is recorded on its reference so the
+    /// board shows the truth. Nothing else changes: not the status, not the
+    /// approval, and the Task is not completed.
+    #[tokio::test]
+    async fn a_merged_answer_for_a_queued_task_is_recorded_without_moving_it() {
+        use crate::pr_status::{PrKey, PrState};
+        let (executor, _temps) = test_executor();
+        let (id, _project_id) = seed_with_pr(
+            &executor,
+            TaskStatus::Queue,
+            pr_ref("o/r", 7, Some("OPEN")),
+        )
+        .await;
+        let before = executor.tasks.read().await[&id].clone();
+        let (head, merge) = ("a".repeat(40), "b".repeat(40));
+        let merged = executor.pr_statuses.observe(
+            &PrKey::new("o/r", 7),
+            crate::pr_status::PrStatus {
+                state: PrState::Merged,
+                checks: crate::pr_status::ChecksState::Passing,
+                failing_checks: vec![],
+                failing_check_count: 0,
+                review_decision: None,
+                mergeable: None,
+                merge_commit: Some(merge),
+                head_oid: Some(head),
+                base_ref_name: None,
+            },
+        );
+        executor
+            .apply_polled_pr_state(id, &merged)
+            .await
+            .expect("the observation is recorded");
+        let task = executor.tasks.read().await[&id].clone();
+        assert!(
+            matches!(&task.external_refs[0], ExternalRef::GithubPr { state, .. } if state.as_deref() == Some(crate::domain::task::PR_STATE_MERGE_OBSERVED)),
+            "the reference records the remote merge"
+        );
+        assert_eq!(task.status, TaskStatus::Queue, "no status change");
+        assert_eq!(task.human_review, before.human_review, "no approval change");
+        assert!(task.merged_delivery_hold.is_none(), "no Rule D hold is latched");
+        assert_eq!(task.pr_url, before.pr_url);
+    }
+
+    /// The informational merged note is not a consumed Rule D evaluation: once
+    /// the Task is in the PR lifecycle with a current approval of the merged
+    /// head, the same merge completes it. Without that approval it still
+    /// latches Held. Nothing is transferred from the earlier note.
+    #[tokio::test]
+    async fn a_merge_noted_outside_the_lifecycle_does_not_pre_empt_rule_d_later() {
+        use crate::pr_status::{PrKey, PrState};
+        for approved in [true, false] {
+            let (executor, _temps) = test_executor();
+            let (id, _) = task_with_open_pr(&executor, None).await;
+            executor.tasks.write().await.get_mut(&id).unwrap().status = TaskStatus::Queue;
+            let key = PrKey::new("owner/repo", 7);
+            let merge = "1".repeat(40);
+            let heard = executor.pr_statuses.observe(
+                &key,
+                test_pr_status(PrState::Merged, Some(APPROVED_HEAD), Some(&merge)),
+            );
+            executor
+                .apply_polled_pr_state(id, &heard)
+                .await
+                .expect("the note is recorded");
+            let noted = executor.tasks.read().await[&id].clone();
+            assert_eq!(
+                recorded_pr_state(&noted).as_deref(),
+                Some(crate::domain::task::PR_STATE_MERGE_OBSERVED)
+            );
+            assert!(!noted.pr_recorded_merged(), "a note is not a recorded merge");
+            assert_eq!(noted.status, TaskStatus::Queue);
+
+            // The Task later reaches Human Review; the merge is read again.
+            {
+                let mut tasks = executor.tasks.write().await;
+                let t = tasks.get_mut(&id).unwrap();
+                t.status = TaskStatus::HumanReview;
+                t.human_review.record_arrival();
+            }
+            if approved {
+                approve_tip(&executor, id, APPROVED_HEAD).await;
+            }
+            let again = executor.pr_statuses.observe(
+                &key,
+                test_pr_status(PrState::Merged, Some(APPROVED_HEAD), Some(&merge)),
+            );
+            executor
+                .apply_polled_pr_state(id, &again)
+                .await
+                .expect("the merge is judged");
+            let after = executor.tasks.read().await[&id].clone();
+            if approved {
+                assert_eq!(after.status, TaskStatus::Done);
+                assert_eq!(recorded_pr_state(&after).as_deref(), Some("MERGED"));
+            } else {
+                assert_ne!(after.status, TaskStatus::Done);
+                assert!(after.merged_delivery_hold.is_some(), "no approval latches Held");
+            }
+        }
+    }
+
     /// A Task linked by `pr_url` alone has no reference, so the poll asked
     /// about it never. It is asked by its address now, and still held back
     /// when its Project is removed or its reference is recorded final.
@@ -16851,10 +17030,10 @@ mod tests {
             TaskStatus::InProgress,
             "a poll does not take a task back from work"
         );
-        assert_eq!(recorded_pr_state(&after).as_deref(), Some("OPEN"));
+        assert_eq!(recorded_pr_state(&after).as_deref(), Some(crate::domain::task::PR_STATE_MERGE_OBSERVED));
         assert_eq!(
             recorded_pr_state(&on_disk_task(&executor, project_id, id)).as_deref(),
-            Some("OPEN")
+            Some(crate::domain::task::PR_STATE_MERGE_OBSERVED)
         );
         let key = crate::pr_status::PrKey::new("o/r", 3);
         assert_eq!(
@@ -21560,6 +21739,54 @@ mod tests {
         assert_eq!(what_happened, "Created stacked worktree");
         let worktree = std::path::Path::new(&info.path);
         assert!(worktree.join("dependency.txt").exists());
+    }
+
+    /// A dependency closed without delivery (cancelled, superseded, or its pull
+    /// request closed unmerged) is terminal and keeps its branch with unique
+    /// work, yet a dependent Task must not start on it as if it were delivered.
+    #[tokio::test]
+    async fn a_dependent_of_a_task_closed_without_delivery_is_refused_not_satisfied() {
+        use crate::domain::ActivityKind;
+        let kinds = [
+            ActivityKind::Cancelled { reason: "no longer needed".into(), branch_tip: None },
+            ActivityKind::Superseded {
+                reason: "replaced".into(),
+                branch_tip: None,
+                superseded_by: Some("https://github.com/BarraDev/slashit/pull/457".into()),
+            },
+        ];
+        for kind in kinds {
+            let (executor, temps) = test_executor();
+            let (repo, task_id, dependency_id) =
+                stacked_task_fixture(&executor, &temps, TaskStatus::Done, None, "task-closed01")
+                    .await;
+            commit_unmerged_work(&repo, "task-closed01", "dependency.txt");
+            publish_default_base(&repo);
+            executor
+                .tasks
+                .write()
+                .await
+                .get_mut(&dependency_id)
+                .unwrap()
+                .record_activity(kind);
+            let refs_before = refs_of(&repo);
+
+            let (_, acquired) = executor
+                .acquire_task_worktree(task_id, repo.to_str().unwrap())
+                .await;
+            let refused = acquired.err().expect("a closed dependency is not delivered work");
+            assert!(refused.to_string().contains("closed without"), "{refused}");
+            assert_eq!(refs_of(&repo), refs_before, "the dependency's branch is preserved");
+
+            // The same refusal when the Task names several dependencies.
+            let other = Uuid::new_v4();
+            set_recorded_dependencies(&executor, task_id, vec![dependency_id, other]).await;
+            let refused = executor
+                .spawn_task_execution(task_id, None)
+                .await
+                .expect_err("a closed dependency among several refuses the start");
+            assert!(refused.contains("closed without"), "{refused}");
+        }
     }
 
     /// The app's state, wired as `lib.rs` wires it at startup: the executor

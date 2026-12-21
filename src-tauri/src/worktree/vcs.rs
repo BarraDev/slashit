@@ -13,6 +13,33 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+/// The one gate for experimental Jujutsu support, from the `experimental_jj`
+/// feature flag. Off in a normal build: Git is the supported workflow, and
+/// with the gate off SlashIt never starts `jj`, never initializes a Jujutsu
+/// repository, and refuses Task Checkouts in a Jujutsu repository rather than
+/// running Git semantics on it. [`detect`] still reports what a folder *is*;
+/// the gate decides what SlashIt may *do* with it.
+///
+/// Unit tests default to enabled so the Jujutsu implementation stays covered;
+/// they exercise the disabled behavior through [`Vcs::refusal_with`].
+pub(crate) static EXPERIMENTAL_JJ: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(test));
+
+/// Whether experimental Jujutsu support is enabled.
+pub fn experimental_jj_enabled() -> bool {
+    EXPERIMENTAL_JJ.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Why a Jujutsu repository is refused while the experimental gate is off.
+pub fn jj_disabled_message(path: &str) -> String {
+    format!(
+        "{path} is a Jujutsu repository, and experimental Jujutsu support is disabled. SlashIt \
+         supports Git; it will not run Git operations on a Jujutsu workspace or change it. Enable \
+         \"Experimental Jujutsu support\" in Settings > Jujutsu (feature flag `experimental_jj`) \
+         to use it. Nothing in the repository was changed."
+    )
+}
+
 /// The version control of a project folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -36,12 +63,20 @@ impl Vcs {
     /// Whether a Task Checkout (a Git worktree) can be created from this
     /// folder at all, commits and base aside.
     pub fn supports_task_checkouts(&self) -> bool {
-        matches!(self, Self::Git | Self::JjColocated)
+        self.refusal("").is_none()
     }
 
     /// Why a Task Checkout cannot be created here, in words a person can act
     /// on, or `None` when it can.
     pub fn refusal(&self, path: &str) -> Option<String> {
+        self.refusal_with(path, experimental_jj_enabled())
+    }
+
+    /// [`Self::refusal`] with the experimental Jujutsu gate given explicitly.
+    pub fn refusal_with(&self, path: &str, jj_enabled: bool) -> Option<String> {
+        if !jj_enabled && matches!(self, Self::JjColocated | Self::JjNotColocated) {
+            return Some(jj_disabled_message(path));
+        }
         match self {
             Self::Git | Self::JjColocated => None,
             Self::Missing => Some(format!(
@@ -172,6 +207,9 @@ pub async fn local_branches(repo: &Path) -> Vec<String> {
 
 /// Whether a `jj` program can be started.
 pub async fn jj_available() -> bool {
+    if !experimental_jj_enabled() {
+        return false;
+    }
     tokio::process::Command::new("jj")
         .arg("--version")
         .stdin(std::process::Stdio::null())
@@ -242,6 +280,30 @@ mod tests {
             .refusal("/p")
             .unwrap()
             .contains("jj git colocation enable"));
+    }
+
+    #[test]
+    fn disabled_gate_refuses_jujutsu_repositories_but_not_git_ones() {
+        for vcs in [Vcs::JjColocated, Vcs::JjNotColocated] {
+            let why = vcs.refusal_with("/p", false).expect("refused");
+            assert!(why.contains("experimental Jujutsu support is disabled"), "{why}");
+            assert!(why.contains("experimental_jj"), "{why}");
+        }
+        assert_eq!(Vcs::Git.refusal_with("/p", false), None);
+        assert_eq!(Vcs::JjColocated.refusal_with("/p", true), None);
+    }
+
+    #[tokio::test]
+    async fn detection_still_identifies_jujutsu_when_the_gate_is_off() {
+        // Identity is not a feature: the gate only changes what may be done.
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".jj")).unwrap();
+        git(&repo, &["init", "-q"]);
+        let found = detect(&repo).await.unwrap();
+        assert_eq!(found, Vcs::JjColocated);
+        assert!(found.refusal_with("/p", false).is_some());
+        assert!(repo.join(".jj").is_dir(), "nothing was changed");
     }
 
     #[tokio::test]

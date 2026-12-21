@@ -14,6 +14,12 @@ it. The verification recorded for 0.0.3 and 0.0.2 applies to those builds only. 
 [the 0.0.3 section](#verification-of-003-2026-10-29) of this page and in the
 [0.0.2 guide](https://github.com/BarraDev/slashit/blob/v0.0.2/docs/installation.md).
 
+## Version control requirements
+
+SlashIt needs `git`. It does not need Jujutsu (`jj`): Jujutsu support is
+experimental and off by default. See the `experimental_jj` feature flag
+(Settings > Jujutsu) if you want to opt in.
+
 ## Choose an installer
 
 | Platform | File | Architecture | Verified for 0.0.4 |
@@ -177,21 +183,22 @@ sudo apt install ./SlashIt_0.0.4_amd64.deb
 slashit --version
 ```
 
-Not verified for 0.0.4. The 0.0.2 package was inspected and declared dependencies on
-`libwebkit2gtk-4.1-0`, `libgtk-3-0`, and `libayatana-appindicator3-1`, without
-version constraints. The 0.0.3 and 0.0.4 packages were not inspected the same way.
-Not verified: the dependencies of the 0.0.4 package, an actual install, and the
-commands above on a real system.
+Not verified for 0.0.4: an actual install, and the commands above on a real
+system. The published 0.0.4 package was read without being installed. Its control
+data declares `libwebkit2gtk-4.1-0`, `libgtk-3-0`, and `libayatana-appindicator3-1`,
+without version constraints, the same as the 0.0.2 package. The 0.0.3 package was
+not inspected.
 
-The 0.0.4 package is expected to install:
+The 0.0.4 package contains:
 
 - `/usr/bin/slashit` (the command-line client)
 - `/usr/bin/slashitd` (the headless daemon)
 - `/usr/bin/slashit-ui` (the desktop app)
 - a desktop entry, `SlashIt`, which starts `slashit-ui`, and its icons
 
-The 0.0.2 package had no install or removal scripts, and the 0.0.4 package is
-expected to have none. Removing it does not touch your data:
+The 0.0.2 package had no install or removal scripts. The 0.0.4 package has none
+either: its control archive holds only the control file and `md5sums`. Removing it
+does not touch your data:
 
 ```bash
 sudo apt remove slash-it
@@ -206,9 +213,10 @@ sudo dnf install ./SlashIt-0.0.4-1.x86_64.rpm
 slashit --version
 ```
 
-Not tested. The package is expected to contain `/usr/bin/slashit`,
-`/usr/bin/slashitd`, `/usr/bin/slashit-ui`, the desktop entry and the license.
-Its system dependencies were not checked, so they may differ from the `.deb`.
+Not tested. The published 0.0.4 package contains `/usr/bin/slashit`,
+`/usr/bin/slashitd`, `/usr/bin/slashit-ui`, the desktop entry, the icons and the
+license. That was read from its payload without installing it. Its system
+dependencies were not checked, so they may differ from the `.deb`.
 The commands above are not verified on any distribution.
 
 Remove it with `sudo dnf remove slash-it`. That command is not tested either.
@@ -216,8 +224,9 @@ Remove it with `sudo dnf remove slash-it`. That command is not tested either.
 ### Arch Linux
 
 Arch users can build the local `slashit-bin` recipe in
-[`packaging/arch/`](../packaging/arch/README.md). That recipe still packages the
-0.0.3 `.deb`. It is not yet a 0.0.4 package, and it is not published to the AUR.
+[`packaging/arch/`](../packaging/arch/README.md). That recipe packages the
+0.0.4 `.deb` and is not published to the AUR. Its release-day sync is described in
+[`packaging/arch/README.md`](../packaging/arch/README.md).
 
 ## Windows
 
@@ -240,8 +249,9 @@ Not verified for 0.0.4. Expected installers:
 - `SlashIt_0.0.4_aarch64.dmg` for Apple silicon
 - `SlashIt_0.0.4_x64.dmg` for Intel
 
-Open the disk image, drag SlashIt to Applications, and start it from the
-Gatekeeper procedure described above. The command-line client is not part of the
+Open the disk image, drag SlashIt to Applications, and start it. On the
+first launch, expect the Gatekeeper warning and follow the procedure described
+above. The command-line client is not part of the
 macOS installer. Whether `slashitd` is included has not been checked.
 
 ## Updates

@@ -1,0 +1,28 @@
+name: Arch recipe release check
+
+# Fails only when a PUBLISHED release is newer than the version packaging/arch/
+# slashit-bin carries. Unreleased versions and drafts never fail it. It runs on
+# a schedule and by hand, never on push or pull request, so ordinary main CI
+# cannot go red for an unreleased version. It reads releases and changes nothing.
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  recipe-not-behind-release:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the recipe with the latest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLASHIT_REPO: ${{ github.repository }}
+        run: scripts/arch-release-deb.sh completed .

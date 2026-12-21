@@ -566,6 +566,7 @@ pub fn run() {
             complete_task_locally,
             reconcile_merged_delivery,
             close_task_without_delivery,
+            preview_merged_acknowledgment,
             approve_task_again,
             list_agent_requests,
             decide_agent_request,

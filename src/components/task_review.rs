@@ -622,8 +622,10 @@ pub fn HumanReviewPanel(
     apply_task: Callback<Task>,
     /// The commit the Changes tab is showing, when it shows one.
     viewed_tip: RwSignal<Option<String>>,
-    /// Asked when the Changes tab shows a commit other than the one to approve.
+    /// Asked when the Changes view is open and shows a commit other than the one to approve.
     on_stale: Callback<()>,
+    /// Opens the Changes view on the reviewed commit. Nothing else loads the diff.
+    on_view_changes: Callback<()>,
     /// Set while the Request Changes draft holds text, so the drawer can block
     /// a move to another Task that would discard it.
     unsaved: RwSignal<bool>,
@@ -788,12 +790,15 @@ pub fn HumanReviewPanel(
     });
     // Read at each use, so the controls follow both the availability answer and
     // the commit answer. Enabling them on availability alone was not enough.
-    let approval_ready_now = move || {
+    let commit_on_screen = move || {
         let shown = coverage.with(|c| displayed_tip(c.as_ref()));
+        shown.as_deref().is_some_and(|s| viewed_tip.with(|v| viewed_matches(v.as_deref(), Some(s))))
+    };
+    let approval_ready_now = move || {
         approval_ready(
             availability.with(Option::is_some),
             task.with(|t| t.as_ref().map(|t| t.branch_name.is_some())),
-            shown.as_deref().is_some_and(|s| viewed_tip.with(|v| viewed_matches(v.as_deref(), Some(s)))),
+            commit_on_screen(),
         )
     };
     // The approval covers `shown`. If the Changes tab was read at another commit, what
@@ -809,7 +814,7 @@ pub fn HumanReviewPanel(
         };
         if diverged {
             error.set(Some(
-                "The Changes tab does not show the commit this would approve, because it is not loaded or shows another commit. It is being reloaded; look at it again before approving."
+                "The Changes view does not show the commit this would approve, because it is not loaded or shows another commit. Open View Changes and look at that commit before approving."
                     .to_string(),
             ));
             ask_coverage();
@@ -1184,6 +1189,22 @@ pub fn HumanReviewPanel(
                     && !task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()))>
                     <crate::components::pr_description::PrDescriptionEditor task_id=task_id apply_task=apply_task />
                 </Show>
+                // The diff is not loaded until the person asks for it. Approval
+                // waits for the reviewed commit on screen, and says so here.
+                <div class="flex flex-wrap items-center gap-2">
+                    <button
+                        data-testid="human-review-view-changes"
+                        class="px-3 py-1.5 rounded-lg text-sm font-medium bg-white/5 text-white/80 hover:bg-white/10"
+                        on:click=move |_| on_view_changes.run(())
+                    >
+                        "View Changes"
+                    </button>
+                    <Show when=move || task.with(|t| t.as_ref().is_some_and(|t| t.branch_name.is_some())) && !commit_on_screen()>
+                        <span data-testid="human-review-approve-waiting" class="text-xs text-white/50">
+                            "Approval needs the reviewed commit on screen. View Changes first."
+                        </span>
+                    </Show>
+                </div>
                 <div class="flex flex-wrap gap-2">
                     {move || {
                         let available = availability.get();

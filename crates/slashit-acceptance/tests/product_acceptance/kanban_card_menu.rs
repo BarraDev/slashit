@@ -52,22 +52,11 @@ async fn card_menu_checks(driver: &WebDriver, repository: &GitFixture) -> Result
             .await
             .context("could not size the window")?;
 
-        // Keyboard: focus the button and press Enter, as a keyboard user does.
-        focus_menu_button(driver).await?;
-        press(driver, Key::Enter).await?;
-        ui::visible(driver, MENU_ITEM)
-            .await
-            .with_context(|| format!("{name}: the keyboard did not open the card menu"))?;
-        let geometry = menu_geometry(driver).await?;
-        let (x, y) = clamped(geometry.button_left, geometry.button_bottom, &geometry);
-        check_position(&geometry, (x, y), KEYBOARD_TOLERANCE, &format!("{name}, keyboard"))?;
-        assert!(
-            geometry.menu_left > TOLERANCE || geometry.menu_top > TOLERANCE,
-            "{name}: the keyboard menu opened at the viewport corner: {geometry:?}"
-        );
-
-        press(driver, Key::Escape).await?;
-        await_menu_closed(driver, name).await?;
+        // Keyboard, twice: the second activation follows the first close and the resize, so a
+        // slide left by a width transition would show on at least one of them.
+        for _ in 0..2 {
+            check_keyboard_menu(driver, name).await?;
+        }
 
         // Mouse: a pointer click on the button keeps the pointer placement.
         let (x, y) = button_center(driver).await?;
@@ -100,6 +89,26 @@ async fn card_menu_checks(driver: &WebDriver, repository: &GitFixture) -> Result
         await_menu_closed(driver, name).await?;
     }
     Ok(())
+}
+
+/// Focus the menu button, press Enter as a keyboard user does, and check that the menu opened
+/// beside the button and closes on Escape.
+async fn check_keyboard_menu(driver: &WebDriver, name: &str) -> Result<()> {
+    focus_menu_button(driver).await?;
+    press(driver, Key::Enter).await?;
+    ui::visible(driver, MENU_ITEM)
+        .await
+        .with_context(|| format!("{name}: the keyboard did not open the card menu"))?;
+    let geometry = menu_geometry(driver).await?;
+    let (x, y) = clamped(geometry.button_left, geometry.button_bottom, &geometry);
+    check_position(&geometry, (x, y), KEYBOARD_TOLERANCE, &format!("{name}, keyboard"))?;
+    assert!(
+        geometry.menu_left > TOLERANCE || geometry.menu_top > TOLERANCE,
+        "{name}: the keyboard menu opened at the viewport corner: {geometry:?}"
+    );
+
+    press(driver, Key::Escape).await?;
+    await_menu_closed(driver, name).await
 }
 
 /// Wait for the card's menu button to exist. It is `opacity: 0` until it is hovered or

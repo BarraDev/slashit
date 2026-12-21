@@ -611,6 +611,9 @@ async fn jj_trunk_branch(repo: &Path) -> Option<String> {
 /// own migration and harmless. Any failure, including `jj` not being on
 /// `PATH`, answers `None`.
 pub(super) async fn jj_trunk_alias(repo: &Path) -> Option<String> {
+    if !super::vcs::experimental_jj_enabled() {
+        return None;
+    }
     let output = tokio::process::Command::new("jj")
         .args([
             "--ignore-working-copy",

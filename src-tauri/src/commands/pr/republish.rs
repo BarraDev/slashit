@@ -560,14 +560,25 @@ pub(super) async fn restack(
     state: &crate::AppState,
     task_uuid: Uuid,
 ) -> Result<RepublishOutcome, String> {
+    restack_with(state, task_uuid, crate::worktree::vcs::experimental_jj_enabled()).await
+}
+
+/// [`restack`] with the experimental Jujutsu gate given, so a test can run it
+/// disabled without changing the process-wide gate.
+pub(super) async fn restack_with(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    jj_enabled: bool,
+) -> Result<RepublishOutcome, String> {
     let reservation = reserve_task_for_republish(state, task_uuid).await?;
-    restack_reserved(state, task_uuid, &reservation).await
+    restack_reserved(state, task_uuid, &reservation, jj_enabled).await
 }
 
 async fn restack_reserved(
     state: &crate::AppState,
     task_uuid: Uuid,
     reservation: &Option<crate::queue::PrHelperLease>,
+    jj_enabled: bool,
 ) -> Result<RepublishOutcome, String> {
     let pending = state
         .task
@@ -580,6 +591,9 @@ async fn restack_reserved(
         let ctx = Context::of(state, task_uuid).await?;
         return advance(state, task_uuid, &ctx, pending, reservation).await;
     }
+    // `observe` fetches the default branch, which moves a remote-tracking ref,
+    // so a Jujutsu repository is refused before it runs.
+    ensure_jj_not_disabled_with(&resolve_repository_dir(state, task_uuid).await?, jj_enabled)?;
     let Some(plan) = observe(state, task_uuid)
         .await
         .map_err(Refusal::into_message)?
@@ -712,6 +726,9 @@ async fn advance(
     mut pending: PendingRepublish,
     reservation: &Option<crate::queue::PrHelperLease>,
 ) -> Result<RepublishOutcome, String> {
+    // Before any rewrite, backup ref or push, for an initial and a resumed
+    // restack alike. Discard does not come through here and stays available.
+    ensure_jj_not_disabled(&ctx.working_dir)?;
     let repo = Path::new(&ctx.working_dir);
     let branch = ctx.branch.as_str();
     let branch_ref = format!("refs/heads/{branch}");
@@ -1036,6 +1053,7 @@ async fn replay_failure(
 /// reported as it is and never retried against a newly observed tip.
 async fn push_with_lease(working_dir: &str, branch: &str, expected: &str) -> Result<(), String> {
     let branch = checked_task_branch(branch)?;
+    ensure_jj_not_disabled(working_dir)?;
     let mut git_args: Vec<String> = Vec::new();
     if is_jj_repo(working_dir).await {
         run_cmd(

@@ -342,12 +342,18 @@ impl CardSignal {
     }
 }
 
+/// Mirrors the backend's `PR_STATE_MERGE_OBSERVED`.
+const MERGE_OBSERVED: &str = "MERGED_OBSERVED";
+
 /// The card's signal. `recorded` is the state the task records for the pull
 /// request; `status` is the last good reading, if any.
 pub fn card_signal(recorded: Option<&str>, status: Option<&PrStatus>) -> CardSignal {
     match recorded {
         Some(s) if s.eq_ignore_ascii_case("MERGED") => return CardSignal::Merged,
         Some(s) if s.eq_ignore_ascii_case("CLOSED") => return CardSignal::Closed,
+        // Informational note the backend keeps for a merge heard while the
+        // Task was outside delivery: shown as merged, not a delivery record.
+        Some(MERGE_OBSERVED) => return CardSignal::Merged,
         _ => {}
     }
     let Some(status) = status else {
@@ -579,6 +585,10 @@ pub fn PullRequestSection(
     let refreshing = RwSignal::new(false);
     let reconciling = RwSignal::new(false);
     let confirm_reconcile = RwSignal::new(false);
+    // The evolved-merge acknowledgment the backend verified and showed.
+    let ack_preview = RwSignal::new(None::<crate::services::pr_service::EvolvedAcknowledgmentPreview>);
+    let ack_busy = RwSignal::new(false);
+    let ack_error = RwSignal::new(None::<String>);
     // Bumped after a refresh, so the restack notice looks at the parent again.
     let restack_reload = RwSignal::new(0u32);
     let branch = Memo::new(move |_| task.with(|t| t.as_ref().and_then(|t| t.branch_name.clone())));
@@ -625,12 +635,15 @@ pub fn PullRequestSection(
             let state = Memo::new(move |_| {
                 recorded_terminal
                     .or_else(|| shown.with(|s| s.as_ref().and_then(|s| s.entry.status.as_ref().map(|st| st.state))))
-                    .unwrap_or(if recorded_open { PrState::Open } else { PrState::Unknown })
+                    .unwrap_or(if recorded.as_deref() == Some(MERGE_OBSERVED) {
+                        PrState::Merged
+                    } else if recorded_open {
+                        PrState::Open
+                    } else {
+                        PrState::Unknown
+                    })
             });
             let terminal = move || matches!(state.get(), PrState::Merged | PrState::Closed);
-            let task_is_pr_created = move || task.with(|t| {
-                t.as_ref().is_some_and(|t| t.status == TaskStatus::PrCreated)
-            });
             let held_pr_url = url.clone();
             let can_reconcile_merged = move || {
                 state.get() == PrState::Merged
@@ -643,7 +656,64 @@ pub fn PullRequestSection(
                         })
                     })
             };
-            let is_closed_without_delivery = move || task_is_pr_created() && state.get() == PrState::Closed;
+            let closed_unmerged = move || {
+                state.get() == PrState::Closed
+                    && task.with(|t| {
+                        t.as_ref().is_some_and(|t| {
+                            t.status != TaskStatus::Done
+                        })
+                    })
+            };
+            let closed_head = move || {
+                shown.with(|s| s.as_ref().and_then(|s| s.entry.status.as_ref().and_then(|st| st.head_oid.clone())))
+            };
+            let disposition_url = url.clone();
+            let preview_url = url.clone();
+            let ack_url = url.clone();
+            let on_preview_ack = Callback::new(move |_: ()| {
+                if ack_busy.get_untracked() {
+                    return;
+                }
+                ack_busy.set(true);
+                ack_error.set(None);
+                let task_id = task_id.to_string();
+                let pr_url = Some(preview_url.clone());
+                spawn_local(async move {
+                    match crate::services::pr_service::preview_merged_acknowledgment(task_id, pr_url).await {
+                        Ok(p) => {
+                            ack_preview.try_set(Some(p));
+                        }
+                        Err(e) => {
+                            ack_error.try_set(Some(e));
+                        }
+                    }
+                    ack_busy.try_set(false);
+                });
+            });
+            let on_confirm_ack = Callback::new(move |_: ()| {
+                let Some(shown_ack) = ack_preview.get_untracked() else { return };
+                if ack_busy.get_untracked() {
+                    return;
+                }
+                ack_busy.set(true);
+                ack_error.set(None);
+                let task_id = task_id.to_string();
+                let pr_url = Some(ack_url.clone());
+                spawn_local(async move {
+                    match crate::services::pr_service::reconcile_merged_delivery(task_id, pr_url, Some(shown_ack.acknowledgment)).await {
+                        Ok(updated) => {
+                            apply_task.try_run(updated);
+                            refresh_tasks.try_run(());
+                            ack_preview.try_set(None);
+                            toast::success("Merged delivery acknowledged. It is recorded as an acknowledged evolved merge, not an automatically verified delivery.".to_string());
+                        }
+                        Err(e) => {
+                            ack_error.try_set(Some(e));
+                        }
+                    }
+                    ack_busy.try_set(false);
+                });
+            });
             let reconcile_url = url.clone();
             let confirm_action = Callback::new(move |_| {
                 if reconciling.get_untracked() {
@@ -654,7 +724,7 @@ pub fn PullRequestSection(
                 let task_id = task_id.to_string();
                 let pr_url = Some(reconcile_url.clone());
                 spawn_local(async move {
-                    match crate::services::pr_service::reconcile_merged_delivery(task_id, pr_url).await {
+                    match crate::services::pr_service::reconcile_merged_delivery(task_id, pr_url, None).await {
                         Ok(updated) => {
                             apply_task.try_run(updated);
                             refresh_tasks.try_run(());
@@ -757,11 +827,57 @@ pub fn PullRequestSection(
                                 {move || if reconciling.get() { "Verifying…" } else { "Reconcile merged delivery" }}
                             </button>
                         </div>
+                        <div class="space-y-2 pt-1">
+                            <p class="text-xs text-white/60">
+                                "If the merged head differs from what was approved and published, SlashIt can verify that the integrated content equals the published content and show what changed after approval. Acknowledging it is your explicit decision; the approval and publication history are kept."
+                            </p>
+                            <button
+                                data-testid="task-drawer-ack-preview"
+                                class="px-3 py-1.5 rounded-lg text-sm bg-white/10 text-white/80 hover:bg-white/15 disabled:opacity-50"
+                                disabled=move || ack_busy.get()
+                                on:click=move |_| on_preview_ack.run(())
+                            >
+                                {move || if ack_busy.get() { "Checking…" } else { "Review merged changes since approval…" }}
+                            </button>
+                            {move || ack_error.get().map(|e| view! {
+                                <p data-testid="task-drawer-ack-error" role="alert" class="text-xs text-red-300 break-words">{e}</p>
+                            })}
+                            {move || ack_preview.get().map(|p| view! {
+                                <div data-testid="task-drawer-ack-preview-panel" class="space-y-1 rounded-md bg-white/[0.04] p-2 text-xs text-white/70 break-words">
+                                    <p>{format!("Approved: {}", p.acknowledgment.approved_commit)}</p>
+                                    <p>{match p.acknowledgment.published_commit.as_deref() {
+                                        Some(c) => format!("Published: {c}"),
+                                        None => "Published: historical local publication evidence is unavailable (no publication record); GitHub merge evidence, ancestry and tree equivalence were verified instead.".to_string(),
+                                    }}</p>
+                                    <p>{format!("Merged head: {}", p.acknowledgment.merged_head)}</p>
+                                    <p>{format!("Merge commit: {}", p.acknowledgment.merge_commit)}</p>
+                                    <p>{format!("{} path(s) differ from the approved commit:", p.differing_paths.len())}</p>
+                                    <ul data-testid="task-drawer-ack-differences" class="list-disc pl-4">
+                                        {p.differing_paths.iter().map(|d| view! { <li>{d.clone()}</li> }).collect_view()}
+                                    </ul>
+                                    <p>"No unique work on the Task's branch is discarded. Done here means acknowledged, not automatically verified."</p>
+                                    <button
+                                        data-testid="task-drawer-ack-confirm"
+                                        class="px-3 py-1.5 rounded-lg text-sm bg-blue-500/15 text-blue-300 hover:bg-blue-500/25 disabled:opacity-50"
+                                        disabled=move || ack_busy.get()
+                                        on:click=move |_| on_confirm_ack.run(())
+                                    >
+                                        "I acknowledge this merged delivery"
+                                    </button>
+                                </div>
+                            })}
+                        </div>
                     </Show>
-                    <Show when=is_closed_without_delivery>
+                    <Show when=closed_unmerged>
                         <p data-testid="task-drawer-closed-without-delivery" class="text-xs text-amber-200/80">
-                            "This pull request closed without a merge. SlashIt has no separate terminal state for undelivered work, so this Task remains open and its Checkout is preserved."
+                            "This pull request closed without a merge, so nothing was delivered. You can close the Task without delivery with a reason; its branch and any unique work are preserved."
                         </p>
+                        <crate::components::task_disposition::TaskDispositionPanel
+                            task_id=task_id
+                            pr=Some((disposition_url.clone(), Signal::derive(closed_head)))
+                            apply_task=apply_task
+                            refresh_tasks=refresh_tasks
+                        />
                     </Show>
                     <crate::components::modals::ConfirmDialog
                         show=Signal::derive(move || confirm_reconcile.get())
@@ -824,6 +940,7 @@ mod tests {
             failing_check_count: 0,
             review_decision: review,
             mergeable: merge,
+            head_oid: None,
         }
     }
 

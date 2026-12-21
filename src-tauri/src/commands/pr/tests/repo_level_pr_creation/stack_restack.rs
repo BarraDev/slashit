@@ -1601,11 +1601,17 @@ async fn a_terminal_commit_during_a_restack_is_never_rolled_back() {
 async fn a_backup_that_cannot_be_deleted_after_recording_does_not_hold_up_the_pull_request() {
     let _guard = PATH_LOCK.lock().await;
     let landed = land(Spec::new(Landing::Squash));
-    let mock = MockGh::setup_answering(
-        CHILD_PR_URL,
-        r#"{"state":"OPEN"}"#,
-        &merged_parent_answers(&landed),
-    );
+    // `pr list` answers from a file: empty until the pull request exists, as
+    // GitHub's own listing is, so the retry sees the pull request it linked.
+    let listed = landed.repo._tmp.path().join("pr-listed");
+    std::fs::write(&listed, "[]").unwrap();
+    let mut answers = merged_parent_answers(&landed);
+    answers.push((
+        "pr list --head task-branch --state all --limit 30 --json url,headRefName,isCrossRepository"
+            .to_string(),
+        format!("cat {}", listed.display()),
+    ));
+    let mock = MockGh::setup_answering(CHILD_PR_URL, r#"{"state":"OPEN"}"#, &answers);
     let (state, _tmp) = build_test_state().await;
     let task_id = seed_stacked_task(&state, &landed, Some(&landed.base_commit)).await;
     let backup = backup_ref(task_id);
@@ -1668,6 +1674,11 @@ async fn a_backup_that_cannot_be_deleted_after_recording_does_not_hold_up_the_pu
         &["config", "--unset", "core.hooksPath"],
     );
     std::fs::remove_file(&lock).unwrap();
+    std::fs::write(
+        &listed,
+        format!(r#"[{{"url":"{CHILD_PR_URL}","headRefName":"task-branch","isCrossRepository":false}}]"#),
+    )
+    .unwrap();
     let again = create_pr_inner(&state, &task_id.to_string()).await;
 
     assert_eq!(again.as_deref(), Ok(CHILD_PR_URL), "{}", mock.read_log());
@@ -2412,6 +2423,33 @@ mod published {
             "{name}"
         );
         assert_eq!(task.branch_origin, stacked_on_parent(), "{name}");
+    }
+
+    /// With experimental Jujutsu support off, a restack of a repository holding
+    /// `.jj` is refused before `observe` fetches the default branch, so no
+    /// remote-tracking ref moves and nothing is recorded or rewritten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restack_with_jj_disabled_refuses_before_fetching_anything() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        let co = p.landed.repo.checkout.clone();
+        std::fs::create_dir_all(co.join(".jj")).unwrap();
+        let tracking = || ref_at(&co, "refs/remotes/origin/main");
+        let before = tracking();
+        assert_ne!(
+            before,
+            Some(remote_main(&p.landed)),
+            "the remote default branch is ahead, so a fetch would move the ref"
+        );
+
+        let refusal = republish::restack_with(&p.state, p.task_id, false)
+            .await
+            .unwrap_err();
+
+        assert!(refusal.contains("experimental_jj"), "{refusal}");
+        assert_eq!(tracking(), before, "no fetch moved the remote-tracking ref");
+        assert_unchanged(&p, "jj disabled").await;
+        assert!(co.join(".jj").is_dir());
     }
 
     /// 1 and 3: a squash or a rebase landing leaves the parent's

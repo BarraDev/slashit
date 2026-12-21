@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Git is the default supported workflow; Jujutsu is experimental and off by
+  default.** With the `experimental_jj` feature flag off, SlashIt never starts
+  `jj`, hides the Jujutsu choices when creating a Project, and refuses a
+  Jujutsu repository (for example for Task Checkouts) with a message that says
+  how to enable it. Existing Jujutsu repositories and Projects are not changed
+  or converted. Opt in under Settings > Jujutsu, or start the daemon with
+  `slashitd --feature experimental_jj=true` (`slashit features` only shows the
+  current state). Git needs no `jj` installed.
+
 ### Added
 
 - **A public pull request description, separate from the Task's instructions.**
@@ -14,11 +25,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   template and the Issue references, or the text you saved) and lets you edit
   it before you create the pull request. A pull request that already exists
   keeps its description.
-  "Prepare description" asks one short read-only agent (Claude Haiku) to
-  summarize the exact change; it runs only when you click it. The proposal is
+  "Prepare description" asks one short read-only agent, using the Task's
+  configured model, to summarize the exact change; it runs only when you
+  click it. Other providers fall back to the deterministic template and
+  manual editing. The proposal is
   tied to the commit it describes and a pull request is not opened with it
   once the branch has moved. If it fails, the template and Issue references
   remain to edit by hand.
+- **Storage report from the CLI.** `slashit storage` shows how much disk
+  SlashIt uses, from the latest measurement the running instance holds, and
+  `slashit storage --json` prints the same status as JSON. It only reads: it
+  never measures, deletes or moves anything, and its reclaimable figure is
+  informational.
 - **Agent review and delivery from the CLI.** `slashit review` and
   `slashit delivery` read a Task's state as JSON. `slashit request` asks a
   person to approve a commit or to authorize opening its pull request, decided
