@@ -98,6 +98,19 @@ pub fn show_approved_description_editor(availability: Option<&PrAvailability>, d
     matches!(availability, Some(PrAvailability::Available)) && !delivered
 }
 
+/// Whether the persisted binding of the public description names a commit
+/// other than the approved one.
+pub fn persisted_description_stale(bound_for: Option<&str>, approved: Option<&str>) -> bool {
+    matches!((bound_for, approved), (Some(f), Some(a)) if f != a)
+}
+
+/// The editor's confirmed answer wins; until it has one (loading, or the preview
+/// failed) the Task's persisted binding decides, so a known-stale refusal never
+/// rests on an unconfirmed "not stale" default.
+pub fn description_known_stale(editor: Option<bool>, persisted: bool) -> bool {
+    editor.unwrap_or(persisted)
+}
+
 /// Whether a recorded delivery failure is the stale-description refusal.
 pub fn is_stale_description_refusal(reason: &str) -> bool {
     reason.contains("written for a different commit")
@@ -1025,7 +1038,7 @@ pub fn HumanReviewPanel(
         });
         coverage.with(|c| coverage_view(c.as_ref(), has_branch, approved.as_deref(), pull_request.as_deref()))
     });
-    let description_stale = RwSignal::new(false);
+    let description_stale = RwSignal::new(None::<bool>);
     let in_review = Memo::new(move |_| task.with(|t| t.as_ref().is_some_and(|t| t.status == TaskStatus::HumanReview)));
     // The approved work is being integrated into a local branch, or already
     // is, and the task is still in review: that is the one delivery, and no
@@ -1477,6 +1490,14 @@ pub fn HumanReviewPanel(
                                 // A retry that can only repeat the stale-description
                                 // refusal is not offered until the description is fixed.
                                 let stale_refusal = is_stale_description_refusal(&reason_for_retry);
+                                let description_stale = Memo::new(move |_| {
+                                    description_known_stale(
+                                        description_stale.get(),
+                                        task.with(|t| t.as_ref().is_some_and(|t| {
+                                            persisted_description_stale(t.pr_description_for.as_deref(), t.human_review.approved_tip())
+                                        })),
+                                    )
+                                });
                                 view! {
                                     <Show when=move || stale_refusal && description_stale.get()>
                                         <p data-testid="human-review-stale-description-hint" class="text-xs text-amber-200">
@@ -1621,6 +1642,16 @@ mod tests {
         assert!(!show_approved_description_editor(Some(&PrAvailability::Available), true));
         assert!(!show_approved_description_editor(None, false));
         assert!(!show_approved_description_editor(Some(&PrAvailability::Unavailable { reason: "x".into() }), false));
+    }
+
+    #[test]
+    fn stale_state_falls_back_to_the_persisted_binding_until_confirmed() {
+        assert!(persisted_description_stale(Some("a"), Some("b")));
+        assert!(!persisted_description_stale(None, Some("b")));
+        assert!(!persisted_description_stale(Some("b"), Some("b")));
+        assert!(description_known_stale(None, true));
+        assert!(!description_known_stale(Some(false), true));
+        assert!(description_known_stale(Some(true), false));
     }
 
     #[test]

@@ -22,9 +22,10 @@ pub fn is_dirty(shown: &str, draft: &str) -> bool {
 pub fn PrDescriptionEditor(
     task_id: Uuid,
     apply_task: Callback<Task>,
-    /// Mirrors whether the shown description was prepared for another commit.
+    /// Mirrors whether the shown description was prepared for another commit:
+    /// `None` until the backend has confirmed it (loading, or preview failed).
     #[prop(optional)]
-    stale_out: Option<RwSignal<bool>>,
+    stale_out: Option<RwSignal<Option<bool>>>,
 ) -> impl IntoView {
     let shown = RwSignal::new(String::new());
     let draft = RwSignal::new(String::new());
@@ -32,11 +33,12 @@ pub fn PrDescriptionEditor(
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let stale = RwSignal::new(false);
+    let confirmed = RwSignal::new(false);
     let generated = RwSignal::new(false);
     let preparing = RwSignal::new(false);
     if let Some(out) = stale_out {
         Effect::new(move |_| {
-            out.try_set(stale.get());
+            out.try_set(confirmed.get().then(|| stale.get()));
         });
     }
 
@@ -44,6 +46,7 @@ pub fn PrDescriptionEditor(
         shown.try_set(p.text.clone());
         draft.try_set(p.text);
         stale.try_set(p.stale);
+        confirmed.try_set(true);
         generated.try_set(p.generated);
         error.try_set(None);
     };
@@ -95,6 +98,12 @@ pub fn PrDescriptionEditor(
                     }
                     shown.try_set(draft.get_untracked());
                     error.try_set(None);
+                    // The backend clears the stale binding on a person's edit;
+                    // reload so its answer, not the old preview, drives the UI.
+                    stale.try_set(false);
+                    generated.try_set(false);
+                    confirmed.try_set(true);
+                    load();
                 }
                 Err(e) => {
                     error.try_set(Some(e));
@@ -193,5 +202,141 @@ mod tests {
         assert!(!is_dirty("Fixes #2", "  Fixes #2\n"));
         assert!(is_dirty("Fixes #2", "Mine\n\nFixes #2"));
         assert!(is_dirty("", "Mine"));
+    }
+}
+
+/// Rendered tests: run in a browser (`wasm-pack test --headless --chrome`).
+/// `window.__TAURI__` is replaced by an in-page fake backend that follows the
+/// real contracts (edit and reset clear the binding; prepare rebinds to the
+/// approved commit). Nothing reaches GitHub: no command here publishes.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod rendered {
+    use super::*;
+    use crate::components::task_review::{description_known_stale, persisted_description_stale};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_test::*;
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    const APPROVED: &str = "48bb2171";
+
+    /// `mode`: "stale" (bound to an older commit) or "preview_error".
+    fn install_fake_backend(mode: &str) {
+        let js = format!(
+            r#"(function(mode) {{
+              var st = {{ bound: mode === 'stale' ? '7e63906d' : null, text: 'Old text', approved: '{APPROVED}', calls: [] }};
+              var prev = function() {{ return {{ text: st.text, generated: !!st.bound, stale: !!st.bound && st.bound !== st.approved }}; }};
+              window.__fake = st;
+              window.__TAURI__ = {{ event: {{ listen: function() {{ return Promise.resolve(); }} }}, core: {{ invoke: function(cmd, args) {{
+                st.calls.push(cmd);
+                if (cmd === 'preview_pr_description') {{
+                  return mode === 'preview_error' ? Promise.reject('preview failed') : Promise.resolve(prev());
+                }}
+                if (cmd === 'generate_pr_description') {{ st.bound = st.approved; st.text = 'Fresh text'; return Promise.resolve(prev()); }}
+                if (cmd === 'set_task_pr_description') {{ st.bound = null; st.text = args.text === null ? 'Default text' : args.text; return Promise.resolve(null); }}
+                return Promise.reject('unexpected command ' + cmd);
+              }} }} }};
+            }})('{mode}')"#
+        );
+        js_sys::eval(&js).unwrap();
+    }
+
+    fn q(sel: &str) -> Option<web_sys::HtmlElement> {
+        web_sys::window().unwrap().document().unwrap().query_selector(sel).unwrap().map(|e| e.unchecked_into())
+    }
+    fn calls() -> String {
+        js_sys::eval("window.__fake.calls.join(',')").unwrap().as_string().unwrap()
+    }
+    async fn settle() {
+        gloo_timers::future::TimeoutFuture::new(50).await;
+    }
+
+    /// Mounts the editor beside the parent's retry gate, as the Failed branch does.
+    fn mount(persisted_for: Option<&'static str>) -> RwSignal<Option<bool>> {
+        let host = web_sys::window().unwrap().document().unwrap().create_element("div").unwrap();
+        web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&host).unwrap();
+        let out = RwSignal::new(None::<bool>);
+        let persisted = RwSignal::new(persisted_description_stale(persisted_for, Some(APPROVED)));
+        std::mem::forget(leptos::mount::mount_to(host.unchecked_into(), move || {
+            view! {
+                <PrDescriptionEditor task_id=Uuid::nil() apply_task=Callback::new(|_| ()) stale_out=out />
+                <Show when=move || !description_known_stale(out.get(), persisted.get())>
+                    <button data-testid="human-review-retry-pr">"Retry Create PR"</button>
+                </Show>
+            }
+        }));
+        out
+    }
+    fn click(sel: &str) {
+        q(sel).unwrap().click();
+    }
+    fn cleanup() {
+        web_sys::window().unwrap().document().unwrap().body().unwrap().set_inner_html("");
+    }
+
+    #[wasm_bindgen_test]
+    async fn stale_description_is_explained_and_retry_is_hidden() {
+        install_fake_backend("stale");
+        mount(Some("7e63906d"));
+        // Loading: the persisted binding already withholds the futile retry.
+        assert!(q("[data-testid=human-review-retry-pr]").is_none());
+        settle().await;
+        assert!(q("[data-testid=pr-description-editor]").is_some());
+        assert!(q("[data-testid=pr-description-stale]").is_some());
+        assert!(q("[data-testid=human-review-retry-pr]").is_none());
+        cleanup();
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_failed_preview_does_not_make_a_stale_description_look_fresh() {
+        install_fake_backend("preview_error");
+        mount(Some("7e63906d"));
+        settle().await;
+        assert!(q("[data-testid=pr-description-error]").is_some());
+        assert!(q("[data-testid=human-review-retry-pr]").is_none());
+        cleanup();
+    }
+
+    #[wasm_bindgen_test]
+    async fn saving_an_edit_clears_the_warning_and_restores_retry_without_remount() {
+        install_fake_backend("stale");
+        mount(Some("7e63906d"));
+        settle().await;
+        let area: web_sys::HtmlTextAreaElement = q("[data-testid=pr-description]").unwrap().unchecked_into();
+        area.set_value("Mine");
+        area.dispatch_event(&web_sys::Event::new("input").unwrap()).unwrap();
+        settle().await;
+        click("[data-testid=pr-description-save]");
+        settle().await;
+        assert!(q("[data-testid=pr-description-stale]").is_none());
+        assert!(q("[data-testid=human-review-retry-pr]").is_some());
+        assert!(calls().ends_with("set_task_pr_description,preview_pr_description"), "{}", calls());
+        assert_eq!(js_sys::eval("window.__fake.approved").unwrap().as_string().unwrap(), APPROVED);
+        cleanup();
+    }
+
+    #[wasm_bindgen_test]
+    async fn prepare_again_rebinds_to_the_approved_commit_and_clears_stale() {
+        install_fake_backend("stale");
+        mount(Some("7e63906d"));
+        settle().await;
+        click("[data-testid=pr-description-prepare]");
+        settle().await;
+        assert!(q("[data-testid=pr-description-stale]").is_none());
+        assert!(q("[data-testid=human-review-retry-pr]").is_some());
+        assert_eq!(js_sys::eval("window.__fake.bound").unwrap().as_string().unwrap(), APPROVED);
+        cleanup();
+    }
+
+    #[wasm_bindgen_test]
+    async fn use_default_clears_the_binding_and_stale() {
+        install_fake_backend("stale");
+        mount(Some("7e63906d"));
+        settle().await;
+        click("[data-testid=pr-description-reset]");
+        settle().await;
+        assert!(q("[data-testid=pr-description-stale]").is_none());
+        assert!(q("[data-testid=human-review-retry-pr]").is_some());
+        assert!(js_sys::eval("window.__fake.bound").unwrap().is_null());
+        cleanup();
     }
 }
