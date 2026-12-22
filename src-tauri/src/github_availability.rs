@@ -260,6 +260,10 @@ async fn origin_of_with(git: &str, repo_path: &str) -> Result<Option<String>, Gi
     match tokio::process::Command::new(git)
         .args(["remote", "get-url", "origin"])
         .current_dir(repo_path)
+        // The stderr text is parsed below; pin it to English for this
+        // invocation only (the user's own locale is untouched).
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -337,6 +341,31 @@ mod tests {
             assert_eq!(classify_remote(origin.as_deref()).state, GithubPrerequisite::NoRemote);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_localized_git_still_reports_no_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git").arg("init").arg("-q").arg(tmp.path()).status();
+        if !init.map(|s| s.success()).unwrap_or(false) {
+            return;
+        }
+        let saved: Vec<_> = ["LC_ALL", "LANGUAGE"].iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        // Safety: only this test touches these two variables.
+        unsafe {
+            std::env::set_var("LC_ALL", "pt_BR.UTF-8");
+            std::env::set_var("LANGUAGE", "pt_BR.UTF-8");
+        }
+        let origin = origin_of(tmp.path().to_str().unwrap()).await;
+        for (k, v) in saved {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        assert_eq!(classify_remote(origin.unwrap().as_deref()).state, GithubPrerequisite::NoRemote);
     }
 
     #[test]
