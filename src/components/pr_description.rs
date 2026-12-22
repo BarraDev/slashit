@@ -19,7 +19,13 @@ pub fn is_dirty(shown: &str, draft: &str) -> bool {
 }
 
 #[component]
-pub fn PrDescriptionEditor(task_id: Uuid, apply_task: Callback<Task>) -> impl IntoView {
+pub fn PrDescriptionEditor(
+    task_id: Uuid,
+    apply_task: Callback<Task>,
+    /// Mirrors whether the shown description was prepared for another commit.
+    #[prop(optional)]
+    stale_out: Option<RwSignal<bool>>,
+) -> impl IntoView {
     let shown = RwSignal::new(String::new());
     let draft = RwSignal::new(String::new());
     let loaded = RwSignal::new(false);
@@ -28,6 +34,11 @@ pub fn PrDescriptionEditor(task_id: Uuid, apply_task: Callback<Task>) -> impl In
     let stale = RwSignal::new(false);
     let generated = RwSignal::new(false);
     let preparing = RwSignal::new(false);
+    if let Some(out) = stale_out {
+        Effect::new(move |_| {
+            out.try_set(stale.get());
+        });
+    }
 
     let show = move |p: PrDescriptionPreview| {
         shown.try_set(p.text.clone());
@@ -155,7 +166,7 @@ pub fn PrDescriptionEditor(task_id: Uuid, apply_task: Callback<Task>) -> impl In
             </div>
             {move || stale.get().then(|| view! {
                 <p data-testid="pr-description-stale" class="text-xs text-amber-200/80">
-                    "This description was prepared for an earlier commit. A pull request will not be opened with it: prepare it again or edit it."
+                    "This description was prepared for an earlier commit. A pull request will not be opened with it: use \"Prepare again\" to replace it, edit and save it, or use the default. Your code approval is not affected."
                 </p>
             })}
             {move || (generated.get() && !stale.get()).then(|| view! {

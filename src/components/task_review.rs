@@ -92,6 +92,17 @@ pub enum Delivery {
     NotAttempted,
 }
 
+/// Whether the editor for the public description belongs on an approved Task:
+/// a pull request can be created and none exists or was settled locally.
+pub fn show_approved_description_editor(availability: Option<&PrAvailability>, delivered: bool) -> bool {
+    matches!(availability, Some(PrAvailability::Available)) && !delivered
+}
+
+/// Whether a recorded delivery failure is the stale-description refusal.
+pub fn is_stale_description_refusal(reason: &str) -> bool {
+    reason.contains("written for a different commit")
+}
+
 impl Delivery {
     pub fn for_task(task: &Task, availability: Option<&PrAvailability>) -> Self {
         if task.completed_locally() {
@@ -1014,6 +1025,7 @@ pub fn HumanReviewPanel(
         });
         coverage.with(|c| coverage_view(c.as_ref(), has_branch, approved.as_deref(), pull_request.as_deref()))
     });
+    let description_stale = RwSignal::new(false);
     let in_review = Memo::new(move |_| task.with(|t| t.as_ref().is_some_and(|t| t.status == TaskStatus::HumanReview)));
     // The approved work is being integrated into a local branch, or already
     // is, and the task is still in review: that is the one delivery, and no
@@ -1306,6 +1318,15 @@ pub fn HumanReviewPanel(
             // keeps a green check as if the branch were approved. One
             // persistent live region says both, so the change is announced.
             <Show when=move || decision.get() == Some(HumanReviewDecision::Approved)>
+                // An approved, unpublished Task keeps its public description
+                // editor: a stale description is recovered here without
+                // touching the branch or the recorded approval.
+                <Show when=move || show_approved_description_editor(
+                    availability.get().as_ref(),
+                    task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some() || t.completed_locally() || t.status == TaskStatus::PrCreated)),
+                )>
+                    <crate::components::pr_description::PrDescriptionEditor task_id=task_id apply_task=apply_task stale_out=description_stale />
+                </Show>
                 <p
                     data-testid="human-review-approved"
                     role="status"
@@ -1434,7 +1455,7 @@ pub fn HumanReviewPanel(
                             })}
                         </div>
                     }.into_any(),
-                    Delivery::Failed { reason } => view! {
+                    Delivery::Failed { reason } => { let reason_for_retry = reason.clone(); view! {
                         <div data-testid="human-review-delivery" data-delivery="failed" class="rounded-md border border-red-500/20 bg-red-500/[0.06] p-2 space-y-2">
                             <p class="text-xs font-semibold text-red-300">"The pull request was not created"</p>
                             <p data-testid="human-review-pr-error" class="text-xs text-red-200/90 whitespace-pre-wrap break-words">{reason}</p>
@@ -1452,16 +1473,30 @@ pub fn HumanReviewPanel(
                                     "SlashIt asked GitHub to open this pull request and never learned the outcome. It will not open another until you settle that in Pull request recovery below."
                                 </p>
                             })}
-                            <button
-                                data-testid="human-review-retry-pr"
-                                class="px-3 py-1.5 rounded-lg text-sm bg-blue-500/15 text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
-                                disabled=move || busy.get() || in_flight()
-                                on:click=retry_pr
-                            >
-                                {move || if busy.get() || in_flight() { "Creating…" } else { "Retry Create PR" }}
-                            </button>
+                            {
+                                // A retry that can only repeat the stale-description
+                                // refusal is not offered until the description is fixed.
+                                let stale_refusal = is_stale_description_refusal(&reason_for_retry);
+                                view! {
+                                    <Show when=move || stale_refusal && description_stale.get()>
+                                        <p data-testid="human-review-stale-description-hint" class="text-xs text-amber-200">
+                                            "Update the public description above first (prepare it again, edit it, or use the default). Retrying now would be refused the same way."
+                                        </p>
+                                    </Show>
+                                    <Show when=move || !(stale_refusal && description_stale.get())>
+                                        <button
+                                            data-testid="human-review-retry-pr"
+                                            class="px-3 py-1.5 rounded-lg text-sm bg-blue-500/15 text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
+                                            disabled=move || busy.get() || in_flight()
+                                            on:click=retry_pr
+                                        >
+                                            {move || if busy.get() || in_flight() { "Creating…" } else { "Retry Create PR" }}
+                                        </button>
+                                    </Show>
+                                }
+                            }
                         </div>
-                    }.into_any(),
+                    }.into_any() },
                     Delivery::Unavailable { reason } => view! {
                         <div data-testid="human-review-delivery" data-delivery="unavailable" class="text-xs text-white/55 space-y-2">
                             <p>"SlashIt cannot create a GitHub pull request for this project."</p>
@@ -1578,6 +1613,22 @@ mod tests {
             timestamp: chrono::Utc::now(),
             session_id: Uuid::new_v4(),
         }
+    }
+
+    #[test]
+    fn approved_unpublished_task_keeps_description_editor() {
+        assert!(show_approved_description_editor(Some(&PrAvailability::Available), false));
+        assert!(!show_approved_description_editor(Some(&PrAvailability::Available), true));
+        assert!(!show_approved_description_editor(None, false));
+        assert!(!show_approved_description_editor(Some(&PrAvailability::Unavailable { reason: "x".into() }), false));
+    }
+
+    #[test]
+    fn stale_refusal_is_recognised() {
+        assert!(is_stale_description_refusal(
+            "The prepared description was written for a different commit than the branch is at now, so no pull request was opened."
+        ));
+        assert!(!is_stale_description_refusal("gh: not logged in"));
     }
 
     #[test]
