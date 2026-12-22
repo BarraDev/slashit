@@ -1039,6 +1039,7 @@ pub fn HumanReviewPanel(
         coverage.with(|c| coverage_view(c.as_ref(), has_branch, approved.as_deref(), pull_request.as_deref()))
     });
     let description_stale = RwSignal::new(None::<bool>);
+    let approved_tip_signal = Signal::derive(move || task.with(|t| t.as_ref().and_then(|t| t.human_review.approved_tip().map(str::to_string))));
     let in_review = Memo::new(move |_| task.with(|t| t.as_ref().is_some_and(|t| t.status == TaskStatus::HumanReview)));
     // The approved work is being integrated into a local branch, or already
     // is, and the task is still in review: that is the one delivery, and no
@@ -1338,7 +1339,7 @@ pub fn HumanReviewPanel(
                     availability.get().as_ref(),
                     task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some() || t.completed_locally() || t.status == TaskStatus::PrCreated)),
                 )>
-                    <crate::components::pr_description::PrDescriptionEditor task_id=task_id apply_task=apply_task stale_out=description_stale />
+                    <crate::components::pr_description::PrDescriptionEditor task_id=task_id apply_task=apply_task stale_out=description_stale approved_tip=approved_tip_signal />
                 </Show>
                 <p
                     data-testid="human-review-approved"
@@ -2379,18 +2380,22 @@ mod tests {
             let js = format!(
                 r#"(function() {{
                   var task = {json};
-                  var st = {{ bound: task.pr_description_for, text: 'Old text', approved: '{APPROVED}', calls: [] }};
-                  var prev = function() {{ return {{ text: st.text, generated: !!st.bound, stale: !!st.bound && st.bound !== st.approved }}; }};
+                  var st = {{ bound: task.pr_description_for, text: 'Old text', approved: '{APPROVED}', calls: [], failPreview: false, shownText: window.__initialShown || null }};
+                  var prev = function() {{ return {{ text: st.shownText != null ? st.shownText : st.text, generated: !!st.bound, stale: !!st.bound && st.bound !== st.approved }}; }};
                   window.__fake = st;
                   window.__TAURI__ = {{ event: {{ listen: function() {{ return Promise.resolve(); }} }}, core: {{ invoke: function(cmd, args) {{
                     st.calls.push(cmd);
                     if (cmd === 'get_pr_availability') return Promise.resolve({{ kind: 'available' }});
                     if (cmd === 'get_approval_status') return Promise.resolve({{ coverage: 'current', approved_tip: st.approved, branch_tip: st.approved }});
-                    if (cmd === 'preview_pr_description') return Promise.resolve(prev());
+                    if (cmd === 'preview_pr_description') return st.failPreview ? Promise.reject('preview failed') : Promise.resolve(prev());
                     if (cmd === 'generate_pr_description') {{ st.bound = st.approved; st.text = 'Fresh text'; task.pr_description_for = st.bound; return Promise.resolve(prev()); }}
                     if (cmd === 'set_task_pr_description') {{
-                      st.bound = null; task.pr_description_for = null;
-                      st.text = args.text == null ? 'Default text' : args.text;
+                      // Contract: the binding is cleared only when the stored text changes.
+                      var next = args.text == null ? null : (args.text.trim() || null);
+                      var stored = st.text === 'Default text' ? null : st.text;
+                      if (next !== stored) {{ st.bound = null; task.pr_description_for = null; }}
+                      st.text = next == null ? 'Default text' : next;
+                      st.shownText = null;
                       return Promise.resolve(JSON.parse(JSON.stringify(task)));
                     }}
                     return Promise.reject('unexpected command ' + cmd);
@@ -2486,6 +2491,43 @@ mod tests {
             wait_for("retry restored", || present(RETRY)).await;
             assert_recovered_without_touching_approval();
             assert!(js_sys::eval("window.__fake.bound").unwrap().is_null());
+            cleanup();
+        }
+
+        fn set_fake(js: &str) {
+            js_sys::eval(js).unwrap();
+        }
+
+        /// A reset whose preview reload fails still clears the stale state:
+        /// the returned Task has no binding.
+        #[wasm_bindgen_test]
+        async fn reset_with_a_failed_reload_restores_retry() {
+            open_stale_panel().await;
+            set_fake("window.__fake.failPreview = true;");
+            click("[data-testid=pr-description-reset]");
+            wait_for("the reload failure", || present("[data-testid=pr-description-error]")).await;
+            wait_for("retry restored", || present(RETRY)).await;
+            assert!(!present(STALE));
+            cleanup();
+        }
+
+        /// Saving the stored text (the preview showed other text) is not an
+        /// edit to the record: the binding stays, so the warning must too.
+        #[wasm_bindgen_test]
+        async fn save_that_keeps_the_binding_keeps_the_warning_and_hides_retry() {
+            set_fake("window.__initialShown = 'Shown elsewhere';");
+            mount_panel(approved_task(None));
+            set_fake("window.__initialShown = null;");
+            wait_for("the stale notice", || present(STALE)).await;
+            let area: web_sys::HtmlTextAreaElement = q("[data-testid=pr-description]").unwrap().unchecked_into();
+            area.set_value("Old text");
+            area.dispatch_event(&web_sys::Event::new("input").unwrap()).unwrap();
+            wait_for("an enabled save", || q("[data-testid=pr-description-save]").is_some_and(|b| !b.has_attribute("disabled"))).await;
+            set_fake("window.__fake.failPreview = true;");
+            click("[data-testid=pr-description-save]");
+            wait_for("the reload failure", || present("[data-testid=pr-description-error]")).await;
+            assert!(present(STALE), "the binding was kept, so the warning must stay");
+            assert!(!present(RETRY));
             cleanup();
         }
 

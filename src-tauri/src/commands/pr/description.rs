@@ -103,7 +103,7 @@ pub async fn generate_pr_description(
     replace: bool,
 ) -> Result<PrDescriptionPreview, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
-    let (hold, cancel_rx) = begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+    let (hold, cancel_rx) = begin_pr_helper(&state, task_uuid, PrHelperPurpose::DescriptionPreparation).await?;
     let _hold = hold;
     let dir = resolve_repository_dir(&state, task_uuid).await?;
     let task = state.task.tasks.read().await.get(&task_uuid).cloned().ok_or("Task not found")?;
