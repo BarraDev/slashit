@@ -343,29 +343,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn a_localized_git_still_reports_no_remote() {
-        let tmp = tempfile::tempdir().unwrap();
-        let init = std::process::Command::new("git").arg("init").arg("-q").arg(tmp.path()).status();
-        if !init.map(|s| s.success()).unwrap_or(false) {
-            return;
-        }
-        let saved: Vec<_> = ["LC_ALL", "LANGUAGE"].iter().map(|k| (*k, std::env::var(k).ok())).collect();
-        // Safety: only this test touches these two variables.
-        unsafe {
-            std::env::set_var("LC_ALL", "pt_BR.UTF-8");
-            std::env::set_var("LANGUAGE", "pt_BR.UTF-8");
-        }
-        let origin = origin_of(tmp.path().to_str().unwrap()).await;
-        for (k, v) in saved {
-            unsafe {
-                match v {
-                    Some(v) => std::env::set_var(k, v),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
-        assert_eq!(classify_remote(origin.unwrap().as_deref()).state, GithubPrerequisite::NoRemote);
+    async fn the_git_subprocess_is_pinned_to_the_c_locale() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let fake_git = tmp.path().join("fake-git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\necho \"LC_ALL=$LC_ALL LANGUAGE=$LANGUAGE\"\n",
+        )
+        .expect("write fake git");
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake git executable");
+        let seen = origin_of_with(fake_git.to_str().expect("utf-8 path"), tmp.path().to_str().expect("utf-8 path"))
+            .await
+            .expect("fake git runs");
+        assert_eq!(seen.as_deref(), Some("LC_ALL=C LANGUAGE=C"));
     }
 
     #[test]
