@@ -281,7 +281,8 @@ pub(crate) mod rendered {
                 }}
                 if (cmd === 'generate_pr_description') {{ st.bound = st.approved; st.text = 'Fresh text'; return Promise.resolve(prev()); }}
                 if (cmd === 'set_task_pr_description') {{
-                  var done = function() {{ st.bound = null; st.text = args.text == null ? 'Default text' : args.text; return null; }};
+                  var text = args instanceof Map ? args.get('text') : args.text;
+                  var done = function() {{ st.bound = null; st.text = text == null ? 'Default text' : text; return null; }};
                   if (st.hold) {{ return new Promise(function(res) {{ st.release = function() {{ res(done()); }}; }}); }}
                   return Promise.resolve(done());
                 }}
@@ -321,6 +322,8 @@ pub(crate) mod rendered {
     }
 
     fn mount_with_tip(persisted_for: Option<&'static str>, tip: Option<RwSignal<Option<String>>>) -> RwSignal<Option<bool>> {
+        // Sweep hosts leaked by an earlier test that panicked before its cleanup.
+        cleanup();
         let host = web_sys::window().unwrap().document().unwrap().create_element("div").unwrap();
         host.set_attribute("data-test-host", "").unwrap();
         web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&host).unwrap();

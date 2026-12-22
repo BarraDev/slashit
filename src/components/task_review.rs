@@ -2391,7 +2391,9 @@ mod tests {
                     if (cmd === 'generate_pr_description') {{ st.bound = st.approved; st.text = 'Fresh text'; task.pr_description_for = st.bound; return Promise.resolve(prev()); }}
                     if (cmd === 'set_task_pr_description') {{
                       // Contract: the binding is cleared only when the stored text changes.
-                      var next = args.text == null ? null : (args.text.trim() || null);
+                      // The wire shape: serde_wasm_bindgen serializes objects as Maps.
+                      var text = args instanceof Map ? args.get('text') : args.text;
+                      var next = text == null ? null : (text.trim() || null);
                       var stored = st.text === 'Default text' ? null : st.text;
                       if (next !== stored) {{ st.bound = null; task.pr_description_for = null; }}
                       st.text = next == null ? 'Default text' : next;
@@ -2408,6 +2410,8 @@ mod tests {
         /// Mounts the production panel once; the same mount lives through every step.
         fn mount_panel(task: Task) -> Uuid {
             let id = task.id;
+            // Sweep hosts leaked by an earlier test that panicked before its cleanup.
+            cleanup();
             install_fake_backend(&task);
             let signal = RwSignal::new(Some(task));
             let host = web_sys::window().unwrap().document().unwrap().create_element("div").unwrap();
