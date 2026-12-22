@@ -215,11 +215,13 @@ pub fn classify_remote(origin: Option<&str>) -> GithubAvailability {
     }
 }
 
-/// Run `gh auth status` and classify it.
+/// Run `gh auth status` for github.com's active account and classify it. The
+/// plain command spans every configured host and account, so an expired
+/// enterprise credential would otherwise make github.com look unavailable.
 pub async fn check_gh_status() -> GithubAvailability {
     let platform = Platform::current();
     match tokio::process::Command::new("gh")
-        .args(["auth", "status"])
+        .args(["auth", "status", "--hostname", "github.com", "--active"])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -248,6 +250,13 @@ async fn origin_of(repo_path: &str) -> Result<Option<String>, GithubAvailability
 
 /// [`origin_of`] with the Git executable named, so a missing one is testable.
 async fn origin_of_with(git: &str, repo_path: &str) -> Result<Option<String>, GithubAvailability> {
+    // A moved or deleted repository path makes the spawn fail with NotFound
+    // exactly as a missing executable does; check the path first.
+    if !std::path::Path::new(repo_path).is_dir() {
+        return Err(GithubAvailability::command_failed(&format!(
+            "the repository folder {repo_path} does not exist or is not a directory"
+        )));
+    }
     match tokio::process::Command::new(git)
         .args(["remote", "get-url", "origin"])
         .current_dir(repo_path)
@@ -256,15 +265,33 @@ async fn origin_of_with(git: &str, repo_path: &str) -> Result<Option<String>, Gi
         .output()
         .await
     {
-        Ok(out) if out.status.success() => {
-            Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
-        }
-        Ok(_) => Ok(None),
+        Ok(out) => classify_origin_output(out.status.code(), &out.stdout, &out.stderr),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(GithubAvailability::git_missing(Platform::current()))
         }
         Err(e) => Err(GithubAvailability::command_failed(&e.to_string())),
     }
+}
+
+/// Classify the exit of `git remote get-url origin`. Only an established
+/// absence of `origin` (exit 2, "No such remote") is `Ok(None)`; any other
+/// failure, such as exit 128 for a missing `.git`, stays its own failure.
+fn classify_origin_output(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Option<String>, GithubAvailability> {
+    if code == Some(0) {
+        return Ok(Some(String::from_utf8_lossy(stdout).trim().to_string()));
+    }
+    let err = String::from_utf8_lossy(stderr);
+    if code == Some(2) && err.to_lowercase().contains("no such remote") {
+        return Ok(None);
+    }
+    Err(GithubAvailability::command_failed(&format!(
+        "git could not read the repository's remote: {}",
+        err.trim()
+    )))
 }
 
 /// Full check for one repository (when given) and the CLI.
@@ -285,8 +312,8 @@ pub async fn check(repo_path: Option<&str>) -> GithubAvailability {
 
 /// Re-verify GitHub's prerequisites; the user's recheck action.
 #[tauri::command]
-pub async fn check_github_availability(repo_path: Option<String>) -> GithubAvailability {
-    check(repo_path.as_deref()).await
+pub async fn check_github_availability(repo_path: Option<String>) -> Result<GithubAvailability, String> {
+    Ok(check(repo_path.as_deref()).await)
 }
 
 #[cfg(test)]
@@ -310,6 +337,37 @@ mod tests {
             assert_eq!(classify_remote(origin.as_deref()).state, GithubPrerequisite::NoRemote);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_an_established_missing_origin_is_no_remote() {
+        let missing = classify_origin_output(Some(2), b"", b"error: No such remote 'origin'\n");
+        assert_eq!(missing.unwrap(), None);
+        let lost = classify_origin_output(Some(128), b"", b"fatal: not a git repository\n").unwrap_err();
+        assert_eq!(lost.state, GithubPrerequisite::CommandFailed);
+        assert!(lost.message.contains("not a git repository"));
+        assert_eq!(
+            classify_origin_output(Some(0), b"git@github.com:o/r.git\n", b"").unwrap().as_deref(),
+            Some("git@github.com:o/r.git")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_repository_path_is_not_a_missing_git() {
+        let err = origin_of_with("git", "/nonexistent/slashit-moved-repository").await.unwrap_err();
+        assert_eq!(err.state, GithubPrerequisite::CommandFailed);
+        assert!(err.message.contains("does not exist"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_is_not_a_repository_is_not_no_remote() {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        // Skip when the temp folder sits inside a repository.
+        let probe = std::process::Command::new("git").args(["rev-parse", "--git-dir"]).current_dir(tmp.path()).output();
+        if matches!(probe, Ok(o) if !o.status.success()) {
+            let err = origin_of(tmp.path().to_str().unwrap()).await.unwrap_err();
+            assert_eq!(err.state, GithubPrerequisite::CommandFailed);
+        }
     }
 
     const ALL: [Platform; 4] = [Platform::Linux, Platform::MacOs, Platform::Windows, Platform::Other];

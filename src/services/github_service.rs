@@ -2,13 +2,6 @@
 use crate::models::github::{GithubIssue, PullRequest};
 use crate::services::project_service;
 use crate::models::Task;
-use wasm_bindgen::prelude::*;
-
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "core"])]
-    async fn invoke(cmd: &str, args: JsValue) -> JsValue;
-}
 
 /// The Issues page must see a refusal (gh missing, not signed in, GitHub
 /// unreachable) as an error, not as a request that never answers, so it goes
@@ -26,7 +19,7 @@ pub async fn get_prs(repo: String) -> Result<Vec<PullRequest>, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({
         "repo": repo,
     })).unwrap();
-    let response = invoke("get_prs", args).await;
+    let response = project_service::invoke_checked("get_prs", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
