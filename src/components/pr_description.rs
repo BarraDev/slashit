@@ -210,7 +210,7 @@ mod tests {
 /// real contracts (edit and reset clear the binding; prepare rebinds to the
 /// approved commit). Nothing reaches GitHub: no command here publishes.
 #[cfg(all(test, target_arch = "wasm32"))]
-mod rendered {
+pub(crate) mod rendered {
     use super::*;
     use crate::components::task_review::{description_known_stale, persisted_description_stale};
     use wasm_bindgen::JsCast;
@@ -240,14 +240,27 @@ mod rendered {
         js_sys::eval(&js).unwrap();
     }
 
-    fn q(sel: &str) -> Option<web_sys::HtmlElement> {
+    pub(crate) fn q(sel: &str) -> Option<web_sys::HtmlElement> {
         web_sys::window().unwrap().document().unwrap().query_selector(sel).unwrap().map(|e| e.unchecked_into())
     }
     fn calls() -> String {
         js_sys::eval("window.__fake.calls.join(',')").unwrap().as_string().unwrap()
     }
-    async fn settle() {
-        gloo_timers::future::TimeoutFuture::new(50).await;
+    /// Polls until `ready` holds, for at most 2 s, then fails with `what`.
+    pub(crate) async fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if ready() {
+                return;
+            }
+            gloo_timers::future::TimeoutFuture::new(10).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+    fn present(sel: &str) -> bool {
+        q(sel).is_some()
+    }
+    fn absent(sel: &str) -> bool {
+        q(sel).is_none()
     }
 
     /// Mounts the editor beside the parent's retry gate, as the Failed branch does.
@@ -267,10 +280,10 @@ mod rendered {
         }));
         out
     }
-    fn click(sel: &str) {
+    pub(crate) fn click(sel: &str) {
         q(sel).unwrap().click();
     }
-    fn cleanup() {
+    pub(crate) fn cleanup() {
         // Remove only our hosts: the test runner keeps its output in <body>.
         let hosts = web_sys::window().unwrap().document().unwrap().query_selector_all("[data-test-host]").unwrap();
         for i in 0..hosts.length() {
@@ -278,16 +291,18 @@ mod rendered {
         }
     }
 
+    const RETRY: &str = "[data-testid=human-review-retry-pr]";
+    const STALE: &str = "[data-testid=pr-description-stale]";
+
     #[wasm_bindgen_test]
     async fn stale_description_is_explained_and_retry_is_hidden() {
         install_fake_backend("stale");
         mount(Some("7e63906d"));
         // Loading: the persisted binding already withholds the futile retry.
-        assert!(q("[data-testid=human-review-retry-pr]").is_none());
-        settle().await;
-        assert!(q("[data-testid=pr-description-editor]").is_some());
-        assert!(q("[data-testid=pr-description-stale]").is_some());
-        assert!(q("[data-testid=human-review-retry-pr]").is_none());
+        assert!(absent(RETRY));
+        wait_for("the stale notice", || present(STALE)).await;
+        assert!(present("[data-testid=pr-description-editor]"));
+        assert!(absent(RETRY));
         cleanup();
     }
 
@@ -295,9 +310,8 @@ mod rendered {
     async fn a_failed_preview_does_not_make_a_stale_description_look_fresh() {
         install_fake_backend("preview_error");
         mount(Some("7e63906d"));
-        settle().await;
-        assert!(q("[data-testid=pr-description-error]").is_some());
-        assert!(q("[data-testid=human-review-retry-pr]").is_none());
+        wait_for("the preview error", || present("[data-testid=pr-description-error]")).await;
+        assert!(absent(RETRY));
         cleanup();
     }
 
@@ -305,15 +319,14 @@ mod rendered {
     async fn saving_an_edit_clears_the_warning_and_restores_retry_without_remount() {
         install_fake_backend("stale");
         mount(Some("7e63906d"));
-        settle().await;
+        wait_for("the stale notice", || present(STALE)).await;
         let area: web_sys::HtmlTextAreaElement = q("[data-testid=pr-description]").unwrap().unchecked_into();
         area.set_value("Mine");
         area.dispatch_event(&web_sys::Event::new("input").unwrap()).unwrap();
-        settle().await;
+        wait_for("an enabled save", || q("[data-testid=pr-description-save]").is_some_and(|b| !b.has_attribute("disabled"))).await;
         click("[data-testid=pr-description-save]");
-        settle().await;
-        assert!(q("[data-testid=pr-description-stale]").is_none());
-        assert!(q("[data-testid=human-review-retry-pr]").is_some());
+        wait_for("retry restored", || present(RETRY)).await;
+        assert!(absent(STALE));
         assert!(calls().ends_with("set_task_pr_description,preview_pr_description"), "{}", calls());
         assert_eq!(js_sys::eval("window.__fake.approved").unwrap().as_string().unwrap(), APPROVED);
         cleanup();
@@ -323,11 +336,10 @@ mod rendered {
     async fn prepare_again_rebinds_to_the_approved_commit_and_clears_stale() {
         install_fake_backend("stale");
         mount(Some("7e63906d"));
-        settle().await;
+        wait_for("the stale notice", || present(STALE)).await;
         click("[data-testid=pr-description-prepare]");
-        settle().await;
-        assert!(q("[data-testid=pr-description-stale]").is_none());
-        assert!(q("[data-testid=human-review-retry-pr]").is_some());
+        wait_for("retry restored", || present(RETRY)).await;
+        assert!(absent(STALE));
         assert_eq!(js_sys::eval("window.__fake.bound").unwrap().as_string().unwrap(), APPROVED);
         cleanup();
     }
@@ -336,11 +348,10 @@ mod rendered {
     async fn use_default_clears_the_binding_and_stale() {
         install_fake_backend("stale");
         mount(Some("7e63906d"));
-        settle().await;
+        wait_for("the stale notice", || present(STALE)).await;
         click("[data-testid=pr-description-reset]");
-        settle().await;
-        assert!(q("[data-testid=pr-description-stale]").is_none());
-        assert!(q("[data-testid=human-review-retry-pr]").is_some());
+        wait_for("retry restored", || present(RETRY)).await;
+        assert!(absent(STALE));
         assert!(js_sys::eval("window.__fake.bound").unwrap().is_null());
         cleanup();
     }

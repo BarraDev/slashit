@@ -2339,4 +2339,165 @@ mod tests {
         assert!(!heading.contains("current"), "{heading}");
         assert!(unverified_heading(None).contains("not verified"));
     }
+
+    /// The real `HumanReviewPanel`, mounted in a browser
+    /// (`wasm-pack test --headless --chrome`) over an in-page fake backend
+    /// that follows the backend contracts. Nothing reaches GitHub, and any
+    /// command the fake does not know is recorded and refused.
+    #[cfg(target_arch = "wasm32")]
+    mod rendered {
+        use super::*;
+        use crate::components::pr_description::rendered::{cleanup, click, q, wait_for};
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen_test::*;
+        wasm_bindgen_test_configure!(run_in_browser);
+
+        const APPROVED: &str = "48bb2171";
+        const RETRY: &str = "[data-testid=human-review-retry-pr]";
+        const EDITOR: &str = "[data-testid=pr-description-editor]";
+        const STALE: &str = "[data-testid=pr-description-stale]";
+        const REFUSAL: &str = "The description was written for a different commit than the one approved.";
+
+        fn approved_task(linked_pr: Option<&str>) -> Task {
+            let mut t = task(TaskStatus::HumanReview);
+            t.pr_description_for = Some("7e63906d".into());
+            t.pr_url = linked_pr.map(str::to_string);
+            t.human_review = serde_json::from_value(serde_json::json!({
+                "arrivals": 1,
+                "entries": [{
+                    "sequence": 1, "arrival": 1, "decision": "approved",
+                    "approved_tip": APPROVED, "decided_at": chrono::Utc::now(),
+                }],
+                "pr_error": REFUSAL,
+            }))
+            .unwrap();
+            t
+        }
+
+        fn install_fake_backend(task: &Task) {
+            let json = serde_json::to_string(task).unwrap();
+            let js = format!(
+                r#"(function() {{
+                  var task = {json};
+                  var st = {{ bound: task.pr_description_for, text: 'Old text', approved: '{APPROVED}', calls: [] }};
+                  var prev = function() {{ return {{ text: st.text, generated: !!st.bound, stale: !!st.bound && st.bound !== st.approved }}; }};
+                  window.__fake = st;
+                  window.__TAURI__ = {{ event: {{ listen: function() {{ return Promise.resolve(); }} }}, core: {{ invoke: function(cmd, args) {{
+                    st.calls.push(cmd);
+                    if (cmd === 'get_pr_availability') return Promise.resolve({{ kind: 'available' }});
+                    if (cmd === 'get_approval_status') return Promise.resolve({{ coverage: 'current', approved_tip: st.approved, branch_tip: st.approved }});
+                    if (cmd === 'preview_pr_description') return Promise.resolve(prev());
+                    if (cmd === 'generate_pr_description') {{ st.bound = st.approved; st.text = 'Fresh text'; task.pr_description_for = st.bound; return Promise.resolve(prev()); }}
+                    if (cmd === 'set_task_pr_description') {{
+                      st.bound = null; task.pr_description_for = null;
+                      st.text = args.text == null ? 'Default text' : args.text;
+                      return Promise.resolve(JSON.parse(JSON.stringify(task)));
+                    }}
+                    return Promise.reject('unexpected command ' + cmd);
+                  }} }} }};
+                }})()"#
+            );
+            js_sys::eval(&js).unwrap();
+        }
+
+        /// Mounts the production panel once; the same mount lives through every step.
+        fn mount_panel(task: Task) -> Uuid {
+            let id = task.id;
+            install_fake_backend(&task);
+            let signal = RwSignal::new(Some(task));
+            let host = web_sys::window().unwrap().document().unwrap().create_element("div").unwrap();
+            host.set_attribute("data-test-host", "").unwrap();
+            web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&host).unwrap();
+            std::mem::forget(leptos::mount::mount_to(host.unchecked_into(), move || {
+                view! {
+                    <HumanReviewPanel
+                        task_id=id
+                        task=signal
+                        apply_task=Callback::new(move |t| signal.set(Some(t)))
+                        viewed_tip=RwSignal::new(Some(APPROVED.to_string()))
+                        on_stale=Callback::new(|_| ())
+                        on_view_changes=Callback::new(|_| ())
+                        unsaved=RwSignal::new(false)
+                    />
+                }
+            }));
+            id
+        }
+
+        fn calls() -> String {
+            js_sys::eval("window.__fake.calls.join(',')").unwrap().as_string().unwrap()
+        }
+        fn present(sel: &str) -> bool {
+            q(sel).is_some()
+        }
+
+        /// The panel is up, approved, and the stale description is shown.
+        async fn open_stale_panel() {
+            let t = approved_task(None);
+            mount_panel(t);
+            wait_for("the stale description notice", || present(STALE)).await;
+            assert!(present(EDITOR));
+            assert!(!present(RETRY), "a retry that can only be refused again must not be offered");
+            assert!(present("[data-testid=human-review-stale-description-hint]"));
+            // Mark the approved line: a remount would replace this element.
+            js_sys::eval("document.querySelector('[data-testid=human-review-approved]').__mark = 1").unwrap();
+        }
+
+        fn assert_recovered_without_touching_approval() {
+            assert!(present("[data-testid=human-review-retry-pr]"));
+            assert!(!present(STALE));
+            let marked = js_sys::eval("document.querySelector('[data-testid=human-review-approved]').__mark === 1").unwrap();
+            assert_eq!(marked.as_bool(), Some(true), "the panel was remounted");
+            assert_eq!(js_sys::eval("window.__fake.approved").unwrap().as_string().unwrap(), APPROVED);
+            let all = calls();
+            for forbidden in ["approve_task", "approve_task_again", "reopen_task_review", "create_approved_task_pr"] {
+                assert!(!all.split(',').any(|c| c == forbidden), "{forbidden} ran: {all}");
+            }
+        }
+
+        #[wasm_bindgen_test]
+        async fn manual_save_restores_retry_in_the_same_panel() {
+            open_stale_panel().await;
+            let area: web_sys::HtmlTextAreaElement = q("[data-testid=pr-description]").unwrap().unchecked_into();
+            area.set_value("Mine");
+            area.dispatch_event(&web_sys::Event::new("input").unwrap()).unwrap();
+            wait_for("an enabled save", || q("[data-testid=pr-description-save]").is_some_and(|b| !b.has_attribute("disabled"))).await;
+            click("[data-testid=pr-description-save]");
+            wait_for("retry restored", || present(RETRY)).await;
+            assert_recovered_without_touching_approval();
+            assert!(js_sys::eval("window.__fake.bound").unwrap().is_null());
+            cleanup();
+        }
+
+        #[wasm_bindgen_test]
+        async fn regeneration_restores_retry_and_keeps_the_approved_commit() {
+            open_stale_panel().await;
+            click("[data-testid=pr-description-prepare]");
+            wait_for("retry restored", || present(RETRY)).await;
+            assert_recovered_without_touching_approval();
+            assert_eq!(js_sys::eval("window.__fake.bound").unwrap().as_string().unwrap(), APPROVED);
+            cleanup();
+        }
+
+        #[wasm_bindgen_test]
+        async fn default_restoration_restores_retry_and_keeps_the_approved_commit() {
+            open_stale_panel().await;
+            click("[data-testid=pr-description-reset]");
+            wait_for("retry restored", || present(RETRY)).await;
+            assert_recovered_without_touching_approval();
+            assert!(js_sys::eval("window.__fake.bound").unwrap().is_null());
+            cleanup();
+        }
+
+        #[wasm_bindgen_test]
+        async fn a_task_with_a_linked_pull_request_gets_no_editor() {
+            mount_panel(approved_task(Some("https://github.com/o/r/pull/1")));
+            wait_for("the delivery to render", || present("[data-testid=human-review-delivery]")).await;
+            // Availability has been asked and answered by now.
+            wait_for("availability", || calls().contains("get_pr_availability")).await;
+            assert!(!present(EDITOR));
+            assert!(!calls().contains("preview_pr_description"));
+            cleanup();
+        }
+    }
 }
