@@ -27,11 +27,15 @@ uuid = { version = "1", features = ["v4", "serde", "js"] }
 thiserror = "2"
 vte = "0.13"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "Node", "NodeList", "KeyboardEvent", "FocusEvent", "WheelEvent", "MouseEvent", "DragEvent", "DataTransfer", "ResizeObserver", "ResizeObserverEntry", "DomRect", "DomRectReadOnly", "Storage", "EventTarget", "Navigator", "ScrollIntoViewOptions", "ScrollBehavior", "ScrollLogicalPosition", "FocusOptions"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "Node", "NodeList", "KeyboardEvent", "FocusEvent", "WheelEvent", "MouseEvent", "DragEvent", "DataTransfer", "ResizeObserver", "ResizeObserverEntry", "DomRect", "DomRectReadOnly", "Storage", "EventTarget", "Navigator", "ScrollIntoViewOptions", "ScrollBehavior", "ScrollLogicalPosition", "FocusOptions", "HtmlTextAreaElement", "Event"] }
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
-# Renders components to an HTML string on the host target for card tests.
+
+# Renders components to an HTML string on the host target for card tests. The
+# ssr feature must stay off the wasm32 build: with it, every client-side mount
+# in the browser tests panics.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 leptos = { version = "0.8", features = ["csr", "ssr"] }
 
 [workspace]

@@ -93,6 +93,10 @@ pub struct Task {
     pub project_id: Uuid,
     pub title: String,
     pub description: Option<String>,
+    /// The commit an agent-prepared public description was written for; the
+    /// backend clears it when a person edits or resets the description.
+    #[serde(default)]
+    pub pr_description_for: Option<String>,
     pub status: TaskStatus,
     pub model: String,
     /// Which coding Worker runs the Task. Absent on older records: Claude.

@@ -11943,6 +11943,22 @@ fn apply_pr_description(task: &mut Task, text: Option<String>) -> Result<(), Str
     Ok(())
 }
 
+/// A delivery snapshots the description before it links the pull request, and
+/// a description helper is about to record its own; a write in either window
+/// would diverge from what is published or be overwritten. Decided under the
+/// Task's lifecycle lease, from the executor's ownership registry.
+fn refuse_description_write_while_owned(
+    state: &crate::AppState,
+    task_id: Uuid,
+) -> Result<(), String> {
+    if state.executor.get().is_some_and(|e| e.pr_helper_owns(task_id)) {
+        return Err("A pull request operation for this Task is in progress, so the description \
+                    was not changed. Wait for it to finish, then save again."
+            .into());
+    }
+    Ok(())
+}
+
 /// Set (or clear, with `None`) the public pull request description.
 #[tauri::command]
 pub async fn set_task_pr_description(
@@ -11953,6 +11969,7 @@ pub async fn set_task_pr_description(
 ) -> Result<Option<Task>, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     let _lease = crate::commands::project::lease_active_task(&state, task_uuid).await?;
+    refuse_description_write_while_owned(&state, task_uuid)?;
     let refusal = std::sync::Mutex::new(None);
     let amend = |staged: &mut std::collections::HashMap<Uuid, Task>| {
         if let Some(task) = staged.get_mut(&task_uuid) {

@@ -2117,6 +2117,13 @@ pub enum PrHelperRefusal {
 pub enum PrHelperPurpose {
     Inspection,
     Editing,
+    /// Preparing the public pull request description: a read-only provider
+    /// (`ToolAccess::ReadOnly`, no checkout mutation) whose only effect is the
+    /// description record. The one purpose admitted for approved, unpublished
+    /// work, because the description does not change the approved commit.
+    /// Every other purpose, `Inspection` included, stays refused there:
+    /// triage, saving fix instructions and attesting tests write Task records.
+    DescriptionPreparation,
 }
 
 impl std::fmt::Display for PrHelperRefusal {
@@ -9010,7 +9017,10 @@ impl TaskExecutor {
             // A task with a pull request is worked on through it: its approval
             // was delivered, and review fixes are what it is for.
             let has_pr = t.pr_url.is_some() || t.external_refs.iter().any(|r| r.is_pr());
-            (t.status == TaskStatus::HumanReview && t.human_review.is_approved() && !has_pr)
+            (purpose != PrHelperPurpose::DescriptionPreparation
+                && t.status == TaskStatus::HumanReview
+                && t.human_review.is_approved()
+                && !has_pr)
                 .then_some(PrHelperRefusal::ApprovedWork)
         });
         if let Some(refusal) = refusal {
@@ -29862,6 +29872,20 @@ VERDICT: APPROVED"
                     .err(),
                 Some(crate::queue::PrHelperRefusal::ApprovedWork)
             );
+
+            // Inspection writes Task records, so it stays refused too; only
+            // preparing the public description is admitted.
+            assert_eq!(
+                executor
+                    .try_begin_pr_helper(approved_id, PrHelperPurpose::Inspection)
+                    .await
+                    .err(),
+                Some(crate::queue::PrHelperRefusal::ApprovedWork)
+            );
+            assert!(executor
+                .try_begin_pr_helper(approved_id, PrHelperPurpose::DescriptionPreparation)
+                .await
+                .is_ok());
 
             // The same task with a pull request is worked on through it.
             let mut delivered = approved.clone();

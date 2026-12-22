@@ -3331,6 +3331,71 @@ mod pr_command_ownership {
     use super::*;
     use crate::test_helpers::attach_test_executor;
 
+    /// The real command path: an approved, unpublished Task is admitted for
+    /// description preparation (it gets past `begin_pr_helper` to the next
+    /// check, here the missing branch), not refused as approved work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn generate_description_is_admitted_for_approved_unpublished_work() {
+        use tauri::Manager;
+        let (state, _tmp) = build_test_state().await;
+        attach_test_executor(&state);
+        let id = seed_task(&state, "/nonexistent", None, TaskStatus::HumanReview).await;
+        {
+            let mut tasks = state.task.tasks.write().await;
+            let task = tasks.get_mut(&id).unwrap();
+            task.human_review.record_arrival();
+            task.human_review.approve(Some("a".repeat(40)), chrono::Utc::now());
+        }
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let error = crate::commands::pr::description::generate_pr_description(
+            GuiMutation::untracked(),
+            app.state(),
+            id.to_string(),
+            true,
+        )
+        .await
+        .expect_err("no branch to describe");
+        assert!(error.contains("no branch to describe"), "{error}");
+        assert!(!error.contains("approved"), "{error}");
+    }
+
+    /// A description write is refused while a delivery (or any PR owner)
+    /// holds the Task, and accepted once it lets go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn description_write_is_refused_while_a_pr_operation_owns_the_task() {
+        use tauri::Manager;
+        let (state, _tmp) = build_test_state().await;
+        let executor = attach_test_executor(&state);
+        let id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::HumanReview).await;
+        let owner = executor
+            .begin_pr_side_effect_under_lease(id)
+            .await
+            .expect("delivery reservation");
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let error = set_task_pr_description(
+            GuiMutation::untracked(),
+            app.state(),
+            id.to_string(),
+            Some("text".into()),
+        )
+        .await
+        .expect_err("refused while delivery is in flight");
+        assert!(error.contains("in progress"), "{error}");
+        drop(owner);
+        let saved = set_task_pr_description(
+            GuiMutation::untracked(),
+            app.state(),
+            id.to_string(),
+            Some("text".into()),
+        )
+        .await
+        .expect("saved after delivery ends")
+        .expect("task");
+        assert_eq!(saved.pr_description.as_deref(), Some("text"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn explicit_refresh_reports_partial_backfill_failure_after_processing_other_refs() {
         use tauri::Manager;
