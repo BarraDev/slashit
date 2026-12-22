@@ -232,7 +232,7 @@ mod rendered {
                   return mode === 'preview_error' ? Promise.reject('preview failed') : Promise.resolve(prev());
                 }}
                 if (cmd === 'generate_pr_description') {{ st.bound = st.approved; st.text = 'Fresh text'; return Promise.resolve(prev()); }}
-                if (cmd === 'set_task_pr_description') {{ st.bound = null; st.text = args.text === null ? 'Default text' : args.text; return Promise.resolve(null); }}
+                if (cmd === 'set_task_pr_description') {{ st.bound = null; st.text = args.text == null ? 'Default text' : args.text; return Promise.resolve(null); }}
                 return Promise.reject('unexpected command ' + cmd);
               }} }} }};
             }})('{mode}')"#
@@ -253,6 +253,7 @@ mod rendered {
     /// Mounts the editor beside the parent's retry gate, as the Failed branch does.
     fn mount(persisted_for: Option<&'static str>) -> RwSignal<Option<bool>> {
         let host = web_sys::window().unwrap().document().unwrap().create_element("div").unwrap();
+        host.set_attribute("data-test-host", "").unwrap();
         web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&host).unwrap();
         let out = RwSignal::new(None::<bool>);
         let persisted = RwSignal::new(persisted_description_stale(persisted_for, Some(APPROVED)));
@@ -270,7 +271,11 @@ mod rendered {
         q(sel).unwrap().click();
     }
     fn cleanup() {
-        web_sys::window().unwrap().document().unwrap().body().unwrap().set_inner_html("");
+        // Remove only our hosts: the test runner keeps its output in <body>.
+        let hosts = web_sys::window().unwrap().document().unwrap().query_selector_all("[data-test-host]").unwrap();
+        for i in 0..hosts.length() {
+            hosts.item(i).unwrap().unchecked_into::<web_sys::Element>().remove();
+        }
     }
 
     #[wasm_bindgen_test]
