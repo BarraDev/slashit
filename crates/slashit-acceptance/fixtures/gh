@@ -162,11 +162,44 @@ case "$1 $2" in
         # The Issues page checks the sign-in before it reads. The fake is always signed in.
         # A file `auth-status-failure` holding text makes it fail with that text on
         # stderr, the way a signed-out or offline `gh` does.
+        # A file `auth-status-legacy` models a `gh` older than 2.57.0: it rejects
+        # `--active`, and its bare form exits 0 even when a token is invalid
+        # (the problem is printed on the account's entry). A file
+        # `auth-status-active-invalid` makes the ACTIVE account's token invalid and
+        # `auth-status-inactive-expired` adds an expired INACTIVE account.
+        # The tokens shown are masked placeholders.
+        active_flag=""
+        for arg in "$@"; do
+            [ "$arg" = "--active" ] && active_flag="yes"
+        done
+        if [ -f "$dir/auth-status-legacy" ] && [ -n "$active_flag" ]; then
+            echo "unknown flag: --active" >&2
+            echo "Usage:  gh auth status [flags]" >&2
+            exit 1
+        fi
         if [ -f "$dir/auth-status-failure" ]; then
             cat "$dir/auth-status-failure" >&2
             exit 1
         fi
-        printf 'github.com\n  Logged in to github.com account acceptance\n'
+        if [ -f "$dir/auth-status-active-invalid" ]; then
+            active_entry="  X Failed to log in to github.com account acceptance (keyring)
+  - Active account: true
+  - The token in keyring is invalid.
+  - To re-authenticate, run: gh auth login -h github.com"
+            active_ok=""
+        else
+            active_entry="  ✓ Logged in to github.com account acceptance (keyring)
+  - Active account: true
+  - Token: gho_************"
+            active_ok="yes"
+        fi
+        printf 'github.com\n%s\n' "$active_entry"
+        if [ -f "$dir/auth-status-inactive-expired" ] && [ -z "$active_flag" ]; then
+            printf '  X Failed to log in to github.com account other (keyring)\n  - Active account: false\n'
+        fi
+        if [ -z "$active_ok" ] && [ ! -f "$dir/auth-status-legacy" ]; then
+            exit 1
+        fi
         ;;
     "issue list")
         # `issue-list-<state>.json` is what `issue list --state <state>` prints,
