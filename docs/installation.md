@@ -9,13 +9,14 @@ The release notes in [`CHANGELOG.md`](../CHANGELOG.md) list what changed.
 
 ## Requirements
 
-- A supported platform: x86_64 (amd64) Linux, or x64 or arm64 Windows and macOS
-  as listed [below](#choose-an-installer). ARM Linux needs a
-  [source build](../README.md#build-from-source).
+- A supported platform: x86_64 (amd64) Linux, Windows x64, or macOS on x64 or
+  Apple silicon (arm64), as listed [below](#choose-an-installer). ARM Linux needs
+  a [source build](../README.md#build-from-source). There is no Windows ARM64
+  build.
 - `git`. Jujutsu (`jj`) is not needed: its support is experimental and off by
   default (the `experimental_jj` feature flag, Settings > Jujutsu).
 - To run a Task: Claude Code or OpenCode.
-- For pull-request features only: the GitHub CLI, `gh`.
+- For the GitHub Issues and pull-request features: the GitHub CLI, `gh`.
 
 ## Choose an installer
 
@@ -24,13 +25,16 @@ Download the file for your system from
 
 | Platform | File | Architecture | `slashit` CLI | `slashitd` daemon |
 |---|---|---|---|---|
-| Linux | `SlashIt_0.0.5_amd64.AppImage` | x86_64 | Not expected | Not checked |
+| Linux | `SlashIt_0.0.5_amd64.AppImage` | x86_64 | Not included | Included |
 | Linux (Debian, Ubuntu) | `SlashIt_0.0.5_amd64.deb` | x86_64 | Included | Included |
-| Linux (Fedora, RHEL-like) | `SlashIt-0.0.5-1.x86_64.rpm` | x86_64 | Expected | Expected |
-| Windows | `SlashIt_0.0.5_x64-setup.exe` (NSIS) | x64 | Not included | Not checked |
-| Windows | `SlashIt_0.0.5_x64_en-US.msi` | x64 | Not included | Not checked |
-| macOS, Apple silicon | `SlashIt_0.0.5_aarch64.dmg` | arm64 | Not included | Not checked |
-| macOS, Intel | `SlashIt_0.0.5_x64.dmg` | x86_64 | Not included | Not checked |
+| Linux (Fedora, RHEL-like) | `SlashIt-0.0.5-1.x86_64.rpm` | x86_64 | Included | Included |
+| Windows | `SlashIt_0.0.5_x64-setup.exe` (NSIS) | x64 | Not included | Included |
+| Windows | `SlashIt_0.0.5_x64_en-US.msi` | x64 | Not included | Included |
+| macOS, Apple silicon | `SlashIt_0.0.5_aarch64.dmg` | arm64 | Not included | Included |
+| macOS, Intel | `SlashIt_0.0.5_x64.dmg` | x86_64 | Not included | Included |
+
+The `slashit` and `slashitd` columns come from inspecting the published payloads,
+not from installing them.
 
 On Arch Linux, build a local package from the `.deb`. See
 [Arch Linux](#arch-linux).
@@ -42,19 +46,27 @@ These are for the updater. Do not install them.
 
 Verified for 0.0.5:
 
-- **Artifact inspection:** the `.deb` payload, control files and dependencies.
+- **Payload inspection:** every published package, installer and updater archive
+  was extracted and its programs checked. For the `.deb`, the control files and
+  dependencies were checked too.
 - **Package-manager upgrade:** the Arch package built from that `.deb`, with
   byte-identical programs, replaced 0.0.4 on one Arch Linux host. Desktop
   startup, navigation and restoration of the last location were confirmed.
 - **Update discovery:** an update check in the published 0.0.4 build found the
   0.0.5 release.
 
+Attempted, without a result:
+
+- **AppImage startup:** tried on one host and aborted as inconclusive. The app
+  never became responsive.
+
 Not done:
 
+- Installation or successful launch of the AppImage, `.rpm`, Windows or macOS
+  artifacts.
 - A clean installation.
 - Running an in-app update.
 - The updater's refusal to replace an installed package.
-- Inspection or launch of the AppImage, `.rpm`, Windows or macOS files.
 
 Treat anything not listed as verified as untested, including the embedded
 terminal and media playback.
@@ -97,9 +109,8 @@ sudo dnf install ./SlashIt-0.0.5-1.x86_64.rpm
 slashit --version
 ```
 
-The `.rpm` is configured to contain the same programs as the `.deb`, but the
-published file was not inspected. Its system dependencies were not checked, and
-these commands are untested.
+The published `.rpm` payload contains the same programs as the `.deb`. Its system
+dependencies were not checked, and installation and these commands are untested.
 
 ### Arch Linux
 
@@ -108,7 +119,8 @@ files unchanged, for local installation through pacman. You build it yourself fr
 the recipe in [`packaging/arch/`](../packaging/arch/README.md). Neither recipe is
 published to the AUR, so there is no `pacman -S` or AUR-helper command.
 
-Follow
+Follow the README's
+[Prerequisites](../packaging/arch/README.md#prerequisites), then
 [Build locally with makepkg](../packaging/arch/README.md#build-locally-with-makepkg)
 and then [Install and remove](../packaging/arch/README.md#install-and-remove).
 
@@ -180,8 +192,9 @@ realtime scheduling watchdog is the established trigger. This is tracked in
 
 SlashIt has a temporary startup mitigation. When the loaded WebKitGTK is older
 than 2.54.1, or its version cannot be read, SlashIt lowers the soft
-realtime-priority limit of its own process before the window opens. The 0.0.5
-AppImage has not been launched for verification.
+realtime-priority limit of its own process before the window opens. A startup
+attempt with the 0.0.5 AppImage on one host was aborted without a conclusive
+result, so its startup is not validated.
 
 - If startup fails, start SlashIt again. That may succeed.
 - If SlashIt never starts, the in-app updater cannot run either. Install a newer

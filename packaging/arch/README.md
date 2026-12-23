@@ -26,15 +26,21 @@ Both provide and conflict with `slashit`, so install only one.
 
 - `base-devel`, which provides `makepkg`:
   `sudo pacman -S --needed base-devel`.
-- Runtime dependencies, listed in each PKGBUILD. `slashit-bin` needs
-  `webkit2gtk-4.1`, `gtk3`, `libsoup3`, `libayatana-appindicator` and `dbus`.
-  pacman installs them with the package.
+- Runtime dependencies, listed in each PKGBUILD. Both recipes need the same ones.
+  makepkg checks them before building and refuses to start when one is missing,
+  so on a clean host install them first:
+  ```bash
+  sudo pacman -S --needed webkit2gtk-4.1 gtk3 libsoup3 libayatana-appindicator dbus
+  ```
+  Alternatively, build with `makepkg -sf --noconfirm`: `-s` makes makepkg install
+  missing dependencies with pacman, using `sudo`.
 - For `slashit-git` only: `git`, `rust`, `rust-wasm`, `trunk` and `cargo-tauri`,
-  plus network access during the build.
+  which makepkg also checks, plus network access during the build.
 
 ### Build locally with makepkg
 
-Run every command as a normal user. Do not run `makepkg` as root or with `-i`.
+Run every command as a normal user, adding `sudo` only where a command shows it.
+Do not run `makepkg` as root or with `-i`.
 
 Start at the root of a clone of this repository. These commands keep downloads and
 build output in your user cache:
@@ -64,6 +70,10 @@ For `slashit-git`, use `cd packaging/arch/slashit-git` instead. makepkg rewrites
 ```bash
 sudo pacman -U "$pkg"
 ```
+
+`pacman -U` installs from the sync repositories any runtime dependency that is
+still missing at install time, for example on a machine other than the one that
+built the package.
 
 To remove it, use the name of the package you installed:
 
