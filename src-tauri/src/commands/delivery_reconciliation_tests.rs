@@ -2173,3 +2173,119 @@ async fn identities_that_change_after_the_preview_refuse_confirmation() {
     let now = preview(&f).await.unwrap().acknowledgment;
     confirm(&f, now).await.expect("acknowledged");
 }
+
+/// Commit `tree` on `parents` without moving any ref.
+fn commit_tree(f: &Fixture, tree: &str, parents: &[&str]) -> String {
+    let mut args = vec!["commit-tree", tree, "-m", "history"];
+    for parent in parents {
+        args.extend(["-p", parent]);
+    }
+    git(&f.repo, &args)
+}
+
+/// Point the Rule D hold at the fixture's current merged head.
+async fn hold_head(f: &Fixture) {
+    let mut tasks = f.state.task.tasks.write().await;
+    let task = tasks.get_mut(&f.task_id).unwrap();
+    task.merged_delivery_hold.as_mut().unwrap().head_oid = f.head.clone();
+}
+
+/// `landed`, a Task commit, reaches `main` by ancestry. The head is then
+/// squashed onto it twice: with the work kept, and after `main` reverted it.
+async fn assert_reverted_work_is_refused(f: &mut Fixture, landed: &str) {
+    let base = f.task().await.base_commit.unwrap();
+    let merged_in = commit_tree(f, &tree_of(f, landed), &[&base, landed]);
+
+    let kept = tree_with(f, &merged_in, "main-only.txt", Some("m\n"));
+    let kept = commit_tree(f, &kept, &[&merged_in]);
+    let squash = git(&f.repo, &["merge-tree", "--write-tree", &kept, &f.head]);
+    resquash(f, &squash, &[&kept]).await;
+    let shown = preview(f).await.expect("control: the work survived");
+    assert_eq!(shown.proof.mode, rules::ProofMode::SquashComposition);
+
+    let reverted = commit_tree(f, &tree_of(f, &base), &[&merged_in]);
+    let squash = git(&f.repo, &["merge-tree", "--write-tree", &reverted, &f.head]);
+    resquash(f, &squash, &[&reverted]).await;
+    assert!(!try_git(&f.repo, &["cat-file", "-e", &format!("{}:a.txt", f.merge)]));
+    assert_preview_refused(f, "may have been reverted").await;
+}
+
+#[tokio::test]
+async fn approved_work_reverted_on_the_base_is_refused() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let approved = f.approved.clone();
+    assert_reverted_work_is_refused(&mut f, &approved).await;
+}
+
+#[tokio::test]
+async fn partly_reverted_approved_work_is_refused() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let first = f.approved.clone();
+    f.approved = commit(&f.worktree, "second.txt", "2\n", "more task work");
+    let tree = tree_with(&f, &f.approved, "c.txt", Some("c\n"));
+    f.head = commit_tree(&f, &tree, &[&f.approved]);
+    hold_head(&f).await;
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let task = tasks.get_mut(&f.task_id).unwrap();
+        task.human_review.record_arrival();
+        task.human_review
+            .approve(Some(f.approved.clone()), chrono::Utc::now());
+    }
+    assert_reverted_work_is_refused(&mut f, &first).await;
+}
+
+#[tokio::test]
+async fn a_squash_parent_with_no_common_base_is_refused() {
+    let mut f = fixture(Followup::AdvancedBase).await;
+    let parent = commit_tree(&f, &tree_of(&f, &f.merge), &[]);
+    let squash = tree_of(&f, &f.merge);
+    resquash(&mut f, &squash, &[&parent]).await;
+    assert_preview_refused(&f, "no single common base").await;
+}
+
+#[tokio::test]
+async fn a_squash_parent_with_two_common_bases_is_refused() {
+    let mut f = fixture(Followup::AdvancedBase).await;
+    let side = git(&f.repo, &["rev-parse", &format!("{}^", f.merge)]);
+    let tree = tree_of(&f, &f.merge);
+    let head = commit_tree(&f, &tree, &[&f.head, &side]);
+    let parent = commit_tree(&f, &tree, &[&side, &f.head]);
+    f.head = head;
+    hold_head(&f).await;
+    let squash = tree_with(&f, &parent, "extra.txt", Some("e\n"));
+    resquash(&mut f, &squash, &[&parent]).await;
+    assert_preview_refused(&f, "no single common base").await;
+}
+
+#[tokio::test]
+async fn configured_merge_behaviour_refuses_a_composition() {
+    let f = fixture(Followup::AdvancedBase).await;
+    preview(&f).await.expect("control");
+
+    git(&f.repo, &["config", "merge.default", "union"]);
+    assert_preview_refused(&f, "merge.default to 'union'").await;
+    git(&f.repo, &["config", "--unset", "merge.default"]);
+
+    for name in ["merge.text.driver", "merge.binary.driver"] {
+        git(&f.repo, &["config", name, "true"]);
+        assert_preview_refused(&f, name).await;
+        git(&f.repo, &["config", "--unset", name]);
+    }
+    preview(&f).await.expect("control");
+}
+
+#[tokio::test]
+async fn an_interrupted_cleanup_refuses_the_preview() {
+    let f = fixture(Followup::AdvancedBase).await;
+    preview(&f).await.expect("control");
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .cleanup_in_flight = true;
+    assert_preview_refused(&f, "cleanup").await;
+}

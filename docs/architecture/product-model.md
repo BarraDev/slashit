@@ -417,8 +417,11 @@ layers are shown apart, and confirming is a human action in the app.
 
 - **Git proof, which gates.** The merged head's tree is the merged tree, or the
   merge commit has one parent, that parent and the head have one common base,
-  and composing them without conflicts reproduces the merged tree exactly. A
-  custom or `union` merge driver refuses. Uncommitted or unmerged local work
+  and composing them without conflicts reproduces the merged tree exactly. If
+  that common base already holds commits of the Task, composing from the Task's
+  base must reproduce it too (Git 2.40 or newer), so approved work reverted on
+  the base refuses. A custom or `union` merge driver, `merge.default`, or a
+  driver that replaces a built-in one refuses. Uncommitted or unmerged local work
   refuses whatever anyone says about its value. The confirmation is bound to
   the commits, the Task branch tip and the Human Review arrival previewed.
 - **Functional assessment, which informs.** A coordinator or reviewer writes

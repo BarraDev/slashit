@@ -819,11 +819,38 @@ async fn refuse_custom_merges(
     head: &str,
     parent: &str,
 ) -> Result<(), String> {
-    let (code, _, stderr) = restack::git_ran(repo, &["config", "--get", "merge.default"]).await?;
+    let (code, out, stderr) =
+        restack::git_ran(repo, &["config", "--get", "merge.default"]).await?;
     if code != Some(1) {
+        let found = if code == Some(0) {
+            format!("sets merge.default to '{}'", out.trim())
+        } else {
+            format!("has a merge.default that could not be read ({})", stderr.trim())
+        };
         return Err(format!(
-            "The repository configures merge.default, so the composition cannot be trusted \
-             {stderr}. Nothing was changed."
+            "Git {found}, so the composition cannot be trusted. Nothing was changed."
+        ));
+    }
+    // Git looks up a configured driver before a built-in one of the same name.
+    let (code, out, stderr) = restack::git_ran(
+        repo,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^merge\.(text|binary|set|unset|unspecified)\.driver$",
+        ],
+    )
+    .await?;
+    if code != Some(1) {
+        let found = if code == Some(0) {
+            format!("configures {}", out.split_whitespace().collect::<Vec<_>>().join(", "))
+        } else {
+            format!("could not list its merge drivers ({})", stderr.trim())
+        };
+        return Err(format!(
+            "Git {found}, which replaces a built-in merge, so the composition cannot be \
+             trusted. Nothing was changed."
         ));
     }
     let mut paths = diff_names(repo, base, head).await?;
@@ -856,15 +883,60 @@ async fn refuse_custom_merges(
 
 const NO_GLOBAL_ATTRIBUTES: [&str; 2] = ["-c", "core.attributesFile=/dev/null"];
 
-/// Show that `merge` delivers exactly `head`: either the trees are identical,
-/// or `merge` has one parent, that parent and `head` have one common base, and
-/// composing the two without conflicts gives `merge`'s tree. Both commits must
-/// already be present. Writes at most unreferenced objects.
+/// Compose `head` with `parent` in memory, from `merge_base` when given (Git
+/// 2.40) and from their own common base otherwise. Returns Git's exit code,
+/// output and errors; exit 1 is a conflict.
+async fn compose(
+    repo: &Path,
+    merge_base: Option<&str>,
+    parent: &str,
+    head: &str,
+) -> Result<(Option<i32>, String, String), String> {
+    let merge_base = merge_base.map(|base| format!("--merge-base={base}"));
+    let mut args = vec![
+        NO_REPLACE,
+        NO_GLOBAL_ATTRIBUTES[0],
+        NO_GLOBAL_ATTRIBUTES[1],
+        "-c",
+        "merge.renormalize=false",
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+    ];
+    args.extend(merge_base.as_deref());
+    args.extend([parent, head]);
+    restack::git_ran(repo, &args).await
+}
+
+/// Whether `common_base` already contains any commit the Task added up to
+/// `approved`.
+async fn holds_task_commits(
+    repo: &Path,
+    task_base: &str,
+    approved: &str,
+    common_base: &str,
+) -> Result<bool, String> {
+    let added = format!("{task_base}..{approved}");
+    let without = format!("^{common_base}");
+    let all = restack::git_text(repo, &[NO_REPLACE, "rev-list", "--count", &added]).await?;
+    let outside =
+        restack::git_text(repo, &[NO_REPLACE, "rev-list", "--count", &added, &without]).await?;
+    Ok(all != outside)
+}
+
+/// Show that `merge` delivers exactly the plan's merged head: either the trees
+/// are identical, or `merge` has one parent, that parent and the head have one
+/// common base, and composing the two without conflicts gives `merge`'s tree.
+///
+/// A common base that already holds Task commits hides a later revert of them
+/// on the parent's side, so composing from the Task's base must then give the
+/// same tree too. All commits must already be present. Writes at most
+/// unreferenced objects.
 async fn prove_delivery(
     repo: &Path,
-    head: &str,
-    merge: &str,
+    plan: &rules::MergedReconciliation,
 ) -> Result<rules::DeliveryProof, String> {
+    let (head, merge) = (plan.merged_head.as_str(), plan.merge_commit.as_str());
     let tree_of = |commit: &str| {
         let spec = format!("{commit}^{{tree}}");
         async move { restack::git_text(repo, &[NO_REPLACE, "rev-parse", "--verify", &spec]).await }
@@ -922,22 +994,7 @@ async fn prove_delivery(
         ));
     };
     refuse_custom_merges(repo, base, head, parent).await?;
-    let (code, out, stderr) = restack::git_ran(
-        repo,
-        &[
-            NO_REPLACE,
-            NO_GLOBAL_ATTRIBUTES[0],
-            NO_GLOBAL_ATTRIBUTES[1],
-            "-c",
-            "merge.renormalize=false",
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            parent,
-            head,
-        ],
-    )
-    .await?;
+    let (code, out, stderr) = compose(repo, None, parent, head).await?;
     let composed = match code {
         Some(0) => out.lines().next().unwrap_or_default().to_string(),
         Some(1) => {
@@ -958,6 +1015,29 @@ async fn prove_delivery(
             "{differ}, and composing the merged head with the squash's parent {parent} gives \
              {composed}, which does not reproduce it. Nothing was changed."
         ));
+    }
+    if holds_task_commits(repo, &plan.base_commit, &plan.approved_commit, base).await? {
+        let task_base = plan.base_commit.as_str();
+        refuse_custom_merges(repo, task_base, head, parent).await?;
+        let (code, out, stderr) = compose(repo, Some(task_base), parent, head).await?;
+        let survives = match code {
+            Some(0) => out.lines().next() == Some(proof.integrated_tree.as_str()),
+            Some(1) => false,
+            _ => {
+                return Err(format!(
+                    "The common base {base} already holds approved commits, and Git could not \
+                     check that their change survived (Git 2.40 or newer is needed): {stderr}. \
+                     Nothing was changed."
+                ))
+            }
+        };
+        if !survives {
+            return Err(format!(
+                "The common base {base} already holds approved commits, and the merge does not \
+                 keep everything the merged head changed since the Task's base {task_base}; the \
+                 approved work may have been reverted. Nothing was changed."
+            ));
+        }
     }
     proof.mode = rules::ProofMode::SquashComposition;
     proof.composed_tree = Some(composed);
@@ -1006,7 +1086,7 @@ async fn verify_evolved(
             plan.merged_head, plan.approved_commit
         ));
     }
-    let proof = prove_delivery(repo, &plan.merged_head, &plan.merge_commit).await?;
+    let proof = prove_delivery(repo, plan).await?;
     let differences = diff_names(repo, &plan.approved_commit, &plan.merged_head).await?;
     let tip = branch_tip(repo, task).await?;
     if let Some(tip) = tip.as_deref() {
