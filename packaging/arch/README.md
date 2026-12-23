@@ -6,7 +6,7 @@ truth.
 
 **Status.** Nothing here is published. The package is not in the AUR, and no
 `pacman -S` or AUR helper command is available yet. Build it locally as described
-below. This recipe packages SlashIt 0.0.4, an experimental prerelease, the latest
+below. This recipe packages SlashIt 0.0.5, an experimental prerelease, the latest
 published one. Moving it to a newer release follows the release-day sequence
 below. Read
 [the installation guide](../../docs/installation.md) before you install it.
@@ -15,7 +15,7 @@ below. Read
 
 | Directory | Package | Contents | Build input |
 |---|---|---|---|
-| `slashit-bin/` | `slashit-bin` | The upstream `SlashIt_0.0.4_amd64.deb` release asset, unpacked and installed without changes. | Pinned `.deb` URL and SHA-256 on GitHub Releases. Nothing is compiled. |
+| `slashit-bin/` | `slashit-bin` | The upstream `SlashIt_0.0.5_amd64.deb` release asset, unpacked and installed without changes. | Pinned `.deb` URL and SHA-256 on GitHub Releases. Nothing is compiled. |
 | `slashit-git/` | `slashit-git` | A development snapshot built from the head of the upstream default branch. | `git+https://github.com/BarraDev/slashit.git`, branch `main` (`#branch=main`; `SKIP` checksum, as for any VCS source). Compiled locally. |
 
 `slashit-bin` and `slashit-git` both provide and conflict with the name
@@ -111,8 +111,8 @@ Check the recipe and inspect the package it produced:
 
 ```bash
 namcap PKGBUILD
-namcap "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.4-1-x86_64.pkg.tar.zst"
-bsdtar -tvf "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.4-1-x86_64.pkg.tar.zst"
+namcap "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.5-1-x86_64.pkg.tar.zst"
+bsdtar -tvf "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.5-1-x86_64.pkg.tar.zst"
 ```
 
 `namcap` reports the binaries as unstripped. That is intentional: the PKGBUILD
@@ -147,7 +147,7 @@ pacman installs them when you install the package.
 After a local build, install the package file with pacman:
 
 ```bash
-sudo pacman -U "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.4-1-x86_64.pkg.tar.zst"
+sudo pacman -U "$SLASHIT_SCRATCH/pkgdest/slashit-bin-0.0.5-1-x86_64.pkg.tar.zst"
 ```
 
 Remove it with:
@@ -166,13 +166,14 @@ refuses to replace files it does not own. The refusal happens before any file is
 changed. Source: `src-tauri/src/commands/updater.rs`, `install_kind` and
 `unsupported_reason`.
 
-`slashit-bin` is expected to carry the Debian bundle marker that the upstream
-`.deb` build writes into the binary. The updater checks the marker before the
-`APPIMAGE` variable, so an inherited `APPIMAGE` should not change the
+The packaged `v0.0.5` `slashit-ui` carries the Debian bundle marker that the
+upstream `.deb` build writes into the binary. The updater checks the marker
+before the `APPIMAGE` variable, so an inherited `APPIMAGE` should not change the
 classification, and the updater should refuse to update and leave the
-package-managed files alone. This has not been verified on a packaged binary.
+package-managed files alone. The marker was read from the binary; the updater
+was not run.
 
-The packaged `v0.0.4` binary contains the updater guard added in PR #335: its
+The packaged `v0.0.5` binary contains the updater guard added in PR #335: its
 `.deb` refusal names `pacman` on Arch Linux. `scripts/arch-release-deb.sh fetch`
 refuses any `.deb` whose `slashit-ui` lacks that text. The guard is in the
 desktop app only; `slashitd` does not carry it. The updater skips draft
@@ -227,10 +228,11 @@ version and architecture check, and there is no default checksum. Run
 
 ## Known gaps
 
-- The package was installed and removed with `pacman -U` and `pacman -R` in an
-  Arch container. The CLI and daemon started against a live state directory.
-  The desktop UI started under Xvfb, and its tray initialized. Window rendering
-  and interaction were not checked.
+- The 0.0.3 package was installed and removed with `pacman -U` and `pacman -R`
+  in an Arch container; the 0.0.5 package has not been installed. With 0.0.3,
+  the CLI and daemon started against a live state directory. The desktop UI
+  started under Xvfb, and its tray initialized. Window rendering and interaction
+  were not checked.
 - The updater refusal was not run on an installed package.
 - The icon directory `256x256@2` is non-standard. Whether icon lookup uses it was
   not checked.
