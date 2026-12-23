@@ -125,6 +125,13 @@ It names each file, says what was checked for it, and says what was not.
   or digest mismatch; a scheduled workflow re-checks the recipe against the
   published releases. A `slashit-git` recipe builds a development snapshot from
   `main`. Neither is published to the AUR. See `packaging/arch/README.md`.
+- **A GitHub availability panel.** Settings > General shows whether GitHub is
+  ready for the selected Project's repository: no remote, a remote not on
+  GitHub, GitHub CLI missing or not signed in, GitHub unreachable, or ready. It
+  explains that Projects, Tasks, Runs, conversations and local Git work without
+  GitHub, offers to open the official page and to check again, and installs
+  nothing and starts no sign-in. The error text beside GitHub-related failures
+  uses the same classification.
 
 ### Changed
 
@@ -185,6 +192,16 @@ It names each file, says what was checked for it, and says what was not.
 - The `slashit-git` AUR recipe's `makedepends` now names `cargo-tauri` instead
   of `tauri-cli`, with the generated `.SRCINFO` and the packaging README
   matching, so an AUR build resolves the tool the release flow builds with.
+- An approved, unpublished Task keeps its public pull-request description
+  editor in the Human Review drawer. A stale generated description is named as
+  stale and can be recovered by preparing it again, by editing and saving it, or
+  by restoring the repository default. Description writes are refused while the
+  Task's pull-request delivery is in flight.
+- The GitHub signed-in check works with GitHub CLI versions older than 2.57.0,
+  which have no `--active` flag: it runs again without the flag and classifies
+  the active account from the output. A Git version that reports a missing
+  `origin` with exit 128 is treated as a missing remote only when its error says
+  "no such remote".
 - Corrective pull-request operations no longer act on stale pull-request state.
   Apply, auto-push and auto-reply check the pull request's state when they run
   and refuse a merged, closed or unavailable pull request, naming the state and
