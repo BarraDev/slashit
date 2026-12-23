@@ -20,6 +20,7 @@ use crate::models::{
     ChecksState, ExternalRef, Mergeability, PrKey, PrState, PrStatus, PrStatusEntry, ReviewDecision,
     Task, TaskStatus,
 };
+use crate::services::pr_service::EvolvedAcknowledgmentPreview;
 use crate::services::{list_pr_statuses, refresh_pr_status};
 
 /// How old a reading may be before it is shown as stale: two background poll
@@ -586,7 +587,7 @@ pub fn PullRequestSection(
     let reconciling = RwSignal::new(false);
     let confirm_reconcile = RwSignal::new(false);
     // The evolved-merge acknowledgment the backend verified and showed.
-    let ack_preview = RwSignal::new(None::<crate::services::pr_service::EvolvedAcknowledgmentPreview>);
+    let ack_preview = RwSignal::new(None::<EvolvedAcknowledgmentPreview>);
     let ack_busy = RwSignal::new(false);
     let ack_error = RwSignal::new(None::<String>);
     // Bumped after a refresh, so the restack notice looks at the parent again.
@@ -829,7 +830,7 @@ pub fn PullRequestSection(
                         </div>
                         <div class="space-y-2 pt-1">
                             <p class="text-xs text-white/60">
-                                "If the merged head differs from what was approved and published, SlashIt can verify that the integrated content equals the published content and show what changed after approval. Acknowledging it is your explicit decision; the approval and publication history are kept."
+                                "If the merged head differs from what was approved and published, SlashIt can prove that the merge delivers exactly the merged head and show what changed after approval, with a reviewer's assessment if one was supplied. Acknowledging it is your explicit decision; the approval and publication history are kept."
                             </p>
                             <button
                                 data-testid="task-drawer-ack-preview"
@@ -843,28 +844,7 @@ pub fn PullRequestSection(
                                 <p data-testid="task-drawer-ack-error" role="alert" class="text-xs text-red-300 break-words">{e}</p>
                             })}
                             {move || ack_preview.get().map(|p| view! {
-                                <div data-testid="task-drawer-ack-preview-panel" class="space-y-1 rounded-md bg-white/[0.04] p-2 text-xs text-white/70 break-words">
-                                    <p>{format!("Approved: {}", p.acknowledgment.approved_commit)}</p>
-                                    <p>{match p.acknowledgment.published_commit.as_deref() {
-                                        Some(c) => format!("Published: {c}"),
-                                        None => "Published: historical local publication evidence is unavailable (no publication record); GitHub merge evidence, ancestry and tree equivalence were verified instead.".to_string(),
-                                    }}</p>
-                                    <p>{format!("Merged head: {}", p.acknowledgment.merged_head)}</p>
-                                    <p>{format!("Merge commit: {}", p.acknowledgment.merge_commit)}</p>
-                                    <p>{format!("{} path(s) differ from the approved commit:", p.differing_paths.len())}</p>
-                                    <ul data-testid="task-drawer-ack-differences" class="list-disc pl-4">
-                                        {p.differing_paths.iter().map(|d| view! { <li>{d.clone()}</li> }).collect_view()}
-                                    </ul>
-                                    <p>"No unique work on the Task's branch is discarded. Done here means acknowledged, not automatically verified."</p>
-                                    <button
-                                        data-testid="task-drawer-ack-confirm"
-                                        class="px-3 py-1.5 rounded-lg text-sm bg-blue-500/15 text-blue-300 hover:bg-blue-500/25 disabled:opacity-50"
-                                        disabled=move || ack_busy.get()
-                                        on:click=move |_| on_confirm_ack.run(())
-                                    >
-                                        "I acknowledge this merged delivery"
-                                    </button>
-                                </div>
+                                <AcknowledgmentPreview preview=p busy=ack_busy on_confirm=on_confirm_ack />
                             })}
                         </div>
                     </Show>
@@ -892,6 +872,119 @@ pub fn PullRequestSection(
                 </section>
             }.into_any()
         })
+    }
+}
+
+/// The word for a classification the backend sent.
+pub fn classification_label(classification: &str) -> &'static str {
+    match classification {
+        "delivered" => "Delivered",
+        "delivered_by_other_means" => "Delivered by other means",
+        "better" => "Better in the merged version",
+        "discardable" => "Discardable",
+        "residual" => "Residual: needs a new Task",
+        "better_outside_merge" => "Pending decision: better alternative outside the merge",
+        _ => "Not verified",
+    }
+}
+
+/// What the assessment amounts to, in words. Anything unknown is not verified.
+pub fn recommendation_text(recommendation: &str) -> &'static str {
+    match recommendation {
+        "nothing_reported_left_out" => "The reviewer reports nothing left out.",
+        "do_not_close_silently" => "Warning: something left out of the merge is residual or may be better than what shipped. Do not acknowledge silently; decide on it, or open a follow-up Task, first. Acknowledging closes neither.",
+        _ => "Not verified: SlashIt cannot say what became of every requirement.",
+    }
+}
+
+/// The two layers a person reads before acknowledging: the Git proof that
+/// controls the gate, and the reviewer's assessment that only informs.
+#[component]
+fn AcknowledgmentPreview(
+    preview: EvolvedAcknowledgmentPreview,
+    busy: RwSignal<bool>,
+    on_confirm: Callback<()>,
+) -> impl IntoView {
+    let EvolvedAcknowledgmentPreview {
+        acknowledgment: ack,
+        differing_paths,
+        proof,
+        assessment,
+        assessment_path,
+    } = preview;
+    let composed = proof.mode == "squash_composition";
+    let or_none = |v: Option<String>| v.unwrap_or_else(|| "none".to_string());
+    let warns = assessment.recommendation != "nothing_reported_left_out";
+    let unavailable = assessment.unavailable.clone();
+
+    view! {
+        <div data-testid="task-drawer-ack-preview-panel" class="space-y-2 rounded-md bg-white/[0.04] p-2 text-xs text-white/70 break-all">
+            <div data-testid="task-drawer-ack-proof" class="space-y-1">
+                <h4 class="font-semibold text-white/90">"1. Git proof (controls whether you can acknowledge)"</h4>
+                <p>{if composed {
+                    "Proof: composing the merged head with the squash's real parent, without conflicts, reproduces the integrated tree."
+                } else {
+                    "Proof: the merged head's tree is identical to the integrated tree."
+                }}</p>
+                <p>{format!("Approved: {}", ack.approved_commit)}</p>
+                <p>{match ack.published_commit.as_deref() {
+                    Some(c) => format!("Published: {c}"),
+                    None => "Published: historical local publication evidence is unavailable (no publication record); GitHub merge evidence, ancestry and the tree proof were verified instead.".to_string(),
+                }}</p>
+                <p>{format!("Task branch tip: {}", or_none(ack.task_branch_tip.clone()))}</p>
+                <p>{format!("Common base: {}", or_none(proof.common_base))}</p>
+                <p>{format!("Real parent: {}", or_none(proof.real_parent))}</p>
+                <p>{format!("Merged head: {} (tree {})", ack.merged_head, proof.merged_head_tree)}</p>
+                <p>{format!("Squash / merge commit: {} (tree {})", ack.merge_commit, proof.integrated_tree)}</p>
+                <p>{match proof.composed_tree {
+                    Some(tree) => format!("Composition result: tree {tree}, equal to the integrated tree"),
+                    None => "Composition result: not needed".to_string(),
+                }}</p>
+                <p>{format!("{} path(s) differ between the approved commit and the merged head:", differing_paths.len())}</p>
+                <ul data-testid="task-drawer-ack-differences" class="list-disc pl-4">
+                    {differing_paths.into_iter().map(|d| view! { <li>{d}</li> }).collect_view()}
+                </ul>
+            </div>
+            <div data-testid="task-drawer-ack-assessment" class="space-y-1 border-t border-white/10 pt-2">
+                <h4 class="font-semibold text-white/90">"2. Functional assessment (informs you; never changes the proof)"</h4>
+                <p
+                    data-testid="task-drawer-ack-recommendation"
+                    role=warns.then_some("alert")
+                    class=if warns { "text-amber-300" } else { "" }
+                >
+                    {recommendation_text(&assessment.recommendation)}
+                </p>
+                {unavailable.map(|why| view! {
+                    <p>{why}</p>
+                    <p>{format!("A coordinator or reviewer can supply it at {assessment_path}")}</p>
+                })}
+                {assessment.author.map(|a| view! { <p>{format!("Supplied by: {a}")}</p> })}
+                <ul class="space-y-1">
+                    {assessment.items.into_iter().map(|item| {
+                        let unsupported = item.effective != item.classification;
+                        view! {
+                            <li>
+                                <p class="text-white/90">{format!("{}: {}", classification_label(&item.effective), item.requirement)}</p>
+                                {unsupported.then(|| view! {
+                                    <p class="text-amber-300">{format!("Claimed \"{}\" without enough support.", classification_label(&item.classification))}</p>
+                                })}
+                                <p>{item.explanation}</p>
+                                {item.evidence.into_iter().map(|e| view! { <p class="text-white/50">{format!("Source: {e}")}</p> }).collect_view()}
+                            </li>
+                        }
+                    }).collect_view()}
+                </ul>
+            </div>
+            <p>"No unique work on the Task's branch is discarded. Done here means acknowledged, not automatically verified."</p>
+            <button
+                data-testid="task-drawer-ack-confirm"
+                class="px-3 py-1.5 rounded-lg text-sm bg-blue-500/15 text-blue-300 hover:bg-blue-500/25 disabled:opacity-50"
+                disabled=move || busy.get()
+                on:click=move |_| on_confirm.run(())
+            >
+                {if warns { "I acknowledge this merged delivery despite the warning" } else { "I acknowledge this merged delivery" }}
+            </button>
+        </div>
     }
 }
 
@@ -969,6 +1062,13 @@ mod tests {
             .get(&PrKey { repo: "o/r".to_string(), number })
             .and_then(|s| s.entry.status.as_ref())
             .map(|s| s.checks)
+    }
+
+    #[test]
+    fn an_unknown_assessment_is_never_shown_as_reassuring() {
+        assert!(recommendation_text("something_new").starts_with("Not verified"));
+        assert!(recommendation_text("do_not_close_silently").starts_with("Warning"));
+        assert_eq!(classification_label("something_new"), "Not verified");
     }
 
     #[test]

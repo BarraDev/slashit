@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- A merged pull request can also be acknowledged when the base advanced before
+  a squash merge, if composing the merged head with the squash's parent,
+  without conflicts, reproduces the merged tree exactly. The preview shows that
+  Git proof apart from a reviewer's functional assessment, read from
+  `delivery-assessments/<task-id>.json` in SlashIt's data directory. The
+  assessment warns about work left out and never changes the proof.
+
 ## [0.0.5]
 
 An experimental prerelease. It is not production-ready. It keeps the startup

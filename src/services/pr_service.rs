@@ -435,6 +435,42 @@ pub struct EvolvedAcknowledgment {
     pub published_commit: Option<String>,
     pub merged_head: String,
     pub merge_commit: String,
+    #[serde(default)]
+    pub task_branch_tip: Option<String>,
+    pub review_arrival: u32,
+}
+
+/// The Git evidence that controls the gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct DeliveryProof {
+    /// `identical_tree` or `squash_composition`.
+    pub mode: String,
+    pub merged_head_tree: String,
+    pub integrated_tree: String,
+    pub common_base: Option<String>,
+    pub real_parent: Option<String>,
+    pub composed_tree: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct AssessedItem {
+    pub requirement: String,
+    pub classification: String,
+    #[serde(default)]
+    pub explanation: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    pub effective: String,
+}
+
+/// The reviewer's functional assessment. It informs; it never gates.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct FunctionalAssessment {
+    /// `nothing_reported_left_out`, `do_not_close_silently` or `not_verified`.
+    pub recommendation: String,
+    pub unavailable: Option<String>,
+    pub author: Option<String>,
+    pub items: Vec<AssessedItem>,
 }
 
 /// What the backend verified about an evolved merge, shown before the person
@@ -444,7 +480,9 @@ pub struct EvolvedAcknowledgmentPreview {
     pub acknowledgment: EvolvedAcknowledgment,
     #[serde(default)]
     pub differing_paths: Vec<String>,
-    pub task_branch_tip: Option<String>,
+    pub proof: DeliveryProof,
+    pub assessment: FunctionalAssessment,
+    pub assessment_path: String,
 }
 
 /// Ask SlashIt to reverify a merged delivery before finishing its Task. The

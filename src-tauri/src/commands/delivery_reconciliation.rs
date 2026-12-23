@@ -217,19 +217,22 @@ pub async fn reconcile_merged_delivery(
 }
 
 /// What a person is shown before acknowledging a merge whose approved work
-/// evolved: the exact identities, and every path that differs between the
-/// approved commit and the merged head.
+/// evolved, in two layers: the Git proof that controls the gate, and the
+/// reviewer's functional assessment that only informs.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EvolvedAcknowledgmentPreview {
     pub acknowledgment: rules::EvolvedAcknowledgment,
     pub differing_paths: Vec<String>,
-    pub task_branch_tip: Option<String>,
+    pub proof: rules::DeliveryProof,
+    pub assessment: rules::FunctionalAssessment,
+    /// Where a coordinator or reviewer puts the assessment for this Task.
+    pub assessment_path: String,
 }
 
 /// Verify, from fresh GitHub evidence and local Git, that a merged Task's
 /// approved work evolved and was integrated, and say what changed since the
-/// approval. Writes nothing; confirming is `reconcile_merged_delivery` with
-/// the returned acknowledgment.
+/// approval. Writes nothing to the Task; confirming is
+/// `reconcile_merged_delivery` with the returned acknowledgment.
 #[tauri::command]
 pub async fn preview_merged_acknowledgment(
     state: tauri::State<'_, crate::AppState>,
@@ -239,17 +242,73 @@ pub async fn preview_merged_acknowledgment(
     let task_id = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     crate::commands::project::refuse_if_task_project_removed(&state, task_id).await?;
     let (pr_url, observation) = observe(&state, task_id, pr_url).await?;
-    let pre = preflight(&state, task_id, &pr_url, &observation, true).await?;
+    preview_with(&state, task_id, &pr_url, &observation).await
+}
+
+/// [`preview_merged_acknowledgment`] with GitHub's answer already read.
+async fn preview_with(
+    state: &crate::AppState,
+    task_id: Uuid,
+    pr_url: &str,
+    observation: &PrObservation,
+) -> Result<EvolvedAcknowledgmentPreview, String> {
+    let pre = preflight(state, task_id, pr_url, observation, true).await?;
+    let proof = pre
+        .proof
+        .ok_or("No Git proof was made, so nothing can be acknowledged. Nothing was changed.")?;
+    let path = state
+        .paths
+        .data_dir()
+        .join("delivery-assessments")
+        .join(format!("{task_id}.json"));
+    let assessment = read_assessment(&path, &pre.plan).await;
     Ok(EvolvedAcknowledgmentPreview {
         acknowledgment: rules::EvolvedAcknowledgment {
-            approved_commit: pre.plan.approved_commit.clone(),
-            published_commit: pre.plan.published_commit.clone(),
-            merged_head: pre.plan.merged_head.clone(),
-            merge_commit: pre.plan.merge_commit.clone(),
+            approved_commit: pre.plan.approved_commit,
+            published_commit: pre.plan.published_commit,
+            merged_head: pre.plan.merged_head,
+            merge_commit: pre.plan.merge_commit,
+            task_branch_tip: pre.tip,
+            review_arrival: pre.plan.review_arrival,
         },
         differing_paths: pre.differences,
-        task_branch_tip: pre.tip,
+        proof,
+        assessment,
+        assessment_path: path.display().to_string(),
     })
+}
+
+/// The most an assessment file may hold.
+const ASSESSMENT_LIMIT: u64 = 64 * 1024;
+
+/// The supplied assessment, judged against `plan`. Anything that cannot be
+/// read is "not verified", never an error: the assessment does not gate.
+async fn read_assessment(
+    path: &Path,
+    plan: &rules::MergedReconciliation,
+) -> rules::FunctionalAssessment {
+    use rules::FunctionalAssessment as Assessment;
+    use tokio::io::AsyncReadExt;
+
+    match tokio::fs::metadata(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Assessment::not_verified("No functional assessment was supplied.")
+        }
+        Ok(meta) if meta.is_file() => {}
+        _ => return Assessment::not_verified("The assessment could not be read."),
+    }
+    let mut bytes = Vec::new();
+    let read = match tokio::fs::File::open(path).await {
+        Ok(file) => file.take(ASSESSMENT_LIMIT + 1).read_to_end(&mut bytes).await,
+        Err(e) => Err(e),
+    };
+    if read.is_err() || bytes.len() as u64 > ASSESSMENT_LIMIT {
+        return Assessment::not_verified("The assessment is unreadable or larger than 64 KiB.");
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(supplied) => rules::assess(supplied, plan),
+        Err(e) => Assessment::not_verified(format!("The assessment is not valid: {e}")),
+    }
 }
 
 /// Close a Task without delivery: its linked pull request was closed
@@ -695,6 +754,8 @@ struct Preflight {
     differences: Vec<String>,
     paths: u32,
     tip: Option<String>,
+    /// Made for a Human acknowledgment only.
+    proof: Option<rules::DeliveryProof>,
 }
 
 /// Network and slow git checks, outside the lease. `evolved` selects the
@@ -731,24 +792,195 @@ async fn preflight(
             ensure_commit(repo_path, published, "published commit").await?;
         }
         ensure_commit(repo_path, &plan.merged_head, "merged head").await?;
-        let (differences, tip) = verify_evolved(repo_path, &pre_task, &plan).await?;
+        let (differences, tip, proof) = verify_evolved(repo_path, &pre_task, &plan).await?;
         let paths = u32::try_from(differences.len()).unwrap_or(u32::MAX);
-        return Ok(Preflight { pre_task, repo, plan, base, differences, paths, tip });
+        let proof = Some(proof);
+        return Ok(Preflight { pre_task, repo, plan, base, differences, paths, tip, proof });
     }
     let (paths, tip) = verify_integrated(repo_path, &pre_task, &plan).await?;
-    Ok(Preflight { pre_task, repo, plan, base, differences: Vec::new(), paths, tip })
+    Ok(Preflight {
+        pre_task,
+        repo,
+        plan,
+        base,
+        differences: Vec::new(),
+        paths,
+        tip,
+        proof: None,
+    })
+}
+
+/// Refuse when Git is configured to merge any of the paths either side changed
+/// with something other than its own text or binary merge: a `union` or custom
+/// driver can turn a conflict into a result, which would prove nothing.
+async fn refuse_custom_merges(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    parent: &str,
+) -> Result<(), String> {
+    let (code, _, stderr) = restack::git_ran(repo, &["config", "--get", "merge.default"]).await?;
+    if code != Some(1) {
+        return Err(format!(
+            "The repository configures merge.default, so the composition cannot be trusted \
+             {stderr}. Nothing was changed."
+        ));
+    }
+    let mut paths = diff_names(repo, base, head).await?;
+    paths.extend(diff_names(repo, base, parent).await?);
+    paths.sort();
+    paths.dedup();
+    for chunk in paths.chunks(200) {
+        let mut args = vec![NO_GLOBAL_ATTRIBUTES[0], NO_GLOBAL_ATTRIBUTES[1]];
+        args.extend(["check-attr", "-z", "merge", "--"]);
+        args.extend(chunk.iter().map(String::as_str));
+        let answers = restack::git_entries(repo, &args).await?;
+        for answer in answers.chunks(3) {
+            let [path, _, value] = answer else {
+                return Err("git check-attr gave an incomplete answer. Nothing was changed."
+                    .to_string());
+            };
+            if !matches!(
+                value.as_str(),
+                "unspecified" | "set" | "unset" | "text" | "binary"
+            ) {
+                return Err(format!(
+                    "{path} is merged by the '{value}' merge driver, so a conflict-free \
+                     composition cannot be shown. Nothing was changed."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+const NO_GLOBAL_ATTRIBUTES: [&str; 2] = ["-c", "core.attributesFile=/dev/null"];
+
+/// Show that `merge` delivers exactly `head`: either the trees are identical,
+/// or `merge` has one parent, that parent and `head` have one common base, and
+/// composing the two without conflicts gives `merge`'s tree. Both commits must
+/// already be present. Writes at most unreferenced objects.
+async fn prove_delivery(
+    repo: &Path,
+    head: &str,
+    merge: &str,
+) -> Result<rules::DeliveryProof, String> {
+    let tree_of = |commit: &str| {
+        let spec = format!("{commit}^{{tree}}");
+        async move { restack::git_text(repo, &[NO_REPLACE, "rev-parse", "--verify", &spec]).await }
+    };
+    let merged_head_tree = tree_of(head).await?;
+    let integrated_tree = tree_of(merge).await?;
+    let line = restack::git_text(
+        repo,
+        &[NO_REPLACE, "rev-list", "--parents", "-n", "1", merge],
+    )
+    .await?;
+    let parents: Vec<&str> = line.split_whitespace().skip(1).collect();
+    let real_parent = match parents.as_slice() {
+        [parent] => Some(parent.to_string()),
+        _ => None,
+    };
+    let mut bases = Vec::new();
+    if let Some(parent) = real_parent.as_deref() {
+        let (code, out, stderr) =
+            restack::git_ran(repo, &[NO_REPLACE, "merge-base", "--all", head, parent]).await?;
+        match code {
+            Some(0) => bases = out.lines().map(str::to_string).collect(),
+            Some(1) => {}
+            _ => return Err(format!("git could not find the common base: {stderr}")),
+        }
+    }
+    let common_base = match bases.as_slice() {
+        [base] => Some(base.clone()),
+        _ => None,
+    };
+    let mut proof = rules::DeliveryProof {
+        mode: rules::ProofMode::IdenticalTree,
+        merged_head_tree,
+        integrated_tree,
+        common_base,
+        real_parent,
+        composed_tree: None,
+    };
+    if proof.merged_head_tree == proof.integrated_tree {
+        return Ok(proof);
+    }
+    let differ = format!(
+        "The merged head's tree ({}) is not the integrated tree ({}) of merge commit {merge}",
+        proof.merged_head_tree, proof.integrated_tree
+    );
+    let Some(parent) = proof.real_parent.as_deref() else {
+        return Err(format!(
+            "{differ}, and the merge commit is not a one-parent squash. Nothing was changed."
+        ));
+    };
+    let Some(base) = proof.common_base.as_deref() else {
+        return Err(format!(
+            "{differ}, and the merged head and the squash's parent {parent} have no single \
+             common base. Nothing was changed."
+        ));
+    };
+    refuse_custom_merges(repo, base, head, parent).await?;
+    let (code, out, stderr) = restack::git_ran(
+        repo,
+        &[
+            NO_REPLACE,
+            NO_GLOBAL_ATTRIBUTES[0],
+            NO_GLOBAL_ATTRIBUTES[1],
+            "-c",
+            "merge.renormalize=false",
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            parent,
+            head,
+        ],
+    )
+    .await?;
+    let composed = match code {
+        Some(0) => out.lines().next().unwrap_or_default().to_string(),
+        Some(1) => {
+            return Err(format!(
+                "{differ}, and composing the merged head with the squash's parent {parent} \
+                 conflicts. Nothing was changed."
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "Git could not compose the merged head with the squash's parent (Git 2.38 or \
+                 newer is needed): {stderr}. Nothing was changed."
+            ))
+        }
+    };
+    if composed != proof.integrated_tree {
+        return Err(format!(
+            "{differ}, and composing the merged head with the squash's parent {parent} gives \
+             {composed}, which does not reproduce it. Nothing was changed."
+        ));
+    }
+    proof.mode = rules::ProofMode::SquashComposition;
+    proof.composed_tree = Some(composed);
+    Ok(proof)
 }
 
 /// The evidence for acknowledging evolved work: the approval is an ancestor
-/// of the published commit, which is an ancestor of the merged head; the
-/// merged head's tree is exactly the integrated (merge commit) tree; and the
-/// Task keeps no committed or uncommitted work the merge does not hold.
-/// Returns the paths that differ since the approval, and the branch tip read.
+/// of the published commit, which is an ancestor of the merged head;
+/// [`prove_delivery`] shows the merge commit delivers that head; and the Task
+/// keeps no committed or uncommitted work the merge does not hold. Returns the
+/// paths that differ since the approval, the branch tip read, and the proof.
 async fn verify_evolved(
     repo: &Path,
     task: &Task,
     plan: &rules::MergedReconciliation,
-) -> Result<(Vec<String>, Option<String>), String> {
+) -> Result<(Vec<String>, Option<String>, rules::DeliveryProof), String> {
+    if task.cleanup_in_flight {
+        return Err(
+            "The cleanup of this Task's checkout was interrupted and is unfinished. Recover that \
+             cleanup first. Nothing was changed."
+                .to_string(),
+        );
+    }
     refuse_grafts(repo).await?;
     if let Some(published) = plan.published_commit.as_deref() {
         if !is_ancestor(repo, &plan.approved_commit, published).await? {
@@ -774,23 +1006,7 @@ async fn verify_evolved(
             plan.merged_head, plan.approved_commit
         ));
     }
-    let tree_of = |commit: String| async move {
-        restack::git_text(
-            repo,
-            &[NO_REPLACE, "rev-parse", "--verify", &format!("{commit}^{{tree}}")],
-        )
-        .await
-    };
-    let head_tree = tree_of(plan.merged_head.clone()).await?;
-    let merge_tree = tree_of(plan.merge_commit.clone()).await?;
-    if head_tree != merge_tree {
-        return Err(format!(
-            "The merged head's tree ({head_tree}) is not the integrated tree ({merge_tree}) of \
-             merge commit {}, so the integration cannot be shown equivalent. Nothing was \
-             changed.",
-            plan.merge_commit
-        ));
-    }
+    let proof = prove_delivery(repo, &plan.merged_head, &plan.merge_commit).await?;
     let differences = diff_names(repo, &plan.approved_commit, &plan.merged_head).await?;
     let tip = branch_tip(repo, task).await?;
     if let Some(tip) = tip.as_deref() {
@@ -804,7 +1020,18 @@ async fn verify_evolved(
     if let Some(refusal) = rules::checkout_refusal(&checkout_state(task).await?) {
         return Err(refusal);
     }
-    Ok((differences, tip))
+    // A clean Checkout can still be detached on commits only it holds.
+    if let Some(path) = task.worktree_path.as_deref().map(Path::new).filter(|p| p.is_dir()) {
+        let checked_out =
+            restack::git_text(path, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+        if !is_ancestor(repo, &checked_out, &plan.merged_head).await? {
+            return Err(format!(
+                "The Task Checkout is at {checked_out}, which the merged head does not contain. \
+                 It may hold work nothing delivered; recover it separately. Nothing was changed."
+            ));
+        }
+    }
+    Ok((differences, tip, proof))
 }
 
 /// [`reconcile_merged_delivery`] with GitHub's answer already read, for the
@@ -843,7 +1070,7 @@ pub(crate) async fn reconcile_merged_with(
         ..
     } = preflight(state, task_id, pr_url, observation, evolved).await?;
     if let Some(ack) = acknowledgment {
-        if !pre_plan.matches_acknowledgment(ack) {
+        if !pre_plan.matches_acknowledgment(ack) || ack.task_branch_tip != pre_tip {
             return Err(
                 "The identities you acknowledged no longer match what GitHub and the repository \
                  show now. Review the work again. Nothing was changed."

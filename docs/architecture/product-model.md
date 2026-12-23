@@ -410,6 +410,46 @@ states the product decisions both documents share.
   This rule applies on the background poll, on Check now, and on the Kanban
   refresh and link paths that finish a Task on a merged answer.
 
+### Acknowledging a merge that Rule D holds
+
+A person can finish a held merge whose head moved on after the approval. Two
+layers are shown apart, and confirming is a human action in the app.
+
+- **Git proof, which gates.** The merged head's tree is the merged tree, or the
+  merge commit has one parent, that parent and the head have one common base,
+  and composing them without conflicts reproduces the merged tree exactly. A
+  custom or `union` merge driver refuses. Uncommitted or unmerged local work
+  refuses whatever anyone says about its value. The confirmation is bound to
+  the commits, the Task branch tip and the Human Review arrival previewed.
+- **Functional assessment, which informs.** A coordinator or reviewer writes
+  `delivery-assessments/<task-id>.json` in SlashIt's data directory (the
+  preview shows the full path when there is none). Without it, the result is
+  "not verified".
+
+```json
+{
+  "approved_commit": "<full id>",
+  "merged_head": "<full id>",
+  "merge_commit": "<full id>",
+  "review_arrival": 1,
+  "author": "who assessed it",
+  "items": [
+    {
+      "requirement": "what was required",
+      "classification": "better",
+      "explanation": "how the merged version meets it better",
+      "evidence": ["where to check it; an AI summary is auxiliary evidence"]
+    }
+  ]
+}
+```
+
+`classification` is `delivered`, `delivered_by_other_means`, `better`,
+`discardable`, `residual`, `better_outside_merge` or `not_verified`. An item
+needs a requirement and evidence, and `better` and `discardable` need an
+explanation too. `residual` and `better_outside_merge` warn against silent
+acknowledgment. Acknowledging closes no issue and creates no follow-up Task.
+
 ### Local delivery
 
 A Task whose changes a person approved can be finished without a pull request:

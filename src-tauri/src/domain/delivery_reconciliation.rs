@@ -57,6 +57,8 @@ pub struct MergedReconciliation {
     /// record at all (historical delivery); the local publication evidence is
     /// then unavailable and is never invented.
     pub published_commit: Option<String>,
+    /// The Human Review arrival the current approval was made in.
+    pub review_arrival: u32,
 }
 
 /// The exact identities a person was shown and acknowledged when the
@@ -69,16 +71,202 @@ pub struct EvolvedAcknowledgment {
     pub published_commit: Option<String>,
     pub merged_head: String,
     pub merge_commit: String,
+    /// The Task branch's tip as previewed, `None` when there was no branch.
+    #[serde(default)]
+    pub task_branch_tip: Option<String>,
+    /// The Human Review arrival as previewed.
+    #[serde(default)]
+    pub review_arrival: u32,
 }
 
 impl MergedReconciliation {
-    /// Whether `ack` names exactly this plan's identities.
+    /// Whether `ack` names exactly this plan's identities. The Task branch
+    /// tip is not part of the plan; the caller compares it with the tip it
+    /// read and locks.
     pub fn matches_acknowledgment(&self, ack: &EvolvedAcknowledgment) -> bool {
         self.approved_commit == ack.approved_commit
             && self.evolved
             && self.published_commit == ack.published_commit
             && self.merged_head == ack.merged_head
             && self.merge_commit == ack.merge_commit
+            && self.review_arrival == ack.review_arrival
+    }
+}
+
+/// How the integrated tree was shown to be the merged head's delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofMode {
+    /// The merged head's tree is the integrated tree.
+    IdenticalTree,
+    /// Composing the merged head with the squash's only parent, from their
+    /// only common base and without conflicts, reproduces the integrated tree.
+    SquashComposition,
+}
+
+/// The deterministic Git evidence a person is shown. It alone controls the
+/// gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeliveryProof {
+    pub mode: ProofMode,
+    pub merged_head_tree: String,
+    pub integrated_tree: String,
+    /// The only common base of the merged head and the real parent. Always
+    /// present for a composition.
+    pub common_base: Option<String>,
+    /// The merge commit's only parent. Always present for a composition.
+    pub real_parent: Option<String>,
+    /// The composed tree; `None` when nothing had to be composed.
+    pub composed_tree: Option<String>,
+}
+
+/// What a reviewer says became of one requirement or difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Classification {
+    Delivered,
+    DeliveredByOtherMeans,
+    /// The merged version meets the requirement better.
+    Better,
+    Discardable,
+    /// Left out, and needs a new Task.
+    Residual,
+    /// Something outside the merge appears better: a pending decision.
+    BetterOutsideMerge,
+    NotVerified,
+}
+
+impl Classification {
+    fn leaves_something_open(self) -> bool {
+        matches!(self, Self::Residual | Self::BetterOutsideMerge)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssessmentItem {
+    pub requirement: String,
+    pub classification: Classification,
+    #[serde(default)]
+    pub explanation: String,
+    /// Where the claim can be checked. An AI summary may be one source.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// The assessment a coordinator or reviewer supplies, bound to what they
+/// examined.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuppliedAssessment {
+    pub approved_commit: String,
+    pub merged_head: String,
+    pub merge_commit: String,
+    pub review_arrival: u32,
+    pub author: String,
+    pub items: Vec<AssessmentItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recommendation {
+    NothingReportedLeftOut,
+    /// Something is residual or better outside the merge.
+    DoNotCloseSilently,
+    NotVerified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AssessedItem {
+    #[serde(flatten)]
+    pub item: AssessmentItem,
+    /// `item.classification`, or `NotVerified` when the claim lacks what
+    /// would support it.
+    pub effective: Classification,
+}
+
+/// The second layer: informs the person, never the gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FunctionalAssessment {
+    pub recommendation: Recommendation,
+    /// Why there is no usable assessment, when there is none.
+    pub unavailable: Option<String>,
+    pub author: Option<String>,
+    pub items: Vec<AssessedItem>,
+}
+
+impl FunctionalAssessment {
+    pub fn not_verified(why: impl Into<String>) -> Self {
+        Self {
+            recommendation: Recommendation::NotVerified,
+            unavailable: Some(why.into()),
+            author: None,
+            items: Vec::new(),
+        }
+    }
+}
+
+/// Judge a supplied assessment against the identities examined now. One that
+/// names others says nothing about this merge. A claim without a requirement
+/// and a source is not verified, as is "better" or "discardable" without an
+/// explanation. A claim that something is left open warns even when it is
+/// unsupported.
+pub fn assess(
+    supplied: SuppliedAssessment,
+    plan: &MergedReconciliation,
+) -> FunctionalAssessment {
+    if supplied.approved_commit != plan.approved_commit
+        || supplied.merged_head != plan.merged_head
+        || supplied.merge_commit != plan.merge_commit
+        || supplied.review_arrival != plan.review_arrival
+    {
+        return FunctionalAssessment::not_verified(
+            "The supplied assessment examined other commits or another Human Review arrival.",
+        );
+    }
+    let author = supplied.author.trim().to_string();
+    if author.is_empty() {
+        return FunctionalAssessment::not_verified("The supplied assessment names no author.");
+    }
+    let blank = |s: &str| s.trim().is_empty();
+    let items: Vec<AssessedItem> = supplied
+        .items
+        .into_iter()
+        .map(|item| {
+            let needs_explanation = matches!(
+                item.classification,
+                Classification::Better | Classification::Discardable
+            );
+            let supported = !blank(&item.requirement)
+                && item.evidence.iter().any(|e| !blank(e))
+                && !(needs_explanation && blank(&item.explanation));
+            let effective = if supported {
+                item.classification
+            } else {
+                Classification::NotVerified
+            };
+            AssessedItem { item, effective }
+        })
+        .collect();
+    let recommendation = if items
+        .iter()
+        .any(|i| i.item.classification.leaves_something_open())
+    {
+        Recommendation::DoNotCloseSilently
+    } else if items.is_empty()
+        || items
+            .iter()
+            .any(|i| i.effective == Classification::NotVerified)
+    {
+        Recommendation::NotVerified
+    } else {
+        Recommendation::NothingReportedLeftOut
+    };
+    FunctionalAssessment {
+        recommendation,
+        unavailable: None,
+        author: Some(author),
+        items,
     }
 }
 
@@ -340,6 +528,7 @@ fn plan_merged(
         merge_commit: merge_commit.to_string(),
         approved_commit: approved_commit.to_string(),
         base_commit: base_commit.to_string(),
+        review_arrival: approved.arrival,
     })
 }
 
@@ -728,6 +917,75 @@ mod tests {
             content_refusal("approved commit", APPROVED, &s(&["a", "b"]), &s(&["b"])).unwrap();
         assert!(partial.contains("1 of the 2 paths"), "{partial}");
         assert!(content_refusal("approved commit", APPROVED, &[], &[]).is_some());
+    }
+
+    #[test]
+    fn an_assessment_counts_only_when_bound_and_sourced() {
+        let plan = evolved_reconciliation(&task(), PR, &merged()).unwrap();
+        let item = |classification, explanation: &str, evidence: &[&str]| AssessmentItem {
+            requirement: "R1".into(),
+            classification,
+            explanation: explanation.into(),
+            evidence: evidence.iter().map(|e| e.to_string()).collect(),
+        };
+        let supplied = |items| SuppliedAssessment {
+            approved_commit: APPROVED.into(),
+            merged_head: HEAD.into(),
+            merge_commit: MERGE.into(),
+            review_arrival: plan.review_arrival,
+            author: "reviewer".into(),
+            items,
+        };
+
+        let unsourced = assess(
+            supplied(vec![item(Classification::Delivered, "yes", &[" "])]),
+            &plan,
+        );
+        assert_eq!(unsourced.items[0].effective, Classification::NotVerified);
+        assert_eq!(unsourced.recommendation, Recommendation::NotVerified);
+
+        for class in [Classification::Better, Classification::Discardable] {
+            let unexplained = assess(supplied(vec![item(class, "", &["diff"])]), &plan);
+            assert_eq!(unexplained.items[0].effective, Classification::NotVerified);
+        }
+
+        let unsourced_residual = assess(
+            supplied(vec![item(Classification::Residual, "", &[])]),
+            &plan,
+        );
+        assert_eq!(
+            unsourced_residual.recommendation,
+            Recommendation::DoNotCloseSilently,
+            "a reported gap warns even without a source"
+        );
+
+        assert_eq!(
+            assess(supplied(Vec::new()), &plan).recommendation,
+            Recommendation::NotVerified
+        );
+        let mut anonymous = supplied(vec![item(Classification::Delivered, "", &["diff"])]);
+        anonymous.author = " ".into();
+        assert!(assess(anonymous, &plan).unavailable.is_some());
+
+        let delivered = supplied(vec![item(Classification::Delivered, "", &["diff"])]);
+        assert_eq!(
+            assess(delivered.clone(), &plan).recommendation,
+            Recommendation::NothingReportedLeftOut
+        );
+        for stale in [
+            SuppliedAssessment {
+                review_arrival: plan.review_arrival + 1,
+                ..delivered.clone()
+            },
+            SuppliedAssessment {
+                merge_commit: BASE.into(),
+                ..delivered.clone()
+            },
+        ] {
+            let judged = assess(stale, &plan);
+            assert_eq!(judged.recommendation, Recommendation::NotVerified);
+            assert!(judged.items.is_empty());
+        }
     }
 
     #[test]
