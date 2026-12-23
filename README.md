@@ -97,7 +97,7 @@ Install SlashIt on this machine from its public repository, https://github.com/B
 3. Download that installer from the GitHub Releases page, and check its file name against the guide. The guide records no installer checksums; if I ask for verification, say so.
 4. Before any system-wide change (installing a package, running sudo, changing system or security settings, or installing build tools), show me the exact command and wait for my confirmation.
 5. After installing, verify it. If the `slashit` CLI is in the package, run `slashit --version`. If it is not, say so and offer to build it from source with `cargo build -p slashit --release`.
-6. Explain the optional dependencies. `git` is required. Claude Code or OpenCode is needed to run a Task. The GitHub CLI `gh` is only needed for pull request features. Ask before installing any of them.
+6. Explain the optional dependencies. `git` is required. Claude Code or OpenCode is needed to run a Task. The GitHub CLI `gh` is only needed for GitHub Issues and pull request features. Ask before installing any of them.
 7. Then help me with first use by following https://github.com/BarraDev/slashit/blob/main/docs/quickstart.md. Start with the desktop app, and tell me which steps need me to act in its window.
 
 Do not invent steps that the guide does not state. Tell me what you could not verify.

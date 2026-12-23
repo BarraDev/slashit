@@ -130,8 +130,9 @@ the desktop app's Task editor.
 - **OpenCode.** SlashIt starts `opencode acp` and talks to it over the Agent
   Client Protocol. Install OpenCode and sign in to it before you choose it for a
   Task.
-- **GitHub CLI (`gh`).** Only needed for pull request features: opening a pull
-  request and reading its state or review comments. A Task can run without it.
+- **GitHub CLI (`gh`).** Only needed for GitHub Issues and pull request features,
+  such as opening a pull request and reading its state or review comments. A Task
+  can run without it.
 
 List the models each provider offers:
 
