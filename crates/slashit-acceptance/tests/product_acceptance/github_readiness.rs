@@ -190,8 +190,32 @@ async fn open_settings(driver: &WebDriver, project_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Request a recheck. A press on the disabled button (a check is running) is a
+/// correct product no-op, so wait until the button accepts a press first. The
+/// caller's state assertion stays a separate step.
 async fn recheck(driver: &WebDriver) -> Result<()> {
+    await_recheck_enabled(driver).await?;
     click(driver, RECHECK, "the Check again button").await
+}
+
+async fn await_recheck_enabled(driver: &WebDriver) -> Result<()> {
+    ui::await_enabled("the Check again button", RENDER_DEADLINE, POLL, || async {
+        let reading = page(
+            driver,
+            "const b = document.querySelector(arguments[0]); \
+             return b ? { shown: true, enabled: !b.disabled, label: b.textContent } : { shown: false, enabled: false, label: '' };",
+            vec![Value::String(RECHECK.to_string())],
+        )
+        .await?;
+        Ok(ui::ControlReading {
+            label: reading["label"].as_str().unwrap_or_default().to_string(),
+            shown: reading["shown"].as_bool().unwrap_or(false),
+            enabled: reading["enabled"].as_bool().unwrap_or(false),
+            context: String::new(),
+        })
+    })
+    .await
+    .map(|_| ())
 }
 
 /// Wait for the panel to settle on `state`; returns the panel's text.
@@ -223,8 +247,16 @@ fn expect_text(text: &str, wanted: &str) -> Result<()> {
     Ok(())
 }
 
-/// The Project and its Task are still listed and the board still opens.
+/// The Project's board and its Task open through the rendered UI, Settings
+/// opens again, and the Task is still in the backlog.
 async fn local_work_is_usable(driver: &WebDriver, prerequisites: &Prerequisites) -> Result<()> {
+    page(driver, "localStorage.setItem('slashit_current_page', 'dashboard'); return true;", vec![]).await?;
+    driver.refresh().await?;
+    ui::assert_frontend_is_real(driver).await?;
+    open_drawer(driver, &prerequisites.task_id, &prerequisites.title)
+        .await
+        .context("the Task does not open from the Project board")?;
+    open_settings(driver, &prerequisites.project_id).await?;
     let listed = ui::invoke(driver, "list_tasks", json!({ "projectId": prerequisites.project_id })).await?;
     let task = find_task(&listed, &prerequisites.task_id).context("the Task is no longer listed")?;
     if status_of(&task) != Some("backlog") {

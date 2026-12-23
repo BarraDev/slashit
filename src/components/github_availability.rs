@@ -20,31 +20,54 @@ pub fn GithubAvailabilityPanel(
     /// The Project whose repository is classified; empty for the CLI alone.
     #[prop(into)]
     project_id: Signal<String>,
+    /// Check the CLI alone, ignoring the Project's repository. For pages
+    /// whose actions run `gh --repo` and never need the Project's `origin`.
+    #[prop(optional)]
+    cli_only: bool,
 ) -> impl IntoView {
     let availability = RwSignal::new(None::<Result<GithubAvailability, String>>);
     let checking = RwSignal::new(false);
     let open_error = RwSignal::new(None::<String>);
 
     let recheck = move || {
+        // A check already running re-reads the Project when it finishes, so a
+        // Project change during it is not dropped.
         if checking.get_untracked() {
             return;
         }
         checking.set(true);
-        let id = project_id.get_untracked();
         spawn_local(async move {
-            let path = if id.is_empty() {
-                None
-            } else {
-                get_project_path(id).await.ok().flatten()
-            };
-            let answer = check_github_availability(path).await;
-            availability.try_set(Some(answer));
-            checking.try_set(false);
+            loop {
+                let requested = project_id.get_untracked();
+                let path = if !checks_repository(cli_only, &requested) {
+                    None
+                } else {
+                    get_project_path(requested.clone()).await.ok().flatten()
+                };
+                let answer = check_github_availability(path).await;
+                let current = project_id.try_get_untracked();
+                match current {
+                    // The component is gone.
+                    None => return,
+                    // The Project changed meanwhile: this answer belongs to
+                    // the old one. Check again for the latest.
+                    Some(now) if !answer_is_current(&requested, &now) => continue,
+                    Some(_) => {
+                        availability.try_set(Some(answer));
+                        checking.try_set(false);
+                        return;
+                    }
+                }
+            }
         });
     };
-    Effect::new(move |_| {
-        let _ = project_id.get();
+    Effect::new(move |previous: Option<String>| {
+        let id = project_id.get();
+        if previous.as_deref().is_some_and(|p| p != id) {
+            availability.set(None);
+        }
         recheck();
+        id
     });
 
     view! {
@@ -111,5 +134,33 @@ pub fn GithubAvailabilityPanel(
                 {move || if checking.get() { "Checking…" } else { "Check again" }}
             </button>
         </div>
+    }
+}
+
+/// Whether the Project's repository takes part in the check.
+fn checks_repository(cli_only: bool, project_id: &str) -> bool {
+    !cli_only && !project_id.is_empty()
+}
+
+/// An answer may be shown only for the Project that is current now.
+fn answer_is_current(requested: &str, current: &str) -> bool {
+    requested == current
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_only_never_reads_the_repository() {
+        assert!(!checks_repository(true, "p1"));
+        assert!(!checks_repository(false, ""));
+        assert!(checks_repository(false, "p1"));
+    }
+
+    #[test]
+    fn an_older_projects_answer_is_rejected() {
+        assert!(answer_is_current("a", "a"));
+        assert!(!answer_is_current("a", "b"));
     }
 }

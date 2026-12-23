@@ -173,7 +173,7 @@ pub fn GithubPrs(project_id: String) -> impl IntoView {
                     <div class="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm">
                         {err}
                     </div>
-                    <crate::components::github_availability::GithubAvailabilityPanel project_id=project_id />
+                    <crate::components::github_availability::GithubAvailabilityPanel project_id=project_id cli_only=true />
                 </div>
             })}
 

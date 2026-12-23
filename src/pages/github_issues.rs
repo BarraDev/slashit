@@ -456,7 +456,7 @@ pub fn GithubIssues(project_id: String) -> impl IntoView {
                     <div role="alert" class="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-sm whitespace-pre-wrap break-words">
                         {err}
                     </div>
-                    <crate::components::github_availability::GithubAvailabilityPanel project_id=Signal::stored(project_id_for_check.clone()) />
+                    <crate::components::github_availability::GithubAvailabilityPanel project_id=Signal::stored(project_id_for_check.clone()) cli_only=true />
                 </div>
             })}
 
