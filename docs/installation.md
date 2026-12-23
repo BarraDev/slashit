@@ -40,7 +40,8 @@ No artifact of this release has been installed or launched yet, and no
 installation or launch of a 0.0.4 artifact is recorded in this repository. The
 0.0.3 AppImage was launched on one host, and that result does not carry over to
 0.0.5.
-Treat every platform as untested until this page says otherwise.
+Apart from the [Arch package](#arch-linux) upgrade described below, treat every
+platform as untested until this page says otherwise.
 
 ## Verification of 0.0.3 (2026-10-29)
 
@@ -148,10 +149,10 @@ installers and do not suppress the warnings above. See
 ### Installation and launch are not verified on every platform
 
 For each platform, the table above and the sections below say what has been
-checked. For this release, nothing in this guide is a claim of a successful
-installation or launch.
+checked. For this release, the only successful installation and launch this guide
+reports is the [Arch package](#arch-linux) upgrade on one host.
 
-Not verified for 0.0.5: installation of any artifact; launch of any artifact; the
+Apart from that, not verified for 0.0.5: installation of any artifact; launch of any artifact; the
 embedded terminal; media playback; the `.deb` and `.rpm` packages on any system;
 Windows and macOS installers of any kind; and every Linux distribution.
 
@@ -236,13 +237,24 @@ Remove it with `sudo dnf remove slash-it`. That command is not tested either.
 
 ### Arch Linux
 
-Arch users can build the local `slashit-bin` recipe in
-[`packaging/arch/`](../packaging/arch/README.md). That recipe packages the
-published 0.0.5 `.deb`, and is not published to the AUR. Its release-day sync is
-described in
-[`packaging/arch/README.md`](../packaging/arch/README.md).
-`packaging/arch/slashit-git` builds a development snapshot from `main` instead; it is
-not a release and is not published either.
+The `slashit-bin` recipe repackages the official `.deb` release payload, with its
+files unchanged, for local installation through pacman. You build it yourself from
+the recipe in [`packaging/arch/`](../packaging/arch/README.md). Neither recipe is
+published to the AUR, so there is no `pacman -S` or AUR-helper command.
+
+The recipe packages SlashIt 0.0.5. Follow
+[Build locally with makepkg](../packaging/arch/README.md#build-locally-with-makepkg)
+and then [Install and remove](../packaging/arch/README.md#install-and-remove). To
+update, build a newer recipe and install it with `pacman -U`. The in-app updater
+is not meant to replace a package-managed install.
+
+The 0.0.5 package was installed on one Arch Linux host as an upgrade from 0.0.4.
+Desktop startup, navigation and restoration of the last location were confirmed.
+A clean installation and the updater's refusal on an installed package are not
+verified.
+
+`packaging/arch/slashit-git` builds a development snapshot from `main` instead. It
+is not a release.
 
 ## Windows
 
