@@ -242,7 +242,8 @@ files unchanged, for local installation through pacman. You build it yourself fr
 the recipe in [`packaging/arch/`](../packaging/arch/README.md). Neither recipe is
 published to the AUR, so there is no `pacman -S` or AUR-helper command.
 
-The recipe packages SlashIt 0.0.5. Follow
+The recipe's [PKGBUILD](../packaging/arch/slashit-bin/PKGBUILD) sets the
+packaged SlashIt version in `pkgver`. Follow
 [Build locally with makepkg](../packaging/arch/README.md#build-locally-with-makepkg)
 and then [Install and remove](../packaging/arch/README.md#install-and-remove). To
 update, build a newer recipe and install it with `pacman -U`. The in-app updater

@@ -6,15 +6,17 @@ truth.
 
 **Status.** Nothing here is published. The package is not in the AUR, and no
 `pacman -S` or AUR helper command is available yet. Build it locally as described
-below. This recipe packages SlashIt 0.0.5, an experimental prerelease. Moving it
-to a newer release follows the [release-day sequence](#release-day-sequence-slashit-bin).
+below. The `slashit-bin` recipe packages a pinned official `.deb` release asset
+of SlashIt, which is an experimental prerelease; `pkgver` in its PKGBUILD is the
+single source of the packaged version. Moving it to a newer release follows the
+[release-day sequence](#release-day-sequence-slashit-bin).
 Read [the installation guide](../../docs/installation.md) before you install it.
 
 ## Packages
 
 | Directory | Package | Contents | Build input |
 |---|---|---|---|
-| `slashit-bin/` | `slashit-bin` | The upstream `SlashIt_0.0.5_amd64.deb` release asset, unpacked and installed without changes. | Pinned `.deb` URL and SHA-256 on GitHub Releases. Nothing is compiled. |
+| `slashit-bin/` | `slashit-bin` | The upstream `SlashIt_X.Y.Z_amd64.deb` release asset, unpacked and installed without changes. | Pinned `.deb` URL and SHA-256 on GitHub Releases. Nothing is compiled. |
 | `slashit-git/` | `slashit-git` | A development snapshot built from the head of the upstream default branch. | `git+https://github.com/BarraDev/slashit.git`, branch `main` (`#branch=main`; `SKIP` checksum, as for any VCS source). Compiled locally. |
 
 `slashit-bin` and `slashit-git` both provide and conflict with the name
@@ -158,14 +160,13 @@ refuses to replace files it does not own. The refusal happens before any file is
 changed. Source: `src-tauri/src/commands/updater.rs`, `install_kind` and
 `unsupported_reason`.
 
-The packaged `v0.0.5` `slashit-ui` carries the Debian bundle marker that the
+The packaged `slashit-ui` carries the Debian bundle marker that the
 upstream `.deb` build writes into the binary. The updater checks the marker
 before the `APPIMAGE` variable, so an inherited `APPIMAGE` should not change the
 classification, and the updater should refuse to update and leave the
-package-managed files alone. The marker was read from the binary; the updater
-was not run.
+package-managed files alone.
 
-The packaged `v0.0.5` binary contains the updater guard added in PR #335: its
+The packaged binary contains the updater guard added in PR #335: its
 `.deb` refusal names `pacman` on Arch Linux. `scripts/arch-release-deb.sh fetch`
 refuses any `.deb` whose `slashit-ui` lacks that text. The guard is in the
 desktop app only; `slashitd` does not carry it. The updater skips draft
@@ -207,10 +208,8 @@ This sequence is part of the standard release lifecycle and extends
    cmp "$release_dir/draft/SlashIt_X.Y.Z_amd64.deb" "$release_dir/public/SlashIt_X.Y.Z_amd64.deb"
    scripts/sync-arch-package.sh --check
    ```
-   If the digests differ, re-apply from the published file. Then update the
-   versions named in this README (status, packages table, updater section and
-   known gaps) and in `docs/installation.md`, and open the recipe PR against
-   `main`.
+   If the digests differ, re-apply from the published file. Then open the recipe
+   PR against `main`.
 5. `scripts/arch-release-deb.sh completed` (the scheduled "Arch recipe release
    check" workflow, `.github/workflows/arch-recipe-release.yml`) fails only while
    a published release is newer than the recipe's `pkgver`. It does not run on
@@ -227,7 +226,13 @@ version and architecture check, and there is no default checksum. Run
 ### Checks at every sync
 
 `sync-arch-package.sh` updates the version and checksum only. Check the following
-by hand against the new `.deb`.
+by hand against the new `.deb`. First set `deb` to the file under check: the
+draft `.deb` while preparing from the draft (step 2), and the published `.deb`
+after fetching the public asset (step 4).
+
+```bash
+deb="$release_dir/draft/SlashIt_X.Y.Z_amd64.deb"
+```
 
 - **Dependencies.** Re-read the `Depends:` line of the new `.deb` (`fetch` prints
   it) and decide each entry of `depends` on that evidence. Do not copy the
@@ -240,7 +245,7 @@ by hand against the new `.deb`.
   `slashit-ui` contains the refusal text. Both checks only read:
   ```bash
   git merge-base --is-ancestor 8d6979b 'vX.Y.Z^{commit}'
-  bsdtar -xOf "$release_dir/public/SlashIt_X.Y.Z_amd64.deb" 'data.tar.*' |
+  bsdtar -xOf "$deb" 'data.tar.*' |
     bsdtar -xOf - --include '*usr/bin/slashit-ui' |
     grep -a -c 'pacman on Arch Linux'
   ```
@@ -249,7 +254,7 @@ by hand against the new `.deb`.
 - **Debian bundle marker.** Verify it on the target binary before this README
   claims it is there:
   ```bash
-  bsdtar -xOf "$release_dir/public/SlashIt_X.Y.Z_amd64.deb" 'data.tar.*' |
+  bsdtar -xOf "$deb" 'data.tar.*' |
     bsdtar -xOf - --include '*usr/bin/slashit-ui' |
     grep -a -c '__TAURI_BUNDLE_TYPE_VAR_DEB'
   ```
