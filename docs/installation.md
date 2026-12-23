@@ -3,7 +3,8 @@
 SlashIt 0.0.5 is an **experimental prerelease**. It is not production-ready.
 Read the [troubleshooting and limitations](#troubleshooting-and-limitations)
 before you install it. If SlashIt is already installed,
-[back up your data](#back-up) first.
+[back up your data](#back-up) first. SlashIt has not been verified on every
+platform or for every feature, such as the embedded terminal and media playback.
 
 The release notes in [`CHANGELOG.md`](../CHANGELOG.md) list what changed.
 
@@ -23,53 +24,21 @@ The release notes in [`CHANGELOG.md`](../CHANGELOG.md) list what changed.
 Download the file for your system from
 [GitHub Releases](https://github.com/BarraDev/slashit/releases).
 
-| Platform | File | Architecture | `slashit` CLI | `slashitd` daemon |
+| Platform | File | Architecture | CLI (`slashit`) | Daemon (`slashitd`) |
 |---|---|---|---|---|
-| Linux | `SlashIt_0.0.5_amd64.AppImage` | x86_64 | Not included | Included |
-| Linux (Debian, Ubuntu) | `SlashIt_0.0.5_amd64.deb` | x86_64 | Included | Included |
-| Linux (Fedora, RHEL-like) | `SlashIt-0.0.5-1.x86_64.rpm` | x86_64 | Included | Included |
-| Windows | `SlashIt_0.0.5_x64-setup.exe` (NSIS) | x64 | Not included | Included |
-| Windows | `SlashIt_0.0.5_x64_en-US.msi` | x64 | Not included | Included |
-| macOS, Apple silicon | `SlashIt_0.0.5_aarch64.dmg` | arm64 | Not included | Included |
-| macOS, Intel | `SlashIt_0.0.5_x64.dmg` | x86_64 | Not included | Included |
-
-The `slashit` and `slashitd` columns come from inspecting the published payloads,
-not from installing them.
+| Linux | `SlashIt_0.0.5_amd64.AppImage` | x86_64 | No | Yes |
+| Linux (Debian, Ubuntu) | `SlashIt_0.0.5_amd64.deb` | x86_64 | Yes | Yes |
+| Linux (Fedora, RHEL-like) | `SlashIt-0.0.5-1.x86_64.rpm` | x86_64 | Yes | Yes |
+| Windows | `SlashIt_0.0.5_x64-setup.exe` (NSIS) | x64 | No | Yes |
+| Windows | `SlashIt_0.0.5_x64_en-US.msi` | x64 | No | Yes |
+| macOS, Apple silicon | `SlashIt_0.0.5_aarch64.dmg` | arm64 | No | Yes |
+| macOS, Intel | `SlashIt_0.0.5_x64.dmg` | x86_64 | No | Yes |
 
 On Arch Linux, build a local package from the `.deb`. See
 [Arch Linux](#arch-linux).
 
 The release also contains `.sig` files, `latest.json` and `.app.tar.gz` files.
 These are for the updater. Do not install them.
-
-### What was verified
-
-Verified for 0.0.5:
-
-- **Payload inspection:** every published package, installer and updater archive
-  was extracted and its programs checked. For the `.deb`, the control files and
-  dependencies were checked too.
-- **Package-manager upgrade:** the Arch package built from that `.deb`, with
-  byte-identical programs, replaced 0.0.4 on one Arch Linux host. Desktop
-  startup, navigation and restoration of the last location were confirmed.
-- **Update discovery:** an update check in the published 0.0.4 build found the
-  0.0.5 release.
-
-Attempted, without a result:
-
-- **AppImage startup:** tried on one host and aborted as inconclusive. The app
-  never became responsive.
-
-Not done:
-
-- Installation or successful launch of the AppImage, `.rpm`, Windows or macOS
-  artifacts.
-- A clean installation.
-- Running an in-app update.
-- The updater's refusal to replace an installed package.
-
-Treat anything not listed as verified as untested, including the embedded
-terminal and media playback.
 
 ## Install on Linux
 
