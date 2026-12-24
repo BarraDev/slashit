@@ -1,0 +1,38 @@
+{
+  "approved_commit": "013d95199c5f3f617fe2180447a2947636cb257b",
+  "merged_head": "a6a920b22fe26d3edb0cec50ef55bebac2be5f8a",
+  "merge_commit": "bc0a20fa4022b3920140af6d7c4066da8e922888",
+  "review_arrival": 11,
+  "author": "Example reviewer, pull request 421",
+  "items": [
+    {
+      "requirement": "Successful test evidence is bound to the exact fix it describes",
+      "classification": "better",
+      "explanation": "Besides binding evidence to the fix's tree, the merged head refuses an attestation started on another pull request's dialog or after the Task was relinked; the approved commit has no such check.",
+      "evidence": [
+        "refuse_stale_attestation_pr in src-tauri/src/commands/pr.rs at a6a920b2",
+        "test an_attestation_matches_the_displayed_and_current_pr_identity",
+        "commit da0e4bab"
+      ]
+    },
+    {
+      "requirement": "The six reply stages from Suggested to Verified remotely are represented",
+      "classification": "delivered",
+      "evidence": ["enum ReplyStage in src-tauri/src/domain/pr_reply_stage.rs at a6a920b2"]
+    },
+    {
+      "requirement": "A fix reply is posted only with applicable test evidence",
+      "classification": "delivered",
+      "evidence": [
+        "tests a_fix_reply_is_not_posted_without_applicable_test_evidence and stale_evidence_alone_refuses_a_reply_while_delivery_holds in src-tauri/src/commands/pr.rs at a6a920b2"
+      ]
+    },
+    {
+      "requirement": "An uncertain publication outcome is held and a retry does not duplicate the reply",
+      "classification": "delivered",
+      "evidence": [
+        "tests an_ambiguous_pr_level_post_is_held_after_restart_from_the_record and a_cancelled_threaded_adoption_stays_uncertain_and_retries_once in src-tauri/src/commands/pr.rs at a6a920b2"
+      ]
+    }
+  ]
+}

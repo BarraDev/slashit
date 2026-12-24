@@ -410,6 +410,83 @@ states the product decisions both documents share.
   This rule applies on the background poll, on Check now, and on the Kanban
   refresh and link paths that finish a Task on a merged answer.
 
+### Acknowledging a merge that Rule D holds
+
+A person can finish a held merge whose head moved on after the approval. Two
+layers are shown apart, and confirming is a human action in the app.
+
+- **Git content proof, which gates.** The merged head's tree is the merged tree,
+  or the merge commit has one parent, that parent and the head have one common
+  base, and composing them without conflicts reproduces the merged tree exactly.
+  This shows equivalent content, not which merge strategy GitHub used. The
+  composition runs in a scratch repository with no attributes and no
+  configuration, so only Git's built-in merges apply and no local merge driver
+  can run.
+- **Reverted work refuses.** If the common base already holds commits of the
+  Task, composing from the Task's base must reproduce the merged tree too (Git
+  2.40 or newer). That range includes base commits merged into the Task branch
+  before approval, so a later base change to the same lines also refuses, though
+  nothing was reverted. Work that reached the base under other commit IDs (a
+  cherry-pick or squash) is judged by content: the base side must not take back,
+  in the merge commit or in any base commit that reached the head after approval
+  (by a merge or a fast-forward), a line the approval added or removed exactly
+  once, a file mode the approval set (judged apart from the content, which may
+  have evolved), or a whole file. An approved path that is not valid UTF-8, and
+  that the head changed after approval, refuses because its history cannot be
+  searched. Repeated lines are not evidence, so a revert made only
+  of repeated lines is not detected. When the base branch was fast-forwarded to
+  the merged head, the Task branch's own follow-ups cannot be told from base
+  commits, so a follow-up before the head that rewrote approved work refuses
+  too, although the trees are identical.
+- **Local work.** Uncommitted or unmerged local work refuses whatever anyone
+  says about its value.
+- **Confirmation.** It is bound to the pull request, the commits, the base
+  branch and bases of the proof, the Task branch tip, the Task Checkout's commit
+  and `HEAD`, the Human Review arrival and the exact assessment shown. A change
+  to any of them needs a new preview. A warning blocks nothing.
+- **The Checkout through removal.** The verified `HEAD` is held with Git's ref
+  lock until the Checkout is removed, so Git cannot switch or commit there; a
+  Checkout that changed first is refused and kept. A `git checkout` attempted
+  while it is held can still rewrite files before failing, and Git's removal
+  then keeps the dirty Checkout. A process that ignores Git's locks is not
+  stopped.
+- **The record of what was shown** is written before the Task is finished, to
+  `delivery-acknowledgments/<task-id>.json` in SlashIt's data directory: the
+  confirmed identities, the assessment's version and author, and the warning. A
+  version distinguishes readable content, not each reason an assessment was
+  unavailable. It is not on the Task board, whose readers refuse fields they do
+  not declare, so it does not appear on the timeline, travel with a Project's
+  state or export. The board says whether the Task was finished.
+- **Functional assessment, which informs.** A coordinator or reviewer writes
+  `delivery-assessments/<task-id>.json` in SlashIt's data directory (the
+  preview shows the full path when there is none). Without it, the result is
+  "not verified".
+
+```json
+{
+  "approved_commit": "<full id>",
+  "merged_head": "<full id>",
+  "merge_commit": "<full id>",
+  "review_arrival": 1,
+  "author": "who assessed it",
+  "items": [
+    {
+      "requirement": "what was required",
+      "classification": "better",
+      "explanation": "how the merged version meets it better",
+      "evidence": ["where to check it; an AI summary is auxiliary evidence"]
+    }
+  ]
+}
+```
+
+`classification` is `delivered`, `delivered_by_other_means`, `better`,
+`discardable`, `residual`, `better_outside_merge` or `not_verified`. An item
+needs a requirement and evidence, and `better` and `discardable` need an
+explanation too. A worked example for a real merge is
+[delivery-assessment-pr421.json](../examples/delivery-assessment-pr421.json). `residual` and `better_outside_merge` warn against silent
+acknowledgment. Acknowledging closes no issue and creates no follow-up Task.
+
 ### Local delivery
 
 A Task whose changes a person approved can be finished without a pull request:

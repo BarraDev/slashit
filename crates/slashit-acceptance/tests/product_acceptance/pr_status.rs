@@ -454,6 +454,199 @@ async fn closed_unmerged_journey(context: &TestContext) -> Result<()> {
     outcome
 }
 
+const ACK_PREVIEW: &str = "[data-testid=\"task-drawer-ack-preview\"]";
+const ACK_PANEL: &str = "[data-testid=\"task-drawer-ack-preview-panel\"]";
+const ACK_PROOF: &str = "[data-testid=\"task-drawer-ack-proof\"]";
+const ACK_ASSESSMENT: &str = "[data-testid=\"task-drawer-ack-assessment\"]";
+const ACK_ASSESSMENT_PATH: &str = "[data-testid=\"task-drawer-ack-assessment-path\"]";
+const ACK_CONFIRM: &str = "[data-testid=\"task-drawer-ack-confirm\"]";
+const ACK_ERROR: &str = "[data-testid=\"task-drawer-ack-error\"]";
+
+/// A merge onto a base that advanced is previewed with its Git content proof
+/// apart from the functional assessment: missing first, then a warning. A
+/// preview made before the assessment changed cannot be confirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evolved_merge_preview_separates_the_proof_from_the_assessment() {
+    let context = TestContext::new("evolved_merge_preview").expect("harness setup");
+    let outcome = evolved_preview_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn evolved_preview_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (agent, gh) = install_fakes(context, &root)?;
+    context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    repository.point_origin_at_github()?;
+
+    let session = context.start_session("evolved-merge-preview").await?;
+    let outcome = preview_then_acknowledge(session.driver(), &agent, &gh, &repository, &root).await;
+    context
+        .close_session(session, "evolved-merge-preview", &outcome)
+        .await?;
+    outcome
+}
+
+async fn preview_then_acknowledge(
+    driver: &WebDriver,
+    agent: &FakeAgent,
+    gh: &FakeGh,
+    repository: &GitFixture,
+    root: &Path,
+) -> Result<()> {
+    let update = approved_then_externally_updated(driver, agent, gh, repository, root).await?;
+    let merge_commit = squash_onto_advanced_base(repository, &update.branch, &update.head)?;
+    gh.script_pr_view_of(
+        update.number,
+        &pr_view(
+            update.number,
+            &update.branch,
+            &update.head,
+            "MERGED",
+            json!({ "oid": merge_commit }),
+        ),
+    )?;
+    refresh_the_drawer_of(driver, &update.executed).await?;
+    let held = await_task(
+        driver,
+        &update.executed,
+        "the merged delivery to be held",
+        |task| status_of(task) == Some("pr_created") && !task["merged_delivery_hold"].is_null(),
+    )
+    .await?;
+
+    click(driver, ACK_PREVIEW, "Review evolved merge").await?;
+    await_text(
+        driver,
+        ACK_PROOF,
+        |t| t.contains("Content equivalence: composing") && t.contains("Composition result: tree"),
+        "the Git content proof",
+    )
+    .await?;
+    await_text(
+        driver,
+        ACK_ASSESSMENT,
+        |t| t.contains("Not verified") && t.contains("No functional assessment was supplied"),
+        "the missing assessment as not verified",
+    )
+    .await?;
+    let path = texts(driver, ACK_ASSESSMENT_PATH)
+        .await?
+        .pop()
+        .context("the preview names no assessment file")?;
+    assert_held_task_unchanged(driver, repository, &update).await?;
+
+    // The assessment arrives after the preview that is still on screen.
+    let assessment = json!({
+        "approved_commit": update.approved,
+        "merged_head": update.head,
+        "merge_commit": merge_commit,
+        "review_arrival": held["human_review"]["arrivals"],
+        "author": "acceptance reviewer",
+        "items": [{
+            "requirement": "keep the retry",
+            "classification": "residual",
+            "explanation": "The merged version has no retry.",
+            "evidence": ["review note"],
+        }],
+    });
+    let path = Path::new(&path);
+    std::fs::create_dir_all(path.parent().context("the assessment path has no parent")?)?;
+    std::fs::write(path, assessment.to_string())?;
+    click(driver, ACK_CONFIRM, "the confirmation of the stale preview").await?;
+    await_text(
+        driver,
+        ACK_ERROR,
+        |t| t.contains("Preview it again"),
+        "the refusal of a stale preview",
+    )
+    .await?;
+    if !driver.find_all(By::Css(ACK_PANEL)).await?.is_empty() {
+        bail!("the stale preview can still be confirmed");
+    }
+    assert_held_task_unchanged(driver, repository, &update).await?;
+
+    click(driver, ACK_PREVIEW, "Review evolved merge again").await?;
+    await_text(
+        driver,
+        ACK_ASSESSMENT,
+        |t| t.contains("Warning:") && t.contains("Residual") && t.contains("keep the retry"),
+        "the warning in the assessment layer",
+    )
+    .await?;
+    await_text(
+        driver,
+        ACK_PROOF,
+        |t| t.contains("Content equivalence") && !t.contains("keep the retry"),
+        "the proof layer without the assessment",
+    )
+    .await?;
+    await_text(
+        driver,
+        ACK_CONFIRM,
+        |t| t.contains("despite the warning"),
+        "a confirmation that names the warning",
+    )
+    .await?;
+    click(driver, ACK_CONFIRM, "the confirmation").await?;
+    await_task(
+        driver,
+        &update.executed,
+        "Done after the acknowledgment",
+        |task| status_of(task) == Some("done"),
+    )
+    .await?;
+    // What was shown is kept beside the assessments, not on the Task.
+    let record = path
+        .parent()
+        .and_then(Path::parent)
+        .zip(path.file_name())
+        .map(|(data, file)| data.join("delivery-acknowledgments").join(file))
+        .context("the assessment path names no data directory")?;
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(&record)
+            .with_context(|| format!("no acknowledgment record at {}", record.display()))?,
+    )?;
+    let warned = record["warning"]
+        .as_str()
+        .is_some_and(|w| w.contains("keep the retry"));
+    if record["assessment_author"] != "acceptance reviewer" || !warned {
+        bail!("the record does not hold the assessment and warning shown: {record}");
+    }
+    if repository.branch_tip(&update.branch)?.as_deref() != Some(update.approved.as_str()) {
+        bail!("the Task's approved branch moved during the acknowledgment");
+    }
+    Ok(())
+}
+
+/// The base gains a commit of its own, then GitHub squashes the head onto it.
+fn squash_onto_advanced_base(
+    repository: &GitFixture,
+    branch: &str,
+    head: &str,
+) -> Result<String> {
+    let dir = repository.path_buf();
+    let origin = repository
+        .origin
+        .as_deref()
+        .context("the fixture has no origin")?;
+    let origin = origin.to_str().context("the origin path is not UTF-8")?;
+    git_out(&dir, &["fetch", origin, &format!("refs/heads/{branch}")])?;
+    std::fs::write(dir.join("base-only.txt"), "base\n")?;
+    git_out(&dir, &["add", "base-only.txt"])?;
+    git_out(&dir, &["commit", "-m", "Advance the base"])?;
+    let base = repository
+        .branch_tip("main")?
+        .context("the configured main branch is missing")?;
+    let tree = git_out(&dir, &["merge-tree", "--write-tree", &base, head])?;
+    let merge_commit = git_out(
+        &dir,
+        &["commit-tree", &tree, "-p", &base, "-m", "Squash the PR"],
+    )?;
+    git_out(&dir, &["update-ref", "refs/heads/main", &merge_commit])?;
+    Ok(merge_commit)
+}
+
 /// An approved Task whose branch has since received an external update.
 struct ExternalUpdate {
     executed: ExecutedTask,
