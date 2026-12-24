@@ -1092,10 +1092,12 @@ async fn blocked_board_journey(context: &TestContext) -> Result<()> {
         return_to_board(driver, &project_id, &task_id).await
     }
     .await;
-    let Err(error) = context
-        .close_session_with(session, "blocked-board", outcome)
-        .await
-    else {
+    // The expected navigation error must not hide a failed teardown, so closing
+    // the session has to succeed before that error is examined.
+    context
+        .close_session(session, "blocked-board", &outcome)
+        .await?;
+    let Err(error) = outcome else {
         bail!("the board opened although its click was swallowed");
     };
     let Some((project_id, task_id)) = ids else {
