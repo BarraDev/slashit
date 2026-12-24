@@ -52,11 +52,13 @@ fn turn_outcome(entries: &[Value]) -> (&'static str, &'static str) {
 
 /// Names the stage a recorded failure stopped at, from the product's own texts.
 fn failure_word(message: &str) -> &'static str {
-    const KNOWN: [(&str, &str); 6] = [
+    const KNOWN: [(&str, &str); 8] = [
         ("The Coordinator was not asked", "refused_context_budget"),
         ("Task executor is not ready", "refused_executor_not_ready"),
         ("No agent capacity is available", "refused_no_capacity"),
         ("A Run is already active", "refused_run_active"),
+        ("New work paused", "refused_disk_space"),
+        ("no longer accepts new work", "refused_shutting_down"),
         ("Failed to spawn claude", "spawn_failed"),
         ("error_max_turns", "provider_turn_limit"),
     ];
@@ -151,6 +153,13 @@ pub const INSTALL_VIEW_PROBE: &str = r#"
     return window.__TAURI__.core.invoke === wrapper;
 "#;
 
+/// Whether the probe noted a successful history read for the Project whose id is
+/// the argument.
+pub const VIEW_PROBE_SAW_HISTORY: &str = r#"
+    return (window.__slashitViewReads || []).some((read) =>
+        read.command === "get_project_conversation" && read.project === arguments[0] && read.outcome === "ok");
+"#;
+
 /// Reads what the page shows and what the probe noted. Takes the closing reply
 /// the history should hold as its argument and returns only whether it is there.
 pub const READ_VIEW: &str = r#"
@@ -207,13 +216,15 @@ pub fn switch_record(view: &Value, projects: &[(&str, &'static str)], expected: 
             })
             .collect::<Vec<_>>()
     });
+    // A view that could not be read is null, not "none": nothing was observed.
+    let shown = |key: &str| view.is_object().then(|| project(&view[key]));
     json!({
         "schema_version": SCHEMA_VERSION,
         "journey": "switch",
         "expected_project": project(&Value::from(expected)),
-        "selected_project": project(&view["selected"]),
-        "rail_project": project(&view["rail"]),
-        "panel_project": project(&view["panel"]),
+        "selected_project": shown("selected"),
+        "rail_project": shown("rail"),
+        "panel_project": shown("panel"),
         "panel_present": view["panel_present"].as_bool(),
         "returned_entries": returned,
         "rendered_messages": view["rendered_messages"].as_u64(),
@@ -274,6 +285,36 @@ mod tests {
         assert_eq!(record["fixture_since_send"], json!({"starts": 1, "prompts": 1, "records": 0, "coordinator_runs": 0}));
         assert!(!record.to_string().contains("SECRET"), "{record}");
         assert!(turn_record(None, before, None)["turn_outcome"].is_null(), "an unread value is null");
+    }
+
+    #[test]
+    fn each_recorded_failure_text_maps_to_its_fixed_word() {
+        // The product's texts, wrapped as `commands/conversation.rs` records them.
+        let wrapped = |reason: &str| format!("The Coordinator did not return a reply: {reason}. Your message is saved.");
+        let cases = [
+            ("The Coordinator was not asked: too long. Your message is saved and unchanged.".to_string(), "refused_context_budget"),
+            (wrapped("Task executor is not ready"), "refused_executor_not_ready"),
+            (wrapped("No agent capacity is available right now"), "refused_no_capacity"),
+            (wrapped("A Run is already active for this Conversation"), "refused_run_active"),
+            (wrapped("New work paused: critically low disk space (1.0 GiB free)"), "refused_disk_space"),
+            (wrapped("New work paused: SlashIt couldn't verify free disk space (denied)."), "refused_disk_space"),
+            (wrapped("this SlashIt instance is shutting down and no longer accepts new work"), "refused_shutting_down"),
+            (wrapped("Failed to spawn claude: not found. Is claude CLI installed?"), "spawn_failed"),
+            (wrapped("error_max_turns: Reached maximum number of turns (4)"), "provider_turn_limit"),
+            (wrapped("something nobody has worded yet"), "other_failure"),
+        ];
+        for (message, word) in cases {
+            assert_eq!(failure_word(&message), word, "{message}");
+        }
+    }
+
+    #[test]
+    fn an_unread_view_records_no_project_rather_than_none_selected() {
+        let record = switch_record(&Value::Null, &[("id-beta", "beta")], "id-beta", None);
+        assert_eq!(record["expected_project"], "beta");
+        for key in ["selected_project", "rail_project", "panel_project"] {
+            assert!(record[key].is_null(), "{key}: {record}");
+        }
     }
 
     #[test]

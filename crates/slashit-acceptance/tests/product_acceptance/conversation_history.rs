@@ -348,6 +348,10 @@ async fn switching_projects_shows_only_the_selected_history_and_records_no_error
         if shown.contains("ALPHA-ONLY") {
             bail!("Beta's Conversation still shows Alpha's entries");
         }
+        // A probe that sees nothing would leave a later failure without evidence.
+        if page(driver, conversation_diagnostics::VIEW_PROBE_SAW_HISTORY, vec![Value::from(beta.as_str())]).await? != Value::Bool(true) {
+            bail!("the view probe did not note the successful read of Beta's history");
+        }
 
         // Switch back and away again at once, so a response for the view that
         // was left can arrive after it has been disposed.
