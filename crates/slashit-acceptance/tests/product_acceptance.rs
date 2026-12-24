@@ -27,7 +27,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use slashit_acceptance::card_diagnostics::{
-    driver_error_word, CardOpenFailure, Page as CardPage, Step, Trail,
+    driver_error_word, driver_refusal_word, CardOpenFailure, Page as CardPage, Step, Trail,
 };
 use slashit_acceptance::fake_agent::{self, FakeAgent, REPORTED_MODEL};
 use slashit_acceptance::{ui, TestContext};
@@ -1557,7 +1557,7 @@ async fn await_drawer(
             "clicking the card for {title:?} did not open its drawer: {error:#}\n\
              page record of the click: {evidence}"
         ),
-        trail(Step::AwaitDrawer, started, attempts, None),
+        trail(Step::AwaitDrawer, started, attempts, driver_refusal_word(&error)),
     )
     .await))
 }
@@ -1576,10 +1576,7 @@ async fn navigation_stage<T>(
         Ok(value) => return Ok(value),
         Err(error) => error,
     };
-    let driver_error = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<thirtyfour::error::WebDriverError>())
-        .map(|cause| driver_error_word(&cause.to_string()));
+    let driver_error = driver_refusal_word(&error);
     let failure = card_open_failure(
         driver,
         Some(project_id),

@@ -127,7 +127,9 @@ rail and selected (`null` when the step names none).
 
 The screenshot of such a failure is `<label>-screenshot.png` in the journey's
 `target/acceptance/` directory. A local run keeps it. CI does not upload it, so
-it is gone with the hosted runner.
+it is gone with the hosted runner. The file is written only when the screenshot
+succeeds within 10 seconds. If the capture fails or times out, no file is
+written, and the failure summary's `screenshot:` note says why.
 
 `coordinator-diagnostics.json` is written only when a Coordinator journey fails
 while it waits for a proposal card. Its permitted content is fixed, and

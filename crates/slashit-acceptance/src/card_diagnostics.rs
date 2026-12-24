@@ -10,6 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
+use thirtyfour::error::{WebDriverError, WebDriverErrorInner};
 
 /// The file a journey writes into its artifact directory.
 pub const FILE_NAME: &str = "card-open-diagnostics.json";
@@ -66,6 +67,19 @@ pub fn driver_error_word(message: &str) -> &'static str {
     .into_iter()
     .find_map(|(marker, word)| message.contains(marker).then_some(word))
     .unwrap_or("other")
+}
+
+/// The word for the driver refusal in `error`'s chain, if there is one.
+///
+/// A `thirtyfour` element query that expires reports `NoSuchElement`, and it
+/// treats the driver's own "no such element" as nothing found yet. That variant
+/// therefore means the wait ran out, not that the driver refused a call.
+pub fn driver_refusal_word(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<WebDriverError>())
+        .filter(|cause| !matches!(cause.as_inner(), WebDriverErrorInner::NoSuchElement(_)))
+        .map(|cause| driver_error_word(&cause.to_string()))
 }
 
 /// What the page showed when the attempt was given up. `None` in
@@ -194,5 +208,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("card-diag-none-{}", std::process::id()));
         write_if_present(&dir, &anyhow::anyhow!("unrelated")).unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn an_expired_wait_is_not_a_driver_refusal() {
+        let refusal = |error: WebDriverError| {
+            let failed: anyhow::Result<()> = Err(error).context("the drawer did not become visible");
+            driver_refusal_word(&failed.unwrap_err())
+        };
+        assert_eq!(refusal(thirtyfour::error::no_such_element("drawer".into())), None);
+        let refused = |state: &str| {
+            let body = json!({ "value": { "error": state, "message": "", "stacktrace": "" } });
+            refusal(WebDriverError::parse(404, body.to_string()))
+        };
+        assert_eq!(refused("invalid session id"), Some("other"));
+        assert_eq!(refused("stale element reference"), Some("stale_element"));
+        assert_eq!(driver_refusal_word(&anyhow::anyhow!("the board is not selected")), None);
     }
 }
