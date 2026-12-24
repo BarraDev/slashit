@@ -2194,6 +2194,32 @@ async fn identities_that_change_after_the_preview_refuse_confirmation() {
     confirm(&f, now).await.expect("acknowledged");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_arrival_while_confirmation_waits_is_refused() {
+    let f = fixture(Followup::AdvancedBase).await;
+    let shown = preview(&f).await.expect("proven").acknowledgment;
+    let before = untouched(&f).await;
+    let pause = pause_at(&f, PausePoint::AfterVerify);
+    let (state, id, observed) = (f.state.clone(), f.task_id, f.merged());
+    let run = tokio::spawn(async move {
+        reconcile_merged_with(&state, id, PR, &observed, Some(&shown)).await
+    });
+    reached(&pause).await;
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let t = tasks.get_mut(&f.task_id).unwrap();
+        t.human_review.record_arrival();
+        t.human_review
+            .approve(Some(f.approved.clone()), chrono::Utc::now());
+    }
+    pause.resume.notify_one();
+
+    let err = bounded(run).await.expect_err("refused");
+    assert!(err.contains("changed between verification"), "{err}");
+    assert_eq!(f.task().await.status, TaskStatus::PrCreated);
+    assert_eq!(untouched(&f).await.1, before.1);
+}
+
 /// Commit `tree` on `parents` without moving any ref.
 fn commit_tree(f: &Fixture, tree: &str, parents: &[&str]) -> String {
     let mut args = vec!["commit-tree", tree, "-m", "history"];
@@ -2370,6 +2396,51 @@ async fn a_base_revert_merged_into_the_head_is_refused() {
     // The trees are identical: only the content check can see the loss.
     assert_eq!(tree_of(&f, &f.head), tree_of(&f, &f.merge));
     assert_preview_refused(&f, "may have been reverted").await;
+}
+
+#[tokio::test]
+async fn a_base_revert_the_head_fast_forwarded_to_is_refused() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    let merged_in = commit_tree(&f, &tree_of(&f, &f.approved), &[&base, &f.approved]);
+
+    // Control: the branch follows a base that kept the work.
+    let tree = tree_with(&f, &merged_in, "c.txt", Some("c\n"));
+    f.head = commit_tree(&f, &tree, &[&merged_in]);
+    hold_head(&f).await;
+    squash_head_onto(&mut f, &merged_in).await;
+    preview(&f).await.expect("control: the work survived");
+
+    let reverted = commit_tree(&f, &tree_of(&f, &base), &[&merged_in]);
+    let tree = tree_with(&f, &reverted, "c.txt", Some("c\n"));
+    f.head = commit_tree(&f, &tree, &[&reverted]);
+    hold_head(&f).await;
+    squash_head_onto(&mut f, &reverted).await;
+    assert_preview_refused(&f, "may have been reverted").await;
+}
+
+#[tokio::test]
+async fn a_base_revert_is_refused_in_either_parent_order_and_through_a_nested_branch() {
+    for nested in [false, true] {
+        let mut f = fixture(Followup::OtherPath).await;
+        let base = f.task().await.base_commit.unwrap();
+        let copy = land_on_base_and_merge_into_head(&mut f, &Landed::Whole).await;
+        let merged = f.head.clone();
+        let reverted = commit_tree(&f, &tree_of(&f, &base), &[&copy]);
+        let tree = git(&f.repo, &["merge-tree", "--write-tree", &merged, &reverted]);
+        f.head = if nested {
+            let topic = tree_with(&f, &merged, "topic.txt", Some("t\n"));
+            let topic = commit_tree(&f, &topic, &[&merged]);
+            let side = git(&f.repo, &["merge-tree", "--write-tree", &topic, &reverted]);
+            let side = commit_tree(&f, &side, &[&topic, &reverted]);
+            commit_tree(&f, &tree_of(&f, &side), &[&merged, &side])
+        } else {
+            commit_tree(&f, &tree, &[&reverted, &merged])
+        };
+        hold_head(&f).await;
+        squash_head_onto(&mut f, &reverted).await;
+        assert_preview_refused(&f, "may have been reverted").await;
+    }
 }
 
 #[tokio::test]

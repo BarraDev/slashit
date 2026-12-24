@@ -424,11 +424,14 @@ layers are shown apart, and confirming is a human action in the app.
   can run.
 - **Reverted work refuses.** If the common base already holds commits of the
   Task, composing from the Task's base must reproduce the merged tree too (Git
-  2.40 or newer). Work that reached the base under other commit IDs (a
+  2.40 or newer). That range includes base commits merged into the Task branch
+  before approval, so a later base change to the same lines also refuses, though
+  nothing was reverted. Work that reached the base under other commit IDs (a
   cherry-pick or squash) is judged by content: the base side must not take back,
-  in the merge commit or in a base merge into the head after approval, a line
-  the approval added or removed exactly once, or a whole file. Repeated lines are
-  not evidence, so a revert made only of repeated lines is not detected.
+  in the merge commit or in any base commit that reached the head after approval
+  (by a merge or a fast-forward), a line the approval added or removed exactly
+  once, or a whole file. Repeated lines are not evidence, so a revert made only
+  of repeated lines is not detected.
 - **Local work.** Uncommitted or unmerged local work refuses whatever anyone
   says about its value.
 - **Confirmation.** It is bound to the pull request, the commits, the base

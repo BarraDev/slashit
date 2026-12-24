@@ -14,7 +14,7 @@
 //! latest, then writes. Neither path writes an approval, a publication record
 //! or a Rule D hold.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use uuid::Uuid;
@@ -1047,45 +1047,56 @@ async fn base_took_back(
     Ok(None)
 }
 
-/// Refuse when a merge of the base branch into the head, made after the
-/// approval, took approved work back out of the head itself. `integrated_on`
-/// is the commit the delivery was integrated on.
-async fn refuse_reverting_base_merges(
+/// Refuse when a commit of the base branch that reached the head after the
+/// approval took approved work back, and the head still lacks it. However it got
+/// there (a merge in either parent order, a nested branch, a fast-forward) does
+/// not matter. `integrated_on` is the commit the delivery was integrated on.
+async fn refuse_base_reverts(
     repo: &Path,
     plan: &rules::MergedReconciliation,
     integrated_on: &str,
 ) -> Result<(), String> {
-    let range = format!("{}..{}", plan.approved_commit, plan.merged_head);
-    let merges = restack::git_text(
-        repo,
-        &[NO_REPLACE, "rev-list", "--first-parent", "--merges", "--parents", &range],
-    )
-    .await?;
-    for line in merges.lines() {
-        let mut ids = line.split_whitespace();
-        let (Some(merge), Some(ours)) = (ids.next(), ids.next()) else {
+    let (approved, head) = (plan.approved_commit.as_str(), plan.merged_head.as_str());
+    // Only a path the approval changed and the head no longer holds as approved.
+    let since: HashSet<String> = diff_names(repo, approved, head).await?.into_iter().collect();
+    let mut paths = diff_names(repo, &plan.base_commit, approved).await?;
+    paths.retain(|path| since.contains(path));
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let without = format!("^{approved}");
+    let mut args = vec![
+        NO_REPLACE,
+        "--literal-pathspecs",
+        "rev-list",
+        "--full-history",
+        "--parents",
+        head,
+        &without,
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    // `--parents` with paths rewrites parents, so the real ones are read below.
+    let listed = restack::git_text(repo, &args).await?;
+    for commit in listed.lines().filter_map(|l| l.split_whitespace().next()) {
+        if !is_ancestor(repo, commit, integrated_on).await? {
             continue;
-        };
-        for theirs in ids {
-            if !is_ancestor(repo, theirs, integrated_on).await? {
-                continue;
-            }
-            let (code, held, _) =
-                restack::git_ran(repo, &[NO_REPLACE, "merge-base", ours, theirs]).await?;
-            if code != Some(0) {
-                continue;
-            }
+        }
+        let line = restack::git_text(
+            repo,
+            &[NO_REPLACE, "rev-list", "--parents", "-n", "1", commit],
+        )
+        .await?;
+        for parent in line.split_whitespace().skip(1) {
             let step = BaseStep {
-                held: &held,
-                ours,
-                theirs,
-                result: merge,
+                held: parent,
+                ours: approved,
+                theirs: commit,
+                result: head,
             };
-            if let Some(path) =
-                base_took_back(repo, &plan.base_commit, &plan.approved_commit, step).await?
-            {
+            if let Some(path) = base_took_back(repo, &plan.base_commit, approved, step).await? {
                 return Err(format!(
-                    "Merge {merge} brought the base branch into the merged head and took back \
+                    "Base branch commit {commit}, now part of the merged head, took back \
                      approved work in {path}; the approved work may have been reverted. Nothing \
                      was changed."
                 ));
@@ -1167,7 +1178,7 @@ async fn prove_delivery(
     let first_parent = format!("{merge}^1^{{commit}}");
     let integrated_on =
         restack::git_text(repo, &[NO_REPLACE, "rev-parse", "--verify", &first_parent]).await?;
-    refuse_reverting_base_merges(repo, plan, &integrated_on).await?;
+    refuse_base_reverts(repo, plan, &integrated_on).await?;
     if proof.merged_head_tree == proof.integrated_tree {
         return Ok(proof);
     }
@@ -1225,9 +1236,11 @@ async fn prove_delivery(
         };
         if !survives {
             return Err(format!(
-                "The common base {base} already holds approved commits, and the merge does not \
-                 keep everything the merged head changed since the Task's base {task_base}; the \
-                 approved work may have been reverted. Nothing was changed."
+                "The common base {base} already holds commits between the Task's base {task_base} \
+                 and the approval, and the merge does not keep everything the merged head changed \
+                 since that Task base. The approved work may have been reverted, or those are base \
+                 branch commits merged into the Task branch before approval that the base changed \
+                 later; SlashIt cannot tell the two apart. Nothing was changed."
             ));
         }
     }
@@ -1441,12 +1454,13 @@ pub(crate) async fn reconcile_merged_with(
         rules::merged_reconciliation(&task, pr_url, &observation.status)?
     };
 
-    // The commit IDs the content was verified against must still match.
+    // The commit IDs and the Human Review arrival verified above must still match.
     if plan.approved_commit != pre_plan.approved_commit
         || plan.base_commit != pre_plan.base_commit
         || plan.published_commit != pre_plan.published_commit
         || plan.merged_head != pre_plan.merged_head
         || plan.merge_commit != pre_plan.merge_commit
+        || plan.review_arrival != pre_plan.review_arrival
     {
         return Err(
             "The Task's approval or base changed between verification and terminalization. \
