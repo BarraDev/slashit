@@ -1225,6 +1225,11 @@ async fn base_took_back(
 /// approval took approved work back, and the head still lacks it. However it got
 /// there (a merge in either parent order, a nested branch, a fast-forward) does
 /// not matter. `integrated_on` is the commit the delivery was integrated on.
+///
+/// When the merge commit is the merged head itself (the base was fast-forwarded
+/// to it), `integrated_on` is a commit of the head's own history, and Git cannot
+/// tell the Task branch's follow-ups from base commits merged into it. All are
+/// judged, so a follow-up that rewrote approved work refuses too.
 async fn refuse_base_reverts(
     repo: &Path,
     plan: &rules::MergedReconciliation,
@@ -1282,10 +1287,17 @@ async fn refuse_base_reverts(
                 result: head,
             };
             if let Some(path) = base_took_back(repo, &plan.base_commit, approved, step).await? {
+                let which = if head == plan.merge_commit {
+                    format!(
+                        "Commit {commit}, which may belong to the base branch or the Task branch \
+                         (the merge commit is the merged head, so Git cannot tell),"
+                    )
+                } else {
+                    format!("Base branch commit {commit}, now part of the merged head,")
+                };
                 return Err(format!(
-                    "Base branch commit {commit}, now part of the merged head, took back \
-                     approved work in {path}; the approved work may have been reverted. Nothing \
-                     was changed."
+                    "{which} took back approved work in {path}; the approved work may have been \
+                     reverted. Nothing was changed."
                 ));
             }
         }

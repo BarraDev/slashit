@@ -589,16 +589,29 @@ async fn preview_then_acknowledge(
     )
     .await?;
     click(driver, ACK_CONFIRM, "the confirmation").await?;
-    let done = await_task(
+    await_task(
         driver,
         &update.executed,
         "Done after the acknowledgment",
         |task| status_of(task) == Some("done"),
     )
     .await?;
-    let recorded = done["activity"].to_string();
-    if !recorded.contains("acceptance reviewer") || !recorded.contains("keep the retry") {
-        bail!("the Task does not record the assessment and warning shown: {recorded}");
+    // What was shown is kept beside the assessments, not on the Task.
+    let record = path
+        .parent()
+        .and_then(Path::parent)
+        .zip(path.file_name())
+        .map(|(data, file)| data.join("delivery-acknowledgments").join(file))
+        .context("the assessment path names no data directory")?;
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(&record)
+            .with_context(|| format!("no acknowledgment record at {}", record.display()))?,
+    )?;
+    let warned = record["warning"]
+        .as_str()
+        .is_some_and(|w| w.contains("keep the retry"));
+    if record["assessment_author"] != "acceptance reviewer" || !warned {
+        bail!("the record does not hold the assessment and warning shown: {record}");
     }
     if repository.branch_tip(&update.branch)?.as_deref() != Some(update.approved.as_str()) {
         bail!("the Task's approved branch moved during the acknowledgment");

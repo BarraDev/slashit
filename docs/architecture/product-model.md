@@ -434,7 +434,10 @@ layers are shown apart, and confirming is a human action in the app.
   have evolved), or a whole file. An approved path that is not valid UTF-8, and
   that the head changed after approval, refuses because its history cannot be
   searched. Repeated lines are not evidence, so a revert made only
-  of repeated lines is not detected.
+  of repeated lines is not detected. When the base branch was fast-forwarded to
+  the merged head, the Task branch's own follow-ups cannot be told from base
+  commits, so a follow-up before the head that rewrote approved work refuses
+  too, although the trees are identical.
 - **Local work.** Uncommitted or unmerged local work refuses whatever anyone
   says about its value.
 - **Confirmation.** It is bound to the pull request, the commits, the base

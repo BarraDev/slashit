@@ -2422,6 +2422,38 @@ async fn a_base_revert_the_head_fast_forwarded_to_is_refused() {
 }
 
 #[tokio::test]
+async fn a_follow_up_rewrite_is_refused_when_the_base_was_fast_forwarded_to_the_head() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    let tree = tree_with(&f, &f.head, "a.txt", Some("A\n"));
+    let rewrite = commit_tree(&f, &tree, &[&f.head]);
+    let tree = tree_with(&f, &rewrite, "d.txt", Some("d\n"));
+    f.head = commit_tree(&f, &tree, &[&rewrite]);
+    hold_head(&f).await;
+
+    // Control: squashed onto the base, the same head has identical trees and
+    // the rewrite is the Task branch's own.
+    squash_head_onto(&mut f, &base).await;
+    let shown = preview(&f).await.expect("control: a squash of the head");
+    assert_eq!(shown.proof.mode, rules::ProofMode::IdenticalTree);
+
+    f.merge = f.head.clone();
+    git(&f.repo, &["update-ref", "refs/heads/main", &f.merge]);
+    f.state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&f.task_id)
+        .unwrap()
+        .merged_delivery_hold
+        .as_mut()
+        .unwrap()
+        .merge_commit = f.merge.clone();
+    assert_preview_refused(&f, "Git cannot tell").await;
+}
+
+#[tokio::test]
 async fn a_base_revert_is_refused_in_either_parent_order_and_through_a_nested_branch() {
     for nested in [false, true] {
         let mut f = fixture(Followup::OtherPath).await;
