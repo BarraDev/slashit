@@ -7,6 +7,7 @@
 
 use super::conversations::{await_rail, await_text, open_conversations, open_nav};
 use super::*;
+use slashit_acceptance::conversation_diagnostics;
 use slashit_acceptance::fake_agent::{self, FakeAgent};
 use std::fs;
 
@@ -282,6 +283,30 @@ async fn a_long_seeded_history_renders_saves_times_and_follows_the_latest_entry(
     context.finish(outcome);
 }
 
+/// Keep first-attempt evidence of a failed switch: the counts-only record, and
+/// a screenshot and page source that stay local. The view is read before the
+/// backend, so the diagnostic read is not among the view's own.
+async fn record_switch_failure(
+    driver: &WebDriver,
+    projects: &[(&str, &'static str)],
+    (expected, reply): (&String, &str),
+    artifacts: &Path,
+) {
+    let view = page(driver, conversation_diagnostics::READ_VIEW, vec![Value::from(reply)])
+        .await
+        .unwrap_or(Value::Null);
+    eprintln!("{}", slashit_acceptance::diagnostics::capture(driver, artifacts, "switch-failure").await);
+    let returned = ui::invoke(driver, "get_project_conversation", json!({ "projectId": expected }))
+        .await
+        .ok()
+        .and_then(|snapshot| snapshot["conversation"]["entries"].as_array().map(Vec::len));
+    let record = conversation_diagnostics::switch_record(&view, projects, expected, returned);
+    if let Err(error) = conversation_diagnostics::write(artifacts, &record) {
+        eprintln!("[acceptance] could not write the Conversation diagnostics: {error:#}");
+    }
+    eprintln!("[acceptance] switch failed: {record}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_projects_shows_only_the_selected_history_and_records_no_errors() {
     let context = TestContext::new("conversation_switch").expect("harness setup");
@@ -306,6 +331,13 @@ async fn switching_projects_shows_only_the_selected_history_and_records_no_error
         await_history(driver, "ALPHA-ONLY reply").await?;
         page(driver, ERROR_CAPTURE, vec![]).await?;
 
+        if page(driver, conversation_diagnostics::INSTALL_VIEW_PROBE, vec![]).await? != Value::Bool(true) {
+            bail!("could not observe the Conversation view's reads");
+        }
+
+        // The Project and reply the page is waiting for, for the failure record.
+        let mut expected = (&beta, "BETA-ONLY closing reply");
+        let switches = async {
         // Switch to Beta while Alpha's history is on screen, and wait for Beta.
         select_project(driver, &beta).await?;
         eprintln!("step: Beta selected in the rail");
@@ -319,6 +351,7 @@ async fn switching_projects_shows_only_the_selected_history_and_records_no_error
 
         // Switch back and away again at once, so a response for the view that
         // was left can arrive after it has been disposed.
+        expected = (&alpha, "ALPHA-ONLY reply");
         for round in 0..3 {
             select_project(driver, &alpha).await?;
             eprintln!("step: round {round}, Alpha selected");
@@ -337,6 +370,14 @@ async fn switching_projects_shows_only_the_selected_history_and_records_no_error
         eprintln!("console errors during the switches: {errors}");
         if errors.as_array().is_some_and(|items| !items.is_empty()) {
             bail!("switching Projects reported errors: {errors}");
+        }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = switches {
+            let projects = [(alpha.as_str(), "alpha"), (beta.as_str(), "beta")];
+            record_switch_failure(driver, &projects, expected, context.artifacts_dir()).await;
+            return Err(error);
         }
 
         context.close_session(session, "switch", &Ok(())).await?;

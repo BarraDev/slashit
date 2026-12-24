@@ -112,7 +112,8 @@ creates `target/acceptance` remain available in their GitHub Actions step logs.
 
 Publication policy: the CI failure artifact is an allowlist of
 `journey-timings*.jsonl`, `*/journey-result.json`, `*/*-start-summary.json`,
-`*/coordinator-diagnostics.json` and `*/card-open-diagnostics.json` only. Page source, screenshots, native driver
+`*/coordinator-diagnostics.json`, `*/card-open-diagnostics.json` and
+`*/conversation-diagnostics.json` only. Page source, screenshots, native driver
 status, URLs, window titles, provider logs, prompts and model answers stay on
 the runner and are not uploaded.
 
@@ -130,6 +131,14 @@ The screenshot of such a failure is `<label>-screenshot.png` in the journey's
 it is gone with the hosted runner. The file is written only when the screenshot
 succeeds within 10 seconds. If the capture fails or times out, no file is
 written, and the failure summary's `screenshot:` note says why.
+
+`conversation-diagnostics.json` is written when the Coordinator model journey
+fails on its next run, or the Project switch journey fails while switching. It
+holds counts, booleans and fixed words only (`src/conversation_diagnostics.rs`):
+for a turn, the saved message, its recorded outcome or refusal, and how many
+processes, prompts and records the fake agent added; for a switch, which Project
+was expected, selected and shown, what the view's reads returned, and what was
+rendered. The words `alpha` and `beta` stand for the two fixture Projects.
 
 `coordinator-diagnostics.json` is written only when a Coordinator journey fails
 while it waits for a proposal card. Its permitted content is fixed, and

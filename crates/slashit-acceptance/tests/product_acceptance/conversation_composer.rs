@@ -6,6 +6,7 @@
 
 use super::*;
 use super::conversations::{await_text, open_conversations, open_nav};
+use slashit_acceptance::conversation_diagnostics::{self, FixtureCounts};
 use slashit_acceptance::fake_agent::{self, FakeAgent};
 
 const PANEL: &str = "[data-testid=\"project-conversation\"]";
@@ -61,13 +62,12 @@ async fn human_messages(driver: &WebDriver, project_id: &str) -> Result<Vec<Stri
         .collect())
 }
 
-/// Wait until the Coordinator has answered and the Conversation is idle again.
+/// Wait until one snapshot shows the Coordinator has answered and is idle again.
 async fn await_idle_with_human_count(driver: &WebDriver, project_id: &str, expected: usize) -> Result<()> {
     let started = Instant::now();
     loop {
         let snapshot = ui::invoke(driver, "get_project_conversation", json!({"projectId": project_id})).await?;
-        let idle = snapshot["coordinator_live"] == false && snapshot["worker_live"] == false;
-        if idle && human_messages(driver, project_id).await?.len() == expected { return Ok(()); }
+        if conversation_diagnostics::turn_settled(&snapshot, expected) { return Ok(()); }
         if started.elapsed() > ui::ELEMENT_TIMEOUT {
             bail!("the Conversation never reached {expected} Human message(s) and idle: {snapshot}");
         }
@@ -298,6 +298,20 @@ async fn pick_coordinator_model(driver: &WebDriver, option_id: &str) -> Result<(
     }
 }
 
+/// Keep first-attempt evidence of a turn that did not run as expected: the
+/// counts-only stage record, and a screenshot and page source that stay local.
+/// A failure to write it is reported and does not change the journey's outcome.
+async fn record_turn_failure(driver: &WebDriver, project_id: &str, agent: &FakeAgent, before: FixtureCounts, artifacts: &Path) {
+    let now = FixtureCounts::read(agent.marker_dir()).ok();
+    let snapshot = ui::invoke(driver, "get_project_conversation", json!({ "projectId": project_id })).await.ok();
+    let record = conversation_diagnostics::turn_record(snapshot.as_ref(), before, now);
+    if let Err(error) = conversation_diagnostics::write(artifacts, &record) {
+        eprintln!("[acceptance] could not write the Conversation diagnostics: {error:#}");
+    }
+    eprintln!("[acceptance] turn failed: {record}");
+    eprintln!("{}", slashit_acceptance::diagnostics::capture(driver, artifacts, "turn-failure").await);
+}
+
 /// The coordinator model selector is shown in the Project Conversation composer,
 /// a selection persists across restart, and the saved model is passed to the next
 /// Coordinator invocation.
@@ -414,6 +428,8 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
 
         // The next Coordinator invocation uses the saved model.
         let invocations_before = agent.invocation_count()?;
+        let fixture_before = FixtureCounts::read(agent.marker_dir())?;
+        let next_run = async {
         let input = ui::visible(restarted.driver(), INPUT).await?;
         input.click().await?;
         input.send_keys("Select model test").await?;
@@ -434,6 +450,13 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
             .map(|m| m.to_string_lossy().into_owned());
         if run_model.as_deref() != Some("haiku") {
             bail!("the Coordinator was not invoked with --model haiku; got {run_model:?}");
+        }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = next_run {
+            record_turn_failure(restarted.driver(), &project_id, &agent, fixture_before, context.artifacts_dir()).await;
+            return Err(error);
         }
 
         // The observed identity is what the provider reported, shown apart from the configured model.

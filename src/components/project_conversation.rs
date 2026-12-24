@@ -797,7 +797,7 @@ pub fn ProjectConversation(project_id: String) -> impl IntoView {
         }
     };
     view! {
-            <section data-testid="project-conversation" class="flex h-full min-h-0 flex-col rounded-xl border border-white/10 bg-zinc-900/70 p-4">
+            <section data-testid="project-conversation" data-project-id=pid.clone() class="flex h-full min-h-0 flex-col rounded-xl border border-white/10 bg-zinc-900/70 p-4">
                 <header class="mb-3 flex shrink-0 items-center justify-between">
                     <div><h2 class="text-lg font-semibold text-white">"Project Conversation"</h2><p class="text-xs text-white/50">"Talk with the Project Coordinator. Task work always asks for approval."</p></div>
                     <Show when=move || snapshot.get().is_some_and(|s| s.coordinator_live || s.worker_live)>

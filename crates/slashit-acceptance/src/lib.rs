@@ -62,6 +62,7 @@ pub mod wasm_names;
 // list -- anything here is a promise that the platform is implemented.
 #[cfg(target_os = "linux")]
 pub mod context;
+pub mod conversation_diagnostics;
 pub mod coordinator_diagnostics;
 #[cfg(target_os = "linux")]
 pub mod developer_tools;
