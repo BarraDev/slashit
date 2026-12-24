@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Sanitized diagnostics for a journey that could not open a Task's drawer.
+//! Sanitized diagnostics for a journey that could not reach or open a Task's
+//! drawer.
 //!
 //! The CI failure artifact uploads `card-open-diagnostics.json`. Every value
 //! in it is a count, a duration, a boolean, or one of the fixed words this
@@ -16,6 +17,14 @@ pub const FILE_NAME: &str = "card-open-diagnostics.json";
 /// How far the attempt got on the last try.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    /// Resolving the resource hold in Settings before returning to the board.
+    RecoveryHold,
+    /// Selecting the Project in the rail.
+    SelectProject,
+    /// Opening the Dashboard page from the sidebar.
+    OpenNav,
+    /// Confirming that the expected Project's board is on screen.
+    ConfirmBoard,
     /// No card carries the Task's identity.
     LocateCard,
     /// The Task's card is there, but shows another title or cannot be read.
@@ -29,6 +38,10 @@ pub enum Step {
 impl Step {
     fn word(self) -> &'static str {
         match self {
+            Self::RecoveryHold => "recovery_hold",
+            Self::SelectProject => "select_project",
+            Self::OpenNav => "open_nav",
+            Self::ConfirmBoard => "confirm_board",
             Self::LocateCard => "locate_card",
             Self::ReadTitle => "read_title",
             Self::Scroll => "scroll",
@@ -67,6 +80,9 @@ pub struct Page {
     pub target_card_present: bool,
     pub target_card_visible: bool,
     pub drawer_present: bool,
+    /// The two below are `None` when the stage names no expected Project.
+    pub expected_project_in_rail: Option<bool>,
+    pub expected_project_selected: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +108,8 @@ impl Trail {
                 "target_card_present": page.target_card_present,
                 "target_card_visible": page.target_card_visible,
                 "drawer_present": page.drawer_present,
+                "expected_project_in_rail": page.expected_project_in_rail,
+                "expected_project_selected": page.expected_project_selected,
             })
         });
         json!({

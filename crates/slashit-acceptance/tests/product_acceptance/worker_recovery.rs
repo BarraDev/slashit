@@ -10,6 +10,7 @@ use super::conversations::open_nav;
 use super::task_runs::{branch_name_of, create_task, register_project, run_to_review};
 use super::*;
 use anyhow::{Context, bail};
+use slashit_acceptance::card_diagnostics;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committed_handoff_recovers_on_restart_without_a_second_coding_worker() {
@@ -731,12 +732,11 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
     context.set_child_env(fake_agent::BLOCK_DIR_VAR, block_dir.as_os_str());
     start_on_the_legacy_auto_placement(&context.state().config_file())?;
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
-    let closed = Ok(());
 
     // An interrupted Worker: its provider is stopped mid-run with uncommitted
     // output in the Task Checkout. The run's outcome is unknown.
     let session = context.start_session("new-attempt-interrupted").await?;
-    let (project_id, task_id, title, worktree, branch, first_pid) = async {
+    let interrupted = async {
         let project_id = register_project(session.driver(), &repository).await?;
         let (task_id, title) =
             create_task(session.driver(), &project_id, "New attempt", &[]).await?;
@@ -770,24 +770,24 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
             .context("Task Checkout was not recorded")?
             .to_string();
         let branch = branch_name_of(&found)?;
+        ui::invoke(
+            session.driver(),
+            "stop_task_execution",
+            json!({ "taskId": task_id }),
+        )
+        .await?;
+        let stopped_at = Instant::now();
+        while agent.is_running(provider_pid) && stopped_at.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(POLL).await;
+        }
+        if agent.is_running(provider_pid) {
+            bail!("the product's Stop returned but fake provider {provider_pid} remained alive");
+        }
         Ok::<_, anyhow::Error>((project_id, task_id, title, worktree, branch, provider_pid))
     }
-    .await?;
-    ui::invoke(
-        session.driver(),
-        "stop_task_execution",
-        json!({ "taskId": task_id }),
-    )
-    .await?;
-    let stopped_at = Instant::now();
-    while agent.is_running(first_pid) && stopped_at.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(POLL).await;
-    }
-    if agent.is_running(first_pid) {
-        bail!("the product's Stop returned but fake provider {first_pid} remained alive");
-    }
-    context
-        .close_session(session, "new-attempt-interrupted", &closed)
+    .await;
+    let (project_id, task_id, title, worktree, branch, first_pid) = context
+        .close_session_with(session, "new-attempt-interrupted", interrupted)
         .await?;
     let before_tip = repository
         .branch_tip(&branch)?
@@ -802,42 +802,39 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
         // obligation. Resolve it through the existing Settings route, with the
         // exact hold disclosure and explicit residual-risk acknowledgement, before
         // authorizing the next attempt.
-        ui::visible(session.driver(), "[data-testid=\"nav-settings\"]")
-            .await?
-            .click()
+        navigation_stage(session.driver(), &project_id, &task_id, Step::RecoveryHold, async {
+            ui::visible(session.driver(), "[data-testid=\"nav-settings\"]")
+                .await?
+                .click()
+                .await?;
+            let hold = ui::visible(
+                session.driver(),
+                "[data-testid^=\"resource-recovery-hold-\"]",
+            )
             .await?;
-        let hold = ui::visible(
-            session.driver(),
-            "[data-testid^=\"resource-recovery-hold-\"]",
-        )
-        .await?;
-        let hold_text = hold.prop("textContent").await?.unwrap_or_default();
-        for fact in [&worktree, "output \"abandoned\"", "managed termination confirmed"] {
-            if !hold_text.contains(fact) {
-                bail!("the recovery route omits {fact:?}: {hold_text}");
+            let hold_text = hold.prop("textContent").await?.unwrap_or_default();
+            for fact in [&worktree, "output \"abandoned\"", "managed termination confirmed"] {
+                if !hold_text.contains(fact) {
+                    bail!("the recovery route omits {fact:?}: {hold_text}");
+                }
             }
-        }
-        driver_click(
-            session.driver(),
-            "[data-testid^=\"resource-recovery-acknowledge-\"]",
-        )
-        .await?;
-        driver_click(
-            session.driver(),
-            "[data-testid^=\"resource-recovery-accept-\"]",
-        )
-        .await?;
-        // The acceptance is asynchronous: the page lists the holds again only
-        // after the backend has recorded it.
-        await_no_resource_holds(session.driver()).await?;
-        ui::visible(session.driver(), &format!("[data-testid=\"rail-project-{project_id}\"]"))
-            .await?
-            .click()
+            driver_click(
+                session.driver(),
+                "[data-testid^=\"resource-recovery-acknowledge-\"]",
+            )
             .await?;
-        // The click leaves the pointer on the Project Rail, whose expanded overlay
-        // covers the Sidebar; `open_nav` releases it before clicking.
-        open_nav(session.driver(), "dashboard", KANBAN_BOARD).await?;
-        confirm_project_board(session.driver(), &project_id).await?;
+            driver_click(
+                session.driver(),
+                "[data-testid^=\"resource-recovery-accept-\"]",
+            )
+            .await?;
+            // The acceptance is asynchronous: the page lists the holds again only
+            // after the backend has recorded it.
+            await_no_resource_holds(session.driver()).await?;
+            Ok(())
+        })
+        .await?;
+        return_to_board(session.driver(), &project_id, &task_id).await?;
         let task = await_status(
             session.driver(),
             &project_id,
@@ -963,9 +960,8 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
     }
     .await;
     context
-        .close_session(session, "new-attempt-decision", &outcome)
+        .close_session_with(session, "new-attempt-decision", outcome)
         .await?;
-    outcome?;
 
     // A restart after the new run was stopped holds it for a person again and
     // launches nothing: the decision was consumed, and a new one is required.
@@ -993,16 +989,22 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
         if coding_runs(&agent)? != 2 {
             bail!("restart launched a Worker that was not authorized");
         }
-        confirm_project_board(session.driver(), &project_id).await?;
+        navigation_stage(
+            session.driver(),
+            &project_id,
+            &task_id,
+            Step::ConfirmBoard,
+            confirm_project_board(session.driver(), &project_id),
+        )
+        .await?;
         super::open_drawer(session.driver(), &task_id, &title).await?;
         ui::visible(session.driver(), "[data-testid=\"new-attempt-panel\"]").await?;
         Ok(())
     }
     .await;
     context
-        .close_session(session, "new-attempt-restart", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "new-attempt-restart", outcome)
+        .await
 }
 
 async fn await_no_resource_holds(driver: &WebDriver) -> Result<()> {
@@ -1012,6 +1014,117 @@ async fn await_no_resource_holds(driver: &WebDriver) -> Result<()> {
             bail!("Settings still lists a resource hold after its risk was accepted");
         }
         tokio::time::sleep(POLL).await;
+    }
+    Ok(())
+}
+
+/// Select the Project in the rail and return to its board.
+async fn return_to_board(driver: &WebDriver, project_id: &str, task_id: &str) -> Result<()> {
+    navigation_stage(driver, project_id, task_id, Step::SelectProject, async {
+        ui::visible(driver, &format!("[data-testid=\"rail-project-{project_id}\"]"))
+            .await?
+            .click()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    // The click leaves the pointer on the Project Rail, whose expanded overlay
+    // covers the Sidebar; `open_nav` releases it before clicking.
+    navigation_stage(
+        driver,
+        project_id,
+        task_id,
+        Step::OpenNav,
+        open_nav(driver, "dashboard", KANBAN_BOARD),
+    )
+    .await?;
+    navigation_stage(
+        driver,
+        project_id,
+        task_id,
+        Step::ConfirmBoard,
+        confirm_project_board(driver, project_id),
+    )
+    .await
+}
+
+/// Negative control for [`return_to_board`]: the Dashboard click is swallowed,
+/// so the board does not open. The failure must keep its cause, name the stage
+/// in the published diagnostics, and leave a screenshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_that_does_not_open_is_reported_at_its_navigation_stage() {
+    let context = TestContext::new("worker_recovery_blocked_board").expect("harness setup");
+    let result = blocked_board_journey(&context).await;
+    context.finish(result);
+}
+
+async fn blocked_board_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let agent = FakeAgent::install(&root)?;
+    context.set_child_env("PATH", agent.path_value());
+    context.set_child_env(fake_agent::MARKER_DIR_VAR, agent.marker_dir());
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+
+    let session = context.start_session("blocked-board").await?;
+    let mut ids = None;
+    let outcome: Result<()> = async {
+        let driver = session.driver();
+        let project_id = register_project(driver, &repository).await?;
+        let (task_id, _) = create_task(driver, &project_id, "Blocked board", &[]).await?;
+        // A reload puts the new Project in the rail. Settings is then opened as
+        // the recovery journey opens it.
+        driver.refresh().await?;
+        ui::assert_frontend_is_real(driver).await?;
+        driver_click(driver, "[data-testid=\"nav-settings\"]").await?;
+        ui::visible(driver, "[data-testid^=\"settings-tab-\"]").await?;
+        driver
+            .execute(
+                r#"window.addEventListener('click', (event) => {
+                    if (event.target.closest('[data-testid="nav-dashboard"]')) {
+                        event.stopImmediatePropagation();
+                        event.preventDefault();
+                    }
+                }, true);"#,
+                vec![],
+            )
+            .await?;
+        ids = Some((project_id.clone(), task_id.clone()));
+        return_to_board(driver, &project_id, &task_id).await
+    }
+    .await;
+    let Err(error) = context
+        .close_session_with(session, "blocked-board", outcome)
+        .await
+    else {
+        bail!("the board opened although its click was swallowed");
+    };
+    let Some((project_id, task_id)) = ids else {
+        return Err(error);
+    };
+
+    if !format!("{error:#}").contains("did not render") {
+        bail!("the navigation failure lost its original cause: {error:#}");
+    }
+    let artifacts = context.artifacts_dir();
+    card_diagnostics::write_if_present(artifacts, &error)?;
+    let written = std::fs::read_to_string(artifacts.join(card_diagnostics::FILE_NAME))?;
+    let trail: Value = serde_json::from_str(&written)?;
+    let page = &trail["page"];
+    if trail["step"] != "open_nav"
+        || page["board_present"] != false
+        || page["settings_present"] != true
+        || page["expected_project_in_rail"] != true
+        || page["expected_project_selected"] != true
+    {
+        bail!("the diagnostics do not describe a board that did not open: {written}");
+    }
+    if written.contains(&project_id) || written.contains(&task_id) {
+        bail!("the diagnostics copied an id: {written}");
+    }
+    let screenshot = std::fs::read(artifacts.join("blocked-board-screenshot.png"))
+        .context("the failure left no screenshot")?;
+    if !screenshot.starts_with(b"\x89PNG") {
+        bail!("the failure screenshot is not a PNG");
     }
     Ok(())
 }

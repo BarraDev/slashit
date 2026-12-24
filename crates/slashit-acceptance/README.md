@@ -111,16 +111,23 @@ with an artifact from an earlier attempt. Failures before the test runner
 creates `target/acceptance` remain available in their GitHub Actions step logs.
 
 Publication policy: the CI failure artifact is an allowlist of
-`journey-timings*.jsonl`, `*/journey-result.json`, `*/*-start-summary.json` and
+`journey-timings*.jsonl`, `*/journey-result.json`, `*/*-start-summary.json`,
 `*/coordinator-diagnostics.json` and `*/card-open-diagnostics.json` only. Page source, screenshots, native driver
 status, URLs, window titles, provider logs, prompts and model answers stay on
 the runner and are not uploaded.
 
 `card-open-diagnostics.json` is written when a journey fails because a Task's
-drawer would not open. It holds the step reached, the elapsed time and number of
-attempts, a fixed word for a driver error, and booleans and a card count for
-what the page showed. `card_diagnostics::tests` covers that no message text is
-copied into it.
+drawer would not open, or because the Worker Recovery new-attempt journey could
+not get back to the Task's board (`recovery_hold`, `select_project`,
+`open_nav`, `confirm_board`). It holds the step reached, the elapsed time and
+number of attempts, a fixed word for a driver error, and booleans and a card
+count for what the page showed, including whether the expected Project is in the
+rail and selected (`null` when the step names none).
+`card_diagnostics::tests` covers that no message text is copied into it.
+
+The screenshot of such a failure is `<label>-screenshot.png` in the journey's
+`target/acceptance/` directory. A local run keeps it. CI does not upload it, so
+it is gone with the hosted runner.
 
 `coordinator-diagnostics.json` is written only when a Coordinator journey fails
 while it waits for a proposal card. Its permitted content is fixed, and
