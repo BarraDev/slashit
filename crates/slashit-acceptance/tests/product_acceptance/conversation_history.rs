@@ -285,7 +285,9 @@ async fn a_long_seeded_history_renders_saves_times_and_follows_the_latest_entry(
 
 /// Keep first-attempt evidence of a failed switch: the counts-only record, and
 /// a screenshot and page source that stay local. The view is read before the
-/// backend, so the diagnostic read is not among the view's own.
+/// backend, so the diagnostic read is not among the view's own. The backend
+/// count is a follow-up read taken before the slower screenshot capture, not an
+/// atomic snapshot with the view.
 async fn record_switch_failure(
     driver: &WebDriver,
     projects: &[(&str, &'static str)],
@@ -295,11 +297,11 @@ async fn record_switch_failure(
     let view = page(driver, conversation_diagnostics::READ_VIEW, vec![Value::from(reply)])
         .await
         .unwrap_or(Value::Null);
-    eprintln!("{}", slashit_acceptance::diagnostics::capture(driver, artifacts, "switch-failure").await);
     let returned = ui::invoke(driver, "get_project_conversation", json!({ "projectId": expected }))
         .await
         .ok()
         .and_then(|snapshot| snapshot["conversation"]["entries"].as_array().map(Vec::len));
+    eprintln!("{}", slashit_acceptance::diagnostics::capture(driver, artifacts, "switch-failure").await);
     let record = conversation_diagnostics::switch_record(&view, projects, expected, returned);
     if let Err(error) = conversation_diagnostics::write(artifacts, &record) {
         eprintln!("[acceptance] could not write the Conversation diagnostics: {error:#}");

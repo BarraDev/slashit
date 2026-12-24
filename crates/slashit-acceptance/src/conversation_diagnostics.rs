@@ -20,7 +20,8 @@ pub const SCHEMA_VERSION: u64 = 1;
 const MAX_VIEW_READS: usize = 40;
 
 /// Whether a `get_project_conversation` snapshot shows `humans` Human messages,
-/// no live run, and a recorded outcome for the newest message.
+/// no live run, and a Coordinator reply or recorded Coordinator failure after
+/// the newest of them. Any other later entry does not answer the message.
 ///
 /// All of it must come from one snapshot. Liveness from one read and the message
 /// count from a later one can describe a send that landed between them, which
@@ -29,10 +30,22 @@ pub fn turn_settled(snapshot: &Value, humans: usize) -> bool {
     let Some(entries) = snapshot["conversation"]["entries"].as_array() else {
         return false;
     };
+    let Some(sent) = entries.iter().rposition(|entry| entry["role"] == "human") else {
+        return false;
+    };
     snapshot["coordinator_live"] == false
         && snapshot["worker_live"] == false
         && entries.iter().filter(|entry| entry["role"] == "human").count() == humans
-        && entries.last().is_none_or(|entry| entry["role"] != "human")
+        && entries[sent + 1..].iter().any(is_coordinator_outcome)
+}
+
+fn is_coordinator_outcome(entry: &Value) -> bool {
+    entry["role"] == "coordinator"
+        && match entry["kind"]["kind"].as_str() {
+            Some("coordinator_reply") => true,
+            Some("run_failed") => entry["kind"]["role"] == "coordinator",
+            _ => false,
+        }
 }
 
 /// What the Conversation recorded for the newest Human message.
@@ -184,7 +197,9 @@ pub const READ_VIEW: &str = r#"
 
 /// The record of a Project switch. `view` is the answer of [`READ_VIEW`],
 /// `projects` pairs each known Project id with its fixed word, and `returned`
-/// is how many entries the backend returns for the expected Project now.
+/// is how many entries a follow-up backend read returned for the expected
+/// Project. That read happens after the view is read, so the two are not one
+/// atomic snapshot and may disagree if the Conversation changed in between.
 pub fn switch_record(view: &Value, projects: &[(&str, &'static str)], expected: &str, returned: Option<usize>) -> Value {
     let project = |id: &Value| -> &'static str {
         match id.as_str() {
@@ -226,7 +241,7 @@ pub fn switch_record(view: &Value, projects: &[(&str, &'static str)], expected: 
         "rail_project": shown("rail"),
         "panel_project": shown("panel"),
         "panel_present": view["panel_present"].as_bool(),
-        "returned_entries": returned,
+        "followup_read_entries": returned,
         "rendered_messages": view["rendered_messages"].as_u64(),
         "rendered_events": view["rendered_events"].as_u64(),
         "empty_placeholder": view["empty_placeholder"].as_bool(),
@@ -267,8 +282,29 @@ mod tests {
         assert!(!turn_settled(&snapshot(false, vec![]), 1));
         assert!(!turn_settled(&json!({}), 0));
         assert!(turn_settled(&snapshot(false, vec![human.clone(), reply]), 1));
-        let failed = entry("coordinator", "run_failed", "x");
+        let mut failed = entry("coordinator", "run_failed", "x");
+        failed["kind"]["role"] = json!("coordinator");
         assert!(turn_settled(&snapshot(false, vec![human, failed]), 1));
+    }
+
+    #[test]
+    fn an_unrelated_later_entry_does_not_settle_a_turn() {
+        let human = entry("human", "human_message", "hi");
+        let mut worker_failure = entry("worker", "run_failed", "x");
+        worker_failure["kind"]["role"] = json!("worker");
+        for unrelated in [
+            entry("worker", "worker_result", "done"),
+            worker_failure,
+            entry("coordinator", "action_proposed", "x"),
+        ] {
+            let seen = snapshot(false, vec![human.clone(), unrelated.clone()]);
+            assert!(!turn_settled(&seen, 1), "{unrelated}");
+        }
+        // A reply to an earlier message does not answer the newest one.
+        let reply = entry("coordinator", "coordinator_reply", "yes");
+        let unrelated = entry("worker", "worker_result", "done");
+        let seen = snapshot(false, vec![human.clone(), reply, human, unrelated]);
+        assert!(!turn_settled(&seen, 2));
     }
 
     #[test]

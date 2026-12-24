@@ -138,7 +138,9 @@ holds counts, booleans and fixed words only (`src/conversation_diagnostics.rs`):
 for a turn, the saved message, its recorded outcome or refusal, and how many
 processes, prompts and records the fake agent added; for a switch, which Project
 was expected, selected and shown, what the view's reads returned, and what was
-rendered. The words `alpha` and `beta` stand for the two fixture Projects.
+rendered. `followup_read_entries` is the backend's entry count from a separate
+read made after the view was read and before the screenshot, so it is not an
+atomic snapshot with the rest of the record. The words `alpha` and `beta` stand for the two fixture Projects.
 
 `coordinator-diagnostics.json` is written only when a Coordinator journey fails
 while it waits for a proposal card. Its permitted content is fixed, and
