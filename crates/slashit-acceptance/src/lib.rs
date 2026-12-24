@@ -52,6 +52,7 @@
 
 // Portable: these carry no process, filesystem-layout or platform assumption
 // beyond "there is a WebDriver endpoint and a TCP stack".
+pub mod card_diagnostics;
 pub mod diagnostics;
 pub mod ports;
 pub mod ui;

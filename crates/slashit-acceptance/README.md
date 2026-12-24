@@ -112,9 +112,15 @@ creates `target/acceptance` remain available in their GitHub Actions step logs.
 
 Publication policy: the CI failure artifact is an allowlist of
 `journey-timings*.jsonl`, `*/journey-result.json`, `*/*-start-summary.json` and
-`*/coordinator-diagnostics.json` only. Page source, screenshots, native driver
+`*/coordinator-diagnostics.json` and `*/card-open-diagnostics.json` only. Page source, screenshots, native driver
 status, URLs, window titles, provider logs, prompts and model answers stay on
 the runner and are not uploaded.
+
+`card-open-diagnostics.json` is written when a journey fails because a Task's
+drawer would not open. It holds the step reached, the elapsed time and number of
+attempts, a fixed word for a driver error, and booleans and a card count for
+what the page showed. `card_diagnostics::tests` covers that no message text is
+copied into it.
 
 `coordinator-diagnostics.json` is written only when a Coordinator journey fails
 while it waits for a proposal card. Its permitted content is fixed, and

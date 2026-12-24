@@ -209,6 +209,9 @@ impl TestContext {
         // evidence or the report.
         if let Err(error) = outcome {
             self.state.keep();
+            if let Err(write) = crate::card_diagnostics::write_if_present(&self.artifacts, &error) {
+                eprintln!("[acceptance] could not write the card diagnostics: {write:#}");
+            }
             self.record_result(
                 "failed",
                 Some(diagnostics::classify_failure(&format!("{error:#}"))),

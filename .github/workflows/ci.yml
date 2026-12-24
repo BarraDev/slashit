@@ -380,6 +380,7 @@ jobs:
             target/acceptance/*/journey-result.json
             target/acceptance/*/*-start-summary.json
             target/acceptance/*/coordinator-diagnostics.json
+            target/acceptance/*/card-open-diagnostics.json
           if-no-files-found: warn
           retention-days: 7
 
