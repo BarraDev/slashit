@@ -96,8 +96,9 @@ pub struct EvolvedAcknowledgment {
     /// The ref its `HEAD` named, `HEAD` itself when detached.
     #[serde(default)]
     pub checkout_ref: Option<String>,
-    /// The exact functional assessment shown: a content hash, `none` or
-    /// `unreadable`. It informs the person and authorizes nothing.
+    /// The exact functional assessment shown: a content hash, `none`,
+    /// `unreadable` or `oversized`, one per displayed unavailable state. It
+    /// informs the person and authorizes nothing.
     #[serde(default)]
     pub assessment_version: String,
 }

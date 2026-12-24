@@ -409,11 +409,11 @@ async fn read_assessment(
         Ok(file) => file.take(ASSESSMENT_LIMIT + 1).read_to_end(&mut bytes).await,
         Err(e) => Err(e),
     };
-    if read.is_err() || bytes.len() as u64 > ASSESSMENT_LIMIT {
-        return unread(
-            "unreadable",
-            "The assessment is unreadable or larger than 64 KiB.",
-        );
+    if read.is_err() {
+        return unread("unreadable", "The assessment could not be read.");
+    }
+    if bytes.len() as u64 > ASSESSMENT_LIMIT {
+        return unread("oversized", "The assessment is larger than 64 KiB.");
     }
     let version = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
     let assessment = match serde_json::from_slice(&bytes) {

@@ -2571,6 +2571,61 @@ async fn a_changed_assessment_or_identity_needs_a_new_preview() {
     assert!(record["warning"].as_str().unwrap().contains("R2"), "{record}");
 }
 
+#[tokio::test]
+async fn swapping_between_unavailable_assessments_needs_a_new_preview() {
+    let f = fixture(Followup::AdvancedBase).await;
+    let path = assessment_file(&f.state, f.task_id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // A directory cannot be read as a file, whoever runs the test.
+    let unreadable = || {
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir(&path).unwrap();
+    };
+    let oversized = || {
+        let _ = std::fs::remove_dir(&path);
+        std::fs::write(&path, vec![b' '; 64 * 1024 + 1]).unwrap();
+    };
+    let refused = |ack: rules::EvolvedAcknowledgment| {
+        let f = &f;
+        async move {
+            let before = untouched(f).await;
+            let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&ack))
+                .await
+                .expect_err("must need a new preview");
+            assert!(err.contains("Preview it again"), "{err}");
+            assert_eq!(untouched(f).await, before);
+        }
+    };
+    let not_verified = |shown: &EvolvedAcknowledgmentPreview, version: &str, why: &str| {
+        let assessment = &shown.assessment;
+        assert_eq!(shown.acknowledgment.assessment_version, version);
+        assert_eq!(assessment.recommendation, rules::Recommendation::NotVerified);
+        assert_eq!(assessment.unavailable.as_deref(), Some(why));
+        assert_eq!(
+            assessment.reservation().as_deref(),
+            Some("functional result not verified")
+        );
+    };
+
+    unreadable();
+    let first = preview(&f).await.unwrap();
+    not_verified(&first, "unreadable", "The assessment could not be read.");
+    oversized();
+    refused(first.acknowledgment).await;
+
+    let second = preview(&f).await.unwrap();
+    not_verified(&second, "oversized", "The assessment is larger than 64 KiB.");
+    unreadable();
+    refused(second.acknowledgment).await;
+
+    // A new preview of what is there now confirms: the assessment never gates.
+    let shown = preview(&f).await.unwrap().acknowledgment;
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&shown))
+        .await
+        .expect("acknowledged");
+    assert_eq!(done.status, TaskStatus::Done);
+}
+
 /// PR #421 itself, from this repository's own objects: the base advanced
 /// before the squash and the head had merged it twice. Reads only; no Task is
 /// touched. Needs the history holding these commits.
