@@ -430,6 +430,13 @@ pub async fn refresh_pr_status(task_id: String) -> Result<Vec<crate::models::PrS
 /// evolved past the approved work. Sent back exactly as previewed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EvolvedAcknowledgment {
+    pub pr_url: String,
+    pub base_branch: String,
+    pub task_base: String,
+    #[serde(default)]
+    pub common_base: Option<String>,
+    #[serde(default)]
+    pub real_parent: Option<String>,
     pub approved_commit: String,
     #[serde(default)]
     pub published_commit: Option<String>,
@@ -438,12 +445,13 @@ pub struct EvolvedAcknowledgment {
     #[serde(default)]
     pub task_branch_tip: Option<String>,
     pub review_arrival: u32,
+    pub assessment_version: String,
 }
 
 /// The Git evidence that controls the gate.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct DeliveryProof {
-    /// `identical_tree` or `squash_composition`.
+    /// `identical_tree` or `composed_content`.
     pub mode: String,
     pub merged_head_tree: String,
     pub integrated_tree: String,

@@ -709,6 +709,8 @@ pub fn PullRequestSection(
                             toast::success("Merged delivery acknowledged. It is recorded as an acknowledged evolved merge, not an automatically verified delivery.".to_string());
                         }
                         Err(e) => {
+                            // A refused confirmation needs a new preview.
+                            ack_preview.try_set(None);
                             ack_error.try_set(Some(e));
                         }
                     }
@@ -912,7 +914,7 @@ fn AcknowledgmentPreview(
         assessment,
         assessment_path,
     } = preview;
-    let composed = proof.mode == "squash_composition";
+    let composed = proof.mode == "composed_content";
     let or_none = |v: Option<String>| v.unwrap_or_else(|| "none".to_string());
     let warns = assessment.recommendation != "nothing_reported_left_out";
     let unavailable = assessment.unavailable.clone();
@@ -920,11 +922,11 @@ fn AcknowledgmentPreview(
     view! {
         <div data-testid="task-drawer-ack-preview-panel" class="space-y-2 rounded-md bg-white/[0.04] p-2 text-xs text-white/70 break-all">
             <div data-testid="task-drawer-ack-proof" class="space-y-1">
-                <h4 class="font-semibold text-white/90">"1. Git proof (controls whether you can acknowledge)"</h4>
+                <h4 class="font-semibold text-white/90">"1. Git content proof (controls whether you can acknowledge)"</h4>
                 <p>{if composed {
-                    "Proof: composing the merged head with the squash's real parent, without conflicts, reproduces the integrated tree."
+                    "Content equivalence: composing the merged head with the merge commit's only parent, without conflicts, reproduces the integrated tree. It does not show how the merge was made."
                 } else {
-                    "Proof: the merged head's tree is identical to the integrated tree."
+                    "Content equivalence: the merged head's tree is identical to the integrated tree."
                 }}</p>
                 <p>{format!("Approved: {}", ack.approved_commit)}</p>
                 <p>{match ack.published_commit.as_deref() {
@@ -935,7 +937,7 @@ fn AcknowledgmentPreview(
                 <p>{format!("Common base: {}", or_none(proof.common_base))}</p>
                 <p>{format!("Real parent: {}", or_none(proof.real_parent))}</p>
                 <p>{format!("Merged head: {} (tree {})", ack.merged_head, proof.merged_head_tree)}</p>
-                <p>{format!("Squash / merge commit: {} (tree {})", ack.merge_commit, proof.integrated_tree)}</p>
+                <p>{format!("Merge commit: {} (tree {})", ack.merge_commit, proof.integrated_tree)}</p>
                 <p>{match proof.composed_tree {
                     Some(tree) => format!("Composition result: tree {tree}, equal to the integrated tree"),
                     None => "Composition result: not needed".to_string(),
@@ -956,7 +958,8 @@ fn AcknowledgmentPreview(
                 </p>
                 {unavailable.map(|why| view! {
                     <p>{why}</p>
-                    <p>{format!("A coordinator or reviewer can supply it at {assessment_path}")}</p>
+                    <p data-testid="task-drawer-ack-assessment-path">{assessment_path.clone()}</p>
+                    <p>"A coordinator or reviewer can supply the assessment in that file; preview again to read it."</p>
                 })}
                 {assessment.author.map(|a| view! { <p>{format!("Supplied by: {a}")}</p> })}
                 <ul class="space-y-1">

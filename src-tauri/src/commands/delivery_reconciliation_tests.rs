@@ -1682,7 +1682,15 @@ async fn publish(f: &Fixture, commit: &str) {
 }
 
 fn acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
+    let squash_parent = git(&f.repo, &["rev-parse", &format!("{}^", f.merge)]);
+    let task_base = git(&f.repo, &["merge-base", &f.approved, &squash_parent]);
     rules::EvolvedAcknowledgment {
+        pr_url: PR.to_string(),
+        base_branch: "main".to_string(),
+        common_base: Some(git(&f.repo, &["merge-base", &f.head, &squash_parent])),
+        real_parent: Some(squash_parent),
+        task_base,
+        assessment_version: "none".to_string(),
         approved_commit: f.approved.clone(),
         published_commit: Some(f.head.clone()),
         merged_head: f.head.clone(),
@@ -1910,11 +1918,22 @@ fn write_assessment(f: &Fixture, body: &str) {
     std::fs::write(dir.join(format!("{}.json", f.task_id)), body).unwrap();
 }
 
+/// Everything a preview or a refusal must leave alone: the Task, every ref
+/// and the Checkout's commit and contents.
+async fn untouched(f: &Fixture) -> (serde_json::Value, String, String, String) {
+    (
+        serde_json::to_value(f.task().await).unwrap(),
+        git(&f.repo, &["for-each-ref"]),
+        git(&f.worktree, &["rev-parse", "HEAD"]),
+        git(&f.worktree, &["status", "--porcelain", "--untracked-files=all"]),
+    )
+}
+
 async fn assert_preview_refused(f: &Fixture, wanted: &str) {
-    let before = serde_json::to_value(f.task().await).unwrap();
+    let before = untouched(f).await;
     let err = preview(f).await.expect_err("must refuse");
     assert!(err.contains(wanted), "{err}");
-    assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+    assert_eq!(untouched(f).await, before);
 }
 
 #[tokio::test]
@@ -1927,7 +1946,7 @@ async fn a_squash_onto_an_advanced_base_is_proven_by_composition_and_acknowledge
     let shown = preview(&f).await.expect("proven");
     let parent = git(&f.repo, &["rev-parse", &format!("{}^", f.merge)]);
     let proof = &shown.proof;
-    assert_eq!(proof.mode, rules::ProofMode::SquashComposition);
+    assert_eq!(proof.mode, rules::ProofMode::ComposedContent);
     assert_eq!(proof.real_parent.as_deref(), Some(parent.as_str()));
     assert_eq!(
         proof.common_base.as_deref(),
@@ -2073,9 +2092,10 @@ async fn a_conflicting_composition_is_refused() {
     resquash(&mut f, &squash, &[&parent]).await;
     assert_preview_refused(&f, "conflicts").await;
 
-    // A union driver would hide that conflict.
+    // A union driver would hide that conflict; the composition never sees it.
     std::fs::write(f.repo.join(".git/info/attributes"), "* merge=union\n").unwrap();
-    assert_preview_refused(&f, "merge driver").await;
+    git(&f.repo, &["config", "merge.default", "union"]);
+    assert_preview_refused(&f, "conflicts").await;
 }
 
 #[tokio::test]
@@ -2201,7 +2221,7 @@ async fn assert_reverted_work_is_refused(f: &mut Fixture, landed: &str) {
     let squash = git(&f.repo, &["merge-tree", "--write-tree", &kept, &f.head]);
     resquash(f, &squash, &[&kept]).await;
     let shown = preview(f).await.expect("control: the work survived");
-    assert_eq!(shown.proof.mode, rules::ProofMode::SquashComposition);
+    assert_eq!(shown.proof.mode, rules::ProofMode::ComposedContent);
 
     let reverted = commit_tree(f, &tree_of(f, &base), &[&merged_in]);
     let squash = git(&f.repo, &["merge-tree", "--write-tree", &reverted, &f.head]);
@@ -2259,23 +2279,6 @@ async fn a_squash_parent_with_two_common_bases_is_refused() {
 }
 
 #[tokio::test]
-async fn configured_merge_behaviour_refuses_a_composition() {
-    let f = fixture(Followup::AdvancedBase).await;
-    preview(&f).await.expect("control");
-
-    git(&f.repo, &["config", "merge.default", "union"]);
-    assert_preview_refused(&f, "merge.default to 'union'").await;
-    git(&f.repo, &["config", "--unset", "merge.default"]);
-
-    for name in ["merge.text.driver", "merge.binary.driver"] {
-        git(&f.repo, &["config", name, "true"]);
-        assert_preview_refused(&f, name).await;
-        git(&f.repo, &["config", "--unset", name]);
-    }
-    preview(&f).await.expect("control");
-}
-
-#[tokio::test]
 async fn an_interrupted_cleanup_refuses_the_preview() {
     let f = fixture(Followup::AdvancedBase).await;
     preview(&f).await.expect("control");
@@ -2288,4 +2291,223 @@ async fn an_interrupted_cleanup_refuses_the_preview() {
         .unwrap()
         .cleanup_in_flight = true;
     assert_preview_refused(&f, "cleanup").await;
+}
+
+/// How the approved change reaches `main` under another commit ID.
+enum Landed {
+    /// Every approved file, in one new commit, as a squash or a cherry-pick of
+    /// a one-commit change leaves it.
+    Whole,
+    /// Only `a.txt`, as a cherry-pick of part of the work leaves it.
+    Part,
+}
+
+/// `main` gets the approved work under a new commit ID and the head merges
+/// it. Returns that commit; the head is now the merge.
+async fn land_on_base_and_merge_into_head(f: &mut Fixture, landed: &Landed) -> String {
+    let base = f.task().await.base_commit.unwrap();
+    let tree = match landed {
+        Landed::Whole => tree_of(f, &f.approved),
+        Landed::Part => tree_with(f, &base, "a.txt", Some("a\n")),
+    };
+    let copy = commit_tree(f, &tree, &[&base]);
+    assert_ne!(copy, f.approved);
+    let head = f.head.clone();
+    f.head = commit_tree(f, &tree_of(f, &head), &[&head, &copy]);
+    hold_head(f).await;
+    copy
+}
+
+/// Squash the head onto `parent` as Git composes them.
+async fn squash_head_onto(f: &mut Fixture, parent: &str) {
+    let tree = git(&f.repo, &["merge-tree", "--write-tree", parent, &f.head]);
+    resquash(f, &tree, &[parent]).await;
+}
+
+#[tokio::test]
+async fn work_that_reached_the_base_without_its_commits_and_was_reverted_is_refused() {
+    for landed in [Landed::Whole, Landed::Part] {
+        let mut f = fixture(Followup::OtherPath).await;
+        let base = f.task().await.base_commit.unwrap();
+        let copy = land_on_base_and_merge_into_head(&mut f, &landed).await;
+
+        // Control: the base keeps the work.
+        let kept = tree_with(&f, &copy, "main-only.txt", Some("m\n"));
+        let kept = commit_tree(&f, &kept, &[&copy]);
+        squash_head_onto(&mut f, &kept).await;
+        let shown = preview(&f).await.expect("control: the work survived");
+        assert_eq!(shown.proof.mode, rules::ProofMode::ComposedContent);
+        assert_eq!(shown.proof.common_base.as_deref(), Some(copy.as_str()));
+
+        let reverted = commit_tree(&f, &tree_of(&f, &base), &[&copy]);
+        squash_head_onto(&mut f, &reverted).await;
+        assert!(!try_git(&f.repo, &["cat-file", "-e", &format!("{}:a.txt", f.merge)]));
+        assert_preview_refused(&f, "may have been reverted").await;
+    }
+}
+
+#[tokio::test]
+async fn a_base_revert_merged_into_the_head_is_refused() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    let copy = land_on_base_and_merge_into_head(&mut f, &Landed::Whole).await;
+    let merged = f.head.clone();
+
+    // Control: merging an unrelated base change keeps the work.
+    let other = tree_with(&f, &copy, "main-only.txt", Some("m\n"));
+    let other = commit_tree(&f, &other, &[&copy]);
+    let tree = git(&f.repo, &["merge-tree", "--write-tree", &merged, &other]);
+    f.head = commit_tree(&f, &tree, &[&merged, &other]);
+    hold_head(&f).await;
+    squash_head_onto(&mut f, &other).await;
+    preview(&f).await.expect("control: the work survived");
+
+    let reverted = commit_tree(&f, &tree_of(&f, &base), &[&copy]);
+    let tree = git(&f.repo, &["merge-tree", "--write-tree", &merged, &reverted]);
+    f.head = commit_tree(&f, &tree, &[&merged, &reverted]);
+    hold_head(&f).await;
+    squash_head_onto(&mut f, &reverted).await;
+    // The trees are identical: only the content check can see the loss.
+    assert_eq!(tree_of(&f, &f.head), tree_of(&f, &f.merge));
+    assert_preview_refused(&f, "may have been reverted").await;
+}
+
+#[tokio::test]
+async fn a_revert_of_a_copy_the_head_never_merged_still_delivers_the_work() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    let copy = commit_tree(&f, &tree_of(&f, &f.approved), &[&base]);
+    let reverted = commit_tree(&f, &tree_of(&f, &base), &[&copy]);
+    squash_head_onto(&mut f, &reverted).await;
+    preview(&f).await.expect("the squash brings the work back");
+    assert!(try_git(&f.repo, &["cat-file", "-e", &format!("{}:a.txt", f.merge)]));
+}
+
+#[tokio::test]
+async fn a_configured_merge_driver_never_runs_and_the_repository_gains_no_object() {
+    let f = fixture(Followup::AdvancedBase).await;
+    let marker = f._tmp.path().join("driver-ran");
+    let driver = format!("touch '{}'; false", marker.display());
+    for name in ["merge.text.driver", "merge.evil.driver"] {
+        git(&f.repo, &["config", name, &driver]);
+    }
+    git(&f.repo, &["config", "merge.default", "evil"]);
+    std::fs::write(f.repo.join(".git/info/attributes"), "* merge=evil\n").unwrap();
+    let parent = git(&f.repo, &["rev-parse", &format!("{}^", f.merge)]);
+    // Control: the Project's own Git would run it.
+    let _ = try_git(&f.repo, &["merge-tree", "--write-tree", &parent, &f.head]);
+    assert!(marker.exists(), "the fixture's driver is live");
+    std::fs::remove_file(&marker).unwrap();
+
+    let objects = git(&f.repo, &["count-objects", "-v"]);
+    let shown = preview(&f).await.expect("built-in merges only");
+    assert_eq!(shown.proof.mode, rules::ProofMode::ComposedContent);
+    assert!(!marker.exists(), "no local merge driver runs");
+    assert_eq!(git(&f.repo, &["count-objects", "-v"]), objects);
+}
+
+#[tokio::test]
+async fn a_changed_assessment_or_identity_needs_a_new_preview() {
+    let f = fixture(Followup::AdvancedBase).await;
+    let residual = |note: &str| {
+        supply(
+            &f,
+            serde_json::json!([{"requirement": "R2", "classification": "residual",
+                "explanation": note, "evidence": ["review note"]}]),
+        )
+        .to_string()
+    };
+    let confirm = |ack: rules::EvolvedAcknowledgment| {
+        let (state, id, observed) = (f.state.clone(), f.task_id, f.merged());
+        async move { reconcile_merged_with(&state, id, PR, &observed, Some(&ack)).await }
+    };
+    let refused = |ack: rules::EvolvedAcknowledgment| {
+        let attempt = confirm(ack);
+        let f = &f;
+        async move {
+            let before = untouched(f).await;
+            let err = attempt.await.expect_err("must need a new preview");
+            assert!(err.contains("Preview it again"), "{err}");
+            assert_eq!(untouched(f).await, before);
+        }
+    };
+
+    // Supplied, then changed, after the preview.
+    let missing = preview(&f).await.unwrap().acknowledgment;
+    assert_eq!(missing.assessment_version, "none");
+    write_assessment(&f, &residual("first"));
+    refused(missing).await;
+    let first = preview(&f).await.unwrap().acknowledgment;
+    assert!(first.assessment_version.starts_with("sha256:"));
+    write_assessment(&f, &residual("second"));
+    refused(first).await;
+
+    let shown = preview(&f).await.unwrap().acknowledgment;
+    let changes: [fn(&mut rules::EvolvedAcknowledgment); 5] = [
+        |a| a.pr_url = SUPERSEDING.to_string(),
+        |a| a.base_branch = "release".to_string(),
+        |a| a.task_base = "a".repeat(40),
+        |a| a.common_base = None,
+        |a| a.real_parent = Some("b".repeat(40)),
+    ];
+    for change in changes {
+        let mut other = shown.clone();
+        change(&mut other);
+        refused(other).await;
+    }
+
+    // The warning blocks nothing, and what was shown is on the record.
+    let done = confirm(shown.clone()).await.expect("acknowledged");
+    assert_eq!(done.status, TaskStatus::Done);
+    let (assessment, reservation) = done
+        .activity
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            ActivityKind::MergedDeliveryAcknowledged {
+                assessment,
+                reservation,
+                ..
+            } => Some((assessment.clone(), reservation.clone())),
+            _ => None,
+        })
+        .expect("recorded");
+    assert_eq!(
+        assessment,
+        Some(format!("{} by reviewer", shown.assessment_version))
+    );
+    assert!(reservation.unwrap().contains("R2"));
+}
+
+/// PR #421 itself, from this repository's own objects: the base advanced
+/// before the squash and the head had merged it twice. Reads only; no Task is
+/// touched. Needs the history holding these commits.
+#[tokio::test]
+#[ignore = "needs the PR #421 commits in this repository"]
+async fn pr_421_is_content_equivalent_and_nothing_approved_was_taken_back() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let id = |short: &str| git(repo, &["rev-parse", &format!("{short}^{{commit}}")]);
+    let plan = rules::MergedReconciliation {
+        evolved: true,
+        published_commit: None,
+        pr_url: "https://github.com/BarraDev/slashit/pull/421".to_string(),
+        key: PrKey::new("BarraDev/slashit", 421),
+        merged_head: id("a6a920b2"),
+        merge_commit: id("bc0a20fa"),
+        approved_commit: id("013d9519"),
+        base_commit: id("b8cbacf7"),
+        review_arrival: 11,
+    };
+    let task = create_test_task_full("pr421", Uuid::new_v4(), TaskStatus::PrCreated, 0);
+    let (differences, _, proof) = verify_evolved(repo, &task, &plan).await.expect("proven");
+    println!("{proof:#?}\n{} differing paths", differences.len());
+    assert_eq!(proof.mode, rules::ProofMode::ComposedContent);
+    assert_eq!(proof.composed_tree.as_ref(), Some(&proof.integrated_tree));
+
+    let example = include_str!("../../../docs/examples/delivery-assessment-pr421.json");
+    let assessment = rules::assess(serde_json::from_str(example).unwrap(), &plan);
+    assert_eq!(
+        assessment.recommendation,
+        rules::Recommendation::NothingReportedLeftOut,
+        "{assessment:#?}"
+    );
 }

@@ -415,15 +415,27 @@ states the product decisions both documents share.
 A person can finish a held merge whose head moved on after the approval. Two
 layers are shown apart, and confirming is a human action in the app.
 
-- **Git proof, which gates.** The merged head's tree is the merged tree, or the
-  merge commit has one parent, that parent and the head have one common base,
-  and composing them without conflicts reproduces the merged tree exactly. If
-  that common base already holds commits of the Task, composing from the Task's
-  base must reproduce it too (Git 2.40 or newer), so approved work reverted on
-  the base refuses. A custom or `union` merge driver, `merge.default`, or a
-  driver that replaces a built-in one refuses. Uncommitted or unmerged local work
-  refuses whatever anyone says about its value. The confirmation is bound to
-  the commits, the Task branch tip and the Human Review arrival previewed.
+- **Git content proof, which gates.** The merged head's tree is the merged tree,
+  or the merge commit has one parent, that parent and the head have one common
+  base, and composing them without conflicts reproduces the merged tree exactly.
+  This shows equivalent content, not which merge strategy GitHub used. The
+  composition runs in a scratch repository with no attributes and no
+  configuration, so only Git's built-in merges apply and no local merge driver
+  can run.
+- **Reverted work refuses.** If the common base already holds commits of the
+  Task, composing from the Task's base must reproduce the merged tree too (Git
+  2.40 or newer). Work that reached the base under other commit IDs (a
+  cherry-pick or squash) is judged by content: the base side must not take back,
+  in the merge commit or in a base merge into the head after approval, a line
+  the approval added or removed exactly once, or a whole file. Repeated lines are
+  not evidence, so a revert made only of repeated lines is not detected.
+- **Local work.** Uncommitted or unmerged local work refuses whatever anyone
+  says about its value.
+- **Confirmation.** It is bound to the pull request, the commits, the base
+  branch and bases of the proof, the Task branch tip, the Human Review arrival
+  and the exact assessment shown. A change to any of them needs a new preview.
+  The Task records which assessment and warning were shown; a warning blocks
+  nothing.
 - **Functional assessment, which informs.** A coordinator or reviewer writes
   `delivery-assessments/<task-id>.json` in SlashIt's data directory (the
   preview shows the full path when there is none). Without it, the result is
@@ -450,7 +462,8 @@ layers are shown apart, and confirming is a human action in the app.
 `classification` is `delivered`, `delivered_by_other_means`, `better`,
 `discardable`, `residual`, `better_outside_merge` or `not_verified`. An item
 needs a requirement and evidence, and `better` and `discardable` need an
-explanation too. `residual` and `better_outside_merge` warn against silent
+explanation too. A worked example for a real merge is
+[delivery-assessment-pr421.json](../examples/delivery-assessment-pr421.json). `residual` and `better_outside_merge` warn against silent
 acknowledgment. Acknowledging closes no issue and creates no follow-up Task.
 
 ### Local delivery

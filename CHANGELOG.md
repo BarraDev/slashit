@@ -9,9 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - A merged pull request can also be acknowledged when the base advanced before
-  a squash merge, if composing the merged head with the squash's parent,
-  without conflicts, reproduces the merged tree exactly. The preview shows that
-  Git proof apart from a reviewer's functional assessment, read from
+  a squash merge, if composing the merged head with the merge commit's only
+  parent, without conflicts, reproduces the merged tree exactly, and the base
+  did not take back approved work. The preview shows that content proof apart from a reviewer's functional assessment, read from
   `delivery-assessments/<task-id>.json` in SlashIt's data directory. The
   assessment warns about work left out and never changes the proof.
 

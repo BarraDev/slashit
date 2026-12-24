@@ -256,21 +256,16 @@ async fn preview_with(
     let proof = pre
         .proof
         .ok_or("No Git proof was made, so nothing can be acknowledged. Nothing was changed.")?;
-    let path = state
-        .paths
-        .data_dir()
-        .join("delivery-assessments")
-        .join(format!("{task_id}.json"));
-    let assessment = read_assessment(&path, &pre.plan).await;
+    let path = assessment_file(state, task_id);
+    let (assessment_version, assessment) = read_assessment(&path, &pre.plan).await;
     Ok(EvolvedAcknowledgmentPreview {
-        acknowledgment: rules::EvolvedAcknowledgment {
-            approved_commit: pre.plan.approved_commit,
-            published_commit: pre.plan.published_commit,
-            merged_head: pre.plan.merged_head,
-            merge_commit: pre.plan.merge_commit,
-            task_branch_tip: pre.tip,
-            review_arrival: pre.plan.review_arrival,
-        },
+        acknowledgment: acknowledgment_of(
+            &pre.plan,
+            &pre.base,
+            &proof,
+            pre.tip,
+            assessment_version,
+        ),
         differing_paths: pre.differences,
         proof,
         assessment,
@@ -278,24 +273,63 @@ async fn preview_with(
     })
 }
 
+fn assessment_file(state: &crate::AppState, task_id: Uuid) -> std::path::PathBuf {
+    state
+        .paths
+        .data_dir()
+        .join("delivery-assessments")
+        .join(format!("{task_id}.json"))
+}
+
+/// Everything a preview showed that a confirmation must still find.
+fn acknowledgment_of(
+    plan: &rules::MergedReconciliation,
+    base: &BaseEvidence,
+    proof: &rules::DeliveryProof,
+    task_branch_tip: Option<String>,
+    assessment_version: String,
+) -> rules::EvolvedAcknowledgment {
+    rules::EvolvedAcknowledgment {
+        pr_url: plan.pr_url.clone(),
+        base_branch: base.branch.clone(),
+        task_base: plan.base_commit.clone(),
+        common_base: proof.common_base.clone(),
+        real_parent: proof.real_parent.clone(),
+        approved_commit: plan.approved_commit.clone(),
+        published_commit: plan.published_commit.clone(),
+        merged_head: plan.merged_head.clone(),
+        merge_commit: plan.merge_commit.clone(),
+        task_branch_tip,
+        review_arrival: plan.review_arrival,
+        assessment_version,
+    }
+}
+
+const PREVIEW_AGAIN: &str =
+    "What you previewed is no longer what SlashIt sees: the identities, the base or the \
+     functional assessment no longer match. Preview it again before confirming. Nothing was changed.";
+
 /// The most an assessment file may hold.
 const ASSESSMENT_LIMIT: u64 = 64 * 1024;
 
-/// The supplied assessment, judged against `plan`. Anything that cannot be
-/// read is "not verified", never an error: the assessment does not gate.
+/// The supplied assessment, judged against `plan`, and the version of what
+/// was read. Anything that cannot be read is "not verified", never an error:
+/// the assessment does not gate.
 async fn read_assessment(
     path: &Path,
     plan: &rules::MergedReconciliation,
-) -> rules::FunctionalAssessment {
+) -> (String, rules::FunctionalAssessment) {
     use rules::FunctionalAssessment as Assessment;
+    use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
 
+    let unread = |version: &str, why: &str| (version.to_string(), Assessment::not_verified(why));
     match tokio::fs::metadata(path).await {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Assessment::not_verified("No functional assessment was supplied.")
+            return unread("none", "No functional assessment was supplied.")
         }
         Ok(meta) if meta.is_file() => {}
-        _ => return Assessment::not_verified("The assessment could not be read."),
+        _ => return unread("unreadable", "The assessment could not be read."),
     }
     let mut bytes = Vec::new();
     let read = match tokio::fs::File::open(path).await {
@@ -303,12 +337,17 @@ async fn read_assessment(
         Err(e) => Err(e),
     };
     if read.is_err() || bytes.len() as u64 > ASSESSMENT_LIMIT {
-        return Assessment::not_verified("The assessment is unreadable or larger than 64 KiB.");
+        return unread(
+            "unreadable",
+            "The assessment is unreadable or larger than 64 KiB.",
+        );
     }
-    match serde_json::from_slice(&bytes) {
+    let version = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+    let assessment = match serde_json::from_slice(&bytes) {
         Ok(supplied) => rules::assess(supplied, plan),
         Err(e) => Assessment::not_verified(format!("The assessment is not valid: {e}")),
-    }
+    };
+    (version, assessment)
 }
 
 /// Close a Task without delivery: its linked pull request was closed
@@ -810,102 +849,250 @@ async fn preflight(
     })
 }
 
-/// Refuse when Git is configured to merge any of the paths either side changed
-/// with something other than its own text or binary merge: a `union` or custom
-/// driver can turn a conflict into a result, which would prove nothing.
-async fn refuse_custom_merges(
-    repo: &Path,
-    base: &str,
-    head: &str,
-    parent: &str,
-) -> Result<(), String> {
-    let (code, out, stderr) =
-        restack::git_ran(repo, &["config", "--get", "merge.default"]).await?;
-    if code != Some(1) {
-        let found = if code == Some(0) {
-            format!("sets merge.default to '{}'", out.trim())
-        } else {
-            format!("has a merge.default that could not be read ({})", stderr.trim())
-        };
-        return Err(format!(
-            "Git {found}, so the composition cannot be trusted. Nothing was changed."
-        ));
+/// A throwaway bare repository that borrows the Project's objects. It has no
+/// attributes, hooks or configuration of its own, and Git is told to read no
+/// other, so a composition made in it can only use the built-in text and binary
+/// merges: no local merge driver exists there to run, and nothing is written to
+/// the Project's repository.
+struct Composer {
+    dir: tempfile::TempDir,
+}
+
+impl Composer {
+    async fn new(repo: &Path) -> Result<Self, String> {
+        let dir = tempfile::tempdir()
+            .map_err(|e| format!("No scratch repository could be made: {e}. Nothing was changed."))?;
+        let objects = restack::git_text(repo, &["rev-parse", "--git-path", "objects"]).await?;
+        let objects = repo.join(objects);
+        let format = restack::git_text(repo, &["rev-parse", "--show-object-format"]).await?;
+        let composer = Self { dir };
+        let format = format!("--object-format={format}");
+        let (code, _, stderr) = composer
+            .git(&["init", "--quiet", "--bare", "--template=", &format, "."])
+            .await?;
+        if code != Some(0) {
+            return Err(format!(
+                "No scratch repository could be made: {stderr}. Nothing was changed."
+            ));
+        }
+        let alternates = composer.dir.path().join("objects/info");
+        std::fs::create_dir_all(&alternates)
+            .and_then(|()| {
+                std::fs::write(
+                    alternates.join("alternates"),
+                    format!("{}\n", objects.display()),
+                )
+            })
+            .map_err(|e| format!("No scratch repository could be made: {e}. Nothing was changed."))?;
+        Ok(composer)
     }
-    // Git looks up a configured driver before a built-in one of the same name.
-    let (code, out, stderr) = restack::git_ran(
+
+    /// Git in the scratch repository, its exit code, output and errors.
+    async fn git(&self, args: &[&str]) -> Result<(Option<i32>, String, String), String> {
+        let mut command = crate::host_process::tokio_command("git");
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_ATTR_SOURCE",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            command.env_remove(name);
+        }
+        // `core.attributesFile` has a default outside any configuration file.
+        let output = command
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .args([NO_REPLACE, "-c", "core.attributesFile=/dev/null"])
+            .args(args)
+            .current_dir(self.dir.path())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| format!("Failed to run git: {e}"))?;
+        Ok((
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
+    }
+
+    /// Compose `head` with `parent` in memory, from `merge_base` when given
+    /// (Git 2.40) and from their own common base otherwise. Exit 1 is a
+    /// conflict.
+    async fn compose(
+        &self,
+        merge_base: Option<&str>,
+        parent: &str,
+        head: &str,
+    ) -> Result<(Option<i32>, String, String), String> {
+        let merge_base = merge_base.map(|base| format!("--merge-base={base}"));
+        let mut args = vec!["merge-tree", "--write-tree", "--name-only"];
+        args.extend(merge_base.as_deref());
+        args.extend([parent, head]);
+        self.git(&args).await
+    }
+}
+
+/// `commit`'s files: path to mode, type and object ID.
+async fn tree_entries(repo: &Path, commit: &str) -> Result<HashMap<Vec<u8>, String>, String> {
+    let listed = restack::git_entries_bytes(
         repo,
-        &[
-            "config",
-            "--name-only",
-            "--get-regexp",
-            r"^merge\.(text|binary|set|unset|unspecified)\.driver$",
-        ],
+        &[NO_REPLACE, "ls-tree", "-r", "-z", "--full-tree", commit],
     )
     .await?;
-    if code != Some(1) {
-        let found = if code == Some(0) {
-            format!("configures {}", out.split_whitespace().collect::<Vec<_>>().join(", "))
-        } else {
-            format!("could not list its merge drivers ({})", stderr.trim())
-        };
-        return Err(format!(
-            "Git {found}, which replaces a built-in merge, so the composition cannot be \
-             trusted. Nothing was changed."
-        ));
+    listed
+        .into_iter()
+        .map(|entry| {
+            let tab = entry
+                .iter()
+                .position(|b| *b == b'\t')
+                .ok_or("git ls-tree gave an incomplete answer. Nothing was changed.")?;
+            Ok((
+                entry[tab + 1..].to_vec(),
+                String::from_utf8_lossy(&entry[..tab]).into_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// How often each non-blank line appears in the file `entry` names.
+async fn line_counts(
+    repo: &Path,
+    entry: Option<&String>,
+) -> Result<HashMap<Vec<u8>, usize>, String> {
+    let mut counts = HashMap::new();
+    let Some(oid) = entry.and_then(|e| e.split_once(" blob ")).map(|(_, o)| o) else {
+        return Ok(counts);
+    };
+    let bytes = restack::git_entries_bytes(repo, &[NO_REPLACE, "cat-file", "blob", oid])
+        .await?
+        .join(&0);
+    for line in bytes.split(|b| *b == b'\n') {
+        if !line.trim_ascii().is_empty() {
+            *counts.entry(line.to_vec()).or_insert(0) += 1;
+        }
     }
-    let mut paths = diff_names(repo, base, head).await?;
-    paths.extend(diff_names(repo, base, parent).await?);
+    Ok(counts)
+}
+
+/// One three-way step that produced delivered content: `result` came from
+/// `ours` and the base branch's `theirs`, whose common base is `held`.
+struct BaseStep<'a> {
+    held: &'a str,
+    ours: &'a str,
+    theirs: &'a str,
+    result: &'a str,
+}
+
+/// The first path on which the base branch took back part of the approved
+/// change that it already held by content, whatever commits brought it there
+/// (a cherry-pick, a squash), or `None`.
+///
+/// "Part of the change" is a line the approval added that appears once in the
+/// approved file and not in the Task's base, the reverse for a removed line,
+/// or a whole file entry. Repeated lines such as closing braces say nothing
+/// about whose they are.
+async fn base_took_back(
+    repo: &Path,
+    task_base: &str,
+    approved: &str,
+    step: BaseStep<'_>,
+) -> Result<Option<String>, String> {
+    let before = tree_entries(repo, task_base).await?;
+    let after = tree_entries(repo, approved).await?;
+    let held = tree_entries(repo, step.held).await?;
+    let ours = tree_entries(repo, step.ours).await?;
+    let theirs = tree_entries(repo, step.theirs).await?;
+    let result = tree_entries(repo, step.result).await?;
+    let mut paths: Vec<&Vec<u8>> = before.keys().chain(after.keys()).collect();
     paths.sort();
     paths.dedup();
-    for chunk in paths.chunks(200) {
-        let mut args = vec![NO_GLOBAL_ATTRIBUTES[0], NO_GLOBAL_ATTRIBUTES[1]];
-        args.extend(["check-attr", "-z", "merge", "--"]);
-        args.extend(chunk.iter().map(String::as_str));
-        let answers = restack::git_entries(repo, &args).await?;
-        for answer in answers.chunks(3) {
-            let [path, _, value] = answer else {
-                return Err("git check-attr gave an incomplete answer. Nothing was changed."
-                    .to_string());
+    for path in paths {
+        let (b, a) = (before.get(path), after.get(path));
+        let (h, t) = (held.get(path), theirs.get(path));
+        // Only a path the approval changed and the base side then changed.
+        if a == b || h == t {
+            continue;
+        }
+        let named = || Some(String::from_utf8_lossy(path).into_owned());
+        if h == a && ours.get(path) == a && t == b && result.get(path) == b {
+            return Ok(named());
+        }
+        let b = line_counts(repo, b).await?;
+        let a = line_counts(repo, a).await?;
+        let h = line_counts(repo, h).await?;
+        let t = line_counts(repo, t).await?;
+        let o = line_counts(repo, ours.get(path)).await?;
+        let r = line_counts(repo, result.get(path)).await?;
+        let n = |m: &HashMap<Vec<u8>, usize>, l: &Vec<u8>| m.get(l).copied().unwrap_or(0);
+        let lost = a.iter().any(|(l, count)| {
+            *count == 1 && n(&b, l) == 0 && n(&h, l) > n(&t, l) && n(&o, l) > n(&r, l)
+        });
+        let restored = b.iter().any(|(l, count)| {
+            *count == 1 && n(&a, l) == 0 && n(&t, l) > n(&h, l) && n(&r, l) > n(&o, l)
+        });
+        if lost || restored {
+            return Ok(named());
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse when a merge of the base branch into the head, made after the
+/// approval, took approved work back out of the head itself. `integrated_on`
+/// is the commit the delivery was integrated on.
+async fn refuse_reverting_base_merges(
+    repo: &Path,
+    plan: &rules::MergedReconciliation,
+    integrated_on: &str,
+) -> Result<(), String> {
+    let range = format!("{}..{}", plan.approved_commit, plan.merged_head);
+    let merges = restack::git_text(
+        repo,
+        &[NO_REPLACE, "rev-list", "--first-parent", "--merges", "--parents", &range],
+    )
+    .await?;
+    for line in merges.lines() {
+        let mut ids = line.split_whitespace();
+        let (Some(merge), Some(ours)) = (ids.next(), ids.next()) else {
+            continue;
+        };
+        for theirs in ids {
+            if !is_ancestor(repo, theirs, integrated_on).await? {
+                continue;
+            }
+            let (code, held, _) =
+                restack::git_ran(repo, &[NO_REPLACE, "merge-base", ours, theirs]).await?;
+            if code != Some(0) {
+                continue;
+            }
+            let step = BaseStep {
+                held: &held,
+                ours,
+                theirs,
+                result: merge,
             };
-            if !matches!(
-                value.as_str(),
-                "unspecified" | "set" | "unset" | "text" | "binary"
-            ) {
+            if let Some(path) =
+                base_took_back(repo, &plan.base_commit, &plan.approved_commit, step).await?
+            {
                 return Err(format!(
-                    "{path} is merged by the '{value}' merge driver, so a conflict-free \
-                     composition cannot be shown. Nothing was changed."
+                    "Merge {merge} brought the base branch into the merged head and took back \
+                     approved work in {path}; the approved work may have been reverted. Nothing \
+                     was changed."
                 ));
             }
         }
     }
     Ok(())
-}
-
-const NO_GLOBAL_ATTRIBUTES: [&str; 2] = ["-c", "core.attributesFile=/dev/null"];
-
-/// Compose `head` with `parent` in memory, from `merge_base` when given (Git
-/// 2.40) and from their own common base otherwise. Returns Git's exit code,
-/// output and errors; exit 1 is a conflict.
-async fn compose(
-    repo: &Path,
-    merge_base: Option<&str>,
-    parent: &str,
-    head: &str,
-) -> Result<(Option<i32>, String, String), String> {
-    let merge_base = merge_base.map(|base| format!("--merge-base={base}"));
-    let mut args = vec![
-        NO_REPLACE,
-        NO_GLOBAL_ATTRIBUTES[0],
-        NO_GLOBAL_ATTRIBUTES[1],
-        "-c",
-        "merge.renormalize=false",
-        "merge-tree",
-        "--write-tree",
-        "--name-only",
-    ];
-    args.extend(merge_base.as_deref());
-    args.extend([parent, head]);
-    restack::git_ran(repo, &args).await
 }
 
 /// Whether `common_base` already contains any commit the Task added up to
@@ -924,14 +1111,16 @@ async fn holds_task_commits(
     Ok(all != outside)
 }
 
-/// Show that `merge` delivers exactly the plan's merged head: either the trees
-/// are identical, or `merge` has one parent, that parent and the head have one
+/// Show that `merge` holds the content of the plan's merged head: either the
+/// trees are identical, or `merge` has one parent, that parent and the head have one
 /// common base, and composing the two without conflicts gives `merge`'s tree.
 ///
 /// A common base that already holds Task commits hides a later revert of them
 /// on the parent's side, so composing from the Task's base must then give the
-/// same tree too. All commits must already be present. Writes at most
-/// unreferenced objects.
+/// same tree too. A base that holds approved work under other commit IDs is
+/// judged by content ([`base_took_back`]). This shows equivalent content, not
+/// how the merge was made. All commits must already be present. Writes nothing
+/// to the repository.
 async fn prove_delivery(
     repo: &Path,
     plan: &rules::MergedReconciliation,
@@ -975,6 +1164,10 @@ async fn prove_delivery(
         real_parent,
         composed_tree: None,
     };
+    let first_parent = format!("{merge}^1^{{commit}}");
+    let integrated_on =
+        restack::git_text(repo, &[NO_REPLACE, "rev-parse", "--verify", &first_parent]).await?;
+    refuse_reverting_base_merges(repo, plan, &integrated_on).await?;
     if proof.merged_head_tree == proof.integrated_tree {
         return Ok(proof);
     }
@@ -993,8 +1186,8 @@ async fn prove_delivery(
              common base. Nothing was changed."
         ));
     };
-    refuse_custom_merges(repo, base, head, parent).await?;
-    let (code, out, stderr) = compose(repo, None, parent, head).await?;
+    let composer = Composer::new(repo).await?;
+    let (code, out, stderr) = composer.compose(None, parent, head).await?;
     let composed = match code {
         Some(0) => out.lines().next().unwrap_or_default().to_string(),
         Some(1) => {
@@ -1018,8 +1211,7 @@ async fn prove_delivery(
     }
     if holds_task_commits(repo, &plan.base_commit, &plan.approved_commit, base).await? {
         let task_base = plan.base_commit.as_str();
-        refuse_custom_merges(repo, task_base, head, parent).await?;
-        let (code, out, stderr) = compose(repo, Some(task_base), parent, head).await?;
+        let (code, out, stderr) = composer.compose(Some(task_base), parent, head).await?;
         let survives = match code {
             Some(0) => out.lines().next() == Some(proof.integrated_tree.as_str()),
             Some(1) => false,
@@ -1039,7 +1231,26 @@ async fn prove_delivery(
             ));
         }
     }
-    proof.mode = rules::ProofMode::SquashComposition;
+    // The base moved past the Task's base and may hold approved work under
+    // other commit IDs, which ancestry cannot see.
+    if base != plan.base_commit {
+        let step = BaseStep {
+            held: base,
+            ours: head,
+            theirs: parent,
+            result: merge,
+        };
+        if let Some(path) =
+            base_took_back(repo, &plan.base_commit, &plan.approved_commit, step).await?
+        {
+            return Err(format!(
+                "The common base {base} already held approved work in {path} and the merge \
+                 commit's parent {parent} took it back; the approved work may have been reverted. \
+                 Nothing was changed."
+            ));
+        }
+    }
+    proof.mode = rules::ProofMode::ComposedContent;
     proof.composed_tree = Some(composed);
     Ok(proof)
 }
@@ -1147,16 +1358,19 @@ pub(crate) async fn reconcile_merged_with(
         base,
         paths,
         tip: pre_tip,
+        proof,
         ..
     } = preflight(state, task_id, pr_url, observation, evolved).await?;
+    let assessment_path = assessment_file(state, task_id);
+    // What was shown, kept for the record when a person confirms.
+    let mut shown = None;
     if let Some(ack) = acknowledgment {
-        if !pre_plan.matches_acknowledgment(ack) || ack.task_branch_tip != pre_tip {
-            return Err(
-                "The identities you acknowledged no longer match what GitHub and the repository \
-                 show now. Review the work again. Nothing was changed."
-                    .to_string(),
-            );
+        let proof = proof.ok_or(PREVIEW_AGAIN)?;
+        let (version, assessment) = read_assessment(&assessment_path, &pre_plan).await;
+        if *ack != acknowledgment_of(&pre_plan, &base, &proof, pre_tip.clone(), version) {
+            return Err(PREVIEW_AGAIN.to_string());
         }
+        shown = Some(assessment);
     }
     #[cfg(test)]
     test_pause(task_id, PausePoint::AfterVerify).await;
@@ -1233,13 +1447,19 @@ pub(crate) async fn reconcile_merged_with(
         || plan.published_commit != pre_plan.published_commit
         || plan.merged_head != pre_plan.merged_head
         || plan.merge_commit != pre_plan.merge_commit
-        || acknowledgment.is_some_and(|ack| !plan.matches_acknowledgment(ack))
     {
         return Err(
             "The Task's approval or base changed between verification and terminalization. \
              Nothing was changed."
                 .to_string(),
         );
+    }
+
+    // The assessment is a file anyone may rewrite while this waited.
+    if let Some(ack) = acknowledgment {
+        if read_assessment(&assessment_path, &plan).await.0 != ack.assessment_version {
+            return Err(PREVIEW_AGAIN.to_string());
+        }
     }
 
     // The Checkout is what terminalization removes; it must still be clean.
@@ -1313,6 +1533,11 @@ pub(crate) async fn reconcile_merged_with(
             approved_commit: plan.approved_commit.clone(),
             published_commit,
             differing_paths: paths,
+            assessment: acknowledgment.map(|ack| match shown.as_ref().and_then(|a| a.author.as_ref()) {
+                Some(author) => format!("{} by {author}", ack.assessment_version),
+                None => ack.assessment_version.clone(),
+            }),
+            reservation: shown.as_ref().and_then(rules::FunctionalAssessment::reservation),
         },
         None => ActivityKind::MergedDeliveryReconciled {
             number: plan.key.number,

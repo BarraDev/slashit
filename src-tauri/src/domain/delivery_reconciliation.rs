@@ -66,6 +66,18 @@ pub struct MergedReconciliation {
 /// is observed at confirmation time.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EvolvedAcknowledgment {
+    /// The authoritative pull request previewed.
+    #[serde(default)]
+    pub pr_url: String,
+    /// The Project base branch, the Task's base and the two bases of the proof.
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub task_base: String,
+    #[serde(default)]
+    pub common_base: Option<String>,
+    #[serde(default)]
+    pub real_parent: Option<String>,
     pub approved_commit: String,
     #[serde(default)]
     pub published_commit: Option<String>,
@@ -77,31 +89,23 @@ pub struct EvolvedAcknowledgment {
     /// The Human Review arrival as previewed.
     #[serde(default)]
     pub review_arrival: u32,
+    /// The exact functional assessment shown: a content hash, `none` or
+    /// `unreadable`. It informs the person and authorizes nothing.
+    #[serde(default)]
+    pub assessment_version: String,
 }
 
-impl MergedReconciliation {
-    /// Whether `ack` names exactly this plan's identities. The Task branch
-    /// tip is not part of the plan; the caller compares it with the tip it
-    /// read and locks.
-    pub fn matches_acknowledgment(&self, ack: &EvolvedAcknowledgment) -> bool {
-        self.approved_commit == ack.approved_commit
-            && self.evolved
-            && self.published_commit == ack.published_commit
-            && self.merged_head == ack.merged_head
-            && self.merge_commit == ack.merge_commit
-            && self.review_arrival == ack.review_arrival
-    }
-}
-
-/// How the integrated tree was shown to be the merged head's delivery.
+/// How the integrated tree was shown to hold the merged head's content. It says
+/// nothing about which merge strategy produced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofMode {
     /// The merged head's tree is the integrated tree.
     IdenticalTree,
-    /// Composing the merged head with the squash's only parent, from their
-    /// only common base and without conflicts, reproduces the integrated tree.
-    SquashComposition,
+    /// Composing the merged head with the merge commit's only parent, from
+    /// their only common base and without conflicts, reproduces the integrated
+    /// tree.
+    ComposedContent,
 }
 
 /// The deterministic Git evidence a person is shown. It alone controls the
@@ -196,6 +200,25 @@ pub struct FunctionalAssessment {
 }
 
 impl FunctionalAssessment {
+    /// The warning a person was shown, for the Task's record. It blocks
+    /// nothing.
+    pub fn reservation(&self) -> Option<String> {
+        let why = match self.recommendation {
+            Recommendation::NothingReportedLeftOut => return None,
+            Recommendation::DoNotCloseSilently => format!(
+                "left out or better outside the merge: {}",
+                self.items
+                    .iter()
+                    .filter(|i| i.item.classification.leaves_something_open())
+                    .map(|i| i.item.requirement.trim())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            Recommendation::NotVerified => "functional result not verified".to_string(),
+        };
+        Some(why.chars().take(MAX_DISPOSITION_REASON_CHARS).collect())
+    }
+
     pub fn not_verified(why: impl Into<String>) -> Self {
         Self {
             recommendation: Recommendation::NotVerified,
