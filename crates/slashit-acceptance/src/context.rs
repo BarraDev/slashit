@@ -199,6 +199,18 @@ impl TestContext {
         process::assert_no_visible_survivors(&self.state.config_home())
     }
 
+    /// [`Self::close_session`] for a journey step: the step's own failure is
+    /// returned even when closing the session fails too.
+    pub async fn close_session_with<T>(
+        &self,
+        session: Session,
+        label: &str,
+        outcome: Result<T>,
+    ) -> Result<T> {
+        let closed = self.close_session(session, label, &outcome).await;
+        keep_original(outcome, closed)
+    }
+
     /// Report the test's outcome, cleaning up or preserving accordingly.
     ///
     /// Panics on failure, because that is how a `#[tokio::test]` fails, and
@@ -209,6 +221,9 @@ impl TestContext {
         // evidence or the report.
         if let Err(error) = outcome {
             self.state.keep();
+            if let Err(write) = crate::card_diagnostics::write_if_present(&self.artifacts, &error) {
+                eprintln!("[acceptance] could not write the card diagnostics: {write:#}");
+            }
             self.record_result(
                 "failed",
                 Some(diagnostics::classify_failure(&format!("{error:#}"))),
@@ -290,6 +305,16 @@ impl TestContext {
     }
 }
 
+fn keep_original<T>(outcome: Result<T>, closed: Result<()>) -> Result<T> {
+    match (outcome, closed) {
+        (Err(original), Err(close)) => {
+            eprintln!("[acceptance] closing the session also failed: {close:#}");
+            Err(original)
+        }
+        (outcome, closed) => closed.and(outcome),
+    }
+}
+
 /// Keep the in-test diagnostic distinct from the runner's canonical result
 /// line, which it replays from the timing index after libtest exits. On a
 /// failing test libtest also prints captured stdout, so sharing that prefix
@@ -318,7 +343,17 @@ impl Drop for TestContext {
 
 #[cfg(test)]
 mod tests {
-    use super::context_result_line;
+    use super::{context_result_line, keep_original};
+    use anyhow::anyhow;
+
+    #[test]
+    fn a_failed_close_does_not_replace_the_original_failure() {
+        let kept = keep_original::<()>(Err(anyhow!("original")), Err(anyhow!("close")));
+        assert_eq!(kept.unwrap_err().to_string(), "original");
+        let close_only = keep_original(Ok(()), Err(anyhow!("close")));
+        assert_eq!(close_only.unwrap_err().to_string(), "close");
+        assert_eq!(keep_original(Ok(7), Ok(())).unwrap(), 7);
+    }
 
     #[test]
     fn context_diagnostic_does_not_use_the_runner_result_prefix() {

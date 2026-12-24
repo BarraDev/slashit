@@ -26,6 +26,9 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use slashit_acceptance::card_diagnostics::{
+    driver_error_word, driver_refusal_word, CardOpenFailure, Page as CardPage, Step, Trail,
+};
 use slashit_acceptance::fake_agent::{self, FakeAgent, REPORTED_MODEL};
 use slashit_acceptance::{ui, TestContext};
 use std::ffi::OsStr;
@@ -1447,31 +1450,43 @@ async fn create_task_in(driver: &WebDriver, project_id: &str, title_prefix: &str
     Ok((created_id(task, "create_task")?, title))
 }
 
-/// Click the card with this title and wait for its drawer.
+/// Click the Task's card and wait for its drawer.
 ///
-/// Searching again until the deadline covers only finding a card to click: the
-/// board rebuilds its cards when the task list changes, so a located element can
-/// be gone by the time it is used, and `click()` then reports an error. A click
-/// that is reported as delivered is not repeated. If its drawer does not appear,
-/// the failure carries a record of what the page did with the click
-/// ([`CLICK_PROBE`], [`click_evidence`]), so the next occurrence names its cause.
+/// The card is found by the Task id the board labels it with, and must show
+/// `title`. Searching again until the deadline covers only finding a card to
+/// click: the board rebuilds its cards when the task list changes, so a located
+/// element can be gone by the time it is used, and `click()` then reports an
+/// error. A click that is reported as delivered is not repeated. If its drawer
+/// does not appear, the failure carries a record of what the page did with the
+/// click ([`CLICK_PROBE`], [`click_evidence`]). Every failure carries a
+/// sanitized trail ([`CardOpenFailure`]).
 async fn open_drawer(driver: &WebDriver, task_id: &str, title: &str) -> Result<()> {
     let started = Instant::now();
+    let card_selector = format!("[data-card-task-id=\"{task_id}\"] [data-testid=\"task-card\"]");
+    let mut attempts = 0;
     loop {
-        let mut last_problem = String::new();
-        for card in driver.find_all(By::Css("[data-testid=\"task-card\"]")).await? {
-            let Ok(shown) = card.find(By::Css(TASK_TITLE)).await else {
-                continue;
+        attempts += 1;
+        // Where this attempt stopped, whether the driver refused something, and why.
+        let (step, refused, problem): (Step, bool, String) = 'attempt: {
+            let card = match driver.find_all(By::Css(&card_selector)).await {
+                Err(error) => break 'attempt (Step::LocateCard, true, error.to_string()),
+                Ok(cards) => match cards.into_iter().next() {
+                    Some(card) => card,
+                    None => break 'attempt (Step::LocateCard, false, "no card carries this task id".into()),
+                },
             };
-            if shown.prop("textContent").await.ok().flatten().as_deref() != Some(title) {
-                continue;
+            match card_title(&card).await {
+                Err(error) => break 'attempt (Step::ReadTitle, true, format!("{error:#}")),
+                Ok(shown) if shown != title => {
+                    break 'attempt (Step::ReadTitle, false, format!("the task's card shows {shown:?}"))
+                }
+                Ok(_) => {}
             }
             // A card below its column's visible part is reached the way a person
             // reaches it: by scrolling the column. Without this, a click was
             // refused while the card's centre lay below the window.
             if let Err(error) = card.scroll_into_view().await {
-                last_problem = error.to_string();
-                continue;
+                break 'attempt (Step::Scroll, true, error.to_string());
             }
             // A probe that cannot be installed must not change the outcome.
             let probed = match card.to_json() {
@@ -1479,39 +1494,159 @@ async fn open_drawer(driver: &WebDriver, task_id: &str, title: &str) -> Result<(
                 Err(_) => false,
             };
             match card.click().await {
-                Ok(()) => {
-                    let selector = format!("{TASK_DRAWER}[data-task-id=\"{task_id}\"]");
-                    let shown = ui::visible(driver, &selector).await;
-                    // The probe watches one click; it must not outlive it.
-                    let evidence = match (&shown, probed) {
-                        (Err(_), true) => Some(click_evidence(driver).await),
-                        _ => None,
-                    };
-                    if probed {
-                        stop_click_probe(driver).await;
-                    }
-                    if let Err(error) = shown {
-                        let evidence = evidence
-                            .unwrap_or_else(|| "the click probe could not be installed".to_string());
-                        return Err(error.context(format!(
-                            "clicking the card for {title:?} did not open its drawer\n\
-                             page record of the click: {evidence}"
-                        )));
-                    }
-                    return Ok(());
-                }
+                Ok(()) => return await_drawer(driver, task_id, title, probed, started, attempts).await,
                 Err(error) => {
-                    last_problem = error.to_string();
                     if probed {
                         stop_click_probe(driver).await;
                     }
+                    (Step::Click, true, error.to_string())
                 }
             }
-        }
+        };
         if started.elapsed() > RENDER_DEADLINE {
-            bail!("could not open the drawer for {title:?}: no clickable card ({last_problem})");
+            return Err(anyhow::Error::new(card_open_failure(
+                driver,
+                None,
+                task_id,
+                format!("could not open the drawer for {title:?}: no clickable card ({problem})"),
+                trail(step, started, attempts, refused.then(|| driver_error_word(&problem))),
+            )
+            .await));
         }
         tokio::time::sleep(POLL).await;
+    }
+}
+
+async fn card_title(card: &WebElement) -> Result<String> {
+    Ok(card
+        .find(By::Css(TASK_TITLE))
+        .await?
+        .prop("textContent")
+        .await?
+        .unwrap_or_default())
+}
+
+/// The second half of [`open_drawer`], after a delivered click.
+async fn await_drawer(
+    driver: &WebDriver,
+    task_id: &str,
+    title: &str,
+    probed: bool,
+    started: Instant,
+    attempts: u64,
+) -> Result<()> {
+    let selector = format!("{TASK_DRAWER}[data-task-id=\"{task_id}\"]");
+    let shown = ui::visible(driver, &selector).await;
+    // The probe watches one click; it must not outlive it.
+    let evidence = match (&shown, probed) {
+        (Err(_), true) => Some(click_evidence(driver).await),
+        _ => None,
+    };
+    if probed {
+        stop_click_probe(driver).await;
+    }
+    let Err(error) = shown else {
+        return Ok(());
+    };
+    let evidence = evidence.unwrap_or_else(|| "the click probe could not be installed".to_string());
+    Err(anyhow::Error::new(card_open_failure(
+        driver,
+        None,
+        task_id,
+        format!(
+            "clicking the card for {title:?} did not open its drawer: {error:#}\n\
+             page record of the click: {evidence}"
+        ),
+        trail(Step::AwaitDrawer, started, attempts, driver_refusal_word(&error)),
+    )
+    .await))
+}
+
+/// Run one step of getting back to a Task's board. A failure keeps its own
+/// error chain and gains the same sanitized trail a drawer failure carries.
+async fn navigation_stage<T>(
+    driver: &WebDriver,
+    project_id: &str,
+    task_id: &str,
+    step: Step,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let started = Instant::now();
+    let error = match work.await {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let driver_error = driver_refusal_word(&error);
+    let failure = card_open_failure(
+        driver,
+        Some(project_id),
+        task_id,
+        "could not get back to the Task's board".to_string(),
+        trail(step, started, 1, driver_error),
+    )
+    .await;
+    Err(error.context(failure))
+}
+
+/// What is known about an attempt before the page is read.
+fn trail(step: Step, started: Instant, attempts: u64, driver_error: Option<&'static str>) -> Trail {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    Trail { step, elapsed_ms, attempts, driver_error, page: None }
+}
+
+/// Build the failure, reading once what the page shows.
+async fn card_open_failure(
+    driver: &WebDriver,
+    project_id: Option<&str>,
+    task_id: &str,
+    message: String,
+    trail: Trail,
+) -> CardOpenFailure {
+    // Bounded, so a driver that stopped answering cannot swallow the failure.
+    let read = slashit_acceptance::diagnostics::bounded(page(
+        driver,
+        r#"
+          const one = (selector) => document.querySelector(selector);
+          const card = one('[data-card-task-id="' + arguments[0] + '"]');
+          const rect = card && card.getBoundingClientRect();
+          const rail = arguments[1] && one('[data-testid="rail-project-' + arguments[1] + '"]');
+          return {
+            expected_project_in_rail: arguments[1] ? !!rail : null,
+            expected_project_selected: arguments[1] ? !!rail && rail.classList.contains('active') : null,
+            board_present: !!one('[data-testid="kanban-board"]'),
+            settings_present: !!one('[data-testid^="settings-tab-"]'),
+            project_selected_in_rail: !!one('[data-testid^="rail-project-"].active'),
+            rail_expanded: !!one('[data-testid="project-rail"].expanded'),
+            cards: document.querySelectorAll('[data-testid="task-card"]').length,
+            target_card_present: !!card,
+            target_card_visible: !!rect && rect.width > 0 && rect.height > 0,
+            drawer_present: !!one('[data-testid="task-drawer"]'),
+          };
+        "#,
+        vec![
+            Value::String(task_id.to_string()),
+            project_id.map_or(Value::Null, |id| Value::String(id.to_string())),
+        ],
+    ))
+    .await;
+    let page = read.ok().map(|value| {
+        let flag = |key: &str| value[key] == Value::Bool(true);
+        CardPage {
+            board_present: flag("board_present"),
+            settings_present: flag("settings_present"),
+            project_selected_in_rail: flag("project_selected_in_rail"),
+            rail_expanded: flag("rail_expanded"),
+            cards: value["cards"].as_u64().unwrap_or_default(),
+            target_card_present: flag("target_card_present"),
+            target_card_visible: flag("target_card_visible"),
+            drawer_present: flag("drawer_present"),
+            expected_project_in_rail: value["expected_project_in_rail"].as_bool(),
+            expected_project_selected: value["expected_project_selected"].as_bool(),
+        }
+    });
+    CardOpenFailure {
+        message,
+        trail: Trail { page, ..trail },
     }
 }
 

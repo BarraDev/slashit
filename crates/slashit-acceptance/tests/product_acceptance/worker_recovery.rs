@@ -6,9 +6,11 @@
 //! the lifecycle handoff. The uncertain case stops a real fake provider while
 //! it is blocked after writing into its registered checkout, then restarts.
 
+use super::conversations::open_nav;
 use super::task_runs::{branch_name_of, create_task, register_project, run_to_review};
 use super::*;
 use anyhow::{Context, bail};
+use slashit_acceptance::card_diagnostics;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committed_handoff_recovers_on_restart_without_a_second_coding_worker() {
@@ -730,12 +732,11 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
     context.set_child_env(fake_agent::BLOCK_DIR_VAR, block_dir.as_os_str());
     start_on_the_legacy_auto_placement(&context.state().config_file())?;
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
-    let closed = Ok(());
 
     // An interrupted Worker: its provider is stopped mid-run with uncommitted
     // output in the Task Checkout. The run's outcome is unknown.
     let session = context.start_session("new-attempt-interrupted").await?;
-    let (project_id, task_id, title, worktree, branch, first_pid) = async {
+    let interrupted = async {
         let project_id = register_project(session.driver(), &repository).await?;
         let (task_id, title) =
             create_task(session.driver(), &project_id, "New attempt", &[]).await?;
@@ -769,24 +770,24 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
             .context("Task Checkout was not recorded")?
             .to_string();
         let branch = branch_name_of(&found)?;
+        ui::invoke(
+            session.driver(),
+            "stop_task_execution",
+            json!({ "taskId": task_id }),
+        )
+        .await?;
+        let stopped_at = Instant::now();
+        while agent.is_running(provider_pid) && stopped_at.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(POLL).await;
+        }
+        if agent.is_running(provider_pid) {
+            bail!("the product's Stop returned but fake provider {provider_pid} remained alive");
+        }
         Ok::<_, anyhow::Error>((project_id, task_id, title, worktree, branch, provider_pid))
     }
-    .await?;
-    ui::invoke(
-        session.driver(),
-        "stop_task_execution",
-        json!({ "taskId": task_id }),
-    )
-    .await?;
-    let stopped_at = Instant::now();
-    while agent.is_running(first_pid) && stopped_at.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(POLL).await;
-    }
-    if agent.is_running(first_pid) {
-        bail!("the product's Stop returned but fake provider {first_pid} remained alive");
-    }
-    context
-        .close_session(session, "new-attempt-interrupted", &closed)
+    .await;
+    let (project_id, task_id, title, worktree, branch, first_pid) = context
+        .close_session_with(session, "new-attempt-interrupted", interrupted)
         .await?;
     let before_tip = repository
         .branch_tip(&branch)?
@@ -795,199 +796,351 @@ async fn new_attempt_journey(context: &TestContext) -> Result<()> {
     // The decision is made in the drawer, from what it shows. Nothing starts
     // until the person confirms the exact attempt.
     let session = context.start_session("new-attempt-decision").await?;
-    // The stopped provider's termination is confirmed, but its output was
-    // abandoned. That evidence does not resolve the separate durable resource
-    // obligation. Resolve it through the existing Settings route, with the
-    // exact hold disclosure and explicit residual-risk acknowledgement, before
-    // authorizing the next attempt.
-    ui::visible(session.driver(), "[data-testid=\"nav-settings\"]")
-        .await?
-        .click()
-        .await?;
-    let hold = ui::visible(
-        session.driver(),
-        "[data-testid^=\"resource-recovery-hold-\"]",
-    )
-    .await?;
-    let hold_text = hold.prop("textContent").await?.unwrap_or_default();
-    for fact in [&worktree, "output \"abandoned\"", "managed termination confirmed"] {
-        if !hold_text.contains(fact) {
-            bail!("the recovery route omits {fact:?}: {hold_text}");
-        }
-    }
-    driver_click(
-        session.driver(),
-        "[data-testid^=\"resource-recovery-acknowledge-\"]",
-    )
-    .await?;
-    driver_click(
-        session.driver(),
-        "[data-testid^=\"resource-recovery-accept-\"]",
-    )
-    .await?;
-    ui::visible(session.driver(), &format!("[data-testid=\"rail-project-{project_id}\"]"))
-        .await?
-        .click()
-        .await?;
-    ui::visible(session.driver(), "[data-testid=\"nav-dashboard\"]")
-        .await?
-        .click()
-        .await?;
-    let task = await_status(
-        session.driver(),
-        &project_id,
-        &task_id,
-        &["backlog", "error", "in_progress"],
-    )
-    .await?;
-    let stage = task
-        .get("worker_handoff")
-        .and_then(|handoff| handoff.get("stage"))
-        .and_then(|stage| stage.get("state"))
-        .and_then(Value::as_str);
-    if stage != Some("recovery_required") {
-        bail!("the interrupted Worker was not held for recovery: {task}");
-    }
-    super::open_drawer(session.driver(), &task_id, &title).await?;
-    let shown = ui::visible(
-        session.driver(),
-        "[data-testid=\"new-attempt-evidence\"]",
-    )
-    .await?
-    .prop("textContent")
-    .await?
-    .unwrap_or_default();
-    for fact in ["Interrupted run: 1", &branch, &worktree] {
-        if !shown.contains(fact) {
-            bail!("the new-attempt evidence omits {fact:?}: {shown}");
-        }
-    }
-    let dirty = ui::visible(session.driver(), "[data-testid=\"new-attempt-dirty\"]")
-        .await?
-        .prop("textContent")
-        .await?
-        .unwrap_or_default();
-    if !dirty.contains("preserved-uncommitted.txt") {
-        bail!("the uncommitted work the attempt would commit is not shown: {dirty}");
-    }
-    let effects = ui::visible(session.driver(), "[data-testid=\"new-attempt-effects\"]")
-        .await?
-        .prop("textContent")
-        .await?
-        .unwrap_or_default();
-    for warning in ["git add -A", "shell commands"] {
-        if !effects.contains(warning) {
-            bail!("the effects of starting omit {warning:?}: {effects}");
-        }
-    }
-    if coding_runs(&agent)? != 1 {
-        bail!("reading the evidence started a Worker");
-    }
-
-    // Confirmation is explicit: the confirmation opens, its acknowledgement is
-    // required, and only then does the start button act.
-    driver_click(session.driver(), "[data-testid=\"new-attempt-review\"]").await?;
-    ui::visible(session.driver(), "[data-testid=\"new-attempt-confirm\"]").await?;
-    driver_click(session.driver(), "[data-testid=\"new-attempt-acknowledge\"]").await?;
-    record_new_attempt_answers(session.driver()).await?;
-    driver_click(session.driver(), "[data-testid=\"new-attempt-start\"]").await?;
-
-    let launched_at = Instant::now();
-    let second_pid = loop {
-        if let Some(pid) = agent.blocked_pids()?.into_iter().find(|pid| *pid != first_pid) {
-            break pid;
-        }
-        if launched_at.elapsed() > EXECUTION_DEADLINE {
-            let diagnostics = new_attempt_diagnostics(session.driver(), &root, &task_id).await;
-            bail!("the new attempt never launched its provider\n{diagnostics}");
-        }
-        tokio::time::sleep(POLL).await;
-    };
-    let record = read_task_record(&root, &task_id)?;
-    if record.get("new_attempt").is_some() {
-        bail!("the authorization was not consumed by the start that launched");
-    }
-    let activity = record
-        .get("activity")
-        .and_then(toml::Value::as_array)
-        .context("activity timeline is missing")?;
-    let kinds: Vec<&str> = activity
-        .iter()
-        .filter_map(|entry| entry.get("kind")?.get("type")?.as_str())
-        .collect();
-    let runs_started_2 = activity
-        .iter()
-        .filter(|entry| {
-            entry.get("kind").and_then(|k| k.get("type")).and_then(toml::Value::as_str)
-                == Some("run_started")
-                && entry.get("kind").and_then(|k| k.get("run")).and_then(toml::Value::as_integer)
-                    == Some(2)
+    let outcome: Result<()> = async {
+        // The stopped provider's termination is confirmed, but its output was
+        // abandoned. That evidence does not resolve the separate durable resource
+        // obligation. Resolve it through the existing Settings route, with the
+        // exact hold disclosure and explicit residual-risk acknowledgement, before
+        // authorizing the next attempt.
+        navigation_stage(session.driver(), &project_id, &task_id, Step::RecoveryHold, async {
+            ui::visible(session.driver(), "[data-testid=\"nav-settings\"]")
+                .await?
+                .click()
+                .await?;
+            let hold = ui::visible(
+                session.driver(),
+                "[data-testid^=\"resource-recovery-hold-\"]",
+            )
+            .await?;
+            let hold_text = hold.prop("textContent").await?.unwrap_or_default();
+            for fact in [&worktree, "output \"abandoned\"", "managed termination confirmed"] {
+                if !hold_text.contains(fact) {
+                    bail!("the recovery route omits {fact:?}: {hold_text}");
+                }
+            }
+            driver_click(
+                session.driver(),
+                "[data-testid^=\"resource-recovery-acknowledge-\"]",
+            )
+            .await?;
+            driver_click(
+                session.driver(),
+                "[data-testid^=\"resource-recovery-accept-\"]",
+            )
+            .await?;
+            // The acceptance is asynchronous: the page lists the holds again only
+            // after the backend has recorded it.
+            await_no_resource_holds(session.driver()).await?;
+            Ok(())
         })
-        .count();
-    if runs_started_2 != 1 || !kinds.contains(&"new_attempt_authorized") {
-        bail!("the timeline does not show one authorization and one new run: {kinds:?}");
-    }
-    if repository.branch_tip(&branch)?.as_deref() != Some(before_tip.as_str()) {
-        bail!("starting the new attempt changed the branch tip");
-    }
-    if std::fs::read_to_string(Path::new(&worktree).join("preserved-uncommitted.txt"))
-        .ok()
-        .as_deref()
-        != Some(fake_agent::WORK_CONTENT)
-    {
-        bail!("starting the new attempt changed the preserved checkout");
-    }
-    if coding_runs(&agent)? != 2 {
-        bail!("the new attempt did not launch exactly one new Worker");
-    }
+        .await?;
+        return_to_board(session.driver(), &project_id, &task_id).await?;
+        let task = await_status(
+            session.driver(),
+            &project_id,
+            &task_id,
+            &["backlog", "error", "in_progress"],
+        )
+        .await?;
+        let stage = task
+            .get("worker_handoff")
+            .and_then(|handoff| handoff.get("stage"))
+            .and_then(|stage| stage.get("state"))
+            .and_then(Value::as_str);
+        if stage != Some("recovery_required") {
+            bail!("the interrupted Worker was not held for recovery: {task}");
+        }
+        super::open_drawer(session.driver(), &task_id, &title).await?;
+        let shown = ui::visible(
+            session.driver(),
+            "[data-testid=\"new-attempt-evidence\"]",
+        )
+        .await?
+        .prop("textContent")
+        .await?
+        .unwrap_or_default();
+        for fact in ["Interrupted run: 1", &branch, &worktree] {
+            if !shown.contains(fact) {
+                bail!("the new-attempt evidence omits {fact:?}: {shown}");
+            }
+        }
+        let dirty = ui::visible(session.driver(), "[data-testid=\"new-attempt-dirty\"]")
+            .await?
+            .prop("textContent")
+            .await?
+            .unwrap_or_default();
+        if !dirty.contains("preserved-uncommitted.txt") {
+            bail!("the uncommitted work the attempt would commit is not shown: {dirty}");
+        }
+        let effects = ui::visible(session.driver(), "[data-testid=\"new-attempt-effects\"]")
+            .await?
+            .prop("textContent")
+            .await?
+            .unwrap_or_default();
+        for warning in ["git add -A", "shell commands"] {
+            if !effects.contains(warning) {
+                bail!("the effects of starting omit {warning:?}: {effects}");
+            }
+        }
+        if coding_runs(&agent)? != 1 {
+            bail!("reading the evidence started a Worker");
+        }
 
-    ui::invoke(
-        session.driver(),
-        "stop_task_execution",
-        json!({ "taskId": task_id }),
-    )
-    .await?;
-    let stopped_at = Instant::now();
-    while agent.is_running(second_pid) && stopped_at.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(POLL).await;
+        // Confirmation is explicit: the confirmation opens, its acknowledgement is
+        // required, and only then does the start button act.
+        driver_click(session.driver(), "[data-testid=\"new-attempt-review\"]").await?;
+        ui::visible(session.driver(), "[data-testid=\"new-attempt-confirm\"]").await?;
+        driver_click(session.driver(), "[data-testid=\"new-attempt-acknowledge\"]").await?;
+        record_new_attempt_answers(session.driver()).await?;
+        driver_click(session.driver(), "[data-testid=\"new-attempt-start\"]").await?;
+
+        let launched_at = Instant::now();
+        let second_pid = loop {
+            if let Some(pid) = agent.blocked_pids()?.into_iter().find(|pid| *pid != first_pid) {
+                break pid;
+            }
+            if launched_at.elapsed() > EXECUTION_DEADLINE {
+                let diagnostics = new_attempt_diagnostics(session.driver(), &root, &task_id).await;
+                bail!("the new attempt never launched its provider\n{diagnostics}");
+            }
+            tokio::time::sleep(POLL).await;
+        };
+        let record = read_task_record(&root, &task_id)?;
+        if record.get("new_attempt").is_some() {
+            bail!("the authorization was not consumed by the start that launched");
+        }
+        let activity = record
+            .get("activity")
+            .and_then(toml::Value::as_array)
+            .context("activity timeline is missing")?;
+        let kinds: Vec<&str> = activity
+            .iter()
+            .filter_map(|entry| entry.get("kind")?.get("type")?.as_str())
+            .collect();
+        let runs_started_2 = activity
+            .iter()
+            .filter(|entry| {
+                entry.get("kind").and_then(|k| k.get("type")).and_then(toml::Value::as_str)
+                    == Some("run_started")
+                    && entry.get("kind").and_then(|k| k.get("run")).and_then(toml::Value::as_integer)
+                        == Some(2)
+            })
+            .count();
+        if runs_started_2 != 1 || !kinds.contains(&"new_attempt_authorized") {
+            bail!("the timeline does not show one authorization and one new run: {kinds:?}");
+        }
+        if repository.branch_tip(&branch)?.as_deref() != Some(before_tip.as_str()) {
+            bail!("starting the new attempt changed the branch tip");
+        }
+        if std::fs::read_to_string(Path::new(&worktree).join("preserved-uncommitted.txt"))
+            .ok()
+            .as_deref()
+            != Some(fake_agent::WORK_CONTENT)
+        {
+            bail!("starting the new attempt changed the preserved checkout");
+        }
+        if coding_runs(&agent)? != 2 {
+            bail!("the new attempt did not launch exactly one new Worker");
+        }
+
+        ui::invoke(
+            session.driver(),
+            "stop_task_execution",
+            json!({ "taskId": task_id }),
+        )
+        .await?;
+        let stopped_at = Instant::now();
+        while agent.is_running(second_pid) && stopped_at.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(POLL).await;
+        }
+        if agent.is_running(second_pid) {
+            bail!("the product's Stop returned but the new attempt's provider remained alive");
+        }
+        Ok(())
     }
-    if agent.is_running(second_pid) {
-        bail!("the product's Stop returned but the new attempt's provider remained alive");
-    }
+    .await;
     context
-        .close_session(session, "new-attempt-decision", &closed)
+        .close_session_with(session, "new-attempt-decision", outcome)
         .await?;
 
     // A restart after the new run was stopped holds it for a person again and
     // launches nothing: the decision was consumed, and a new one is required.
     let session = context.start_session("new-attempt-restart").await?;
-    let task = await_status(
-        session.driver(),
-        &project_id,
-        &task_id,
-        &["backlog", "error", "in_progress"],
+    let outcome: Result<()> = async {
+        let task = await_status(
+            session.driver(),
+            &project_id,
+            &task_id,
+            &["backlog", "error", "in_progress"],
+        )
+        .await?;
+        let handoff = task
+            .get("worker_handoff")
+            .context("the new attempt's handoff disappeared")?;
+        if handoff.get("run").and_then(Value::as_u64) != Some(2)
+            || handoff
+                .get("stage")
+                .and_then(|stage| stage.get("state"))
+                .and_then(Value::as_str)
+                != Some("recovery_required")
+        {
+            bail!("the stopped new attempt was not held for recovery after restart: {handoff}");
+        }
+        if coding_runs(&agent)? != 2 {
+            bail!("restart launched a Worker that was not authorized");
+        }
+        navigation_stage(
+            session.driver(),
+            &project_id,
+            &task_id,
+            Step::ConfirmBoard,
+            confirm_project_board(session.driver(), &project_id),
+        )
+        .await?;
+        super::open_drawer(session.driver(), &task_id, &title).await?;
+        ui::visible(session.driver(), "[data-testid=\"new-attempt-panel\"]").await?;
+        Ok(())
+    }
+    .await;
+    context
+        .close_session_with(session, "new-attempt-restart", outcome)
+        .await
+}
+
+async fn await_no_resource_holds(driver: &WebDriver) -> Result<()> {
+    let started = Instant::now();
+    while super::count(driver, "[data-testid^=\"resource-recovery-hold-\"]").await? != 0 {
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!("Settings still lists a resource hold after its risk was accepted");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
+}
+
+/// Select the Project in the rail and return to its board.
+async fn return_to_board(driver: &WebDriver, project_id: &str, task_id: &str) -> Result<()> {
+    navigation_stage(driver, project_id, task_id, Step::SelectProject, async {
+        ui::visible(driver, &format!("[data-testid=\"rail-project-{project_id}\"]"))
+            .await?
+            .click()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    // The click leaves the pointer on the Project Rail, whose expanded overlay
+    // covers the Sidebar; `open_nav` releases it before clicking.
+    navigation_stage(
+        driver,
+        project_id,
+        task_id,
+        Step::OpenNav,
+        open_nav(driver, "dashboard", KANBAN_BOARD),
     )
     .await?;
-    let handoff = task
-        .get("worker_handoff")
-        .context("the new attempt's handoff disappeared")?;
-    if handoff.get("run").and_then(Value::as_u64) != Some(2)
-        || handoff
-            .get("stage")
-            .and_then(|stage| stage.get("state"))
-            .and_then(Value::as_str)
-            != Some("recovery_required")
-    {
-        bail!("the stopped new attempt was not held for recovery after restart: {handoff}");
+    navigation_stage(
+        driver,
+        project_id,
+        task_id,
+        Step::ConfirmBoard,
+        confirm_project_board(driver, project_id),
+    )
+    .await
+}
+
+/// Negative control for [`return_to_board`]: the Dashboard click is swallowed,
+/// so the board does not open. The failure must keep its cause, name the stage
+/// in the published diagnostics, and leave a screenshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_board_that_does_not_open_is_reported_at_its_navigation_stage() {
+    let context = TestContext::new("worker_recovery_blocked_board").expect("harness setup");
+    let result = blocked_board_journey(&context).await;
+    context.finish(result);
+}
+
+async fn blocked_board_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let agent = FakeAgent::install(&root)?;
+    context.set_child_env("PATH", agent.path_value());
+    context.set_child_env(fake_agent::MARKER_DIR_VAR, agent.marker_dir());
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+
+    let session = context.start_session("blocked-board").await?;
+    let mut ids = None;
+    let outcome: Result<()> = async {
+        let driver = session.driver();
+        let project_id = register_project(driver, &repository).await?;
+        let (task_id, _) = create_task(driver, &project_id, "Blocked board", &[]).await?;
+        // A reload puts the new Project in the rail. Settings is then opened as
+        // the recovery journey opens it.
+        driver.refresh().await?;
+        ui::assert_frontend_is_real(driver).await?;
+        driver_click(driver, "[data-testid=\"nav-settings\"]").await?;
+        ui::visible(driver, "[data-testid^=\"settings-tab-\"]").await?;
+        driver
+            .execute(
+                r#"window.addEventListener('click', (event) => {
+                    if (event.target.closest('[data-testid="nav-dashboard"]')) {
+                        event.stopImmediatePropagation();
+                        event.preventDefault();
+                    }
+                }, true);"#,
+                vec![],
+            )
+            .await?;
+        ids = Some((project_id.clone(), task_id.clone()));
+        return_to_board(driver, &project_id, &task_id).await
     }
-    if coding_runs(&agent)? != 2 {
-        bail!("restart launched a Worker that was not authorized");
-    }
-    super::open_drawer(session.driver(), &task_id, &title).await?;
-    ui::visible(session.driver(), "[data-testid=\"new-attempt-panel\"]").await?;
+    .await;
+    // The expected navigation error must not hide a failed teardown, so closing
+    // the session has to succeed before that error is examined.
     context
-        .close_session(session, "new-attempt-restart", &closed)
+        .close_session(session, "blocked-board", &outcome)
+        .await?;
+    let Err(error) = outcome else {
+        bail!("the board opened although its click was swallowed");
+    };
+    let Some((project_id, task_id)) = ids else {
+        return Err(error);
+    };
+
+    if !format!("{error:#}").contains("did not render") {
+        bail!("the navigation failure lost its original cause: {error:#}");
+    }
+    let artifacts = context.artifacts_dir();
+    card_diagnostics::write_if_present(artifacts, &error)?;
+    let written = std::fs::read_to_string(artifacts.join(card_diagnostics::FILE_NAME))?;
+    let trail: Value = serde_json::from_str(&written)?;
+    let page = &trail["page"];
+    if trail["step"] != "open_nav"
+        || page["board_present"] != false
+        || page["settings_present"] != true
+        || page["expected_project_in_rail"] != true
+        || page["expected_project_selected"] != true
+    {
+        bail!("the diagnostics do not describe a board that did not open: {written}");
+    }
+    if written.contains(&project_id) || written.contains(&task_id) {
+        bail!("the diagnostics copied an id: {written}");
+    }
+    let screenshot = std::fs::read(artifacts.join("blocked-board-screenshot.png"))
+        .context("the failure left no screenshot")?;
+    if !screenshot.starts_with(b"\x89PNG") {
+        bail!("the failure screenshot is not a PNG");
+    }
+    Ok(())
+}
+
+/// Wait until the board is on screen and the rail marks this Project as the
+/// selected one. The board renders only once its Tasks have loaded.
+async fn confirm_project_board(driver: &WebDriver, project_id: &str) -> Result<()> {
+    ui::visible(driver, KANBAN_BOARD)
         .await
+        .context("the Task board is not open")?;
+    ui::visible(driver, &format!("[data-testid=\"rail-project-{project_id}\"].active"))
+        .await
+        .context("the board's Project is not the selected one")?;
+    Ok(())
 }
 
 /// The coding runs the fake provider has seen: runs that carried a prompt and
