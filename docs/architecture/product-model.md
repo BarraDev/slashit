@@ -430,15 +430,30 @@ layers are shown apart, and confirming is a human action in the app.
   cherry-pick or squash) is judged by content: the base side must not take back,
   in the merge commit or in any base commit that reached the head after approval
   (by a merge or a fast-forward), a line the approval added or removed exactly
-  once, or a whole file. Repeated lines are not evidence, so a revert made only
+  once, a file mode the approval set (judged apart from the content, which may
+  have evolved), or a whole file. An approved path that is not valid UTF-8, and
+  that the head changed after approval, refuses because its history cannot be
+  searched. Repeated lines are not evidence, so a revert made only
   of repeated lines is not detected.
 - **Local work.** Uncommitted or unmerged local work refuses whatever anyone
   says about its value.
 - **Confirmation.** It is bound to the pull request, the commits, the base
-  branch and bases of the proof, the Task branch tip, the Human Review arrival
-  and the exact assessment shown. A change to any of them needs a new preview.
-  The Task records which assessment and warning were shown; a warning blocks
-  nothing.
+  branch and bases of the proof, the Task branch tip, the Task Checkout's commit
+  and `HEAD`, the Human Review arrival and the exact assessment shown. A change
+  to any of them needs a new preview. A warning blocks nothing.
+- **The Checkout through removal.** The verified `HEAD` is held with Git's ref
+  lock until the Checkout is removed, so Git cannot switch or commit there; a
+  Checkout that changed first is refused and kept. A `git checkout` attempted
+  while it is held can still rewrite files before failing, and Git's removal
+  then keeps the dirty Checkout. A process that ignores Git's locks is not
+  stopped.
+- **The record of what was shown** is written before the Task is finished, to
+  `delivery-acknowledgments/<task-id>.json` in SlashIt's data directory: the
+  confirmed identities, the assessment's version and author, and the warning. A
+  version distinguishes readable content, not each reason an assessment was
+  unavailable. It is not on the Task board, whose readers refuse fields they do
+  not declare, so it does not appear on the timeline, travel with a Project's
+  state or export. The board says whether the Task was finished.
 - **Functional assessment, which informs.** A coordinator or reviewer writes
   `delivery-assessments/<task-id>.json` in SlashIt's data directory (the
   preview shows the full path when there is none). Without it, the result is

@@ -445,6 +445,10 @@ pub struct EvolvedAcknowledgment {
     #[serde(default)]
     pub task_branch_tip: Option<String>,
     pub review_arrival: u32,
+    #[serde(default)]
+    pub checkout_head: Option<String>,
+    #[serde(default)]
+    pub checkout_ref: Option<String>,
     pub assessment_version: String,
 }
 

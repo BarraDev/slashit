@@ -104,8 +104,6 @@ fn every_activity_kind() -> Vec<Kind> {
             approved_commit: commit('c'),
             published_commit: Some(commit('d')),
             differing_paths: 3,
-            assessment: Some("sha256:abc by reviewer".into()),
-            reservation: Some("functional result not verified".into()),
         },
         Kind::Cancelled {
             reason: "obsolete".into(),

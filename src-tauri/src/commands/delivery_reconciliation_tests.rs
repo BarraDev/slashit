@@ -1697,6 +1697,8 @@ fn acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
         merge_commit: f.merge.clone(),
         task_branch_tip: Some(f.approved.clone()),
         review_arrival: 1,
+        checkout_head: Some(f.approved.clone()),
+        checkout_ref: Some(format!("refs/heads/{}", f.branch)),
     }
 }
 
@@ -2530,23 +2532,11 @@ async fn a_changed_assessment_or_identity_needs_a_new_preview() {
     // The warning blocks nothing, and what was shown is on the record.
     let done = confirm(shown.clone()).await.expect("acknowledged");
     assert_eq!(done.status, TaskStatus::Done);
-    let (assessment, reservation) = done
-        .activity
-        .iter()
-        .find_map(|entry| match &entry.kind {
-            ActivityKind::MergedDeliveryAcknowledged {
-                assessment,
-                reservation,
-                ..
-            } => Some((assessment.clone(), reservation.clone())),
-            _ => None,
-        })
-        .expect("recorded");
-    assert_eq!(
-        assessment,
-        Some(format!("{} by reviewer", shown.assessment_version))
-    );
-    assert!(reservation.unwrap().contains("R2"));
+    let record = std::fs::read(acknowledgment_record(&f.state, f.task_id)).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["assessment_version"], shown.assessment_version.as_str());
+    assert_eq!(record["assessment_author"], "reviewer");
+    assert!(record["warning"].as_str().unwrap().contains("R2"), "{record}");
 }
 
 /// PR #421 itself, from this repository's own objects: the base advanced
@@ -2569,7 +2559,7 @@ async fn pr_421_is_content_equivalent_and_nothing_approved_was_taken_back() {
         review_arrival: 11,
     };
     let task = create_test_task_full("pr421", Uuid::new_v4(), TaskStatus::PrCreated, 0);
-    let (differences, _, proof) = verify_evolved(repo, &task, &plan).await.expect("proven");
+    let (differences, _, proof) = verify_evolved(repo, &task, &plan, None).await.expect("proven");
     println!("{proof:#?}\n{} differing paths", differences.len());
     assert_eq!(proof.mode, rules::ProofMode::ComposedContent);
     assert_eq!(proof.composed_tree.as_ref(), Some(&proof.integrated_tree));
@@ -2581,4 +2571,256 @@ async fn pr_421_is_content_equivalent_and_nothing_approved_was_taken_back() {
         rules::Recommendation::NothingReportedLeftOut,
         "{assessment:#?}"
     );
+}
+
+// ---- File modes, paths and the Checkout's identity ----
+
+/// `commit`'s tree after `edit` changed a detached checkout of it.
+fn tree_edited(f: &Fixture, commit: &str, edit: impl FnOnce(&Path)) -> String {
+    let dir = f._tmp.path().join(format!("edit-{}", Uuid::new_v4()));
+    git(&f.repo, &["worktree", "add", "-q", "--detach", dir.to_str().unwrap(), commit]);
+    edit(&dir);
+    let tree = git(&dir, &["write-tree"]);
+    git(&f.repo, &["worktree", "remove", "--force", dir.to_str().unwrap()]);
+    tree
+}
+
+/// Make what the Task Checkout now holds the approved commit, with a follow-up
+/// on another path as the merged head.
+async fn approve_checkout(f: &mut Fixture, message: &str) {
+    git(&f.worktree, &["commit", "-q", "-m", message]);
+    f.approved = git(&f.worktree, &["rev-parse", "HEAD"]);
+    let tree = tree_with(f, &f.approved, "c.txt", Some("c\n"));
+    f.head = commit_tree(f, &tree, &[&f.approved]);
+    hold_head(f).await;
+    let mut tasks = f.state.task.tasks.write().await;
+    let task = tasks.get_mut(&f.task_id).unwrap();
+    task.human_review.record_arrival();
+    task.human_review
+        .approve(Some(f.approved.clone()), chrono::Utc::now());
+}
+
+fn mode_of(f: &Fixture, commit: &str, path: &str) -> String {
+    git(&f.repo, &["ls-tree", commit, "--", path])[..6].to_string()
+}
+
+#[tokio::test]
+async fn an_executable_bit_the_base_took_back_is_refused_when_the_text_evolved() {
+    // A script the approval added, and one that was already in the Task base.
+    for script in ["a.txt", "README.md"] {
+        for revert_merged_into_head in [false, true] {
+            let mut f = fixture(Followup::OtherPath).await;
+            git(&f.worktree, &["update-index", "--chmod=+x", script]);
+            git(&f.worktree, &["checkout-index", "-f", script]);
+            approve_checkout(&mut f, "make it executable").await;
+            let copy = land_on_base_and_merge_into_head(&mut f, &Landed::Whole).await;
+            // The head changes the script's text and keeps its mode.
+            let text = tree_edited(&f, &f.head, |dir| {
+                std::fs::write(dir.join(script), "evolved\n").unwrap();
+                git(dir, &["add", "-A"]);
+            });
+            f.head = commit_tree(&f, &text, &[&f.head]);
+            hold_head(&f).await;
+            let evolved = f.head.clone();
+
+            // Control: the base keeps the approved mode.
+            let kept = tree_with(&f, &copy, "main-only.txt", Some("m\n"));
+            let kept = commit_tree(&f, &kept, &[&copy]);
+            squash_head_onto(&mut f, &kept).await;
+            assert_eq!(mode_of(&f, &f.merge, script), "100755");
+            preview(&f).await.expect("control: the mode survived");
+
+            let plain = tree_edited(&f, &copy, |dir| {
+                git(dir, &["update-index", "--chmod=-x", script]);
+            });
+            let reverted = commit_tree(&f, &plain, &[&copy]);
+            if revert_merged_into_head {
+                let tree = git(&f.repo, &["merge-tree", "--write-tree", &evolved, &reverted]);
+                f.head = commit_tree(&f, &tree, &[&evolved, &reverted]);
+                hold_head(&f).await;
+            }
+            squash_head_onto(&mut f, &reverted).await;
+            assert_eq!(mode_of(&f, &f.merge, script), "100644");
+            assert_preview_refused(&f, "may have been reverted").await;
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reverted_file_whose_name_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::OsStr::from_bytes(b"tool\xff.sh");
+    let mut f = fixture(Followup::OtherPath).await;
+    std::fs::write(f.worktree.join(name), "tool\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "add a tool").await;
+    let copy = land_on_base_and_merge_into_head(&mut f, &Landed::Whole).await;
+    let merged = f.head.clone();
+
+    // The base takes back only that file, and the head merges the revert.
+    let without = tree_edited(&f, &copy, |dir| {
+        std::fs::remove_file(dir.join(name)).unwrap();
+        git(dir, &["add", "-A"]);
+    });
+    let reverted = commit_tree(&f, &without, &[&copy]);
+    let tree = git(&f.repo, &["merge-tree", "--write-tree", &merged, &reverted]);
+    f.head = commit_tree(&f, &tree, &[&merged, &reverted]);
+    hold_head(&f).await;
+    squash_head_onto(&mut f, &reverted).await;
+    assert_eq!(tree_of(&f, &f.head), tree_of(&f, &f.merge));
+    assert_preview_refused(&f, "not valid UTF-8").await;
+}
+
+/// A clean commit outside the merged head that another branch names, so that
+/// removing a Checkout detached on it would lose no commit.
+fn commit_elsewhere(f: &Fixture) -> String {
+    let tree = tree_with(f, &f.approved, "elsewhere.txt", Some("e\n"));
+    let elsewhere = commit_tree(f, &tree, &[&f.approved]);
+    git(&f.repo, &["branch", "elsewhere", &elsewhere]);
+    elsewhere
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkout_that_moves_after_verification_is_refused_and_kept() {
+    for point in [PausePoint::AfterVerify, PausePoint::AfterPrepare] {
+        for acknowledged in [true, false] {
+            let f = fixture(if acknowledged {
+                Followup::AdvancedBase
+            } else {
+                Followup::OtherPath
+            })
+            .await;
+            let elsewhere = commit_elsewhere(&f);
+            let shown = match acknowledged {
+                true => Some(preview(&f).await.expect("proven").acknowledgment),
+                false => None,
+            };
+            let before = serde_json::to_value(f.task().await).unwrap();
+            let pause = pause_at(&f, point);
+            let (state, id, observed) = (f.state.clone(), f.task_id, f.merged());
+            let run = tokio::spawn(async move {
+                reconcile_merged_with(&state, id, PR, &observed, shown.as_ref()).await
+            });
+            reached(&pause).await;
+            git(&f.worktree, &["checkout", "-q", "--detach", &elsewhere]);
+            pause.resume.notify_one();
+
+            let err = bounded(run).await.expect_err("refused");
+            assert!(err.contains("Task Checkout changed"), "{point:?}: {err}");
+            assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
+            assert_eq!(f.tip(), f.approved, "the Task ref is intact");
+            assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), elsewhere);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_that_moves_after_the_preview_needs_a_new_preview() {
+    let f = fixture(Followup::AdvancedBase).await;
+    let shown = preview(&f).await.expect("proven").acknowledgment;
+    let base = f.task().await.base_commit.unwrap();
+    // Contained in the merged head, so only the binding can tell.
+    git(&f.worktree, &["checkout", "-q", "--detach", &base]);
+    let before = untouched(&f).await;
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&shown))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no longer match"), "{err}");
+    assert_eq!(untouched(&f).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_cannot_move_the_checkout_head_while_the_task_is_finished() {
+    for switching in [false, true] {
+        let f = fixture(Followup::AdvancedBase).await;
+        let elsewhere = commit_elsewhere(&f);
+        let shown = preview(&f).await.expect("proven").acknowledgment;
+        let pause = pause_at(&f, PausePoint::CheckoutHeld);
+        let (state, id, observed) = (f.state.clone(), f.task_id, f.merged());
+        let run = tokio::spawn(async move {
+            reconcile_merged_with(&state, id, PR, &observed, Some(&shown)).await
+        });
+        reached(&pause).await;
+        let moved = match switching {
+            false => try_git(&f.worktree, &["commit", "-q", "--allow-empty", "-m", "late"]),
+            true => try_git(&f.worktree, &["checkout", "-q", "--detach", &elsewhere]),
+        };
+        assert!(!moved, "HEAD is locked");
+        assert_eq!(git(&f.worktree, &["rev-parse", "HEAD"]), f.approved);
+        pause.resume.notify_one();
+
+        let finished = bounded(run).await;
+        if switching {
+            // Git rewrites the files before it fails to move HEAD, so its own
+            // removal then keeps the dirty Checkout.
+            let err = finished.expect_err("kept");
+            assert!(err.contains("was kept"), "{err}");
+            assert!(f.worktree.join("elsewhere.txt").is_file());
+            assert_eq!(f.task().await.status, TaskStatus::PrCreated);
+        } else {
+            assert_eq!(finished.expect("finished").status, TaskStatus::Done);
+            assert!(!f.worktree.exists(), "the verified Checkout was removed");
+        }
+    }
+}
+
+/// The acknowledged entry as SlashIt 0.0.5 reads it: these fields and no other.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct PreviousAcknowledged {
+    r#type: String,
+    number: u32,
+    merged_head: String,
+    merge_commit: String,
+    approved_commit: String,
+    #[serde(default)]
+    published_commit: Option<String>,
+    differing_paths: u32,
+}
+
+#[tokio::test]
+async fn the_written_board_stays_readable_by_the_previous_release() {
+    for caveat in [false, true] {
+        let f = fixture(Followup::AdvancedBase).await;
+        let classification = if caveat { "residual" } else { "delivered" };
+        write_assessment(
+            &f,
+            &supply(
+                &f,
+                serde_json::json!([{"requirement": "R2", "classification": classification,
+                    "evidence": ["review note"]}]),
+            )
+            .to_string(),
+        );
+        let shown = preview(&f).await.expect("proven").acknowledgment;
+        let done = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&shown))
+            .await
+            .expect("acknowledged");
+
+        let path = f.state.paths.config_dir().join("tasks");
+        let board = std::fs::read_to_string(path.join(format!("{}.toml", done.project_id))).unwrap();
+        // For checking the same file against a build of the previous release.
+        if let Ok(dir) = std::env::var("SLASHIT_KEEP_BOARD") {
+            std::fs::write(Path::new(&dir).join(format!("caveat-{caveat}.toml")), &board).unwrap();
+        }
+        let board: toml::Value = toml::from_str(&board).unwrap();
+        let entry = board["tasks"][0]["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["kind"].clone())
+            .find(|kind| kind["type"].as_str() == Some("merged_delivery_acknowledged"))
+            .expect("recorded");
+        <PreviousAcknowledged as serde::Deserialize>::deserialize(entry).expect("the previous reader accepts it");
+
+        // What was shown is still on record, beside the board.
+        let record = std::fs::read(acknowledgment_record(&f.state, f.task_id)).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["merge_commit"], f.merge.as_str());
+        assert_eq!(record["assessment_version"], shown.assessment_version.as_str());
+        assert_eq!(record["assessment_author"], "reviewer");
+        assert_eq!(record["warning"].as_str().is_some(), caveat, "{record}");
+    }
 }

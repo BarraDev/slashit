@@ -89,6 +89,13 @@ pub struct EvolvedAcknowledgment {
     /// The Human Review arrival as previewed.
     #[serde(default)]
     pub review_arrival: u32,
+    /// The commit the Task Checkout had checked out as previewed, `None` when
+    /// there was no Checkout.
+    #[serde(default)]
+    pub checkout_head: Option<String>,
+    /// The ref its `HEAD` named, `HEAD` itself when detached.
+    #[serde(default)]
+    pub checkout_ref: Option<String>,
     /// The exact functional assessment shown: a content hash, `none` or
     /// `unreadable`. It informs the person and authorizes nothing.
     #[serde(default)]

@@ -381,13 +381,6 @@ pub enum Kind {
         #[serde(default)]
         published_commit: Option<String>,
         differing_paths: u32,
-        /// The functional assessment the person was shown: its content hash
-        /// and author, or `none`. Information only, never an authorization.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        assessment: Option<String>,
-        /// The warning shown with it, if there was one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reservation: Option<String>,
     },
     /// A person cancelled the Task. Nothing was delivered. `branch_tip` is
     /// the commit the Task branch kept, when it has one.
@@ -1132,8 +1125,6 @@ fn kind_detail(kind: &Kind) -> Option<String> {
             approved_commit,
             published_commit,
             differing_paths,
-            assessment,
-            reservation,
         } => {
             let short = |c: &str| c.chars().take(12).collect::<String>();
             Some(format!(
@@ -1149,11 +1140,7 @@ fn kind_detail(kind: &Kind) -> Option<String> {
                         .to_string(),
                 },
                 if *differing_paths == 1 { "" } else { "s" }
-            ) + &assessment.as_ref().map_or_else(String::new, |shown| {
-                format!(" Assessment shown: {shown}.")
-            }) + &reservation.as_ref().map_or_else(String::new, |warning| {
-                format!(" Warning shown: {warning}.")
-            }))
+            ))
         }
         Kind::Cancelled { reason, branch_tip } | Kind::Superseded { reason, branch_tip, .. } => {
             let mut detail = format!("Nothing was delivered. {reason}");
