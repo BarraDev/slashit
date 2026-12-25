@@ -403,6 +403,9 @@ pub async fn sync_pr_review_replies(
 pub struct ReconciledPrReview {
     pub plan: crate::models::task::PrReviewPlan,
     pub reply_stages: Vec<FixReplyStage>,
+    /// Why the pull request could not be checked. `plan` then holds what an
+    /// earlier check recorded.
+    pub refusal: Option<String>,
 }
 
 /// Makes the stored plan agree with the task branch and the pull request as they

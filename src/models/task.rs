@@ -650,7 +650,9 @@ impl PrReviewPlan {
     /// Takes from `stored` what only the backend writes: which fixes are made,
     /// which commit carries each, whether it is on the pull request, its tests and
     /// its reply. The person's own unsaved decisions, approvals, notes and
-    /// instructions stay. Refused (`false`) when `stored` is another analysis.
+    /// instructions stay. The instruction revision is taken only when both hold the
+    /// same instructions, so a copy that would undo a newer edit is still refused.
+    /// Refused (`false`) when `stored` is another analysis.
     pub fn adopt_delivery(&mut self, stored: &PrReviewPlan) -> bool {
         let same = self.generated_at == stored.generated_at
             && self.pr_url == stored.pr_url
@@ -674,6 +676,14 @@ impl PrReviewPlan {
         }
         self.last_apply = stored.last_apply.clone();
         self.fixed_content = stored.fixed_content.clone();
+        let same_instructions = self
+            .items
+            .iter()
+            .zip(&stored.items)
+            .all(|(a, b)| a.proposed_change_override == b.proposed_change_override);
+        if same_instructions {
+            self.human_edit_revision = stored.human_edit_revision;
+        }
         true
     }
 

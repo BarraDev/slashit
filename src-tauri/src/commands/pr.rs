@@ -3729,8 +3729,8 @@ pub async fn address_pr_review_inner(
                             // Weighed against the commit that took the
                             // checkout and not there. An item left without a
                             // commit has nothing more to wait for: it is
-                            // unproven, gets no reply, and a later Apply makes
-                            // the fix again.
+                            // unproven, gets no reply, and is made again only
+                            // when a person asks for it (`remake_unproven`).
                             Survival::Absent => {
                                 item.fix_effect = None;
                                 item.fix_test_evidence = None;
@@ -3754,8 +3754,9 @@ pub async fn address_pr_review_inner(
                     }
                     let note = format!(
                         "the changes made by some review fixes are no longer in the task checkout, \
-                         so no commit carries them and they get no reply; a later apply makes \
-                         them again.{unpushed_replies_note}"
+                         so no commit carries them and they get no reply. Applying again does not \
+                         make them again unless \"Make unattributed fixes again\" is \
+                         ticked.{unpushed_replies_note}"
                     );
                     // Informational only: not a push error (nothing failed,
                     // and a push error would hide the delivery status and
@@ -4424,8 +4425,8 @@ async fn delivered_against_remote(
         // An item is left with a way out when its evidence can never prove
         // anything: the branch has the commit and the change is gone from it,
         // or the commit can never reach the remote because this repository's
-        // branch no longer contains it (amended, rebased away). The next
-        // Apply then makes the fix again. A verdict of `Unknown` (Git could
+        // branch no longer contains it (amended, rebased away). An Apply
+        // asked to (`remake_unproven`) then makes the fix again. A verdict of `Unknown` (Git could
         // not be asked) keeps everything: it says nothing.
         let hopeless = if on_remote {
             verdict == Survival::Absent
@@ -4601,6 +4602,9 @@ async fn sync_working_dir(state: &crate::AppState, task_uuid: Uuid) -> Result<St
 pub struct ReconciledPrReview {
     pub plan: PrReviewPlan,
     pub reply_stages: Vec<FixReplyStage>,
+    /// Why this read could not establish what the pull request holds. The plan
+    /// then keeps what an earlier read recorded, which is not confirmed now.
+    pub refusal: Option<String>,
 }
 
 /// Makes the Task's review plan agree with its branch and its pull request:
@@ -4640,8 +4644,8 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         return Ok(None);
     }
     // Read without the Task's lease, which a slow remote would otherwise hold
-    // against the person's own actions. The write below is refused if anything
-    // changed the plan meanwhile.
+    // against the person's own actions. The result is refused below, written or
+    // not, if anything changed the plan meanwhile.
     let working_dir = sync_working_dir(state, task_uuid).await?;
     let mut plan = stored.clone();
     plan.backfill_lifecycle_from_last_apply();
@@ -4671,11 +4675,15 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         item.fix_commit = seen.fix_commit.clone();
         item.fix_uncommitted = seen.fix_uncommitted;
     }
-    if settled == stored {
-        return Ok(Some(ReconciledPrReview { plan: stored, reply_stages }));
-    }
-    let _lease = crate::commands::project::lease_active_task(state, task_uuid).await?;
-    refuse_sync_while_pr_helper_runs(state, task_uuid)?;
+    // With nothing to record no lease is needed, but the plan read before the
+    // remote may be stale by now, and the caller shows what is returned here.
+    let _lease = if settled == stored {
+        None
+    } else {
+        let lease = crate::commands::project::lease_active_task(state, task_uuid).await?;
+        refuse_sync_while_pr_helper_runs(state, task_uuid)?;
+        Some(lease)
+    };
     let unchanged = state.task.tasks.read().await.get(&task_uuid).is_some_and(|now| {
         now.pr_review_plan.as_ref() == Some(&stored)
             && now.review_fix_residue == task.review_fix_residue
@@ -4689,8 +4697,11 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
                 .to_string(),
         );
     }
-    save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, settled.clone()).await?;
-    Ok(Some(ReconciledPrReview { plan: settled, reply_stages }))
+    if settled != stored {
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, settled.clone())
+            .await?;
+    }
+    Ok(Some(ReconciledPrReview { plan: settled, reply_stages, refusal: read.refusal }))
 }
 
 /// Core logic of `sync_pr_review_replies` without a store, for tests that do

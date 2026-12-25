@@ -2226,7 +2226,7 @@ pub struct PrReviewItem {
     /// immediate context removes it.
     /// A false negative is acceptable and a false positive is not. The trees
     /// are ordinary unreferenced Git objects, so once Git prunes them the
-    /// proof is unavailable and the fix is made again.
+    /// proof is unavailable and the fix counts as unproven.
     ///
     /// It is dropped when no commit can carry it: a commit or a finding of
     /// nothing to commit weighed it and it was not there, or the remote
@@ -2290,8 +2290,9 @@ impl PrReviewItem {
     /// or without a commit named: every fix a build from before #96 saved, an
     /// agent that changed nothing, and a fix whose change was found missing
     /// from the commit that took the checkout. Nothing can prove it reached
-    /// the pull request, so it never gets a reply; an Apply makes it again
-    /// once, rather than leaving it stuck.
+    /// the pull request, so it never gets a reply. An Apply makes it again
+    /// only when a person asks for that (`remake_unproven`), because the fix
+    /// may already be in the branch.
     pub fn fix_has_no_provenance(&self) -> bool {
         self.fix_done && self.fix_effect.is_none()
     }

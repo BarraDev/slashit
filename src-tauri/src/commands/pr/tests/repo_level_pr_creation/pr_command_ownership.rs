@@ -9054,6 +9054,13 @@ async fn a_fix_whose_edits_were_discarded_before_a_commit_gets_no_fixed_reply() 
         "the outcome is explained in the summary: {}",
         second.agent_summary
     );
+    assert!(
+        second
+            .agent_summary
+            .contains("does not make them again unless \"Make unattributed fixes again\" is ticked"),
+        "the way to make them again is the opt-in: {}",
+        second.agent_summary
+    );
     assert!(!plan.items[0].reply_posted, "{:?}", plan.items[0]);
     assert!(!remote_branch_has_file(&repo, "review-fix-1.txt"));
 
@@ -12330,6 +12337,7 @@ async fn a_lost_commit_record_is_reconciled_once_and_delivery_only_from_the_remo
     .unwrap();
     let lagging = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
     assert_eq!(lagging.plan, first.plan, "another head on GitHub proves nothing");
+    assert!(lagging.refusal.is_some_and(|why| why.contains("pull request head")));
     std::fs::write(
         claude.gh.with_file_name("pr_head.json"),
         format!("{{\"headRefOid\":\"{tip}\",\"state\":\"OPEN\"}}"),
@@ -12337,11 +12345,68 @@ async fn a_lost_commit_record_is_reconciled_once_and_delivery_only_from_the_remo
     .unwrap();
     let published = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
     assert!(published.plan.items.iter().all(|i| !i.fix_uncommitted && !i.reply_posted), "{published:?}");
+    assert_eq!(published.refusal, None);
     assert_eq!(claude.runs(), runs);
+
+    // A read that fails later keeps the record, and says it is not confirmed.
+    write_executable(&claude.gh, "#!/bin/sh\necho 'no network' >&2\nexit 1\n");
+    let unread = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert_eq!(unread.plan, published.plan);
+    assert!(unread.refusal.is_some(), "{unread:?}");
     let tasks = state.task.tasks.read().await;
     assert_eq!(tasks[&task.id].human_review, approvals, "publication is not an approval");
     assert_eq!(tasks[&task.id].pr_review_plan.as_ref(), Some(&published.plan));
     assert_eq!(plan.items.len(), published.plan.items.len());
+}
+
+/// An instruction is saved while the pull request is being read, and the read
+/// finds nothing to record. The plan from before the save is not returned as the
+/// current one, and the saved instruction stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_changed_during_a_reconciliation_is_not_answered_with_the_old_one() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    apply_on_board(&state, &task, plan, &worktree, tmp.path().join("no-such-jj"), false).await;
+    let settled = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    let again = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert_eq!(again.plan, settled.plan, "nothing is left to record");
+
+    // The next read of the pull request waits until the plan was changed.
+    let real = claude.gh.with_file_name("gh-real");
+    std::fs::rename(&claude.gh, &real).unwrap();
+    let (reading, go) = (tmp.path().join("reading"), tmp.path().join("go"));
+    write_executable(
+        &claude.gh,
+        &format!(
+            "#!/bin/sh\ntouch {reading:?}\nwhile [ ! -f {go:?} ]; do sleep 0.05; done\nexec {real:?} \"$@\"\n"
+        ),
+    );
+    let change = async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !reading.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the pull request is read");
+        let mut tasks = state.task.tasks.write().await;
+        let stored = tasks.get_mut(&task.id).unwrap().pr_review_plan.as_mut().unwrap();
+        stored.items[0].proposed_change_override = Some("saved meanwhile".to_string());
+        stored.human_edit_revision += 1;
+        let changed = stored.clone();
+        drop(tasks);
+        std::fs::write(&go, "").unwrap();
+        changed
+    };
+    let (read, changed) = tokio::join!(reconcile_pr_review_fixes_inner(&state, task.id), change);
+    let refused = read.expect_err("the plan it read is not current");
+    assert!(refused.contains("changed while the pull request was being read"), "{refused}");
+    let next = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert_eq!(next.plan, changed, "the saved instruction stays");
 }
 
 /// Edits no commit holds, and a commit that also holds something else, are not

@@ -634,6 +634,8 @@ pub fn Kanban(
         selected_replies: pr_review_selected_replies,
         generation: RwSignal::new(0_u64),
         stage_refresh: RwSignal::new(0_u64),
+        delivery_read: RwSignal::new(0_u64),
+        delivery_check: RwSignal::new(DeliveryCheck::Reading),
     };
     let on_analyze_pr_comments = Callback::new({
         let project_id = project_id.clone();
@@ -1277,6 +1279,21 @@ struct PrReviewDialog {
     /// Advanced when a change to the stored plan can alter a reply's stage
     /// (for example a test attestation), so the stage summary is read again.
     stage_refresh: RwSignal<u64>,
+    /// Advanced when a read of the pull request starts, or when an operation makes
+    /// an earlier one obsolete. Only the latest read's result is used.
+    delivery_read: RwSignal<u64>,
+    /// What the latest read established about the plan shown.
+    delivery_check: RwSignal<DeliveryCheck>,
+}
+
+/// Whether the stored delivery records were confirmed on the pull request now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeliveryCheck {
+    /// Not read yet.
+    Reading,
+    Confirmed,
+    /// The read failed, for this reason: the records are from an earlier one.
+    Failed(String),
 }
 
 /// The opening an asynchronous PR-review operation started from: the dialog's
@@ -1346,6 +1363,31 @@ impl PrReviewDialog {
             self.plan.set(Some(shown));
         }
         true
+    }
+
+    /// Starts a read of the pull request, which makes every earlier one obsolete.
+    fn begin_delivery_read(self) -> u64 {
+        self.delivery_check.set(DeliveryCheck::Reading);
+        self.delivery_read.update(|n| *n += 1);
+        self.delivery_read.get_untracked()
+    }
+
+    /// Records what `read` established, and reports whether its result may be
+    /// used: a read that is no longer the latest changes nothing.
+    fn settle_delivery_read(self, read: u64, check: DeliveryCheck) -> bool {
+        if self.delivery_read.try_get_untracked() != Some(read) {
+            return false;
+        }
+        self.delivery_check.set(check);
+        true
+    }
+
+    /// Reads the delivery records again after an operation of `opening` that may
+    /// have changed the stored plan, whether or not it succeeded.
+    fn refresh_delivery(self, opening: ReviewOpening) {
+        if self.shows(opening) {
+            self.stage_refresh.update(|n| *n += 1);
+        }
     }
 
     /// Shows the error of a failed attestation of `opening`, and reads the reply
@@ -1591,7 +1633,9 @@ fn PrReviewModal(
     // The plan is reconciled with the task branch and the pull request whenever
     // the dialog opens (which sets `last_apply`), after each Apply and when the
     // publication record changes, so what it shows between Syncs is what was
-    // read. A result for an earlier opening is dropped.
+    // read. Only the latest read is used: an older response could put back a plan
+    // that was changed since. Apply and Sync write the plan themselves and ask for
+    // a new read when they end, so none starts while one runs.
     let reply_stages = RwSignal::new(String::new());
     Effect::new(move |_| {
         let _ = last_apply.get();
@@ -1600,19 +1644,26 @@ fn PrReviewModal(
         let Some(opening) = dialog.opening() else {
             return;
         };
+        let this_read = dialog.begin_delivery_read();
+        if applying.get_untracked() {
+            return;
+        }
         reply_stages.set(String::new());
         spawn_local(async move {
-            if let Ok(Some(read)) = crate::services::pr_service::reconcile_pr_review_fixes(opening.task_id.to_string()).await {
-                if dialog.shows(opening) {
-                    reply_stages.set(crate::services::pr_service::reply_stage_summary(&read.reply_stages).unwrap_or_default());
-                    dialog.adopt_reconciled(opening, read.plan.clone());
-                }
-                let _ = set_tasks.try_update(|tasks| {
-                    if let Some(t) = tasks.iter_mut().find(|t| t.id == opening.task_id) {
-                        t.pr_review_plan = Some(read.plan);
-                    }
-                });
+            let read = crate::services::pr_service::reconcile_pr_review_fixes(opening.task_id.to_string()).await;
+            if !dialog.settle_delivery_read(this_read, delivery_check_of(&read)) {
+                return;
             }
+            let Ok(Some(read)) = read else { return };
+            if dialog.shows(opening) {
+                reply_stages.set(crate::services::pr_service::reply_stage_summary(&read.reply_stages).unwrap_or_default());
+                dialog.adopt_reconciled(opening, read.plan.clone());
+            }
+            let _ = set_tasks.try_update(|tasks| {
+                if let Some(t) = tasks.iter_mut().find(|t| t.id == opening.task_id) {
+                    t.pr_review_plan = Some(read.plan);
+                }
+            });
         });
     });
 
@@ -1735,14 +1786,14 @@ fn PrReviewModal(
                         }
                         // Also when that refresh failed: the fixes were made, and the
                         // dialog must not go on offering them as pending.
-                        if dialog.shows(opening) {
-                            dialog.stage_refresh.update(|n| *n += 1);
-                        }
+                        dialog.refresh_delivery(opening);
                     });
                 }
                 Err(e) => {
                     let msg = format!("Failed to apply PR fixes: {}", e);
                     dialog.report_failure(opening, msg.clone());
+                    // Fixes are saved as they are made, so some may be on record.
+                    dialog.refresh_delivery(opening);
                     toast::error(msg);
                 }
             }
@@ -1767,6 +1818,7 @@ fn PrReviewModal(
                     if dialog.shows(opening) {
                         dialog.adopt_plan(opening, updated);
                         error.set(None);
+                        dialog.refresh_delivery(opening);
                     }
                     toast::success("Agent re-evaluated the questions".to_string());
                 }
@@ -1802,6 +1854,8 @@ fn PrReviewModal(
                             t.pr_review_plan = Some(saved);
                         }
                     });
+                    // A read that began before this save is obsolete.
+                    dialog.refresh_delivery(opening);
                     toast::success("Instructions saved".to_string());
                 }
                 Err(e) => {
@@ -1950,6 +2004,7 @@ fn PrReviewModal(
                                 }
                             });
                         }
+                        dialog.refresh_delivery(opening);
                     });
                 }
                 Err(e) => {
@@ -1957,6 +2012,7 @@ fn PrReviewModal(
                     if dialog.shows(opening) {
                         error.set(Some(msg.clone()));
                     }
+                    dialog.refresh_delivery(opening);
                     toast::error(msg);
                 }
             }
@@ -2060,6 +2116,19 @@ fn PrReviewModal(
                                     </button>
                                 </div>
                             })}
+
+                            {move || {
+                                // Said only where there is a made fix it is about.
+                                let made = plan.with(|p| p.as_ref().is_some_and(|p| p.items.iter().any(|i| i.fix_done)));
+                                match dialog.delivery_check.get() {
+                                    DeliveryCheck::Failed(why) if made => Some(view! {
+                                        <div class="px-3 py-2 rounded-md border border-amber-500/30 bg-amber-500/10 text-xs text-amber-100 break-words" role="status" data-testid="pr-review-delivery-unconfirmed">
+                                            {format!("The fixes could not be checked on the pull request now. What is shown about them is from an earlier check. {why}")}
+                                        </div>
+                                    }),
+                                    _ => None,
+                                }
+                            }}
 
                             {move || {
                                 let text = reply_stages.get();
@@ -2498,14 +2567,34 @@ fn apply_label(pending: usize, unrecorded: usize, dry_run: bool) -> String {
     }
 }
 
+/// What the answer of a reconciliation says about the delivery records shown.
+fn delivery_check_of(
+    read: &Result<Option<crate::services::pr_service::ReconciledPrReview>, String>,
+) -> DeliveryCheck {
+    match read {
+        Ok(Some(read)) => match &read.refusal {
+            None => DeliveryCheck::Confirmed,
+            Some(why) => DeliveryCheck::Failed(why.clone()),
+        },
+        Ok(None) => DeliveryCheck::Failed("This review is not for the task's current pull request.".to_string()),
+        Err(e) => DeliveryCheck::Failed(e.clone()),
+    }
+}
+
 /// The badge of a made fix that has no reply yet: its text, its color classes
 /// and what it means. Each state is worded apart, and only a remote read says
-/// the fix is on the pull request.
-fn fix_badge(state: FixState, commit: Option<&str>, auto_push: bool) -> (String, &'static str, &'static str) {
+/// the fix is on the pull request: without one now (`confirmed`), a stored
+/// `Verified` is shown as an earlier result.
+fn fix_badge(state: FixState, commit: Option<&str>, auto_push: bool, confirmed: bool) -> (String, &'static str, &'static str) {
     let short = commit.map(|c| c.get(..7).unwrap_or(c)).unwrap_or_default();
     let amber = "bg-amber-500/15 text-amber-300";
     let red = "bg-red-500/15 text-red-300";
     match state {
+        FixState::Verified if !confirmed => (
+            format!("Fixed in {short} · PR not confirmed now"),
+            amber,
+            "An earlier check found this fix on the pull request's branch. That is not confirmed now.",
+        ),
         FixState::Verified => (
             format!("✓ Fixed in {short} · ⚠ Reply pending"),
             amber,
@@ -2880,7 +2969,7 @@ fn review_item_read_only(item: PrReviewItem, row: ReviewRow) -> AnyView {
 }
 
 fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
-    let ReviewRow { key, plan, busy, item_status, auto_push, publication, .. } = row;
+    let ReviewRow { key, plan, busy, item_status, auto_push, publication, dialog, .. } = row;
     let comment_id = item.comment_id;
     let related = plan.get_untracked()
         .and_then(|p| comment_id.and_then(|id| p.comments.into_iter().find(|c| c.id == Some(id))));
@@ -3048,7 +3137,8 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                                             }.into_any()
                                         } else if fix_done_init {
                                             let state = fix_item.fix_state(publication.get().as_ref());
-                                            let (label, colors, hint) = fix_badge(state, fix_item.fix_commit.as_deref(), auto_push.get());
+                                            let confirmed = dialog.delivery_check.with(|c| *c == DeliveryCheck::Confirmed);
+                                            let (label, colors, hint) = fix_badge(state, fix_item.fix_commit.as_deref(), auto_push.get(), confirmed);
                                             view! {
                                                 <span
                                                     class=format!("inline-flex items-center gap-1 px-1.5 py-0.5 rounded {colors} font-medium text-[10px]")
@@ -4415,7 +4505,7 @@ mod tests {
     use super::adopt_move_activity;
     use super::comment_copy_text;
     use crate::models::task::{PrCommentKind, PrReviewComment};
-    use super::{delivered_reply_fix, reply_offered, test_evidence_text};
+    use super::{delivered_reply_fix, reply_offered, test_evidence_text, DeliveryCheck, FixState};
     use super::{drop_target_position, is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
     use crate::components::done_window;
     use crate::components::task_sort::{compare_tasks, SortDirection, SortField, TaskSort};
@@ -4527,6 +4617,8 @@ mod tests {
             selected_replies: RwSignal::new(Vec::new()),
             generation: RwSignal::new(0),
             stage_refresh: RwSignal::new(0),
+            delivery_read: RwSignal::new(0),
+            delivery_check: RwSignal::new(DeliveryCheck::Reading),
         })
     }
 
@@ -5094,6 +5186,65 @@ mod tests {
         other.items[0].fix_commit = None;
         assert!(!dialog.adopt_reconciled(opening, other), "another analysis is not adopted");
         assert_eq!(dialog.plan.get_untracked().unwrap(), shown);
+    }
+
+    /// An Apply saved a fix and the new instruction, then failed. The dialog takes
+    /// the revision with the records, so a retry is not refused as stale. A copy
+    /// with other instructions keeps its own revision and is still refused.
+    #[test]
+    fn a_reconciliation_takes_the_revision_only_with_the_same_instructions() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        assert!(!dialog.open(task_with_cached_plan(1), Default::default()));
+        let opening = dialog.opening().expect("shown");
+        let mut stored = dialog.plan.get_untracked().expect("plan");
+        stored.items[0].set_proposed_change_override("mine");
+        dialog.plan.set(Some(stored.clone()));
+        stored.items[0].fix_done = true;
+        stored.human_edit_revision += 1;
+        assert!(dialog.adopt_reconciled(opening, stored.clone()));
+        assert_eq!(dialog.plan.get_untracked().unwrap().human_edit_revision, stored.human_edit_revision);
+
+        let mut newer = stored.clone();
+        newer.items[0].set_proposed_change_override("another save");
+        newer.human_edit_revision += 1;
+        assert!(dialog.adopt_reconciled(opening, newer));
+        let shown = dialog.plan.get_untracked().unwrap();
+        assert_eq!(shown.human_edit_revision, stored.human_edit_revision);
+        assert_eq!(shown.items[0].effective_proposed_change(), "mine");
+    }
+
+    #[test]
+    fn only_the_latest_delivery_read_is_used() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let first = dialog.begin_delivery_read();
+        let second = dialog.begin_delivery_read();
+        assert!(dialog.settle_delivery_read(second, DeliveryCheck::Confirmed));
+        assert!(!dialog.settle_delivery_read(first, DeliveryCheck::Failed("late".to_string())));
+        assert_eq!(dialog.delivery_check.get_untracked(), DeliveryCheck::Confirmed);
+        dialog.begin_delivery_read();
+        assert_eq!(dialog.delivery_check.get_untracked(), DeliveryCheck::Reading, "an earlier result is not current");
+    }
+
+    #[test]
+    fn a_failed_delivery_read_is_never_shown_as_verified() {
+        let mut read = crate::services::pr_service::ReconciledPrReview {
+            plan: task_with_cached_plan(1).pr_review_plan.expect("plan"),
+            reply_stages: Vec::new(),
+            refusal: None,
+        };
+        assert_eq!(super::delivery_check_of(&Ok(Some(read.clone()))), DeliveryCheck::Confirmed);
+        read.refusal = Some("no network".to_string());
+        assert_eq!(super::delivery_check_of(&Ok(Some(read))), DeliveryCheck::Failed("no network".to_string()));
+        assert_eq!(super::delivery_check_of(&Err("changed".to_string())), DeliveryCheck::Failed("changed".to_string()));
+        assert!(matches!(super::delivery_check_of(&Ok(None)), DeliveryCheck::Failed(_)));
+
+        let (label, _, hint) = super::fix_badge(FixState::Verified, Some("abcdef1234"), true, false);
+        assert!(!label.contains('✓') && label.contains("not confirmed"), "{label}");
+        assert!(hint.contains("not confirmed now"), "{hint}");
+        let (label, _, _) = super::fix_badge(FixState::Verified, Some("abcdef1234"), true, true);
+        assert!(label.contains("✓ Fixed in abcdef1"), "{label}");
     }
 
     #[test]
