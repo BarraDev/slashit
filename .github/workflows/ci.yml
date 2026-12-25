@@ -243,7 +243,7 @@ jobs:
       # `commands::pr::tests` exercises real `jj` behavior (not a mock), so
       # the runner needs an actual `jj` binary on PATH before this step.
       - name: Install jj
-        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install_args: jj
 
