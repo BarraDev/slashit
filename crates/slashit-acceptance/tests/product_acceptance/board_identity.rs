@@ -24,8 +24,7 @@ async fn identity_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("board-identity").await?;
     let outcome = keep_the_node(session.driver(), &repository).await;
-    context.close_session(session, "board-identity", &outcome).await?;
-    outcome
+    context.close_session_with(session, "board-identity", outcome).await
 }
 
 /// Mark the card, so a replaced node cannot pass for the same one.
@@ -254,8 +253,7 @@ async fn drag_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("board-drag-update").await?;
     let outcome = drag_through_an_update(session.driver(), &repository).await;
-    context.close_session(session, "board-drag-update", &outcome).await?;
-    outcome
+    context.close_session_with(session, "board-drag-update", outcome).await
 }
 
 async fn drag_through_an_update(driver: &WebDriver, repository: &GitFixture) -> Result<()> {

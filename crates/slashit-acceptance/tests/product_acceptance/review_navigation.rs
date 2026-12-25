@@ -31,9 +31,8 @@ async fn navigation_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("review-navigation").await?;
     let outcome = step_through_the_column(session.driver(), &repository).await;
     context
-        .close_session(session, "review-navigation", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "review-navigation", outcome)
+        .await
 }
 
 async fn step_through_the_column(driver: &WebDriver, repository: &GitFixture) -> Result<()> {

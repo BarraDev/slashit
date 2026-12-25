@@ -598,7 +598,8 @@ fn assert_accepted_record(root: &Path, task_id: &str, commit: &str) -> Result<()
 }
 
 async fn driver_click(driver: &WebDriver, selector: &str) -> Result<()> {
-    ui::visible(driver, selector).await?.click().await?;
+    let element = ui::visible(driver, selector).await?;
+    ui::click(&element, selector).await?;
     Ok(())
 }
 
@@ -1073,7 +1074,7 @@ async fn blocked_board_journey(context: &TestContext) -> Result<()> {
         let (task_id, _) = create_task(driver, &project_id, "Blocked board", &[]).await?;
         // A reload puts the new Project in the rail. Settings is then opened as
         // the recovery journey opens it.
-        driver.refresh().await?;
+        ui::refresh(driver).await?;
         ui::assert_frontend_is_real(driver).await?;
         driver_click(driver, "[data-testid=\"nav-settings\"]").await?;
         ui::visible(driver, "[data-testid^=\"settings-tab-\"]").await?;

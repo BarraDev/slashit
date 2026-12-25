@@ -30,8 +30,7 @@ async fn entry_points_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("task-deletion").await?;
     let outcome = entry_point_checks(session.driver(), &repository).await;
-    context.close_session(session, "task-deletion", &outcome).await?;
-    let ids = outcome?;
+    let ids = context.close_session_with(session, "task-deletion", outcome).await?;
     for id in ids {
         if find_persisted(&root, &id)? {
             bail!("task {id} was deleted but a persisted record of it remains");
@@ -119,8 +118,7 @@ async fn refusal_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("task-deletion-refusal").await?;
     let outcome = refusal_checks(session.driver(), &agent, &repository).await;
-    context.close_session(session, "task-deletion-refusal", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "task-deletion-refusal", outcome).await?;
     if !find_persisted(&root, &executed.id)? {
         bail!("a refused delete removed the persisted record of {}", executed.id);
     }
@@ -197,8 +195,7 @@ async fn list_restart_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("task-deletion-list").await?;
     let outcome = list_checks(session.driver(), &repository).await;
-    context.close_session(session, "task-deletion-list", &outcome).await?;
-    let (project_id, deleted, kept) = outcome?;
+    let (project_id, deleted, kept) = context.close_session_with(session, "task-deletion-list", outcome).await?;
     if find_persisted(&root, &deleted.0)? {
         bail!("task {} was deleted from the List but a persisted record remains", deleted.0);
     }
@@ -211,9 +208,8 @@ async fn list_restart_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("task-deletion-list-after-restart").await?;
     let outcome = list_after_restart_checks(session.driver(), &project_id, &deleted, &kept).await;
     context
-        .close_session(session, "task-deletion-list-after-restart", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "task-deletion-list-after-restart", outcome)
+        .await
 }
 
 async fn list_checks(

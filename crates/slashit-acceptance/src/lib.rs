@@ -54,6 +54,7 @@
 // beyond "there is a WebDriver endpoint and a TCP stack".
 pub mod card_diagnostics;
 pub mod diagnostics;
+pub mod failure_record;
 pub mod ports;
 pub mod ui;
 pub mod wasm_names;

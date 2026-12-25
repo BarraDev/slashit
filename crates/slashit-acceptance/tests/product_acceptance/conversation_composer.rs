@@ -129,7 +129,7 @@ async fn composer_sends_once_with_ctrl_enter_and_keeps_an_unsent_draft_across_pa
 
 async fn open_settings(driver: &WebDriver) -> Result<()> {
     page(driver, "localStorage.setItem('slashit_current_page', 'settings'); return true;", vec![]).await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     ui::visible(driver, SETTINGS_SECTION).await.map(|_| ())
 }
@@ -145,22 +145,22 @@ async fn enter_sends_when_chosen_in_settings_and_the_choice_survives_restart() {
         // Choose Enter-sends in General settings. The Settings page is opened the way the
         // other Settings journeys open it, which does not depend on the Project rail.
         open_settings(session.driver()).await?;
-        ui::visible(session.driver(), ENTER_MODE).await?.click().await?;
+        ui::click(&ui::visible(session.driver(), ENTER_MODE).await?, ENTER_MODE).await?;
 
         open_conversations(session.driver(), &project_id).await?;
         await_text(session.driver(), HINT, "Enter sends. Shift+Enter adds a new line.").await?;
         let input = ui::visible(session.driver(), INPUT).await?;
 
         // Shift+Enter inserts a newline; Enter sends exactly one message.
-        input.click().await?;
-        input.send_keys("Hello").await?;
-        input.send_keys(&format!("{SHIFT}{ENTER}")).await?;
-        input.send_keys("world").await?;
+        ui::click(&input, INPUT).await?;
+        ui::send_keys(&input, INPUT, "Hello").await?;
+        ui::send_keys(&input, INPUT, &format!("{SHIFT}{ENTER}")).await?;
+        ui::send_keys(&input, INPUT, "world").await?;
         await_composer_text(session.driver(), "Hello\nworld").await?;
         if !human_messages(session.driver(), &project_id).await?.is_empty() {
             bail!("Shift+Enter sent a message in the Enter-sends mode");
         }
-        input.send_keys(ENTER).await?;
+        ui::send_keys(&input, INPUT, ENTER).await?;
         await_idle_with_human_count(session.driver(), &project_id, 1, &mut None).await?;
         if human_messages(session.driver(), &project_id).await? != ["Hello\nworld"] {
             bail!("Enter saved the wrong message: {:?}", human_messages(session.driver(), &project_id).await?);

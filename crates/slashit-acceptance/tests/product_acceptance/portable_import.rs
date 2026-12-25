@@ -462,7 +462,7 @@ async fn import_through_the_dialog(
     close_import(driver).await?;
 
     // Everything survives a reload, and nothing ran.
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
     let mut listed = project_ids(driver).await?;
     listed.sort();

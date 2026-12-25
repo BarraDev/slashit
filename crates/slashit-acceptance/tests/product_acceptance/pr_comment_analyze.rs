@@ -55,20 +55,17 @@ async fn journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("opened").await?;
     let outcome = approve_and_open_the_pull_request(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "opened", &outcome).await?;
-    let (executed, pr_url) = outcome?;
+    let (executed, pr_url) = context.close_session_with(session, "opened", outcome).await?;
     script_github(&gh, &pr_url)?;
     script_triage(&agent)?;
 
     let session = context.start_session("analyzed").await?;
     let outcome = analyzed(session.driver(), &agent, &gh, &executed, &root).await;
-    context.close_session(session, "analyzed", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "analyzed", outcome).await?;
 
     let session = context.start_session("reopened").await?;
     let outcome = reopened(session.driver(), &agent, &gh, &executed).await;
-    context.close_session(session, "reopened", &outcome).await?;
-    outcome
+    context.close_session_with(session, "reopened", outcome).await
 }
 
 /// What GitHub answers for the pull request, scripted the way its API does: the

@@ -37,8 +37,7 @@ async fn disk_pressure_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("disk-pressure").await?;
     let outcome = wait_for_space(session.driver(), context, &agent, &repository).await;
-    context.close_session(session, "disk-pressure", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "disk-pressure", outcome).await?;
 
     assert_persisted(&root, &executed, "human_review")?;
     // One run: waiting in the queue never started a second one.

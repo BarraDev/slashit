@@ -37,8 +37,7 @@ async fn queue_settings_journey(context: &TestContext) -> Result<()> {
     // --- First run: change the settings in the form, queue a Task -------------
     let session = context.start_session("queue-settings").await?;
     let outcome = pause_promotion_and_queue_a_task(session.driver(), &agent, &repository).await;
-    context.close_session(session, "queue-settings", &outcome).await?;
-    let queued = outcome?;
+    let queued = context.close_session_with(session, "queue-settings", outcome).await?;
 
     // The saved file, not only the screen: the section is on disk.
     let saved = std::fs::read_to_string(context.state().config_file())
@@ -55,9 +54,8 @@ async fn queue_settings_journey(context: &TestContext) -> Result<()> {
     let restarted = context.start_session("queue-settings-restart").await?;
     let outcome = resume_after_restart(restarted.driver(), &agent, &queued).await;
     context
-        .close_session(restarted, "queue-settings-restart", &outcome)
-        .await?;
-    outcome
+        .close_session_with(restarted, "queue-settings-restart", outcome)
+        .await
 }
 
 async fn pause_promotion_and_queue_a_task(
@@ -175,7 +173,7 @@ async fn open_queue_settings(driver: &WebDriver) -> Result<()> {
         vec![],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_QUEUE_TAB, "the Queue settings tab").await
 }

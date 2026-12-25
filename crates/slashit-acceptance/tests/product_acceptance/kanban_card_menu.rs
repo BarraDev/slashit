@@ -30,8 +30,7 @@ async fn card_menu_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("kanban-card-menu").await?;
     let outcome = card_menu_checks(session.driver(), &repository).await;
-    context.close_session(session, "kanban-card-menu", &outcome).await?;
-    outcome
+    context.close_session_with(session, "kanban-card-menu", outcome).await
 }
 
 async fn card_menu_checks(driver: &WebDriver, repository: &GitFixture) -> Result<()> {

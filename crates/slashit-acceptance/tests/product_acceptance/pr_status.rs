@@ -77,9 +77,8 @@ async fn pr_status_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("pr-status").await?;
     let outcome = follow_the_checks(session.driver(), &gh, &repository).await;
     context
-        .close_session(session, "pr-status", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "pr-status", outcome)
+        .await
 }
 
 async fn follow_the_checks(driver: &WebDriver, gh: &FakeGh, repository: &GitFixture) -> Result<()> {
@@ -303,9 +302,8 @@ async fn held_merge_journey(context: &TestContext) -> Result<()> {
     }
     .await;
     context
-        .close_session(session, "held-merge-reconciliation", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "held-merge-reconciliation", outcome)
+        .await
 }
 
 /// A merged PR whose merge commit does not carry the approved change is
@@ -387,9 +385,8 @@ async fn ambiguous_merge_journey(context: &TestContext) -> Result<()> {
     }
     .await;
     context
-        .close_session(session, "merged-delivery-ambiguous", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "merged-delivery-ambiguous", outcome)
+        .await
 }
 
 /// A pull request closed without a merge is not delivered work. The drawer
@@ -449,9 +446,8 @@ async fn closed_unmerged_journey(context: &TestContext) -> Result<()> {
     }
     .await;
     context
-        .close_session(session, "merged-delivery-closed", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "merged-delivery-closed", outcome)
+        .await
 }
 
 const ACK_PREVIEW: &str = "[data-testid=\"task-drawer-ack-preview\"]";
@@ -482,9 +478,8 @@ async fn evolved_preview_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("evolved-merge-preview").await?;
     let outcome = preview_then_acknowledge(session.driver(), &agent, &gh, &repository, &root).await;
     context
-        .close_session(session, "evolved-merge-preview", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "evolved-merge-preview", outcome)
+        .await
 }
 
 async fn preview_then_acknowledge(

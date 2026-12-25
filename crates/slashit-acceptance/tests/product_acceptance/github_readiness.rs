@@ -105,8 +105,7 @@ async fn present_journey(context: &TestContext) -> Result<()> {
         local_work_is_usable(driver, &prerequisites).await
     }
     .await;
-    context.close_session(session, "github-readiness", &outcome).await?;
-    outcome
+    context.close_session_with(session, "github-readiness", outcome).await
 }
 
 async fn missing_journey(context: &TestContext) -> Result<()> {
@@ -172,8 +171,7 @@ async fn missing_journey(context: &TestContext) -> Result<()> {
         local_work_is_usable(driver, &prerequisites).await
     }
     .await;
-    context.close_session(session, "github-readiness-no-gh", &outcome).await?;
-    outcome
+    context.close_session_with(session, "github-readiness-no-gh", outcome).await
 }
 
 async fn open_settings(driver: &WebDriver, project_id: &str) -> Result<()> {
@@ -184,7 +182,7 @@ async fn open_settings(driver: &WebDriver, project_id: &str) -> Result<()> {
         vec![json!(project_id)],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     ui::visible(driver, PANEL).await.context("Settings shows no GitHub readiness panel")?;
     Ok(())
@@ -251,7 +249,7 @@ fn expect_text(text: &str, wanted: &str) -> Result<()> {
 /// opens again, and the Task is still in the backlog.
 async fn local_work_is_usable(driver: &WebDriver, prerequisites: &Prerequisites) -> Result<()> {
     page(driver, "localStorage.setItem('slashit_current_page', 'dashboard'); return true;", vec![]).await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     open_drawer(driver, &prerequisites.task_id, &prerequisites.title)
         .await

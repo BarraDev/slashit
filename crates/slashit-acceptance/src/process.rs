@@ -66,6 +66,11 @@ impl OwnedProcess {
         status
     }
 
+    /// The id of the group this process leads.
+    pub fn pgid(&self) -> i32 {
+        self.pgid
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -195,6 +200,193 @@ impl Drop for OwnedProcess {
     }
 }
 
+/// One process of a session, as `/proc` shows it. Read without WebDriver, so
+/// it still answers after the session is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: i32,
+    pub parent: i32,
+    /// A fixed word from the command name.
+    pub role: &'static str,
+    pub state: char,
+    /// Distinguishes a process from a later one that reused its pid.
+    pub started: u64,
+    /// The wait status `/proc` shows for a zombie.
+    pub exit_status: Option<i32>,
+}
+
+fn role(comm: &str) -> &'static str {
+    // The kernel cuts a command name at 15 bytes.
+    match comm {
+        "tauri-driver" => "provider",
+        "WebKitWebDriver" => "native_driver",
+        "slashit-ui" => "application",
+        "WebKitWebProces" => "renderer",
+        "WebKitNetworkPr" => "network",
+        "WebKitGPUProces" => "gpu",
+        _ => "other",
+    }
+}
+
+/// Parse `/proc/<pid>/stat`. The command name may hold spaces and brackets, so
+/// fields are counted from the last `)`.
+fn parse_stat(stat: &str) -> Option<(ProcessInfo, i32)> {
+    let (head, tail) = stat.rsplit_once(')')?;
+    let (pid, comm) = head.split_once(" (")?;
+    let fields: Vec<&str> = tail.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    let info = ProcessInfo {
+        pid: pid.parse().ok()?,
+        parent: fields.get(1)?.parse().ok()?,
+        role: role(comm),
+        state,
+        started: fields.get(19)?.parse().ok()?,
+        exit_status: (state == 'Z')
+            .then(|| fields.get(49).and_then(|f| f.parse().ok()))
+            .flatten(),
+    };
+    Some((info, fields.get(2)?.parse().ok()?))
+}
+
+/// Every visible process in the group `pgid`, or carrying this run's
+/// `config_home`.
+pub fn snapshot(pgid: i32, config_home: &Path) -> Vec<ProcessInfo> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut needle = b"XDG_CONFIG_HOME=".to_vec();
+    needle.extend_from_slice(config_home.as_os_str().as_bytes());
+    let found = scan(|group, proc_dir| {
+        group == pgid
+            || std::fs::read(proc_dir.join("environ"))
+                .is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == needle.as_slice()))
+    });
+    keep_known(found)
+}
+
+/// Far above what one session runs.
+const MAX_SNAPSHOT: usize = 40;
+
+/// Helpers with no role are dropped before the list is bounded, so that many of
+/// them cannot push a renderer out of it.
+fn keep_known(mut found: Vec<ProcessInfo>) -> Vec<ProcessInfo> {
+    found.retain(|p| p.role != "other");
+    found.truncate(MAX_SNAPSHOT);
+    found
+}
+
+/// The processes with a known role in the group `pgid`, without reading any
+/// environment. Sampled while an application starts.
+pub fn group(pgid: i32) -> Vec<ProcessInfo> {
+    keep_known(scan(|group, _| group == pgid))
+}
+
+/// The renderers in the group `pgid`. Cheap enough to sample while a session
+/// runs.
+pub fn renderers(pgid: i32) -> Vec<ProcessInfo> {
+    let mut found = scan(|group, _| group == pgid);
+    found.retain(|p| p.role == "renderer");
+    found
+}
+
+fn scan(ours: impl Fn(i32, &Path) -> bool) -> Vec<ProcessInfo> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found: Vec<ProcessInfo> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let (info, group) = parse_stat(&stat)?;
+            ours(group, &entry.path()).then_some(info)
+        })
+        .collect();
+    found.sort_by_key(|p| p.pid);
+    found
+}
+
+/// Every process of a session seen so far, so that one which appeared after the
+/// start is still known once it is gone.
+///
+/// Processes with no known role are left out. The application runs short-lived
+/// commands (`which`, `claude --version`) as it mounts, and their ending is not
+/// a loss.
+#[derive(Debug, Default)]
+pub struct ProcessHistory(Vec<Seen>);
+
+#[derive(Debug)]
+struct Seen {
+    /// As last observed.
+    process: ProcessInfo,
+    first_seen_ms: u64,
+    at_start: bool,
+}
+
+/// Far above what one session runs; it bounds the record.
+const MAX_HISTORY: usize = 60;
+
+fn same(a: &ProcessInfo, b: &ProcessInfo) -> bool {
+    a.pid == b.pid && a.started == b.started
+}
+
+impl ProcessHistory {
+    /// The history of a session whose processes at its start are `now`.
+    pub fn starting(now: &[ProcessInfo], at_ms: u64) -> Self {
+        let mut history = Self::default();
+        history.add(now, at_ms, true);
+        history
+    }
+
+    /// Note what runs now. Anything not seen before appeared after the start.
+    pub fn observe(&mut self, now: &[ProcessInfo], at_ms: u64) {
+        self.add(now, at_ms, false);
+    }
+
+    fn add(&mut self, now: &[ProcessInfo], at_ms: u64, at_start: bool) {
+        for process in now.iter().filter(|p| p.role != "other") {
+            match self.0.iter().position(|s| same(&s.process, process)) {
+                Some(index) => self.0[index].process = process.clone(),
+                None if self.0.len() < MAX_HISTORY => self.0.push(Seen {
+                    process: process.clone(),
+                    first_seen_ms: at_ms,
+                    at_start,
+                }),
+                None => {}
+            }
+        }
+    }
+
+    /// What became of each process seen, given what runs `now`. A process that
+    /// is gone left no exit status this harness can read, because it is not the
+    /// parent, unless it was observed as a zombie first.
+    pub fn liveness(&self, now: &[ProcessInfo]) -> serde_json::Value {
+        use serde_json::json;
+
+        let entry = |seen: &Seen| {
+            let current = now.iter().find(|p| same(p, &seen.process));
+            let state = match current {
+                Some(p) if p.state == 'Z' => "zombie",
+                Some(_) => "alive",
+                None => "gone",
+            };
+            let process = current.unwrap_or(&seen.process);
+            let exit = process.exit_status.map(|status| match status & 0x7f {
+                0 => json!({ "code": status >> 8 }),
+                signal => json!({ "signal": signal }),
+            });
+            json!({
+                "pid": process.pid,
+                "parent": process.parent,
+                "role": process.role,
+                "appeared": if seen.at_start { "at_start" } else { "later" },
+                "first_seen_ms": seen.first_seen_ms,
+                "state": state,
+                "exit": exit,
+            })
+        };
+        serde_json::Value::Array(self.0.iter().map(entry).collect())
+    }
+}
+
 /// Report any process still *visibly* pointed at `config_home`.
 ///
 /// This is the second line of defence, not the first. The lifecycle guarantee
@@ -281,6 +473,124 @@ mod tests {
     fn pid_alive(pid: i32) -> bool {
         // SAFETY: signal 0 delivers nothing and only reports existence.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn helpers_with_no_role_do_not_push_a_renderer_out_of_a_snapshot() {
+        let process = |pid, role| ProcessInfo {
+            pid,
+            parent: 1,
+            role,
+            state: 'S',
+            started: 1,
+            exit_status: None,
+        };
+        let mut all: Vec<ProcessInfo> = (1..100).map(|pid| process(pid, "other")).collect();
+        all.push(process(100, "renderer"));
+        assert_eq!(keep_known(all), [process(100, "renderer")]);
+    }
+
+    #[test]
+    fn a_lost_or_dead_process_is_told_apart_from_a_live_one() {
+        let stat = |pid: i32, comm: &str, state: char, status: i32| {
+            let middle = "0 ".repeat(16);
+            let rest = "0 ".repeat(29);
+            format!("{pid} ({comm}) {state} 1 77 {middle}500 {rest}{status}")
+        };
+        let parse = |line: String| parse_stat(&line).expect("stat line").0;
+        let app = parse(stat(10, "slashit-ui", 'S', 0));
+        let renderer = parse(stat(11, "WebKitWebProces", 'S', 0));
+        assert_eq!(parse_stat(&stat(10, "a) (b", 'S', 0)).map(|p| p.1), Some(77));
+
+        let start = [app.clone(), renderer.clone()];
+        let history = ProcessHistory::starting(&start, 1);
+        let dead = parse(stat(11, "WebKitWebProces", 'Z', 11));
+        let record = history.liveness(&[app.clone(), dead]);
+        assert_eq!(record[0]["state"], "alive");
+        assert_eq!(record[1]["role"], "renderer");
+        assert_eq!(record[1]["state"], "zombie");
+        assert_eq!(record[1]["exit"]["signal"], 11);
+
+        let record = history.liveness(std::slice::from_ref(&app));
+        assert_eq!(record[1]["state"], "gone");
+        assert_eq!(record[1]["exit"], serde_json::Value::Null);
+
+        let helper = parse(stat(12, "which", 'S', 0));
+        let mut history = ProcessHistory::starting(&[app.clone(), helper.clone()], 1);
+        history.observe(&[app.clone(), helper], 2);
+        assert_eq!(history.liveness(&[app]).as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_renderer_that_appears_after_the_start_is_known_when_alive_dead_or_gone() {
+        let renderer = |state: char, exit_status| ProcessInfo {
+            pid: 20,
+            parent: 10,
+            role: "renderer",
+            state,
+            started: 900,
+            exit_status,
+        };
+        let mut history = ProcessHistory::starting(&[], 1);
+        history.observe(&[renderer('S', None)], 5);
+
+        let record = history.liveness(&[renderer('S', None)]);
+        assert_eq!(record[0]["appeared"], "later");
+        assert_eq!(record[0]["first_seen_ms"], 5);
+        assert_eq!(record[0]["state"], "alive");
+
+        let record = history.liveness(&[renderer('Z', Some(9))]);
+        assert_eq!(record[0]["state"], "zombie");
+        assert_eq!(record[0]["exit"]["signal"], 9);
+
+        let record = history.liveness(&[]);
+        assert_eq!(record[0]["appeared"], "later");
+        assert_eq!(record[0]["state"], "gone");
+    }
+
+    /// The same, read from `/proc`: a stand-in named as the renderer is starts
+    /// after the initial snapshot, is sampled, and dies.
+    #[test]
+    fn a_real_renderer_started_after_the_start_is_recorded_as_lost() {
+        let dir = std::env::temp_dir().join(format!("renderer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let stand_in = dir.join("WebKitWebProcess");
+        std::os::unix::fs::symlink("/bin/sleep", &stand_in).expect("symlink");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "read go; \"$0\" 30 & wait; read stop"])
+            .arg(&stand_in)
+            .stdin(std::process::Stdio::piped());
+        let mut leader = OwnedProcess::spawn("leader", &mut command).expect("spawn");
+        let pgid = leader.pgid();
+        let mut history = ProcessHistory::starting(&renderers(pgid), 1);
+        assert_eq!(history.liveness(&[]).as_array().map(Vec::len), Some(0));
+
+        let mut stdin = leader.child.stdin.take().expect("piped stdin");
+        std::io::Write::write_all(&mut stdin, b"go\n").expect("release the leader");
+        let wait_for = |count: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let found = renderers(pgid);
+                if found.len() == count {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "expected {count} renderers");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let now = wait_for(1);
+        history.observe(&now, 2);
+        assert_eq!(history.liveness(&now)[0]["state"], "alive");
+
+        // SAFETY: the pid was just read from the group this test leads.
+        unsafe { libc::kill(now[0].pid, libc::SIGKILL) };
+        let record = history.liveness(&wait_for(0));
+        assert_eq!(record[0]["appeared"], "later");
+        assert_eq!(record[0]["state"], "gone");
+
+        leader.terminate().expect("terminate");
+        std::fs::remove_dir_all(&dir).expect("remove the scratch directory");
     }
 
     /// The whole point of the process group: a grandchild the harness never

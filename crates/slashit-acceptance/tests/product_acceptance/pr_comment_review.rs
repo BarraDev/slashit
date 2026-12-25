@@ -80,15 +80,13 @@ async fn journey(context: &TestContext) -> Result<()> {
     // Launch one: a real approval delivers the branch and opens the pull request.
     let session = context.start_session("opened").await?;
     let outcome = approve_and_open_the_pull_request(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "opened", &outcome).await?;
-    let (executed, pr_url) = outcome?;
+    let (executed, pr_url) = context.close_session_with(session, "opened", outcome).await?;
     seed_review_plan(&root, &repository, &executed, &pr_url)?;
 
     // Launch two: the dialog, with every approval and selection made by hand.
     let session = context.start_session("review").await?;
     let outcome = review(session.driver(), &gh, &executed, &root).await;
-    context.close_session(session, "review", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "review", outcome).await?;
 
     // Between launches, the stored plan records the approval of the contributor's
     // fix, as Apply does. The journey cannot run Apply on this seeded plan (it has
@@ -98,8 +96,7 @@ async fn journey(context: &TestContext) -> Result<()> {
     // Launch three: the restart shows what the stored plan records, and nothing else.
     let session = context.start_session("reopened").await?;
     let outcome = reopened(session.driver(), &gh, &executed, &root).await;
-    context.close_session(session, "reopened", &outcome).await?;
-    outcome
+    context.close_session_with(session, "reopened", outcome).await
 }
 
 /// Writes a persisted review plan onto the Task's board, the way Analyze would

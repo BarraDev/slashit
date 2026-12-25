@@ -68,8 +68,7 @@ async fn journey(context: &TestContext) -> Result<()> {
     // 1. Create the Tasks and move them to Done while nothing can start.
     let session = context.start_session("done-window-seed").await?;
     let seeded = seed(session.driver()).await;
-    context.close_session(session, "done-window-seed", &seeded).await?;
-    let project_id = seeded?;
+    let project_id = context.close_session_with(session, "done-window-seed", seeded).await?;
 
     // 2. With the application stopped, age the older Done Tasks.
     age_older_done(&root)?;
@@ -77,8 +76,7 @@ async fn journey(context: &TestContext) -> Result<()> {
     // 3. Start it again on the aged store and drive the footer.
     let session = context.start_session("done-window-view").await?;
     let shown = view(session.driver(), &project_id).await;
-    context.close_session(session, "done-window-view", &shown).await?;
-    shown
+    context.close_session_with(session, "done-window-view", shown).await
 }
 
 async fn seed(driver: &WebDriver) -> Result<String> {

@@ -7,6 +7,7 @@
 //! here is allowed to fail the test — a diagnostic that panics destroys the
 //! error it was supposed to explain.
 
+use crate::failure_record;
 use anyhow::Result;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use thirtyfour::prelude::*;
 
 /// Page source is captured whole up to this size; beyond it the head is kept,
 /// which is where a mount failure or an error page shows itself.
-const MAX_SOURCE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 /// How long one diagnostic WebDriver call may take before it is abandoned.
 /// The timeout drops the call's future; it does not bound thirtyfour's
@@ -30,7 +31,7 @@ pub async fn bounded<T, E: std::fmt::Display>(
     bounded_within(DIAGNOSTIC_CALL_TIMEOUT, call).await
 }
 
-async fn bounded_within<T, E: std::fmt::Display>(
+pub(crate) async fn bounded_within<T, E: std::fmt::Display>(
     limit: Duration,
     call: impl Future<Output = std::result::Result<T, E>>,
 ) -> std::result::Result<T, String> {
@@ -185,20 +186,26 @@ pub fn write_journey_result(
 /// failures are reported inside it rather than propagated.
 pub async fn capture(driver: &WebDriver, dir: &Path, label: &str) -> String {
     let mut notes = Vec::new();
+    // What the page or driver said, which the log must not repeat.
+    let mut local = Vec::new();
+    let unavailable = |what: &str, error: &str, local: &mut Vec<String>| {
+        local.push(format!("{what}: unavailable ({error})"));
+        format!("{what}: unavailable ({})", failure_record::error_words(error).join(" "))
+    };
 
     match bounded(driver.current_url()).await {
-        Ok(url) => notes.push(format!("url: {url}")),
-        Err(e) => notes.push(format!("url: unavailable ({e})")),
+        Ok(url) => local.push(format!("url: {url}")),
+        Err(e) => notes.push(unavailable("url", &e, &mut local)),
     }
     match bounded(driver.title()).await {
-        Ok(title) => notes.push(format!("title: {title:?}")),
-        Err(e) => notes.push(format!("title: unavailable ({e})")),
+        Ok(title) => local.push(format!("title: {title:?}")),
+        Err(e) => notes.push(unavailable("title", &e, &mut local)),
     }
 
     let screenshot = dir.join(format!("{label}-screenshot.png"));
     match bounded(driver.screenshot(&screenshot)).await {
         Ok(()) => notes.push(format!("screenshot: {}", screenshot.display())),
-        Err(e) => notes.push(format!("screenshot: unavailable ({e})")),
+        Err(e) => notes.push(unavailable("screenshot", &e, &mut local)),
     }
 
     let source_path = dir.join(format!("{label}-source.html"));
@@ -215,7 +222,13 @@ pub async fn capture(driver: &WebDriver, dir: &Path, label: &str) -> String {
                 Err(e) => notes.push(format!("source: could not be written ({e})")),
             }
         }
-        Err(e) => notes.push(format!("source: unavailable ({e})")),
+        Err(e) => notes.push(unavailable("source", &e, &mut local)),
+    }
+
+    let window = dir.join(format!("{label}-window.txt"));
+    match std::fs::write(&window, local.join("\n")) {
+        Ok(()) => notes.push(format!("window (local only): {}", window.display())),
+        Err(e) => notes.push(format!("window: could not be written ({e})")),
     }
 
     notes.join("\n  ")
@@ -231,7 +244,7 @@ pub async fn capture(driver: &WebDriver, dir: &Path, label: &str) -> String {
 /// so it would replace the real error with an unrelated one and throw the
 /// evidence away. Walking back to the nearest boundary costs at most three
 /// bytes.
-fn head_within(text: &str, limit: usize) -> &str {
+pub(crate) fn head_within(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
         return text;
     }

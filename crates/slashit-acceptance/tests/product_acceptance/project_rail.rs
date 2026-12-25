@@ -77,7 +77,7 @@ async fn selecting_a_project_collapses_the_rail_once_the_pointer_leaves_it() {
         let driver = session.driver();
         let alpha = create_project(driver, "Alpha Rail").await?;
         let beta = create_project(driver, "Beta Rail").await?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         // The first selection, then a switch to the other Project.
@@ -219,7 +219,7 @@ async fn a_recent_folder_that_is_already_open_is_refused_without_a_second_projec
         }))
         .await?, "create_project")?;
 
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
         ui::visible(driver, RAIL_ADD).await?.click().await.context("could not open Get Started")?;
         ui::visible(driver, "[data-testid=\"wizard-create-project\"]").await?;
@@ -295,7 +295,7 @@ async fn a_workspace_chevron_collapses_and_expands_its_member_projects() {
             ui::invoke(driver, "attach_project_to_workspace", json!({ "projectId": project, "workspaceId": workspace })).await?;
         }
 
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
         let members = format!(
             "return document.querySelectorAll('[data-testid=\"rail-workspace-{workspace}\"] [data-testid^=\"rail-project-\"]').length;"
@@ -350,7 +350,7 @@ async fn a_workspace_name_in_the_rail_opens_its_home_from_settings_and_exits() {
             ui::invoke(driver, "create_workspace", json!({ "name": "Settings Home", "rootPath": Value::Null })).await?,
             "create_workspace",
         )?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         ui::visible(driver, "[data-testid=\"nav-settings\"]").await?.click().await.context("could not open Settings")?;
@@ -371,9 +371,8 @@ async fn a_workspace_name_in_the_rail_opens_its_home_from_settings_and_exits() {
         })
         .await?;
 
-        ui::visible(driver, "[data-testid=\"workspace-home-exit\"]")
-            .await?
-            .click()
+        const EXIT: &str = "[data-testid=\"workspace-home-exit\"]";
+        ui::click(&ui::visible(driver, EXIT).await?, EXIT)
             .await
             .context("could not press Back to Projects")?;
         wait_until("Workspace Home to close after the exit", || async {
@@ -401,7 +400,7 @@ async fn organizer_name_keeps_focus_while_the_rail_shows_the_rename() {
         let driver = session.driver();
         create_project(driver, "Focus Alpha").await?;
         let beta = create_project(driver, "Focus Beta").await?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         ui::visible(driver, RAIL_ORGANIZE).await?.click().await.context("could not open Organize Projects")?;
@@ -471,7 +470,7 @@ async fn a_stale_member_row_refuses_a_second_detach_and_leaves_other_members_alo
         for project in [&alpha, &beta] {
             ui::invoke(driver, "attach_project_to_workspace", json!({ "projectId": project, "workspaceId": workspace })).await?;
         }
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         ui::visible(driver, RAIL_ORGANIZE).await?.click().await.context("could not open Organize Projects")?;
@@ -635,7 +634,7 @@ async fn a_delayed_project_read_does_not_replace_the_selected_workspace() {
             ui::invoke(driver, "create_workspace", json!({ "name": "Delayed Beta", "rootPath": Value::Null })).await?,
             "create_workspace",
         )?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         // The first Project read the next selection makes is Workspace A's, from its Home load.
@@ -686,7 +685,7 @@ async fn a_failed_membership_reload_clears_busy_and_the_next_attach_works() {
         create_project(driver, "Reload Beta").await?;
         create_project(driver, "Reload Gamma").await?;
         ui::invoke(driver, "attach_project_to_workspace", json!({ "projectId": alpha, "workspaceId": workspace })).await?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         expand_workspace_in_organizer(driver, &workspace).await?;
@@ -756,7 +755,7 @@ async fn closing_the_organizer_while_an_attach_is_pending_leaves_the_app_respons
         let alpha = create_project(driver, "Closing Alpha").await?;
         create_project(driver, "Closing Beta").await?;
         ui::invoke(driver, "attach_project_to_workspace", json!({ "projectId": alpha, "workspaceId": workspace })).await?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         expand_workspace_in_organizer(driver, &workspace).await?;
@@ -820,7 +819,7 @@ async fn a_workspace_name_typed_during_its_rename_survives_the_reply() {
             ui::invoke(driver, "create_workspace", json!({ "name": "Rename Alpha", "rootPath": Value::Null })).await?,
             "create_workspace",
         )?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         expand_workspace_settings(driver, &workspace).await?;
@@ -894,7 +893,7 @@ async fn a_workspace_root_typed_during_its_save_survives_the_reply() {
             ui::invoke(driver, "create_workspace", json!({ "name": "Root Alpha", "rootPath": Value::Null })).await?,
             "create_workspace",
         )?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
 
         expand_workspace_settings(driver, &workspace).await?;

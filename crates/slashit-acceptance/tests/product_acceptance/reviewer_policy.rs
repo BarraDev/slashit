@@ -39,9 +39,8 @@ async fn create_in_editor_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("reviewer-create").await?;
     let outcome = create_in_editor(session.driver(), &repository).await;
     context
-        .close_session(session, "reviewer-create", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "reviewer-create", outcome)
+        .await
 }
 
 async fn create_in_editor(driver: &WebDriver, repository: &GitFixture) -> Result<()> {
@@ -109,9 +108,8 @@ async fn refused_reviewer_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("reviewer-refused").await?;
     let outcome = refuse_then_change(session.driver(), &repository).await;
     context
-        .close_session(session, "reviewer-refused", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "reviewer-refused", outcome)
+        .await
 }
 
 async fn refuse_then_change(driver: &WebDriver, repository: &GitFixture) -> Result<()> {
@@ -188,10 +186,9 @@ async fn skipped_review_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("reviewer-skip").await?;
     let outcome = skip_and_show(session.driver(), &repository).await;
-    context
-        .close_session(session, "reviewer-skip", &outcome)
+    let executed = context
+        .close_session_with(session, "reviewer-skip", outcome)
         .await?;
-    let executed = outcome?;
 
     // One coding run and no reviewer: the reviewer is never launched.
     assert_agent_roles(&agent, "reviewer_policy_skip_journey", 1, 0, 0)?;
