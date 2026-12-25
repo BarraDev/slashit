@@ -2116,7 +2116,6 @@ async fn run_pr_apply(
     options: AddressPrReviewOptions,
     emit: ProgressSink,
 ) -> Result<PrReviewApplyResult, String> {
-    use crate::pr_apply::PrApplyOutcome;
     if state.pr_applies.is_running(task_uuid) {
         return Err(crate::pr_apply::ALREADY_RUNNING.to_string());
     }
@@ -2134,11 +2133,16 @@ async fn run_pr_apply(
     }
     let mut sent = plan.clone();
     sent.backfill_lifecycle_from_last_apply();
-    if !options.dry_run && !sent.apply_owes_work(options.auto_push) {
+    if !options.dry_run
+        && !sent.apply_owes_work(options.auto_push)
+        && !(options.auto_push && remote_owes_a_push(state, task_uuid, &sent).await?)
+    {
         return Err(NOTHING_TO_APPLY.to_string());
     }
 
-    let run = state.pr_applies.begin(task_uuid, options.dry_run)?;
+    let run = state
+        .pr_applies
+        .begin(task_uuid, options.dry_run, &plan)?;
     let record = run.record();
     let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
         record(&ev);
@@ -2150,16 +2154,7 @@ async fn run_pr_apply(
     let cancelled = *cancel_rx.borrow();
     match outcome {
         Ok((result, saved)) => {
-            let ended = if cancelled {
-                PrApplyOutcome::Cancelled
-            } else if !result.failed_ids.is_empty()
-                || !result.fix_errors.is_empty()
-                || result.push_error.is_some()
-            {
-                PrApplyOutcome::CompletedWithErrors
-            } else {
-                PrApplyOutcome::Completed
-            };
+            let ended = apply_outcome(cancelled, Some(&result));
             let error = cancelled.then(|| {
                 "The Task was stopped or changed while its review fixes were being applied."
                     .to_string()
@@ -2169,15 +2164,53 @@ async fn run_pr_apply(
             Ok(result)
         }
         Err(error) => {
-            let ended = if cancelled {
-                PrApplyOutcome::Cancelled
-            } else {
-                PrApplyOutcome::Failed
-            };
+            let ended = apply_outcome(cancelled, None);
             run.finish(ended, Some(error.clone()), None, None);
             Err(error)
         }
     }
+}
+
+/// How an Apply ended, from its result (`None` when it failed without one)
+/// and whether it was asked to stop.
+fn apply_outcome(
+    cancelled: bool,
+    result: Option<&PrReviewApplyResult>,
+) -> crate::pr_apply::PrApplyOutcome {
+    use crate::pr_apply::PrApplyOutcome;
+    match result {
+        _ if cancelled => PrApplyOutcome::Cancelled,
+        None => PrApplyOutcome::Failed,
+        Some(r)
+            if !r.failed_ids.is_empty() || !r.fix_errors.is_empty() || r.push_error.is_some() =>
+        {
+            PrApplyOutcome::CompletedWithErrors
+        }
+        Some(_) => PrApplyOutcome::Completed,
+    }
+}
+
+/// Whether reading the pull request's branch shows a committed fix owed a push
+/// that the plan's records do not: a force-push can drop one already seen
+/// there. A branch that cannot be fetched counts as owing, and the Apply then
+/// makes its own check.
+async fn remote_owes_a_push(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    plan: &PrReviewPlan,
+) -> Result<bool, String> {
+    let committed = |i: &crate::domain::task::PrReviewItem| {
+        i.approved && matches!(i.decision, PrReviewDecision::Fix) && i.fix_commit.is_some()
+    };
+    if !plan.items.iter().any(committed) {
+        return Ok(false);
+    }
+    let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
+    let task = state.task.tasks.read().await.get(&task_uuid).cloned();
+    let task = task.ok_or("Task not found")?;
+    let mut read = plan.clone();
+    read_pull_request_fixes(&working_dir, &task, &mut read, None).await;
+    Ok(read.apply_owes_work(true))
 }
 
 const NOTHING_TO_APPLY: &str = "Every approved fix is already made and committed, and none is \

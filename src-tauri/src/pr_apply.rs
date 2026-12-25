@@ -49,6 +49,9 @@ pub enum PrApplyItemState {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PrApplyOperation {
     pub dry_run: bool,
+    /// The pull request and analysis of the plan it was started from.
+    pub pr_url: String,
+    pub generated_at: chrono::DateTime<chrono::Utc>,
     pub current: Option<usize>,
     pub total: Option<usize>,
     /// Per comment id.
@@ -86,7 +89,12 @@ impl PrApplyOperations {
     /// Records a new running operation, refused while one is running for the
     /// Task. Dropping the returned run without finishing it records it as
     /// interrupted.
-    pub fn begin(&self, task_id: Uuid, dry_run: bool) -> Result<PrApplyRun, String> {
+    pub fn begin(
+        &self,
+        task_id: Uuid,
+        dry_run: bool,
+        plan: &PrReviewPlan,
+    ) -> Result<PrApplyRun, String> {
         let mut operations = self.lock();
         if operations
             .get(&task_id)
@@ -98,6 +106,8 @@ impl PrApplyOperations {
             task_id,
             PrApplyOperation {
                 dry_run,
+                pr_url: plan.pr_url.clone(),
+                generated_at: plan.generated_at,
                 current: None,
                 total: None,
                 items: BTreeMap::new(),
@@ -215,13 +225,25 @@ mod tests {
         }
     }
 
+    fn plan() -> PrReviewPlan {
+        serde_json::from_value(serde_json::json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "pr_url": "https://github.com/o/r/pull/1",
+            "review_decision": null,
+            "comments": [],
+            "items": [],
+            "raw_plan": ""
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn a_running_operation_is_not_duplicated_and_other_tasks_are_free() {
         let operations = PrApplyOperations::default();
         let (task, other) = (Uuid::new_v4(), Uuid::new_v4());
-        let run = operations.begin(task, false).expect("first");
-        assert_eq!(operations.begin(task, false).err().as_deref(), Some(ALREADY_RUNNING));
-        assert!(operations.begin(other, false).is_ok());
+        let run = operations.begin(task, false, &plan()).expect("first");
+        assert_eq!(operations.begin(task, false, &plan()).err().as_deref(), Some(ALREADY_RUNNING));
+        assert!(operations.begin(other, false, &plan()).is_ok());
 
         run.record()(&event("item_started", 7));
         let shown = operations.get(task).expect("reattachable");
@@ -233,14 +255,14 @@ mod tests {
         let done = operations.get(task).expect("the outcome stays readable");
         assert_eq!(done.outcome, Some(PrApplyOutcome::Cancelled));
         assert!(done.items.is_empty(), "no item is left shown as running");
-        assert!(operations.begin(task, false).is_ok());
+        assert!(operations.begin(task, false, &plan()).is_ok());
     }
 
     #[test]
     fn a_dropped_run_is_interrupted() {
         let operations = PrApplyOperations::default();
         let task = Uuid::new_v4();
-        drop(operations.begin(task, false).expect("begin"));
+        drop(operations.begin(task, false, &plan()).expect("begin"));
         let shown = operations.get(task).expect("kept");
         assert_eq!(shown.outcome, Some(PrApplyOutcome::Interrupted));
         assert!(shown.error.is_some());

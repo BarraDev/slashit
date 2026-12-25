@@ -434,6 +434,7 @@ async fn a_duplicate_or_redundant_apply_is_refused() {
         "raw_plan": ""
     }))
     .unwrap();
+    let kept = plan.clone();
     let apply = |plan: PrReviewPlan| {
         let options = AddressPrReviewOptions {
             auto_push: false,
@@ -447,9 +448,73 @@ async fn a_duplicate_or_redundant_apply_is_refused() {
     assert!(state.pr_applies.get(task_id).is_none());
     assert!(!executor.pr_helper_owns(task_id), "the lease was released");
 
-    let _running = state.pr_applies.begin(task_id, false).expect("running");
+    let _running = state
+        .pr_applies
+        .begin(task_id, false, &kept)
+        .expect("running");
     let refusal = apply(plan).await.expect_err("one is already running");
     assert_eq!(refusal, crate::pr_apply::ALREADY_RUNNING);
+}
+
+/// An Apply that fails without a result is recorded as failed, with why, and
+/// under the analysis it was started from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_apply_is_recorded_with_its_error() {
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let plan: PrReviewPlan = serde_json::from_value(serde_json::json!({
+        "generated_at": "2026-01-01T00:00:00Z",
+        "pr_url": "https://github.com/testorg/testrepo/pull/1",
+        "review_decision": null,
+        "comments": [],
+        "items": [fix_item(1)],
+        "raw_plan": ""
+    }))
+    .unwrap();
+    let options = AddressPrReviewOptions {
+        auto_push: false,
+        dry_run: false,
+    };
+
+    let error = run_pr_apply(&state, task_id, plan.clone(), options, no_progress())
+        .await
+        .expect_err("there is no checkout");
+
+    let op = state.pr_applies.get(task_id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Failed));
+    assert_eq!(op.error, Some(error));
+    assert_eq!(
+        (op.pr_url, op.generated_at),
+        (plan.pr_url, plan.generated_at)
+    );
+}
+
+#[test]
+fn an_apply_outcome_names_how_it_ended() {
+    use crate::pr_apply::PrApplyOutcome;
+    let clean: PrReviewApplyResult = serde_json::from_value(serde_json::json!({
+        "applied_at": "2026-01-01T00:00:00Z",
+        "agent_summary": "",
+        "fixed_ids": [1],
+        "skipped_ids": []
+    }))
+    .unwrap();
+    let mut failed_push = clean.clone();
+    failed_push.push_error = Some("rejected".to_string());
+    let mut failed_fix = clean.clone();
+    failed_fix.failed_ids = vec![1];
+
+    assert_eq!(apply_outcome(false, Some(&clean)), PrApplyOutcome::Completed);
+    for result in [&failed_push, &failed_fix] {
+        assert_eq!(
+            apply_outcome(false, Some(result)),
+            PrApplyOutcome::CompletedWithErrors
+        );
+    }
+    assert_eq!(apply_outcome(true, Some(&clean)), PrApplyOutcome::Cancelled);
+    assert_eq!(apply_outcome(true, None), PrApplyOutcome::Cancelled);
+    assert_eq!(apply_outcome(false, None), PrApplyOutcome::Failed);
 }
 
 /// Sync is refused while an Apply run owns the Task, so the Apply save
@@ -12808,6 +12873,26 @@ async fn a_force_push_that_drops_the_fix_makes_it_unproven_again() {
     assert_eq!(third.replies_posted, 0, "{third:?}");
     assert_eq!(repo.remote_has_branch("task-branch"), Some(commit));
     assert!(!plan.items[0].fix_uncommitted);
+}
+
+/// The records still say the fix was delivered after a force-push
+/// dropped it, so Apply reads the branch before refusing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_fix_is_owed_a_push_before_the_records_say_so() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    assert!(!plan.apply_owes_work(true));
+    assert_eq!(remote_owes_a_push(&state, task.id, &plan).await, Ok(false));
+
+    push_an_unrelated_commit(&worktree);
+
+    assert_eq!(remote_owes_a_push(&state, task.id, &plan).await, Ok(true));
 }
 
 /// When the remote cannot be asked, nothing is proven and the

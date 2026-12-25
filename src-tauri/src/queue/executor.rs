@@ -1986,6 +1986,14 @@ enum PrOwnerKind {
     SideEffect,
 }
 
+impl PrOwnerKind {
+    /// Whether this owner is a provider run, which counts as an agent and as
+    /// the Task's live run.
+    fn runs_agent(self) -> bool {
+        matches!(self, Self::Helper | Self::Apply)
+    }
+}
+
 /// Proof that a PR-helper Claude invocation for `task_id` may run: capacity
 /// was drawn from the same [`Admission`] gate execution and AI review/fix
 /// share, and no other execution/review/PR-helper flow currently owns this
@@ -3624,7 +3632,7 @@ impl TaskExecutor {
             }
         }
         for (task_id, owner) in self.pr_helper_handles.lock().unwrap().iter() {
-            if owner.kind == PrOwnerKind::Helper {
+            if owner.kind.runs_agent() {
                 task_ids.insert(*task_id);
             }
         }
@@ -10929,7 +10937,7 @@ impl TaskExecutor {
                 .unwrap()
                 .iter()
                 .filter_map(|(task_id, owner)| {
-                    (owner.kind == PrOwnerKind::Helper).then_some(*task_id)
+                    owner.kind.runs_agent().then_some(*task_id)
                 }),
         );
         ids.extend(
@@ -11032,7 +11040,7 @@ impl TaskExecutor {
             .unwrap()
             .get(&task_id)
             .and_then(|owner| {
-                (owner.kind == PrOwnerKind::Helper).then_some(if *owner.cancel.borrow() {
+                owner.kind.runs_agent().then_some(if *owner.cancel.borrow() {
                     AgentStatus::Stopping
                 } else {
                     AgentStatus::Running
@@ -36291,6 +36299,31 @@ VERDICT: APPROVED"
             let (_execution_ids, task_ids) = executor.active_agent_owners().await;
             assert!(!task_ids.contains(&side_effect_task));
             drop(side_effect);
+        }
+
+        #[tokio::test]
+        async fn a_running_pr_apply_is_still_a_live_run_and_counts_as_an_agent() {
+            let (executor, _temps) = test_executor();
+            let task_id = Uuid::new_v4();
+            let apply = executor
+                .try_begin_pr_helper(task_id, PrHelperPurpose::Editing)
+                .await
+                .expect("helper admission");
+            executor.protect_pr_apply(task_id);
+
+            assert_eq!(
+                executor.live_runs().await,
+                vec![LiveRun {
+                    task_id,
+                    status: AgentStatus::Running
+                }]
+            );
+            assert!(executor.task_run(task_id).await.live);
+            let (_execution_ids, task_ids) = executor.active_agent_owners().await;
+            assert!(task_ids.contains(&task_id));
+
+            drop(apply);
+            assert!(executor.live_runs().await.is_empty());
         }
 
         #[tokio::test]

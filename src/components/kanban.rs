@@ -1382,13 +1382,24 @@ impl PrReviewDialog {
         true
     }
 
-    /// Shows how an Apply ended. Its saved plan replaces the shown one when
-    /// this opening watched it run, or when it is newer than the shown one
-    /// (the board record may not have been refreshed yet).
+    /// Whether the shown plan is for another pull request than `op`, or from a
+    /// later analysis, so how `op` ended no longer describes it.
+    fn supersedes(self, op: &PrApplyOperation) -> bool {
+        self.plan.with_untracked(|p| {
+            p.as_ref()
+                .is_some_and(|p| p.pr_url != op.pr_url || p.generated_at > op.generated_at)
+        })
+    }
+
+    /// Shows how an Apply ended, unless a later analysis supersedes it. Its
+    /// saved plan replaces the shown one when this opening watched it run, or
+    /// when it is newer than the shown one (the board record may not have been
+    /// refreshed yet).
     fn adopt_finished_apply(self, opening: ReviewOpening, watched: bool, op: PrApplyOperation) {
-        if !self.shows(opening) {
+        if !self.shows(opening) || (!watched && self.supersedes(&op)) {
             return;
         }
+        let failure = apply_failure_message(&op);
         let shown_at = self
             .last_apply
             .with_untracked(|a| a.as_ref().map(|a| a.applied_at));
@@ -1402,15 +1413,8 @@ impl PrReviewDialog {
         if let Some(result) = op.result.filter(|r| watched || newer || r.dry_run) {
             self.last_apply.set(Some(result));
         }
-        let ended = match op.outcome {
-            Some(PrApplyOutcome::Cancelled) => Some("Apply was cancelled"),
-            Some(PrApplyOutcome::Failed) => Some("Failed to apply PR fixes"),
-            Some(PrApplyOutcome::Interrupted) => Some("Apply was interrupted"),
-            _ => None,
-        };
-        if let Some(ended) = ended {
-            let why = op.error.unwrap_or_default();
-            self.error.set(Some(format!("{ended}: {why}")));
+        if let Some(message) = failure {
+            self.error.set(Some(message));
         }
     }
 
@@ -1474,6 +1478,35 @@ impl PrReviewDialog {
     }
 }
 
+/// The error to show for an Apply that was cancelled, failed or interrupted.
+fn apply_failure_message(op: &PrApplyOperation) -> Option<String> {
+    let ended = match op.outcome? {
+        PrApplyOutcome::Cancelled => "Apply was cancelled",
+        PrApplyOutcome::Failed => "Failed to apply PR fixes",
+        PrApplyOutcome::Interrupted => "Apply was interrupted",
+        PrApplyOutcome::Completed | PrApplyOutcome::CompletedWithErrors => return None,
+    };
+    let why = op.error.as_deref().unwrap_or_default();
+    Some(format!("{ended}: {why}"))
+}
+
+/// Whether a real Apply may have something to do, so the button stays usable.
+/// With Auto-push on, a committed fix may be owed a push again after a
+/// force-push; only the backend reads the branch, and it refuses if not.
+fn apply_may_owe_work(plan: &PrReviewPlan, auto_push: bool) -> bool {
+    plan.apply_owes_work(auto_push)
+        || (auto_push
+            && plan.items.iter().any(|i| {
+                i.approved
+                    && matches!(i.decision, PrReviewDecisionKind::Fix)
+                    && i.fix_commit.is_some()
+            }))
+}
+
+/// How many times in a row the first read of an Apply may fail before the
+/// dialog stops trying to reattach.
+const APPLY_READ_ATTEMPTS: u32 = 5;
+
 /// Shows the backend's Apply of the opened Task: its progress while it runs,
 /// and how it ended. Stops once it has ended, or the dialog is closed or shows
 /// another opening; the Apply itself continues either way.
@@ -1486,6 +1519,7 @@ fn follow_pr_apply(
 ) {
     spawn_local(async move {
         let mut was_running = false;
+        let mut failed_reads = 0;
         loop {
             let read = get_pr_apply_operation(opening.task_id.to_string()).await;
             if !dialog.shows(opening) || !dialog.show.try_get_untracked().unwrap_or(false) {
@@ -1493,6 +1527,10 @@ fn follow_pr_apply(
             }
             match read {
                 Ok(Some(op)) => {
+                    failed_reads = 0;
+                    if !was_running && op.outcome.is_some() && dialog.supersedes(&op) {
+                        return;
+                    }
                     item_status.set(
                         op.items
                             .iter()
@@ -1523,7 +1561,12 @@ fn follow_pr_apply(
                 Ok(None) => return,
                 // A failed read says nothing about the Apply.
                 Err(_) if was_running => {}
-                Err(_) => return,
+                Err(_) => {
+                    failed_reads += 1;
+                    if failed_reads >= APPLY_READ_ATTEMPTS {
+                        return;
+                    }
+                }
             }
             gloo_timers::future::TimeoutFuture::new(1_000).await;
         }
@@ -1564,7 +1607,7 @@ fn PrReviewModal(
     let nothing_to_apply = move || {
         !dry_run.get()
             && approved_fix_count() > 0
-            && plan.with(|p| p.as_ref().is_some_and(|p| !p.apply_owes_work(auto_push.get())))
+            && plan.with(|p| p.as_ref().is_some_and(|p| !apply_may_owe_work(p, auto_push.get())))
     };
 
     // Question items the user has annotated, ready to send back to the agent.
@@ -1734,6 +1777,13 @@ fn PrReviewModal(
         spawn_local(async move {
             match address_pr_review(task_id.clone(), current_plan, opts).await {
                 Ok(result) => {
+                    // A stopped Apply still returns what it did, so how it
+                    // ended is read from the operation.
+                    let failure = get_pr_apply_operation(task_id.clone())
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|op| apply_failure_message(&op));
                     let pushed = result.pushed;
                     let replies = result.replies_posted;
                     let errs = result.reply_errors.len();
@@ -1749,7 +1799,13 @@ fn PrReviewModal(
                     if pushed { msg.push_str("Pushed. "); }
                     if replies > 0 { msg.push_str(&format!("Posted {} replies. ", replies)); }
                     if errs > 0 { msg.push_str(&format!("{} reply errors.", errs)); }
-                    toast::success(msg);
+                    match failure {
+                        Some(failure) => {
+                            dialog.report_failure(opening, failure.clone());
+                            toast::error(failure);
+                        }
+                        None => toast::success(msg),
+                    }
                     // Refresh task PR state so the card moves if reviewer reacts.
                     // Also propagate the updated PR-review plan back into the modal so
                     // the new fix_done / reply_posted flags drive the per-item badges
@@ -4482,6 +4538,86 @@ mod tests {
         dialog.show.set(false);
         dialog.open(task_with_plan_for_pr(2, 202), Default::default());
         assert!(!dialog.applying.get_untracked());
+    }
+
+    fn finished_apply(plan: &PrReviewPlan, outcome: &str) -> super::PrApplyOperation {
+        let mut saved = plan.clone();
+        saved.raw_plan = "saved by the Apply".to_string();
+        serde_json::from_value(serde_json::json!({
+            "dry_run": false,
+            "pr_url": plan.pr_url,
+            "generated_at": plan.generated_at,
+            "current": null,
+            "total": null,
+            "items": {},
+            "outcome": outcome,
+            "error": "why",
+            "result": {
+                "applied_at": "2026-01-02T00:00:00Z",
+                "agent_summary": "",
+                "fixed_ids": [],
+                "skipped_ids": []
+            },
+            "plan": saved
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_finished_apply_is_adopted_with_its_failure() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        dialog.open(task_with_cached_plan(1), Default::default());
+        let plan = dialog.plan.get_untracked().expect("a plan");
+
+        dialog.adopt_finished_apply(
+            dialog.opening().expect("shown"),
+            false,
+            finished_apply(&plan, "cancelled"),
+        );
+
+        assert_eq!(dialog.plan.get_untracked().expect("a plan").raw_plan, "saved by the Apply");
+        assert!(dialog.last_apply.get_untracked().is_some());
+        assert_eq!(dialog.error.get_untracked().as_deref(), Some("Apply was cancelled: why"));
+    }
+
+    /// Neither a newer analysis nor another pull request's plan is replaced by
+    /// an earlier Apply, and its old failure is not shown again.
+    #[test]
+    fn a_superseded_apply_changes_nothing() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        let task = task_with_cached_plan(1);
+        let old = task.pr_review_plan.clone().expect("a plan");
+        let mut reanalyzed = task.clone();
+        reanalyzed.pr_review_plan.as_mut().unwrap().generated_at += chrono::Duration::seconds(1);
+
+        for task in [reanalyzed, task_with_plan_for_pr(1, 202)] {
+            dialog.open(task, Default::default());
+            let shown = dialog.plan.get_untracked();
+            dialog.adopt_finished_apply(
+                dialog.opening().expect("shown"),
+                false,
+                finished_apply(&old, "failed"),
+            );
+            assert_eq!(dialog.plan.get_untracked(), shown);
+            assert!(dialog.last_apply.get_untracked().is_none());
+            assert!(dialog.error.get_untracked().is_none());
+        }
+    }
+
+    #[test]
+    fn apply_stays_usable_for_a_committed_fix_with_auto_push_on() {
+        let mut plan = task_with_cached_plan(1).pr_review_plan.expect("a plan");
+        plan.items[0].approved = true;
+        plan.items[0].fix_done = true;
+        plan.items[0].fix_effect = Some(
+            serde_json::from_value(serde_json::json!({"before_tree": "a", "after_tree": "b"}))
+                .unwrap(),
+        );
+        plan.items[0].fix_commit = Some("c0ffee1".to_string());
+        assert!(super::apply_may_owe_work(&plan, true), "a force-push may have dropped it");
+        assert!(!super::apply_may_owe_work(&plan, false));
     }
 
     #[test]

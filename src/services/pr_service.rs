@@ -262,6 +262,9 @@ pub enum PrApplyItemState {
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct PrApplyOperation {
     pub dry_run: bool,
+    /// The pull request and analysis of the plan it was started from.
+    pub pr_url: String,
+    pub generated_at: chrono::DateTime<chrono::Utc>,
     pub current: Option<usize>,
     pub total: Option<usize>,
     /// Keyed by comment id, as a string: a JSON object key.
