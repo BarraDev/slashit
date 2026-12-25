@@ -4,12 +4,14 @@
 //!
 //! The CI failure artifact uploads what this module builds. Page text, titles,
 //! URLs, input values, driver messages and log lines are never copied into it.
-//! Every string from the page or the driver is either one of the fixed words
-//! here or passed through a sanitizer, and every list is bounded. Raw text goes
-//! to separate files that stay on the runner.
+//! A string from the page or the driver is copied only if it is already public:
+//! a literal in the frontend's source, a command the backend registers or one of
+//! the fixed words here. Anything else is replaced by an alias, and every list is
+//! bounded. Raw text goes to separate files that stay on the runner.
 
-use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -118,7 +120,91 @@ const DYNAMIC_PREFIXES: [&str; 9] = [
     "resource-recovery-accept-",
 ];
 
-/// `value` if it is a short identifier, `unrecognized` otherwise.
+const UNRECOGNIZED: &str = "unrecognized";
+/// Test ids the harness itself adds to the page.
+const HARNESS_IDS: [&str; 1] = ["control-overlay"];
+const TAGS: [&str; 18] = [
+    "a", "aside", "body", "button", "div", "form", "h1", "html", "input", "label", "li", "main",
+    "nav", "p", "select", "span", "svg", "textarea",
+];
+const EVENTS: [&str; 6] = ["pointerdown", "pointerup", "click", "keydown", "change", "submit"];
+const KEYS: [&str; 6] = ["Enter", "Tab", "Escape", "Shift", "Control", "Backspace"];
+const READY_STATES: [&str; 3] = ["loading", "interactive", "complete"];
+const REASONS: [&str; 4] = ["crashed", "exceeded_memory_limit", "terminated_by_api", "unknown"];
+const IPC_STATES: [&str; 3] = ["responsive", "unresponsive", "unknown"];
+
+fn one_of(value: &str, known: &[&str]) -> String {
+    let known = known.contains(&value);
+    if known { value } else { UNRECOGNIZED }.to_string()
+}
+
+/// The short string literals of the frontend's source, and the fixed starts of
+/// its format strings. If the source cannot be read both are empty, so nothing
+/// from the page is copied.
+#[derive(Default)]
+struct Frontend {
+    literals: HashSet<String>,
+    prefixes: HashSet<String>,
+}
+
+impl Frontend {
+    fn read(&mut self, dir: &Path) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                self.read(&path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                self.add(&std::fs::read_to_string(path).unwrap_or_default());
+            }
+        }
+    }
+
+    fn add(&mut self, source: &str) {
+        let plain = |s: &str| {
+            !s.is_empty()
+                && s.len() <= MAX_WORD
+                && s.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c))
+        };
+        for part in source.split('"') {
+            if plain(part) {
+                self.literals.insert(part.to_string());
+            } else if let Some((start, _)) = part.split_once('{') {
+                if plain(start) && start.ends_with('-') {
+                    self.prefixes.insert(start.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn frontend() -> &'static Frontend {
+    static FRONTEND: OnceLock<Frontend> = OnceLock::new();
+    FRONTEND.get_or_init(|| {
+        let mut frontend = Frontend::default();
+        frontend.read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src"));
+        frontend
+    })
+}
+
+/// `value` if the backend registers a command of that name.
+pub fn command(value: &str) -> String {
+    let registered = include_str!("../../../src-tauri/src/lib.rs")
+        .split_once("generate_handler![")
+        .and_then(|(_, rest)| rest.split_once("])"))
+        .is_some_and(|(list, _)| {
+            list.split(',')
+                .any(|entry| entry.trim().rsplit("::").next() == Some(value))
+        });
+    if registered && !value.is_empty() {
+        value.to_string()
+    } else {
+        UNRECOGNIZED.to_string()
+    }
+}
+
+/// A value the harness or runner chose, if it is a short identifier. Not for
+/// strings from the page: any short name would pass.
 pub fn word(value: &str) -> String {
     let plain = !value.is_empty()
         && value.len() <= MAX_WORD
@@ -132,22 +218,29 @@ pub fn word(value: &str) -> String {
     }
 }
 
-/// A test id with the parts that come from data replaced by `*`.
+/// A test id from the frontend's source. One that ends in data is shown as its
+/// fixed start and `*`, and anything else is withheld.
 pub fn testid(value: &str) -> String {
+    if let Some(tag) = value.strip_prefix("tag:") {
+        let tag = if TAGS.contains(&tag) { tag } else { "other" };
+        return format!("tag:{tag}");
+    }
     if let Some(prefix) = DYNAMIC_PREFIXES.iter().find(|p| value.starts_with(**p)) {
         return format!("{prefix}*");
     }
-    let parts: Vec<&str> = value.split('-').collect();
-    // From the first part holding a digit, or an all-hex part long enough to
-    // belong to an id, the rest is data.
-    let data = parts.iter().position(|part| {
-        part.chars().any(|c| c.is_ascii_digit())
-            || (part.len() >= 8 && part.chars().all(|c| c.is_ascii_hexdigit()))
-    });
-    match data {
-        Some(0) => "*".to_string(),
-        Some(index) => format!("{}-*", word(&parts[..index].join("-"))),
-        None => word(value),
+    let known = frontend();
+    if known.literals.contains(value) || HARNESS_IDS.contains(&value) {
+        return value.to_string();
+    }
+    let start = known
+        .prefixes
+        .iter()
+        .filter(|p| value.starts_with(p.as_str()))
+        .max_by_key(|p| p.len());
+    match start {
+        Some(start) if known.literals.contains(&value[start.len()..]) => value.to_string(),
+        Some(start) => format!("{start}*"),
+        None => UNRECOGNIZED.to_string(),
     }
 }
 
@@ -237,10 +330,15 @@ pub fn renderer_terminations(log: &str, seen: usize) -> Vec<Value> {
         .filter(|event| event["event"] == "renderer_terminated")
         .take(MAX_ITEMS)
         .map(|event| {
+            let timestamp = |at: &str| {
+                let plain =
+                    at.len() <= 40 && at.chars().all(|c| c.is_ascii_digit() || "-:.+TZ".contains(c));
+                if plain { at } else { UNRECOGNIZED }.to_string()
+            };
             json!({
-                "at": event["at"].as_str().map(word),
-                "reason": event["reason"].as_str().map(word),
-                "ipc": event["backend"]["ipc"].as_str().map(word),
+                "at": event["at"].as_str().map(timestamp),
+                "reason": event["reason"].as_str().map(|r| one_of(r, &REASONS)),
+                "ipc": event["backend"]["ipc"].as_str().map(|i| one_of(i, &IPC_STATES)),
                 "agent_runs": event["backend"]["agent_runs"].as_u64(),
                 "terminal_sessions": event["backend"]["terminal_sessions"].as_u64(),
             })
@@ -361,7 +459,12 @@ pub async fn read_page(driver: &WebDriver) -> Result<Value, String> {
 /// Rebuild a page reading field by field, so nothing the page added is copied.
 pub fn sanitize_page(raw: &Value) -> Value {
     let id = |v: &Value| v.as_str().map(testid);
-    let name = |v: &Value| v.as_str().map(word);
+    let route = |v: &Value| {
+        v.as_str().map(|r| {
+            let known = frontend().literals.contains(r);
+            if known { r } else { UNRECOGNIZED }.to_string()
+        })
+    };
     let number = |v: &Value| v.as_i64();
     let flag = |v: &Value| v.as_bool();
     let list = |v: &Value, item: &dyn Fn(&Value) -> Value| {
@@ -378,13 +481,13 @@ pub fn sanitize_page(raw: &Value) -> Value {
         json!({
             "installed_ms": number(&probe["installed_ms"]),
             "events": list(&probe["events"], &|e| json!({
-                "type": name(&e["type"]), "at_ms": number(&e["at_ms"]),
+                "type": e["type"].as_str().map(|t| one_of(t, &EVENTS)), "at_ms": number(&e["at_ms"]),
                 "target": id(&e["target"]), "hit": id(&e["hit"]),
                 "hit_inside_target": flag(&e["hit_inside_target"]),
-                "key": name(&e["key"]), "trusted": flag(&e["trusted"]),
+                "key": e["key"].as_str().map(|k| one_of(k, &KEYS)), "trusted": flag(&e["trusted"]),
             })),
             "calls": list(&probe["calls"], &|c| json!({
-                "command": name(&c["command"]), "start_ms": number(&c["start_ms"]),
+                "command": c["command"].as_str().map(command), "start_ms": number(&c["start_ms"]),
                 "end_ms": number(&c["end_ms"]), "ok": flag(&c["ok"]),
             })),
             "errors": {
@@ -398,16 +501,18 @@ pub fn sanitize_page(raw: &Value) -> Value {
     let earlier = list(&raw["earlier_pages"], &|left| {
         let mut page = reading(left);
         page["left_ms"] = number(&left["left_ms"]).into();
-        page["route"] = name(&left["route"]).into();
+        page["route"] = route(&left["route"]).into();
         page["checked"] = list(&left["checked"], &|v| id(v).into());
         page
     });
     let mut page = Map::new();
     page.insert("probe".into(), probe);
     page.insert("earlier_pages".into(), earlier);
-    for key in ["route", "ready_state"] {
-        page.insert(key.into(), name(&raw[key]).into());
-    }
+    page.insert("route".into(), route(&raw["route"]).into());
+    let ready = raw["ready_state"]
+        .as_str()
+        .map(|state| one_of(state, &READY_STATES));
+    page.insert("ready_state".into(), ready.into());
     for key in ["focused", "selected_project"] {
         page.insert(key.into(), id(&raw[key]).into());
     }
@@ -504,7 +609,12 @@ mod tests {
         assert_eq!(testid("task-card"), "task-card");
         assert_eq!(testid("rail-project-my-secret"), "rail-project-*");
         assert_eq!(testid("terminal-client name"), "terminal-*");
-        assert_eq!(testid("row-3f2a9c11-aaaa"), "row-*");
+        assert_eq!(testid("row-3f2a9c11-aaaa"), "unrecognized");
+        assert_eq!(testid("column-backlog"), "column-backlog");
+        assert_eq!(testid("column-acme"), "column-*");
+        assert_eq!(testid("acme"), "unrecognized");
+        assert_eq!(testid("tag:button"), "tag:button");
+        assert_eq!(testid("tag:acme-widget"), "tag:other");
         assert_eq!(testid("workspace-toggle"), "workspace-toggle");
         assert_eq!(testid("workspace-517afda8-a069-4e1f-98b5-da13cbdd813a"), "workspace-*");
         assert_eq!(testid("Fix the billing bug"), "unrecognized");
@@ -536,6 +646,28 @@ mod tests {
         assert_eq!(page["probe"]["calls"][0]["end_ms"], Value::Null);
         assert_eq!(page["earlier_pages"][0]["checked"][0], "conversation-send-enter");
         assert_eq!(sanitize_page(&json!({}))["probe"], Value::Null);
+    }
+
+    #[test]
+    fn an_unknown_short_name_is_withheld_wherever_the_page_offers_one() {
+        let raw = json!({
+            "route": "acme", "ready_state": "acme", "focused": "acme",
+            "selected_project": "rail-project-acme", "checked": ["acme"], "overlays": ["tag:acme"],
+            "mounted": { "root": "acme", "cards": "acme" },
+            "probe": {
+                "events": [{ "type": "acme", "key": "acme", "target": "acme", "hit": "acme" }],
+                "calls": [{ "command": "acme" }],
+            },
+            "earlier_pages": [{ "route": "acme" }],
+        });
+        let page = sanitize_page(&raw).to_string();
+        assert!(!page.contains("acme"), "{page}");
+        assert_eq!(command("list_tasks"), "list_tasks");
+        assert_eq!(command("preview_stack_supersession"), "preview_stack_supersession");
+        let log = json!({ "event": "renderer_terminated", "at": "acme", "reason": "acme",
+                          "backend": { "ipc": "acme" } });
+        let events = renderer_terminations(&log.to_string(), 0);
+        assert!(!events[0].to_string().contains("acme"), "{events:?}");
     }
 
     #[test]

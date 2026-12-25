@@ -133,11 +133,16 @@ A failed journey writes these without the journey doing anything:
 - `failure-error.txt` (local only): the original error, unchanged.
 - `<session>-driver-responses.txt` (local only): what the driver answered when
   a diagnostic call failed.
+- `<label>-window.txt` (local only): the URL, the title and the raw errors of the
+  calls that captured them. The log names the file and repeats none of it.
 
 In a session record, `processes` is read from `/proc` before any WebDriver call,
 so a lost session is still recorded: each application, driver and WebKit process
-seen after mount is `alive`,
-`zombie` (with its exit code or signal) or `gone`. `session_answer` says
+seen is `alive`,
+`zombie` (with its exit code or signal) or `gone`, and `appeared` says whether
+it was there `at_start` (after mount) or showed up `later`, with
+`first_seen_ms`. The session looks for new renderers twice a second, so one that
+lives for less than that can be missed. `session_answer` says
 whether WebDriver still answered. `page` holds the route, focus, scroll,
 overlays, checked controls, mount state and the in-page probe: recent pointer
 events with their target and the element under the pointer, named keys (never
@@ -146,15 +151,22 @@ outcome, and error counts. `driver_output_tail` counts failure markers in the
 provider log. `renderer_terminations` holds the reason and backend counts the
 application logged for a lost renderer. `unknowns` names what could not be established; for example the
 exit status of a process that is gone is not readable, because the harness is
-not its parent, and no core dump or kernel log is collected.
+not its parent (unless it was observed as a zombie), and no core dump or kernel log is collected.
 
 The probe is installed after mount and again by `ui::visible` and `ui::invoke`,
 so it restarts after a page reload. What it held when the page was left is kept
 for the last three pages (`page.earlier_pages`). Only actions made through
 `ui::click`, `ui::send_keys` and `ui::refresh` are on the harness timeline; a
-journey that calls the driver directly leaves only the page's own events. Test ids
-that end in data are cut to their prefix, and no text, value, title, URL or
-message is copied. `failure_record::tests` covers this, and five controls in
+journey that calls the driver directly leaves only the page's own events. After
+the Project click that opens a board, `active_project` on the timeline says
+whether the rail marks the `expected` Project, an `other` one or `none`, or that
+the page gave `no_answer`. A failed `ui::click` also records the driver's answer
+as `click_response`.
+
+A string from the page or driver is copied only if it is a literal in the
+frontend's source, a command the backend registers or a fixed word. Test ids
+that end in data are cut to their prefix, anything else is `unrecognized`, and
+no text, value, title, URL or message is copied. `failure_record::tests` covers this, and five controls in
 `tests/acceptance.rs` prove the capture against the real application: a stale
 element, a click that lands on an overlay, a killed renderer, a reload and an
 ordinary assertion.

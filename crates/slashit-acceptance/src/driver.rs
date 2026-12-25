@@ -25,10 +25,12 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use std::os::unix::process::ExitStatusExt;
 use thirtyfour::prelude::*;
 
 use crate::context::Environment;
@@ -36,7 +38,7 @@ use crate::developer_tools;
 use crate::diagnostics;
 use crate::failure_record;
 use crate::ports::{self, ReservedPort};
-use crate::process::{self, OwnedProcess, ProcessInfo};
+use crate::process::{self, OwnedProcess, ProcessHistory, ProcessInfo};
 use crate::state::StateRoot;
 use crate::{DEV_URL_PREFIX, ROOT_ELEMENT};
 
@@ -64,8 +66,14 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a capture waits for the application to log a renderer loss.
 const RENDERER_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a running session is sampled for new renderers.
+const SAMPLE: Duration = Duration::from_millis(500);
 /// Polling interval for element readiness.
 const POLL: Duration = Duration::from_millis(200);
+
+fn lock(history: &Mutex<ProcessHistory>) -> MutexGuard<'_, ProcessHistory> {
+    history.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// One running application plus the WebDriver session driving it.
 ///
@@ -78,8 +86,10 @@ pub struct Session {
     provider: Option<Provider>,
     log_path: PathBuf,
     config_home: PathBuf,
-    /// The session's processes once the application had mounted.
-    baseline: Vec<ProcessInfo>,
+    /// The session's processes since the application mounted.
+    history: Arc<Mutex<ProcessHistory>>,
+    /// Looks for renderers that start later, while the session runs.
+    sampler: Option<tokio::task::JoinHandle<()>>,
     /// Where the application logs a renderer loss, and how many events the log
     /// already held when this session started.
     renderer_log: PathBuf,
@@ -106,7 +116,7 @@ impl Session {
         match Self::start_traced(env, state, &log_path, child_env, &mut trace).await {
             Ok(()) => {
                 let mut session = trace.into_session(log_path, state.config_home());
-                session.baseline = session.processes();
+                session.watch_processes();
                 session.renderer_log = renderer_log;
                 session.renderer_events_seen = renderer_events_seen;
                 failure_record::ensure_probe(session.driver()).await;
@@ -245,6 +255,30 @@ impl Session {
         self.driver.as_ref().expect("a session holds its driver until shutdown")
     }
 
+    /// Take the processes running now as the session's start, and keep sampling
+    /// for renderers. One that lives for less than a sample can be missed.
+    fn watch_processes(&mut self) {
+        let start = ProcessHistory::starting(&self.processes(), failure_record::now_ms());
+        self.history = Arc::new(Mutex::new(start));
+        let Some(pgid) = self.provider.as_ref().map(|p| p.process.pgid()) else {
+            return;
+        };
+        let history = Arc::clone(&self.history);
+        self.sampler = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SAMPLE).await;
+                let now = process::renderers(pgid);
+                lock(&history).observe(&now, failure_record::now_ms());
+            }
+        }));
+    }
+
+    fn stop_sampling(&mut self) {
+        if let Some(sampler) = self.sampler.take() {
+            sampler.abort();
+        }
+    }
+
     /// The session's processes now, read from `/proc`.
     pub fn processes(&self) -> Vec<ProcessInfo> {
         match &self.provider {
@@ -291,7 +325,7 @@ impl Session {
             .provider
             .as_mut()
             .and_then(|provider| provider.process.exit_status())
-            .map(|status| status.to_string());
+            .map(|status| json!({ "code": status.code(), "signal": status.signal() }));
 
         let (mut page, mut session_answer) = (serde_json::Value::Null, json!(null));
         let mut notes = String::new();
@@ -328,7 +362,11 @@ impl Session {
             unknowns.push("events_and_backend_calls");
         }
 
-        let liveness = process::liveness(&self.baseline, &processes);
+        let liveness = {
+            let mut history = lock(&self.history);
+            history.observe(&processes, failure_record::now_ms());
+            history.liveness(&processes)
+        };
         let lost = liveness
             .as_array()
             .is_some_and(|all| all.iter().any(|p| p["state"] == "gone"));
@@ -360,7 +398,7 @@ impl Session {
             "page": page,
             "processes": liveness,
             "renderer_terminations": terminations,
-            "provider_exit": provider_exit.as_deref().map(|s| s.replace(' ', "_")).map(|s| failure_record::word(&s.replace(['(', ')'], ""))),
+            "provider_exit": provider_exit,
             "driver_output_tail": log.ok().map(|log| failure_record::log_markers(&log)),
             "environment": failure_record::environment(),
             "unknowns": unknowns,
@@ -392,6 +430,7 @@ impl Session {
         let (Some(driver), Some(provider)) = (self.driver.take(), self.provider.take()) else {
             bail!("the session was already shut down");
         };
+        self.stop_sampling();
 
         // A session that already died takes its own error path; the process
         // group teardown below is the part that must still happen.
@@ -405,6 +444,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop_sampling();
         if self.captured || self.driver.is_none() {
             return;
         }
@@ -453,7 +493,8 @@ impl StartTrace {
             ),
             log_path,
             config_home,
-            baseline: Vec::new(),
+            history: Arc::default(),
+            sampler: None,
             renderer_log: PathBuf::new(),
             renderer_events_seen: 0,
             captured: false,

@@ -7,6 +7,7 @@
 //! here is allowed to fail the test — a diagnostic that panics destroys the
 //! error it was supposed to explain.
 
+use crate::failure_record;
 use anyhow::Result;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -185,20 +186,26 @@ pub fn write_journey_result(
 /// failures are reported inside it rather than propagated.
 pub async fn capture(driver: &WebDriver, dir: &Path, label: &str) -> String {
     let mut notes = Vec::new();
+    // What the page or driver said, which the log must not repeat.
+    let mut local = Vec::new();
+    let unavailable = |what: &str, error: &str, local: &mut Vec<String>| {
+        local.push(format!("{what}: unavailable ({error})"));
+        format!("{what}: unavailable ({})", failure_record::error_words(error).join(" "))
+    };
 
     match bounded(driver.current_url()).await {
-        Ok(url) => notes.push(format!("url: {url}")),
-        Err(e) => notes.push(format!("url: unavailable ({e})")),
+        Ok(url) => local.push(format!("url: {url}")),
+        Err(e) => notes.push(unavailable("url", &e, &mut local)),
     }
     match bounded(driver.title()).await {
-        Ok(title) => notes.push(format!("title: {title:?}")),
-        Err(e) => notes.push(format!("title: unavailable ({e})")),
+        Ok(title) => local.push(format!("title: {title:?}")),
+        Err(e) => notes.push(unavailable("title", &e, &mut local)),
     }
 
     let screenshot = dir.join(format!("{label}-screenshot.png"));
     match bounded(driver.screenshot(&screenshot)).await {
         Ok(()) => notes.push(format!("screenshot: {}", screenshot.display())),
-        Err(e) => notes.push(format!("screenshot: unavailable ({e})")),
+        Err(e) => notes.push(unavailable("screenshot", &e, &mut local)),
     }
 
     let source_path = dir.join(format!("{label}-source.html"));
@@ -215,7 +222,13 @@ pub async fn capture(driver: &WebDriver, dir: &Path, label: &str) -> String {
                 Err(e) => notes.push(format!("source: could not be written ({e})")),
             }
         }
-        Err(e) => notes.push(format!("source: unavailable ({e})")),
+        Err(e) => notes.push(unavailable("source", &e, &mut local)),
+    }
+
+    let window = dir.join(format!("{label}-window.txt"));
+    match std::fs::write(&window, local.join("\n")) {
+        Ok(()) => notes.push(format!("window (local only): {}", window.display())),
+        Err(e) => notes.push(format!("window: could not be written ({e})")),
     }
 
     notes.join("\n  ")

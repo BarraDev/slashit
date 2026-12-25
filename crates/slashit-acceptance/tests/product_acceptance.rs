@@ -2502,14 +2502,11 @@ async fn open_board(driver: &WebDriver, project_id: &str) -> Result<()> {
         .context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
 
-    ui::visible(
-        driver,
-        &format!("[data-testid=\"rail-project-{project_id}\"]"),
-    )
-    .await?
-    .click()
-    .await
-    .context("could not select the project in the rail")?;
+    let rail_item = format!("[data-testid=\"rail-project-{project_id}\"]");
+    let item = ui::visible(driver, &rail_item).await?;
+    let clicked = ui::click(&item, &rail_item).await;
+    ui::record_active_project(driver, project_id).await;
+    clicked.context("could not select the project in the rail")?;
     ui::visible(driver, KANBAN_BOARD)
         .await
         .context("selecting the project did not open the board")?;

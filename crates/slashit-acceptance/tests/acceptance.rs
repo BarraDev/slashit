@@ -204,9 +204,14 @@ async fn an_ineffective_click_records_what_the_pointer_hit() {
         if ui::click(&button, ADD_PROJECT).await.is_ok() {
             bail!("a direct click on a covered button succeeded");
         }
-        let provoked: Result<()> = ui::assert_absent(driver, CREATE_PROJECT_MODAL)
+        // Checked on its own: a modal that did open must fail this control, not
+        // pass as the failure it provokes.
+        ui::assert_absent(driver, CREATE_PROJECT_MODAL)
             .await
-            .and_then(|()| bail!("clicking the add-project button did not open the wizard"));
+            .context("the covered button still opened the wizard")?;
+        let provoked: Result<()> = Err(anyhow::anyhow!(
+            "clicking the add-project button did not open the wizard"
+        ));
         context.close_session(session, "overlay", &provoked).await?;
 
         let record = records(&context, "-failure-diagnostics.json")?;
