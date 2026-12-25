@@ -84,9 +84,8 @@ async fn developer_coderabbit_journey(context: &TestContext) -> Result<()> {
     }
     .await;
     context
-        .close_session(session, "developer-coderabbit", &outcome)
+        .close_session_with(session, "developer-coderabbit", outcome)
         .await?;
-    outcome?;
 
     if marker.exists() {
         bail!(

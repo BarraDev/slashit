@@ -46,9 +46,8 @@ async fn issue_link_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("github-issue-link").await?;
     let outcome = link_open_unlink(session.driver(), &gh, &agent, &opened, &repository).await;
     context
-        .close_session(session, "github-issue-link", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "github-issue-link", outcome)
+        .await
 }
 
 /// A stand-in `xdg-open`, first on the application's `PATH`. It appends each

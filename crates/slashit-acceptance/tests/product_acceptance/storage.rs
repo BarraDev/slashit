@@ -31,8 +31,7 @@ async fn storage_settings_measure_disk_usage_and_offer_nothing_destructive() {
 async fn storage_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("storage").await?;
     let outcome = measure_and_refresh(session.driver(), context).await;
-    context.close_session(session, "storage", &outcome).await?;
-    outcome
+    context.close_session_with(session, "storage", outcome).await
 }
 
 async fn measure_and_refresh(driver: &WebDriver, context: &TestContext) -> Result<()> {

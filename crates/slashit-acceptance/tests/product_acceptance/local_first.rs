@@ -94,10 +94,9 @@ async fn local_only_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("local-only").await?;
     let outcome = run_and_approve_locally(session.driver(), &agent, &repository, &base).await;
-    context
-        .close_session(session, "local-only", &outcome)
+    let executed = context
+        .close_session_with(session, "local-only", outcome)
         .await?;
-    let executed = outcome?;
 
     assert_agent_roles(&agent, "local_only_journey", 1, 1, 0)?;
     if !gh.invocations()?.is_empty() {
@@ -233,9 +232,8 @@ async fn setup_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("vcs-setup").await?;
     let outcome = set_up_both(session.driver(), &created, &opened).await;
     context
-        .close_session(session, "vcs-setup", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "vcs-setup", outcome)
+        .await
 }
 
 async fn set_up_both(driver: &WebDriver, created: &Path, opened: &Path) -> Result<()> {

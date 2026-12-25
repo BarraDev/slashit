@@ -434,8 +434,7 @@ async fn project_conversation_shows_the_run_an_approval_started() {
         if steps.is_err() {
             capture_execution_evidence(driver, context.artifacts_dir(), &project_id, &task_id, &agent).await;
         }
-        context.close_session(session, "execution", &steps).await?;
-        steps?;
+        context.close_session_with(session, "execution", steps).await?;
 
         // 3. After a restart the card is rebuilt from the Task record, and no run is replayed.
         let restarted = context.start_session("execution-restart").await?;

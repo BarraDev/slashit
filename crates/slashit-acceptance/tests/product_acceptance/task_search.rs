@@ -45,9 +45,8 @@ async fn one_search_narrows_the_board_and_the_list_alike() {
         let session = context.start_session("task-search").await?;
         let outcome = search_journey(session.driver()).await;
         context
-            .close_session(session, "task-search", &outcome)
-            .await?;
-        outcome
+            .close_session_with(session, "task-search", outcome)
+            .await
     }
     .await;
     context.finish(outcome);

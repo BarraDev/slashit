@@ -9,8 +9,8 @@
 //! the fixed words here. Anything else is replaced by an alias, and every list is
 //! bounded. Raw text goes to separate files that stay on the runner.
 
-use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +28,53 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
+}
+
+// --- session records --------------------------------------------------------
+
+/// Every session record this process tried to write, by final path, and whether
+/// it is complete. The path holds the journey's own artifact directory, so
+/// journeys never see each other's entries.
+static SESSION_RECORDS: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+
+fn session_record_outcomes() -> MutexGuard<'static, BTreeMap<PathBuf, bool>> {
+    SESSION_RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where the record of the session named `prefix` goes.
+pub fn session_record_path(dir: &Path, prefix: &str) -> PathBuf {
+    dir.join(format!("{prefix}-failure-diagnostics.json"))
+}
+
+/// Write a session record to `path`. It takes that name only once it is whole;
+/// a failure is remembered for [`session_records`].
+pub fn write_session_record(path: &Path, record: &Value) -> std::io::Result<()> {
+    // Not a `.json` name, so an incomplete record is never uploaded.
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".next");
+    let staged = PathBuf::from(staged);
+    let written = std::fs::write(&staged, record.to_string())
+        .and_then(|()| std::fs::rename(&staged, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    session_record_outcomes().insert(path.to_path_buf(), written.is_ok());
+    written
+}
+
+/// The names of the session records written to `dir`, and of those whose write
+/// failed.
+pub fn session_records(dir: &Path) -> (Vec<String>, Vec<String>) {
+    let (mut recorded, mut not_recorded) = (Vec::new(), Vec::new());
+    for (path, complete) in session_record_outcomes().iter() {
+        if path.parent() != Some(dir) {
+            continue;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let names = if *complete { &mut recorded } else { &mut not_recorded };
+        names.push(name.into_owned());
+    }
+    (recorded, not_recorded)
 }
 
 // --- the harness's own stage timeline ---------------------------------------
@@ -406,7 +453,7 @@ window.addEventListener('pagehide', () => {
   try {
     const checked = [...document.querySelectorAll('input:checked[data-testid], [aria-checked="true"][data-testid], [aria-pressed="true"][data-testid]')].map(identity);
     const pages = JSON.parse(sessionStorage.getItem('__slashitProbePages') || '[]');
-    keep(pages, { installed_ms: probe.installed, left_ms: Date.now(), route: localStorage.getItem('slashit_current_page'), checked, events: probe.events, calls: probe.calls, errors: probe.errors });
+    keep(pages, { installed_ms: probe.installed, left_ms: Date.now(), route: document.querySelector('[data-page]')?.getAttribute('data-page') ?? null, checked, events: probe.events, calls: probe.calls, errors: probe.errors });
     sessionStorage.setItem('__slashitProbePages', JSON.stringify(pages.slice(-3)));
   } catch (_) {}
 });
@@ -428,7 +475,7 @@ const selected = document.querySelector('[data-testid^="rail-project-"].active')
 return {
   probe: probe ? { installed_ms: probe.installed, events: probe.events, calls: probe.calls, errors: probe.errors } : null,
   earlier_pages: JSON.parse(sessionStorage.getItem('__slashitProbePages') || '[]'),
-  route: localStorage.getItem('slashit_current_page'),
+  route: document.querySelector('[data-page]')?.getAttribute('data-page') ?? null,
   ready_state: document.readyState,
   document_visible: document.visibilityState === 'visible',
   has_focus: document.hasFocus(),
@@ -612,6 +659,32 @@ pub fn environment() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_record_that_could_not_be_written_is_reported_and_not_listed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let whole = session_record_path(dir.path(), "0-whole");
+        write_session_record(&whole, &json!({ "session": "0-whole" })).expect("write");
+        // A directory in the way makes the staged write fail for any user.
+        let lost = session_record_path(dir.path(), "1-lost");
+        std::fs::create_dir(dir.path().join("1-lost-failure-diagnostics.json.next"))
+            .expect("block the staged name");
+        write_session_record(&lost, &json!({})).expect_err("the write is blocked");
+
+        assert!(!lost.exists(), "a failed write must leave no record");
+        assert_eq!(
+            std::fs::read_to_string(&whole).expect("record"),
+            r#"{"session":"0-whole"}"#
+        );
+        assert!(!dir.path().join("0-whole-failure-diagnostics.json.next").exists());
+        assert_eq!(
+            session_records(dir.path()),
+            (
+                vec!["0-whole-failure-diagnostics.json".to_string()],
+                vec!["1-lost-failure-diagnostics.json".to_string()],
+            )
+        );
+    }
 
     #[test]
     fn data_in_a_test_id_is_not_copied() {

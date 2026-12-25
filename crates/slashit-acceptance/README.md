@@ -125,7 +125,8 @@ A failed journey writes these without the journey doing anything:
 - `failure-summary.json`: the failure class, fixed words for the error, the
   HTTP status it names, the harness's last stages (`visible`, `invoke`, recorded
   clicks, key input, reloads and scripts, session start and the failed step, with
-  the last successful one), versions and runner.
+  the last successful one), versions and runner. `session_records` names the
+  complete session records, and `sessions_not_recorded` those whose write failed.
 - `<session>-failure-diagnostics.json`, one per failed session, written while
   the application is still up. A session is captured when
   `close_session` receives a failure, and also when it is dropped without being
@@ -147,7 +148,8 @@ it was there `at_start` (after mount) or showed up `later`, with
 `first_seen_ms`. `processes_changed_during_capture` holds what differs in a
 second reading, taken after the WebDriver calls. The session looks for new renderers twice a second, so one that
 lives for less than that can be missed. `session_answer` says
-whether WebDriver still answered. `page` holds the route, focus, scroll,
+whether WebDriver still answered. `page` holds the route (the page
+rendered, not the one stored for the next start), focus, scroll,
 overlays, checked controls, mount state and the in-page probe: recent pointer
 events with their target and the element under the pointer, named keys (never
 typed characters), change and submit events, backend calls with start, end and

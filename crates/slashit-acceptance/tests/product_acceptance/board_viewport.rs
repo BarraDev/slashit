@@ -109,9 +109,8 @@ async fn a_populated_board_stays_inside_the_window_and_owns_its_scrolling() {
         let session = context.start_session("board-viewport").await?;
         let outcome = viewport_journey(session.driver(), &repository).await;
         context
-            .close_session(session, "board-viewport", &outcome)
-            .await?;
-        outcome
+            .close_session_with(session, "board-viewport", outcome)
+            .await
     }
     .await;
     context.finish(outcome);

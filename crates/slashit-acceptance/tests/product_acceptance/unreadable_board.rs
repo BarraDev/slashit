@@ -37,8 +37,7 @@ async fn unreadable_board_journey(context: &TestContext) -> Result<()> {
     // Launch one: both boards are written with a Task each, then the app stops.
     let session = context.start_session("seed").await?;
     let outcome = seed_two_projects(session.driver(), &healthy_repo, &broken_repo).await;
-    context.close_session(session, "seed", &outcome).await?;
-    let seeded = outcome?;
+    let seeded = context.close_session_with(session, "seed", outcome).await?;
 
     let board = board_file_holding(&root, &seeded.broken_title)?;
     let valid = std::fs::read(&board).with_context(|| format!("read {}", board.display()))?;
@@ -48,16 +47,14 @@ async fn unreadable_board_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("unreadable").await?;
     let outcome = warning_on_launch(session.driver(), &seeded, &board).await;
     context
-        .close_session(session, "unreadable", &outcome)
+        .close_session_with(session, "unreadable", outcome)
         .await?;
-    outcome?;
 
     // Launch three, after the file is repaired: the restart clears the warning.
     std::fs::write(&board, &valid)?;
     let session = context.start_session("repaired").await?;
     let outcome = repaired_on_restart(session.driver(), &seeded).await;
-    context.close_session(session, "repaired", &outcome).await?;
-    outcome
+    context.close_session_with(session, "repaired", outcome).await
 }
 
 struct Seeded {

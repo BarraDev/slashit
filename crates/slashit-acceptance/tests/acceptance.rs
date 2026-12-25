@@ -29,7 +29,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use slashit_acceptance::driver::Provider;
+use slashit_acceptance::driver::{Provider, Session};
 use slashit_acceptance::{ui, TestContext};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -54,8 +54,7 @@ async fn app_boots_and_frontend_is_real() {
 async fn boot_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("boot").await?;
     let result = boot_assertions(session.driver()).await;
-    context.close_session(session, "boot", &result).await?;
-    result
+    context.close_session_with(session, "boot", result).await
 }
 
 async fn boot_assertions(driver: &WebDriver) -> Result<()> {
@@ -298,6 +297,10 @@ async fn a_click_before_a_reload_is_still_recorded() {
         let button = ui::visible(driver, ADD_PROJECT).await?;
         ui::click(&button, ADD_PROJECT).await?;
         ui::visible(driver, CREATE_PROJECT_MODAL).await?;
+        // The stored page now differs from the rendered one until the reload.
+        driver
+            .execute("localStorage.setItem('slashit_current_page', 'settings');", vec![])
+            .await?;
         ui::refresh(driver).await?;
         ui::visible(driver, ADD_PROJECT).await?;
         let provoked: Result<()> = Err(anyhow::anyhow!("the choice was not kept"));
@@ -310,7 +313,67 @@ async fn a_click_before_a_reload_is_still_recorded() {
                 events.iter().any(|e| e["type"] == "click" && e["target"] == "rail-add-project")
             });
         expect(&record, "the click made before the reload", kept)?;
+        expect(
+            &record,
+            "the page rendered before the reload",
+            record["page"]["earlier_pages"][0]["route"] == "dashboard",
+        )?;
+        expect(
+            &record,
+            "the page rendered after the reload",
+            record["page"]["route"] == "settings",
+        )?;
         expect(&record, "the reload", has_stage(&record, "refresh", "window", true))
+    }
+    .await;
+    context.finish(outcome);
+}
+
+/// Start a session and kill its WebDriver provider, so that closing it fails.
+async fn session_that_cannot_close(context: &TestContext, label: &str) -> Result<Session> {
+    let session = context.start_session(label).await?;
+    let provider = session
+        .processes()
+        .into_iter()
+        .find(|p| p.role == "provider")
+        .context("the session has no provider process")?;
+    // SAFETY: the pid was just read from this session's own process group.
+    if unsafe { libc::kill(provider.pid, libc::SIGKILL) } != 0 {
+        bail!("could not kill the session's provider");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.processes().iter().any(|p| p.pid == provider.pid && p.state != 'Z') {
+        if Instant::now() >= deadline {
+            bail!("the killed provider is still running");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(session)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_teardown_after_a_failed_journey_is_returned() {
+    const JOURNEY: &str = "the journey failed first";
+    const TEARDOWN: &str = "closing the WebDriver session failed";
+    let context = TestContext::new("control_failed_teardown").expect("harness setup");
+    let outcome = async {
+        let session = session_that_cannot_close(&context, "strict").await?;
+        let provoked: Result<()> = Err(anyhow::anyhow!(JOURNEY));
+        let Err(teardown) = context.close_session(session, "strict", &provoked).await else {
+            bail!("close_session hid the failed teardown behind the journey's failure");
+        };
+        if !format!("{teardown:#}").contains(TEARDOWN) {
+            bail!("close_session returned another error than the teardown's: {teardown:#}");
+        }
+
+        let session = session_that_cannot_close(&context, "primary").await?;
+        let Err(primary) = context.close_session_with(session, "primary", provoked).await else {
+            bail!("closing the session lost the journey's failure");
+        };
+        if primary.to_string() != JOURNEY {
+            bail!("the failed teardown replaced the journey's failure: {primary:#}");
+        }
+        Ok(())
     }
     .await;
     context.finish(outcome);
@@ -368,10 +431,9 @@ async fn restart_journey(context: &TestContext) -> Result<()> {
     // Process A: create the state.
     let session = context.start_session("before-restart").await?;
     let created = create_project(session.driver()).await;
-    context
-        .close_session(session, "before-restart", &created)
+    let created = context
+        .close_session_with(session, "before-restart", created)
         .await?;
-    let created = created?;
 
     // Corroborate against the file the application actually wrote, so a
     // restart that somehow served the value from elsewhere would still fail.
@@ -396,9 +458,8 @@ async fn restart_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("after-restart").await?;
     let verified = verify_persisted(session.driver(), &created).await;
     context
-        .close_session(session, "after-restart", &verified)
-        .await?;
-    verified
+        .close_session_with(session, "after-restart", verified)
+        .await
 }
 
 async fn create_project(driver: &WebDriver) -> Result<CreatedProject> {

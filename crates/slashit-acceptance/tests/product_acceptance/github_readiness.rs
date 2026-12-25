@@ -105,8 +105,7 @@ async fn present_journey(context: &TestContext) -> Result<()> {
         local_work_is_usable(driver, &prerequisites).await
     }
     .await;
-    context.close_session(session, "github-readiness", &outcome).await?;
-    outcome
+    context.close_session_with(session, "github-readiness", outcome).await
 }
 
 async fn missing_journey(context: &TestContext) -> Result<()> {
@@ -172,8 +171,7 @@ async fn missing_journey(context: &TestContext) -> Result<()> {
         local_work_is_usable(driver, &prerequisites).await
     }
     .await;
-    context.close_session(session, "github-readiness-no-gh", &outcome).await?;
-    outcome
+    context.close_session_with(session, "github-readiness-no-gh", outcome).await
 }
 
 async fn open_settings(driver: &WebDriver, project_id: &str) -> Result<()> {

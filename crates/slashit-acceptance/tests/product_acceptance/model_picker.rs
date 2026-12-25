@@ -56,9 +56,8 @@ async fn keyboard_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("model-picker").await?;
     let outcome = keyboard(session.driver(), &repository).await;
     context
-        .close_session(session, "model-picker", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "model-picker", outcome)
+        .await
 }
 
 async fn keyboard(driver: &WebDriver, repository: &GitFixture) -> Result<()> {
@@ -312,9 +311,8 @@ async fn reviewer_save_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("model-picker-reviewer-save").await?;
     let outcome = reviewer_save(session.driver(), &repository).await;
     context
-        .close_session(session, "model-picker-reviewer-save", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "model-picker-reviewer-save", outcome)
+        .await
 }
 
 /// The point at the centre of Save's top edge, and what is element there.

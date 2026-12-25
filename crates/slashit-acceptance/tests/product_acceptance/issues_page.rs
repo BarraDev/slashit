@@ -55,9 +55,8 @@ async fn issues_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("issues-page").await?;
     let outcome = browse_link_create(session.driver(), &gh, &repository, &other_folder).await;
     context
-        .close_session(session, "issues-page", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "issues-page", outcome)
+        .await
 }
 
 /// What GitHub answers: two open Issues, one closed, and the full view of each

@@ -229,8 +229,7 @@ async fn journey(context: &TestContext) -> Result<()> {
     // 1. Create the data through the product.
     let session = context.start_session("seed").await?;
     let created = create_data(session.driver()).await;
-    context.close_session(session, "seed", &created).await?;
-    let board_project = created?;
+    let board_project = context.close_session_with(session, "seed", created).await?;
 
     // 2. With the application stopped, attach what no command can set.
     seed_task_store(&root)?;
@@ -238,8 +237,7 @@ async fn journey(context: &TestContext) -> Result<()> {
     // 3. Start it again on the seeded store, place the tasks, take the pictures.
     let session = context.start_session("capture").await?;
     let shots = place_tasks_and_capture(session.driver(), &board_project, &out).await;
-    context.close_session(session, "capture", &shots).await?;
-    shots
+    context.close_session_with(session, "capture", shots).await
 }
 
 async fn create_data(driver: &WebDriver) -> Result<String> {

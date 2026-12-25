@@ -471,10 +471,11 @@ impl Session {
             "environment": failure_record::environment(),
             "unknowns": unknowns,
         });
-        let path = dir.join(format!("{prefix}-failure-diagnostics.json"));
-        if let Err(write) = std::fs::write(&path, record.to_string()) {
-            eprintln!("[acceptance] could not write {}: {write}", path.display());
-        }
+        let path = failure_record::session_record_path(&dir, &prefix);
+        let record_note = match failure_record::write_session_record(&path, &record) {
+            Ok(()) => path.display().to_string(),
+            Err(write) => format!("could not write {} ({write})", path.display()),
+        };
         if !raw_answers.is_empty() {
             let raw = raw_answers.join("\n\n");
             let raw = diagnostics::head_within(&raw, diagnostics::MAX_SOURCE_BYTES);
@@ -482,7 +483,7 @@ impl Session {
                 eprintln!("[acceptance] could not write the driver responses: {write}");
             }
         }
-        format!("{notes}\n  diagnostics: {}", path.display())
+        format!("{notes}\n  diagnostics: {record_note}")
     }
 
     /// Where this session's provider and native-driver output went.
@@ -715,7 +716,7 @@ impl StartTrace {
             "environment": failure_record::environment(),
             "unknowns": unknowns,
         });
-        let record_path = dir.join(format!("{prefix}-failure-diagnostics.json"));
+        let record_path = failure_record::session_record_path(dir, &prefix);
 
         let report_path = dir.join(format!("{prefix}-start-failure.txt"));
         let summary_path = dir.join(format!("{prefix}-start-summary.json"));
@@ -730,7 +731,7 @@ impl StartTrace {
         );
         let record_note = written(
             &record_path,
-            std::fs::write(&record_path, record.to_string()),
+            failure_record::write_session_record(&record_path, &record),
         );
         format!("{report_note}, {summary_note}, {record_note}")
     }

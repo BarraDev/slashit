@@ -208,14 +208,12 @@ async fn journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("organize").await?;
     let artifacts = context.artifacts_dir().to_path_buf();
     let outcome = organize(session.driver(), &alpha_folder, &beta_folder, &beta_readme_before, &artifacts).await;
-    context.close_session(session, "organize", &outcome).await?;
-    let (alpha_id, beta_id) = outcome?;
+    let (alpha_id, beta_id) = context.close_session_with(session, "organize", outcome).await?;
 
     // Session two: the same state, a new application process.
     let session = context.start_session("restarted").await?;
     let outcome = after_restart(session.driver(), &alpha_folder, &beta_folder, &alpha_id, &beta_id).await;
-    context.close_session(session, "restarted", &outcome).await?;
-    outcome
+    context.close_session_with(session, "restarted", outcome).await
 }
 
 /// Returns the ids of Alpha and Beta, which later sessions must find again.
@@ -435,8 +433,7 @@ async fn organizer_keeps_keyboard_focus_inside_while_open() {
         fs::write(folder.join("README.md"), "gamma\n").context("could not write the fixture file")?;
         let session = context.start_session("focus").await?;
         let outcome = organizer_focus(session.driver(), &folder).await;
-        context.close_session(session, "focus", &outcome).await?;
-        outcome
+        context.close_session_with(session, "focus", outcome).await
     }
     .await;
     context.finish(outcome);

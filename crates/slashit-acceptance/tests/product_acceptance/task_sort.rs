@@ -41,8 +41,7 @@ async fn priority_sort_and_search_hold_across_board_and_list_switches() {
     let outcome = async {
         let session = context.start_session("task-sort").await?;
         let outcome = sort_journey(session.driver()).await;
-        context.close_session(session, "task-sort", &outcome).await?;
-        outcome
+        context.close_session_with(session, "task-sort", outcome).await
     }
     .await;
     context.finish(outcome);

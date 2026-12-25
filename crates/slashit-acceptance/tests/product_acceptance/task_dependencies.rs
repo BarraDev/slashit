@@ -41,8 +41,7 @@ async fn dependency_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("dependencies").await?;
     let outcome = depend_and_run(session.driver(), &repository).await;
-    context.close_session(session, "dependencies", &outcome).await?;
-    outcome
+    context.close_session_with(session, "dependencies", outcome).await
 }
 
 async fn depend_and_run(driver: &WebDriver, repository: &GitFixture) -> Result<()> {

@@ -180,6 +180,11 @@ impl TestContext {
     ///
     /// Takes the outcome rather than being called from an error branch so the
     /// application is still alive when its screenshot is taken.
+    ///
+    /// The returned error is only ever the teardown's, also when `outcome` is a
+    /// failure, so a control that expects its journey to fail still sees a failed
+    /// cleanup. A journey whose own failure must be reported first uses
+    /// [`Self::close_session_with`].
     pub async fn close_session<T>(
         &self,
         mut session: Session,
@@ -201,19 +206,8 @@ impl TestContext {
         // The session's own shutdown is the lifecycle guarantee: it owns the
         // process group and returns only once that group is gone. The scan after
         // it is the second look, for anything that escaped the group.
-        let closed = match session.shutdown().await {
-            Ok(()) => process::assert_no_visible_survivors(&self.state.config_home()),
-            Err(error) => Err(error),
-        };
-        match closed {
-            // A lost session also fails to close. The caller still holds the
-            // journey's own error, which this one must not replace.
-            Err(close) if outcome.is_err() => {
-                eprintln!("[acceptance] closing the session also failed: {close:#}");
-                Ok(())
-            }
-            closed => closed,
-        }
+        session.shutdown().await?;
+        process::assert_no_visible_survivors(&self.state.config_home())
     }
 
     /// [`Self::close_session`] for a journey step: the step's own failure is
@@ -282,16 +276,10 @@ impl TestContext {
     }
 
     /// `failure-summary.json` (publishable) names what failed and which session
-    /// records hold the evidence. `failure-error.txt` keeps the start of the
+    /// records hold the evidence, or could not be written. `failure-error.txt` keeps the start of the
     /// original error as it was, and stays local.
     pub fn write_failure_summary(&self, error: Option<&str>) {
-        let records: Vec<String> = std::fs::read_dir(&self.artifacts)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.ends_with("-failure-diagnostics.json"))
-            .collect();
+        let (records, not_recorded) = failure_record::session_records(&self.artifacts);
         let mut unknowns = Vec::new();
         if error.is_none() {
             unknowns.push("original_error");
@@ -307,6 +295,7 @@ impl TestContext {
             "http_status": error.and_then(failure_record::http_status),
             "stages": failure_record::stage_log(),
             "session_records": records,
+            "sessions_not_recorded": not_recorded,
             "environment": failure_record::environment(),
             "unknowns": unknowns,
         });

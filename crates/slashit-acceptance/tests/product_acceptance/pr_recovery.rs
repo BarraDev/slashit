@@ -50,8 +50,7 @@ async fn recovery_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("unanswered").await?;
     let outcome = leave_the_request_unanswered(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "unanswered", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "unanswered", outcome).await?;
 
     let persisted = persisted_review(&root, &executed.id)?;
     if persisted.status != "human_review" {
@@ -60,8 +59,7 @@ async fn recovery_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("recover").await?;
     let outcome = recover_and_retry(session.driver(), &gh, &repository, &executed).await;
-    context.close_session(session, "recover", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "recover", outcome).await?;
 
     assert_persisted(&root, &executed, "pr_created")?;
     let persisted = persisted_review(&root, &executed.id)?;

@@ -120,8 +120,7 @@ async fn stacked_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("stacked").await?;
     let outcome = stack_land_and_restack(session.driver(), &gh, &repository).await;
-    context.close_session(session, "stacked", &outcome).await?;
-    let restacked = outcome?;
+    let restacked = context.close_session_with(session, "stacked", outcome).await?;
 
     // The same facts, in the task file.
     let persisted = persisted_origin(&root, &restacked.child.id)?;
@@ -131,8 +130,7 @@ async fn stacked_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("stacked-restart").await?;
     let outcome = restack_survives_a_restart(session.driver(), &repository, &restacked).await;
-    context.close_session(session, "stacked-restart", &outcome).await?;
-    outcome
+    context.close_session_with(session, "stacked-restart", outcome).await
 }
 
 /// `(origin kind, default branch if any, base commit)` as the task file holds them.
@@ -452,8 +450,7 @@ async fn supersession_journey(context: &TestContext) -> Result<()> {
     repository.serve_origin_as_github()?;
     let session = context.start_session("supersession").await?;
     let outcome = supersede_and_restack(session.driver(), &gh, &repository).await;
-    context.close_session(session, "supersession", &outcome).await?;
-    outcome
+    context.close_session_with(session, "supersession", outcome).await
 }
 
 async fn supersede_and_restack(driver: &WebDriver, gh: &FakeGh, repository: &GitFixture) -> Result<()> {
@@ -652,8 +649,7 @@ async fn disposition_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("stack-disposition").await?;
     let outcome = supersede_parent_and_child(session.driver(), &repository).await;
-    context.close_session(session, "stack-disposition", &outcome).await?;
-    outcome
+    context.close_session_with(session, "stack-disposition", outcome).await
 }
 
 /// Close `task` from its drawer as superseded by [`REPLACEMENT_PR`], and

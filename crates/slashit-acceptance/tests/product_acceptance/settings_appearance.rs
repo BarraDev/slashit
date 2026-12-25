@@ -24,9 +24,8 @@ async fn settings_appearance_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("settings-appearance").await?;
     let outcome = check_sections(session.driver()).await;
     context
-        .close_session(session, "settings-appearance", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "settings-appearance", outcome)
+        .await
 }
 
 async fn check_sections(driver: &WebDriver) -> Result<()> {
