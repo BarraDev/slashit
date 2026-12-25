@@ -24,7 +24,9 @@
 //! -- turns that race into an ordinary, bounded wait.
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -75,6 +77,86 @@ fn lock(history: &Mutex<ProcessHistory>) -> MutexGuard<'_, ProcessHistory> {
     history.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Note what `read` finds every [`SAMPLE`], until aborted. The history is locked
+/// across the reading, so an older reading is never noted after a newer one.
+fn sample(
+    history: Arc<Mutex<ProcessHistory>>,
+    pgid: i32,
+    read: fn(i32) -> Vec<ProcessInfo>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SAMPLE).await;
+            let mut history = lock(&history);
+            history.observe(&read(pgid), failure_record::now_ms());
+        }
+    })
+}
+
+/// What became of the session's processes, judged from a reading taken now.
+fn reading(history: &Mutex<ProcessHistory>, read: impl Fn() -> Vec<ProcessInfo>) -> Value {
+    let mut history = lock(history);
+    let now = read();
+    history.observe(&now, failure_record::now_ms());
+    history.liveness(&now)
+}
+
+/// Process liveness on both sides of `slow`: as it was before, as it was after,
+/// and the entries that differ.
+struct Around {
+    before: Value,
+    after: Value,
+    changes: Vec<Value>,
+}
+
+async fn around<T>(
+    history: &Mutex<ProcessHistory>,
+    read: impl Fn() -> Vec<ProcessInfo>,
+    slow: impl Future<Output = T>,
+) -> (Around, T) {
+    let before = reading(history, &read);
+    let output = slow.await;
+    let after = reading(history, &read);
+    let known = before.as_array().map(Vec::as_slice).unwrap_or_default();
+    let changes = after
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| !known.contains(entry))
+        .cloned()
+        .collect();
+    let around = Around {
+        before,
+        after,
+        changes,
+    };
+    (around, output)
+}
+
+fn any_process(liveness: &Value, matches: impl Fn(&Value) -> bool) -> bool {
+    liveness.as_array().is_some_and(|all| all.iter().any(matches))
+}
+
+fn renderer_was_lost(liveness: &Value) -> bool {
+    any_process(liveness, |p| {
+        p["role"] == "renderer" && (p["state"] == "gone" || p["state"] == "zombie")
+    })
+}
+
+/// The renderer losses the application logged since the `seen` lines. It asks
+/// its backend for counts before writing one, so a known loss is waited for.
+async fn renderer_terminations(log: &Path, seen: &HashSet<String>, expected: bool) -> Vec<Value> {
+    let deadline = Instant::now() + RENDERER_EVENT_TIMEOUT;
+    loop {
+        let text = failure_record::renderer_log(log);
+        let found = failure_record::renderer_terminations(&text, seen);
+        if !found.is_empty() || !expected || Instant::now() >= deadline {
+            return found;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 /// One running application plus the WebDriver session driving it.
 ///
 /// A session dropped without [`Session::shutdown`] belongs to a journey that
@@ -90,10 +172,10 @@ pub struct Session {
     history: Arc<Mutex<ProcessHistory>>,
     /// Looks for renderers that start later, while the session runs.
     sampler: Option<tokio::task::JoinHandle<()>>,
-    /// Where the application logs a renderer loss, and how many events the log
+    /// Where the application logs a renderer loss, and the lines the log
     /// already held when this session started.
     renderer_log: PathBuf,
-    renderer_events_seen: usize,
+    renderer_events_seen: HashSet<String>,
     captured: bool,
 }
 
@@ -111,11 +193,16 @@ impl Session {
     ) -> Result<Self> {
         let mut trace = StartTrace::new();
         let renderer_log = state.data_home().join("slashit-app/logs/renderer.jsonl");
-        let renderer_events_seen = std::fs::read_to_string(&renderer_log)
-            .map_or(0, |log| log.lines().count());
+        let renderer_events_seen: HashSet<String> = failure_record::renderer_log(&renderer_log)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        trace.config_home = state.config_home();
+        trace.renderer_log = renderer_log.clone();
+        trace.renderer_events_seen = renderer_events_seen.clone();
         match Self::start_traced(env, state, &log_path, child_env, &mut trace).await {
             Ok(()) => {
-                let mut session = trace.into_session(log_path, state.config_home());
+                let mut session = trace.into_session(log_path);
                 session.watch_processes();
                 session.renderer_log = renderer_log;
                 session.renderer_events_seen = renderer_events_seen;
@@ -168,6 +255,8 @@ impl Session {
         })
         .await?;
         trace.milestones.push("provider and native driver ready");
+        let pgid = provider.process.pgid();
+        trace.sampler = Some(sample(Arc::clone(&trace.history), pgid, process::group));
         let provider = trace.provider.insert(provider);
         let driver = provider
             .create_session(
@@ -263,14 +352,7 @@ impl Session {
         let Some(pgid) = self.provider.as_ref().map(|p| p.process.pgid()) else {
             return;
         };
-        let history = Arc::clone(&self.history);
-        self.sampler = Some(tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(SAMPLE).await;
-                let now = process::renderers(pgid);
-                lock(&history).observe(&now, failure_record::now_ms());
-            }
-        }));
+        self.sampler = Some(sample(Arc::clone(&self.history), pgid, process::renderers));
     }
 
     fn stop_sampling(&mut self) {
@@ -284,20 +366,6 @@ impl Session {
         match &self.provider {
             Some(provider) => process::snapshot(provider.process.pgid(), &self.config_home),
             None => Vec::new(),
-        }
-    }
-
-    /// The renderer losses the application logged during this session. It asks
-    /// its backend for counts before writing one, so a known loss is waited for.
-    async fn renderer_terminations(&self, expected: bool) -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + RENDERER_EVENT_TIMEOUT;
-        loop {
-            let log = std::fs::read_to_string(&self.renderer_log).unwrap_or_default();
-            let found = failure_record::renderer_terminations(&log, self.renderer_events_seen);
-            if !found.is_empty() || !expected || Instant::now() >= deadline {
-                return found;
-            }
-            tokio::time::sleep(POLL).await;
         }
     }
 
@@ -319,40 +387,45 @@ impl Session {
         let mut unknowns = Vec::new();
         let mut raw_answers = Vec::new();
 
-        // Outside WebDriver first, so a lost session is still recorded.
-        let processes = self.processes();
         let provider_exit = self
             .provider
             .as_mut()
             .and_then(|provider| provider.process.exit_status())
             .map(|status| json!({ "code": status.code(), "signal": status.signal() }));
 
-        let (mut page, mut session_answer) = (serde_json::Value::Null, json!(null));
-        let mut notes = String::new();
-        if let Some(driver) = self.driver.as_ref() {
-            let answer = diagnostics::bounded(driver.current_url()).await;
-            session_answer = match &answer {
-                Ok(_) => json!({ "answering": true }),
-                Err(e) => json!({
-                    "answering": false,
-                    "error_words": failure_record::error_words(e),
-                    "http_status": failure_record::http_status(e),
-                }),
-            };
-            if let Err(e) = &answer {
-                raw_answers.push(format!("current_url: {e}"));
-            }
-            // A driver that does not answer at all would only cost the other
-            // calls their whole time limit each.
-            let silent = matches!(&answer, Err(e) if e.starts_with("no answer within"));
-            if !silent {
-                match failure_record::read_page(driver).await {
-                    Ok(raw) => page = failure_record::sanitize_page(&raw),
-                    Err(e) => raw_answers.push(format!("page state: {e}")),
+        // Processes are read outside WebDriver, before it, so a lost session is
+        // still recorded, and again after it, since its calls can be slow.
+        let driver_calls = async {
+            let (mut page, mut session_answer) = (Value::Null, Value::Null);
+            let mut notes = String::new();
+            if let Some(driver) = self.driver.as_ref() {
+                let answer = diagnostics::bounded(driver.current_url()).await;
+                session_answer = match &answer {
+                    Ok(_) => json!({ "answering": true }),
+                    Err(e) => json!({
+                        "answering": false,
+                        "error_words": failure_record::error_words(e),
+                        "http_status": failure_record::http_status(e),
+                    }),
+                };
+                if let Err(e) = &answer {
+                    raw_answers.push(format!("current_url: {e}"));
                 }
-                notes = diagnostics::capture(driver, &dir, label).await;
+                // A driver that does not answer at all would only cost the other
+                // calls their whole time limit each.
+                let silent = matches!(&answer, Err(e) if e.starts_with("no answer within"));
+                if !silent {
+                    match failure_record::read_page(driver).await {
+                        Ok(raw) => page = failure_record::sanitize_page(&raw),
+                        Err(e) => raw_answers.push(format!("page state: {e}")),
+                    }
+                    notes = diagnostics::capture(driver, &dir, label).await;
+                }
             }
-        }
+            (page, session_answer, notes)
+        };
+        let (liveness, (page, session_answer, notes)) =
+            around(&self.history, || self.processes(), driver_calls).await;
         if page["earlier_pages"].as_array().is_none_or(Vec::is_empty) {
             unknowns.push("events_before_last_page_load");
         }
@@ -362,22 +435,16 @@ impl Session {
             unknowns.push("events_and_backend_calls");
         }
 
-        let liveness = {
-            let mut history = lock(&self.history);
-            history.observe(&processes, failure_record::now_ms());
-            history.liveness(&processes)
-        };
-        let lost = liveness
-            .as_array()
-            .is_some_and(|all| all.iter().any(|p| p["state"] == "gone"));
-        if lost {
+        if any_process(&liveness.after, |p| p["state"] == "gone") {
             unknowns.extend(["exit_status_of_gone_processes", "core_dump_and_kernel_log"]);
         }
-        let renderer_lost = liveness.as_array().is_some_and(|all| {
-            all.iter()
-                .any(|p| p["role"] == "renderer" && (p["state"] == "gone" || p["state"] == "zombie"))
-        });
-        let terminations = self.renderer_terminations(renderer_lost).await;
+        let renderer_lost = renderer_was_lost(&liveness.after);
+        let terminations = renderer_terminations(
+            &self.renderer_log,
+            &self.renderer_events_seen,
+            renderer_lost,
+        )
+        .await;
         if terminations.is_empty() && (renderer_lost || page.is_null()) {
             unknowns.push("renderer_termination_reason");
         }
@@ -396,7 +463,8 @@ impl Session {
             "http_status": error.and_then(failure_record::http_status),
             "stages": failure_record::stage_log(),
             "page": page,
-            "processes": liveness,
+            "processes": liveness.before,
+            "processes_changed_during_capture": liveness.changes,
             "renderer_terminations": terminations,
             "provider_exit": provider_exit,
             "driver_output_tail": log.ok().map(|log| failure_record::log_markers(&log)),
@@ -409,6 +477,7 @@ impl Session {
         }
         if !raw_answers.is_empty() {
             let raw = raw_answers.join("\n\n");
+            let raw = diagnostics::head_within(&raw, diagnostics::MAX_SOURCE_BYTES);
             if let Err(write) = std::fs::write(dir.join(format!("{prefix}-driver-responses.txt")), raw) {
                 eprintln!("[acceptance] could not write the driver responses: {write}");
             }
@@ -472,6 +541,13 @@ struct StartTrace {
     milestones: Vec<&'static str>,
     provider: Option<Provider>,
     driver: Option<WebDriver>,
+    /// The processes seen while starting, so that one which died before the
+    /// application mounted is still known.
+    history: Arc<Mutex<ProcessHistory>>,
+    sampler: Option<tokio::task::JoinHandle<()>>,
+    config_home: PathBuf,
+    renderer_log: PathBuf,
+    renderer_events_seen: HashSet<String>,
 }
 
 impl StartTrace {
@@ -481,10 +557,22 @@ impl StartTrace {
             milestones: Vec::new(),
             provider: None,
             driver: None,
+            history: Arc::default(),
+            sampler: None,
+            config_home: PathBuf::new(),
+            renderer_log: PathBuf::new(),
+            renderer_events_seen: HashSet::new(),
         }
     }
 
-    fn into_session(self, log_path: PathBuf, config_home: PathBuf) -> Session {
+    fn stop_sampling(&mut self) {
+        if let Some(sampler) = self.sampler.take() {
+            sampler.abort();
+        }
+    }
+
+    fn into_session(mut self, log_path: PathBuf) -> Session {
+        self.stop_sampling();
         Session {
             driver: Some(self.driver.expect("a started session stores its driver")),
             provider: Some(
@@ -492,11 +580,11 @@ impl StartTrace {
                     .expect("a started session stores its provider"),
             ),
             log_path,
-            config_home,
+            config_home: self.config_home,
             history: Arc::default(),
             sampler: None,
             renderer_log: PathBuf::new(),
-            renderer_events_seen: 0,
+            renderer_events_seen: HashSet::new(),
             captured: false,
         }
     }
@@ -506,6 +594,7 @@ impl StartTrace {
     /// session-handle drop, so this does not bound the whole release. Both
     /// steps are attempted even when the first fails.
     async fn release(&mut self) -> Result<()> {
+        self.stop_sampling();
         let quit = match self.driver.take() {
             Some(driver) => diagnostics::bounded(driver.quit())
                 .await
@@ -519,8 +608,9 @@ impl StartTrace {
         quit.and(stop)
     }
 
-    /// Write `<session>-start-failure.txt` (raw, local only) and
-    /// `<session>-start-summary.json` (the publishable subset) beside the
+    /// Write `<session>-start-failure.txt` (raw, local only),
+    /// `<session>-failure-diagnostics.json` (publishable: processes and renderer
+    /// losses) and `<session>-start-summary.json` (milestones) beside the
     /// provider log, plus a screenshot and page source when a session exists.
     /// Must run before [`StartTrace::release`]. Returns where they went.
     async fn record(&mut self, log_path: &Path, error: &str) -> String {
@@ -530,6 +620,12 @@ impl StartTrace {
             .strip_suffix("-provider.log")
             .unwrap_or(&stem)
             .to_string();
+
+        // First, because what follows takes time.
+        let processes = self.provider.as_ref().map(|provider| {
+            let (pgid, config_home) = (provider.process.pgid(), &self.config_home);
+            reading(&self.history, || process::snapshot(pgid, config_home))
+        });
 
         let (provider_state, exit_status, status) = match self.provider.as_mut() {
             Some(provider) => {
@@ -590,6 +686,37 @@ impl StartTrace {
             },
         });
 
+        let liveness = processes.unwrap_or_else(|| json!([]));
+        let mut unknowns = vec!["page_state", "events_and_backend_calls"];
+        if any_process(&liveness, |p| p["state"] == "gone") {
+            unknowns.extend(["exit_status_of_gone_processes", "core_dump_and_kernel_log"]);
+        }
+        let terminations = renderer_terminations(
+            &self.renderer_log,
+            &self.renderer_events_seen,
+            renderer_was_lost(&liveness),
+        )
+        .await;
+        if terminations.is_empty() {
+            unknowns.push("renderer_termination_reason");
+        }
+        let record = json!({
+            "schema_version": 1,
+            "captured_at_ms": failure_record::now_ms(),
+            "session": prefix,
+            "error_words": failure_record::error_words(error),
+            "http_status": failure_record::http_status(error),
+            "stages": failure_record::stage_log(),
+            "processes": liveness,
+            "renderer_terminations": terminations,
+            "provider_exit": exit_status.flatten()
+                .map(|status| json!({ "code": status.code(), "signal": status.signal() })),
+            "driver_output_tail": failure_record::log_markers(&log_tail),
+            "environment": failure_record::environment(),
+            "unknowns": unknowns,
+        });
+        let record_path = dir.join(format!("{prefix}-failure-diagnostics.json"));
+
         let report_path = dir.join(format!("{prefix}-start-failure.txt"));
         let summary_path = dir.join(format!("{prefix}-start-summary.json"));
         let written = |path: &Path, result: std::io::Result<()>| match result {
@@ -601,7 +728,11 @@ impl StartTrace {
             &summary_path,
             std::fs::write(&summary_path, summary.to_string()),
         );
-        format!("{report_note}, {summary_note}")
+        let record_note = written(
+            &record_path,
+            std::fs::write(&record_path, record.to_string()),
+        );
+        format!("{report_note}, {summary_note}, {record_note}")
     }
 }
 
@@ -616,6 +747,7 @@ async fn fail_start(
 ) -> anyhow::Error {
     // The provider log is the only place the native driver's own complaint
     // appears, so name it in the failure.
+    failure_record::stage("session_start", "application_mounted", false);
     let note = trace.record(log_path, &format!("{error:#}")).await;
     let released = trace.release().await;
     let error = error.context(format!(
@@ -904,6 +1036,17 @@ mod tests {
             native_port,
         });
 
+        // A renderer seen while starting that has since died.
+        let lost = ProcessInfo {
+            pid: i32::MAX,
+            parent: 1,
+            role: "renderer",
+            state: 'S',
+            started: 1,
+            exit_status: None,
+        };
+        lock(&trace.history).observe(&[lost], 1);
+
         let error = fail_start(
             trace,
             &log_path,
@@ -945,6 +1088,54 @@ mod tests {
         );
         assert_eq!(summary["error_class"], "assertion_or_product");
 
+        let record: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("0-test-failure-diagnostics.json")).expect("record"),
+        )
+        .expect("record is JSON");
+        assert!(
+            any_process(&record["processes"], |p| {
+                p["pid"] == i32::MAX && p["state"] == "gone"
+            }),
+            "{record}"
+        );
+        assert!(
+            record["stages"]["timeline"]
+                .as_array()
+                .is_some_and(|all| all
+                    .iter()
+                    .any(|s| s["action"] == "session_start" && s["ok"] == false)),
+            "{record}"
+        );
+
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[tokio::test]
+    async fn a_renderer_that_changes_during_a_slow_capture_is_judged_from_a_fresh_reading() {
+        let renderer = |pid| ProcessInfo {
+            pid,
+            parent: 1,
+            role: "renderer",
+            state: 'S',
+            started: 1,
+            exit_status: None,
+        };
+        let history = Mutex::new(ProcessHistory::starting(&[renderer(1)], 0));
+        let running = Mutex::new(vec![renderer(1)]);
+        let read = || running.lock().expect("processes").clone();
+
+        // While the driver is being asked, one renderer replaces another and
+        // the sampler notices.
+        let (liveness, ()) = around(&history, read, async {
+            *running.lock().expect("processes") = vec![renderer(2)];
+            lock(&history).observe(&[renderer(2)], 1);
+        })
+        .await;
+
+        assert_eq!(liveness.before.as_array().map(Vec::len), Some(1));
+        assert_eq!(liveness.before[0]["state"], "alive");
+        assert_eq!(liveness.after[0]["state"], "gone");
+        assert_eq!(liveness.after[1]["state"], "alive");
+        assert_eq!(liveness.changes.len(), 2);
     }
 }

@@ -282,8 +282,8 @@ impl TestContext {
     }
 
     /// `failure-summary.json` (publishable) names what failed and which session
-    /// records hold the evidence. `failure-error.txt` keeps the original error
-    /// as it was, and stays local.
+    /// records hold the evidence. `failure-error.txt` keeps the start of the
+    /// original error as it was, and stays local.
     pub fn write_failure_summary(&self, error: Option<&str>) {
         let records: Vec<String> = std::fs::read_dir(&self.artifacts)
             .into_iter()
@@ -315,7 +315,10 @@ impl TestContext {
             summary.to_string(),
         )
         .and_then(|()| match error {
-            Some(error) => std::fs::write(self.artifacts.join("failure-error.txt"), error),
+            Some(error) => std::fs::write(
+                self.artifacts.join("failure-error.txt"),
+                diagnostics::head_within(error, diagnostics::MAX_SOURCE_BYTES),
+            ),
             None => Ok(()),
         });
         if let Err(write) = written {

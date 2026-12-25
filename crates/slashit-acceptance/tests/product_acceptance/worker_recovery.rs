@@ -598,7 +598,8 @@ fn assert_accepted_record(root: &Path, task_id: &str, commit: &str) -> Result<()
 }
 
 async fn driver_click(driver: &WebDriver, selector: &str) -> Result<()> {
-    ui::visible(driver, selector).await?.click().await?;
+    let element = ui::visible(driver, selector).await?;
+    ui::click(&element, selector).await?;
     Ok(())
 }
 

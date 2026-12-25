@@ -320,12 +320,21 @@ pub fn log_markers(log: &str) -> Value {
     })
 }
 
-/// The application's own renderer-loss events (`renderer.jsonl`) after the
-/// first `seen` lines, rebuilt field by field. This is the only place the
+/// The application's renderer log, oldest file first. It rotates, so an event
+/// can move to another file between two readings.
+pub fn renderer_log(path: &Path) -> String {
+    ["jsonl.2", "jsonl.1", "jsonl"]
+        .iter()
+        .filter_map(|extension| std::fs::read_to_string(path.with_extension(extension)).ok())
+        .collect()
+}
+
+/// The application's own renderer-loss events (`renderer.jsonl`) whose lines
+/// are not among those already `seen`, rebuilt field by field. This is the only place the
 /// termination reason is known.
-pub fn renderer_terminations(log: &str, seen: usize) -> Vec<Value> {
+pub fn renderer_terminations(log: &str, seen: &HashSet<String>) -> Vec<Value> {
     log.lines()
-        .skip(seen)
+        .filter(|line| !seen.contains(*line))
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|event| event["event"] == "renderer_terminated")
         .take(MAX_ITEMS)
@@ -666,7 +675,7 @@ mod tests {
         assert_eq!(command("preview_stack_supersession"), "preview_stack_supersession");
         let log = json!({ "event": "renderer_terminated", "at": "acme", "reason": "acme",
                           "backend": { "ipc": "acme" } });
-        let events = renderer_terminations(&log.to_string(), 0);
+        let events = renderer_terminations(&log.to_string(), &HashSet::new());
         assert!(!events[0].to_string().contains("acme"), "{events:?}");
     }
 
@@ -699,11 +708,31 @@ mod tests {
                     "backend": { "ipc": "responsive", "agent_runs": 1 } })
         };
         let log = format!("{}\n{}\nnot json\n", event("unknown"), event("crashed"));
-        let found = renderer_terminations(&log, 1);
+        let seen = HashSet::from([event("unknown").to_string()]);
+        let found = renderer_terminations(&log, &seen);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0]["reason"], "crashed");
         assert_eq!(found[0]["ipc"], "responsive");
         assert!(!found[0].to_string().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn a_rotated_renderer_log_does_not_hide_a_new_event() {
+        let event = |reason: &str| {
+            format!("{}\n", json!({ "event": "renderer_terminated", "reason": reason }))
+        };
+        let dir = std::env::temp_dir().join(format!("slashit-rotation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let path = dir.join("renderer.jsonl");
+        std::fs::write(&path, event("unknown").repeat(3)).expect("log");
+        let seen = renderer_log(&path).lines().map(str::to_string).collect();
+
+        std::fs::rename(&path, dir.join("renderer.jsonl.1")).expect("rotate");
+        std::fs::write(&path, event("crashed")).expect("new log");
+        let found = renderer_terminations(&renderer_log(&path), &seen);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["reason"], "crashed");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use thirtyfour::prelude::*;
 
 /// Page source is captured whole up to this size; beyond it the head is kept,
 /// which is where a mount failure or an error page shows itself.
-const MAX_SOURCE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
 
 /// How long one diagnostic WebDriver call may take before it is abandoned.
 /// The timeout drops the call's future; it does not bound thirtyfour's
@@ -244,7 +244,7 @@ pub async fn capture(driver: &WebDriver, dir: &Path, label: &str) -> String {
 /// so it would replace the real error with an unrelated one and throw the
 /// evidence away. Walking back to the nearest boundary costs at most three
 /// bytes.
-fn head_within(text: &str, limit: usize) -> &str {
+pub(crate) fn head_within(text: &str, limit: usize) -> &str {
     if text.len() <= limit {
         return text;
     }

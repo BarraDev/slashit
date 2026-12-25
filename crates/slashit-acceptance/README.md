@@ -130,18 +130,22 @@ A failed journey writes these without the journey doing anything:
   the application is still up. A session is captured when
   `close_session` receives a failure, and also when it is dropped without being
   closed, which is what an early `?` does.
-- `failure-error.txt` (local only): the original error, unchanged.
+- `failure-error.txt` (local only): the original error, cut after 256 KiB.
 - `<session>-driver-responses.txt` (local only): what the driver answered when
-  a diagnostic call failed.
+  a diagnostic call failed, cut after 256 KiB.
 - `<label>-window.txt` (local only): the URL, the title and the raw errors of the
   calls that captured them. The log names the file and repeats none of it.
+
+A start that fails writes a session record too, with the processes seen while it
+started and no page state.
 
 In a session record, `processes` is read from `/proc` before any WebDriver call,
 so a lost session is still recorded: each application, driver and WebKit process
 seen is `alive`,
 `zombie` (with its exit code or signal) or `gone`, and `appeared` says whether
 it was there `at_start` (after mount) or showed up `later`, with
-`first_seen_ms`. The session looks for new renderers twice a second, so one that
+`first_seen_ms`. `processes_changed_during_capture` holds what differs in a
+second reading, taken after the WebDriver calls. The session looks for new renderers twice a second, so one that
 lives for less than that can be missed. `session_answer` says
 whether WebDriver still answered. `page` holds the route, focus, scroll,
 overlays, checked controls, mount state and the in-page probe: recent pointer

@@ -235,7 +235,7 @@ pub(super) async fn click(driver: &WebDriver, selector: &str, what: &str) -> Res
         let element = ui::visible(driver, selector)
             .await
             .with_context(|| format!("{what} is not offered"))?;
-        match element.click().await {
+        match ui::click(&element, selector).await {
             Ok(()) => return Ok(()),
             Err(error)
                 if matches!(

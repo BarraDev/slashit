@@ -255,13 +255,29 @@ pub fn snapshot(pgid: i32, config_home: &Path) -> Vec<ProcessInfo> {
 
     let mut needle = b"XDG_CONFIG_HOME=".to_vec();
     needle.extend_from_slice(config_home.as_os_str().as_bytes());
-    let mut found = scan(|group, proc_dir| {
+    let found = scan(|group, proc_dir| {
         group == pgid
             || std::fs::read(proc_dir.join("environ"))
                 .is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == needle.as_slice()))
     });
-    found.truncate(40);
+    keep_known(found)
+}
+
+/// Far above what one session runs.
+const MAX_SNAPSHOT: usize = 40;
+
+/// Helpers with no role are dropped before the list is bounded, so that many of
+/// them cannot push a renderer out of it.
+fn keep_known(mut found: Vec<ProcessInfo>) -> Vec<ProcessInfo> {
+    found.retain(|p| p.role != "other");
+    found.truncate(MAX_SNAPSHOT);
     found
+}
+
+/// The processes with a known role in the group `pgid`, without reading any
+/// environment. Sampled while an application starts.
+pub fn group(pgid: i32) -> Vec<ProcessInfo> {
+    keep_known(scan(|group, _| group == pgid))
 }
 
 /// The renderers in the group `pgid`. Cheap enough to sample while a session
@@ -457,6 +473,21 @@ mod tests {
     fn pid_alive(pid: i32) -> bool {
         // SAFETY: signal 0 delivers nothing and only reports existence.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn helpers_with_no_role_do_not_push_a_renderer_out_of_a_snapshot() {
+        let process = |pid, role| ProcessInfo {
+            pid,
+            parent: 1,
+            role,
+            state: 'S',
+            started: 1,
+            exit_status: None,
+        };
+        let mut all: Vec<ProcessInfo> = (1..100).map(|pid| process(pid, "other")).collect();
+        all.push(process(100, "renderer"));
+        assert_eq!(keep_known(all), [process(100, "renderer")]);
     }
 
     #[test]
