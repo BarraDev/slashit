@@ -21,14 +21,30 @@ agent runs and terminal sessions. A version that is not exactly
 `MAJOR.MINOR.PATCH` is recorded as `null`, with none of the reported text. The
 event holds no prompts, task or pull request
 content, credentials, URLs or screenshots. The file is owner-readable only,
-rotates at 64 KiB and keeps two older files. Nothing is uploaded.
+rotates at 64 KiB and keeps two older files. Files that already exist with
+wider permissions are restricted before the event is written. If any of them
+is a link or belongs to another user, the event is not recorded and the notice
+says so. Nothing is uploaded.
 
 SlashIt does not reload or recreate the view, restart, quit, or stop work.
 
 ## Recovery and its limits
 
-Check the backend with `slashit status` and `slashit runs <task id>`. Restart
-SlashIt once no work is running, with the tray's Quit or `slashit quit`.
+The notice names the affected instance's process ID and control-channel
+endpoint. Pass that endpoint to every command: without `--endpoint`, `slashit`
+uses its default endpoint, which may belong to another instance. The notice
+shows the commands with the endpoint already quoted for a POSIX shell.
+
+1. Run `slashit --endpoint <quoted-endpoint> ping`. Continue only if both
+   `PID` and `Endpoint` match the notice.
+2. Check for work with `slashit --endpoint <quoted-endpoint> status` and
+   `slashit --endpoint <quoted-endpoint> runs <task id>`.
+3. Only when no work is active or queued, quit with that instance's tray Quit
+   or `slashit --endpoint <quoted-endpoint> quit`, then start SlashIt again.
+
+If the endpoint is unknown, or cannot be written faithfully as a command, the
+notice says so and shows no command. Do not use a bare `slashit` command
+instead; it may reach another instance.
 
 While agents or terminal sessions are running, Quit asks the window for
 confirmation. A window without a renderer cannot give it, and there is no

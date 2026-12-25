@@ -10,8 +10,10 @@
 //! quit the application, or touch running work. See
 //! `docs/architecture/renderer-loss.md`.
 
+use std::fs::{File, Metadata, OpenOptions, Permissions};
 use std::future::Future;
 use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,6 +28,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use crate::release_channel::{PlainVersion, ReleaseChannel};
 use crate::source_provenance::{self, Provenance};
+use crate::worktree::integration::shell_quote;
 use crate::AppState;
 
 const LOG_FILE: &str = "renderer.jsonl";
@@ -127,8 +130,42 @@ fn version_token(raw: &str) -> Option<String> {
 /// rotate, or both fit a line into room for one.
 static LOG_WRITE: Mutex<()> = Mutex::new(());
 
+/// Opens the log file at `path` and makes it accessible to the owner only. The
+/// checks and the mode change go through the open descriptor, so they cannot be
+/// redirected to another file. Anything but a regular file of this user with a
+/// single name is refused unchanged.
+fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result<(File, Metadata)> {
+    // Without O_NONBLOCK, opening a FIFO could wait for its other end.
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != user || metadata.nlink() != 1 {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file owned only by this user",
+            path.display()
+        )));
+    }
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    Ok((file, metadata))
+}
+
+/// Restricts an existing log file to the owner and returns its size, or 0 when
+/// there is no such file.
+fn secure_existing(path: &Path) -> io::Result<u64> {
+    match open_private(path, OpenOptions::new().read(true)) {
+        Ok((_, metadata)) => Ok(metadata.len()),
+        // Only the open can report this: the rest works on the descriptor.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
 /// Appends `event` to the log in `dir`, rotating first when it would grow past
-/// [`LOG_MAX_BYTES`]. The files are readable by the owner only.
+/// [`LOG_MAX_BYTES`]. The files are accessible to the owner only, including
+/// those that already existed with a wider mode.
 fn append(dir: &Path, event: &Event) -> io::Result<PathBuf> {
     let mut line = serde_json::to_vec(event).map_err(io::Error::other)?;
     line.push(b'\n');
@@ -137,13 +174,12 @@ fn append(dir: &Path, event: &Event) -> io::Result<PathBuf> {
     // A poisoned lock guards no data, so the event is still written.
     let writing = LOG_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let path = dir.join(LOG_FILE);
-    let size = match std::fs::metadata(&path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error),
-    };
+    let rotated = |n: u32| dir.join(format!("{LOG_FILE}.{n}"));
+    let size = secure_existing(&path)?;
+    for n in 1..=LOG_ROTATIONS {
+        secure_existing(&rotated(n))?;
+    }
     if size > 0 && size + line.len() as u64 > LOG_MAX_BYTES {
-        let rotated = |n: u32| dir.join(format!("{LOG_FILE}.{n}"));
         for n in (1..LOG_ROTATIONS).rev() {
             match std::fs::rename(rotated(n), rotated(n + 1)) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -153,10 +189,9 @@ fn append(dir: &Path, event: &Event) -> io::Result<PathBuf> {
         std::fs::rename(&path, rotated(1))?;
     }
 
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).mode(0o600);
+    let (mut file, _) = open_private(&path, &mut options)?;
     file.write_all(&line)?;
     drop(writing);
     file.sync_data()?;
@@ -186,6 +221,7 @@ async fn report(
     at: DateTime<Utc>,
     reason: Reason,
     webkitgtk: Option<&str>,
+    endpoint: Option<&Endpoint>,
     probe: impl Future<Output = BackendState>,
     notify: impl FnOnce(String),
 ) {
@@ -200,18 +236,54 @@ async fn report(
             "SlashIt: the frontend renderer terminated, and it could not be recorded: {error}"
         ),
     }
-    notify(notice(&backend, log.as_deref().ok()));
+    notify(notice(&backend, endpoint, log.as_deref().ok()));
 }
 
-fn notice(backend: &BackendState, log: Option<&Path>) -> String {
+/// The `slashit` invocation that reaches `endpoint` and no other instance, or
+/// nothing when the CLI would not read the same endpoint back from any
+/// directory, or when the text would not survive being shown and copied.
+fn cli_for(endpoint: &Endpoint) -> Option<String> {
+    let text = endpoint.to_string();
+    let reads_back = slashit_ipc::config::parse_endpoint(&text).as_ref() == Ok(endpoint);
+    let relative = matches!(endpoint, Endpoint::Unix { path } if !path.is_absolute());
+    if !reads_back || relative || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("slashit --endpoint {}", shell_quote(&text)))
+}
+
+/// `endpoint` is the one this instance bound. Every command shown names it: a
+/// bare `slashit` reaches the default endpoint, which may be another instance.
+fn notice(backend: &BackendState, endpoint: Option<&Endpoint>, log: Option<&Path>) -> String {
     let ipc = match backend.ipc {
-        IpcState::Responsive => {
-            "The backend is still answering, so its state can be checked with \
-             `slashit status` and `slashit runs <task id>`."
-        }
+        IpcState::Responsive => "The backend is still answering.",
         IpcState::Unresponsive | IpcState::Unknown => {
-            "The backend could not be confirmed to be answering. Try `slashit status`."
+            "The backend could not be confirmed to be answering."
         }
+    };
+    let pid = backend.pid;
+    let recovery = match endpoint.map(|endpoint| (endpoint, cli_for(endpoint))) {
+        Some((endpoint, Some(cli))) => format!(
+            "First check that you reach this instance:\n\
+             {cli} ping\n\
+             It must report PID {pid} and Endpoint {endpoint}. If either differs, stop: another \
+             instance is answering.\n\n\
+             Then look for work:\n\
+             {cli} status\n\
+             {cli} runs <task id>\n\n\
+             Only when no work is active or queued, quit from this instance's tray or with:\n\
+             {cli} quit"
+        ),
+        Some((_, None)) => format!(
+            "This instance (PID {pid}) has an endpoint that cannot be written as a `slashit` \
+             command, so none is shown. Only when no work is active or queued, quit from this \
+             instance's tray."
+        ),
+        None => format!(
+            "The endpoint of this instance (PID {pid}) is unknown, so no `slashit` command is \
+             shown: it could reach another instance. Only when no work is active or queued, quit \
+             from this instance's tray."
+        ),
     };
     let count = |n: Option<usize>| n.map_or_else(|| "unknown".to_string(), |n| n.to_string());
     let log = log.map_or_else(
@@ -223,9 +295,9 @@ fn notice(backend: &BackendState, log: Option<&Path>) -> String {
          reloaded the window, restarted, or stopped any work.\n\n\
          {ipc}\n\
          Agent runs: {}. Terminal sessions: {}.\n\n\
-         Restart SlashIt only when no work is running (tray Quit or `slashit quit`). While agents \
-         or terminals are running, Quit asks for confirmation in the stopped window, so it cannot \
-         be completed there.\n\n\
+         {recovery}\n\n\
+         While agents or terminals are running, Quit asks for confirmation in the stopped window, \
+         so it cannot be completed there.\n\n\
          {log}",
         count(backend.agent_runs),
         count(backend.terminal_sessions),
@@ -320,7 +392,8 @@ pub(crate) fn install(
                     at,
                     reason,
                     webkitgtk.as_deref(),
-                    probe(&app, endpoint),
+                    endpoint.as_ref(),
+                    probe(&app, endpoint.clone()),
                     |message| {
                         app.dialog()
                             .message(message)
@@ -338,7 +411,6 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn backend(ipc: IpcState) -> BackendState {
         BackendState {
@@ -375,6 +447,7 @@ mod tests {
                     signalled_at(),
                     Reason::Crashed,
                     Some("2.54.2"),
+                    None,
                     async { backend(IpcState::Responsive) },
                     |message| notices.push(message),
                 )
@@ -498,6 +571,90 @@ mod tests {
         }
     }
 
+    const LOG_FILES: [&str; 3] = ["renderer.jsonl", "renderer.jsonl.1", "renderer.jsonl.2"];
+
+    fn write_with_mode(path: &Path, content: &str, mode: u32) {
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn existing_logs_become_owner_only_with_and_without_rotation() {
+        let event = Event::new(
+            signalled_at(),
+            Reason::Crashed,
+            Some("2.54.2"),
+            backend(IpcState::Unknown),
+        );
+        for rotates in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let [current, first, second] = LOG_FILES.map(|name| dir.path().join(name));
+            let old = if rotates {
+                "x".repeat(LOG_MAX_BYTES as usize)
+            } else {
+                "{}\n".to_string()
+            };
+            write_with_mode(&current, &old, 0o644);
+            write_with_mode(&first, "first", 0o644);
+            write_with_mode(&second, "second", 0o644);
+
+            append(dir.path(), &event).unwrap();
+
+            for path in [&current, &first, &second] {
+                assert_eq!(mode(path), 0o600, "{} {rotates}", path.display());
+            }
+            let read = |path| std::fs::read_to_string(path).unwrap();
+            if rotates {
+                assert_eq!(lines(&current).len(), 1);
+                assert_eq!(read(&first), old);
+                assert_eq!(read(&second), "first");
+            } else {
+                assert_eq!(lines(&current).len(), 2);
+                assert_eq!(read(&first), "first");
+                assert_eq!(read(&second), "second");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_log_is_refused_without_altering_its_target() {
+        let symlink = |target: &Path, link: &Path| std::os::unix::fs::symlink(target, link);
+        let hard_link = |target: &Path, link: &Path| std::fs::hard_link(target, link);
+        let links: [&dyn Fn(&Path, &Path) -> io::Result<()>; 2] = [&symlink, &hard_link];
+
+        for link in links {
+            for name in LOG_FILES {
+                let dir = tempfile::tempdir().unwrap();
+                let target = dir.path().join("target");
+                write_with_mode(&target, "untouched", 0o644);
+                let logs = dir.path().join("logs");
+                std::fs::create_dir(&logs).unwrap();
+                link(&target, &logs.join(name)).unwrap();
+                let mut notices = Vec::new();
+
+                report(
+                    &logs,
+                    signalled_at(),
+                    Reason::Crashed,
+                    None,
+                    None,
+                    async { backend(IpcState::Responsive) },
+                    |message| notices.push(message),
+                )
+                .await;
+
+                assert_eq!(notices.len(), 1);
+                assert!(notices[0].contains("could not be written"), "{name}");
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+                assert_eq!(mode(&target), 0o644);
+            }
+        }
+    }
+
     #[test]
     fn concurrent_reports_at_the_rotation_limit_keep_both_events_within_the_cap() {
         let event = Event::new(
@@ -530,6 +687,7 @@ mod tests {
                             signalled_at(),
                             Reason::Crashed,
                             Some("2.54.2"),
+                            None,
                             async {
                                 together.wait();
                                 backend(IpcState::Unknown)
@@ -561,6 +719,7 @@ mod tests {
             signalled_at(),
             Reason::Crashed,
             None,
+            None,
             async { backend(IpcState::Unresponsive) },
             |message| notices.push(message),
         )
@@ -569,6 +728,64 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("could not be written"));
         assert!(notices[0].contains("could not be confirmed"));
+    }
+
+    #[test]
+    fn every_command_in_the_notice_names_the_affected_endpoint() {
+        let endpoint = Endpoint::Unix {
+            path: "/run/it's a dir/slashit.sock".into(),
+        };
+        for ipc in [IpcState::Responsive, IpcState::Unresponsive] {
+            let notice = notice(&backend(ipc), Some(&endpoint), None);
+            let commands: Vec<_> = notice
+                .lines()
+                .filter(|line| line.starts_with("slashit "))
+                .collect();
+            let cli = r"slashit --endpoint 'unix:/run/it'\''s a dir/slashit.sock'";
+            assert_eq!(
+                commands,
+                ["ping", "status", "runs <task id>", "quit"]
+                    .map(|command| format!("{cli} {command}"))
+            );
+            assert!(notice.contains("PID 42 and Endpoint unix:/run/it's a dir/slashit.sock."));
+            for bare in ["ping", "status", "runs", "quit"] {
+                assert!(!notice.contains(&format!("slashit {bare}")), "{notice}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_notice_without_a_usable_endpoint_shows_no_command() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let unknown = notice(&backend(IpcState::Unknown), None, None);
+        assert!(unknown.contains("endpoint of this instance (PID 42) is unknown"));
+
+        let mut notices = vec![unknown];
+        for path in [
+            b"/run/\xff/slashit.sock".to_vec(),
+            b"/run/slashit.sock ".to_vec(),
+            b"/run/a\nb/slashit.sock".to_vec(),
+            b"run/slashit.sock".to_vec(),
+        ] {
+            let endpoint = Endpoint::Unix {
+                path: std::ffi::OsString::from_vec(path).into(),
+            };
+            let notice = notice(&backend(IpcState::Responsive), Some(&endpoint), None);
+            assert!(notice.contains("cannot be written as a `slashit` command"));
+            notices.push(notice);
+        }
+        for notice in notices {
+            for command in [
+                "--endpoint",
+                "slashit ping",
+                "slashit status",
+                "slashit runs",
+                "slashit quit",
+            ] {
+                assert!(!notice.contains(command), "{command:?} in {notice}");
+            }
+        }
     }
 
     #[tokio::test]
