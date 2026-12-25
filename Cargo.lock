@@ -5408,6 +5408,7 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "uuid",
+ "webkit2gtk",
  "which",
  "windows-sys 0.61.2",
 ]

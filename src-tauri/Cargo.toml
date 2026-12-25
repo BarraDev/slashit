@@ -91,6 +91,11 @@ libc = "0.2"
 # `fs4`.
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `web-process-terminated` on the webview Tauri already runs (see
+# `renderer_watch`). The same version `wry` pins, so nothing new is compiled.
+webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
+
 [target.'cfg(windows)'.dependencies]
 # Job Objects and suspended process creation for owning a CodeRabbit run's
 # process tree (see `process_tree::TreeOwner`). Already in the lock file through

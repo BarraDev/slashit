@@ -7,6 +7,7 @@ Backend source for Tauri v2. This folder contains all Rust backend code organize
 - **lib.rs** - App state definition, Tauri command registration, app entry point
 - **main_window.rs** - The main window, built in `setup()` with the navigation boundary: only the application origin may navigate it, and new-window requests are refused. External links leave through the frontend's opener
 - **main.rs** - Backend entry point. On Linux it first calls `rtprio_guard`, then `slashit_ui_lib::run()`
+- **renderer_watch.rs** - Linux-only. On WebKitGTK's `web-process-terminated` it writes one bounded local `logs/renderer.jsonl` event (enums, counts and versions only) and shows a native notice. It never reloads, restarts or stops anything; see `docs/architecture/renderer-loss.md`
 - **rtprio_guard.rs** - Linux-only, temporary startup guard for the WebKitGTK startup crash (the official AppImage bundles 2.50.4). It reads the loaded WebKitGTK version and, for versions before 2.54.1 and for unknown versions, lowers the soft `RLIMIT_RTPRIO` before the window opens. It leaves the limit alone for 2.54.1 and later. Only the GUI entry point calls it; `slashitd` and the CLI do not. Remove it once the official release is built with a WebKitGTK that does not need it and a CI-built artifact passes the startup matrix without it
 - **commands/** - Tauri IPC command handlers organized by domain
 - **domain/** - Shared domain models (Agent, Project, Repository, Session, Task, Workspace)

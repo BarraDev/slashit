@@ -15,6 +15,8 @@ mod host_process;
 mod process_tree;
 mod worktree;
 mod main_window;
+#[cfg(target_os = "linux")]
+mod renderer_watch;
 mod storage_accounting;
 // Public because `build.rs` compiles this module too; the declaration parser is
 // used by the build script and by tests, not by the application's runtime.
@@ -164,6 +166,9 @@ pub fn run() {
         }
     };
 
+    #[cfg(target_os = "linux")]
+    let ipc_endpoints = bound.endpoints();
+
     // Hydration is async because it takes tokio locks, and a blocking
     // acquisition panics on a runtime thread. `block_on` here is safe: the
     // Tauri event loop has not started, so nothing is waiting on this thread.
@@ -266,7 +271,17 @@ pub fn run() {
             let ownership_slot = ownership_slot.clone();
             move |app| {
             // The main window first, so nothing below runs before its boundary exists.
-            main_window::create(app)?;
+            let main_window = main_window::create(app)?;
+            // Without the watch a lost renderer is only silent, as before, so
+            // failing to install it must not stop the application.
+            #[cfg(target_os = "linux")]
+            if let Err(error) =
+                renderer_watch::install(&main_window, app.handle().clone(), ipc_endpoints)
+            {
+                eprintln!("SlashIt: renderer loss will not be reported: {error}");
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = main_window;
             let state: tauri::State<AppState> = app.state();
 
             // The webview exists now, so the sink the rest of the backend
