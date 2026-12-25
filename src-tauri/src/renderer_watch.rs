@@ -14,7 +14,7 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -123,6 +123,10 @@ fn version_token(raw: &str) -> Option<String> {
     PlainVersion::parse(raw).map(|version| version.to_string())
 }
 
+/// Held from the size check to the write, so overlapping reports cannot both
+/// rotate, or both fit a line into room for one.
+static LOG_WRITE: Mutex<()> = Mutex::new(());
+
 /// Appends `event` to the log in `dir`, rotating first when it would grow past
 /// [`LOG_MAX_BYTES`]. The files are readable by the owner only.
 fn append(dir: &Path, event: &Event) -> io::Result<PathBuf> {
@@ -130,6 +134,8 @@ fn append(dir: &Path, event: &Event) -> io::Result<PathBuf> {
     line.push(b'\n');
 
     std::fs::create_dir_all(dir)?;
+    // A poisoned lock guards no data, so the event is still written.
+    let writing = LOG_WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let path = dir.join(LOG_FILE);
     let size = match std::fs::metadata(&path) {
         Ok(metadata) => metadata.len(),
@@ -152,6 +158,7 @@ fn append(dir: &Path, event: &Event) -> io::Result<PathBuf> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&path)?;
     file.write_all(&line)?;
+    drop(writing);
     file.sync_data()?;
     Ok(path)
 }
@@ -488,6 +495,57 @@ mod tests {
             assert!(metadata.len() <= LOG_MAX_BYTES);
             assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
             assert!(!lines(&path).is_empty());
+        }
+    }
+
+    #[test]
+    fn concurrent_reports_at_the_rotation_limit_keep_both_events_within_the_cap() {
+        let event = Event::new(
+            signalled_at(),
+            Reason::Crashed,
+            Some("2.54.2"),
+            backend(IpcState::Unknown),
+        );
+        let one = serde_json::to_vec(&event).unwrap().len() + 1;
+        // Room for exactly one more event, so the second report must rotate.
+        let empty = "{\"filler\":\"\"}\n";
+        let padding = "x".repeat(LOG_MAX_BYTES as usize - one - empty.len());
+        let filler = format!("{{\"filler\":\"{padding}\"}}\n");
+
+        // Repeated because one attempt may not overlap.
+        for _ in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let current = dir.path().join(LOG_FILE);
+            std::fs::write(&current, &filler).unwrap();
+            let together = std::sync::Barrier::new(2);
+
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap();
+                        runtime.block_on(report(
+                            dir.path(),
+                            signalled_at(),
+                            Reason::Crashed,
+                            Some("2.54.2"),
+                            async {
+                                together.wait();
+                                backend(IpcState::Unknown)
+                            },
+                            |_| {},
+                        ));
+                    });
+                }
+            });
+
+            let rotated = dir.path().join(format!("{LOG_FILE}.1"));
+            assert_eq!(std::fs::metadata(&rotated).unwrap().len(), LOG_MAX_BYTES);
+            assert_eq!(std::fs::metadata(&current).unwrap().len(), one as u64);
+            assert_eq!(lines(&rotated)[1]["event"], "renderer_terminated");
+            assert_eq!(lines(&current)[0]["event"], "renderer_terminated");
+            assert!(!dir.path().join(format!("{LOG_FILE}.2")).exists());
         }
     }
 
