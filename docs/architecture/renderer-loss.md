@@ -17,7 +17,9 @@ One renderer's loss produces one event and one notice.
 The event holds the time, WebKit's termination reason, the application version,
 channel and source commit, the WebKitGTK and Tauri versions, the backend
 process ID, whether the control channel answered a ping, and the number of
-agent runs and terminal sessions. It holds no prompts, task or pull request
+agent runs and terminal sessions. A version that is not exactly
+`MAJOR.MINOR.PATCH` is recorded as `null`, with none of the reported text. The
+event holds no prompts, task or pull request
 content, credentials, URLs or screenshots. The file is owner-readable only,
 rotates at 64 KiB and keeps two older files. Nothing is uploaded.
 

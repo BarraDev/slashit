@@ -23,6 +23,7 @@ use slashit_ipc::{Endpoint, IpcRequest};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+use crate::release_channel::{PlainVersion, ReleaseChannel};
 use crate::source_provenance::{self, Provenance};
 use crate::AppState;
 
@@ -65,20 +66,20 @@ struct BackendState {
     terminal_sessions: Option<usize>,
 }
 
-/// One line of the log. Every field is an enum, a number or a version string
-/// restricted by [`version_token`].
+/// One line of the log. Every string in it is fixed by this code or has been
+/// validated as a whole; a value that fails validation is recorded as `null`.
 #[derive(Debug, Serialize)]
 struct Event {
     schema: u32,
     event: &'static str,
     at: String,
     reason: Reason,
-    version: String,
-    channel: String,
+    version: Option<String>,
+    channel: Option<&'static str>,
     commit: Option<String>,
     commit_state: &'static str,
     webkitgtk: Option<String>,
-    tauri: String,
+    tauri: Option<String>,
     backend: BackendState,
 }
 
@@ -98,22 +99,21 @@ impl Event {
             at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             reason,
             version: version_token(env!("CARGO_PKG_VERSION")),
-            channel: version_token(env!("SLASHIT_RELEASE_CHANNEL")),
+            channel: ReleaseChannel::parse(env!("SLASHIT_RELEASE_CHANNEL"))
+                .map(ReleaseChannel::as_str),
             commit,
             commit_state,
-            webkitgtk: webkitgtk.map(version_token),
+            webkitgtk: webkitgtk.and_then(version_token),
             tauri: version_token(tauri::VERSION),
             backend,
         }
     }
 }
 
-/// Reduces a library-reported string to what a version number can contain.
-fn version_token(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
-        .take(32)
-        .collect()
+/// `raw` if the whole of it is a plain `MAJOR.MINOR.PATCH` version, otherwise
+/// nothing. A rejected string is never trimmed or filtered into a partial one.
+fn version_token(raw: &str) -> Option<String> {
+    PlainVersion::parse(raw).map(|version| version.to_string())
 }
 
 /// Appends `event` to the log in `dir`, rotating first when it would grow past
@@ -368,7 +368,7 @@ mod tests {
     fn the_event_has_a_fixed_shape_and_no_free_text() {
         let event = Event::new(
             Reason::ExceededMemoryLimit,
-            Some("2.54.2 https://user:secret@example.com/?q=prompt text"),
+            Some("2.54.2"),
             backend(IpcState::Unresponsive),
         );
         let value = serde_json::to_value(&event).unwrap();
@@ -393,7 +393,10 @@ mod tests {
         );
         assert_eq!(value["event"], "renderer_terminated");
         assert_eq!(value["reason"], "exceeded_memory_limit");
-        assert_eq!(value["webkitgtk"], "2.54.2httpsusersecretexample.com");
+        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["channel"], env!("SLASHIT_RELEASE_CHANNEL"));
+        assert_eq!(value["tauri"], tauri::VERSION);
+        assert_eq!(value["webkitgtk"], "2.54.2");
         assert_eq!(
             value["backend"],
             serde_json::json!({
@@ -403,6 +406,29 @@ mod tests {
                 "terminal_sessions": null,
             })
         );
+    }
+
+    #[test]
+    fn an_invalid_version_leaves_no_fragment_in_the_log() {
+        for invalid in [
+            "2.54.2 https://user:secret@example.com/?q=prompt text",
+            "sk-ant-secret123",
+            "2.54.2-secret",
+            "2.54.2+secret",
+            "secret 2.54.2",
+            "2.54.2\nsecret",
+            "2.54.secret",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let event = Event::new(Reason::Crashed, Some(invalid), backend(IpcState::Unknown));
+            let path = append(dir.path(), &event).unwrap();
+
+            assert_eq!(lines(&path)[0]["webkitgtk"], serde_json::Value::Null);
+            let log = std::fs::read_to_string(&path).unwrap();
+            for fragment in ["secret", "2.54", "example", "prompt", "sk-ant"] {
+                assert!(!log.contains(fragment), "{invalid:?} left {fragment:?}: {log}");
+            }
+        }
     }
 
     #[test]
