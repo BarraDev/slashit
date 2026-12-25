@@ -34,8 +34,9 @@ use thirtyfour::prelude::*;
 use crate::context::Environment;
 use crate::developer_tools;
 use crate::diagnostics;
+use crate::failure_record;
 use crate::ports::{self, ReservedPort};
-use crate::process::OwnedProcess;
+use crate::process::{self, OwnedProcess, ProcessInfo};
 use crate::state::StateRoot;
 use crate::{DEV_URL_PREFIX, ROOT_ELEMENT};
 
@@ -65,10 +66,19 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(200);
 
 /// One running application plus the WebDriver session driving it.
+///
+/// A session dropped without [`Session::shutdown`] belongs to a journey that
+/// returned early, so dropping it captures the failure evidence first.
 pub struct Session {
-    driver: WebDriver,
-    provider: Provider,
+    /// `None` only once [`Session::shutdown`] has taken them. The driver is
+    /// declared first so it is dropped first.
+    driver: Option<WebDriver>,
+    provider: Option<Provider>,
     log_path: PathBuf,
+    config_home: PathBuf,
+    /// The session's processes once the application had mounted.
+    baseline: Vec<ProcessInfo>,
+    captured: bool,
 }
 
 impl Session {
@@ -85,7 +95,13 @@ impl Session {
     ) -> Result<Self> {
         let mut trace = StartTrace::new();
         match Self::start_traced(env, state, &log_path, child_env, &mut trace).await {
-            Ok(()) => Ok(trace.into_session(log_path)),
+            Ok(()) => {
+                let mut session = trace.into_session(log_path, state.config_home());
+                session.baseline = session.processes();
+                failure_record::ensure_probe(session.driver()).await;
+                failure_record::stage("session_start", "application_mounted", true);
+                Ok(session)
+            }
             Err(error) => Err(fail_start(trace, &log_path, env.app_binary(), error).await),
         }
     }
@@ -215,7 +231,114 @@ impl Session {
     }
 
     pub fn driver(&self) -> &WebDriver {
-        &self.driver
+        self.driver.as_ref().expect("a session holds its driver until shutdown")
+    }
+
+    /// The session's processes now, read from `/proc`.
+    pub fn processes(&self) -> Vec<ProcessInfo> {
+        match &self.provider {
+            Some(provider) => process::snapshot(provider.process.pgid(), &self.config_home),
+            None => Vec::new(),
+        }
+    }
+
+    /// The log's name without its suffix, which names this session's files.
+    fn prefix(&self) -> String {
+        let name = self.log_path.file_name().unwrap_or_default().to_string_lossy();
+        name.strip_suffix("-provider.log").unwrap_or(&name).to_string()
+    }
+
+    /// Record a failed journey's evidence while the application is still up:
+    /// `<session>-failure-diagnostics.json` (publishable), plus the URL, title,
+    /// screenshot, page source and driver answers, which stay local. Returns a
+    /// summary for the log. Nothing here fails: a part that cannot be read is
+    /// listed as unknown.
+    pub async fn capture_failure(&mut self, label: &str, error: Option<&str>) -> String {
+        self.captured = true;
+        let dir = self.log_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let prefix = self.prefix();
+        let mut unknowns = vec!["events_before_last_page_load"];
+        let mut raw_answers = Vec::new();
+
+        // Outside WebDriver first, so a lost session is still recorded.
+        let processes = self.processes();
+        let provider_exit = self
+            .provider
+            .as_mut()
+            .and_then(|provider| provider.process.exit_status())
+            .map(|status| status.to_string());
+
+        let (mut page, mut session_answer) = (serde_json::Value::Null, json!(null));
+        let mut notes = String::new();
+        if let Some(driver) = self.driver.as_ref() {
+            let answer = diagnostics::bounded(driver.current_url()).await;
+            session_answer = match &answer {
+                Ok(_) => json!({ "answering": true }),
+                Err(e) => json!({
+                    "answering": false,
+                    "error_words": failure_record::error_words(e),
+                    "http_status": failure_record::http_status(e),
+                }),
+            };
+            if let Err(e) = &answer {
+                raw_answers.push(format!("current_url: {e}"));
+            }
+            // A driver that does not answer at all would only cost the other
+            // calls their whole time limit each.
+            let silent = matches!(&answer, Err(e) if e.starts_with("no answer within"));
+            if !silent {
+                match failure_record::read_page(driver).await {
+                    Ok(raw) => page = failure_record::sanitize_page(&raw),
+                    Err(e) => raw_answers.push(format!("page state: {e}")),
+                }
+                notes = diagnostics::capture(driver, &dir, label).await;
+            }
+        }
+        if page.is_null() {
+            unknowns.push("page_state");
+        } else if page["probe"].is_null() {
+            unknowns.push("events_and_backend_calls");
+        }
+
+        let liveness = process::liveness(&self.baseline, &processes);
+        let lost = liveness
+            .as_array()
+            .is_some_and(|all| all.iter().any(|p| p["state"] == "gone"));
+        if lost {
+            unknowns.extend(["exit_status_of_gone_processes", "core_dump_and_kernel_log"]);
+        }
+        let log = std::fs::read(&self.log_path)
+            .map(|bytes| String::from_utf8_lossy(tail(&bytes, START_LOG_TAIL)).into_owned());
+        if log.is_err() {
+            unknowns.push("driver_output");
+        }
+
+        let record = json!({
+            "schema_version": 1,
+            "captured_at_ms": failure_record::now_ms(),
+            "session": prefix,
+            "session_answer": session_answer,
+            "error_words": error.map(failure_record::error_words),
+            "http_status": error.and_then(failure_record::http_status),
+            "stages": failure_record::stage_log(),
+            "page": page,
+            "processes": liveness,
+            "provider_exit": provider_exit.as_deref().map(|s| s.replace(' ', "_")).map(|s| failure_record::word(&s.replace(['(', ')'], ""))),
+            "driver_output_tail": log.ok().map(|log| failure_record::log_markers(&log)),
+            "environment": failure_record::environment(),
+            "unknowns": unknowns,
+        });
+        let path = dir.join(format!("{prefix}-failure-diagnostics.json"));
+        if let Err(write) = std::fs::write(&path, record.to_string()) {
+            eprintln!("[acceptance] could not write {}: {write}", path.display());
+        }
+        if !raw_answers.is_empty() {
+            let raw = raw_answers.join("\n\n");
+            if let Err(write) = std::fs::write(dir.join(format!("{prefix}-driver-responses.txt")), raw) {
+                eprintln!("[acceptance] could not write the driver responses: {write}");
+            }
+        }
+        format!("{notes}\n  diagnostics: {}", path.display())
     }
 
     /// Where this session's provider and native-driver output went.
@@ -228,10 +351,10 @@ impl Session {
     /// Closing the WebDriver session is what asks the application to exit;
     /// terminating the process group is what guarantees it. Neither is
     /// trusted on its own.
-    pub async fn shutdown(self) -> Result<()> {
-        let Session {
-            driver, provider, ..
-        } = self;
+    pub async fn shutdown(mut self) -> Result<()> {
+        let (Some(driver), Some(provider)) = (self.driver.take(), self.provider.take()) else {
+            bail!("the session was already shut down");
+        };
 
         // A session that already died takes its own error path; the process
         // group teardown below is the part that must still happen.
@@ -240,6 +363,27 @@ impl Session {
         provider.shutdown()?;
 
         quit.map_err(|e| anyhow!("closing the WebDriver session failed: {e}"))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.captured || self.driver.is_none() {
+            return;
+        }
+        // The capture is asynchronous. Only a multi-threaded runtime, which the
+        // journeys use, can wait for it from here.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return;
+        }
+        let prefix = self.prefix();
+        let notes = tokio::task::block_in_place(|| {
+            runtime.block_on(self.capture_failure(&prefix, None))
+        });
+        eprintln!("[acceptance] a session was dropped without being closed; captured:\n  {notes}");
     }
 }
 
@@ -263,13 +407,17 @@ impl StartTrace {
         }
     }
 
-    fn into_session(self, log_path: PathBuf) -> Session {
+    fn into_session(self, log_path: PathBuf, config_home: PathBuf) -> Session {
         Session {
-            driver: self.driver.expect("a started session stores its driver"),
-            provider: self
-                .provider
-                .expect("a started session stores its provider"),
+            driver: Some(self.driver.expect("a started session stores its driver")),
+            provider: Some(
+                self.provider
+                    .expect("a started session stores its provider"),
+            ),
             log_path,
+            config_home,
+            baseline: Vec::new(),
+            captured: false,
         }
     }
 

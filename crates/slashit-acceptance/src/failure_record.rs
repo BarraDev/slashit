@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The publishable record of a failed journey: what the harness did last, what
+//! the page saw, what the driver answered, and what stays unknown.
+//!
+//! The CI failure artifact uploads what this module builds. Page text, titles,
+//! URLs, input values, driver messages and log lines are never copied into it.
+//! Every string from the page or the driver is either one of the fixed words
+//! here or passed through a sanitizer, and every list is bounded. Raw text goes
+//! to separate files that stay on the runner.
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Map, Value};
+use thirtyfour::WebDriver;
+
+/// Longest identifier copied from the page.
+const MAX_WORD: usize = 64;
+/// Longest list copied from the page, and the stage log's size.
+const MAX_ITEMS: usize = 60;
+
+/// Milliseconds since the Unix epoch, comparable with the page's `Date.now()`.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+// --- the harness's own stage timeline ---------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage {
+    pub at_ms: u64,
+    pub action: &'static str,
+    pub target: String,
+    pub ok: bool,
+}
+
+/// The last [`MAX_ITEMS`] things the harness did.
+#[derive(Debug, Default)]
+pub struct StageLog(VecDeque<Stage>);
+
+impl StageLog {
+    pub const fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    pub fn push(&mut self, stage: Stage) {
+        if self.0.len() == MAX_ITEMS {
+            self.0.pop_front();
+        }
+        self.0.push_back(stage);
+    }
+
+    pub fn to_json(&self) -> Value {
+        let stage = |s: &Stage| {
+            json!({ "at_ms": s.at_ms, "action": s.action, "target": s.target, "ok": s.ok })
+        };
+        json!({
+            "last_successful": self.0.iter().rev().find(|s| s.ok).map(stage),
+            "timeline": self.0.iter().map(stage).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Journeys run one at a time, so one log serves the whole process.
+static STAGES: Mutex<StageLog> = Mutex::new(StageLog::new());
+
+fn stages() -> MutexGuard<'static, StageLog> {
+    STAGES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Forget the previous journey's stages.
+pub fn reset_stages() {
+    *stages() = StageLog::new();
+}
+
+/// Record one harness action. `target` must already be publishable: a fixed
+/// word, a command name or a [`selector`].
+pub fn stage(action: &'static str, target: impl Into<String>, ok: bool) {
+    stages().push(Stage {
+        at_ms: now_ms(),
+        action,
+        target: target.into(),
+        ok,
+    });
+}
+
+pub fn stage_log() -> Value {
+    stages().to_json()
+}
+
+// --- sanitizers --------------------------------------------------------------
+
+/// Test ids that end in a name or an id taken from product data.
+const DYNAMIC_PREFIXES: [&str; 9] = [
+    "terminal-",
+    "rail-project-",
+    "rail-workspace-toggle-",
+    "rail-workspace-select-",
+    "rail-workspace-",
+    "disk-usage-",
+    "resource-recovery-hold-",
+    "resource-recovery-acknowledge-",
+    "resource-recovery-accept-",
+];
+
+/// `value` if it is a short identifier, `unrecognized` otherwise.
+pub fn word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value.len() <= MAX_WORD
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:+".contains(c));
+    if plain {
+        value.to_string()
+    } else {
+        "unrecognized".to_string()
+    }
+}
+
+/// A test id with the parts that come from data replaced by `*`.
+pub fn testid(value: &str) -> String {
+    if let Some(prefix) = DYNAMIC_PREFIXES.iter().find(|p| value.starts_with(**p)) {
+        return format!("{prefix}*");
+    }
+    let parts: Vec<&str> = value.split('-').collect();
+    // From the first part holding a digit, or an all-hex part long enough to
+    // belong to an id, the rest is data.
+    let data = parts.iter().position(|part| {
+        part.chars().any(|c| c.is_ascii_digit())
+            || (part.len() >= 8 && part.chars().all(|c| c.is_ascii_hexdigit()))
+    });
+    match data {
+        Some(0) => "*".to_string(),
+        Some(index) => format!("{}-*", word(&parts[..index].join("-"))),
+        None => word(value),
+    }
+}
+
+/// The test ids a CSS selector names, sanitized.
+pub fn selector(css: &str) -> String {
+    let ids: Vec<String> = css
+        .split("data-testid")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').nth(1))
+        .map(testid)
+        .collect();
+    if ids.is_empty() {
+        "other_selector".to_string()
+    } else {
+        ids.join(" ")
+    }
+}
+
+// --- the driver's answer -----------------------------------------------------
+
+/// Fixed words for what a driver or harness error says. Its text is not kept.
+pub fn error_words(message: &str) -> Vec<&'static str> {
+    let message = message.to_lowercase();
+    let mut words: Vec<&'static str> = [
+        ("page crash", "page_crash_or_hang"),
+        ("session deleted", "session_lost"),
+        ("invalid session", "session_lost"),
+        ("could not parse element", "unparseable_element"),
+        ("stale element", "stale_element"),
+        ("click intercepted", "click_intercepted"),
+        ("not interactable", "not_interactable"),
+        ("no such element", "no_such_element"),
+        ("no such window", "no_such_window"),
+        ("unknown error", "unknown_error"),
+        ("javascript error", "javascript_error"),
+        ("connection refused", "connection_failed"),
+        ("connection closed", "connection_failed"),
+        ("error sending request", "connection_failed"),
+        ("no answer within", "timeout"),
+        ("timed out", "timeout"),
+        ("did not become visible", "not_visible"),
+    ]
+    .into_iter()
+    .filter_map(|(marker, word)| message.contains(marker).then_some(word))
+    .collect();
+    words.dedup();
+    if words.is_empty() {
+        words.push("other");
+    }
+    words
+}
+
+/// The HTTP status a WebDriver error reports, if it names one.
+pub fn http_status(message: &str) -> Option<u16> {
+    ["Status: ", "status: ", "HTTP ", "status "]
+        .iter()
+        .flat_map(|marker| message.split(marker).skip(1))
+        .find_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok().filter(|code| (100..600).contains(code))
+        })
+}
+
+/// Counts of the lines in the provider and native-driver output that mention a
+/// failure. The lines stay in the local provider log.
+pub fn log_markers(log: &str) -> Value {
+    let log = log.to_lowercase();
+    let count = |marker: &str| log.lines().filter(|line| line.contains(marker)).count();
+    json!({
+        "lines": log.lines().count(),
+        "crash": count("crash"),
+        "segfault": count("segmentation fault") + count("segfault"),
+        "signal": count("signal"),
+        "panic": count("panicked"),
+        "error": count("error"),
+    })
+}
+
+// --- the page probe ----------------------------------------------------------
+
+/// Installed once per page load. Passive: capture-phase listeners, and a
+/// wrapper around `invoke` that returns the call's own promise. It records
+/// identities and names, never text, values or typed characters.
+const INSTALL_PROBE: &str = r#"
+if (window.__slashitProbe) { return true; }
+const probe = { installed: Date.now(), events: [], calls: [], errors: { window: 0, rejection: 0, console: 0 } };
+const keep = (list, item) => { list.push(item); if (list.length > 40) { list.shift(); } };
+const identity = (node) => {
+  if (!node || !node.closest) { return null; }
+  const marked = node.closest('[data-testid]');
+  return marked ? marked.getAttribute('data-testid') : 'tag:' + node.tagName.toLowerCase();
+};
+const named = ['Enter', 'Tab', 'Escape', 'Shift', 'Control', 'Backspace'];
+const record = (event) => {
+  if (event.type === 'keydown' && !named.includes(event.key)) { return; }
+  const pointed = typeof event.clientX === 'number' ? document.elementFromPoint(event.clientX, event.clientY) : null;
+  const target = event.target;
+  keep(probe.events, {
+    type: event.type, at_ms: Date.now(), target: identity(target), hit: identity(pointed),
+    hit_inside_target: pointed && target && target.contains ? target.contains(pointed) : null,
+    key: event.type === 'keydown' ? event.key : null, trusted: event.isTrusted,
+  });
+};
+for (const type of ['pointerdown', 'pointerup', 'click', 'keydown', 'change', 'submit']) {
+  window.addEventListener(type, record, { capture: true, passive: true });
+}
+window.addEventListener('error', () => { probe.errors.window += 1; });
+window.addEventListener('unhandledrejection', () => { probe.errors.rejection += 1; });
+const consoleError = console.error;
+console.error = function () { probe.errors.console += 1; return consoleError.apply(this, arguments); };
+const bridge = window.__TAURI__;
+if (bridge && bridge.core && typeof bridge.core.invoke === 'function') {
+  const original = bridge.core.invoke;
+  const invoke = function (command) {
+    const call = { command: String(command), start_ms: Date.now(), end_ms: null, ok: null };
+    keep(probe.calls, call);
+    const reply = original.apply(this, arguments);
+    reply.then(
+      () => { call.end_ms = Date.now(); call.ok = true; },
+      () => { call.end_ms = Date.now(); call.ok = false; });
+    return reply;
+  };
+  window.__TAURI__ = Object.assign({}, bridge, { core: Object.assign({}, bridge.core, { invoke }) });
+}
+window.__slashitProbe = probe;
+return true;
+"#;
+
+const READ_PROBE: &str = r#"
+const probe = window.__slashitProbe;
+const identity = (node) => {
+  if (!node || !node.closest) { return null; }
+  const marked = node.closest('[data-testid]');
+  return marked ? marked.getAttribute('data-testid') : 'tag:' + node.tagName.toLowerCase();
+};
+const all = (selector) => [...document.querySelectorAll(selector)];
+const shown = (node) => { const r = node.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+const columns = document.querySelector('.snap-x.snap-mandatory');
+const selected = document.querySelector('[data-testid^="rail-project-"].active');
+return {
+  probe: probe ? { installed_ms: probe.installed, events: probe.events, calls: probe.calls, errors: probe.errors } : null,
+  route: localStorage.getItem('slashit_current_page'),
+  ready_state: document.readyState,
+  document_visible: document.visibilityState === 'visible',
+  has_focus: document.hasFocus(),
+  focused: identity(document.activeElement),
+  scroll_y: Math.round(window.scrollY),
+  columns_scroll_x: columns ? Math.round(columns.scrollLeft) : null,
+  overlays: all('[role="dialog"], [data-testid*="modal"], [data-testid*="drawer"], [data-testid*="overlay"]').filter(shown).map(identity),
+  checked: all('input:checked[data-testid], [aria-checked="true"][data-testid], [aria-pressed="true"][data-testid]').map(identity),
+  selected_project: selected ? identity(selected) : null,
+  mounted: {
+    root: !!document.querySelector('[data-testid="sidebar"]'),
+    board: !!document.querySelector('[data-testid="kanban-board"]'),
+    cards: all('[data-testid="task-card"]').length,
+  },
+};
+"#;
+
+/// Install the probe in the current page if it is not there. A page that cannot
+/// take it is left alone: the record then says the probe was absent.
+pub async fn ensure_probe(driver: &WebDriver) {
+    let _ = driver.execute(INSTALL_PROBE, vec![]).await;
+}
+
+/// Read what the page and its probe hold, unsanitized. Pass it to
+/// [`sanitize_page`] before it is written anywhere.
+pub async fn read_page(driver: &WebDriver) -> Result<Value, String> {
+    crate::diagnostics::bounded(driver.execute(READ_PROBE, vec![]))
+        .await
+        .map(|returned| returned.json().clone())
+}
+
+/// Rebuild a page reading field by field, so nothing the page added is copied.
+pub fn sanitize_page(raw: &Value) -> Value {
+    let id = |v: &Value| v.as_str().map(testid);
+    let name = |v: &Value| v.as_str().map(word);
+    let number = |v: &Value| v.as_i64();
+    let flag = |v: &Value| v.as_bool();
+    let list = |v: &Value, item: &dyn Fn(&Value) -> Value| {
+        let items = v.as_array().map(Vec::as_slice).unwrap_or_default();
+        Value::Array(
+            items
+                .iter()
+                .skip(items.len().saturating_sub(MAX_ITEMS))
+                .map(item)
+                .collect(),
+        )
+    };
+    let probe = match raw["probe"].as_object() {
+        None => Value::Null,
+        Some(probe) => {
+            let get = |key: &str| probe.get(key).unwrap_or(&Value::Null);
+            json!({
+                "installed_ms": number(get("installed_ms")),
+                "events": list(get("events"), &|e| json!({
+                    "type": name(&e["type"]), "at_ms": number(&e["at_ms"]),
+                    "target": id(&e["target"]), "hit": id(&e["hit"]),
+                    "hit_inside_target": flag(&e["hit_inside_target"]),
+                    "key": name(&e["key"]), "trusted": flag(&e["trusted"]),
+                })),
+                "calls": list(get("calls"), &|c| json!({
+                    "command": name(&c["command"]), "start_ms": number(&c["start_ms"]),
+                    "end_ms": number(&c["end_ms"]), "ok": flag(&c["ok"]),
+                })),
+                "errors": {
+                    "window": number(&get("errors")["window"]),
+                    "rejection": number(&get("errors")["rejection"]),
+                    "console": number(&get("errors")["console"]),
+                },
+            })
+        }
+    };
+    let mut page = Map::new();
+    page.insert("probe".into(), probe);
+    for key in ["route", "ready_state"] {
+        page.insert(key.into(), name(&raw[key]).into());
+    }
+    for key in ["focused", "selected_project"] {
+        page.insert(key.into(), id(&raw[key]).into());
+    }
+    for key in ["document_visible", "has_focus"] {
+        page.insert(key.into(), flag(&raw[key]).into());
+    }
+    for key in ["scroll_y", "columns_scroll_x"] {
+        page.insert(key.into(), number(&raw[key]).into());
+    }
+    for key in ["overlays", "checked"] {
+        page.insert(key.into(), list(&raw[key], &|v| id(v).into()));
+    }
+    page.insert(
+        "mounted".into(),
+        json!({
+            "root": flag(&raw["mounted"]["root"]),
+            "board": flag(&raw["mounted"]["board"]),
+            "cards": number(&raw["mounted"]["cards"]),
+        }),
+    );
+    Value::Object(page)
+}
+
+// --- where it ran ------------------------------------------------------------
+
+/// The first dotted number in a version answer.
+fn version_number(output: &str) -> Option<String> {
+    output
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .map(|part| part.trim_matches('.'))
+        .find(|part| part.contains('.'))
+        .map(word)
+}
+
+/// The output of a version query, giving up after a few seconds. The answers
+/// read here are far smaller than a pipe's buffer.
+fn output_of(program: &str, args: &[&str]) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while child.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Versions and runner identity. A value that cannot be read is null. Neither
+/// driver reports its own version, so the WebKitGTK library's and Cargo's
+/// installation record stand in.
+pub fn environment() -> Value {
+    let var = |name: &str| std::env::var(name).ok().map(|v| word(&v));
+    let webkit = output_of("pkg-config", &["--modversion", "webkit2gtk-4.1"])
+        .and_then(|out| version_number(&out));
+    let driver = output_of("cargo", &["install", "--list"]).and_then(|out| {
+        out.lines()
+            .find(|line| line.starts_with("tauri-driver "))
+            .and_then(version_number)
+    });
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|v| word(v.trim()));
+    json!({
+        "harness": env!("CARGO_PKG_VERSION"),
+        "webkit2gtk": webkit,
+        "tauri_driver": driver,
+        "kernel": kernel,
+        "commit": var("GITHUB_SHA"),
+        "run_id": var("GITHUB_RUN_ID"),
+        "run_attempt": var("GITHUB_RUN_ATTEMPT"),
+        "runner_os": var("RUNNER_OS"),
+        "image_os": var("ImageOS"),
+        "image_version": var("ImageVersion"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_in_a_test_id_is_not_copied() {
+        assert_eq!(testid("task-card"), "task-card");
+        assert_eq!(testid("rail-project-my-secret"), "rail-project-*");
+        assert_eq!(testid("terminal-client name"), "terminal-*");
+        assert_eq!(testid("row-3f2a9c11-aaaa"), "row-*");
+        assert_eq!(testid("workspace-toggle"), "workspace-toggle");
+        assert_eq!(testid("workspace-517afda8-a069-4e1f-98b5-da13cbdd813a"), "workspace-*");
+        assert_eq!(testid("Fix the billing bug"), "unrecognized");
+        assert_eq!(
+            selector("[data-card-task-id=\"abc\"] [data-testid=\"task-card\"]"),
+            "task-card"
+        );
+        assert_eq!(selector("#private-name"), "other_selector");
+    }
+
+    #[test]
+    fn page_text_and_unknown_fields_never_reach_the_record() {
+        let raw = json!({
+            "route": "conversations",
+            "title": "PRIVATE title",
+            "focused": "PRIVATE prompt text",
+            "checked": ["conversation-send-enter"],
+            "probe": {
+                "events": [{ "type": "keydown", "key": "Enter", "value": "PRIVATE" }],
+                "calls": [{ "command": "send_message", "args": "PRIVATE", "start_ms": 5 }],
+            },
+        });
+        let page = sanitize_page(&raw);
+        assert!(!page.to_string().contains("PRIVATE"), "{page}");
+        assert_eq!(page["checked"][0], "conversation-send-enter");
+        assert_eq!(page["probe"]["events"][0]["key"], "Enter");
+        assert_eq!(page["probe"]["calls"][0]["command"], "send_message");
+        assert_eq!(page["probe"]["calls"][0]["end_ms"], Value::Null);
+        assert_eq!(sanitize_page(&json!({}))["probe"], Value::Null);
+    }
+
+    #[test]
+    fn page_lists_and_the_stage_log_are_bounded() {
+        let many = vec![json!("task-card"); 500];
+        let page = sanitize_page(&json!({ "overlays": many }));
+        assert_eq!(page["overlays"].as_array().map(Vec::len), Some(MAX_ITEMS));
+
+        let mut log = StageLog::new();
+        for at_ms in 0..500 {
+            log.push(Stage { at_ms, action: "visible", target: "sidebar".into(), ok: at_ms < 498 });
+        }
+        let log = log.to_json();
+        assert_eq!(log["timeline"].as_array().map(Vec::len), Some(MAX_ITEMS));
+        assert_eq!(log["last_successful"]["at_ms"], 497);
+    }
+
+    #[test]
+    fn a_driver_error_becomes_words_and_a_status() {
+        let lost = "Status: 500\nCould not parse element info: session deleted because of page \
+                    crash or hang at /home/someone";
+        assert_eq!(
+            error_words(lost),
+            ["page_crash_or_hang", "session_lost", "unparseable_element"]
+        );
+        assert_eq!(http_status(lost), Some(500));
+        assert_eq!(error_words("stale element reference"), ["stale_element"]);
+        assert_eq!(error_words("boom /home/someone"), ["other"]);
+        assert_eq!(http_status("no status here"), None);
+    }
+
+    #[test]
+    fn versions_and_log_lines_are_reduced_to_numbers() {
+        assert_eq!(version_number("WebKitGTK 2.48.1 (x)"), Some("2.48.1".into()));
+        assert_eq!(version_number("no version"), None);
+        let markers = log_markers("web process crashed: /home/a\nall fine\n");
+        assert_eq!(markers["crash"], 1);
+        assert_eq!(markers["lines"], 2);
+    }
+}

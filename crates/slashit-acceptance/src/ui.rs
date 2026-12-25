@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::time::Duration;
 use thirtyfour::prelude::*;
 
-use crate::{DEV_URL_PREFIX, ROOT_ELEMENT};
+use crate::{failure_record, DEV_URL_PREFIX, ROOT_ELEMENT};
 
 /// How long to wait for an element a journey expects to appear.
 pub const ELEMENT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -83,12 +83,15 @@ pub async fn assert_frontend_is_real(driver: &WebDriver) -> Result<()> {
 
 /// Locate a visible element, or fail saying which selector and how long.
 pub async fn visible(driver: &WebDriver, selector: &str) -> Result<WebElement> {
-    driver
+    failure_record::ensure_probe(driver).await;
+    let found = driver
         .query(By::Css(selector))
         .wait(ELEMENT_TIMEOUT, POLL)
         .and_displayed()
         .first()
-        .await
+        .await;
+    failure_record::stage("visible", failure_record::selector(selector), found.is_ok());
+    found
         .with_context(|| {
             format!(
                 "{selector} did not become visible within {}s (it may never have appeared, or \
@@ -162,7 +165,11 @@ pub async fn assert_absent(driver: &WebDriver, selector: &str) -> Result<()> {
 /// webview, the IPC channel, the command registry and the backend state are
 /// all working together — not that a Rust function is callable.
 pub async fn invoke(driver: &WebDriver, command: &str, args: Value) -> Result<Value> {
-    match dispatch(driver, command, args).await? {
+    failure_record::ensure_probe(driver).await;
+    let reply = dispatch(driver, command, args).await;
+    let ok = matches!(reply, Ok(Ok(_)));
+    failure_record::stage("invoke", failure_record::word(command), ok);
+    match reply? {
         Ok(value) => Ok(value),
         Err(error) => bail!("invoke({command}) failed in the application: {error}"),
     }

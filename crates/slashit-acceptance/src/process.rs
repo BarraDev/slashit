@@ -66,6 +66,11 @@ impl OwnedProcess {
         status
     }
 
+    /// The id of the group this process leads.
+    pub fn pgid(&self) -> i32 {
+        self.pgid
+    }
+
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -195,6 +200,112 @@ impl Drop for OwnedProcess {
     }
 }
 
+/// One process of a session, as `/proc` shows it. Read without WebDriver, so
+/// it still answers after the session is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: i32,
+    pub parent: i32,
+    /// A fixed word from the command name.
+    pub role: &'static str,
+    pub state: char,
+    /// Distinguishes a process from a later one that reused its pid.
+    pub started: u64,
+    /// The wait status `/proc` shows for a zombie.
+    pub exit_status: Option<i32>,
+}
+
+fn role(comm: &str) -> &'static str {
+    // The kernel cuts a command name at 15 bytes.
+    match comm {
+        "tauri-driver" => "provider",
+        "WebKitWebDriver" => "native_driver",
+        "slashit-ui" => "application",
+        "WebKitWebProces" => "renderer",
+        "WebKitNetworkPr" => "network",
+        "WebKitGPUProces" => "gpu",
+        _ => "other",
+    }
+}
+
+/// Parse `/proc/<pid>/stat`. The command name may hold spaces and brackets, so
+/// fields are counted from the last `)`.
+fn parse_stat(stat: &str) -> Option<(ProcessInfo, i32)> {
+    let (head, tail) = stat.rsplit_once(')')?;
+    let (pid, comm) = head.split_once(" (")?;
+    let fields: Vec<&str> = tail.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    let info = ProcessInfo {
+        pid: pid.parse().ok()?,
+        parent: fields.get(1)?.parse().ok()?,
+        role: role(comm),
+        state,
+        started: fields.get(19)?.parse().ok()?,
+        exit_status: (state == 'Z')
+            .then(|| fields.get(49).and_then(|f| f.parse().ok()))
+            .flatten(),
+    };
+    Some((info, fields.get(2)?.parse().ok()?))
+}
+
+/// Every visible process in the group `pgid`, or carrying this run's
+/// `config_home`.
+pub fn snapshot(pgid: i32, config_home: &Path) -> Vec<ProcessInfo> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut needle = b"XDG_CONFIG_HOME=".to_vec();
+    needle.extend_from_slice(config_home.as_os_str().as_bytes());
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found: Vec<ProcessInfo> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let (info, group) = parse_stat(&stat)?;
+            let ours = group == pgid
+                || std::fs::read(entry.path().join("environ"))
+                    .is_ok_and(|env| env.split(|b| *b == 0).any(|var| var == needle.as_slice()));
+            ours.then_some(info)
+        })
+        .collect();
+    found.sort_by_key(|p| p.pid);
+    found.truncate(40);
+    found
+}
+
+/// What became of the processes seen at the start of a session. A process that
+/// is gone left no exit status this harness can read, because it is not the
+/// parent.
+pub fn liveness(baseline: &[ProcessInfo], now: &[ProcessInfo]) -> serde_json::Value {
+    use serde_json::json;
+
+    let same = |a: &ProcessInfo, b: &ProcessInfo| a.pid == b.pid && a.started == b.started;
+    let exit = |p: &ProcessInfo| {
+        p.exit_status.map(|status| match status & 0x7f {
+            0 => json!({ "code": status >> 8 }),
+            signal => json!({ "signal": signal }),
+        })
+    };
+    let entry = |p: &ProcessInfo, state: &str| {
+        json!({ "pid": p.pid, "parent": p.parent, "role": p.role, "state": state, "exit": exit(p) })
+    };
+    let mut processes: Vec<serde_json::Value> = baseline
+        .iter()
+        .map(|before| match now.iter().find(|p| same(p, before)) {
+            Some(p) if p.state == 'Z' => entry(p, "zombie"),
+            Some(p) => entry(p, "alive"),
+            None => entry(before, "gone"),
+        })
+        .collect();
+    processes.extend(
+        now.iter()
+            .filter(|p| !baseline.iter().any(|before| same(p, before)))
+            .map(|p| entry(p, "started_later")),
+    );
+    serde_json::Value::Array(processes)
+}
+
 /// Report any process still *visibly* pointed at `config_home`.
 ///
 /// This is the second line of defence, not the first. The lifecycle guarantee
@@ -281,6 +392,30 @@ mod tests {
     fn pid_alive(pid: i32) -> bool {
         // SAFETY: signal 0 delivers nothing and only reports existence.
         unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn a_lost_or_dead_process_is_told_apart_from_a_live_one() {
+        let stat = |pid: i32, comm: &str, state: char, status: i32| {
+            let middle = "0 ".repeat(16);
+            let rest = "0 ".repeat(29);
+            format!("{pid} ({comm}) {state} 1 77 {middle}500 {rest}{status}")
+        };
+        let parse = |line: String| parse_stat(&line).expect("stat line").0;
+        let app = parse(stat(10, "slashit-ui", 'S', 0));
+        let renderer = parse(stat(11, "WebKitWebProces", 'S', 0));
+        assert_eq!(parse_stat(&stat(10, "a) (b", 'S', 0)).map(|p| p.1), Some(77));
+
+        let dead = parse(stat(11, "WebKitWebProces", 'Z', 11));
+        let record = liveness(&[app.clone(), renderer.clone()], &[app.clone(), dead]);
+        assert_eq!(record[0]["state"], "alive");
+        assert_eq!(record[1]["role"], "renderer");
+        assert_eq!(record[1]["state"], "zombie");
+        assert_eq!(record[1]["exit"]["signal"], 11);
+
+        let record = liveness(&[app.clone(), renderer], &[app]);
+        assert_eq!(record[1]["state"], "gone");
+        assert_eq!(record[1]["exit"], serde_json::Value::Null);
     }
 
     /// The whole point of the process group: a grandchild the harness never

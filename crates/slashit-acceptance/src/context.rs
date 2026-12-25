@@ -9,9 +9,11 @@
 
 use crate::diagnostics;
 use crate::driver::Session;
+use crate::failure_record;
 use crate::process;
 use crate::state::{claim_unique, StateRoot};
 use anyhow::{bail, Context, Result};
+use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -121,6 +123,7 @@ impl TestContext {
         let state = StateRoot::create(&std::env::temp_dir(), "acc")?;
         state.check_socket_path()?;
 
+        failure_record::reset_stages();
         Ok(Self {
             name: name.to_string(),
             environment,
@@ -179,12 +182,15 @@ impl TestContext {
     /// application is still alive when its screenshot is taken.
     pub async fn close_session<T>(
         &self,
-        session: Session,
+        mut session: Session,
         label: &str,
         outcome: &Result<T>,
     ) -> Result<()> {
-        if outcome.is_err() {
-            let notes = diagnostics::capture(session.driver(), &self.artifacts, label).await;
+        if let Err(error) = outcome {
+            failure_record::stage("journey_step", "failed", false);
+            let notes = session
+                .capture_failure(label, Some(&format!("{error:?}")))
+                .await;
             eprintln!(
                 "[{}] {label} failed; captured:\n  {notes}\n  provider log: {}",
                 self.name,
@@ -192,11 +198,22 @@ impl TestContext {
             );
         }
 
-        session.shutdown().await?;
-        // The session's own shutdown above is the lifecycle guarantee: it owns
-        // the process group and returns only once that group is gone. This is
-        // the second look, for anything that escaped the group.
-        process::assert_no_visible_survivors(&self.state.config_home())
+        // The session's own shutdown is the lifecycle guarantee: it owns the
+        // process group and returns only once that group is gone. The scan after
+        // it is the second look, for anything that escaped the group.
+        let closed = match session.shutdown().await {
+            Ok(()) => process::assert_no_visible_survivors(&self.state.config_home()),
+            Err(error) => Err(error),
+        };
+        match closed {
+            // A lost session also fails to close. The caller still holds the
+            // journey's own error, which this one must not replace.
+            Err(close) if outcome.is_err() => {
+                eprintln!("[acceptance] closing the session also failed: {close:#}");
+                Ok(())
+            }
+            closed => closed,
+        }
     }
 
     /// [`Self::close_session`] for a journey step: the step's own failure is
@@ -221,6 +238,7 @@ impl TestContext {
         // evidence or the report.
         if let Err(error) = outcome {
             self.state.keep();
+            self.write_failure_summary(Some(&format!("{error:?}")));
             if let Err(write) = crate::card_diagnostics::write_if_present(&self.artifacts, &error) {
                 eprintln!("[acceptance] could not write the card diagnostics: {write:#}");
             }
@@ -261,6 +279,48 @@ impl TestContext {
             );
         }
         self.record_result("passed", None);
+    }
+
+    /// `failure-summary.json` (publishable) names what failed and which session
+    /// records hold the evidence. `failure-error.txt` keeps the original error
+    /// as it was, and stays local.
+    pub fn write_failure_summary(&self, error: Option<&str>) {
+        let records: Vec<String> = std::fs::read_dir(&self.artifacts)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with("-failure-diagnostics.json"))
+            .collect();
+        let mut unknowns = Vec::new();
+        if error.is_none() {
+            unknowns.push("original_error");
+        }
+        if records.is_empty() {
+            unknowns.push("session_state");
+        }
+        let summary = json!({
+            "schema_version": 1,
+            "journey": failure_record::word(&self.name),
+            "failure_class": error.map(|e| diagnostics::classify_failure(e).as_str()),
+            "error_words": error.map(failure_record::error_words),
+            "http_status": error.and_then(failure_record::http_status),
+            "stages": failure_record::stage_log(),
+            "session_records": records,
+            "environment": failure_record::environment(),
+            "unknowns": unknowns,
+        });
+        let written = std::fs::write(
+            self.artifacts.join("failure-summary.json"),
+            summary.to_string(),
+        )
+        .and_then(|()| match error {
+            Some(error) => std::fs::write(self.artifacts.join("failure-error.txt"), error),
+            None => Ok(()),
+        });
+        if let Err(write) = written {
+            eprintln!("[acceptance] could not write the failure summary: {write}");
+        }
     }
 
     fn record_result(
@@ -333,6 +393,7 @@ impl Drop for TestContext {
             // Preserve state and the provider-tree log for an unexpected
             // panic that bypassed finish(outcome).
             self.state.keep();
+            self.write_failure_summary(None);
         }
         self.record_result(
             if panicking { "panicked" } else { "abandoned" },

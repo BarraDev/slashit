@@ -95,6 +95,191 @@ async fn boot_assertions(driver: &WebDriver) -> Result<()> {
     Ok(())
 }
 
+// --- negative controls for the failure records ------------------------------
+//
+// Each provokes one kind of failure in the real application and reads what the
+// harness kept, so a capture that silently records nothing fails here rather
+// than on the day it is needed.
+
+/// Text typed and stored during the controls that no publishable record may hold.
+const PRIVATE: &str = "PrivateControlText";
+
+fn records(context: &TestContext, suffix: &str) -> Result<Value> {
+    let found = std::fs::read_dir(context.artifacts_dir())?
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().ends_with(suffix))
+        .with_context(|| format!("no record ending in {suffix} was written"))?;
+    let text = std::fs::read_to_string(found.path())?;
+    if text.contains(PRIVATE) {
+        bail!("{suffix} copied private text");
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+fn expect(record: &Value, what: &str, holds: bool) -> Result<()> {
+    if !holds {
+        bail!("the failure record does not show {what}: {record}");
+    }
+    Ok(())
+}
+
+fn all_alive(record: &Value) -> bool {
+    record["processes"].as_array().is_some_and(|all| {
+        all.iter().any(|p| p["role"] == "renderer")
+            && all.iter().all(|p| p["state"] != "gone" && p["state"] != "zombie")
+    })
+}
+
+fn has_word(record: &Value, word: &str) -> bool {
+    record["error_words"]
+        .as_array()
+        .is_some_and(|words| words.iter().any(|w| w == word))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_element_is_recorded_apart_from_session_loss() {
+    let context = TestContext::new("control_stale_element").expect("harness setup");
+    let outcome = async {
+        let session = context.start_session("stale").await?;
+        let driver = session.driver();
+        ui::invoke(driver, "create_project", json!({
+            "name": PRIVATE, "repositoryId": Value::Null, "agentType": "claude_code"
+        }))
+        .await?;
+        let button = ui::visible(driver, ADD_PROJECT).await?;
+        driver
+            .execute("document.querySelector(arguments[0]).remove(); return true;", vec![json!(ADD_PROJECT)])
+            .await?;
+        let provoked: Result<()> = button.click().await.map_err(Into::into);
+        if provoked.is_ok() {
+            bail!("clicking a removed element succeeded");
+        }
+        context.close_session(session, "stale", &provoked).await?;
+
+        let record = records(&context, "-failure-diagnostics.json")?;
+        expect(&record, "a stale element", has_word(&record, "stale_element"))?;
+        expect(&record, "no lost session", !has_word(&record, "session_lost"))?;
+        expect(&record, "an answering session", record["session_answer"]["answering"] == true)?;
+        expect(&record, "live processes", all_alive(&record))?;
+        expect(&record, "a mounted page", record["page"]["mounted"]["root"] == true)?;
+        let called = record["page"]["probe"]["calls"].as_array().is_some_and(|calls| {
+            calls.iter().any(|c| c["command"] == "create_project" && c["ok"] == true)
+        });
+        expect(&record, "the finished backend call", called)
+    }
+    .await;
+    context.finish(outcome);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ineffective_click_records_what_the_pointer_hit() {
+    let context = TestContext::new("control_ineffective_click").expect("harness setup");
+    let outcome = async {
+        let session = context.start_session("overlay").await?;
+        let driver = session.driver();
+        let button = ui::visible(driver, ADD_PROJECT).await?;
+        driver
+            .execute(
+                "const cover = document.createElement('div'); \
+                 cover.dataset.testid = 'control-overlay'; \
+                 cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647'; \
+                 document.body.appendChild(cover); return true;",
+                vec![],
+            )
+            .await?;
+        driver
+            .action_chain()
+            .move_to_element_center(&button)
+            .click()
+            .perform()
+            .await?;
+        let provoked: Result<()> = ui::assert_absent(driver, CREATE_PROJECT_MODAL)
+            .await
+            .and_then(|()| bail!("clicking the add-project button did not open the wizard"));
+        context.close_session(session, "overlay", &provoked).await?;
+
+        let record = records(&context, "-failure-diagnostics.json")?;
+        let clicked_cover = record["page"]["probe"]["events"].as_array().is_some_and(|events| {
+            events.iter().any(|e| e["type"] == "click" && e["hit"] == "control-overlay")
+        });
+        expect(&record, "a click that landed on the overlay", clicked_cover)?;
+        expect(&record, "the overlay", record["page"]["overlays"][0] == "control-overlay")?;
+        expect(&record, "an answering session", record["session_answer"]["answering"] == true)
+    }
+    .await;
+    context.finish(outcome);
+}
+
+/// The session is dropped rather than closed, as a journey's `?` drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_renderer_is_recorded_when_the_session_is_dropped() {
+    let context = TestContext::new("control_renderer_loss").expect("harness setup");
+    let outcome = async {
+        let session = context.start_session("renderer").await?;
+        let renderer = session
+            .processes()
+            .into_iter()
+            .find(|p| p.role == "renderer")
+            .context("the session has no renderer process")?;
+        // SAFETY: the pid was just read from this session's own process group.
+        if unsafe { libc::kill(renderer.pid, libc::SIGKILL) } != 0 {
+            bail!("could not kill the session's renderer");
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.processes().iter().any(|p| p.pid == renderer.pid && p.state != 'Z') {
+            if Instant::now() >= deadline {
+                bail!("the killed renderer is still running");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(session);
+
+        let record = records(&context, "-failure-diagnostics.json")?;
+        let lost = record["processes"].as_array().is_some_and(|all| {
+            all.iter().any(|p| {
+                p["pid"] == renderer.pid && (p["state"] == "gone" || p["state"] == "zombie")
+            })
+        });
+        expect(&record, "the lost renderer", lost)?;
+        let others_live = record["processes"].as_array().is_some_and(|all| {
+            all.iter().any(|p| p["role"] == "application" && p["state"] == "alive")
+        });
+        expect(&record, "a live application", others_live)
+    }
+    .await;
+    context.finish(outcome);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_assertion_keeps_its_error_and_a_healthy_session() {
+    let context = TestContext::new("control_assertion").expect("harness setup");
+    let outcome = async {
+        let session = context.start_session("assertion").await?;
+        ui::visible(session.driver(), PROJECT_RAIL).await?;
+        let provoked: Result<()> = Err(anyhow::anyhow!("expected 1 project, found 0: {PRIVATE}"));
+        let provoked = context.close_session_with(session, "assertion", provoked).await;
+        let Err(error) = provoked else {
+            bail!("closing the session lost the failure");
+        };
+        context.write_failure_summary(Some(&format!("{error:?}")));
+
+        let record = records(&context, "-failure-diagnostics.json")?;
+        expect(&record, "an answering session", record["session_answer"]["answering"] == true)?;
+        expect(&record, "live processes", all_alive(&record))?;
+        let summary = records(&context, "failure-summary.json")?;
+        expect(&summary, "an assertion", summary["failure_class"] == "assertion_or_product")?;
+        expect(
+            &summary,
+            "the last successful stage",
+            summary["stages"]["last_successful"]["target"] == "project-rail",
+        )?;
+        let original = std::fs::read_to_string(context.artifacts_dir().join("failure-error.txt"))?;
+        expect(&summary, "the original error", original.contains(PRIVATE))
+    }
+    .await;
+    context.finish(outcome);
+}
+
 /// Prove state written by one application process is still there for the
 /// next one: a full restart, not a page reload and not a re-read of a value
 /// that never left memory.
