@@ -48,19 +48,28 @@ fn is_coordinator_outcome(entry: &Value) -> bool {
         }
 }
 
-/// What the Conversation recorded for the newest Human message.
+/// Marks the failure that `get_project_conversation` itself saves when it finds an
+/// unanswered message and no live run. The original turn did not record it.
+const RECONCILED_FAILURE: &str = "The previous Coordinator run ended before a reply was recorded";
+
+/// What the Conversation recorded for the newest Human message: the first
+/// Coordinator outcome after it, by the same rule as [`turn_settled`]. A failure
+/// added by reconciliation is named apart from one the turn recorded.
 fn turn_outcome(entries: &[Value]) -> (&'static str, &'static str) {
     let Some(sent) = entries.iter().rposition(|entry| entry["role"] == "human") else {
         return ("not_saved", "none");
     };
-    let Some(answer) = entries.get(sent + 1) else {
+    let Some(answer) = entries[sent + 1..].iter().find(|entry| is_coordinator_outcome(entry)) else {
         return ("unanswered", "none");
     };
-    match answer["kind"]["kind"].as_str() {
-        Some("coordinator_reply") => ("reply", "none"),
-        Some("run_failed") => ("run_failed", failure_word(answer["kind"]["message"].as_str().unwrap_or(""))),
-        _ => ("other_entry", "none"),
+    if answer["kind"]["kind"] == "coordinator_reply" {
+        return ("reply", "none");
     }
+    let message = answer["kind"]["message"].as_str().unwrap_or("");
+    if message.starts_with(RECONCILED_FAILURE) {
+        return ("unanswered_after_reconciliation", "none");
+    }
+    ("run_failed", failure_word(message))
 }
 
 /// Names the stage a recorded failure stopped at, from the product's own texts.
@@ -121,16 +130,19 @@ impl FixtureCounts {
 }
 
 /// The record of a Coordinator turn: message, admission or refusal, spawn,
-/// prompt capture and recording. `snapshot` and the counts are `None` when they
-/// could not be read.
-pub fn turn_record(snapshot: Option<&Value>, before: FixtureCounts, now: Option<FixtureCounts>) -> Value {
-    let entries = snapshot.and_then(|value| value["conversation"]["entries"].as_array());
+/// prompt capture and recording. `last_poll` is the last snapshot the journey
+/// received while it waited, not a new read: `get_project_conversation` can save a
+/// recovery outcome. It is `None` when the journey failed before any poll
+/// answered, and `now` is `None` when the counts could not be read.
+pub fn turn_record(last_poll: Option<&Value>, before: FixtureCounts, now: Option<FixtureCounts>) -> Value {
+    let entries = last_poll.and_then(|value| value["conversation"]["entries"].as_array());
     let outcome = entries.map(|entries| turn_outcome(entries));
     json!({
         "schema_version": SCHEMA_VERSION,
         "journey": "turn",
+        "observation": if last_poll.is_some() { "last_poll" } else { "none" },
         "human_messages_saved": entries.map(|entries| entries.iter().filter(|entry| entry["role"] == "human").count()),
-        "coordinator_live": snapshot.and_then(|value| value["coordinator_live"].as_bool()),
+        "coordinator_live": last_poll.and_then(|value| value["coordinator_live"].as_bool()),
         "turn_outcome": outcome.map(|(outcome, _)| outcome),
         "failure": outcome.map(|(_, failure)| failure),
         "fixture_since_send": now.map(|now| now.since(before)),
@@ -198,7 +210,8 @@ pub const READ_VIEW: &str = r#"
 /// The record of a Project switch. `view` is the answer of [`READ_VIEW`],
 /// `projects` pairs each known Project id with its fixed word, and `returned`
 /// is how many entries a follow-up backend read returned for the expected
-/// Project. That read happens after the view is read, so the two are not one
+/// Project. That read runs restart reconciliation, which can add entries, so its
+/// field says so. It happens after the view is read, so the two are not one
 /// atomic snapshot and may disagree if the Conversation changed in between.
 pub fn switch_record(view: &Value, projects: &[(&str, &'static str)], expected: &str, returned: Option<usize>) -> Value {
     let project = |id: &Value| -> &'static str {
@@ -241,7 +254,7 @@ pub fn switch_record(view: &Value, projects: &[(&str, &'static str)], expected: 
         "rail_project": shown("rail"),
         "panel_project": shown("panel"),
         "panel_present": view["panel_present"].as_bool(),
-        "followup_read_entries": returned,
+        "followup_read_entries_after_reconciliation": returned,
         "rendered_messages": view["rendered_messages"].as_u64(),
         "rendered_events": view["rendered_events"].as_u64(),
         "empty_placeholder": view["empty_placeholder"].as_bool(),
@@ -308,11 +321,26 @@ mod tests {
     }
 
     #[test]
+    fn the_turn_outcome_is_the_coordinators_even_after_an_unrelated_entry() {
+        let human = entry("human", "human_message", "hi");
+        let result = entry("worker", "worker_result", "done");
+        let reply = entry("coordinator", "coordinator_reply", "yes");
+        assert_eq!(turn_outcome(&[human.clone(), result.clone(), reply]), ("reply", "none"));
+
+        let mut worker_failure = entry("worker", "run_failed", "error_max_turns");
+        worker_failure["kind"]["role"] = json!("worker");
+        let mut failed = entry("coordinator", "run_failed", "Failed to spawn claude");
+        failed["kind"]["role"] = json!("coordinator");
+        assert_eq!(turn_outcome(&[human.clone(), worker_failure.clone(), failed]), ("run_failed", "spawn_failed"));
+
+        assert_eq!(turn_outcome(&[human, result, worker_failure]), ("unanswered", "none"));
+    }
+
+    #[test]
     fn the_turn_record_names_each_stage_without_copying_text() {
-        let failed = snapshot(false, vec![
-            entry("human", "human_message", "SECRET-QUESTION"),
-            entry("coordinator", "run_failed", "Failed to spawn claude: /home/someone/SECRET"),
-        ]);
+        let mut failure = entry("coordinator", "run_failed", "Failed to spawn claude: /home/someone/SECRET");
+        failure["kind"]["role"] = json!("coordinator");
+        let failed = snapshot(false, vec![entry("human", "human_message", "SECRET-QUESTION"), failure]);
         let before = FixtureCounts { starts: 1, prompts: 0, records: 1, coordinator_runs: 0 };
         let now = FixtureCounts { starts: 2, prompts: 1, records: 1, coordinator_runs: 0 };
         let record = turn_record(Some(&failed), before, Some(now));
@@ -320,7 +348,25 @@ mod tests {
         assert_eq!(record["failure"], "spawn_failed");
         assert_eq!(record["fixture_since_send"], json!({"starts": 1, "prompts": 1, "records": 0, "coordinator_runs": 0}));
         assert!(!record.to_string().contains("SECRET"), "{record}");
-        assert!(turn_record(None, before, None)["turn_outcome"].is_null(), "an unread value is null");
+        assert_eq!(record["observation"], "last_poll");
+        let unread = turn_record(None, before, None);
+        assert_eq!(unread["observation"], "none");
+        assert!(unread["turn_outcome"].is_null(), "an unread value is null");
+    }
+
+    #[test]
+    fn a_failure_added_by_reconciliation_is_not_reported_as_the_turns_own() {
+        // The product's text, from `unanswered_turn_failure` in `commands/conversation.rs`.
+        let mut recovered = entry(
+            "coordinator",
+            "run_failed",
+            "The previous Coordinator run ended before a reply was recorded. Retry asks the Coordinator again for the saved message, until you send a newer message. A newer message is answered on its own.",
+        );
+        recovered["kind"]["role"] = json!("coordinator");
+        let seen = snapshot(false, vec![entry("human", "human_message", "hi"), recovered]);
+        let record = turn_record(Some(&seen), FixtureCounts::default(), None);
+        assert_eq!(record["turn_outcome"], "unanswered_after_reconciliation");
+        assert_eq!(record["failure"], "none");
     }
 
     #[test]
@@ -365,6 +411,7 @@ mod tests {
         assert_eq!((record["expected_project"].as_str(), record["selected_project"].as_str()), (Some("beta"), Some("beta")));
         assert_eq!((record["rail_project"].as_str(), record["panel_project"].as_str()), (Some("none"), Some("other")));
         assert_eq!(record["view_reads"][0], json!({"command": "get", "project": "beta", "outcome": "ok", "entries": 7}));
+        assert_eq!(record["followup_read_entries_after_reconciliation"], 7);
         let text = record.to_string();
         assert!(!text.contains("SECRET") && !text.contains("id-"), "{text}");
     }

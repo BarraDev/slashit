@@ -63,11 +63,12 @@ async fn human_messages(driver: &WebDriver, project_id: &str) -> Result<Vec<Stri
 }
 
 /// Wait until one snapshot shows the Coordinator has answered and is idle again.
-async fn await_idle_with_human_count(driver: &WebDriver, project_id: &str, expected: usize) -> Result<()> {
+/// `last_poll` keeps the newest snapshot received, also when this fails.
+async fn await_idle_with_human_count(driver: &WebDriver, project_id: &str, expected: usize, last_poll: &mut Option<Value>) -> Result<()> {
     let started = Instant::now();
     loop {
-        let snapshot = ui::invoke(driver, "get_project_conversation", json!({"projectId": project_id})).await?;
-        if conversation_diagnostics::turn_settled(&snapshot, expected) { return Ok(()); }
+        let snapshot = &*last_poll.insert(ui::invoke(driver, "get_project_conversation", json!({"projectId": project_id})).await?);
+        if conversation_diagnostics::turn_settled(snapshot, expected) { return Ok(()); }
         if started.elapsed() > ui::ELEMENT_TIMEOUT {
             bail!("the Conversation never reached {expected} Human message(s) and idle: {snapshot}");
         }
@@ -100,7 +101,7 @@ async fn composer_sends_once_with_ctrl_enter_and_keeps_an_unsent_draft_across_pa
         // Ctrl+Enter sends once. The message keeps its newline, and the draft is cleared
         // only after the history shows the Human message.
         input.send_keys(&format!("{CONTROL}{ENTER}")).await?;
-        await_idle_with_human_count(session.driver(), &project_id, 1).await?;
+        await_idle_with_human_count(session.driver(), &project_id, 1, &mut None).await?;
         let sent = human_messages(session.driver(), &project_id).await?;
         if sent != ["First line\nSecond line"] { bail!("Ctrl+Enter saved the wrong message: {sent:?}"); }
         await_composer_text(session.driver(), "").await?;
@@ -160,7 +161,7 @@ async fn enter_sends_when_chosen_in_settings_and_the_choice_survives_restart() {
             bail!("Shift+Enter sent a message in the Enter-sends mode");
         }
         input.send_keys(ENTER).await?;
-        await_idle_with_human_count(session.driver(), &project_id, 1).await?;
+        await_idle_with_human_count(session.driver(), &project_id, 1, &mut None).await?;
         if human_messages(session.driver(), &project_id).await? != ["Hello\nworld"] {
             bail!("Enter saved the wrong message: {:?}", human_messages(session.driver(), &project_id).await?);
         }
@@ -300,11 +301,12 @@ async fn pick_coordinator_model(driver: &WebDriver, option_id: &str) -> Result<(
 
 /// Keep first-attempt evidence of a turn that did not run as expected: the
 /// counts-only stage record, and a screenshot and page source that stay local.
+/// It uses the last snapshot the journey polled, because another
+/// `get_project_conversation` could save a recovery outcome and report it.
 /// A failure to write it is reported and does not change the journey's outcome.
-async fn record_turn_failure(driver: &WebDriver, project_id: &str, agent: &FakeAgent, before: FixtureCounts, artifacts: &Path) {
+async fn record_turn_failure(driver: &WebDriver, last_poll: Option<&Value>, agent: &FakeAgent, before: FixtureCounts, artifacts: &Path) {
     let now = FixtureCounts::read(agent.marker_dir()).ok();
-    let snapshot = ui::invoke(driver, "get_project_conversation", json!({ "projectId": project_id })).await.ok();
-    let record = conversation_diagnostics::turn_record(snapshot.as_ref(), before, now);
+    let record = conversation_diagnostics::turn_record(last_poll, before, now);
     if let Err(error) = conversation_diagnostics::write(artifacts, &record) {
         eprintln!("[acceptance] could not write the Conversation diagnostics: {error:#}");
     }
@@ -429,12 +431,13 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
         // The next Coordinator invocation uses the saved model.
         let invocations_before = agent.invocation_count()?;
         let fixture_before = FixtureCounts::read(agent.marker_dir())?;
+        let mut last_poll = None;
         let next_run = async {
         let input = ui::visible(restarted.driver(), INPUT).await?;
         input.click().await?;
         input.send_keys("Select model test").await?;
         ui::visible(restarted.driver(), SEND).await?.click().await?;
-        await_idle_with_human_count(restarted.driver(), &project_id, 1).await?;
+        await_idle_with_human_count(restarted.driver(), &project_id, 1, &mut last_poll).await?;
 
         let invocations = agent.invocations()?;
         let new_runs: Vec<_> = invocations
@@ -455,7 +458,7 @@ async fn coordinator_model_selector_selects_persists_and_drives_the_next_invocat
         }
         .await;
         if let Err(error) = next_run {
-            record_turn_failure(restarted.driver(), &project_id, &agent, fixture_before, context.artifacts_dir()).await;
+            record_turn_failure(restarted.driver(), last_poll.as_ref(), &agent, fixture_before, context.artifacts_dir()).await;
             return Err(error);
         }
 

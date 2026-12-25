@@ -287,7 +287,8 @@ async fn a_long_seeded_history_renders_saves_times_and_follows_the_latest_entry(
 /// a screenshot and page source that stay local. The view is read before the
 /// backend, so the diagnostic read is not among the view's own. The backend
 /// count is a follow-up read taken before the slower screenshot capture, not an
-/// atomic snapshot with the view.
+/// atomic snapshot with the view, and it runs restart reconciliation, so the
+/// record labels it as after reconciliation.
 async fn record_switch_failure(
     driver: &WebDriver,
     projects: &[(&str, &'static str)],
