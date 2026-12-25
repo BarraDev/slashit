@@ -175,7 +175,7 @@ async fn open_queue_settings(driver: &WebDriver) -> Result<()> {
         vec![],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_QUEUE_TAB, "the Queue settings tab").await
 }

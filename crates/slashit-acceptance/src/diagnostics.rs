@@ -30,7 +30,7 @@ pub async fn bounded<T, E: std::fmt::Display>(
     bounded_within(DIAGNOSTIC_CALL_TIMEOUT, call).await
 }
 
-async fn bounded_within<T, E: std::fmt::Display>(
+pub(crate) async fn bounded_within<T, E: std::fmt::Display>(
     limit: Duration,
     call: impl Future<Output = std::result::Result<T, E>>,
 ) -> std::result::Result<T, String> {

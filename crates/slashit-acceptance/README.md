@@ -123,8 +123,9 @@ the runner and are not uploaded.
 A failed journey writes these without the journey doing anything:
 
 - `failure-summary.json`: the failure class, fixed words for the error, the
-  HTTP status it names, the harness's last stages (`visible`, `invoke`, session
-  start and the failed step, with the last successful one), versions and runner.
+  HTTP status it names, the harness's last stages (`visible`, `invoke`, recorded
+  clicks, key input, reloads and scripts, session start and the failed step, with
+  the last successful one), versions and runner.
 - `<session>-failure-diagnostics.json`, one per failed session, written while
   the application is still up. A session is captured when
   `close_session` receives a failure, and also when it is dropped without being
@@ -134,24 +135,29 @@ A failed journey writes these without the journey doing anything:
   a diagnostic call failed.
 
 In a session record, `processes` is read from `/proc` before any WebDriver call,
-so a lost session is still recorded: each process seen after mount is `alive`,
+so a lost session is still recorded: each application, driver and WebKit process
+seen after mount is `alive`,
 `zombie` (with its exit code or signal) or `gone`. `session_answer` says
 whether WebDriver still answered. `page` holds the route, focus, scroll,
 overlays, checked controls, mount state and the in-page probe: recent pointer
 events with their target and the element under the pointer, named keys (never
 typed characters), change and submit events, backend calls with start, end and
 outcome, and error counts. `driver_output_tail` counts failure markers in the
-provider log. `unknowns` names what could not be established; for example the
+provider log. `renderer_terminations` holds the reason and backend counts the
+application logged for a lost renderer. `unknowns` names what could not be established; for example the
 exit status of a process that is gone is not readable, because the harness is
 not its parent, and no core dump or kernel log is collected.
 
 The probe is installed after mount and again by `ui::visible` and `ui::invoke`,
-so it restarts after a page reload and holds nothing from before it. Test ids
+so it restarts after a page reload. What it held when the page was left is kept
+for the last three pages (`page.earlier_pages`). Only actions made through
+`ui::click`, `ui::send_keys` and `ui::refresh` are on the harness timeline; a
+journey that calls the driver directly leaves only the page's own events. Test ids
 that end in data are cut to their prefix, and no text, value, title, URL or
-message is copied. `failure_record::tests` covers this, and four controls in
+message is copied. `failure_record::tests` covers this, and five controls in
 `tests/acceptance.rs` prove the capture against the real application: a stale
-element, a click that lands on an overlay, a killed renderer and an ordinary
-assertion.
+element, a click that lands on an overlay, a killed renderer, a reload and an
+ordinary assertion.
 
 `card-open-diagnostics.json` is written when a journey fails because a Task's
 drawer would not open, or because the Worker Recovery new-attempt journey could
@@ -332,7 +338,7 @@ macOS and Windows so the boundary fails loudly if a `/proc` read or a
 ## Scope
 
 Two journeys, `app_boots_and_frontend_is_real` and `state_survives_restart`,
-and the four failure-record controls. They exist to prove the harness, not the
+and the five failure-record controls. They exist to prove the harness, not the
 product. Broader acceptance coverage
 belongs in follow-up suites built on these primitives.
 

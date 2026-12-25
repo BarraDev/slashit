@@ -666,7 +666,7 @@ async fn open_repository_settings(driver: &WebDriver, project_id: &str) -> Resul
         vec![json!(project_id)],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_REPOSITORY_TAB, "the Repository settings").await
 }

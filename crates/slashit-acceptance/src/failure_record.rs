@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use thirtyfour::WebDriver;
@@ -36,6 +36,9 @@ pub struct Stage {
     pub action: &'static str,
     pub target: String,
     pub ok: bool,
+    /// How many times in a row this happened; polling would otherwise push
+    /// everything else out of the log.
+    pub times: u32,
 }
 
 /// The last [`MAX_ITEMS`] things the harness did.
@@ -48,6 +51,13 @@ impl StageLog {
     }
 
     pub fn push(&mut self, stage: Stage) {
+        if let Some(last) = self.0.back_mut() {
+            if (last.action, last.ok, &last.target) == (stage.action, stage.ok, &stage.target) {
+                last.at_ms = stage.at_ms;
+                last.times = last.times.saturating_add(stage.times);
+                return;
+            }
+        }
         if self.0.len() == MAX_ITEMS {
             self.0.pop_front();
         }
@@ -56,7 +66,7 @@ impl StageLog {
 
     pub fn to_json(&self) -> Value {
         let stage = |s: &Stage| {
-            json!({ "at_ms": s.at_ms, "action": s.action, "target": s.target, "ok": s.ok })
+            json!({ "at_ms": s.at_ms, "action": s.action, "target": s.target, "ok": s.ok, "times": s.times })
         };
         json!({
             "last_successful": self.0.iter().rev().find(|s| s.ok).map(stage),
@@ -85,6 +95,7 @@ pub fn stage(action: &'static str, target: impl Into<String>, ok: bool) {
         action,
         target: target.into(),
         ok,
+        times: 1,
     });
 }
 
@@ -212,14 +223,38 @@ pub fn log_markers(log: &str) -> Value {
         "signal": count("signal"),
         "panic": count("panicked"),
         "error": count("error"),
+        "renderer_terminated": count("renderer terminated"),
     })
+}
+
+/// The application's own renderer-loss events (`renderer.jsonl`) after the
+/// first `seen` lines, rebuilt field by field. This is the only place the
+/// termination reason is known.
+pub fn renderer_terminations(log: &str, seen: usize) -> Vec<Value> {
+    log.lines()
+        .skip(seen)
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "renderer_terminated")
+        .take(MAX_ITEMS)
+        .map(|event| {
+            json!({
+                "at": event["at"].as_str().map(word),
+                "reason": event["reason"].as_str().map(word),
+                "ipc": event["backend"]["ipc"].as_str().map(word),
+                "agent_runs": event["backend"]["agent_runs"].as_u64(),
+                "terminal_sessions": event["backend"]["terminal_sessions"].as_u64(),
+            })
+        })
+        .collect()
 }
 
 // --- the page probe ----------------------------------------------------------
 
 /// Installed once per page load. Passive: capture-phase listeners, and a
-/// wrapper around `invoke` that returns the call's own promise. It records
-/// identities and names, never text, values or typed characters.
+/// wrapper around `invoke` whose promise settles as the call's own does, so a
+/// rejection the product ignores is still unhandled. It records identities and
+/// names, never text, values or typed characters. When the page is left, what
+/// it holds is kept in `sessionStorage` for the pages that follow.
 const INSTALL_PROBE: &str = r#"
 if (window.__slashitProbe) { return true; }
 const probe = { installed: Date.now(), events: [], calls: [], errors: { window: 0, rejection: 0, console: 0 } };
@@ -254,13 +289,20 @@ if (bridge && bridge.core && typeof bridge.core.invoke === 'function') {
     const call = { command: String(command), start_ms: Date.now(), end_ms: null, ok: null };
     keep(probe.calls, call);
     const reply = original.apply(this, arguments);
-    reply.then(
-      () => { call.end_ms = Date.now(); call.ok = true; },
-      () => { call.end_ms = Date.now(); call.ok = false; });
-    return reply;
+    return reply.then(
+      (value) => { call.end_ms = Date.now(); call.ok = true; return value; },
+      (error) => { call.end_ms = Date.now(); call.ok = false; throw error; });
   };
   window.__TAURI__ = Object.assign({}, bridge, { core: Object.assign({}, bridge.core, { invoke }) });
 }
+window.addEventListener('pagehide', () => {
+  try {
+    const checked = [...document.querySelectorAll('input:checked[data-testid], [aria-checked="true"][data-testid], [aria-pressed="true"][data-testid]')].map(identity);
+    const pages = JSON.parse(sessionStorage.getItem('__slashitProbePages') || '[]');
+    keep(pages, { installed_ms: probe.installed, left_ms: Date.now(), route: localStorage.getItem('slashit_current_page'), checked, events: probe.events, calls: probe.calls, errors: probe.errors });
+    sessionStorage.setItem('__slashitProbePages', JSON.stringify(pages.slice(-3)));
+  } catch (_) {}
+});
 window.__slashitProbe = probe;
 return true;
 "#;
@@ -278,6 +320,7 @@ const columns = document.querySelector('.snap-x.snap-mandatory');
 const selected = document.querySelector('[data-testid^="rail-project-"].active');
 return {
   probe: probe ? { installed_ms: probe.installed, events: probe.events, calls: probe.calls, errors: probe.errors } : null,
+  earlier_pages: JSON.parse(sessionStorage.getItem('__slashitProbePages') || '[]'),
   route: localStorage.getItem('slashit_current_page'),
   ready_state: document.readyState,
   document_visible: document.visibilityState === 'visible',
@@ -296,10 +339,15 @@ return {
 };
 "#;
 
+const PROBE_INSTALL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Install the probe in the current page if it is not there. A page that cannot
 /// take it is left alone: the record then says the probe was absent.
 pub async fn ensure_probe(driver: &WebDriver) {
-    let _ = driver.execute(INSTALL_PROBE, vec![]).await;
+    // Short: it runs before real operations, and a hung renderer must not add a
+    // whole client timeout in front of them.
+    let install = driver.execute(INSTALL_PROBE, vec![]);
+    let _ = crate::diagnostics::bounded_within(PROBE_INSTALL_TIMEOUT, install).await;
 }
 
 /// Read what the page and its probe hold, unsanitized. Pass it to
@@ -326,32 +374,37 @@ pub fn sanitize_page(raw: &Value) -> Value {
                 .collect(),
         )
     };
-    let probe = match raw["probe"].as_object() {
-        None => Value::Null,
-        Some(probe) => {
-            let get = |key: &str| probe.get(key).unwrap_or(&Value::Null);
-            json!({
-                "installed_ms": number(get("installed_ms")),
-                "events": list(get("events"), &|e| json!({
-                    "type": name(&e["type"]), "at_ms": number(&e["at_ms"]),
-                    "target": id(&e["target"]), "hit": id(&e["hit"]),
-                    "hit_inside_target": flag(&e["hit_inside_target"]),
-                    "key": name(&e["key"]), "trusted": flag(&e["trusted"]),
-                })),
-                "calls": list(get("calls"), &|c| json!({
-                    "command": name(&c["command"]), "start_ms": number(&c["start_ms"]),
-                    "end_ms": number(&c["end_ms"]), "ok": flag(&c["ok"]),
-                })),
-                "errors": {
-                    "window": number(&get("errors")["window"]),
-                    "rejection": number(&get("errors")["rejection"]),
-                    "console": number(&get("errors")["console"]),
-                },
-            })
-        }
+    let reading = |probe: &Value| {
+        json!({
+            "installed_ms": number(&probe["installed_ms"]),
+            "events": list(&probe["events"], &|e| json!({
+                "type": name(&e["type"]), "at_ms": number(&e["at_ms"]),
+                "target": id(&e["target"]), "hit": id(&e["hit"]),
+                "hit_inside_target": flag(&e["hit_inside_target"]),
+                "key": name(&e["key"]), "trusted": flag(&e["trusted"]),
+            })),
+            "calls": list(&probe["calls"], &|c| json!({
+                "command": name(&c["command"]), "start_ms": number(&c["start_ms"]),
+                "end_ms": number(&c["end_ms"]), "ok": flag(&c["ok"]),
+            })),
+            "errors": {
+                "window": number(&probe["errors"]["window"]),
+                "rejection": number(&probe["errors"]["rejection"]),
+                "console": number(&probe["errors"]["console"]),
+            },
+        })
     };
+    let probe = if raw["probe"].is_object() { reading(&raw["probe"]) } else { Value::Null };
+    let earlier = list(&raw["earlier_pages"], &|left| {
+        let mut page = reading(left);
+        page["left_ms"] = number(&left["left_ms"]).into();
+        page["route"] = name(&left["route"]).into();
+        page["checked"] = list(&left["checked"], &|v| id(v).into());
+        page
+    });
     let mut page = Map::new();
     page.insert("probe".into(), probe);
+    page.insert("earlier_pages".into(), earlier);
     for key in ["route", "ready_state"] {
         page.insert(key.into(), name(&raw[key]).into());
     }
@@ -473,6 +526,7 @@ mod tests {
                 "events": [{ "type": "keydown", "key": "Enter", "value": "PRIVATE" }],
                 "calls": [{ "command": "send_message", "args": "PRIVATE", "start_ms": 5 }],
             },
+            "earlier_pages": [{ "checked": ["conversation-send-enter"], "title": "PRIVATE" }],
         });
         let page = sanitize_page(&raw);
         assert!(!page.to_string().contains("PRIVATE"), "{page}");
@@ -480,6 +534,7 @@ mod tests {
         assert_eq!(page["probe"]["events"][0]["key"], "Enter");
         assert_eq!(page["probe"]["calls"][0]["command"], "send_message");
         assert_eq!(page["probe"]["calls"][0]["end_ms"], Value::Null);
+        assert_eq!(page["earlier_pages"][0]["checked"][0], "conversation-send-enter");
         assert_eq!(sanitize_page(&json!({}))["probe"], Value::Null);
     }
 
@@ -491,11 +546,32 @@ mod tests {
 
         let mut log = StageLog::new();
         for at_ms in 0..500 {
-            log.push(Stage { at_ms, action: "visible", target: "sidebar".into(), ok: at_ms < 498 });
+            let target = format!("row-{}", at_ms % 2);
+            log.push(Stage { at_ms, action: "visible", target, ok: at_ms < 498, times: 1 });
         }
         let log = log.to_json();
         assert_eq!(log["timeline"].as_array().map(Vec::len), Some(MAX_ITEMS));
         assert_eq!(log["last_successful"]["at_ms"], 497);
+
+        let mut polled = StageLog::new();
+        for at_ms in 0..500 {
+            polled.push(Stage { at_ms, action: "script", target: "window".into(), ok: true, times: 1 });
+        }
+        assert_eq!(polled.to_json()["timeline"][0]["times"], 500);
+    }
+
+    #[test]
+    fn only_new_renderer_events_are_read_and_nothing_else_is_copied() {
+        let event = |reason: &str| {
+            json!({ "event": "renderer_terminated", "reason": reason, "note": "PRIVATE",
+                    "backend": { "ipc": "responsive", "agent_runs": 1 } })
+        };
+        let log = format!("{}\n{}\nnot json\n", event("unknown"), event("crashed"));
+        let found = renderer_terminations(&log, 1);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["reason"], "crashed");
+        assert_eq!(found[0]["ipc"], "responsive");
+        assert!(!found[0].to_string().contains("PRIVATE"));
     }
 
     #[test]

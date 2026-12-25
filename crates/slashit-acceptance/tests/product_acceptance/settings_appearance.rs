@@ -36,7 +36,7 @@ async fn check_sections(driver: &WebDriver) -> Result<()> {
         vec![],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
 
     await_selected_tab(driver, "general").await?;

@@ -30,7 +30,7 @@ use slashit_acceptance::card_diagnostics::{
     driver_error_word, driver_refusal_word, CardOpenFailure, Page as CardPage, Step, Trail,
 };
 use slashit_acceptance::fake_agent::{self, FakeAgent, REPORTED_MODEL};
-use slashit_acceptance::{ui, TestContext};
+use slashit_acceptance::{failure_record, ui, TestContext};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1865,9 +1865,9 @@ async fn close_drawer(driver: &WebDriver) -> Result<()> {
 
 /// Run a small script against the page and hand back its JSON answer.
 async fn page(driver: &WebDriver, script: &str, args: Vec<Value>) -> Result<Value> {
-    Ok(driver
-        .execute(script, args)
-        .await
+    let run = driver.execute(script, args).await;
+    failure_record::stage("script", "window", run.is_ok());
+    Ok(run
         .context("could not run a script in the window")?
         .json()
         .clone())
@@ -2497,8 +2497,7 @@ async fn create_prerequisites(
 /// follows strictly stronger: what a user sees is rendered from the persisted
 /// state, not from anything this process held in memory.
 async fn open_board(driver: &WebDriver, project_id: &str) -> Result<()> {
-    driver
-        .refresh()
+    ui::refresh(driver)
         .await
         .context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
@@ -4230,8 +4229,7 @@ async fn attach_through_the_page(driver: &WebDriver, root: &Path) -> Result<Memb
 
     // Reloaded for the same reason `open_board` reloads: the prerequisites
     // were created behind the frontend's back.
-    driver
-        .refresh()
+    ui::refresh(driver)
         .await
         .context("could not reload the application window")?;
     let item = open_workspace(driver, &workspace_id).await?;
@@ -4685,8 +4683,7 @@ async fn prepare_lost_membership(driver: &WebDriver, root: &Path) -> Result<Unre
     .await?;
 
     // Before the loss the membership resolves, so nothing is unresolved.
-    driver
-        .refresh()
+    ui::refresh(driver)
         .await
         .context("could not reload the application window")?;
     let item = open_workspace(driver, &lost_workspace).await?;

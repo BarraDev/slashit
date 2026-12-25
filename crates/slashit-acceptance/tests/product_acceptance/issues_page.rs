@@ -106,7 +106,7 @@ async fn browse_link_create(driver: &WebDriver, gh: &FakeGh, repository: &GitFix
 
     // The Project was created behind the window's back, so reload it: the window
     // lists Projects only as it mounts. This is also what a person would see after a restart.
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
     let (width, height) = REVIEWED_WINDOW;
     driver

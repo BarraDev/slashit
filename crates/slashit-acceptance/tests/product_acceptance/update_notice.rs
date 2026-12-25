@@ -69,7 +69,7 @@ async fn check_notice(driver: &WebDriver) -> Result<()> {
         vec![],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
 
     click(

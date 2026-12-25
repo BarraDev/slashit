@@ -101,6 +101,29 @@ pub async fn visible(driver: &WebDriver, selector: &str) -> Result<WebElement> {
         })
 }
 
+/// Click `element`, found by `selector`, and put the result on the timeline.
+pub async fn click(element: &WebElement, selector: &str) -> WebDriverResult<()> {
+    let clicked = element.click().await;
+    failure_record::stage("click", failure_record::selector(selector), clicked.is_ok());
+    clicked
+}
+
+/// Send keys to `element` and record that they were sent, never which.
+pub async fn send_keys(element: &WebElement, selector: &str, keys: &str) -> WebDriverResult<()> {
+    let sent = element.send_keys(keys).await;
+    failure_record::stage("send_keys", failure_record::selector(selector), sent.is_ok());
+    sent
+}
+
+/// Reload the window and record it. The probe keeps what it saw through the
+/// reload.
+pub async fn refresh(driver: &WebDriver) -> WebDriverResult<()> {
+    failure_record::ensure_probe(driver).await;
+    let reloaded = driver.refresh().await;
+    failure_record::stage("refresh", "window", reloaded.is_ok());
+    reloaded
+}
+
 /// What an approval control showed at one reading.
 #[derive(Debug, Clone)]
 pub struct ControlReading {

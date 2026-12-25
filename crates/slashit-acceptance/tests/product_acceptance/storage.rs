@@ -44,7 +44,7 @@ async fn measure_and_refresh(driver: &WebDriver, context: &TestContext) -> Resul
         vec![],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     ui::visible(driver, "[data-testid=\"settings-tab-general\"]").await?;
     ui::assert_absent(driver, SETTINGS_STORAGE_TAB).await?;
@@ -66,7 +66,7 @@ async fn measure_and_refresh(driver: &WebDriver, context: &TestContext) -> Resul
         vec![json!(project_id)],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_STORAGE_TAB, "the Storage settings").await?;
 

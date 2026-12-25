@@ -131,8 +131,7 @@ async fn link_open_unlink(
     expect_issues(driver, &project_id, &task_id, &[]).await?;
 
     // After a reload, nothing restores the Issue.
-    driver
-        .refresh()
+    ui::refresh(driver)
         .await
         .context("reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;

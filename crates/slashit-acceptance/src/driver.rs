@@ -62,6 +62,8 @@ const NATIVE_DRIVER_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long the Leptos application gets to mount its root element.
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a capture waits for the application to log a renderer loss.
+const RENDERER_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Polling interval for element readiness.
 const POLL: Duration = Duration::from_millis(200);
 
@@ -78,6 +80,10 @@ pub struct Session {
     config_home: PathBuf,
     /// The session's processes once the application had mounted.
     baseline: Vec<ProcessInfo>,
+    /// Where the application logs a renderer loss, and how many events the log
+    /// already held when this session started.
+    renderer_log: PathBuf,
+    renderer_events_seen: usize,
     captured: bool,
 }
 
@@ -94,10 +100,15 @@ impl Session {
         child_env: &[(OsString, OsString)],
     ) -> Result<Self> {
         let mut trace = StartTrace::new();
+        let renderer_log = state.data_home().join("slashit-app/logs/renderer.jsonl");
+        let renderer_events_seen = std::fs::read_to_string(&renderer_log)
+            .map_or(0, |log| log.lines().count());
         match Self::start_traced(env, state, &log_path, child_env, &mut trace).await {
             Ok(()) => {
                 let mut session = trace.into_session(log_path, state.config_home());
                 session.baseline = session.processes();
+                session.renderer_log = renderer_log;
+                session.renderer_events_seen = renderer_events_seen;
                 failure_record::ensure_probe(session.driver()).await;
                 failure_record::stage("session_start", "application_mounted", true);
                 Ok(session)
@@ -242,6 +253,20 @@ impl Session {
         }
     }
 
+    /// The renderer losses the application logged during this session. It asks
+    /// its backend for counts before writing one, so a known loss is waited for.
+    async fn renderer_terminations(&self, expected: bool) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + RENDERER_EVENT_TIMEOUT;
+        loop {
+            let log = std::fs::read_to_string(&self.renderer_log).unwrap_or_default();
+            let found = failure_record::renderer_terminations(&log, self.renderer_events_seen);
+            if !found.is_empty() || !expected || Instant::now() >= deadline {
+                return found;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
     /// The log's name without its suffix, which names this session's files.
     fn prefix(&self) -> String {
         let name = self.log_path.file_name().unwrap_or_default().to_string_lossy();
@@ -257,7 +282,7 @@ impl Session {
         self.captured = true;
         let dir = self.log_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let prefix = self.prefix();
-        let mut unknowns = vec!["events_before_last_page_load"];
+        let mut unknowns = Vec::new();
         let mut raw_answers = Vec::new();
 
         // Outside WebDriver first, so a lost session is still recorded.
@@ -294,6 +319,9 @@ impl Session {
                 notes = diagnostics::capture(driver, &dir, label).await;
             }
         }
+        if page["earlier_pages"].as_array().is_none_or(Vec::is_empty) {
+            unknowns.push("events_before_last_page_load");
+        }
         if page.is_null() {
             unknowns.push("page_state");
         } else if page["probe"].is_null() {
@@ -306,6 +334,14 @@ impl Session {
             .is_some_and(|all| all.iter().any(|p| p["state"] == "gone"));
         if lost {
             unknowns.extend(["exit_status_of_gone_processes", "core_dump_and_kernel_log"]);
+        }
+        let renderer_lost = liveness.as_array().is_some_and(|all| {
+            all.iter()
+                .any(|p| p["role"] == "renderer" && (p["state"] == "gone" || p["state"] == "zombie"))
+        });
+        let terminations = self.renderer_terminations(renderer_lost).await;
+        if terminations.is_empty() && (renderer_lost || page.is_null()) {
+            unknowns.push("renderer_termination_reason");
         }
         let log = std::fs::read(&self.log_path)
             .map(|bytes| String::from_utf8_lossy(tail(&bytes, START_LOG_TAIL)).into_owned());
@@ -323,6 +359,7 @@ impl Session {
             "stages": failure_record::stage_log(),
             "page": page,
             "processes": liveness,
+            "renderer_terminations": terminations,
             "provider_exit": provider_exit.as_deref().map(|s| s.replace(' ', "_")).map(|s| failure_record::word(&s.replace(['(', ')'], ""))),
             "driver_output_tail": log.ok().map(|log| failure_record::log_markers(&log)),
             "environment": failure_record::environment(),
@@ -417,6 +454,8 @@ impl StartTrace {
             log_path,
             config_home,
             baseline: Vec::new(),
+            renderer_log: PathBuf::new(),
+            renderer_events_seen: 0,
             captured: false,
         }
     }

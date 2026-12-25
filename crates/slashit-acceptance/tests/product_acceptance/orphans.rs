@@ -97,7 +97,7 @@ async fn reclaim_leftovers(driver: &WebDriver, repository: &GitFixture) -> Resul
         vec![json!(project_id)],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_STORAGE_TAB, "the Storage settings").await?;
 

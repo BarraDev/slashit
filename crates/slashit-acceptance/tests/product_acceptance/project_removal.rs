@@ -238,7 +238,7 @@ async fn organize(
     ui::invoke(driver, "update_task_status", json!({ "taskId": alpha_task, "status": "queue" })).await?;
     let beta_task = create_task(driver, &beta_id, "Backlog in Beta").await?;
 
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
     wait_until("both Projects in the rail", || async {
         Ok(rail_has(driver, &alpha_id).await? && rail_has(driver, &beta_id).await?)
@@ -384,7 +384,7 @@ async fn after_restart(
         bail!("reopening Alpha lost its Conversation");
     }
 
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     wait_until("Alpha back in the rail after reopening", || async { rail_has(driver, alpha_id).await }).await?;
     if fs::read(alpha_folder.join("README.md")).is_err() || fs::read(beta_folder.join("README.md")).is_err() {
         bail!("a folder lost its files during removal or reopening");
@@ -446,7 +446,7 @@ async fn organizer_keeps_keyboard_focus_inside_while_open() {
 /// close it, and focus returns to the Organize Projects control that opened it.
 async fn organizer_focus(driver: &WebDriver, folder: &Path) -> Result<()> {
     open_folder(driver, folder, "Gamma").await?;
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
 
     ui::visible(driver, RAIL_ORGANIZE).await?.click().await.context("could not open Organize Projects")?;
     ui::visible(driver, ORGANIZER).await?;

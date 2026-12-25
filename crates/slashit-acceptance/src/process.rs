@@ -277,6 +277,10 @@ pub fn snapshot(pgid: i32, config_home: &Path) -> Vec<ProcessInfo> {
 /// What became of the processes seen at the start of a session. A process that
 /// is gone left no exit status this harness can read, because it is not the
 /// parent.
+///
+/// Processes with no known role are left out. The application runs short-lived
+/// commands (`which`, `claude --version`) as it mounts, and their ending is not
+/// a loss.
 pub fn liveness(baseline: &[ProcessInfo], now: &[ProcessInfo]) -> serde_json::Value {
     use serde_json::json;
 
@@ -290,8 +294,10 @@ pub fn liveness(baseline: &[ProcessInfo], now: &[ProcessInfo]) -> serde_json::Va
     let entry = |p: &ProcessInfo, state: &str| {
         json!({ "pid": p.pid, "parent": p.parent, "role": p.role, "state": state, "exit": exit(p) })
     };
+    let known = |p: &&ProcessInfo| p.role != "other";
     let mut processes: Vec<serde_json::Value> = baseline
         .iter()
+        .filter(known)
         .map(|before| match now.iter().find(|p| same(p, before)) {
             Some(p) if p.state == 'Z' => entry(p, "zombie"),
             Some(p) => entry(p, "alive"),
@@ -300,6 +306,7 @@ pub fn liveness(baseline: &[ProcessInfo], now: &[ProcessInfo]) -> serde_json::Va
         .collect();
     processes.extend(
         now.iter()
+            .filter(known)
             .filter(|p| !baseline.iter().any(|before| same(p, before)))
             .map(|p| entry(p, "started_later")),
     );
@@ -413,9 +420,15 @@ mod tests {
         assert_eq!(record[1]["state"], "zombie");
         assert_eq!(record[1]["exit"]["signal"], 11);
 
-        let record = liveness(&[app.clone(), renderer], &[app]);
+        let record = liveness(&[app.clone(), renderer], std::slice::from_ref(&app));
         assert_eq!(record[1]["state"], "gone");
         assert_eq!(record[1]["exit"], serde_json::Value::Null);
+
+        let helper = parse(stat(12, "which", 'S', 0));
+        let record = liveness(&[app.clone(), helper.clone()], std::slice::from_ref(&app));
+        assert_eq!(record.as_array().map(Vec::len), Some(1));
+        let record = liveness(std::slice::from_ref(&app), &[app.clone(), helper]);
+        assert_eq!(record.as_array().map(Vec::len), Some(1));
     }
 
     /// The whole point of the process group: a grandchild the harness never

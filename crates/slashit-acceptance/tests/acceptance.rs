@@ -130,6 +130,14 @@ fn all_alive(record: &Value) -> bool {
     })
 }
 
+fn has_stage(record: &Value, action: &str, target: &str, ok: bool) -> bool {
+    record["stages"]["timeline"].as_array().is_some_and(|stages| {
+        stages
+            .iter()
+            .any(|s| s["action"] == action && s["target"] == target && s["ok"] == ok)
+    })
+}
+
 fn has_word(record: &Value, word: &str) -> bool {
     record["error_words"]
         .as_array()
@@ -193,6 +201,9 @@ async fn an_ineffective_click_records_what_the_pointer_hit() {
             .click()
             .perform()
             .await?;
+        if ui::click(&button, ADD_PROJECT).await.is_ok() {
+            bail!("a direct click on a covered button succeeded");
+        }
         let provoked: Result<()> = ui::assert_absent(driver, CREATE_PROJECT_MODAL)
             .await
             .and_then(|()| bail!("clicking the add-project button did not open the wizard"));
@@ -203,6 +214,8 @@ async fn an_ineffective_click_records_what_the_pointer_hit() {
             events.iter().any(|e| e["type"] == "click" && e["hit"] == "control-overlay")
         });
         expect(&record, "a click that landed on the overlay", clicked_cover)?;
+        let failed_click = has_stage(&record, "click", "rail-add-project", false);
+        expect(&record, "the failed direct click", failed_click)?;
         expect(&record, "the overlay", record["page"]["overlays"][0] == "control-overlay")?;
         expect(&record, "an answering session", record["session_answer"]["answering"] == true)
     }
@@ -244,7 +257,55 @@ async fn a_lost_renderer_is_recorded_when_the_session_is_dropped() {
         let others_live = record["processes"].as_array().is_some_and(|all| {
             all.iter().any(|p| p["role"] == "application" && p["state"] == "alive")
         });
-        expect(&record, "a live application", others_live)
+        expect(&record, "a live application", others_live)?;
+        expect(
+            &record,
+            "what the session answered",
+            record["session_answer"]["answering"].is_boolean(),
+        )?;
+        expect(
+            &record,
+            "the termination reason",
+            record["renderer_terminations"][0]["reason"] == "crashed",
+        )?;
+        let unknown = |name: &str| {
+            record["unknowns"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|u| u == name))
+        };
+        expect(
+            &record,
+            "unreadable page state as unknown",
+            !record["page"].is_null() || unknown("page_state"),
+        )?;
+        expect(&record, "a reason that is not also unknown", !unknown("renderer_termination_reason"))
+    }
+    .await;
+    context.finish(outcome);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_before_a_reload_is_still_recorded() {
+    let context = TestContext::new("control_reload").expect("harness setup");
+    let outcome = async {
+        let session = context.start_session("reload").await?;
+        let driver = session.driver();
+        let button = ui::visible(driver, ADD_PROJECT).await?;
+        ui::click(&button, ADD_PROJECT).await?;
+        ui::visible(driver, CREATE_PROJECT_MODAL).await?;
+        ui::refresh(driver).await?;
+        ui::visible(driver, ADD_PROJECT).await?;
+        let provoked: Result<()> = Err(anyhow::anyhow!("the choice was not kept"));
+        context.close_session(session, "reload", &provoked).await?;
+
+        let record = records(&context, "-failure-diagnostics.json")?;
+        let kept = record["page"]["earlier_pages"][0]["events"]
+            .as_array()
+            .is_some_and(|events| {
+                events.iter().any(|e| e["type"] == "click" && e["target"] == "rail-add-project")
+            });
+        expect(&record, "the click made before the reload", kept)?;
+        expect(&record, "the reload", has_stage(&record, "refresh", "window", true))
     }
     .await;
     context.finish(outcome);
