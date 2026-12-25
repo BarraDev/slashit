@@ -115,13 +115,16 @@ pub enum Survival {
 /// check needs three things of the path's own patch: it no longer applies
 /// forwards to the commit; it reverse-applies to the commit; and the change
 /// that reverse-applying leaves to be redone, diffed against the commit, has
-/// the very hunk positions the agent's change had. A hunk that only fits
-/// somewhere else in the file (an offset) therefore does not count. The
+/// the hunk positions the agent's change had, or those positions moved by
+/// exactly the lines other edits added or removed above them. A move counts
+/// only when the diff from the agent's tree to the commit leaves every line of
+/// the hunk, its context included, untouched ([`shifted_markers`]). A hunk that
+/// only fits somewhere else in the file therefore does not count. The
 /// positions are compared from the diffs themselves, never from what Git
 /// prints in words, so the user's language cannot loosen the rule. Fixes that
-/// share a file but not its hunks are both present; overlapping, discarded or
-/// shifted edits are not, a false negative being acceptable and a false
-/// positive not.
+/// share a file but not its hunks are both present, also when one of them moves
+/// the other's lines; overlapping or discarded edits are not, a false negative
+/// being acceptable and a false positive not.
 ///
 /// Git runs with the C locale, with the user's diff, rename and whitespace
 /// settings turned off. A path that is not valid UTF-8, or trees that are gone,
@@ -275,8 +278,19 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
             )
             .await;
             let Some(redo) = redo.filter(|o| o.status.success()) else { return Survival::Unknown };
-            if hunk_markers(&redo.stdout) != hunk_markers(&diff.stdout) {
-                return Survival::Absent;
+            let (made, found) = (hunk_markers(&diff.stdout), hunk_markers(&redo.stdout));
+            if made != found {
+                // Not where the agent left it. Other edits to the same file, such
+                // as another fix in the same commit, may have moved it whole.
+                let since = git(
+                    strings(&["diff-tree", "-p", "-U0", "--no-renames", "--no-ext-diff", "--no-color", after, commit, "--", path]),
+                    None,
+                )
+                .await;
+                let Some(since) = since.filter(|o| o.status.success()) else { return Survival::Unknown };
+                if shifted_markers(&made, &hunk_markers(&since.stdout)).as_ref() != Some(&found) {
+                    return Survival::Absent;
+                }
             }
             // Next path starts from the commit again.
             if !succeeded(&git(strings(&["read-tree", commit]), Some(index.clone())).await) {
@@ -289,6 +303,48 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
     let _ = tokio::fs::remove_file(&index).await;
     let _ = tokio::fs::remove_file(&patch_file).await;
     verdict
+}
+
+/// The two ranges of a hunk marker `@@ -a,b +c,d`: `((a, b), (c, d))`.
+fn marker_ranges(marker: &str) -> Option<((i64, i64), (i64, i64))> {
+    let range = |text: &str| -> Option<(i64, i64)> {
+        match text.split_once(',') {
+            Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
+            None => Some((text.parse().ok()?, 1)),
+        }
+    };
+    let (old, new) = marker.strip_prefix("@@ -")?.split_once(" +")?;
+    Some((range(old)?, range(new)?))
+}
+
+/// Where the hunks `made` (in the agent's tree) are after the edits `since`, a
+/// diff without context from that tree to a commit. `None` when any of those
+/// edits touches a line of a hunk or its context, or falls between two of its
+/// lines, so the hunk was not merely moved.
+fn shifted_markers(made: &[String], since: &[String]) -> Option<Vec<String>> {
+    let since: Vec<_> = since.iter().map(|m| marker_ranges(m)).collect::<Option<_>>()?;
+    let text = |start: i64, len: i64| if len == 1 { start.to_string() } else { format!("{start},{len}") };
+    made.iter()
+        .map(|marker| {
+            let ((old_start, old_len), (start, len)) = marker_ranges(marker)?;
+            // A hunk that left no line behind has nothing to follow.
+            if len == 0 {
+                return None;
+            }
+            let last = start + len - 1;
+            let mut shift = 0;
+            for &((at, removed), (_, added)) in &since {
+                // A range of no lines names the line it follows.
+                let (first, end) = if removed == 0 { (at + 1, at) } else { (at, at + removed - 1) };
+                if end < start && first <= start {
+                    shift += added - removed;
+                } else if first <= last {
+                    return None;
+                }
+            }
+            Some(format!("@@ -{} +{}", text(old_start + shift, old_len), text(start + shift, len)))
+        })
+        .collect()
 }
 
 /// Where `origin` held a pull request's branch when it was last refreshed.
@@ -511,6 +567,77 @@ mod tests {
         })
         .await;
         assert!(!survives(&work, &effect, &head).await, "the change was reverted");
+    }
+
+    fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
+        lines.map(|n| format!("line {n}\n")).collect()
+    }
+
+    /// Lines another fix adds or removes above a change move it without
+    /// touching it. Both fixes are in the commit that holds both.
+    #[tokio::test]
+    async fn a_change_moved_whole_by_another_edit_above_it_is_still_present() {
+        let (_tmp, work) = checkout_with_origin();
+        let dir = work.to_str().unwrap();
+        std::fs::write(work.join("f"), numbered(1..=40)).unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "base file"]);
+        let edited = numbered(1..=40).replace("line 30\n", "fixed 30\n");
+        for (label, above) in [
+            ("lines added", edited.replace("line 5\n", "line 5\nnew a\nnew b\n")),
+            ("lines removed", edited.replace("line 5\nline 6\n", "")),
+            ("added first", format!("new first\n{edited}")),
+        ] {
+            let before = checkout_snapshot(dir).await.unwrap();
+            std::fs::write(work.join("f"), &edited).unwrap();
+            let after = checkout_snapshot(dir).await.unwrap();
+            std::fs::write(work.join("f"), &above).unwrap();
+            git(&work, &["add", "-A"]);
+            git(&work, &["commit", "-q", "-m", label]);
+            let commit = git(&work, &["rev-parse", "HEAD"]);
+            assert!(survives(&work, &(before.clone(), after.clone()), &commit).await, "{label}");
+
+            // The same move without the change is not the change.
+            std::fs::write(work.join("f"), above.replace("fixed 30\n", "line 30\n")).unwrap();
+            git(&work, &["add", "-A"]);
+            git(&work, &["commit", "-q", "-m", "reverted"]);
+            let reverted = git(&work, &["rev-parse", "HEAD"]);
+            assert!(!survives(&work, &(before, after), &reverted).await, "{label}, reverted");
+            std::fs::write(work.join("f"), numbered(1..=40)).unwrap();
+            git(&work, &["add", "-A"]);
+            git(&work, &["commit", "-q", "-m", "reset"]);
+        }
+    }
+
+    /// A change taken out of its place and put elsewhere was not moved by the
+    /// edits above it.
+    #[tokio::test]
+    async fn a_change_relocated_within_the_file_is_not_present() {
+        let (_tmp, work) = checkout_with_origin();
+        std::fs::write(work.join("f"), numbered(1..=40)).unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "base file"]);
+        let fixed = numbered(1..=40).replace("line 30\n", "fixed 30\n");
+        let effect = effect_of(&work, |w| std::fs::write(w.join("f"), &fixed).unwrap()).await;
+        let block = numbered(25..=35).replace("line 30\n", "fixed 30\n");
+        std::fs::write(work.join("f"), format!("{block}{}", fixed.replace(&block, ""))).unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "relocated"]);
+        let commit = git(&work, &["rev-parse", "HEAD"]);
+        assert!(!survives(&work, &effect, &commit).await);
+    }
+
+    #[test]
+    fn markers_shift_only_past_edits_that_leave_the_hunk_alone() {
+        let made = vec!["@@ -10,7 +10,8".to_string()];
+        let since = |m: &[&str]| shifted_markers(&made, &m.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(since(&["@@ -3,0 +4,2"]), Some(vec!["@@ -12,7 +12,8".to_string()]));
+        assert_eq!(since(&["@@ -9,0 +10"]), Some(vec!["@@ -11,7 +11,8".to_string()]), "just above");
+        assert_eq!(since(&["@@ -8,2 +7,0"]), Some(vec!["@@ -8,7 +8,8".to_string()]));
+        assert_eq!(since(&["@@ -17,0 +18,3"]), Some(made.clone()), "just below");
+        assert_eq!(since(&["@@ -10,0 +11"]), None, "inside, after its first line");
+        assert_eq!(since(&["@@ -17 +17"]), None, "its last context line");
+        assert_eq!(since(&["@@ -8,3 +8"]), None, "reaches its first context line");
     }
 
     /// A change that only toggles a file's executable bit survives only if

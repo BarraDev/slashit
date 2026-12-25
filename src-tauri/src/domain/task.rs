@@ -2221,9 +2221,9 @@ pub struct PrReviewItem {
     /// remote branch as refreshed at that moment (a later commit may have
     /// overwritten or reverted it, whatever the ancestry says). The change is
     /// found by its content, not its path, so later unrelated edits keep the
-    /// proof, including edits to other parts of the same file. An overlapping
-    /// edit removes it, and so does one that merely moves the hunk, such as a
-    /// line inserted above it: the change must still sit where it was made.
+    /// proof, including edits to other parts of the same file that move the
+    /// change's lines down or up. An edit that overlaps the change or its
+    /// immediate context removes it.
     /// A false negative is acceptable and a false positive is not. The trees
     /// are ordinary unreferenced Git objects, so once Git prunes them the
     /// proof is unavailable and the fix is made again.

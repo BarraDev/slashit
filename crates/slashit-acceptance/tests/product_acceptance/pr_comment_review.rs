@@ -391,6 +391,15 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     // Apply never publishes a reply, whatever happens to it. This plan has no
     // checkout provenance, so Apply refuses it before any edit or reply. It must
     // be refused, and the refusal must post nothing.
+    // Every approved fix is already made and on the pull request, so none of them
+    // is offered as pending work.
+    await_text(driver, APPLY, |t| t.contains("No fixes to apply"), "the label of a completed batch").await?;
+    if !disabled(driver, APPLY).await? {
+        bail!("Apply is offered for a batch whose fixes are all completed");
+    }
+    // Ticking the contributor's completed fix leaves only its approval to record.
+    click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of a completed fix").await?;
+    await_text(driver, APPLY, |t| t.contains("Record approvals"), "the label for an approval alone").await?;
     let before_apply = gh.invocations()?.len();
     click(driver, APPLY, "Apply").await?;
     let refusal = await_text(driver, ERROR, |t| !t.is_empty(), "Apply's refusal").await?;

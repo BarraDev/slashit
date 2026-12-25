@@ -2050,6 +2050,12 @@ pub struct AddressPrReviewOptions {
     /// `agent_summary` containing the dry-run report.
     #[serde(default)]
     pub dry_run: bool,
+    /// Make again the fixes recorded as done that no commit can be shown to
+    /// carry ([`PrReviewItem::fix_has_no_provenance`]). Off unless the caller
+    /// asks for it: such a fix may already be in the branch, inside a commit it
+    /// shares with others, so it is never repeated as if it were pending.
+    #[serde(default)]
+    pub remake_unproven: bool,
 }
 
 /// Progress event emitted during a per-item apply so the UI can update a
@@ -3025,16 +3031,25 @@ pub async fn address_pr_review_inner(
     // so nothing can prove it reached the pull request (#96). That is a fix
     // saved by a build from before commits were recorded, one whose agent
     // changed nothing, and one whose change was found missing from the commit
-    // that took the checkout. Its reply was never posted, so it is made again,
-    // once per Apply, never on load or backfill: the new fix is committed and
-    // recorded like any other, and a reply waits for that commit to be on the
-    // remote.
-    if !options.dry_run {
+    // that took the checkout. Its reply was never posted. It is a completed fix,
+    // not pending work, so it is made again only when the person asks for that
+    // (`remake_unproven`), never on load or backfill: the new fix is committed
+    // and recorded like any other, and a reply waits for that commit to be on
+    // the remote.
+    if options.remake_unproven {
         for &idx in &approved_indices {
             let item = &mut updated_plan.items[idx];
             if item.fix_has_no_provenance() && !item.reply_posted {
                 item.fix_done = false;
             }
+        }
+    }
+
+    // A commit whose record was lost is found again, not made again. An open
+    // scope record says the checkout is unsettled, so nothing is read from it.
+    if !options.dry_run && task.review_fix_residue.is_none() {
+        if let Some(branch) = task.branch_name.as_deref() {
+            adopt_committed_fixes(&working_dir, branch, &mut updated_plan).await;
         }
     }
 
@@ -3096,7 +3111,8 @@ pub async fn address_pr_review_inner(
         });
 
         // --- Dry-run path: agent only, never touch plan state -----------------
-        if options.dry_run {
+        // A preview covers what an Apply would make, so not a completed fix.
+        if options.dry_run && !item.fix_done {
             let single = vec![&item];
             let prompt = build_review_fix_prompt(
                 &task,
@@ -3157,7 +3173,7 @@ pub async fn address_pr_review_inner(
         }
 
         // --- Already fully done — skip silently ------------------------------
-        if item.fix_done && item.reply_posted {
+        if item.fix_done && (item.reply_posted || options.dry_run) {
             per_item_summaries.push(format!(
                 "## Item {}/{} — comment {}: {} — already addressed (skipped)\n",
                 current, total, label, item.summary,
@@ -3168,7 +3184,7 @@ pub async fn address_pr_review_inner(
                 current: Some(current),
                 total: Some(total),
                 comment_id: item.comment_id,
-                message: Some("already fixed and replied".to_string()),
+                message: Some("already fixed".to_string()),
             });
             continue;
         }
@@ -3359,6 +3375,11 @@ pub async fn address_pr_review_inner(
                     if let Some(id) = item.comment_id {
                         updated_plan.record_fixed_content(id);
                     }
+                    // Saved now, not only when the whole Apply ends: a stop before
+                    // then must find this fix made, or a later Apply makes it again.
+                    if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                        fix_errors.push(format!("comment {label}: {e}"));
+                    }
                     per_item_summaries.push(format!(
                         "## Item {}/{} — comment {}: {}\n\n{}",
                         current, total, label, item.summary, summary,
@@ -3398,10 +3419,10 @@ pub async fn address_pr_review_inner(
                 }
             }
         } else {
-            // Fix was completed in a prior run; we're only here because the
-            // reply is missing. Don't re-run the agent.
+            // Fix was completed in a prior run. Don't re-run the agent: it may
+            // still owe a commit or a push, which the steps below handle.
             per_item_summaries.push(format!(
-                "## Item {}/{} — comment {}: {} — fix already on disk, posting deferred reply\n",
+                "## Item {}/{} — comment {}: {} — fix already made, not made again\n",
                 current, total, label, item.summary,
             ));
             progress(PrReviewProgress {
@@ -3769,6 +3790,17 @@ pub async fn address_pr_review_inner(
                 });
                 push_error = Some(error);
             }
+            // Which commit carries which fix is durable before anything is
+            // published: a push whose attribution is lost on a restart cannot be
+            // told from one that never happened.
+            if committed_ok {
+                if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                    committed_ok = false;
+                    push_error = Some(format!(
+                        "the review fixes were committed, but {e}, so nothing was pushed"
+                    ));
+                }
+            }
         }
 
         // The fixes a commit now holds are owed a push, those of this apply
@@ -3945,6 +3977,88 @@ pub async fn address_pr_review_inner(
     }
 
     Ok((result, updated_plan))
+}
+
+/// Saves `plan` on the Task while an Apply is still running, so a stop does not
+/// lose what is already done.
+async fn checkpoint_plan(
+    ledger: &crate::review_fix_residue::Ledger,
+    task_id: Uuid,
+    plan: &PrReviewPlan,
+) -> Result<(), String> {
+    save_review_plan_on_task(&ledger.tasks, &ledger.storage, task_id, plan.clone())
+        .await
+        .map_err(|e| format!("the record of the fixes could not be saved ({e})"))
+}
+
+/// How far back on the task branch a lost fix commit is looked for.
+const ADOPTION_DEPTH: &str = "50";
+
+/// Names the commit of each fix whose edits were committed but whose commit was
+/// never recorded: SlashIt stopped, or could not save, between the two. Returns
+/// whether any item changed. Running it again changes nothing.
+///
+/// A commit is accepted only when it takes the branch from the tree one of
+/// these fixes started from to the tree one of them left, both exactly, and the
+/// fix's own effect is in it and still in the branch's tip. A commit that also
+/// holds anything else does not match, so nothing is attributed by guess. The
+/// caller rules out an unresolved scope record.
+async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrReviewPlan) -> bool {
+    use crate::worktree::delivery::{effect_survives_in, Survival};
+    let owed: Vec<(usize, crate::domain::task::FixEffect)> = plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            matches!(i.decision, PrReviewDecision::Fix) && i.fix_done && i.fix_commit.is_none()
+        })
+        .filter_map(|(idx, i)| Some((idx, i.fix_effect.clone()?)))
+        .collect();
+    if owed.is_empty() {
+        return false;
+    }
+    let reference = format!("refs/heads/{branch}");
+    let Ok(listed) = run_query(
+        "git",
+        &["log", "--first-parent", "-n", ADOPTION_DEPTH, "--format=%H %T", &reference, "--"],
+        working_dir,
+    )
+    .await
+    else {
+        return false;
+    };
+    let history: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.trim().split_once(' ')).collect();
+    let Some(&(tip, _)) = history.first() else {
+        return false;
+    };
+    // Newest first, each commit beside its first parent.
+    let candidates: Vec<&str> = history
+        .windows(2)
+        .filter(|pair| {
+            owed.iter().any(|(_, e)| e.after_tree == pair[0].1)
+                && owed.iter().any(|(_, e)| e.before_tree == pair[1].1)
+        })
+        .map(|pair| pair[0].0)
+        .collect();
+    let mut adopted = false;
+    for (idx, effect) in owed {
+        for &commit in &candidates {
+            let holds = |at: &str| {
+                let at = at.to_string();
+                let effect = effect.clone();
+                async move {
+                    effect_survives_in(working_dir, &effect.before_tree, &effect.after_tree, &at).await
+                        == Survival::Present
+                }
+            };
+            if holds(commit).await && (commit == tip || holds(tip).await) {
+                plan.items[idx].fix_commit = Some(commit.to_string());
+                adopted = true;
+                break;
+            }
+        }
+    }
+    adopted
 }
 
 /// The closing instruction of a message saying review fixes were not committed
@@ -4481,39 +4595,102 @@ async fn sync_working_dir(state: &crate::AppState, task_uuid: Uuid) -> Result<St
     }
 }
 
-/// The lifecycle stage of each approved Fix, read now. It changes nothing: it
-/// reads the Task's records and makes the same remote read a Sync makes, so the
-/// stages are visible between Syncs. Only Sync posts replies.
+/// The stored review plan as it stands after [`reconcile_pr_review_fixes`], and
+/// the lifecycle stage of each approved Fix as the same read showed it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReconciledPrReview {
+    pub plan: PrReviewPlan,
+    pub reply_stages: Vec<FixReplyStage>,
+}
+
+/// Makes the Task's review plan agree with its branch and its pull request:
+/// names a fix commit whose record was lost, and records whether each committed
+/// fix is on the pull request's branch now. It runs no agent, commits, pushes
+/// and posts nothing, and changes no approval. Asking again changes nothing.
+///
+/// Evidence is never dropped here: a fix the branch no longer holds is marked as
+/// not delivered, and only Apply or Sync decides that its proof is of no use.
 #[tauri::command]
-pub async fn get_pr_reply_stages(
+pub async fn reconcile_pr_review_fixes(
+    _gui: GuiMutation,
     state: tauri::State<'_, crate::AppState>,
     task_id: String,
-) -> Result<Vec<FixReplyStage>, String> {
+) -> Result<Option<ReconciledPrReview>, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    reconcile_pr_review_fixes_inner(&state, task_uuid).await
+}
+
+/// [`reconcile_pr_review_fixes`] over the state itself.
+pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+) -> Result<Option<ReconciledPrReview>, String> {
     let task = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
     };
-    let Some(mut plan) = task.pr_review_plan.clone() else {
-        return Ok(Vec::new());
+    let Some(stored) = task.pr_review_plan.clone() else {
+        return Ok(None);
     };
-    // A plan for another pull request has no stages on this Task's pull request.
+    // A plan for another pull request says nothing about this Task's.
     let Ok(pr_url) = pr_url_for_task(&task) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    if !same_pull_request(&plan.pr_url, &pr_url) {
-        return Ok(Vec::new());
+    if !same_pull_request(&stored.pr_url, &pr_url) {
+        return Ok(None);
     }
+    // Read without the Task's lease, which a slow remote would otherwise hold
+    // against the person's own actions. The write below is refused if anything
+    // changed the plan meanwhile.
+    let working_dir = sync_working_dir(state, task_uuid).await?;
+    let mut plan = stored.clone();
     plan.backfill_lifecycle_from_last_apply();
-    let working_dir = sync_working_dir(&state, task_uuid).await?;
-    let verified = read_pull_request_fixes(&working_dir, &task, &mut plan, None)
-        .await
-        .verified;
-    Ok(fix_reply_stages(
-        &plan,
-        task.pr_publication.as_ref(),
-        &verified,
-    ))
+    if task.review_fix_residue.is_none() {
+        if let Some(branch) = task.branch_name.as_deref() {
+            adopt_committed_fixes(&working_dir, branch, &mut plan).await;
+        }
+    }
+    let mut observed = plan.clone();
+    let read = read_pull_request_fixes(&working_dir, &task, &mut observed, None).await;
+    if task.review_fix_residue.is_none() {
+        for idx in delivery_candidates(&plan) {
+            if plan.items[idx].fix_commit.is_none() {
+                continue;
+            }
+            if read.verified.contains(&idx) {
+                plan.items[idx].fix_uncommitted = false;
+            } else if read.refusal.is_none() {
+                plan.items[idx].fix_uncommitted = true;
+            }
+        }
+    }
+    let reply_stages = fix_reply_stages(&plan, task.pr_publication.as_ref(), &read.verified);
+
+    let mut settled = stored.clone();
+    for (item, seen) in settled.items.iter_mut().zip(&plan.items) {
+        item.fix_commit = seen.fix_commit.clone();
+        item.fix_uncommitted = seen.fix_uncommitted;
+    }
+    if settled == stored {
+        return Ok(Some(ReconciledPrReview { plan: stored, reply_stages }));
+    }
+    let _lease = crate::commands::project::lease_active_task(state, task_uuid).await?;
+    refuse_sync_while_pr_helper_runs(state, task_uuid)?;
+    let unchanged = state.task.tasks.read().await.get(&task_uuid).is_some_and(|now| {
+        now.pr_review_plan.as_ref() == Some(&stored)
+            && now.review_fix_residue == task.review_fix_residue
+            && now.branch_name == task.branch_name
+            && now.pr_url == task.pr_url
+    });
+    if !unchanged {
+        return Err(
+            "The review changed while the pull request was being read, so nothing was recorded. \
+             Open the review again."
+                .to_string(),
+        );
+    }
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, settled.clone()).await?;
+    Ok(Some(ReconciledPrReview { plan: settled, reply_stages }))
 }
 
 /// Core logic of `sync_pr_review_replies` without a store, for tests that do
@@ -16245,6 +16422,7 @@ mod review_plan_provenance {
         let options = AddressPrReviewOptions {
             auto_push: true,
             dry_run: false,
+            remake_unproven: true,
         };
 
         let err = address_pr_review_inner(

@@ -318,6 +318,12 @@ pub struct ReviewFixResidue {
     pub reason: String,
     #[serde(default)]
     pub commit_authorized: bool,
+    /// Set for a PR comment review Apply, not an AI Review fix.
+    #[serde(default)]
+    pub apply_scope: bool,
+    /// On an apply scope: every fix succeeded and only their commit is missing.
+    #[serde(default)]
+    pub awaiting_commit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -421,7 +427,96 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
+/// Where one finding's fix is, from what is recorded for that finding alone. A
+/// commit that several findings share is named by each of them, and one finding's
+/// record never speaks for another's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixState {
+    /// Not made.
+    Pending,
+    /// The last attempt to make it failed.
+    Failed,
+    /// Made in the Task Checkout; no commit holds it.
+    Local,
+    /// In a commit on the task branch, not verified on the pull request.
+    Committed,
+    /// Its commit is being published.
+    Publishing,
+    /// Publishing its commit was refused.
+    PublishRefused,
+    /// Publishing its commit has an unknown outcome.
+    PublishUncertain,
+    /// Made, but no commit can be shown to carry it. It may be in one.
+    Unattributed,
+    /// The pull request's branch was read and holds it.
+    Verified,
+}
+
 impl PrReviewItem {
+    /// The state of this item's fix. `publication` is the Task's record, which
+    /// counts only when it names the commit that carries this fix.
+    pub fn fix_state(&self, publication: Option<&PrPublication>) -> FixState {
+        if !self.fix_done {
+            return if self.last_error.is_some() { FixState::Failed } else { FixState::Pending };
+        }
+        // Without its recorded change nothing can tie the fix to a commit.
+        if self.fix_effect.is_none() {
+            return FixState::Unattributed;
+        }
+        let Some(commit) = self.fix_commit.as_deref() else {
+            return FixState::Local;
+        };
+        if !self.fix_uncommitted {
+            return FixState::Verified;
+        }
+        match publication.filter(|p| p.commit == commit).map(|p| &p.state) {
+            Some(PublicationState::Pending) => FixState::Publishing,
+            Some(PublicationState::Refused { .. }) => FixState::PublishRefused,
+            Some(PublicationState::Unknown { .. }) => FixState::PublishUncertain,
+            Some(PublicationState::Published) | None => FixState::Committed,
+        }
+    }
+
+    /// Whether Apply has something to do for this item: make the fix, commit it,
+    /// or (with `auto_push`) push its commit. A completed fix is not pending work;
+    /// an unattributed one is made again only when `remake` asks for it. A dry run
+    /// previews only the fixes an Apply would make.
+    pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
+        if !self.approved || !matches!(self.decision, PrReviewDecisionKind::Fix) {
+            return false;
+        }
+        match self.fix_state(None) {
+            FixState::Pending | FixState::Failed => true,
+            FixState::Unattributed => remake && !self.reply_posted,
+            FixState::Local => !dry_run,
+            FixState::Verified => false,
+            _ => auto_push && !dry_run,
+        }
+    }
+
+    /// Why the reply of this approved, made fix cannot be posted yet, and what
+    /// would allow it. `None` when the fix is verified and its tests are on record.
+    /// Mirrors the backend's `reply_claim_allowed`, which decides.
+    pub fn reply_refusal(&self) -> Option<&'static str> {
+        match self.fix_state(None) {
+            FixState::Pending | FixState::Failed => Some("The fix is not made yet. Apply makes it."),
+            FixState::Local => Some("The fix is not committed yet. Apply commits it without making it again."),
+            FixState::Unattributed => Some(
+                "No commit can be shown to carry this fix. Check the published changes. If the fix is missing, use \"Make unattributed fixes again\".",
+            ),
+            FixState::Verified => match self.test_evidence_status() {
+                TestEvidenceStatus::Current(_) => None,
+                TestEvidenceStatus::Invalidated(_) => {
+                    Some("The recorded tests no longer apply to this fix. Run them again and confirm them on the item.")
+                }
+                TestEvidenceStatus::Absent => {
+                    Some("No passing tests are recorded for this fix. Run them and confirm them on the item.")
+                }
+            },
+            _ => Some("The fix is committed, but not verified on the pull request. Publish its commit first."),
+        }
+    }
+
     /// Sets the Human's instruction; empty or blank text clears it, which
     /// restores the original proposal. Changing the instruction the backend
     /// will act on clears the approval, so it must be given again.
@@ -552,6 +647,36 @@ pub struct FixedContent {
 }
 
 impl PrReviewPlan {
+    /// Takes from `stored` what only the backend writes: which fixes are made,
+    /// which commit carries each, whether it is on the pull request, its tests and
+    /// its reply. The person's own unsaved decisions, approvals, notes and
+    /// instructions stay. Refused (`false`) when `stored` is another analysis.
+    pub fn adopt_delivery(&mut self, stored: &PrReviewPlan) -> bool {
+        let same = self.generated_at == stored.generated_at
+            && self.pr_url == stored.pr_url
+            && self.items.len() == stored.items.len()
+            && self.items.iter().zip(&stored.items).all(|(a, b)| a.comment_id == b.comment_id);
+        if !same {
+            return false;
+        }
+        for (item, from) in self.items.iter_mut().zip(&stored.items) {
+            item.fix_done = from.fix_done;
+            item.fix_uncommitted = from.fix_uncommitted;
+            item.fix_commit = from.fix_commit.clone();
+            item.fix_effect = from.fix_effect.clone();
+            item.fix_test_evidence = from.fix_test_evidence.clone();
+            item.reply_posted = from.reply_posted;
+            item.reply_uncertain = from.reply_uncertain;
+            item.reply_comment_id = from.reply_comment_id;
+            item.pr_reply_text = from.pr_reply_text.clone();
+            item.last_agent_summary = from.last_agent_summary.clone();
+            item.last_error = from.last_error.clone();
+        }
+        self.last_apply = stored.last_apply.clone();
+        self.fixed_content = stored.fixed_content.clone();
+        true
+    }
+
     /// The comments whose Fix this plan approves. The dialog keeps a copy of
     /// this as loaded from the backend, so a checkbox ticked in the browser is
     /// not mistaken for a recorded approval.
@@ -1905,5 +2030,68 @@ mod test_evidence_tests {
     #[test]
     fn no_evidence_is_absent() {
         assert_eq!(item(true, "tree-a").test_evidence_status(), TestEvidenceStatus::Absent);
+    }
+
+    fn made_fix(id: u64) -> PrReviewItem {
+        serde_json::from_value(serde_json::json!({
+            "comment_id": id, "summary": "s", "decision": "fix", "reasoning": "r",
+            "proposed_change": "p", "approved": true, "fix_done": true, "fix_uncommitted": true,
+            "fix_effect": { "before_tree": "before", "after_tree": format!("after-{id}") },
+        }))
+        .unwrap()
+    }
+
+    fn publication(commit: &str, state: serde_json::Value) -> PrPublication {
+        serde_json::from_value(serde_json::json!({
+            "request_id": "r", "commit": commit, "branch": "b", "pr_url": "u", "state": state,
+            "requested_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn every_fix_state_is_told_apart() {
+        let local = made_fix(1);
+        assert_eq!(local.fix_state(None), FixState::Local);
+        assert_eq!(PrReviewItem { fix_done: false, ..local.clone() }.fix_state(None), FixState::Pending);
+        let failed = PrReviewItem { fix_done: false, last_error: Some("e".into()), ..local.clone() };
+        assert_eq!(failed.fix_state(None), FixState::Failed);
+        assert_eq!(PrReviewItem { fix_effect: None, ..local.clone() }.fix_state(None), FixState::Unattributed);
+
+        let committed = PrReviewItem { fix_commit: Some("c1".into()), ..local };
+        assert_eq!(committed.fix_state(None), FixState::Committed);
+        for (state, expected) in [
+            (serde_json::json!({ "kind": "pending" }), FixState::Publishing),
+            (serde_json::json!({ "kind": "refused", "reason": "r" }), FixState::PublishRefused),
+            (serde_json::json!({ "kind": "unknown", "reason": "r" }), FixState::PublishUncertain),
+            // The record of a past push is not a read of the pull request.
+            (serde_json::json!({ "kind": "published" }), FixState::Committed),
+        ] {
+            assert_eq!(committed.fix_state(Some(&publication("c1", state.clone()))), expected);
+            assert_eq!(
+                committed.fix_state(Some(&publication("c2", state))),
+                FixState::Committed,
+                "another commit's record says nothing about this fix"
+            );
+        }
+        let verified = PrReviewItem { fix_uncommitted: false, ..committed };
+        assert_eq!(verified.fix_state(None), FixState::Verified);
+    }
+
+    #[test]
+    fn only_unfinished_fixes_are_pending_apply_work() {
+        let local = made_fix(1);
+        assert!(local.needs_apply(false, false, false), "it still owes a commit");
+        assert!(!local.needs_apply(false, true, false), "a preview makes nothing for it");
+        let committed = PrReviewItem { fix_commit: Some("c1".into()), ..local.clone() };
+        assert!(!committed.needs_apply(false, false, false), "committed is done when nothing is pushed");
+        assert!(committed.needs_apply(true, false, false), "Auto-push still owes it a push");
+        let verified = PrReviewItem { fix_uncommitted: false, ..committed };
+        assert!(!verified.needs_apply(true, false, true));
+        let unattributed = PrReviewItem { fix_effect: None, ..local.clone() };
+        assert!(!unattributed.needs_apply(true, false, false), "never repeated by itself");
+        assert!(unattributed.needs_apply(true, false, true), "only when asked for");
+        let unapproved = PrReviewItem { approved: false, fix_done: false, ..local };
+        assert!(!unapproved.needs_apply(true, false, true));
     }
 }

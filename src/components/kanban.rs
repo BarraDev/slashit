@@ -7,7 +7,7 @@ use gloo_timers::callback::Timeout;
 use crate::models::{Task, TaskStatus};
 use crate::models::task::{
     FixTestEvidence, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind,
-    PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
+    FixState, PrPublication, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
 };
 use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast, TaskContextMenu, DiffModal};
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
@@ -26,6 +26,7 @@ use crate::models::AgentEvent;
 use crate::services::task_run_service::{get_live_runs, listen_agent_events_with_ready};
 use crate::components::markdown::render_safe_markdown;
 use crate::services::clipboard_service::write_text;
+use crate::components::pr_publication::PublishToPrPanel;
 use crate::services::{reorder_task, queue_service, promoted_message, run_queued_task, RunNowOutcome,get_task_diff, get_task_diff_stat, analyze_pr_comments, address_pr_review, sync_pr_review_replies, ApprovedPublicReply, discuss_pr_review_questions, save_pr_review_instructions, attest_pr_review_fix_tests, find_pr_candidates, link_existing_pr, get_pr_push_recovery, recover_private_email_and_create_pr, refresh_task_pr_state, AddressPrReviewOptions, PrCandidate, PrPushRecoveryPlan};
 use uuid::Uuid;
 use std::collections::{HashMap, HashSet};
@@ -993,6 +994,8 @@ pub fn Kanban(
                 approved_replies=pr_review_selected_replies
                 set_tasks=set_tasks_signal
                 dialog=pr_review_dialog
+                tasks=tasks_signal.into()
+                refresh_tasks=refresh_tasks
             />
 
             <PrCandidatesModal
@@ -1322,6 +1325,29 @@ impl PrReviewDialog {
         true
     }
 
+    /// Takes the delivery records of the stored plan a reconciliation returned,
+    /// and keeps the Human's unsaved drafts. Dropped for an earlier opening and
+    /// for a plan of another analysis.
+    fn adopt_reconciled(self, opening: ReviewOpening, mut stored: PrReviewPlan) -> bool {
+        if !self.shows(opening) {
+            return false;
+        }
+        stored.backfill_lifecycle_from_last_apply();
+        let Some(mut shown) = self.plan.get_untracked() else {
+            return false;
+        };
+        let before = shown.clone();
+        if !shown.adopt_delivery(&stored) {
+            return false;
+        }
+        self.recorded.set(stored.approved_fix_ids());
+        // Rows are redrawn from the plan, so an unchanged one is left alone.
+        if shown != before {
+            self.plan.set(Some(shown));
+        }
+        true
+    }
+
     /// Shows the error of a failed attestation of `opening`, and reads the reply
     /// stages again. A save that published but was not confirmed durable is in
     /// place, so the stage summary must not keep the state from before it. Only
@@ -1440,18 +1466,61 @@ fn PrReviewModal(
     approved_replies: RwSignal<Vec<(u64, String, bool)>>,
     set_tasks: WriteSignal<Vec<Task>>,
     dialog: PrReviewDialog,
+    /// The board's own records, for the Task's publication as it stands.
+    tasks: Signal<Vec<Task>>,
+    refresh_tasks: Callback<()>,
 ) -> impl IntoView {
     let show_raw_comments = RwSignal::new(false);
     // Default true once an apply has happened — focus on what's new since.
     let show_only_new = RwSignal::new(false);
     let discussing = RwSignal::new(false);
 
-    // Reactive count of items that are both Fix-decisioned and user-approved.
-    let approved_fix_count = move || plan.get()
-        .map(|p| p.items.iter()
-            .filter(|i| i.approved && matches!(i.decision, PrReviewDecisionKind::Fix))
-            .count())
-        .unwrap_or(0);
+    // Asked for in this dialog opening: make unattributed fixes again.
+    let remake_unproven = RwSignal::new(false);
+    Effect::new(move |_| {
+        dialog.generation.track();
+        remake_unproven.set(false);
+    });
+    // The Task as the board holds it now; the dialog's own copy is from its opening.
+    let live_task = Memo::new(move |_| {
+        let id = task.with(|t| t.as_ref().map(|t| t.id))?;
+        tasks.with(|all| all.iter().find(|t| t.id == id).cloned()).or_else(|| task.get())
+    });
+    let publication = Memo::new(move |_| live_task.with(|t| t.as_ref().and_then(|t| t.pr_publication.clone())));
+
+    // Approved fixes Apply still has something to do for. A completed fix is not
+    // among them.
+    let pending_fix_count = move || {
+        let (push, dry, remake) = (auto_push.get(), dry_run.get(), remake_unproven.get());
+        plan.with(|p| p.as_ref().map_or(0, |p| {
+            p.items.iter().filter(|i| i.needs_apply(push, dry, remake)).count()
+        }))
+    };
+    // Approvals ticked here for completed fixes, which Apply only records.
+    let unrecorded_approvals = move || {
+        if dry_run.get() {
+            return 0;
+        }
+        plan.with(|p| p.as_ref().map_or(0, |p| {
+            let recorded = recorded.get();
+            p.approved_fix_ids().iter().filter(|id| !recorded.contains(id)).count()
+        }))
+    };
+    let unattributed_count = move || plan.with(|p| p.as_ref().map_or(0, |p| {
+        p.items.iter().filter(|i| i.needs_apply(false, true, true) && i.fix_done).count()
+    }));
+    // Publishing is offered here only while a fix's commit is not verified on the
+    // pull request, and never beside another operation of this dialog.
+    let publish_target = Memo::new(move |_| {
+        if !show.get() || applying.get() || loading.get() || discussing.get() {
+            return None;
+        }
+        let owed = plan.with(|p| p.as_ref().is_some_and(|p| p.items.iter().any(|i| matches!(
+            i.fix_state(publication.get().as_ref()),
+            FixState::Committed | FixState::Publishing | FixState::PublishRefused | FixState::PublishUncertain
+        ))));
+        live_task.with(|t| t.as_ref().filter(|t| owed && t.pr_url.is_some() && t.branch_name.is_some()).map(|t| t.id))
+    });
 
     // Question items the user has annotated, ready to send back to the agent.
     let pending_discussion_count = move || plan.get()
@@ -1519,22 +1588,30 @@ fn PrReviewModal(
         }
     });
 
-    // The stage of each approved fix, read from the backend whenever the dialog
-    // opens (which sets `last_apply`) and after each Apply, so it shows between
-    // Syncs. A result for an earlier opening is dropped.
+    // The plan is reconciled with the task branch and the pull request whenever
+    // the dialog opens (which sets `last_apply`), after each Apply and when the
+    // publication record changes, so what it shows between Syncs is what was
+    // read. A result for an earlier opening is dropped.
     let reply_stages = RwSignal::new(String::new());
     Effect::new(move |_| {
         let _ = last_apply.get();
         let _ = dialog.stage_refresh.get();
+        publication.track();
         let Some(opening) = dialog.opening() else {
             return;
         };
         reply_stages.set(String::new());
         spawn_local(async move {
-            if let Ok(stages) = crate::services::pr_service::get_pr_reply_stages(opening.task_id.to_string()).await {
+            if let Ok(Some(read)) = crate::services::pr_service::reconcile_pr_review_fixes(opening.task_id.to_string()).await {
                 if dialog.shows(opening) {
-                    reply_stages.set(crate::services::pr_service::reply_stage_summary(&stages).unwrap_or_default());
+                    reply_stages.set(crate::services::pr_service::reply_stage_summary(&read.reply_stages).unwrap_or_default());
+                    dialog.adopt_reconciled(opening, read.plan.clone());
                 }
+                let _ = set_tasks.try_update(|tasks| {
+                    if let Some(t) = tasks.iter_mut().find(|t| t.id == opening.task_id) {
+                        t.pr_review_plan = Some(read.plan);
+                    }
+                });
             }
         });
     });
@@ -1573,6 +1650,7 @@ fn PrReviewModal(
                         show_only_new.set(p.last_apply.is_some());
                         dialog.adopt_plan(opening, p);
                         error.set(None);
+                        dialog.stage_refresh.update(|n| *n += 1);
                     }
                 }
                 Err(e) => {
@@ -1598,14 +1676,15 @@ fn PrReviewModal(
             toast::error("No plan loaded".to_string());
             return;
         };
-        if approved_fix_count() == 0 {
-            toast::error("Approve at least one Fix item before applying".to_string());
+        if pending_fix_count() == 0 && unrecorded_approvals() == 0 {
+            toast::error("No approved fix is waiting to be applied".to_string());
             return;
         }
 
         let opts = AddressPrReviewOptions {
             auto_push: auto_push.get(),
             dry_run: dry_run.get(),
+            remake_unproven: remake_unproven.get(),
         };
         // Clear the prior preview/report and any stale error so the user
         // doesn't stare at the previous run's output while the new one runs.
@@ -1653,6 +1732,11 @@ fn PrReviewModal(
                                     *t = updated;
                                 }
                             });
+                        }
+                        // Also when that refresh failed: the fixes were made, and the
+                        // dialog must not go on offering them as pending.
+                        if dialog.shows(opening) {
+                            dialog.stage_refresh.update(|n| *n += 1);
                         }
                     });
                 }
@@ -1773,6 +1857,16 @@ fn PrReviewModal(
             .map(|i| i.summary.clone())
             .collect::<Vec<_>>())
         .unwrap_or_default();
+    // Fixes whose reply is written but cannot be posted yet, each with the reason.
+    let refused_replies = move || plan.with(|p| p.as_ref().map(|p| p.items.iter()
+        .filter(|i| i.approved
+            && matches!(i.decision, PrReviewDecisionKind::Fix)
+            && i.fix_done
+            && !i.reply_posted
+            && slashit_review_content::public_reply(i.pr_reply_text.as_deref()).is_some())
+        .filter_map(|i| Some((i.comment_id?, i.summary.clone(), i.reply_refusal()?)))
+        .collect::<Vec<_>>())
+        .unwrap_or_default());
     // Replies the person selected (`approved_replies`, owned by the dialog so a
     // new opening clears it). Nothing is selected by default, and approving a
     // fix never selects a reply.
@@ -2145,7 +2239,7 @@ fn PrReviewModal(
                                             <For
                                                 each=move || visible_item_keys.get()
                                                 key=|key| key.clone()
-                                                children=move |key| render_review_item(key, task_id.clone(), plan, key_positions, busy_memo, item_status, auto_push, dialog)
+                                                children=move |key| render_review_item(key, task_id.clone(), plan, key_positions, busy_memo, item_status, auto_push, publication, dialog)
                                             />
                                         </div>
                                     }.into_any()
@@ -2212,6 +2306,27 @@ fn PrReviewModal(
                             </ul>
                         </section>
                     </Show>
+                    <Show when=move || !refused_replies().is_empty()>
+                        <section class="px-5 py-3 border-t border-white/10 space-y-2 max-h-48 overflow-y-auto shrink-0" aria-label="Replies that cannot be posted yet" data-testid="pr-review-refused-replies">
+                            <p class="text-xs font-semibold text-white/80">"These replies cannot be posted yet"</p>
+                            <ul class="text-xs text-white/70 list-disc pl-5">
+                                <For
+                                    each=refused_replies
+                                    key=|r| (r.0, r.2)
+                                    children=move |(id, summary, reason): (u64, String, &'static str)| view! {
+                                        <li data-testid="pr-review-refused-reply" data-comment-id=id.to_string()>
+                                            {format!("Comment {id}: {summary}. ")}<span class="text-amber-200">{reason}</span>
+                                        </li>
+                                    }
+                                />
+                            </ul>
+                        </section>
+                    </Show>
+                    {move || publish_target.get().map(|id| view! {
+                        <section class="px-5 pb-3 border-t border-white/10 max-h-[45vh] overflow-y-auto shrink-0" aria-label="Publish the fixes" data-testid="pr-review-publish">
+                            <PublishToPrPanel task_id=id task=live_task refresh_tasks=refresh_tasks />
+                        </section>
+                    })}
                     <Show when=move || !replies_awaiting_record().is_empty()>
                         <section class="px-5 py-3 border-t border-white/10 space-y-2" aria-label="Approved fixes not yet recorded" data-testid="pr-review-unrecorded">
                             <p class="text-xs font-semibold text-amber-200">"Approved here, but not recorded yet"</p>
@@ -2266,6 +2381,22 @@ fn PrReviewModal(
                                 />
                                 "Dry run (no edits)"
                             </label>
+                            <Show when=move || { unattributed_count() > 0 }>
+                                <label
+                                    class="flex items-center gap-1.5 cursor-pointer"
+                                    title="These fixes were made, but no commit can be shown to carry them. They may already be in the branch: check the changes first. Tick to have Apply make them again."
+                                >
+                                    <input
+                                        type="checkbox"
+                                        class="accent-yellow-500 disabled:cursor-not-allowed"
+                                        data-testid="pr-review-remake"
+                                        prop:checked=move || remake_unproven.get()
+                                        on:change=move |ev| remake_unproven.set(event_target_checked(&ev))
+                                        disabled=move || busy()
+                                    />
+                                    {move || format!("Make unattributed fixes again ({})", unattributed_count())}
+                                </label>
+                            </Show>
                         </div>
                         <div class="flex items-center gap-2">
                             <button
@@ -2334,7 +2465,7 @@ fn PrReviewModal(
                                         || applying.get()
                                         || discussing.get()
                                         || !dialog.auto_push_ready.get()
-                                        || approved_fix_count() == 0
+                                        || (pending_fix_count() == 0 && unrecorded_approvals() == 0)
                                 }
                             >
                                 {move || if applying.get() {
@@ -2343,10 +2474,8 @@ fn PrReviewModal(
                                         Some((cur, tot)) => format!("{} fix {} of {}", label, cur, tot),
                                         None => format!("{}...", label),
                                     }
-                                } else if dry_run.get() {
-                                    format!("Dry-run {} fixes", approved_fix_count())
                                 } else {
-                                    format!("Apply {} fixes", approved_fix_count())
+                                    apply_label(pending_fix_count(), unrecorded_approvals(), dry_run.get())
                                 }}
                             </button>
                         </div>
@@ -2354,6 +2483,58 @@ fn PrReviewModal(
                 </div>
             </div>
         </Show>
+    }
+}
+
+/// The Apply button's label for `pending` fixes with work left and `unrecorded`
+/// approvals of completed fixes, which Apply records without making a fix.
+fn apply_label(pending: usize, unrecorded: usize, dry_run: bool) -> String {
+    let fixes = if pending == 1 { "fix" } else { "fixes" };
+    match (pending, unrecorded) {
+        (0, 0) => "No fixes to apply".to_string(),
+        (0, _) => "Record approvals".to_string(),
+        _ if dry_run => format!("Dry-run {pending} {fixes}"),
+        _ => format!("Apply {pending} {fixes}"),
+    }
+}
+
+/// The badge of a made fix that has no reply yet: its text, its color classes
+/// and what it means. Each state is worded apart, and only a remote read says
+/// the fix is on the pull request.
+fn fix_badge(state: FixState, commit: Option<&str>, auto_push: bool) -> (String, &'static str, &'static str) {
+    let short = commit.map(|c| c.get(..7).unwrap_or(c)).unwrap_or_default();
+    let amber = "bg-amber-500/15 text-amber-300";
+    let red = "bg-red-500/15 text-red-300";
+    match state {
+        FixState::Verified => (
+            format!("✓ Fixed in {short} · ⚠ Reply pending"),
+            amber,
+            "The pull request's branch holds this fix. No reply was posted yet: select it in the replies list and post it.",
+        ),
+        FixState::Local => ("⚠ Fixed locally, not committed".into(), amber, fix_not_delivered_hint(auto_push)),
+        FixState::Publishing => (
+            format!("Publishing {short}"),
+            "bg-sky-500/15 text-sky-300",
+            "The commit that carries this fix is being published. Nothing is confirmed on the pull request yet.",
+        ),
+        FixState::PublishRefused => (
+            format!("✕ Publishing {short} refused"),
+            red,
+            "The commit that carries this fix was not published. The publish panel says why.",
+        ),
+        FixState::PublishUncertain => (
+            format!("? Publishing {short} unconfirmed"),
+            red,
+            "The commit that carries this fix may or may not be on the pull request. Publish again: that checks GitHub first.",
+        ),
+        FixState::Unattributed => (
+            "? Fixed, commit unknown".into(),
+            amber,
+            "The fix was made, but no commit can be shown to carry it, so it is not called delivered. It may be in the branch: check the changes. Apply does not make it again unless you ask for that.",
+        ),
+        FixState::Committed | FixState::Pending | FixState::Failed => {
+            (format!("⚠ Committed in {short}, not verified on the PR"), amber, fix_not_delivered_hint(auto_push))
+        }
     }
 }
 
@@ -2398,15 +2579,15 @@ fn approved_after_decision_change(
 }
 
 /// An approved Fix whose public reply is ready to offer: the fix is delivered
-/// to the PR branch and the reply text is prepared. Whether the approval is
+/// to the PR branch, its passing tests are on record, and the reply text is
+/// prepared. The backend refuses to post without any of these. Whether the approval is
 /// recorded in the stored plan is checked by the caller.
 fn delivered_reply_fix(i: &PrReviewItem) -> bool {
     i.approved
         && matches!(i.decision, PrReviewDecisionKind::Fix)
         && i.fix_done
         && !i.reply_posted
-        && i.fix_commit.is_some()
-        && !i.fix_uncommitted
+        && i.reply_refusal().is_none()
         && slashit_review_content::public_reply(i.pr_reply_text.as_deref()).is_some()
 }
 
@@ -2416,14 +2597,13 @@ fn reply_offered(i: &PrReviewItem, recorded: &[u64]) -> bool {
     delivered_reply_fix(i) && i.comment_id.is_some_and(|id| recorded.contains(&id))
 }
 
-/// Tooltip of the "Fix not delivered" badge, for a Fix whose change is not on
-/// the PR branch yet. What applying again does depends on Auto-push: with it
+/// Tooltip of the badge of a Fix whose change is not on the PR branch yet. What applying again does depends on Auto-push: with it
 /// off, applying again commits but never pushes.
 fn fix_not_delivered_hint(auto_push: bool) -> &'static str {
     if auto_push {
-        "The fix is not yet proven to be on the PR branch, so no reply is posted. Applying again commits any change still waiting and tries to push it to the PR branch, unless the task is awaiting its Human Review decision. If SlashIt has no record of the change, applying again makes the fix again."
+        "The fix is not yet proven to be on the PR branch, so no reply is posted. Applying again commits any change still waiting and tries to push it to the PR branch, unless the task is awaiting its Human Review decision. It does not make the fix again."
     } else {
-        "The fix is not yet proven to be on the PR branch, so no reply is posted. Applying again commits any change still waiting, but does not push it. Publish the commit with Publish to PR to deliver it. If SlashIt has no record of the change, applying again makes the fix again."
+        "The fix is not yet proven to be on the PR branch, so no reply is posted. Applying again commits any change still waiting, but does not push it. Publish the commit with Publish to PR to deliver it. It does not make the fix again."
     }
 }
 
@@ -2520,6 +2700,8 @@ struct ReviewRow {
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     auto_push: RwSignal<bool>,
+    /// The Task's publication record as the board holds it.
+    publication: Memo<Option<PrPublication>>,
     command: RwSignal<String>,
     attest_error: RwSignal<Option<String>>,
 }
@@ -2636,6 +2818,7 @@ fn render_review_item(
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     auto_push: RwSignal<bool>,
+    publication: Memo<Option<PrPublication>>,
     dialog: PrReviewDialog,
 ) -> impl IntoView {
     // A row keyed without a stable identity is read-only: it shows its record
@@ -2658,6 +2841,7 @@ fn render_review_item(
         busy,
         item_status,
         auto_push,
+        publication,
         command: RwSignal::new(String::new()),
         attest_error: RwSignal::new(None::<String>),
     };
@@ -2696,7 +2880,7 @@ fn review_item_read_only(item: PrReviewItem, row: ReviewRow) -> AnyView {
 }
 
 fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
-    let ReviewRow { key, plan, busy, item_status, auto_push, .. } = row;
+    let ReviewRow { key, plan, busy, item_status, auto_push, publication, .. } = row;
     let comment_id = item.comment_id;
     let related = plan.get_untracked()
         .and_then(|p| comment_id.and_then(|id| p.comments.into_iter().find(|c| c.id == Some(id))));
@@ -2833,7 +3017,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                             // outstanding without re-running.
                             let fix_done_init = item.fix_done;
                             let reply_posted_init = item.reply_posted;
-                            let fix_delivered_init = item.fix_commit.is_some() && !item.fix_uncommitted;
+                            let fix_item = item.clone();
                             let last_error_init = item.last_error.clone();
                             move || {
                                 let live = comment_id.and_then(|id| item_status.get().get(&id).cloned());
@@ -2862,16 +3046,17 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                                                     "✓ Fixed · ✓ Replied"
                                                 </span>
                                             }.into_any()
-                                        } else if fix_done_init && fix_delivered_init {
-                                            view! {
-                                                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-medium text-[10px]" title="Fix is on the PR branch but no reply was posted yet — use Sync replies">
-                                                    "✓ Fixed · ⚠ Reply pending"
-                                                </span>
-                                            }.into_any()
                                         } else if fix_done_init {
+                                            let state = fix_item.fix_state(publication.get().as_ref());
+                                            let (label, colors, hint) = fix_badge(state, fix_item.fix_commit.as_deref(), auto_push.get());
                                             view! {
-                                                <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-medium text-[10px]" title=move || fix_not_delivered_hint(auto_push.get())>
-                                                    "⚠ Fix not delivered"
+                                                <span
+                                                    class=format!("inline-flex items-center gap-1 px-1.5 py-0.5 rounded {colors} font-medium text-[10px]")
+                                                    data-testid="pr-review-item-fix-state"
+                                                    data-state=format!("{state:?}")
+                                                    title=hint
+                                                >
+                                                    {label}
                                                 </span>
                                             }.into_any()
                                         } else if let Some(err) = last_error_init.clone() {
@@ -4863,6 +5048,8 @@ mod tests {
         let mut item = review_item(7, "fix", true);
         item.fix_done = true;
         item.fix_commit = Some("a".repeat(40));
+        item.fix_effect = Some(effect("tree-a"));
+        item.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
         item.pr_reply_text = Some("Renamed the helper.".to_string());
         assert!(delivered_reply_fix(&item));
 
@@ -4872,10 +5059,49 @@ mod tests {
         assert!(!delivered_reply_fix(&uncommitted), "a fix not yet on the branch offers no reply");
         let undelivered = PrReviewItem { fix_commit: None, ..item.clone() };
         assert!(!delivered_reply_fix(&undelivered));
+        let untested = PrReviewItem { fix_test_evidence: None, ..item.clone() };
+        assert!(!delivered_reply_fix(&untested), "the backend refuses a reply without tests");
+        assert!(untested.reply_refusal().is_some_and(|r| r.contains("No passing tests")));
         let no_text = PrReviewItem { pr_reply_text: None, ..item.clone() };
         assert!(!delivered_reply_fix(&no_text), "internal reasoning is never a reply");
         let posted = PrReviewItem { reply_posted: true, ..item.clone() };
         assert!(!delivered_reply_fix(&posted));
+    }
+
+    /// A reconciliation updates what the backend records and leaves the drafts.
+    #[test]
+    fn a_reconciliation_adopts_the_records_and_keeps_the_drafts() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        assert!(!dialog.open(task_with_cached_plan(1), Default::default()));
+        let opening = dialog.opening().expect("shown");
+        let stored = dialog.plan.get_untracked().expect("plan");
+        let mut drafted = stored.clone();
+        drafted.items[0].user_note = "draft note".to_string();
+        dialog.plan.set(Some(drafted));
+
+        let mut reconciled = stored.clone();
+        reconciled.items[0].fix_done = true;
+        reconciled.items[0].fix_effect = Some(effect("tree-a"));
+        reconciled.items[0].fix_commit = Some("a".repeat(40));
+        assert!(dialog.adopt_reconciled(opening, reconciled.clone()));
+        let shown = dialog.plan.get_untracked().unwrap();
+        assert_eq!(shown.items[0].user_note, "draft note");
+        assert_eq!(shown.items[0].fix_commit, reconciled.items[0].fix_commit);
+
+        let mut other = reconciled;
+        other.generated_at += chrono::Duration::seconds(1);
+        other.items[0].fix_commit = None;
+        assert!(!dialog.adopt_reconciled(opening, other), "another analysis is not adopted");
+        assert_eq!(dialog.plan.get_untracked().unwrap(), shown);
+    }
+
+    #[test]
+    fn a_completed_batch_offers_nothing_to_apply() {
+        assert_eq!(super::apply_label(0, 0, false), "No fixes to apply");
+        assert_eq!(super::apply_label(0, 1, false), "Record approvals");
+        assert_eq!(super::apply_label(1, 1, false), "Apply 1 fix");
+        assert_eq!(super::apply_label(3, 0, true), "Dry-run 3 fixes");
     }
 
     #[test]
@@ -4915,6 +5141,8 @@ mod tests {
         let mut item = review_item(7, "fix", true);
         item.fix_done = true;
         item.fix_commit = Some("a".repeat(40));
+        item.fix_effect = Some(effect("tree-a"));
+        item.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
         item.pr_reply_text = Some("Renamed the helper.".to_string());
         assert!(!reply_offered(&item, &[]), "a browser-only tick is not offered");
         assert!(reply_offered(&item, &[7]), "a recorded approval is offered");
@@ -5133,7 +5361,7 @@ mod tests {
         assert!(hint.contains("does not push"), "{hint}");
         assert!(hint.contains("Publish to PR"), "{hint}");
         assert!(!hint.contains("Sync"), "Sync publishes nothing: {hint}");
-        assert!(hint.contains("makes the fix again"), "{hint}");
+        assert!(hint.contains("does not make the fix again"), "{hint}");
     }
 
     #[test]
@@ -5143,7 +5371,7 @@ mod tests {
         assert!(!hint.contains("does not push"), "{hint}");
         assert!(hint.contains("Human Review"), "{hint}");
         assert!(!hint.contains("Sync"), "Sync publishes nothing: {hint}");
-        assert!(hint.contains("makes the fix again"), "{hint}");
+        assert!(hint.contains("does not make the fix again"), "{hint}");
     }
 
     fn approved(status: TaskStatus) -> Task {
