@@ -381,6 +381,7 @@ jobs:
             target/acceptance/*/*-start-summary.json
             target/acceptance/*/coordinator-diagnostics.json
             target/acceptance/*/card-open-diagnostics.json
+            target/acceptance/*/conversation-diagnostics.json
           if-no-files-found: warn
           retention-days: 7
 
