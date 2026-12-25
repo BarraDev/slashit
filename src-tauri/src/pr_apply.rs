@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The PR Comment Review Apply operations of this process.
+//!
+//! An Apply is owned by the backend, not by the dialog that started it: the
+//! dialog may close, reopen or reload, and reads the operation back from here.
+//! Each Task keeps its latest operation, running or finished.
+//!
+//! Outcomes: [`PrApplyOutcome`] names every terminal state. Nothing here is
+//! persisted, so after SlashIt restarts no operation is reported and none is
+//! resumed. What an interrupted Apply left in the checkout stays governed by
+//! the durable fix record (see [`crate::review_fix_residue`]), and what a
+//! finished one delivered is in the Task's stored review plan.
+//!
+//! This is a view for the UI. It does not admit or exclude anything: the
+//! Task's PR helper lease does.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use uuid::Uuid;
+
+use crate::commands::pr::PrReviewProgress;
+use crate::domain::task::{PrReviewApplyResult, PrReviewPlan};
+
+/// How a finished Apply ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrApplyOutcome {
+    /// Every approved fix was handled and nothing was reported as failed.
+    Completed,
+    /// It ran to the end, but a fix, the commit or the push failed.
+    CompletedWithErrors,
+    /// The Task was stopped or moved while it ran.
+    Cancelled,
+    /// It was refused or failed without a result.
+    Failed,
+    /// It ended without reporting anything (a panic or a dropped run).
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "state", content = "error")]
+pub enum PrApplyItemState {
+    Running,
+    Succeeded,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PrApplyOperation {
+    pub dry_run: bool,
+    pub current: Option<usize>,
+    pub total: Option<usize>,
+    /// Per comment id.
+    pub items: BTreeMap<u64, PrApplyItemState>,
+    /// `None` while it runs.
+    pub outcome: Option<PrApplyOutcome>,
+    /// Why it did not complete cleanly.
+    pub error: Option<String>,
+    pub result: Option<PrReviewApplyResult>,
+    /// The review plan as this Apply saved it. `None` for a dry run.
+    pub plan: Option<PrReviewPlan>,
+}
+
+/// The latest Apply of each Task.
+#[derive(Clone, Default)]
+pub struct PrApplyOperations(Arc<Mutex<HashMap<Uuid, PrApplyOperation>>>);
+
+impl PrApplyOperations {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, PrApplyOperation>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn get(&self, task_id: Uuid) -> Option<PrApplyOperation> {
+        self.lock().get(&task_id).cloned()
+    }
+
+    pub fn is_running(&self, task_id: Uuid) -> bool {
+        self.lock()
+            .get(&task_id)
+            .is_some_and(|op| op.outcome.is_none())
+    }
+
+    /// Records a new running operation, refused while one is running for the
+    /// Task. Dropping the returned run without finishing it records it as
+    /// interrupted.
+    pub fn begin(&self, task_id: Uuid, dry_run: bool) -> Result<PrApplyRun, String> {
+        let mut operations = self.lock();
+        if operations
+            .get(&task_id)
+            .is_some_and(|op| op.outcome.is_none())
+        {
+            return Err(ALREADY_RUNNING.to_string());
+        }
+        operations.insert(
+            task_id,
+            PrApplyOperation {
+                dry_run,
+                current: None,
+                total: None,
+                items: BTreeMap::new(),
+                outcome: None,
+                error: None,
+                result: None,
+                plan: None,
+            },
+        );
+        Ok(PrApplyRun {
+            operations: self.clone(),
+            task_id,
+            finished: false,
+        })
+    }
+
+    fn record(&self, task_id: Uuid, event: &PrReviewProgress) {
+        let mut operations = self.lock();
+        let Some(op) = operations.get_mut(&task_id) else {
+            return;
+        };
+        let item = match event.kind.as_str() {
+            "item_started" => {
+                op.current = event.current;
+                op.total = event.total;
+                Some(PrApplyItemState::Running)
+            }
+            "item_succeeded" => Some(PrApplyItemState::Succeeded),
+            "item_failed" => Some(PrApplyItemState::Failed(
+                event.message.clone().unwrap_or_else(|| "failed".to_string()),
+            )),
+            _ => None,
+        };
+        if let (Some(id), Some(state)) = (event.comment_id, item) {
+            op.items.insert(id, state);
+        }
+    }
+}
+
+pub const ALREADY_RUNNING: &str = "An Apply is already running for this Task, so another was not \
+                                   started. Reopen PR Comment Review to follow it.";
+
+/// The running side of one operation.
+pub struct PrApplyRun {
+    operations: PrApplyOperations,
+    task_id: Uuid,
+    finished: bool,
+}
+
+impl PrApplyRun {
+    pub fn record(&self) -> impl Fn(&PrReviewProgress) + Send + Sync + 'static {
+        let operations = self.operations.clone();
+        let task_id = self.task_id;
+        move |event| operations.record(task_id, event)
+    }
+
+    pub fn finish(
+        mut self,
+        outcome: PrApplyOutcome,
+        error: Option<String>,
+        result: Option<PrReviewApplyResult>,
+        plan: Option<PrReviewPlan>,
+    ) {
+        self.close(outcome, error, result, plan);
+        self.finished = true;
+    }
+
+    fn close(
+        &self,
+        outcome: PrApplyOutcome,
+        error: Option<String>,
+        result: Option<PrReviewApplyResult>,
+        plan: Option<PrReviewPlan>,
+    ) {
+        if let Some(op) = self.operations.lock().get_mut(&self.task_id) {
+            op.outcome = Some(outcome);
+            op.error = error;
+            op.result = result;
+            op.plan = plan;
+            op.items
+                .retain(|_, state| *state != PrApplyItemState::Running);
+        }
+    }
+}
+
+impl Drop for PrApplyRun {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.close(
+                PrApplyOutcome::Interrupted,
+                Some(
+                    "The Apply stopped without reporting a result. Check the Task Checkout \
+                     before applying again."
+                        .to_string(),
+                ),
+                None,
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: &str, comment_id: u64) -> PrReviewProgress {
+        PrReviewProgress {
+            task_id: String::new(),
+            kind: kind.to_string(),
+            current: Some(1),
+            total: Some(2),
+            comment_id: Some(comment_id),
+            message: None,
+        }
+    }
+
+    #[test]
+    fn a_running_operation_is_not_duplicated_and_other_tasks_are_free() {
+        let operations = PrApplyOperations::default();
+        let (task, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let run = operations.begin(task, false).expect("first");
+        assert_eq!(operations.begin(task, false).err().as_deref(), Some(ALREADY_RUNNING));
+        assert!(operations.begin(other, false).is_ok());
+
+        run.record()(&event("item_started", 7));
+        let shown = operations.get(task).expect("reattachable");
+        assert_eq!(shown.items.get(&7), Some(&PrApplyItemState::Running));
+        assert_eq!((shown.current, shown.total), (Some(1), Some(2)));
+
+        run.finish(PrApplyOutcome::Cancelled, None, None, None);
+        assert!(!operations.is_running(task));
+        let done = operations.get(task).expect("the outcome stays readable");
+        assert_eq!(done.outcome, Some(PrApplyOutcome::Cancelled));
+        assert!(done.items.is_empty(), "no item is left shown as running");
+        assert!(operations.begin(task, false).is_ok());
+    }
+
+    #[test]
+    fn a_dropped_run_is_interrupted() {
+        let operations = PrApplyOperations::default();
+        let task = Uuid::new_v4();
+        drop(operations.begin(task, false).expect("begin"));
+        let shown = operations.get(task).expect("kept");
+        assert_eq!(shown.outcome, Some(PrApplyOutcome::Interrupted));
+        assert!(shown.error.is_some());
+    }
+}

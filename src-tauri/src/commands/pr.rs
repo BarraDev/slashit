@@ -2087,6 +2087,39 @@ pub async fn address_pr_review(
 ) -> Result<PrReviewApplyResult, String> {
     use tauri::Emitter;
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
+        if let Err(e) = app.emit("pr-review-progress", &ev) {
+            eprintln!("[pr-review] failed to emit progress event: {}", e);
+        }
+    });
+    run_pr_apply(&state, task_uuid, plan, options, progress).await
+}
+
+/// The latest Apply of the Task in this process, running or finished, so a
+/// reopened dialog can follow it.
+#[tauri::command]
+pub async fn get_pr_apply_operation(
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+) -> Result<Option<crate::pr_apply::PrApplyOperation>, String> {
+    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    Ok(state.pr_applies.get(task_uuid))
+}
+
+/// Runs one Apply as an operation of `state`: it holds the Task's PR helper
+/// lease until it has saved its result, and records its progress and outcome
+/// where [`get_pr_apply_operation`] reads them.
+async fn run_pr_apply(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    plan: PrReviewPlan,
+    options: AddressPrReviewOptions,
+    emit: ProgressSink,
+) -> Result<PrReviewApplyResult, String> {
+    use crate::pr_apply::PrApplyOutcome;
+    if state.pr_applies.is_running(task_uuid) {
+        return Err(crate::pr_apply::ALREADY_RUNNING.to_string());
+    }
     // Record the dry-run decision first; it is what the helper lease is
     // acquired for, and the pre-flight runs under that lease so no analysis
     // can save a different plan between the checks and the final persist.
@@ -2095,7 +2128,72 @@ pub async fn address_pr_review(
     } else {
         PrHelperPurpose::Editing
     };
-    let (_lease, cancel_rx) = begin_pr_helper(&state, task_uuid, purpose).await?;
+    let (_lease, cancel_rx) = begin_pr_helper(state, task_uuid, purpose).await?;
+    if let Some(executor) = state.executor.get() {
+        executor.protect_pr_apply(task_uuid);
+    }
+    let mut sent = plan.clone();
+    sent.backfill_lifecycle_from_last_apply();
+    if !options.dry_run && !sent.apply_owes_work(options.auto_push) {
+        return Err(NOTHING_TO_APPLY.to_string());
+    }
+
+    let run = state.pr_applies.begin(task_uuid, options.dry_run)?;
+    let record = run.record();
+    let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
+        record(&ev);
+        emit(ev);
+    });
+    let dry_run = options.dry_run;
+    let outcome =
+        apply_under_lease(state, task_uuid, plan, options, progress, cancel_rx.clone()).await;
+    let cancelled = *cancel_rx.borrow();
+    match outcome {
+        Ok((result, saved)) => {
+            let ended = if cancelled {
+                PrApplyOutcome::Cancelled
+            } else if !result.failed_ids.is_empty()
+                || !result.fix_errors.is_empty()
+                || result.push_error.is_some()
+            {
+                PrApplyOutcome::CompletedWithErrors
+            } else {
+                PrApplyOutcome::Completed
+            };
+            let error = cancelled.then(|| {
+                "The Task was stopped or changed while its review fixes were being applied."
+                    .to_string()
+            });
+            let saved = (!dry_run).then_some(saved);
+            run.finish(ended, error, Some(result.clone()), saved);
+            Ok(result)
+        }
+        Err(error) => {
+            let ended = if cancelled {
+                PrApplyOutcome::Cancelled
+            } else {
+                PrApplyOutcome::Failed
+            };
+            run.finish(ended, Some(error.clone()), None, None);
+            Err(error)
+        }
+    }
+}
+
+const NOTHING_TO_APPLY: &str = "Every approved fix is already made and committed, and none is \
+                                waiting to be pushed by this Apply, so nothing was run. Post \
+                                owed replies from the replies list, or publish an unpushed commit \
+                                with Publish to PR.";
+
+/// The Apply itself, under the lease [`run_pr_apply`] holds.
+async fn apply_under_lease(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    plan: PrReviewPlan,
+    options: AddressPrReviewOptions,
+    progress: ProgressSink,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(PrReviewApplyResult, PrReviewPlan), String> {
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
     let task = {
         let tasks = state.task.tasks.read().await;
@@ -2116,13 +2214,6 @@ pub async fn address_pr_review(
     )
     .await?;
 
-    let app_handle = app.clone();
-    let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
-        if let Err(e) = app_handle.emit("pr-review-progress", &ev) {
-            eprintln!("[pr-review] failed to emit progress event: {}", e);
-        }
-    });
-
     // Plans written before the lifecycle fields existed (and plans where the
     // frontend hasn't backfilled yet) need fix_done / reply_posted derived from
     // the prior last_apply so the apply loop respects what's already on disk.
@@ -2141,16 +2232,21 @@ pub async fn address_pr_review(
         options,
         progress,
         cancel_rx,
-        crate::review_fix_residue::Ledger::of(&state),
+        crate::review_fix_residue::Ledger::of(state),
     )
     .await?;
     // A dry run is a preview. Saving its plan would persist the approvals the
     // browser sent, which only a real Apply or Discuss may record.
     if !dry_run {
-        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, updated_plan)
-            .await?;
+        save_review_plan_on_task(
+            &state.task.tasks,
+            &state.storage,
+            task_uuid,
+            updated_plan.clone(),
+        )
+        .await?;
     }
-    Ok(result)
+    Ok((result, updated_plan))
 }
 
 /// The head commit GitHub reports for `pr_url` now, once the pull request is

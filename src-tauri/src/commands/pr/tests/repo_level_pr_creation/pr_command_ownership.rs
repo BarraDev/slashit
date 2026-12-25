@@ -375,6 +375,83 @@ async fn wait_until(mut cond: impl FnMut() -> bool) {
     panic!("condition never became true within the poll budget");
 }
 
+/// Another pull request operation must not end a running Apply. Stopping
+/// the Task still does, and an unrelated Task stays free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pr_operation_refuses_to_end_an_apply_and_a_stop_still_cancels_it() {
+    let (state, _tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let lease = executor
+        .try_begin_pr_helper(task_id, crate::queue::PrHelperPurpose::Editing)
+        .await
+        .expect("admitted");
+    executor.protect_pr_apply(task_id);
+    let mut cancelled = lease.cancel_receiver();
+
+    let refusal = match reserve_task_for_pr_side_effect(&state, task_id).await {
+        Ok(_) => panic!("a pull request operation must not take over an Apply"),
+        Err(refusal) => refusal,
+    };
+    assert!(refusal.contains("review fixes are being applied"), "{refusal}");
+    assert!(!*cancelled.borrow(), "the Apply was not asked to end");
+    assert!(executor
+        .try_begin_pr_helper(Uuid::new_v4(), crate::queue::PrHelperPurpose::Editing)
+        .await
+        .is_ok());
+
+    let stopped = tokio::spawn(async move {
+        cancelled.changed().await.expect("cancellation is signalled");
+        drop(lease);
+    });
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    crate::lifecycle::end_active_ownership(running, task_id)
+        .await
+        .expect("a stop ends the Apply");
+    stopped.await.unwrap();
+}
+
+/// A second Apply is refused while one runs, and an Apply with nothing left to
+/// do runs nothing and leaves the last outcome as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_or_redundant_apply_is_refused() {
+    let (state, _tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let mut item = fix_item(1);
+    item.fix_done = true;
+    item.fix_commit = Some("c0ffee1".to_string());
+    item.fix_effect = Some(crate::domain::task::FixEffect {
+        before_tree: "a".to_string(),
+        after_tree: "b".to_string(),
+    });
+    let plan: PrReviewPlan = serde_json::from_value(serde_json::json!({
+        "generated_at": "2026-01-01T00:00:00Z",
+        "pr_url": "https://github.com/testorg/testrepo/pull/1",
+        "review_decision": null,
+        "comments": [],
+        "items": [item],
+        "raw_plan": ""
+    }))
+    .unwrap();
+    let apply = |plan: PrReviewPlan| {
+        let options = AddressPrReviewOptions {
+            auto_push: false,
+            dry_run: false,
+        };
+        run_pr_apply(&state, task_id, plan, options, no_progress())
+    };
+
+    let refusal = apply(plan.clone()).await.expect_err("nothing is owed");
+    assert_eq!(refusal, NOTHING_TO_APPLY);
+    assert!(state.pr_applies.get(task_id).is_none());
+    assert!(!executor.pr_helper_owns(task_id), "the lease was released");
+
+    let _running = state.pr_applies.begin(task_id, false).expect("running");
+    let refusal = apply(plan).await.expect_err("one is already running");
+    assert_eq!(refusal, crate::pr_apply::ALREADY_RUNNING);
+}
+
 /// Sync is refused while an Apply run owns the Task, so the Apply save
 /// that ends that run cannot be overwritten, or overwrite a reply
 /// record, from a Sync that overlapped it.

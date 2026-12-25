@@ -587,6 +587,22 @@ impl PrReviewPlan {
         )
     }
 
+    /// Whether a real Apply of this plan would do anything: make an approved
+    /// fix, commit one, or (with `auto_push`) push one not yet seen on the
+    /// pull request's branch. Read from the persisted completion and delivery
+    /// records, so call it after the lifecycle backfill.
+    pub fn apply_owes_work(&self, auto_push: bool) -> bool {
+        self.items
+            .iter()
+            .filter(|i| i.approved && matches!(i.decision, PrReviewDecisionKind::Fix))
+            .any(|i| {
+                !i.fix_done
+                    || (i.fix_effect.is_none() && !i.reply_posted)
+                    || (i.fix_effect.is_some() && i.fix_commit.is_none())
+                    || (auto_push && i.fix_commit.is_some() && i.fix_uncommitted)
+            })
+    }
+
     /// Derive per-item `fix_done` / `reply_posted` from a persisted
     /// `last_apply`. Mirrors the backend helper of the same name so the
     /// frontend can backfill the cached plan on modal open without a round

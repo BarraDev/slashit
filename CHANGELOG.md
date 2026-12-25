@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- PR Comment Review can be closed while Apply runs. Apply continues, and
+  reopening the review shows its progress or how it ended (completed,
+  completed with errors, cancelled, failed or interrupted). Other pull request
+  operations on that Task are refused until it ends; stopping the Task still
+  cancels it. An Apply with nothing left to fix, commit or push is refused. The
+  operation status is not kept across a SlashIt restart.
 - On Linux, SlashIt now reports the loss of the window's WebKit renderer
   process: a native notice outside the window, and one event in
   `logs/renderer.jsonl` in SlashIt's data directory. It does not reload,

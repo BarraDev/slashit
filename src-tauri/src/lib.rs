@@ -24,6 +24,7 @@ pub mod release_channel;
 // Public for the same reason: `build.rs` compiles the provenance rules too.
 pub mod source_provenance;
 mod update_feed;
+mod pr_apply;
 /// What GitHub last said about the pull requests linked to tasks.
 pub mod pr_status;
 /// Which prerequisite of a GitHub action is missing, if any.
@@ -114,6 +115,8 @@ pub struct AppState {
     /// and the refresh commands all ask GitHub through it, and the board
     /// reads its cache.
     pub pr_statuses: Arc<pr_status::PrStatuses>,
+    /// PR Comment Review Apply operations, read back by the dialog.
+    pub pr_applies: pr_apply::PrApplyOperations,
 }
 
 impl AppState {
@@ -634,6 +637,7 @@ pub fn run() {
             refresh_pr_status,
             analyze_pr_comments,
             address_pr_review,
+            get_pr_apply_operation,
             review_fix::resolve_review_fix,
             sync_pr_review_replies,
             get_pr_reply_stages,

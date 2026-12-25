@@ -1977,6 +1977,10 @@ struct PrHelperOwner {
 enum PrOwnerKind {
     /// A PR-helper Claude invocation, holding an admission permit.
     Helper,
+    /// A PR-helper flow that is a PR Comment Review Apply. Ended by a
+    /// lifecycle transition like any helper, but never by another pull
+    /// request operation.
+    Apply,
     /// A PR side-effect flow (branch rewrite, push, `gh pr create`, the
     /// durable link), holding no admission permit because it runs no agent.
     SideEffect,
@@ -9083,13 +9087,20 @@ impl TaskExecutor {
         task_id: Uuid,
     ) -> Result<PrHelperLease, String> {
         let _process_admission = self.process_admission.enter()?;
-        let in_progress = self
+        let owner = self
             .pr_helper_handles
             .lock()
             .unwrap()
             .get(&task_id)
-            .is_some_and(|owner| owner.kind == PrOwnerKind::SideEffect);
-        if in_progress {
+            .map(|owner| owner.kind);
+        if owner == Some(PrOwnerKind::Apply) {
+            return Err(
+                "review fixes are being applied to this task, so nothing was changed; wait for \
+                 the Apply to finish, or stop the task to cancel it"
+                    .to_string(),
+            );
+        }
+        if owner == Some(PrOwnerKind::SideEffect) {
             return Err(
                 "a pull request operation for this task is already in progress; wait for it \
                  to finish before starting another"
@@ -9111,6 +9122,14 @@ impl TaskExecutor {
             .lock()
             .unwrap()
             .contains_key(&task_id)
+    }
+
+    /// Marks the PR helper that owns `task_id` as an Apply, which other pull
+    /// request operations refuse to end. Called by the holder of its lease.
+    pub fn protect_pr_apply(&self, task_id: Uuid) {
+        if let Some(owner) = self.pr_helper_handles.lock().unwrap().get_mut(&task_id) {
+            owner.kind = PrOwnerKind::Apply;
+        }
     }
 
     /// Insert a PR owner into `pr_helper_handles` and hand back the lease
@@ -9177,7 +9196,7 @@ impl TaskExecutor {
             return Ok(false);
         };
         let _ = cancel.send(true);
-        if kind == PrOwnerKind::Helper {
+        if kind != PrOwnerKind::SideEffect {
             self.events.agent_event(AgentEvent::RunState {
                 task_id: task_id.to_string(),
                 status: AgentStatus::Stopping,

@@ -27,6 +27,7 @@ use crate::services::task_run_service::{get_live_runs, listen_agent_events_with_
 use crate::components::markdown::render_safe_markdown;
 use crate::services::clipboard_service::write_text;
 use crate::services::{reorder_task, queue_service, promoted_message, run_queued_task, RunNowOutcome,get_task_diff, get_task_diff_stat, analyze_pr_comments, address_pr_review, sync_pr_review_replies, ApprovedPublicReply, discuss_pr_review_questions, save_pr_review_instructions, attest_pr_review_fix_tests, find_pr_candidates, link_existing_pr, get_pr_push_recovery, recover_private_email_and_create_pr, refresh_task_pr_state, AddressPrReviewOptions, PrCandidate, PrPushRecoveryPlan};
+use crate::services::pr_service::{get_pr_apply_operation, PrApplyItemState, PrApplyOperation, PrApplyOutcome};
 use uuid::Uuid;
 use std::collections::{HashMap, HashSet};
 
@@ -267,8 +268,10 @@ pub fn Kanban(
             // Only react to events from the currently-open task. The backend
             // includes the task uuid so we can filter out stale events from
             // earlier runs.
-            let current_task_id = task_signal.get_untracked()
-                .map(|t| t.id.to_string());
+            // `try_`: the board may be gone while an Apply still reports.
+            let current_task_id = task_signal
+                .try_with_untracked(|t| t.as_ref().map(|t| t.id.to_string()))
+                .flatten();
             if current_task_id.as_deref() != Some(ev.task_id.as_str()) {
                 return;
             }
@@ -631,6 +634,7 @@ pub fn Kanban(
         auto_push: pr_review_auto_push,
         auto_push_ready: pr_review_auto_push_ready,
         selected_replies: pr_review_selected_replies,
+        applying: pr_review_applying,
         generation: RwSignal::new(0_u64),
         stage_refresh: RwSignal::new(0_u64),
     };
@@ -645,6 +649,16 @@ pub fn Kanban(
             let Some(opening) = pr_review_dialog.opening() else {
                 return;
             };
+            // Reattach to the backend's Apply of this Task, if there is one.
+            pr_review_item_status.update(|m| m.clear());
+            pr_review_overall.set(None);
+            follow_pr_apply(
+                pr_review_dialog,
+                opening,
+                pr_review_dry_run,
+                pr_review_item_status,
+                pr_review_overall,
+            );
             // Refresh the Project's defaults at every opening, including one
             // that reuses a cached plan, so a changed default applies at once.
             spawn_local({
@@ -1268,6 +1282,9 @@ struct PrReviewDialog {
     /// whether a duplicate was accepted. A selection belongs to one opening, so
     /// `open` clears it; the backend still checks each text before posting.
     selected_replies: RwSignal<Vec<(u64, String, bool)>>,
+    /// Whether the shown Task has an Apply or Sync in flight. The operation
+    /// itself belongs to the backend; closing the dialog does not end it.
+    applying: RwSignal<bool>,
     /// Advanced by every `open`. An asynchronous operation records the opening
     /// it started from, and may change the dialog only while that one is shown.
     generation: RwSignal<u64>,
@@ -1365,6 +1382,38 @@ impl PrReviewDialog {
         true
     }
 
+    /// Shows how an Apply ended. Its saved plan replaces the shown one when
+    /// this opening watched it run, or when it is newer than the shown one
+    /// (the board record may not have been refreshed yet).
+    fn adopt_finished_apply(self, opening: ReviewOpening, watched: bool, op: PrApplyOperation) {
+        if !self.shows(opening) {
+            return;
+        }
+        let shown_at = self
+            .last_apply
+            .with_untracked(|a| a.as_ref().map(|a| a.applied_at));
+        let newer = op
+            .result
+            .as_ref()
+            .is_some_and(|r| !r.dry_run && shown_at.is_none_or(|at| r.applied_at > at));
+        if let Some(plan) = op.plan.filter(|_| watched || newer) {
+            self.adopt_plan(opening, plan);
+        }
+        if let Some(result) = op.result.filter(|r| watched || newer || r.dry_run) {
+            self.last_apply.set(Some(result));
+        }
+        let ended = match op.outcome {
+            Some(PrApplyOutcome::Cancelled) => Some("Apply was cancelled"),
+            Some(PrApplyOutcome::Failed) => Some("Failed to apply PR fixes"),
+            Some(PrApplyOutcome::Interrupted) => Some("Apply was interrupted"),
+            _ => None,
+        };
+        if let Some(ended) = ended {
+            let why = op.error.unwrap_or_default();
+            self.error.set(Some(format!("{ended}: {why}")));
+        }
+    }
+
     /// Clears the replies selected for posting after a Sync that began at
     /// `opening`, but only while that opening is shown.
     fn release_selected_replies(self, opening: ReviewOpening) -> bool {
@@ -1392,6 +1441,8 @@ impl PrReviewDialog {
         // Reply selections follow the same rule: a Task A selection must not
         // leave Task B's Post button enabled.
         self.selected_replies.set(Vec::new());
+        // Another Task's Apply must not lock this one.
+        self.applying.set(false);
         self.task.set(Some(task.clone()));
         self.error.set(None);
         self.last_apply.set(task.pr_review_plan.as_ref().and_then(|p| p.last_apply.clone()));
@@ -1423,6 +1474,62 @@ impl PrReviewDialog {
     }
 }
 
+/// Shows the backend's Apply of the opened Task: its progress while it runs,
+/// and how it ended. Stops once it has ended, or the dialog is closed or shows
+/// another opening; the Apply itself continues either way.
+fn follow_pr_apply(
+    dialog: PrReviewDialog,
+    opening: ReviewOpening,
+    dry_run: RwSignal<bool>,
+    item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
+    overall: RwSignal<Option<(usize, usize)>>,
+) {
+    spawn_local(async move {
+        let mut was_running = false;
+        loop {
+            let read = get_pr_apply_operation(opening.task_id.to_string()).await;
+            if !dialog.shows(opening) || !dialog.show.try_get_untracked().unwrap_or(false) {
+                return;
+            }
+            match read {
+                Ok(Some(op)) => {
+                    item_status.set(
+                        op.items
+                            .iter()
+                            .filter_map(|(id, state)| {
+                                let state = match state {
+                                    PrApplyItemState::Running => PrItemStatus::Running,
+                                    PrApplyItemState::Succeeded => PrItemStatus::Succeeded,
+                                    PrApplyItemState::Failed(e) => PrItemStatus::Failed(e.clone()),
+                                };
+                                Some((id.parse().ok()?, state))
+                            })
+                            .collect(),
+                    );
+                    if op.outcome.is_none() {
+                        was_running = true;
+                        dry_run.set(op.dry_run);
+                        overall.set(op.current.zip(op.total));
+                        dialog.applying.set(true);
+                    } else {
+                        overall.set(None);
+                        if was_running {
+                            dialog.applying.set(false);
+                        }
+                        dialog.adopt_finished_apply(opening, was_running, op);
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                // A failed read says nothing about the Apply.
+                Err(_) if was_running => {}
+                Err(_) => return,
+            }
+            gloo_timers::future::TimeoutFuture::new(1_000).await;
+        }
+    });
+}
+
 #[component]
 fn PrReviewModal(
     show: RwSignal<bool>,
@@ -1452,6 +1559,13 @@ fn PrReviewModal(
             .filter(|i| i.approved && matches!(i.decision, PrReviewDecisionKind::Fix))
             .count())
         .unwrap_or(0);
+
+    // Approved fixes exist, but a real Apply would have nothing left to do.
+    let nothing_to_apply = move || {
+        !dry_run.get()
+            && approved_fix_count() > 0
+            && plan.with(|p| p.as_ref().is_some_and(|p| !p.apply_owes_work(auto_push.get())))
+    };
 
     // Question items the user has annotated, ready to send back to the agent.
     let pending_discussion_count = move || plan.get()
@@ -1648,7 +1762,7 @@ fn PrReviewModal(
                             if let Some(refreshed_plan) = updated.pr_review_plan.clone().filter(|_| !was_dry_run) {
                                 dialog.adopt_plan(opening, refreshed_plan);
                             }
-                            set_tasks.update(|tasks| {
+                            let _ = set_tasks.try_update(|tasks| {
                                 if let Some(t) = tasks.iter_mut().find(|t| t.id == updated.id) {
                                     *t = updated;
                                 }
@@ -1662,7 +1776,9 @@ fn PrReviewModal(
                     toast::error(msg);
                 }
             }
-            applying.set(false);
+            if dialog.shows(opening) {
+                applying.set(false);
+            }
         });
     };
 
@@ -1850,7 +1966,7 @@ fn PrReviewModal(
                             if let Some(refreshed_plan) = updated.pr_review_plan.clone() {
                                 dialog.adopt_plan(opening, refreshed_plan);
                             }
-                            set_tasks.update(|tasks| {
+                            let _ = set_tasks.try_update(|tasks| {
                                 if let Some(t) = tasks.iter_mut().find(|t| t.id == updated.id) {
                                     *t = updated;
                                 }
@@ -1866,7 +1982,9 @@ fn PrReviewModal(
                     toast::error(msg);
                 }
             }
-            applying.set(false);
+            if dialog.shows(opening) {
+                applying.set(false);
+            }
         });
     };
 
@@ -1875,7 +1993,7 @@ fn PrReviewModal(
             <div
                 class="fixed inset-0 z-[70] bg-black/60 flex items-center justify-center p-4"
                 on:click=move |_| {
-                    if !loading.get() && !applying.get() && !discussing.get() {
+                    if !loading.get() && !discussing.get() {
                         show.set(false);
                     }
                 }
@@ -1913,7 +2031,7 @@ fn PrReviewModal(
                         <button
                             class="p-2 rounded-md hover:bg-white/10 text-white/60 transition-colors flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                             on:click=move |_| show.set(false)
-                            disabled=move || busy()
+                            disabled=move || loading.get() || discussing.get()
                             aria-label="Close"
                         >
                             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -2319,7 +2437,7 @@ fn PrReviewModal(
                             <button
                                 class="px-3 py-1.5 rounded-lg text-xs text-white/60 hover:bg-white/10 transition-colors disabled:opacity-40"
                                 on:click=move |_| show.set(false)
-                                disabled=move || applying.get() || discussing.get()
+                                disabled=move || discussing.get()
                                 data-testid="pr-review-close"
                             >
                                 "Close"
@@ -2327,7 +2445,11 @@ fn PrReviewModal(
                             <button
                                 class="px-4 py-1.5 rounded-lg text-sm bg-yellow-500 text-black font-medium hover:bg-yellow-400 transition-colors disabled:opacity-40 disabled:hover:bg-yellow-500"
                                 data-testid="pr-review-apply"
-                                title="Edits code for approved Fix items and commits it (pushes when Auto-push is on). Replies are not posted here; select them in the replies list."
+                                title=move || if nothing_to_apply() {
+                                    "Every approved fix is already made and committed, and none is waiting to be pushed by this Apply. Post owed replies from the replies list, or publish an unpushed commit with Publish to PR."
+                                } else {
+                                    "Edits code for approved Fix items and commits it (pushes when Auto-push is on). Replies are not posted here; select them in the replies list. Closing this window does not stop it."
+                                }
                                 on:click=on_apply
                                 disabled=move || {
                                     loading.get()
@@ -2335,6 +2457,7 @@ fn PrReviewModal(
                                         || discussing.get()
                                         || !dialog.auto_push_ready.get()
                                         || approved_fix_count() == 0
+                                        || nothing_to_apply()
                                 }
                             >
                                 {move || if applying.get() {
@@ -2343,6 +2466,8 @@ fn PrReviewModal(
                                         Some((cur, tot)) => format!("{} fix {} of {}", label, cur, tot),
                                         None => format!("{}...", label),
                                     }
+                                } else if nothing_to_apply() {
+                                    "Nothing to apply".to_string()
                                 } else if dry_run.get() {
                                     format!("Dry-run {} fixes", approved_fix_count())
                                 } else {
@@ -4340,9 +4465,42 @@ mod tests {
             auto_push: RwSignal::new(PR_REVIEW_AUTO_PUSH_DEFAULT),
             auto_push_ready: RwSignal::new(false),
             selected_replies: RwSignal::new(Vec::new()),
+            applying: RwSignal::new(false),
             generation: RwSignal::new(0),
             stage_refresh: RwSignal::new(0),
         })
+    }
+
+    /// Closing does not end an Apply, so the next opening, of this Task or
+    /// another, must not inherit its busy state.
+    #[test]
+    fn an_opening_does_not_inherit_another_openings_apply() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        dialog.open(task_with_plan_for_pr(1, 101), Default::default());
+        dialog.applying.set(true);
+        dialog.show.set(false);
+        dialog.open(task_with_plan_for_pr(2, 202), Default::default());
+        assert!(!dialog.applying.get_untracked());
+    }
+
+    #[test]
+    fn nothing_is_owed_once_every_fix_is_committed_and_delivered() {
+        let mut plan = task_with_cached_plan(1).pr_review_plan.expect("a plan");
+        plan.items[0].approved = true;
+        assert!(plan.apply_owes_work(false), "the fix is not made");
+        plan.items[0].fix_done = true;
+        plan.items[0].fix_effect = Some(
+            serde_json::from_value(serde_json::json!({"before_tree": "a", "after_tree": "b"}))
+                .unwrap(),
+        );
+        assert!(plan.apply_owes_work(false), "a commit is owed");
+        plan.items[0].fix_commit = Some("c0ffee1".to_string());
+        plan.items[0].fix_uncommitted = true;
+        assert!(plan.apply_owes_work(true), "a push is owed");
+        assert!(!plan.apply_owes_work(false), "this Apply would not push");
+        plan.items[0].fix_uncommitted = false;
+        assert!(!plan.apply_owes_work(true));
     }
 
     /// A failed attestation shows its error and reads the reply stages again
