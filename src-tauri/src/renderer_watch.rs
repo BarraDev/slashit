@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use slashit_ipc::client::ClientOptions;
 use slashit_ipc::{Endpoint, IpcRequest};
@@ -84,7 +85,13 @@ struct Event {
 }
 
 impl Event {
-    fn new(reason: Reason, webkitgtk: Option<&str>, backend: BackendState) -> Self {
+    /// `at` is when the loss was signalled, not when the event is written.
+    fn new(
+        at: DateTime<Utc>,
+        reason: Reason,
+        webkitgtk: Option<&str>,
+        backend: BackendState,
+    ) -> Self {
         let provenance = option_env!("SLASHIT_SOURCE_PROVENANCE")
             .and_then(source_provenance::parse)
             .unwrap_or(Provenance::Unknown);
@@ -96,7 +103,7 @@ impl Event {
         Self {
             schema: 1,
             event: "renderer_terminated",
-            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            at: at.to_rfc3339_opts(SecondsFormat::Millis, true),
             reason,
             version: version_token(env!("CARGO_PKG_VERSION")),
             channel: ReleaseChannel::parse(env!("SLASHIT_RELEASE_CHANNEL"))
@@ -169,13 +176,14 @@ impl Incident {
 /// does not suppress the notice.
 async fn report(
     log_dir: &Path,
+    at: DateTime<Utc>,
     reason: Reason,
     webkitgtk: Option<&str>,
     probe: impl Future<Output = BackendState>,
     notify: impl FnOnce(String),
 ) {
     let backend = probe.await;
-    let log = append(log_dir, &Event::new(reason, webkitgtk, backend));
+    let log = append(log_dir, &Event::new(at, reason, webkitgtk, backend));
     match &log {
         Ok(path) => eprintln!(
             "SlashIt: the frontend renderer terminated; recorded in {}",
@@ -286,6 +294,8 @@ pub(crate) fn install(
             if !incident.begin() {
                 return;
             }
+            // Read before the probes, which can take seconds.
+            let at = Utc::now();
             let reason = match reason {
                 WebProcessTerminationReason::Crashed => Reason::Crashed,
                 WebProcessTerminationReason::ExceededMemoryLimit => Reason::ExceededMemoryLimit,
@@ -300,6 +310,7 @@ pub(crate) fn install(
                 let webkitgtk = tauri::webview_version().ok();
                 report(
                     &log_dir,
+                    at,
                     reason,
                     webkitgtk.as_deref(),
                     probe(&app, endpoint),
@@ -331,6 +342,11 @@ mod tests {
         }
     }
 
+    /// Fixed, so no test depends on the digits of the current time.
+    fn signalled_at() -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(1_000_000_000_000).unwrap()
+    }
+
     fn lines(path: &Path) -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)
             .unwrap()
@@ -349,6 +365,7 @@ mod tests {
             if incident.begin() {
                 report(
                     dir.path(),
+                    signalled_at(),
                     Reason::Crashed,
                     Some("2.54.2"),
                     async { backend(IpcState::Responsive) },
@@ -367,6 +384,7 @@ mod tests {
     #[test]
     fn the_event_has_a_fixed_shape_and_no_free_text() {
         let event = Event::new(
+            signalled_at(),
             Reason::ExceededMemoryLimit,
             Some("2.54.2"),
             backend(IpcState::Unresponsive),
@@ -392,6 +410,7 @@ mod tests {
             ]
         );
         assert_eq!(value["event"], "renderer_terminated");
+        assert_eq!(value["at"], "2001-09-09T01:46:40.000Z");
         assert_eq!(value["reason"], "exceeded_memory_limit");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(value["channel"], env!("SLASHIT_RELEASE_CHANNEL"));
@@ -420,13 +439,21 @@ mod tests {
             "2.54.secret",
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let event = Event::new(Reason::Crashed, Some(invalid), backend(IpcState::Unknown));
+            let event = Event::new(
+                signalled_at(),
+                Reason::Crashed,
+                Some(invalid),
+                backend(IpcState::Unknown),
+            );
             let path = append(dir.path(), &event).unwrap();
 
             assert_eq!(lines(&path)[0]["webkitgtk"], serde_json::Value::Null);
             let log = std::fs::read_to_string(&path).unwrap();
             for fragment in ["secret", "2.54", "example", "prompt", "sk-ant"] {
-                assert!(!log.contains(fragment), "{invalid:?} left {fragment:?}: {log}");
+                assert!(
+                    !log.contains(fragment),
+                    "{invalid:?} left {fragment:?}: {log}"
+                );
             }
         }
     }
@@ -434,7 +461,12 @@ mod tests {
     #[test]
     fn the_log_is_owner_only_and_stays_within_its_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let event = Event::new(Reason::Crashed, Some("2.54.2"), backend(IpcState::Unknown));
+        let event = Event::new(
+            signalled_at(),
+            Reason::Crashed,
+            Some("2.54.2"),
+            backend(IpcState::Unknown),
+        );
         let one = serde_json::to_vec(&event).unwrap().len() as u64 + 1;
 
         for _ in 0..(LOG_MAX_BYTES / one) * 5 {
@@ -468,6 +500,7 @@ mod tests {
 
         report(
             &not_a_directory,
+            signalled_at(),
             Reason::Crashed,
             None,
             async { backend(IpcState::Unresponsive) },
