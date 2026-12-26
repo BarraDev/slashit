@@ -208,14 +208,12 @@ async fn journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("organize").await?;
     let artifacts = context.artifacts_dir().to_path_buf();
     let outcome = organize(session.driver(), &alpha_folder, &beta_folder, &beta_readme_before, &artifacts).await;
-    context.close_session(session, "organize", &outcome).await?;
-    let (alpha_id, beta_id) = outcome?;
+    let (alpha_id, beta_id) = context.close_session_with(session, "organize", outcome).await?;
 
     // Session two: the same state, a new application process.
     let session = context.start_session("restarted").await?;
     let outcome = after_restart(session.driver(), &alpha_folder, &beta_folder, &alpha_id, &beta_id).await;
-    context.close_session(session, "restarted", &outcome).await?;
-    outcome
+    context.close_session_with(session, "restarted", outcome).await
 }
 
 /// Returns the ids of Alpha and Beta, which later sessions must find again.
@@ -238,7 +236,7 @@ async fn organize(
     ui::invoke(driver, "update_task_status", json!({ "taskId": alpha_task, "status": "queue" })).await?;
     let beta_task = create_task(driver, &beta_id, "Backlog in Beta").await?;
 
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
     wait_until("both Projects in the rail", || async {
         Ok(rail_has(driver, &alpha_id).await? && rail_has(driver, &beta_id).await?)
@@ -384,7 +382,7 @@ async fn after_restart(
         bail!("reopening Alpha lost its Conversation");
     }
 
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     wait_until("Alpha back in the rail after reopening", || async { rail_has(driver, alpha_id).await }).await?;
     if fs::read(alpha_folder.join("README.md")).is_err() || fs::read(beta_folder.join("README.md")).is_err() {
         bail!("a folder lost its files during removal or reopening");
@@ -435,8 +433,7 @@ async fn organizer_keeps_keyboard_focus_inside_while_open() {
         fs::write(folder.join("README.md"), "gamma\n").context("could not write the fixture file")?;
         let session = context.start_session("focus").await?;
         let outcome = organizer_focus(session.driver(), &folder).await;
-        context.close_session(session, "focus", &outcome).await?;
-        outcome
+        context.close_session_with(session, "focus", outcome).await
     }
     .await;
     context.finish(outcome);
@@ -446,7 +443,7 @@ async fn organizer_keeps_keyboard_focus_inside_while_open() {
 /// close it, and focus returns to the Organize Projects control that opened it.
 async fn organizer_focus(driver: &WebDriver, folder: &Path) -> Result<()> {
     open_folder(driver, folder, "Gamma").await?;
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
 
     ui::visible(driver, RAIL_ORGANIZE).await?.click().await.context("could not open Organize Projects")?;
     ui::visible(driver, ORGANIZER).await?;

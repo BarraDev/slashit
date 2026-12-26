@@ -55,9 +55,8 @@ async fn issues_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("issues-page").await?;
     let outcome = browse_link_create(session.driver(), &gh, &repository, &other_folder).await;
     context
-        .close_session(session, "issues-page", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "issues-page", outcome)
+        .await
 }
 
 /// What GitHub answers: two open Issues, one closed, and the full view of each
@@ -106,7 +105,7 @@ async fn browse_link_create(driver: &WebDriver, gh: &FakeGh, repository: &GitFix
 
     // The Project was created behind the window's back, so reload it: the window
     // lists Projects only as it mounts. This is also what a person would see after a restart.
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
     let (width, height) = REVIEWED_WINDOW;
     driver

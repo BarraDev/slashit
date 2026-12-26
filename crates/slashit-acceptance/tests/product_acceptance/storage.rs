@@ -31,8 +31,7 @@ async fn storage_settings_measure_disk_usage_and_offer_nothing_destructive() {
 async fn storage_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("storage").await?;
     let outcome = measure_and_refresh(session.driver(), context).await;
-    context.close_session(session, "storage", &outcome).await?;
-    outcome
+    context.close_session_with(session, "storage", outcome).await
 }
 
 async fn measure_and_refresh(driver: &WebDriver, context: &TestContext) -> Result<()> {
@@ -44,7 +43,7 @@ async fn measure_and_refresh(driver: &WebDriver, context: &TestContext) -> Resul
         vec![],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     ui::visible(driver, "[data-testid=\"settings-tab-general\"]").await?;
     ui::assert_absent(driver, SETTINGS_STORAGE_TAB).await?;
@@ -66,7 +65,7 @@ async fn measure_and_refresh(driver: &WebDriver, context: &TestContext) -> Resul
         vec![json!(project_id)],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_STORAGE_TAB, "the Storage settings").await?;
 

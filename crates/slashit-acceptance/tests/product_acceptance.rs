@@ -30,7 +30,7 @@ use slashit_acceptance::card_diagnostics::{
     driver_error_word, driver_refusal_word, CardOpenFailure, Page as CardPage, Step, Trail,
 };
 use slashit_acceptance::fake_agent::{self, FakeAgent, REPORTED_MODEL};
-use slashit_acceptance::{ui, TestContext};
+use slashit_acceptance::{failure_record, ui, TestContext};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -168,9 +168,8 @@ async fn expanding_the_project_rail_does_not_move_board_geometry() {
         let session = context.start_session("rail-geometry").await?;
         let outcome = rail_geometry_journey(session.driver(), &repository).await;
         context
-            .close_session(session, "rail-geometry", &outcome)
-            .await?;
-        outcome
+            .close_session_with(session, "rail-geometry", outcome)
+            .await
     }
     .await;
     context.finish(outcome);
@@ -246,8 +245,7 @@ async fn journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("queue").await?;
     let executed = execute_one_task(session.driver(), &agent, &repository).await;
-    context.close_session(session, "queue", &executed).await?;
-    let executed = executed?;
+    let executed = context.close_session_with(session, "queue", executed).await?;
 
     // The state the application reported has to also be the state on disk.
     // Everything up to here could in principle have been served from memory.
@@ -396,8 +394,7 @@ async fn drawer_stop_journey(context: &TestContext) -> Result<()> {
     let outcome = observe_and_stop_in_the_drawer(session.driver(), &agent, &repository).await;
     // Anything still running is a failure and is left for the session's own
     // shutdown to end, exactly as the cancellation journey does.
-    context.close_session(session, "drawer-stop", &outcome).await?;
-    outcome
+    context.close_session_with(session, "drawer-stop", outcome).await
 }
 
 async fn observe_and_stop_in_the_drawer(
@@ -621,8 +618,7 @@ async fn drawer_retry_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("drawer-retry").await?;
     let outcome = fail_and_retry_in_the_drawer(session.driver(), &agent, &repository).await;
-    context.close_session(session, "drawer-retry", &outcome).await?;
-    let recovered = outcome?;
+    let recovered = context.close_session_with(session, "drawer-retry", outcome).await?;
 
     assert_persisted(&root, &recovered, "human_review")?;
     if agent_runs(&agent)?.len() != 2 {
@@ -962,10 +958,9 @@ async fn drawer_start_journey(context: &TestContext) -> Result<()> {
         // the journey's own rather than a leaked process.
         let _ = agent.release_blocked_runs();
     }
-    context
-        .close_session(session, "drawer-start", &outcome)
+    let started = context
+        .close_session_with(session, "drawer-start", outcome)
         .await?;
-    let started = outcome?;
 
     assert_persisted(&root, &started, "human_review")?;
     // The occupier's one run, and the started task's one run: no duplicate
@@ -1865,9 +1860,9 @@ async fn close_drawer(driver: &WebDriver) -> Result<()> {
 
 /// Run a small script against the page and hand back its JSON answer.
 async fn page(driver: &WebDriver, script: &str, args: Vec<Value>) -> Result<Value> {
-    Ok(driver
-        .execute(script, args)
-        .await
+    let run = driver.execute(script, args).await;
+    failure_record::stage("script", "window", run.is_ok());
+    Ok(run
         .context("could not run a script in the window")?
         .json()
         .clone())
@@ -2497,20 +2492,16 @@ async fn create_prerequisites(
 /// follows strictly stronger: what a user sees is rendered from the persisted
 /// state, not from anything this process held in memory.
 async fn open_board(driver: &WebDriver, project_id: &str) -> Result<()> {
-    driver
-        .refresh()
+    ui::refresh(driver)
         .await
         .context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
 
-    ui::visible(
-        driver,
-        &format!("[data-testid=\"rail-project-{project_id}\"]"),
-    )
-    .await?
-    .click()
-    .await
-    .context("could not select the project in the rail")?;
+    let rail_item = format!("[data-testid=\"rail-project-{project_id}\"]");
+    let item = ui::visible(driver, &rail_item).await?;
+    let clicked = ui::click(&item, &rail_item).await;
+    ui::record_active_project(driver, project_id).await;
+    clicked.context("could not select the project in the rail")?;
     ui::visible(driver, KANBAN_BOARD)
         .await
         .context("selecting the project did not open the board")?;
@@ -2962,8 +2953,7 @@ async fn done_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("done").await?;
     let outcome = finish_a_task(session.driver(), &agent, &repository).await;
-    context.close_session(session, "done", &outcome).await?;
-    let (executed, work) = outcome?;
+    let (executed, work) = context.close_session_with(session, "done", outcome).await?;
 
     // The settled state is on disk and not only in the application's memory.
     assert_persisted(&root, &executed, "done")?;
@@ -3118,8 +3108,7 @@ async fn delete_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("delete").await?;
     let outcome = delete_a_task(session.driver(), &agent, &repository).await;
-    context.close_session(session, "delete", &outcome).await?;
-    let (executed, work) = outcome?;
+    let (executed, work) = context.close_session_with(session, "delete", outcome).await?;
 
     // Gone from disk as well as from the running application.
     if find_persisted(&root, &executed.id)? {
@@ -3574,9 +3563,8 @@ async fn done_refusal_journey(context: &TestContext) -> Result<()> {
     )
     .await;
     context
-        .close_session(session, "done-refused", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "done-refused", outcome)
+        .await
 }
 
 async fn finish_a_refused_cleanup_by_asking_again(
@@ -3808,9 +3796,8 @@ async fn partial_cleanup_journey(context: &TestContext) -> Result<()> {
     let outcome =
         finish_a_cleanup_git_abandoned_by_asking_again(session.driver(), &agent, &repository).await;
     context
-        .close_session(session, "partial-cleanup", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "partial-cleanup", outcome)
+        .await
 }
 
 async fn finish_a_cleanup_git_abandoned_by_asking_again(
@@ -3996,8 +3983,7 @@ async fn bystander_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("bystander").await?;
     let outcome = clean_up_beside_a_bystander(session.driver(), &agent, &repository).await;
-    context.close_session(session, "bystander", &outcome).await?;
-    outcome
+    context.close_session_with(session, "bystander", outcome).await
 }
 
 async fn clean_up_beside_a_bystander(
@@ -4167,8 +4153,7 @@ async fn membership_journey(context: &TestContext) -> Result<()> {
     // Process A: attach through the page.
     let session = context.start_session("attach").await?;
     let attached = attach_through_the_page(session.driver(), context.state().path()).await;
-    context.close_session(session, "attach", &attached).await?;
-    let fixture = attached?;
+    let fixture = context.close_session_with(session, "attach", attached).await?;
 
     // The membership has to be what the application wrote, not something the
     // first process only held in memory.
@@ -4182,8 +4167,7 @@ async fn membership_journey(context: &TestContext) -> Result<()> {
     // Process B: a brand new application process against the same state.
     let session = context.start_session("detach").await?;
     let detached = detach_after_restart(session.driver(), &fixture).await;
-    context.close_session(session, "detach", &detached).await?;
-    detached?;
+    context.close_session_with(session, "detach", detached).await?;
 
     // Detach is persisted; Beta was attached by the "other client" and a
     // refused UI attempt must not have changed that.
@@ -4230,8 +4214,7 @@ async fn attach_through_the_page(driver: &WebDriver, root: &Path) -> Result<Memb
 
     // Reloaded for the same reason `open_board` reloads: the prerequisites
     // were created behind the frontend's back.
-    driver
-        .refresh()
+    ui::refresh(driver)
         .await
         .context("could not reload the application window")?;
     let item = open_workspace(driver, &workspace_id).await?;
@@ -4604,8 +4587,7 @@ async fn unresolved_membership_journey(context: &TestContext) -> Result<()> {
     // Process A: two Workspaces, Alpha a member of the one about to be lost.
     let session = context.start_session("orphan").await?;
     let prepared = prepare_lost_membership(session.driver(), context.state().path()).await;
-    context.close_session(session, "orphan", &prepared).await?;
-    let fixture = prepared?;
+    let fixture = context.close_session_with(session, "orphan", prepared).await?;
 
     // While the application is down, the registry loses the Workspace.
     let registry = context.state().workspaces_file();
@@ -4619,8 +4601,7 @@ async fn unresolved_membership_journey(context: &TestContext) -> Result<()> {
     // Process B: the dangling membership is shown and detached by the user.
     let session = context.start_session("recover").await?;
     let recovered = detach_unresolved(session.driver(), &context.state().config_file(), &fixture).await;
-    context.close_session(session, "recover", &recovered).await?;
-    recovered?;
+    context.close_session_with(session, "recover", recovered).await?;
 
     assert_persisted_scope(&context.state().config_file(), &fixture.alpha.0, None)?;
     if registry_holds(&registry, &fixture.lost_workspace)? {
@@ -4630,8 +4611,7 @@ async fn unresolved_membership_journey(context: &TestContext) -> Result<()> {
     // Process C: Alpha is standalone and can join the Workspace that exists.
     let session = context.start_session("reattach").await?;
     let reattached = reattach_after_recovery(session.driver(), &fixture).await;
-    context.close_session(session, "reattach", &reattached).await?;
-    reattached?;
+    context.close_session_with(session, "reattach", reattached).await?;
 
     assert_persisted_scope(
         &context.state().config_file(),
@@ -4685,8 +4665,7 @@ async fn prepare_lost_membership(driver: &WebDriver, root: &Path) -> Result<Unre
     .await?;
 
     // Before the loss the membership resolves, so nothing is unresolved.
-    driver
-        .refresh()
+    ui::refresh(driver)
         .await
         .context("could not reload the application window")?;
     let item = open_workspace(driver, &lost_workspace).await?;

@@ -38,8 +38,7 @@ async fn run_now_journey(context: &TestContext) -> Result<()> {
         // reported is the journey's own.
         let _ = agent.release_blocked_runs();
     }
-    context.close_session(session, "run-now", &outcome).await?;
-    let finished = outcome?;
+    let finished = context.close_session_with(session, "run-now", outcome).await?;
 
     assert_persisted(&root, &finished, "human_review")?;
     // The holder's run and the target's run, and nothing else: the refused

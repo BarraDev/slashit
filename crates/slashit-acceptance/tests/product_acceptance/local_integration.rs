@@ -219,16 +219,14 @@ async fn checked_out_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("local-integration").await?;
     let outcome = integrate_into_checked_out_main(session.driver(), &repository).await;
-    context.close_session(session, "local-integration", &outcome).await?;
-    let integrated = outcome?;
+    let integrated = context.close_session_with(session, "local-integration", outcome).await?;
     if !gh.invocations()?.is_empty() {
         bail!("integrating locally ran gh: {:?}", gh.invocations()?);
     }
 
     let session = context.start_session("local-integration-restart").await?;
     let outcome = integration_survives_and_feeds_a_dependent(session.driver(), &repository, &integrated).await;
-    context.close_session(session, "local-integration-restart", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "local-integration-restart", outcome).await?;
     if !gh.invocations()?.is_empty() {
         bail!("starting the dependent task ran gh: {:?}", gh.invocations()?);
     }
@@ -437,13 +435,11 @@ async fn github_remote_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("local-github").await?;
     let outcome = deliver_locally_in_a_github_project(session.driver(), &repository, &gh).await;
-    context.close_session(session, "local-github", &outcome).await?;
-    let chosen = outcome?;
+    let chosen = context.close_session_with(session, "local-github", outcome).await?;
 
     let session = context.start_session("local-github-restart").await?;
     let outcome = choice_survives_and_tasks_start_locally(session.driver(), &repository, &gh, &chosen).await;
-    context.close_session(session, "local-github-restart", &outcome).await?;
-    outcome
+    context.close_session_with(session, "local-github-restart", outcome).await
 }
 
 async fn deliver_locally_in_a_github_project(
@@ -666,7 +662,7 @@ async fn open_repository_settings(driver: &WebDriver, project_id: &str) -> Resul
         vec![json!(project_id)],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_REPOSITORY_TAB, "the Repository settings").await
 }
@@ -699,8 +695,7 @@ async fn recovery_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("local-recovery").await?;
     let outcome = complete_three_tasks_locally(session.driver(), &repository).await;
-    context.close_session(session, "local-recovery", &outcome).await?;
-    let completed = outcome?;
+    let completed = context.close_session_with(session, "local-recovery", outcome).await?;
 
     // What a crash leaves: two integrations recorded as pending, with the
     // branch not yet moved. The application is not running while the task
@@ -715,8 +710,7 @@ async fn recovery_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("local-recovery-restart").await?;
     let outcome = refuse_resume_and_discard(session.driver(), &repository, &completed, &main_tip, &resumable_tip).await;
-    context.close_session(session, "local-recovery-restart", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "local-recovery-restart", outcome).await?;
     if !gh.invocations()?.is_empty() {
         bail!("recovering integrations ran gh: {:?}", gh.invocations()?);
     }
@@ -929,16 +923,14 @@ async fn complete_and_integrate_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("complete-and-integrate").await?;
     let outcome = complete_and_integrate_from_review(session.driver(), &repository).await;
-    context.close_session(session, "complete-and-integrate", &outcome).await?;
-    let integrated = outcome?;
+    let integrated = context.close_session_with(session, "complete-and-integrate", outcome).await?;
     if !gh.invocations()?.is_empty() {
         bail!("completing and integrating ran gh: {:?}", gh.invocations()?);
     }
 
     let session = context.start_session("complete-and-integrate-restart").await?;
     let outcome = integration_survives_and_feeds_a_dependent(session.driver(), &repository, &integrated).await;
-    context.close_session(session, "complete-and-integrate-restart", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "complete-and-integrate-restart", outcome).await?;
     if !gh.invocations()?.is_empty() {
         bail!("starting the dependent task ran gh: {:?}", gh.invocations()?);
     }
@@ -1113,8 +1105,7 @@ async fn stale_confirmation_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("stale-integration-confirmation").await?;
     let outcome = stale_confirmation(session.driver(), &repository).await;
-    context.close_session(session, "stale-integration-confirmation", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "stale-integration-confirmation", outcome).await?;
     if !gh.invocations()?.is_empty() {
         bail!("integrating ran gh: {:?}", gh.invocations()?);
     }

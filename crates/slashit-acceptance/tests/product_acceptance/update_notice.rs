@@ -57,9 +57,8 @@ async fn update_notice_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("update-notice").await?;
     let outcome = check_notice(session.driver()).await;
     context
-        .close_session(session, "update-notice", &outcome)
-        .await?;
-    outcome
+        .close_session_with(session, "update-notice", outcome)
+        .await
 }
 
 async fn check_notice(driver: &WebDriver) -> Result<()> {
@@ -69,7 +68,7 @@ async fn check_notice(driver: &WebDriver) -> Result<()> {
         vec![],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
 
     click(

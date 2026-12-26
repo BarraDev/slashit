@@ -215,8 +215,7 @@ async fn current_project_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("needs-you").await?;
     let outcome = walk_to_what_needs_you(session.driver(), &repository).await;
-    context.close_session(session, "needs-you", &outcome).await?;
-    outcome
+    context.close_session_with(session, "needs-you", outcome).await
 }
 
 async fn walk_to_what_needs_you(driver: &WebDriver, repository: &GitFixture) -> Result<()> {
@@ -324,8 +323,7 @@ async fn delivery_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("delivery").await?;
     let outcome = fail_delivery_twice(session.driver(), &agent, &gh, &repository, &elsewhere).await;
-    context.close_session(session, "delivery", &outcome).await?;
-    let (executed, failed, review, other_project) = outcome?;
+    let (executed, failed, review, other_project) = context.close_session_with(session, "delivery", outcome).await?;
 
     // Nothing about attention was written down: the task file holds the
     // decision and the failure, and nothing else is needed to derive it.
@@ -346,8 +344,7 @@ async fn delivery_journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("delivery-restart").await?;
     let outcome =
         derive_again_and_deliver(session.driver(), &gh, &executed, &failed, &review, &other_project).await;
-    context.close_session(session, "delivery-restart", &outcome).await?;
-    outcome
+    context.close_session_with(session, "delivery-restart", outcome).await
 }
 
 async fn fail_delivery_twice(
@@ -511,8 +508,7 @@ async fn decisions_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("decisions").await?;
     let outcome = decide_twice(session.driver(), &agent, &repository).await;
-    context.close_session(session, "decisions", &outcome).await?;
-    outcome
+    context.close_session_with(session, "decisions", outcome).await
 }
 
 async fn decide_twice(driver: &WebDriver, agent: &FakeAgent, repository: &GitFixture) -> Result<()> {
@@ -598,8 +594,7 @@ async fn rail_journey(context: &TestContext) -> Result<()> {
     let second = GitFixture::create(&root.join("fixture-repo-b"))?;
     let session = context.start_session("rail").await?;
     let outcome = compare_projects(session.driver(), &first, &second).await;
-    context.close_session(session, "rail", &outcome).await?;
-    outcome
+    context.close_session_with(session, "rail", outcome).await
 }
 
 async fn compare_projects(driver: &WebDriver, first: &GitFixture, second: &GitFixture) -> Result<()> {

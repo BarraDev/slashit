@@ -32,8 +32,7 @@ async fn orphan_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("orphans").await?;
     let outcome = reclaim_leftovers(session.driver(), &repository).await;
-    context.close_session(session, "orphans", &outcome).await?;
-    outcome
+    context.close_session_with(session, "orphans", outcome).await
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -97,7 +96,7 @@ async fn reclaim_leftovers(driver: &WebDriver, repository: &GitFixture) -> Resul
         vec![json!(project_id)],
     )
     .await?;
-    driver.refresh().await?;
+    ui::refresh(driver).await?;
     ui::assert_frontend_is_real(driver).await?;
     click(driver, SETTINGS_STORAGE_TAB, "the Storage settings").await?;
 

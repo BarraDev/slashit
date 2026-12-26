@@ -45,9 +45,8 @@ async fn one_search_narrows_the_board_and_the_list_alike() {
         let session = context.start_session("task-search").await?;
         let outcome = search_journey(session.driver()).await;
         context
-            .close_session(session, "task-search", &outcome)
-            .await?;
-        outcome
+            .close_session_with(session, "task-search", outcome)
+            .await
     }
     .await;
     context.finish(outcome);
@@ -76,7 +75,7 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
         p.open && p.focused && p.query.is_empty()
     })
     .await?;
-    ui::visible(driver, SEARCH).await?.send_keys(ESCAPE).await?;
+    ui::send_keys(&ui::visible(driver, SEARCH).await?, SEARCH, ESCAPE).await?;
     await_page(driver, "the search closed by Escape", |p| {
         !p.open && p.toggle_focused && p.titles == everything
     })
@@ -169,7 +168,7 @@ async fn search_journey(driver: &WebDriver) -> Result<()> {
         })
         .await?;
     }
-    ui::visible(driver, SEARCH).await?.send_keys(ESCAPE).await?;
+    ui::send_keys(&ui::visible(driver, SEARCH).await?, SEARCH, ESCAPE).await?;
     await_page(driver, "every task after Escape", |p| {
         !p.open && p.query.is_empty() && p.titles == everything
     })
@@ -316,8 +315,7 @@ async fn type_query(driver: &WebDriver, query: &str) -> Result<()> {
         .clear()
         .await
         .context("could not empty the search box")?;
-    input
-        .send_keys(query)
+    ui::send_keys(&input, SEARCH, query)
         .await
         .context("could not type into the search box")?;
     await_page(driver, &format!("the query {query:?}"), |p| {
@@ -327,9 +325,8 @@ async fn type_query(driver: &WebDriver, query: &str) -> Result<()> {
 }
 
 async fn press(driver: &WebDriver, selector: &str) -> Result<()> {
-    ui::visible(driver, selector)
-        .await?
-        .click()
+    let element = ui::visible(driver, selector).await?;
+    ui::click(&element, selector)
         .await
         .with_context(|| format!("could not press {selector}"))
 }

@@ -263,6 +263,19 @@ Contributions are welcome. Bugs, feature requests and open work are tracked in t
 
 Security vulnerabilities should be reported privately; see [SECURITY.md](SECURITY.md).
 
+## Sponsors
+
+<a href="https://coderabbit.ai">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/coderabbit-dark.png">
+    <img src="docs/assets/coderabbit-light.png" alt="CodeRabbit" width="180">
+  </picture>
+</a>
+
+CodeRabbit is our code review sponsor. It gives this project higher review limits for its AI pull request reviews.
+
+Thank you, CodeRabbit, for sponsoring SlashIt and increasing our review limits.
+
 ## License
 
 SlashIt is licensed under the [Mozilla Public License 2.0](LICENSE). The history of the change from Apache-2.0 is in [LICENSE-HISTORY.md](LICENSE-HISTORY.md).

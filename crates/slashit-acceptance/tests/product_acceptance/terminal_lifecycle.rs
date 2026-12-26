@@ -110,7 +110,7 @@ async fn hiding_keeps_a_terminal_running_and_closing_or_quitting_ends_it() {
         let session = context.start_session("terminal-lifecycle").await?;
         let driver = session.driver();
         create_project(driver, "Terminal Lifecycle").await?;
-        driver.refresh().await.context("could not reload the application window")?;
+        ui::refresh(driver).await.context("could not reload the application window")?;
         ui::assert_frontend_is_real(driver).await?;
         ui::visible(driver, NAV_AGENT).await?
             .click().await.context("could not open the Agent Terminals page")?;

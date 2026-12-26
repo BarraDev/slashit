@@ -112,10 +112,70 @@ creates `target/acceptance` remain available in their GitHub Actions step logs.
 
 Publication policy: the CI failure artifact is an allowlist of
 `journey-timings*.jsonl`, `*/journey-result.json`, `*/*-start-summary.json`,
-`*/coordinator-diagnostics.json`, `*/card-open-diagnostics.json` and
-`*/conversation-diagnostics.json` only. Page source, screenshots, native driver
+`*/coordinator-diagnostics.json`, `*/card-open-diagnostics.json`,
+`*/conversation-diagnostics.json`, `*/failure-summary.json` and
+`*/*-failure-diagnostics.json` only. Page source, screenshots, native driver
 status, URLs, window titles, provider logs, prompts and model answers stay on
 the runner and are not uploaded.
+
+#### Failure records for every journey
+
+A failed journey writes these without the journey doing anything:
+
+- `failure-summary.json`: the failure class, fixed words for the error, the
+  HTTP status it names, the harness's last stages (`visible`, `invoke`, recorded
+  clicks, key input, reloads and scripts, session start and the failed step, with
+  the last successful one), versions and runner. `session_records` names the
+  complete session records, and `sessions_not_recorded` those whose write failed.
+- `<session>-failure-diagnostics.json`, one per failed session, written while
+  the application is still up. A session is captured when
+  `close_session` receives a failure, and also when it is dropped without being
+  closed, which is what an early `?` does.
+- `failure-error.txt` (local only): the original error, cut after 256 KiB.
+- `<session>-driver-responses.txt` (local only): what the driver answered when
+  a diagnostic call failed, cut after 256 KiB.
+- `<label>-window.txt` (local only): the URL, the title and the raw errors of the
+  calls that captured them. The log names the file and repeats none of it.
+
+A start that fails writes a session record too, with the processes seen while it
+started and no page state.
+
+In a session record, `processes` is read from `/proc` before any WebDriver call,
+so a lost session is still recorded: each application, driver and WebKit process
+seen is `alive`,
+`zombie` (with its exit code or signal) or `gone`, and `appeared` says whether
+it was there `at_start` (after mount) or showed up `later`, with
+`first_seen_ms`. `processes_changed_during_capture` holds what differs in a
+second reading, taken after the WebDriver calls. The session looks for new renderers twice a second, so one that
+lives for less than that can be missed. `session_answer` says
+whether WebDriver still answered. `page` holds the route (the page
+rendered, not the one stored for the next start), focus, scroll,
+overlays, checked controls, mount state and the in-page probe: recent pointer
+events with their target and the element under the pointer, named keys (never
+typed characters), change and submit events, backend calls with start, end and
+outcome, and error counts. `driver_output_tail` counts failure markers in the
+provider log. `renderer_terminations` holds the reason and backend counts the
+application logged for a lost renderer. `unknowns` names what could not be established; for example the
+exit status of a process that is gone is not readable, because the harness is
+not its parent (unless it was observed as a zombie), and no core dump or kernel log is collected.
+
+The probe is installed after mount and again by `ui::visible` and `ui::invoke`,
+so it restarts after a page reload. What it held when the page was left is kept
+for the last three pages (`page.earlier_pages`). Only actions made through
+`ui::click`, `ui::send_keys` and `ui::refresh` are on the harness timeline; a
+journey that calls the driver directly leaves only the page's own events. After
+the Project click that opens a board, `active_project` on the timeline says
+whether the rail marks the `expected` Project, an `other` one or `none`, or that
+the page gave `no_answer`. A failed `ui::click` also records the driver's answer
+as `click_response`.
+
+A string from the page or driver is copied only if it is a literal in the
+frontend's source, a command the backend registers or a fixed word. Test ids
+that end in data are cut to their prefix, anything else is `unrecognized`, and
+no text, value, title, URL or message is copied. `failure_record::tests` covers this, and five controls in
+`tests/acceptance.rs` prove the capture against the real application: a stale
+element, a click that lands on an overlay, a killed renderer, a reload and an
+ordinary assertion.
 
 `card-open-diagnostics.json` is written when a journey fails because a Task's
 drawer would not open, or because the Worker Recovery new-attempt journey could
@@ -295,8 +355,9 @@ macOS and Windows so the boundary fails loudly if a `/proc` read or a
 
 ## Scope
 
-Two journeys, `app_boots_and_frontend_is_real` and `state_survives_restart`.
-They exist to prove the harness, not the product. Broader acceptance coverage
+Two journeys, `app_boots_and_frontend_is_real` and `state_survives_restart`,
+and the five failure-record controls. They exist to prove the harness, not the
+product. Broader acceptance coverage
 belongs in follow-up suites built on these primitives.
 
 [`thirtyfour`]: https://docs.rs/thirtyfour

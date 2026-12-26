@@ -64,8 +64,7 @@ async fn recovery_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("recovery").await?;
     let outcome = run_three_tasks(session.driver(), &repository).await;
-    context.close_session(session, "recovery", &outcome).await?;
-    let before = outcome?;
+    let before = context.close_session_with(session, "recovery", outcome).await?;
 
     // The application is not running. What happens next is the repository
     // owner's own doing, with Git.
@@ -73,8 +72,7 @@ async fn recovery_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("recovery-restart").await?;
     let outcome = recover(session.driver(), &agent, &repository, &root, &before, &relocated).await;
-    context.close_session(session, "recovery-restart", &outcome).await?;
-    outcome
+    context.close_session_with(session, "recovery-restart", outcome).await
 }
 
 async fn run_three_tasks(driver: &WebDriver, repository: &GitFixture) -> Result<Before> {

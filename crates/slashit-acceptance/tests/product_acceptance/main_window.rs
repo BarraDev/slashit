@@ -57,8 +57,7 @@ async fn main_window_journey(context: &TestContext) -> Result<()> {
     let fixture = Fixture::start().await?;
     let session = context.start_session("main_window").await?;
     let outcome = refusals(session.driver(), &fixture).await;
-    context.close_session(session, "main_window", &outcome).await?;
-    outcome
+    context.close_session_with(session, "main_window", outcome).await
 }
 
 async fn refusals(driver: &WebDriver, fixture: &Fixture) -> Result<()> {

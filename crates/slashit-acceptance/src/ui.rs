@@ -10,11 +10,13 @@ use serde_json::Value;
 use std::time::Duration;
 use thirtyfour::prelude::*;
 
-use crate::{DEV_URL_PREFIX, ROOT_ELEMENT};
+use crate::{diagnostics, failure_record, DEV_URL_PREFIX, ROOT_ELEMENT};
 
 /// How long to wait for an element a journey expects to appear.
 pub const ELEMENT_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(150);
+/// Short, so that reading it does not hold up a journey whose page has hung.
+const ACTIVE_PROJECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Text WebKit puts on its own failure pages. A development-profile binary
 /// with no Trunk server renders exactly one of these, and it has a `<body>`,
@@ -83,12 +85,15 @@ pub async fn assert_frontend_is_real(driver: &WebDriver) -> Result<()> {
 
 /// Locate a visible element, or fail saying which selector and how long.
 pub async fn visible(driver: &WebDriver, selector: &str) -> Result<WebElement> {
-    driver
+    failure_record::ensure_probe(driver).await;
+    let found = driver
         .query(By::Css(selector))
         .wait(ELEMENT_TIMEOUT, POLL)
         .and_displayed()
         .first()
-        .await
+        .await;
+    failure_record::stage("visible", failure_record::selector(selector), found.is_ok());
+    found
         .with_context(|| {
             format!(
                 "{selector} did not become visible within {}s (it may never have appeared, or \
@@ -96,6 +101,56 @@ pub async fn visible(driver: &WebDriver, selector: &str) -> Result<WebElement> {
                 ELEMENT_TIMEOUT.as_secs()
             )
         })
+}
+
+/// Click `element`, found by `selector`, and put the result on the timeline.
+pub async fn click(element: &WebElement, selector: &str) -> WebDriverResult<()> {
+    let clicked = element.click().await;
+    failure_record::stage("click", failure_record::selector(selector), clicked.is_ok());
+    if let Err(error) = &clicked {
+        let error = error.to_string();
+        let mut answer = failure_record::error_words(&error).join(" ");
+        if let Some(status) = failure_record::http_status(&error) {
+            answer.push_str(&format!(" status_{status}"));
+        }
+        failure_record::stage("click_response", answer, false);
+    }
+    clicked
+}
+
+/// Put on the timeline whether the rail marks `project_id` active, never which
+/// project it marks. A page that does not answer is recorded as such.
+pub async fn record_active_project(driver: &WebDriver, project_id: &str) {
+    const SCRIPT: &str = r#"
+const active = document.querySelector('[data-testid^="rail-project-"].active');
+if (!active) { return 'none'; }
+return active.getAttribute('data-testid') === 'rail-project-' + arguments[0] ? 'expected' : 'other';
+"#;
+    let reply = driver.execute(SCRIPT, vec![project_id.into()]);
+    let reply = diagnostics::bounded_within(ACTIVE_PROJECT_TIMEOUT, reply).await;
+    let seen = match reply.as_ref().ok().and_then(|r| r.json().as_str()) {
+        Some("expected") => "expected",
+        Some("other") => "other",
+        Some("none") => "none",
+        _ => "no_answer",
+    };
+    failure_record::stage("active_project", seen, seen == "expected");
+}
+
+/// Send keys to `element` and record that they were sent, never which.
+pub async fn send_keys(element: &WebElement, selector: &str, keys: &str) -> WebDriverResult<()> {
+    let sent = element.send_keys(keys).await;
+    failure_record::stage("send_keys", failure_record::selector(selector), sent.is_ok());
+    sent
+}
+
+/// Reload the window and record it. The probe keeps what it saw through the
+/// reload.
+pub async fn refresh(driver: &WebDriver) -> WebDriverResult<()> {
+    failure_record::ensure_probe(driver).await;
+    let reloaded = driver.refresh().await;
+    failure_record::stage("refresh", "window", reloaded.is_ok());
+    reloaded
 }
 
 /// What an approval control showed at one reading.
@@ -162,7 +217,11 @@ pub async fn assert_absent(driver: &WebDriver, selector: &str) -> Result<()> {
 /// webview, the IPC channel, the command registry and the backend state are
 /// all working together — not that a Rust function is callable.
 pub async fn invoke(driver: &WebDriver, command: &str, args: Value) -> Result<Value> {
-    match dispatch(driver, command, args).await? {
+    failure_record::ensure_probe(driver).await;
+    let reply = dispatch(driver, command, args).await;
+    let ok = matches!(reply, Ok(Ok(_)));
+    failure_record::stage("invoke", failure_record::command(command), ok);
+    match reply? {
         Ok(value) => Ok(value),
         Err(error) => bail!("invoke({command}) failed in the application: {error}"),
     }

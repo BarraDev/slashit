@@ -235,7 +235,7 @@ pub(super) async fn click(driver: &WebDriver, selector: &str, what: &str) -> Res
         let element = ui::visible(driver, selector)
             .await
             .with_context(|| format!("{what} is not offered"))?;
-        match element.click().await {
+        match ui::click(&element, selector).await {
             Ok(()) => return Ok(()),
             Err(error)
                 if matches!(
@@ -431,8 +431,7 @@ async fn approve_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("approve").await?;
     let outcome = approve_and_open_the_pull_request(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "approve", &outcome).await?;
-    let (executed, pr_url) = outcome?;
+    let (executed, pr_url) = context.close_session_with(session, "approve", outcome).await?;
 
     assert_persisted(&root, &executed, "pr_created")?;
     let persisted = persisted_review(&root, &executed.id)?;
@@ -446,8 +445,7 @@ async fn approve_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("approve-restart").await?;
     let outcome = still_approved_after_restart(session.driver(), &executed, &pr_url).await;
-    context.close_session(session, "approve-restart", &outcome).await?;
-    outcome
+    context.close_session_with(session, "approve-restart", outcome).await
 }
 
 pub(super) async fn approve_and_open_the_pull_request(
@@ -556,8 +554,7 @@ async fn pr_failure_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("pr-failure").await?;
     let outcome = approve_while_github_fails(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "pr-failure", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "pr-failure", outcome).await?;
 
     let persisted = persisted_review(&root, &executed.id)?;
     if persisted.status != "human_review" || persisted.entries != vec![("approved".to_string(), None)] {
@@ -570,8 +567,7 @@ async fn pr_failure_journey(context: &TestContext) -> Result<()> {
     gh.fail_pr_creation(false)?;
     let session = context.start_session("pr-retry").await?;
     let outcome = retry_after_restart(session.driver(), &gh, &executed).await;
-    context.close_session(session, "pr-retry", &outcome).await?;
-    outcome?;
+    context.close_session_with(session, "pr-retry", outcome).await?;
 
     assert_persisted(&root, &executed, "pr_created")?;
     let persisted = persisted_review(&root, &executed.id)?;
@@ -683,8 +679,7 @@ async fn no_github_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("no-github").await?;
     let outcome = approve_without_github(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "no-github", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "no-github", outcome).await?;
 
     let persisted = persisted_review(&root, &executed.id)?;
     if persisted.status != "human_review" || persisted.entries != vec![("approved".to_string(), None)] {
@@ -767,8 +762,7 @@ async fn request_changes_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("request-changes").await?;
     let outcome = send_back_with_feedback(session.driver(), &agent, &repository).await;
-    context.close_session(session, "request-changes", &outcome).await?;
-    let (executed, description) = outcome?;
+    let (executed, description) = context.close_session_with(session, "request-changes", outcome).await?;
 
     let persisted = persisted_review(&root, &executed.id)?;
     if persisted.status != "human_review" {
@@ -783,8 +777,7 @@ async fn request_changes_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("request-changes-restart").await?;
     let outcome = history_after_restart(session.driver(), &executed).await;
-    context.close_session(session, "request-changes-restart", &outcome).await?;
-    outcome
+    context.close_session_with(session, "request-changes-restart", outcome).await
 }
 
 async fn send_back_with_feedback(
@@ -899,8 +892,7 @@ async fn close_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("close").await?;
     let outcome = close_without_merging(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "close", &outcome).await?;
-    let (executed, work) = outcome?;
+    let (executed, work) = context.close_session_with(session, "close", outcome).await?;
 
     assert_persisted(&root, &executed, "done")?;
     if executed.worktree_path.exists() {
@@ -1152,8 +1144,7 @@ async fn complete_locally_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("complete-locally").await?;
     let outcome = complete_approved_changes_locally(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "complete-locally", &outcome).await?;
-    let (executed, work) = outcome?;
+    let (executed, work) = context.close_session_with(session, "complete-locally", outcome).await?;
 
     assert_persisted(&root, &executed, "done")?;
     let persisted = persisted_review(&root, &executed.id)?;
@@ -1163,8 +1154,7 @@ async fn complete_locally_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("complete-locally-restart").await?;
     let outcome = still_completed_after_restart(session.driver(), &executed, &work, &repository).await;
-    context.close_session(session, "complete-locally-restart", &outcome).await?;
-    outcome
+    context.close_session_with(session, "complete-locally-restart", outcome).await
 }
 
 async fn complete_approved_changes_locally(
@@ -1332,8 +1322,7 @@ async fn changes_scope_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("changes-scope").await?;
     let outcome = changes_scope(session.driver(), &agent, &repository).await;
-    context.close_session(session, "changes-scope", &outcome).await?;
-    outcome
+    context.close_session_with(session, "changes-scope", outcome).await
 }
 
 async fn changes_scope(driver: &WebDriver, agent: &FakeAgent, repository: &GitFixture) -> Result<()> {
@@ -1865,8 +1854,7 @@ async fn unverified_journey(context: &TestContext) -> Result<()> {
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     let session = context.start_session("human-review-unverified").await?;
     let outcome = unverified(session.driver(), &agent, &repository).await;
-    context.close_session(session, "human-review-unverified", &outcome).await?;
-    outcome
+    context.close_session_with(session, "human-review-unverified", outcome).await
 }
 
 /// The Project's repository becomes unreadable after the approval. The panel
@@ -1938,8 +1926,7 @@ async fn review_again_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("review-again").await?;
     let outcome = review_again_from_pr_created(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "review-again", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "review-again", outcome).await?;
 
     assert_persisted(&root, &executed, "human_review")?;
     let persisted = persisted_review(&root, &executed.id)?;
@@ -2023,8 +2010,7 @@ async fn review_again_refused_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("review-again-refused").await?;
     let outcome = refuse_review_again_without_a_pull_request(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "review-again-refused", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "review-again-refused", outcome).await?;
 
     assert_persisted(&root, &executed, "human_review")?;
     let persisted = persisted_review(&root, &executed.id)?;
@@ -2078,8 +2064,7 @@ async fn review_again_linked_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("review-again-linked").await?;
     let outcome = review_again_from_linked_approval(session.driver(), &agent, &gh, &repository).await;
-    context.close_session(session, "review-again-linked", &outcome).await?;
-    let executed = outcome?;
+    let executed = context.close_session_with(session, "review-again-linked", outcome).await?;
 
     assert_persisted(&root, &executed, "human_review")?;
     let persisted = persisted_review(&root, &executed.id)?;
@@ -2192,8 +2177,7 @@ async fn published_head_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("published-head").await?;
     let outcome = published_head_moved(session.driver(), &agent, &gh, &repository, &root).await;
-    context.close_session(session, "published-head", &outcome).await?;
-    outcome
+    context.close_session_with(session, "published-head", outcome).await
 }
 
 /// The pull request opens at the approved commit A, so the approval covers it.

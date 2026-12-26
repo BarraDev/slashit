@@ -27,10 +27,9 @@ async fn manual_review_journey(context: &TestContext) -> Result<()> {
 
     let session = context.start_session("manual-review").await?;
     let outcome = run_manually(session.driver(), &repository).await;
-    context
-        .close_session(session, "manual-review", &outcome)
+    let executed = context
+        .close_session_with(session, "manual-review", outcome)
         .await?;
-    let executed = outcome?;
 
     // One coding run, and no review of any kind: the reviewer and the
     // review-fix agent are both absent.

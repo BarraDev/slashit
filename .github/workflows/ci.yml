@@ -366,8 +366,8 @@ jobs:
       # Artifact names carry the shard ID so three concurrent jobs cannot
       # overwrite each other's evidence. Shard 2 may contain harness evidence.
       # Only sanitized records are published: the timing index, each failed
-      # journey's result, the start-failure summary, and a failed Coordinator
-      # journey's counts-only diagnostics. Page source, screenshots, native
+      # journey's result, failure summary and session records, the start-failure
+      # summary, and the journey-specific diagnostics. Page source, screenshots, native
       # driver status, URLs, provider logs, prompts and answers stay on the
       # runner. Keep this an allowlist; see crates/slashit-acceptance/README.md.
       - name: Preserve failure evidence
@@ -382,6 +382,8 @@ jobs:
             target/acceptance/*/coordinator-diagnostics.json
             target/acceptance/*/card-open-diagnostics.json
             target/acceptance/*/conversation-diagnostics.json
+            target/acceptance/*/failure-summary.json
+            target/acceptance/*/*-failure-diagnostics.json
           if-no-files-found: warn
           retention-days: 7
 

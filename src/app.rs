@@ -101,6 +101,12 @@ fn clear_persisted_selected_project() {
     }
 }
 
+/// Whether the Workspace's own page is shown instead of `page`. Global pages
+/// stay reachable from Workspace context.
+fn shows_workspace_home(page: &str, in_workspace: bool) -> bool {
+    in_workspace && page != "settings" && page != "mcp"
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     // Restore last selected page from localStorage
@@ -259,7 +265,20 @@ pub fn App() -> impl IntoView {
             // in the window and owns its own scrolling instead of pushing the
             // page taller; a page taller than this still overflows and is
             // scrolled by AppLayout's `main`, as before.
-            <div class="content h-full min-h-0">
+            //
+            // `data-page` names the page rendered here. The persisted page can
+            // differ from it, so desktop acceptance diagnostics read this.
+            <div
+                class="content h-full min-h-0"
+                data-page=move || {
+                    let page = current_page.get();
+                    if shows_workspace_home(&page, !selected_workspace.get().is_empty()) {
+                        "workspace_home".to_string()
+                    } else {
+                        page
+                    }
+                }
+            >
                 {
                     let current_page = current_page;
                     let selected_project = selected_project;
@@ -270,7 +289,7 @@ pub fn App() -> impl IntoView {
                         // stale selection is never shown as the current Project.
                         let page = current_page.get();
                         let in_workspace = !selected_workspace.get().is_empty();
-                        if in_workspace && page != "settings" && page != "mcp" {
+                        if shows_workspace_home(&page, in_workspace) {
                             return view! {
                                 <WorkspaceHome
                                     workspace_id=selected_workspace

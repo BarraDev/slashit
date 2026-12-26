@@ -434,8 +434,7 @@ async fn project_conversation_shows_the_run_an_approval_started() {
         if steps.is_err() {
             capture_execution_evidence(driver, context.artifacts_dir(), &project_id, &task_id, &agent).await;
         }
-        context.close_session(session, "execution", &steps).await?;
-        steps?;
+        context.close_session_with(session, "execution", steps).await?;
 
         // 3. After a restart the card is rebuilt from the Task record, and no run is replayed.
         let restarted = context.start_session("execution-restart").await?;
@@ -567,10 +566,11 @@ async fn a_coordinator_reply_renders_markdown_and_a_human_message_stays_literal(
 /// The last page is restored on reload, so a restarted session may already be
 /// on this page and must not be expected to land on the board.
 pub(super) async fn open_conversations(driver: &WebDriver, project_id: &str) -> Result<()> {
-    driver.refresh().await.context("could not reload the application window")?;
+    ui::refresh(driver).await.context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
-    ui::visible(driver, &format!("[data-testid=\"rail-project-{project_id}\"]")).await?
-        .click().await.context("could not select the project in the rail")?;
+    let row = format!("[data-testid=\"rail-project-{project_id}\"]");
+    ui::click(&ui::visible(driver, &row).await?, &row).await
+        .context("could not select the project in the rail")?;
     // Hold the formerly racy state: the pointer on a fully expanded rail, whose
     // overlay covers the navigation item. `open_nav` must still get through.
     await_rail(driver, "return rail.classList.contains('expanded') && rail.getBoundingClientRect().width >= 180;").await?;
@@ -593,7 +593,8 @@ async fn await_board_task_title(driver: &WebDriver, title: &str) -> Result<()> {
 /// and wait for the rail to be back at its collapsed width first.
 pub(super) async fn open_nav(driver: &WebDriver, page: &str, landmark: &str) -> Result<()> {
     release_rail(driver).await?;
-    ui::visible(driver, &format!("[data-testid=\"nav-{page}\"]")).await?.click().await
+    let item = format!("[data-testid=\"nav-{page}\"]");
+    ui::click(&ui::visible(driver, &item).await?, &item).await
         .with_context(|| format!("could not open the {page} page"))?;
     ui::visible(driver, landmark).await.with_context(|| format!("the {page} page did not render {landmark}"))?;
     Ok(())
@@ -602,8 +603,9 @@ pub(super) async fn open_nav(driver: &WebDriver, page: &str, landmark: &str) -> 
 /// Move the pointer off the Project Rail and wait until it has collapsed.
 async fn release_rail(driver: &WebDriver) -> Result<()> {
     let main = ui::visible(driver, "main").await?;
-    driver.action_chain().move_to_element_center(&main).perform().await
-        .context("could not move the pointer off the project rail")?;
+    let moved = driver.action_chain().move_to_element_center(&main).perform().await;
+    failure_record::stage("pointer_move", "other_selector", moved.is_ok());
+    moved.context("could not move the pointer off the project rail")?;
     await_rail(driver, "return !rail.classList.contains('expanded') && rail.getBoundingClientRect().width <= 48;").await
 }
 
@@ -627,8 +629,8 @@ async fn send_message(driver: &WebDriver, message: &str, expected: &str) -> Resu
 
 async fn submit_message(driver: &WebDriver, message: &str) -> Result<()> {
     let input = ui::visible(driver, INPUT).await?;
-    input.send_keys(message).await?;
-    ui::visible(driver, SEND).await?.click().await?;
+    ui::send_keys(&input, INPUT, message).await?;
+    ui::click(&ui::visible(driver, SEND).await?, SEND).await?;
     Ok(())
 }
 
