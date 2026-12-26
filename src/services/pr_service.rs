@@ -223,6 +223,10 @@ pub struct AddressPrReviewOptions {
     pub auto_push: bool,
     #[serde(default)]
     pub dry_run: bool,
+    /// Make completed fixes that no commit can be shown to carry again. Only
+    /// the person asks for it; Apply never repeats them by itself.
+    #[serde(default)]
+    pub remake_unproven: bool,
 }
 
 pub async fn address_pr_review(
@@ -393,11 +397,33 @@ pub async fn sync_pr_review_replies(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
-/// The lifecycle stage of each approved Fix, read now. Read-only: it changes no
-/// record, and only `sync_pr_review_replies` posts.
-pub async fn get_pr_reply_stages(task_id: String) -> Result<Vec<FixReplyStage>, String> {
+/// A fix a read found on the pull request, and the commit it was found in.
+/// Mirrors `commands::pr::VerifiedFix`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct VerifiedFix {
+    pub comment_id: Option<u64>,
+    pub commit: String,
+}
+
+/// The stored plan after a reconciliation, and each approved Fix's stage as the
+/// same read showed it. Mirrors `commands::pr::ReconciledPrReview`.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ReconciledPrReview {
+    pub plan: crate::models::task::PrReviewPlan,
+    pub reply_stages: Vec<FixReplyStage>,
+    /// The fixes this read itself found on the pull request.
+    pub verified: Vec<VerifiedFix>,
+    /// Why the pull request could not be checked. `plan` then holds what an
+    /// earlier check recorded.
+    pub refusal: Option<String>,
+}
+
+/// Makes the stored plan agree with the task branch and the pull request as they
+/// are now. It runs no agent and commits, pushes and posts nothing. `None` when
+/// the Task has no plan for its pull request.
+pub async fn reconcile_pr_review_fixes(task_id: String) -> Result<Option<ReconciledPrReview>, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
-    let response = invoke("get_pr_reply_stages", args).await?;
+    let response = invoke("reconcile_pr_review_fixes", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
@@ -653,6 +679,7 @@ mod tests {
         let options: AddressPrReviewOptions = serde_json::from_str("{}").unwrap();
         assert!(!options.auto_push);
         assert!(!options.dry_run);
+        assert!(!options.remake_unproven);
     }
 
     #[test]

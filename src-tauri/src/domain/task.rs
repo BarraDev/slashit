@@ -2213,6 +2213,13 @@ pub struct PrReviewItem {
     /// fix was made from; this records which commit holds the fix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_commit: Option<String>,
+    /// True when `fix_commit` was found again in the branch's history after its
+    /// record was lost. That proves which commit holds the fix, not that the
+    /// history under it may be published, so Auto-push never pushes it: only a
+    /// person's explicit Publish to PR does. It is set and cleared together
+    /// with `fix_commit`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_recovered: bool,
     /// What this item's fix agent changed in the checkout: the trees before
     /// and after its run. It is the evidence behind every claim that the fix
     /// is delivered, so it is kept for as long as the item stands behind a
@@ -2221,12 +2228,12 @@ pub struct PrReviewItem {
     /// remote branch as refreshed at that moment (a later commit may have
     /// overwritten or reverted it, whatever the ancestry says). The change is
     /// found by its content, not its path, so later unrelated edits keep the
-    /// proof, including edits to other parts of the same file. An overlapping
-    /// edit removes it, and so does one that merely moves the hunk, such as a
-    /// line inserted above it: the change must still sit where it was made.
+    /// proof, including edits to other parts of the same file that move the
+    /// change's lines down or up. An edit that overlaps the change or its
+    /// immediate context removes it.
     /// A false negative is acceptable and a false positive is not. The trees
     /// are ordinary unreferenced Git objects, so once Git prunes them the
-    /// proof is unavailable and the fix is made again.
+    /// proof is unavailable and the fix counts as unproven.
     ///
     /// It is dropped when no commit can carry it: a commit or a finding of
     /// nothing to commit weighed it and it was not there, or the remote
@@ -2290,8 +2297,9 @@ impl PrReviewItem {
     /// or without a commit named: every fix a build from before #96 saved, an
     /// agent that changed nothing, and a fix whose change was found missing
     /// from the commit that took the checkout. Nothing can prove it reached
-    /// the pull request, so it never gets a reply; an Apply makes it again
-    /// once, rather than leaving it stuck.
+    /// the pull request, so it never gets a reply. An Apply makes it again
+    /// only when a person asks for that (`remake_unproven`), because the fix
+    /// may already be in the branch.
     pub fn fix_has_no_provenance(&self) -> bool {
         self.fix_done && self.fix_effect.is_none()
     }

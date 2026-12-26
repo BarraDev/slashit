@@ -107,10 +107,6 @@ const READ_ONLY: &[&str] = &[
     "get_issue",
     "get_prs",
     "get_pr",
-    // Reads the reply stages from a copy of the plan and the remote branch. It
-    // persists no Task state and changes nothing on GitHub; its only local write is
-    // the Task branch's remote-tracking reference, a cache (see READ_ONLY above).
-    "get_pr_reply_stages",
     "check_acli_available",
     "check_github_availability",
     "list_jira_projects",

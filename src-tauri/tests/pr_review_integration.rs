@@ -415,6 +415,7 @@ async fn dry_run_invokes_claude_only_no_gh_no_push() {
     let opts = AddressPrReviewOptions {
         auto_push: true,   // must be ignored in dry-run
         dry_run: true,
+        remake_unproven: true,
     };
 
         let ledger = env.ledger_for(&task);
@@ -480,6 +481,7 @@ async fn full_apply_publishes_no_reply_and_leaves_it_for_sync() {
     let opts = AddressPrReviewOptions {
         auto_push: true,
         dry_run: false,
+        remake_unproven: true,
     };
 
         let ledger = env.ledger_for(&task);
@@ -617,6 +619,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         },
@@ -638,6 +641,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         },
@@ -659,6 +663,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         },
@@ -796,7 +801,7 @@ async fn a_non_collaborator_fix_is_applied_only_after_the_user_approves_it() {
         .status()
         .expect("run git")
         .success());
-    let opts = AddressPrReviewOptions { auto_push: true, dry_run: false };
+    let opts = AddressPrReviewOptions { auto_push: true, dry_run: false, remake_unproven: true };
     let ledger = env.ledger_for(&task);
     let err = address_pr_review_inner(
         task.clone(), env.working_dir_str(), merged.clone(), opts.clone(), no_progress(), never_cancelled(), ledger)
@@ -854,6 +859,7 @@ async fn empty_approved_set_returns_error_and_does_not_call_claude() {
     let opts = AddressPrReviewOptions {
         auto_push: false,
         dry_run: false,
+        remake_unproven: true,
     };
 
     let ledger = env.ledger_for(&task);
@@ -919,6 +925,7 @@ fn create_test_two_fix_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         },
@@ -940,6 +947,7 @@ fn create_test_two_fix_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         },
@@ -976,6 +984,7 @@ async fn per_item_apply_invokes_claude_per_fix_and_emits_progress_events() {
     let opts = AddressPrReviewOptions {
         auto_push: false,
         dry_run: false,
+        remake_unproven: true,
     };
 
     let captured: std::sync::Arc<StdMutex<Vec<PrReviewProgress>>> =
@@ -1040,6 +1049,7 @@ async fn rerunning_apply_does_not_make_a_delivered_fix_again() {
     let opts = AddressPrReviewOptions {
         auto_push: true,
         dry_run: false,
+        remake_unproven: true,
     };
 
     // Round 1
@@ -1104,6 +1114,7 @@ async fn rerunning_apply_with_a_pending_reply_skips_claude_and_leaves_the_reply_
     let opts = AddressPrReviewOptions {
         auto_push: false,
         dry_run: false,
+        remake_unproven: true,
     };
 
         let ledger = env.ledger_for(&task);
@@ -1119,7 +1130,7 @@ async fn rerunning_apply_with_a_pending_reply_skips_claude_and_leaves_the_reply_
     assert_eq!(result.replies_posted, 0);
     assert!(!updated_plan.items[0].reply_posted, "the reply waits for approval");
     assert!(
-        result.agent_summary.contains("fix already on disk"),
+        result.agent_summary.contains("fix already made, not made again"),
         "summary should note the reused fix, got: {}",
         result.agent_summary,
     );
@@ -1422,7 +1433,7 @@ async fn an_unpushed_fix_gets_no_reply_from_apply_or_sync() {
         .expect("run git");
     assert!(status.success());
     let (task, plan) = create_test_pr_review_setup();
-    let opts = AddressPrReviewOptions { auto_push: false, dry_run: false };
+    let opts = AddressPrReviewOptions { auto_push: false, dry_run: false, remake_unproven: true };
 
         let ledger = env.ledger_for(&task);
     let (result, mut plan) =
@@ -1634,7 +1645,7 @@ async fn apply_reruns_the_fix_for_a_comment_edited_after_the_apply_that_fixed_it
     plan.comments[0].updated_at = Some(applied_at + chrono::Duration::seconds(60));
     // What `address_pr_review` does before every apply.
     plan.backfill_lifecycle_from_last_apply();
-    let opts = AddressPrReviewOptions { auto_push: false, dry_run: false };
+    let opts = AddressPrReviewOptions { auto_push: false, dry_run: false, remake_unproven: true };
 
         let ledger = env.ledger_for(&task);
     let (result, _plan) =

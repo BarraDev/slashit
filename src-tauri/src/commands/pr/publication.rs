@@ -1312,6 +1312,7 @@ mod orchestration {
                 fix_done: true,
                 fix_uncommitted: true,
                 fix_commit: Some(commit.to_string()),
+                fix_commit_recovered: false,
                 fix_effect: Some(effect),
                 proposed_change_override: None,
                 reply_posted: false,
