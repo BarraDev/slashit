@@ -397,12 +397,22 @@ pub async fn sync_pr_review_replies(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+/// A fix a read found on the pull request, and the commit it was found in.
+/// Mirrors `commands::pr::VerifiedFix`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct VerifiedFix {
+    pub comment_id: Option<u64>,
+    pub commit: String,
+}
+
 /// The stored plan after a reconciliation, and each approved Fix's stage as the
 /// same read showed it. Mirrors `commands::pr::ReconciledPrReview`.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ReconciledPrReview {
     pub plan: crate::models::task::PrReviewPlan,
     pub reply_stages: Vec<FixReplyStage>,
+    /// The fixes this read itself found on the pull request.
+    pub verified: Vec<VerifiedFix>,
     /// Why the pull request could not be checked. `plan` then holds what an
     /// earlier check recorded.
     pub refusal: Option<String>,

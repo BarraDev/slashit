@@ -3035,13 +3035,19 @@ pub async fn address_pr_review_inner(
     // not pending work, so it is made again only when the person asks for that
     // (`remake_unproven`), never on load or backfill: the new fix is committed
     // and recorded like any other, and a reply waits for that commit to be on
-    // the remote.
-    if options.remake_unproven {
-        for &idx in &approved_indices {
-            let item = &mut updated_plan.items[idx];
-            if item.fix_has_no_provenance() && !item.reply_posted {
-                item.fix_done = false;
-            }
+    // the remote. A dry run only previews these: its plan keeps saying they are
+    // made.
+    let remade: Vec<usize> = approved_indices
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            let item = &updated_plan.items[idx];
+            options.remake_unproven && item.fix_has_no_provenance() && !item.reply_posted
+        })
+        .collect();
+    if !options.dry_run {
+        for &idx in &remade {
+            updated_plan.items[idx].fix_done = false;
         }
     }
 
@@ -3111,8 +3117,9 @@ pub async fn address_pr_review_inner(
         });
 
         // --- Dry-run path: agent only, never touch plan state -----------------
-        // A preview covers what an Apply would make, so not a completed fix.
-        if options.dry_run && !item.fix_done {
+        // A preview covers what an Apply would make, so not a completed fix
+        // unless it was asked to be made again.
+        if options.dry_run && (!item.fix_done || remade.contains(&orig_idx)) {
             let single = vec![&item];
             let prompt = build_review_fix_prompt(
                 &task,
@@ -3791,16 +3798,19 @@ pub async fn address_pr_review_inner(
                 });
                 push_error = Some(error);
             }
-            // Which commit carries which fix is durable before anything is
-            // published: a push whose attribution is lost on a restart cannot be
-            // told from one that never happened.
-            if committed_ok {
-                if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
-                    committed_ok = false;
-                    push_error = Some(format!(
-                        "the review fixes were committed, but {e}, so nothing was pushed"
-                    ));
-                }
+        }
+
+        // Which commit carries which fix is durable before anything is
+        // published: a push whose attribution is lost on a restart cannot be
+        // told from one that never happened. Saved before every push, not only
+        // after a commit made here: a commit found again above, or one whose
+        // record an earlier Apply failed to save, is known in memory alone.
+        if committed_ok && (!uncommitted.is_empty() || options.auto_push) {
+            if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                committed_ok = false;
+                push_error = Some(format!(
+                    "the review fixes are committed, but {e}, so nothing was pushed. Apply again to retry"
+                ));
             }
         }
 
@@ -4596,12 +4606,22 @@ async fn sync_working_dir(state: &crate::AppState, task_uuid: Uuid) -> Result<St
     }
 }
 
+/// A fix a read found on the pull request, and the commit it was found in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerifiedFix {
+    pub comment_id: Option<u64>,
+    pub commit: String,
+}
+
 /// The stored review plan as it stands after [`reconcile_pr_review_fixes`], and
 /// the lifecycle stage of each approved Fix as the same read showed it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ReconciledPrReview {
     pub plan: PrReviewPlan,
     pub reply_stages: Vec<FixReplyStage>,
+    /// The fixes this read found on the pull request, each with the commit that
+    /// carries it. Nothing recorded earlier is in here.
+    pub verified: Vec<VerifiedFix>,
     /// Why this read could not establish what the pull request holds. The plan
     /// then keeps what an earlier read recorded, which is not confirmed now.
     pub refusal: Option<String>,
@@ -4669,6 +4689,13 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         }
     }
     let reply_stages = fix_reply_stages(&plan, task.pr_publication.as_ref(), &read.verified);
+    let verified = plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| read.verified.contains(idx))
+        .filter_map(|(_, i)| Some(VerifiedFix { comment_id: i.comment_id, commit: i.fix_commit.clone()? }))
+        .collect();
 
     let mut settled = stored.clone();
     for (item, seen) in settled.items.iter_mut().zip(&plan.items) {
@@ -4701,7 +4728,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, settled.clone())
             .await?;
     }
-    Ok(Some(ReconciledPrReview { plan: settled, reply_stages, refusal: read.refusal }))
+    Ok(Some(ReconciledPrReview { plan: settled, reply_stages, verified, refusal: read.refusal }))
 }
 
 /// Core logic of `sync_pr_review_replies` without a store, for tests that do

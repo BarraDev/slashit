@@ -34,8 +34,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Each fix now shows whether it is local, committed, being published, refused,
   unconfirmed, of unknown commit, or verified on the pull request. A reply that
   cannot be posted yet is listed with the reason instead of being selectable.
-  When the pull request cannot be read, the dialog says why and no longer shows
-  a fix as verified from an earlier check.
+  When the pull request cannot be read, the dialog says why, no longer shows a
+  fix as verified from an earlier check, and offers no reply to post.
 - The fixes made during an Apply, and the commit that carries them, are saved
   as they happen and before anything is pushed. A commit whose record was lost
   is found again when the review is opened, and is never guessed.

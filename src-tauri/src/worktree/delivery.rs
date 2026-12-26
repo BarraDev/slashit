@@ -118,8 +118,9 @@ pub enum Survival {
 /// the hunk positions the agent's change had, or those positions moved by
 /// exactly the lines other edits added or removed above them. A move counts
 /// only when the diff from the agent's tree to the commit leaves every line of
-/// the hunk, its context included, untouched ([`shifted_markers`]). A hunk that
-/// only fits somewhere else in the file therefore does not count. The
+/// the hunk, its context included, untouched, and carries no line from one side
+/// of the hunk to the other ([`shifted_markers`]). A hunk that only fits
+/// somewhere else in the file therefore does not count. The
 /// positions are compared from the diffs themselves, never from what Git
 /// prints in words, so the user's language cannot loosen the rule. Fixes that
 /// share a file but not its hunks are both present, also when one of them moves
@@ -288,7 +289,8 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
                 )
                 .await;
                 let Some(since) = since.filter(|o| o.status.success()) else { return Survival::Unknown };
-                if shifted_markers(&made, &hunk_markers(&since.stdout)).as_ref() != Some(&found) {
+                let moved = edits_of(&since.stdout).and_then(|since| shifted_markers(&made, &since));
+                if moved.as_ref() != Some(&found) {
                     return Survival::Absent;
                 }
             }
@@ -317,12 +319,48 @@ fn marker_ranges(marker: &str) -> Option<((i64, i64), (i64, i64))> {
     Some((range(old)?, range(new)?))
 }
 
-/// Where the hunks `made` (in the agent's tree) are after the edits `since`, a
-/// diff without context from that tree to a commit. `None` when any of those
-/// edits touches a line of a hunk or its context, or falls between two of its
-/// lines, so the hunk was not merely moved.
-fn shifted_markers(made: &[String], since: &[String]) -> Option<Vec<String>> {
-    let since: Vec<_> = since.iter().map(|m| marker_ranges(m)).collect::<Option<_>>()?;
+/// One hunk of a diff without context: where its removed lines were, how many
+/// lines it adds, and the text of both. Blank lines are left out of the text and
+/// the rest is trimmed, since it only serves to recognize a line put elsewhere.
+struct Edit {
+    removed_at: (i64, i64),
+    added_len: i64,
+    removed: Vec<String>,
+    added: Vec<String>,
+}
+
+/// The hunks of `patch`, a diff of one path without context.
+fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
+    let mut edits: Vec<Edit> = Vec::new();
+    for line in String::from_utf8_lossy(patch).lines() {
+        if line.starts_with("@@ -") {
+            let (removed_at, (_, added_len)) = marker_ranges(line.split(" @@").next().unwrap_or(line))?;
+            edits.push(Edit { removed_at, added_len, removed: Vec::new(), added: Vec::new() });
+        } else if let Some(edit) = edits.last_mut() {
+            let (side, text) = match line.as_bytes().first() {
+                Some(b'-') => (&mut edit.removed, line[1..].trim()),
+                Some(b'+') => (&mut edit.added, line[1..].trim()),
+                _ => continue,
+            };
+            if !text.is_empty() {
+                side.push(text.to_string());
+            }
+        }
+    }
+    Some(edits)
+}
+
+/// Where the hunks `made` (in the agent's tree) are after the edits `since`,
+/// from that tree to a commit. `None` when any of those edits touches a line of
+/// a hunk or its context, or falls between two of its lines, so the hunk was not
+/// merely moved.
+///
+/// `None` as well when a line is removed on one side of a hunk and added on the
+/// other. A diff shows a block that was moved past other lines as those lines
+/// moved past the block whenever the block is the larger of the two, so the
+/// untouched hunk may be the very thing that was relocated. Which of them moved
+/// cannot be told, and the location is refused.
+fn shifted_markers(made: &[String], since: &[Edit]) -> Option<Vec<String>> {
     let text = |start: i64, len: i64| if len == 1 { start.to_string() } else { format!("{start},{len}") };
     made.iter()
         .map(|marker| {
@@ -333,14 +371,26 @@ fn shifted_markers(made: &[String], since: &[String]) -> Option<Vec<String>> {
             }
             let last = start + len - 1;
             let mut shift = 0;
-            for &((at, removed), (_, added)) in &since {
+            let (mut above, mut below) = (Vec::new(), Vec::new());
+            for edit in since {
+                let ((at, removed), added) = (edit.removed_at, edit.added_len);
                 // A range of no lines names the line it follows.
                 let (first, end) = if removed == 0 { (at + 1, at) } else { (at, at + removed - 1) };
                 if end < start && first <= start {
                     shift += added - removed;
+                    above.push(edit);
                 } else if first <= last {
                     return None;
+                } else {
+                    below.push(edit);
                 }
+            }
+            let crossed = |from: &[&Edit], to: &[&Edit]| {
+                let put: std::collections::HashSet<&String> = to.iter().flat_map(|e| &e.added).collect();
+                from.iter().flat_map(|e| &e.removed).any(|line| put.contains(line))
+            };
+            if crossed(&above, &below) || crossed(&below, &above) {
+                return None;
             }
             Some(format!("@@ -{} +{}", text(old_start + shift, old_len), text(start + shift, len)))
         })
@@ -627,10 +677,48 @@ mod tests {
         assert!(!survives(&work, &effect, &commit).await);
     }
 
+    /// The relocated block is larger than what it was moved past, so Git keeps
+    /// the block in place and shows the smaller part removed on one side of it
+    /// and added on the other. That is not an edit that merely moved the change.
+    #[tokio::test]
+    async fn a_large_block_relocated_past_a_smaller_part_is_not_present() {
+        let (_tmp, work) = checkout_with_origin();
+        let base = numbered(1..=40);
+        let fixed = base.replace("line 30\n", "fixed 30\n");
+        let block = numbered(11..=35).replace("line 30\n", "fixed 30\n");
+        for (label, relocated) in [
+            ("up", format!("{block}{}{}", numbered(1..=10), numbered(36..=40))),
+            ("down", format!("{}{}{block}", numbered(1..=10), numbered(36..=40))),
+        ] {
+            std::fs::write(work.join("f"), &base).unwrap();
+            git(&work, &["add", "-A"]);
+            git(&work, &["commit", "-q", "-m", "base file"]);
+            let effect = effect_of(&work, |w| std::fs::write(w.join("f"), &fixed).unwrap()).await;
+            std::fs::write(work.join("f"), &relocated).unwrap();
+            git(&work, &["add", "-A"]);
+            git(&work, &["commit", "-q", "-m", label]);
+            let commit = git(&work, &["rev-parse", "HEAD"]);
+            let since = git(&work, &["diff-tree", "-p", "-U0", &effect.1, &commit, "--", "f"]);
+            assert!(!since.contains("fixed 30"), "Git leaves the block alone, {label}: {since}");
+            assert!(!survives(&work, &effect, &commit).await, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_line_carried_past_the_hunk_makes_its_location_ambiguous() {
+        let made = vec!["@@ -10,7 +10,8".to_string()];
+        let since = |patch: &str| shifted_markers(&made, &edits_of(patch.as_bytes()).unwrap());
+        assert_eq!(since("@@ -2,2 +1,0 @@\n-a\n-b\n@@ -20,0 +19,2 @@\n+a\n+b\n"), None, "moved below");
+        assert_eq!(since("@@ -1,0 +2 @@\n+  a\n@@ -20 +20,0 @@\n-a\n"), None, "moved above, indented");
+        let shifted = Some(vec!["@@ -8,7 +8,8".to_string()]);
+        assert_eq!(since("@@ -2,2 +1,0 @@\n-a\n-b\n@@ -20,0 +19,2 @@\n+c\n+d\n"), shifted, "unrelated edits");
+        assert_eq!(since("@@ -2,2 +1,0 @@\n-a\n-\n@@ -20,0 +19,2 @@\n+\n+d\n"), shifted, "a blank line says nothing");
+    }
+
     #[test]
     fn markers_shift_only_past_edits_that_leave_the_hunk_alone() {
         let made = vec!["@@ -10,7 +10,8".to_string()];
-        let since = |m: &[&str]| shifted_markers(&made, &m.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let since = |m: &[&str]| shifted_markers(&made, &edits_of(m.join("\n").as_bytes()).unwrap());
         assert_eq!(since(&["@@ -3,0 +4,2"]), Some(vec!["@@ -12,7 +12,8".to_string()]));
         assert_eq!(since(&["@@ -9,0 +10"]), Some(vec!["@@ -11,7 +11,8".to_string()]), "just above");
         assert_eq!(since(&["@@ -8,2 +7,0"]), Some(vec!["@@ -8,7 +8,8".to_string()]));

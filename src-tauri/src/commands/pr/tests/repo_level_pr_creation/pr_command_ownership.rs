@@ -6891,6 +6891,36 @@ async fn a_dry_run_over_unexplained_edits_is_not_refused() {
     .expect("a dry run is not refused");
 }
 
+/// Previewing a completed fix that was asked to be made again runs the agent on
+/// it, and the returned plan still says that the fix is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_remake_previews_a_completed_fix_without_reopening_it() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install_changing_nothing(&repo.remote);
+    let (state, _tmp) = build_test_state().await;
+    let (task, mut plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    plan.items[0].fix_done = true;
+    assert!(plan.items[0].fix_has_no_provenance());
+    for (remake_unproven, runs) in [(false, 0), (true, 1)] {
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (result, returned) = address_pr_review_inner(
+            task.clone(),
+            worktree.to_str().unwrap().to_string(),
+            plan.clone(),
+            AddressPrReviewOptions { auto_push: false, dry_run: true, remake_unproven },
+            no_progress(),
+            cancel_rx,
+            crate::review_fix_residue::Ledger::of(&state),
+        )
+        .await
+        .expect("a preview reports per item");
+        assert_eq!(claude.runs(), runs, "{result:?}");
+        assert_eq!(returned, plan, "a preview changes nothing");
+    }
+}
+
 /// A fix committed and pushed by an earlier apply is not
 /// committed again: a later apply whose own fix agent fails part
 /// way commits and pushes nothing, and its partial edit stays
@@ -12346,6 +12376,8 @@ async fn a_lost_commit_record_is_reconciled_once_and_delivery_only_from_the_remo
     let published = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
     assert!(published.plan.items.iter().all(|i| !i.fix_uncommitted && !i.reply_posted), "{published:?}");
     assert_eq!(published.refusal, None);
+    let found: Vec<_> = published.verified.iter().map(|f| (f.comment_id, f.commit.clone())).collect();
+    assert_eq!(found, vec![(Some(1), tip.clone()), (Some(2), tip.clone())]);
     assert_eq!(claude.runs(), runs);
 
     // A read that fails later keeps the record, and says it is not confirmed.
@@ -12353,10 +12385,65 @@ async fn a_lost_commit_record_is_reconciled_once_and_delivery_only_from_the_remo
     let unread = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
     assert_eq!(unread.plan, published.plan);
     assert!(unread.refusal.is_some(), "{unread:?}");
+    assert!(unread.verified.is_empty(), "an earlier check is not this one: {unread:?}");
     let tasks = state.task.tasks.read().await;
     assert_eq!(tasks[&task.id].human_review, approvals, "publication is not an approval");
     assert_eq!(tasks[&task.id].pr_review_plan.as_ref(), Some(&published.plan));
     assert_eq!(plan.items.len(), published.plan.items.len());
+}
+
+/// A commit whose record was lost is found again, but that finding cannot be
+/// saved. Nothing is pushed then, nor by a later Apply that knows the commit from
+/// memory alone. Once a save succeeds, the same commit is pushed once, no fix is
+/// made or committed again, and the approval history is untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_attribution_save_is_never_followed_by_a_push() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, mut plan) =
+        apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj.clone(), false).await;
+    let tip = git(&worktree, &["rev-parse", "task-branch"]);
+    let runs = claude.runs();
+    plan.items.iter_mut().for_each(|i| i.fix_commit = None);
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone())
+        .await
+        .unwrap();
+    let approvals = state.task.tasks.read().await[&task.id].human_review.clone();
+
+    let fault = slashit_durable_fs::fault::fail_every(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    for attempt in ["found again", "known from memory"] {
+        let (result, returned) =
+            apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+        plan = returned;
+        assert!(!result.pushed, "{attempt}: {result:?}");
+        let error = result.push_error.as_deref().unwrap_or_default();
+        assert!(error.contains("could not be saved") && error.contains("nothing was pushed"), "{attempt}: {error}");
+        assert_eq!(repo.remote_has_branch("task-branch"), None, "{attempt}");
+        assert!(plan.items.iter().all(|i| i.fix_commit.as_deref() == Some(tip.as_str())), "{attempt}: {plan:?}");
+        let on_disk = stored_plan_after_restart(&state, &task).await;
+        assert!(on_disk.items.iter().all(|i| i.fix_commit.is_none()), "{attempt}: {on_disk:?}");
+    }
+    drop(fault);
+
+    let (resumed, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+    assert!(resumed.pushed, "{resumed:?}");
+    assert_eq!(git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]), tip);
+    let on_disk = stored_plan_after_restart(&state, &task).await;
+    assert!(on_disk.items.iter().all(|i| i.fix_commit.as_deref() == Some(tip.as_str())), "{on_disk:?}");
+
+    let (again, _) = apply_on_board(&state, &task, plan, &worktree, no_jj, true).await;
+    assert!(!again.pushed && again.push_error.is_none(), "nothing is owed any more: {again:?}");
+    assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), tip, "no other commit is made");
+    assert_eq!(claude.runs(), runs, "no fix is made again");
+    assert_eq!(state.task.tasks.read().await[&task.id].human_review, approvals);
 }
 
 /// An instruction is saved while the pull request is being read, and the read

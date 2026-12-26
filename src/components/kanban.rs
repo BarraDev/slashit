@@ -27,6 +27,7 @@ use crate::services::task_run_service::{get_live_runs, listen_agent_events_with_
 use crate::components::markdown::render_safe_markdown;
 use crate::services::clipboard_service::write_text;
 use crate::components::pr_publication::PublishToPrPanel;
+use crate::services::pr_service::{ReconciledPrReview, VerifiedFix};
 use crate::services::{reorder_task, queue_service, promoted_message, run_queued_task, RunNowOutcome,get_task_diff, get_task_diff_stat, analyze_pr_comments, address_pr_review, sync_pr_review_replies, ApprovedPublicReply, discuss_pr_review_questions, save_pr_review_instructions, attest_pr_review_fix_tests, find_pr_candidates, link_existing_pr, get_pr_push_recovery, recover_private_email_and_create_pr, refresh_task_pr_state, AddressPrReviewOptions, PrCandidate, PrPushRecoveryPlan};
 use uuid::Uuid;
 use std::collections::{HashMap, HashSet};
@@ -1291,9 +1292,30 @@ struct PrReviewDialog {
 enum DeliveryCheck {
     /// Not read yet.
     Reading,
-    Confirmed,
+    /// Read, and accepted for the analysis shown. Holds the fixes that read
+    /// itself found on the pull request.
+    Confirmed(Vec<VerifiedFix>),
     /// The read failed, for this reason: the records are from an earlier one.
     Failed(String),
+}
+
+impl DeliveryCheck {
+    /// Whether this check found the item's fix, in the commit the item names now.
+    fn verifies(&self, item: &PrReviewItem) -> bool {
+        let DeliveryCheck::Confirmed(found) = self else { return false };
+        item.fix_commit.as_ref().is_some_and(|commit| {
+            found.iter().any(|f| f.comment_id == item.comment_id && &f.commit == commit)
+        })
+    }
+
+    /// Why a fix this check does not verify gets no reply now.
+    fn unverified_reason(&self) -> &'static str {
+        match self {
+            DeliveryCheck::Reading => "The pull request is being checked for this fix.",
+            DeliveryCheck::Confirmed(_) => "The last check did not find this fix on the pull request.",
+            DeliveryCheck::Failed(_) => "The pull request could not be checked for this fix now. Close this review and open it again to retry.",
+        }
+    }
 }
 
 /// The opening an asynchronous PR-review operation started from: the dialog's
@@ -1382,6 +1404,32 @@ impl PrReviewDialog {
         true
     }
 
+    /// Finishes `read`, started for `opening`, with the backend's `answer`. The
+    /// records are confirmed only after the analysis shown took them: an answer
+    /// about another analysis says nothing about the one shown. Returns whether
+    /// the plan was adopted, or `None` when `read` is no longer the latest.
+    fn finish_delivery_read(
+        self,
+        opening: ReviewOpening,
+        read: u64,
+        answer: &Result<Option<ReconciledPrReview>, String>,
+    ) -> Option<bool> {
+        if self.delivery_read.try_get_untracked() != Some(read) {
+            return None;
+        }
+        let mut check = delivery_check_of(answer);
+        let mut adopted = false;
+        if let Ok(Some(answer)) = answer {
+            adopted = self.adopt_reconciled(opening, answer.plan.clone());
+            if !adopted {
+                check = DeliveryCheck::Failed(
+                    "The review shown here is not the stored one that was checked. Close it and open it again.".to_string(),
+                );
+            }
+        }
+        self.settle_delivery_read(read, check).then_some(adopted)
+    }
+
     /// Reads the delivery records again after an operation of `opening` that may
     /// have changed the stored plan, whether or not it succeeded.
     fn refresh_delivery(self, opening: ReviewOpening) {
@@ -1448,8 +1496,10 @@ impl PrReviewDialog {
     /// Prepares and shows the dialog for `task`. Returns `true` when no usable
     /// plan is cached, so the caller must analyze the task's comments.
     fn open(self, task: Task, defaults: crate::models::PrReviewDefaults) -> bool {
-        // Every operation started before this opening is now stale.
+        // Every operation started before this opening is now stale, and what was
+        // verified for an earlier one is not verified for this one.
         self.generation.update(|g| *g += 1);
+        self.begin_delivery_read();
         // Auto-push is a choice for one dialog opening. Every opening starts
         // from the Project's saved default (off unless the Project turned it
         // on), so enabling it for one Task never reaches another, or the same
@@ -1651,13 +1701,10 @@ fn PrReviewModal(
         reply_stages.set(String::new());
         spawn_local(async move {
             let read = crate::services::pr_service::reconcile_pr_review_fixes(opening.task_id.to_string()).await;
-            if !dialog.settle_delivery_read(this_read, delivery_check_of(&read)) {
-                return;
-            }
+            let Some(adopted) = dialog.finish_delivery_read(opening, this_read, &read) else { return };
             let Ok(Some(read)) = read else { return };
-            if dialog.shows(opening) {
+            if adopted {
                 reply_stages.set(crate::services::pr_service::reply_stage_summary(&read.reply_stages).unwrap_or_default());
-                dialog.adopt_reconciled(opening, read.plan.clone());
             }
             let _ = set_tasks.try_update(|tasks| {
                 if let Some(t) = tasks.iter_mut().find(|t| t.id == opening.task_id) {
@@ -1869,12 +1916,12 @@ fn PrReviewModal(
 
     // The replies Sync may post, each with the exact text it would post. A
     // reply is owed only for an approved fix with a public reply the fix agent
-    // wrote, not yet posted, whose commit was seen on the PR branch. The
+    // wrote, not yet posted, whose commit the current check found on the PR. The
     // triage reasoning is internal and is never offered as a reply. The backend
     // makes the final check on whatever is approved here.
     let owed_replies = move || plan.get()
         .map(|p| p.items.iter()
-            .filter(|i| recorded.with(|r| reply_offered(i, r)))
+            .filter(|i| recorded.with(|r| dialog.delivery_check.with(|c| reply_offered(i, r, c))))
             .filter_map(|i| {
                 let id = i.comment_id?;
                 let body = slashit_review_content::public_reply(i.pr_reply_text.as_deref())?;
@@ -1918,12 +1965,24 @@ fn PrReviewModal(
             && i.fix_done
             && !i.reply_posted
             && slashit_review_content::public_reply(i.pr_reply_text.as_deref()).is_some())
-        .filter_map(|i| Some((i.comment_id?, i.summary.clone(), i.reply_refusal()?)))
+        .filter_map(|i| {
+            let id = i.comment_id?;
+            // An unrecorded approval is listed apart, with its own reason.
+            let unverified = || dialog.delivery_check.with(|c| {
+                (recorded.with(|r| r.contains(&id)) && !c.verifies(i)).then(|| c.unverified_reason())
+            });
+            Some((id, i.summary.clone(), i.reply_refusal().or_else(unverified)?))
+        })
         .collect::<Vec<_>>())
         .unwrap_or_default());
     // Replies the person selected (`approved_replies`, owned by the dialog so a
     // new opening clears it). Nothing is selected by default, and approving a
     // fix never selects a reply.
+    // Of the selected ones, those still offered with the text selected.
+    let postable_count = move || {
+        let offered = owed_replies();
+        approved_replies.with(|v| v.iter().filter(|s| offered.iter().any(|r| r.0 == s.0 && r.2 == s.1)).count())
+    };
     let on_sync_replies = move |_| {
         let Some(task_value) = task.get() else { return; };
         let Some(opening) = dialog.opening() else { return; };
@@ -1939,7 +1998,7 @@ fn PrReviewModal(
         let still_current = |s: &(u64, String, bool)| current.iter().any(|r| r.0 == s.0 && r.2 == s.1);
         if !selected.iter().all(|s| still_current(s)) {
             approved_replies.update(|v| v.retain(|s| still_current(s)));
-            toast::error("A reply changed after you selected it. Review the new text and select it again. Nothing was posted.".to_string());
+            toast::error("A selected reply changed or can no longer be posted. Review it and select it again. Nothing was posted.".to_string());
             return;
         }
         let approved: Vec<ApprovedPublicReply> = selected
@@ -2335,7 +2394,7 @@ fn PrReviewModal(
                                                     type="checkbox"
                                                     class="accent-yellow-500 disabled:cursor-not-allowed"
                                                     data-testid="pr-review-reply-select"
-                                                    prop:checked=move || approved_replies.get().iter().any(|s| s.0 == id)
+                                                    prop:checked=move || current().is_some_and(|r| approved_replies.with(|v| v.iter().any(|s| s.0 == id && s.1 == r.2)))
                                                     on:change=move |ev| {
                                                         let on = event_target_checked(&ev);
                                                         let Some(row) = current() else { return; };
@@ -2491,7 +2550,7 @@ fn PrReviewModal(
                             </button>
                             <button
                                 class=move || {
-                                    if approved_replies.get().is_empty() {
+                                    if postable_count() == 0 {
                                         "px-3 py-1.5 rounded-lg text-xs text-white/40 border border-white/10 cursor-not-allowed"
                                     } else {
                                         "px-3 py-1.5 rounded-lg text-xs text-amber-200 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 transition-colors disabled:opacity-40"
@@ -2499,11 +2558,11 @@ fn PrReviewModal(
                                 }
                                 data-testid="pr-review-post-replies"
                                 on:click=on_sync_replies
-                                disabled=move || busy() || approved_replies.get().is_empty()
+                                disabled=move || busy() || postable_count() == 0
                                 title="Post only the replies selected in the panel above, with the exact text shown there. No agent run, no push."
                             >
                                 {move || {
-                                    let n = approved_replies.get().len();
+                                    let n = postable_count();
                                     if n == 0 { "Post selected replies".to_string() }
                                     else { format!("Post {} selected", n) }
                                 }}
@@ -2569,11 +2628,11 @@ fn apply_label(pending: usize, unrecorded: usize, dry_run: bool) -> String {
 
 /// What the answer of a reconciliation says about the delivery records shown.
 fn delivery_check_of(
-    read: &Result<Option<crate::services::pr_service::ReconciledPrReview>, String>,
+    read: &Result<Option<ReconciledPrReview>, String>,
 ) -> DeliveryCheck {
     match read {
         Ok(Some(read)) => match &read.refusal {
-            None => DeliveryCheck::Confirmed,
+            None => DeliveryCheck::Confirmed(read.verified.clone()),
             Some(why) => DeliveryCheck::Failed(why.clone()),
         },
         Ok(None) => DeliveryCheck::Failed("This review is not for the task's current pull request.".to_string()),
@@ -2680,10 +2739,13 @@ fn delivered_reply_fix(i: &PrReviewItem) -> bool {
         && slashit_review_content::public_reply(i.pr_reply_text.as_deref()).is_some()
 }
 
-/// Whether an approved Fix's reply may be selected: it is delivered and its
-/// approval is in `recorded`, the stored plan's approvals as last loaded.
-fn reply_offered(i: &PrReviewItem, recorded: &[u64]) -> bool {
-    delivered_reply_fix(i) && i.comment_id.is_some_and(|id| recorded.contains(&id))
+/// Whether an approved Fix's reply may be selected: it is delivered, its
+/// approval is in `recorded`, the stored plan's approvals as last loaded, and
+/// `check`, the current read of the pull request, found this very fix there.
+fn reply_offered(i: &PrReviewItem, recorded: &[u64], check: &DeliveryCheck) -> bool {
+    delivered_reply_fix(i)
+        && i.comment_id.is_some_and(|id| recorded.contains(&id))
+        && check.verifies(i)
 }
 
 /// Tooltip of the badge of a Fix whose change is not on the PR branch yet. What applying again does depends on Auto-push: with it
@@ -3137,7 +3199,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                                             }.into_any()
                                         } else if fix_done_init {
                                             let state = fix_item.fix_state(publication.get().as_ref());
-                                            let confirmed = dialog.delivery_check.with(|c| *c == DeliveryCheck::Confirmed);
+                                            let confirmed = dialog.delivery_check.with(|c| c.verifies(&fix_item));
                                             let (label, colors, hint) = fix_badge(state, fix_item.fix_commit.as_deref(), auto_push.get(), confirmed);
                                             view! {
                                                 <span
@@ -4506,6 +4568,7 @@ mod tests {
     use super::comment_copy_text;
     use crate::models::task::{PrCommentKind, PrReviewComment};
     use super::{delivered_reply_fix, reply_offered, test_evidence_text, DeliveryCheck, FixState};
+    use super::{ReconciledPrReview, VerifiedFix};
     use super::{drop_target_position, is_stateful_key, review_item_at, review_item_keys, review_item_position, shows_test_evidence};
     use crate::components::done_window;
     use crate::components::task_sort::{compare_tasks, SortDirection, SortField, TaskSort};
@@ -5220,21 +5283,22 @@ mod tests {
         let dialog = dialog(&owner);
         let first = dialog.begin_delivery_read();
         let second = dialog.begin_delivery_read();
-        assert!(dialog.settle_delivery_read(second, DeliveryCheck::Confirmed));
+        assert!(dialog.settle_delivery_read(second, DeliveryCheck::Confirmed(Vec::new())));
         assert!(!dialog.settle_delivery_read(first, DeliveryCheck::Failed("late".to_string())));
-        assert_eq!(dialog.delivery_check.get_untracked(), DeliveryCheck::Confirmed);
+        assert_eq!(dialog.delivery_check.get_untracked(), DeliveryCheck::Confirmed(Vec::new()));
         dialog.begin_delivery_read();
         assert_eq!(dialog.delivery_check.get_untracked(), DeliveryCheck::Reading, "an earlier result is not current");
     }
 
     #[test]
     fn a_failed_delivery_read_is_never_shown_as_verified() {
-        let mut read = crate::services::pr_service::ReconciledPrReview {
+        let mut read = ReconciledPrReview {
             plan: task_with_cached_plan(1).pr_review_plan.expect("plan"),
             reply_stages: Vec::new(),
+            verified: Vec::new(),
             refusal: None,
         };
-        assert_eq!(super::delivery_check_of(&Ok(Some(read.clone()))), DeliveryCheck::Confirmed);
+        assert_eq!(super::delivery_check_of(&Ok(Some(read.clone()))), DeliveryCheck::Confirmed(Vec::new()));
         read.refusal = Some("no network".to_string());
         assert_eq!(super::delivery_check_of(&Ok(Some(read))), DeliveryCheck::Failed("no network".to_string()));
         assert_eq!(super::delivery_check_of(&Err("changed".to_string())), DeliveryCheck::Failed("changed".to_string()));
@@ -5295,9 +5359,61 @@ mod tests {
         item.fix_effect = Some(effect("tree-a"));
         item.fix_test_evidence = Some(attested_evidence(7, "tree-a"));
         item.pr_reply_text = Some("Renamed the helper.".to_string());
-        assert!(!reply_offered(&item, &[]), "a browser-only tick is not offered");
-        assert!(reply_offered(&item, &[7]), "a recorded approval is offered");
-        assert!(!reply_offered(&item, &[8]), "another comment's approval does not offer this reply");
+        let check = verified_in(7, &"a".repeat(40));
+        assert!(!reply_offered(&item, &[], &check), "a browser-only tick is not offered");
+        assert!(reply_offered(&item, &[7], &check), "a recorded approval is offered");
+        assert!(!reply_offered(&item, &[8], &check), "another comment's approval does not offer this reply");
+        // A stored delivery record alone offers nothing: only the current check does.
+        for unverified in [
+            DeliveryCheck::Reading,
+            DeliveryCheck::Failed("no network".to_string()),
+            DeliveryCheck::Confirmed(Vec::new()),
+            verified_in(8, &"a".repeat(40)),
+            verified_in(7, &"b".repeat(40)),
+        ] {
+            assert!(!reply_offered(&item, &[7], &unverified), "{unverified:?}");
+        }
+    }
+
+    fn verified_in(comment_id: u64, commit: &str) -> DeliveryCheck {
+        DeliveryCheck::Confirmed(vec![VerifiedFix { comment_id: Some(comment_id), commit: commit.to_string() }])
+    }
+
+    /// The backend confirmed another analysis than the one shown. Its answer is
+    /// not taken, and it does not confirm what is shown either.
+    #[test]
+    fn a_read_confirms_only_the_analysis_that_took_it() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        assert!(!dialog.open(task_with_cached_plan(1), Default::default()));
+        let opening = dialog.opening().expect("shown");
+        let shown = dialog.plan.get_untracked().expect("plan");
+        let commit = "a".repeat(40);
+        let mut answer = ReconciledPrReview {
+            plan: shown.clone(),
+            reply_stages: Vec::new(),
+            verified: vec![VerifiedFix { comment_id: Some(7), commit: commit.clone() }],
+            refusal: None,
+        };
+        answer.plan.items[0].fix_done = true;
+        answer.plan.items[0].fix_commit = Some(commit.clone());
+
+        let mut other = answer.clone();
+        other.plan.generated_at += chrono::Duration::seconds(1);
+        let read = dialog.begin_delivery_read();
+        assert_eq!(dialog.finish_delivery_read(opening, read, &Ok(Some(other))), Some(false));
+        assert!(matches!(dialog.delivery_check.get_untracked(), DeliveryCheck::Failed(_)));
+        assert_eq!(dialog.plan.get_untracked().unwrap(), shown);
+
+        let read = dialog.begin_delivery_read();
+        assert_eq!(dialog.finish_delivery_read(opening, read, &Ok(Some(answer.clone()))), Some(true));
+        assert_eq!(dialog.delivery_check.get_untracked(), verified_in(7, &commit));
+        assert_eq!(dialog.finish_delivery_read(opening, read - 1, &Ok(Some(answer))), None, "an older read");
+
+        // A later opening starts unverified, and the earlier read cannot confirm it.
+        dialog.open(task_with_cached_plan(1), Default::default());
+        assert_eq!(dialog.delivery_check.get_untracked(), DeliveryCheck::Reading);
+        assert_eq!(dialog.finish_delivery_read(opening, read, &Err("late".to_string())), None);
     }
 
     #[test]
