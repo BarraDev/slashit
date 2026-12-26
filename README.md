@@ -263,6 +263,10 @@ Contributions are welcome. Bugs, feature requests and open work are tracked in t
 
 Security vulnerabilities should be reported privately; see [SECURITY.md](SECURITY.md).
 
+## Sponsors
+
+SlashIt is supported by [CodeRabbit](https://coderabbit.ai), which provides AI code review for the project.
+
 ## License
 
 SlashIt is licensed under the [Mozilla Public License 2.0](LICENSE). The history of the change from Apache-2.0 is in [LICENSE-HISTORY.md](LICENSE-HISTORY.md).
