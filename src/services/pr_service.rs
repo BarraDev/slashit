@@ -745,3 +745,37 @@ pub async fn set_task_pr_description(
     let response = invoke("set_task_pr_description", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ReviewRecord {
+    pub commit: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ReviewRecordStatus {
+    pub tip: Option<String>,
+    pub record: Option<ReviewRecord>,
+}
+
+pub async fn get_task_review_record(task_id: String) -> Result<ReviewRecordStatus, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+    let response = invoke("get_task_review_record", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+pub async fn attach_task_review_record(
+    task_id: String,
+    commit: String,
+    text: String,
+) -> Result<ReviewRecord, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "commit": commit, "text": text })).unwrap();
+    let response = invoke("attach_task_review_record", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+pub async fn publish_task_review_record(task_id: String) -> Result<String, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+    let response = invoke("publish_task_review_record", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}

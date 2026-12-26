@@ -74,6 +74,7 @@ const READ_ONLY: &[&str] = &[
     "preview_merged_acknowledgment",
     "preview_stack_supersession",
     "preview_pr_description",
+    "get_task_review_record",
     "get_conversation_draft",
     "get_coordinator_observed_model",
     "greet",

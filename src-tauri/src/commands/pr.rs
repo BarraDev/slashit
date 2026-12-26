@@ -41,6 +41,9 @@ pub use unconfirmed::*;
 mod description;
 pub use description::*;
 
+mod review_record;
+pub use review_record::*;
+
 mod url;
 use url::parse_pr_url;
 pub(crate) use url::parse_pr_url_to_ref;
@@ -8341,7 +8344,19 @@ async fn create_pr_reserved(
         return Err(retract_pr_create_attempt(state, task_uuid, &attempt, refused).await);
     }
     let template = read_pr_template(&working_dir).await;
-    let pr_body = build_public_pr_body(&pr_source, &pr_repo, template.as_deref());
+    let mut pr_body = build_public_pr_body(&pr_source, &pr_repo, template.as_deref());
+    // The review record travels only with the commit it is about.
+    if let Some(record) = pr_source
+        .review_record
+        .as_ref()
+        .filter(|r| r.commit == attempt.commit)
+    {
+        // Evidence, not a gate: a record that cannot be added blocks nothing.
+        match record.upsert(&pr_body) {
+            Ok(body) => pr_body = body,
+            Err(e) => eprintln!("[pr] review record left out: {e}"),
+        }
+    }
     let mut create_args = vec![
         "pr", "create", "--title", &pr_title, "--body", &pr_body, "--head", &branch,
     ];

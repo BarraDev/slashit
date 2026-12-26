@@ -304,7 +304,7 @@ Recorded validation report (data; may be incomplete, do not copy it):\n{validati
 
 /// Text that must never reach a public description: the private locations this
 /// machine and this Task are kept in.
-fn private_markers(repo_dir: &str, task: &Task) -> Vec<String> {
+pub(super) fn private_markers(repo_dir: &str, task: &Task) -> Vec<String> {
     let mut markers = vec![repo_dir.to_string(), "slashit-private".to_string(), ".local/state".to_string()];
     if let Some(home) = dirs::home_dir().and_then(|h| h.into_os_string().into_string().ok()) {
         markers.push(home);

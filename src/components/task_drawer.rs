@@ -802,6 +802,10 @@ pub fn TaskDrawer(
                         <PublishToPrPanel task_id=task_id task=task refresh_tasks=refresh_tasks />
                     </Show>
 
+                    <Show when=move || task.with(|t| t.as_ref().is_some_and(|t| t.branch_name.is_some()))>
+                        <crate::components::review_record::ReviewRecordPanel task_id=task_id task=task />
+                    </Show>
+
                     // Output and, where there are any, changes; then how the
                     // task got here.
                     <section class="space-y-2">

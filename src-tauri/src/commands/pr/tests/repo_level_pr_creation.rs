@@ -6339,3 +6339,6 @@ exec {real} "$@"
         (repo, sha, gh, state, tmp, task_id, bin)
     }
 }
+
+#[cfg(unix)]
+mod review_record;

@@ -1005,6 +1005,7 @@ pub fn create_test_task(title: &str) -> Task {
         jira_issue_key: None,
         pr_description: None,
         pr_description_for: None,
+        review_record: None,
         pr_url: None,
         external_refs: Vec::new(),
         qa_signoff: None,

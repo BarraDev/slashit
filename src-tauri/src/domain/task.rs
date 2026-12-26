@@ -147,6 +147,10 @@ pub struct Task {
     /// published is refused, never published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_description_for: Option<String>,
+    /// The async-safety review record for one exact commit. Evidence only: it
+    /// is not an approval, and is kept apart from `description`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_record: Option<super::review_record::ReviewRecord>,
     pub status: TaskStatus,
     /// The configured model policy: a model identifier, or an empty or
     /// `"default"` value for provider default. Only a person's explicit
@@ -1235,6 +1239,7 @@ impl Task {
             jira_issue_key: None,
             pr_description: None,
             pr_description_for: None,
+            review_record: None,
             pr_url: None,
             external_refs: Vec::new(),
             qa_signoff: None,

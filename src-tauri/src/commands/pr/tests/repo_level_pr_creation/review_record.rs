@@ -1,0 +1,179 @@
+//! Attaching a review record to an exact commit, and its two ways into a pull
+//! request description.
+
+use super::*;
+use crate::domain::review_record::{ReviewRecord, FIELDS};
+use tauri::Manager;
+
+const URL: &str = "https://github.com/testorg/testrepo/pull/99";
+
+fn complete() -> String {
+    FIELDS
+        .iter()
+        .map(|f| match *f {
+            "Verdict:" => format!("{f} INCONCLUSIVE"),
+            _ => format!("{f} stated"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn record_for(commit: &str) -> ReviewRecord {
+    ReviewRecord {
+        commit: commit.to_string(),
+        text: complete(),
+        attached_at: chrono::Utc::now(),
+    }
+}
+
+async fn seeded(
+    repo: &RepoFixture,
+) -> (tauri::App<tauri::test::MockRuntime>, Uuid, tempfile::TempDir) {
+    let (state, tmp) = build_test_state().await;
+    let id = seed_task(
+        &state,
+        repo.checkout.to_str().unwrap(),
+        Some("task-branch"),
+        TaskStatus::Done,
+    )
+    .await;
+    let app = tauri::test::mock_app();
+    app.manage(state);
+    (app, id, tmp)
+}
+
+async fn task_of(app: &tauri::App<tauri::test::MockRuntime>, id: Uuid) -> Task {
+    let state = app.state::<crate::AppState>();
+    let task = state.task.tasks.read().await.get(&id).cloned();
+    task.expect("task")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_attaches_only_to_the_branch_commit_and_changes_nothing_else() {
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let (app, id, _tmp) = seeded(&repo).await;
+    let before = task_of(&app, id).await;
+
+    let attach = |commit: String, text: String| {
+        attach_task_review_record(
+            GuiMutation::untracked(),
+            app.state(),
+            id.to_string(),
+            commit,
+            text,
+        )
+    };
+    let other = git(&repo.checkout, &["rev-parse", "main"]);
+    attach(other, complete()).await.expect_err("another commit");
+    attach(tip.clone(), "Verdict: APPROVE".into())
+        .await
+        .expect_err("incomplete record");
+    assert!(task_of(&app, id).await.review_record.is_none());
+
+    attach(tip.clone(), complete()).await.expect("attach");
+    let after = task_of(&app, id).await;
+    assert_eq!(
+        after.review_record.as_ref().map(|r| r.commit.as_str()),
+        Some(tip.as_str())
+    );
+    assert_eq!(after.description, before.description);
+    assert_eq!(after.pr_description, before.pr_description);
+    assert_eq!(after.human_review, before.human_review);
+    assert_eq!(after.status, before.status);
+}
+
+/// Open a pull request with a record for `record_commit`, or for the published
+/// commit. Returns that commit and what `gh` was given.
+async fn created_body(record_commit: Option<&str>) -> (String, String) {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let mock = MockGh::setup(URL, r#"{"state":"OPEN"}"#);
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    state.task.tasks.write().await.get_mut(&id).unwrap().review_record =
+        Some(record_for(record_commit.unwrap_or(&tip)));
+    create_pr_inner(&state, &id.to_string()).await.expect("create");
+    (tip, mock.read_log())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_pull_request_carries_the_record_of_the_published_commit() {
+    let (tip, log) = created_body(None).await;
+    assert!(log.contains("## Async-safety review record"), "{log}");
+    assert!(log.contains(&format!("Reviewed commit: {tip}")), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_another_commit_is_left_out_and_blocks_nothing() {
+    let (_, log) = created_body(Some(&"a".repeat(40))).await;
+    assert!(!log.contains("Async-safety review record"), "{log}");
+}
+
+/// Add the record twice, with a `gh` whose `pr view` answers the original
+/// description until `pr edit` ran. With `edit_fails`, the edit changes nothing
+/// and reports failure. `head` is the pull request's, or the record's commit.
+async fn publish_twice(
+    head: Option<&str>,
+    edit_fails: bool,
+) -> (Result<String, String>, Result<String, String>, usize) {
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let head = head.unwrap_or(&tip);
+    let record = record_for(&tip);
+    let dir = tempfile::tempdir().unwrap();
+    let view = |body: &str| serde_json::json!({ "headRefOid": head, "body": body }).to_string();
+    std::fs::write(dir.path().join("view"), view("Original")).unwrap();
+    std::fs::write(
+        dir.path().join("after"),
+        view(&record.upsert("Original").unwrap()),
+    )
+    .unwrap();
+    let edit = if edit_fails { "exit 1" } else { "cp after view" };
+    let gh = dir.path().join("gh");
+    write_executable(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncd '{}'\ncase \"$1 $2\" in\n  'pr view') cat view ;;\n  'pr edit') echo x >> edits; {edit} ;;\nesac\n",
+            dir.path().display()
+        ),
+    );
+    let (app, id, _tmp) = seeded(&repo).await;
+    {
+        let state = app.state::<crate::AppState>();
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&id).unwrap();
+        task.review_record = Some(record);
+        task.pr_url = Some(URL.to_string());
+    }
+    let call =
+        || publish_task_review_record(GuiMutation::untracked(), app.state(), id.to_string());
+    let (first, second) = test_programs::scope([("gh", gh.clone())], async {
+        (call().await, call().await)
+    })
+    .await;
+    let edits = std::fs::read_to_string(dir.path().join("edits"))
+        .map(|e| e.lines().count())
+        .unwrap_or(0);
+    (first, second, edits)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_the_record_to_a_pull_request_twice_edits_it_once() {
+    let result = publish_twice(None, false).await;
+    assert_eq!(result, (Ok(URL.into()), Ok(URL.into()), 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_at_another_commit_is_not_edited() {
+    let (first, _, edits) = publish_twice(Some(&"b".repeat(40)), false).await;
+    assert!(first.unwrap_err().contains("was not changed"));
+    assert_eq!(edits, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_edit_is_not_reported_as_added() {
+    let (first, _, _) = publish_twice(None, true).await;
+    assert!(first.unwrap_err().contains("not confirmed"));
+}
