@@ -9,8 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - On Linux, SlashIt now reports the loss of the window's WebKit renderer
-  process: a native notice outside the window, and one event in
-  `logs/renderer.jsonl` in SlashIt's data directory. It does not reload,
+  process with one event in `logs/renderer.jsonl` in SlashIt's data
+  directory, and reloads the window once, behind a loading screen. If the
+  renderer is lost again before SlashIt restarts, or the reload brings no page
+  back, a native notice outside the window says so instead. It does not
   restart or stop anything.
 - A merged pull request can also be acknowledged when the base advanced before
   a squash merge, if composing the merged head with the merge commit's only

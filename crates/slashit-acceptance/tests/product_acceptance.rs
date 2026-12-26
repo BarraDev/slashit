@@ -136,6 +136,8 @@ mod task_sort;
 mod done_window;
 #[path = "product_acceptance/task_deletion.rs"]
 mod task_deletion;
+#[path = "product_acceptance/reload_continuity.rs"]
+mod reload_continuity;
 
 /// How long the board gets to render the finished task.
 const RENDER_DEADLINE: Duration = Duration::from_secs(30);

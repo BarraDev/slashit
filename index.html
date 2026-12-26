@@ -9,5 +9,14 @@
     <link data-trunk rel="rust" data-wasm-opt="z" />
     <link data-trunk rel="copy-file" href="logo.svg" />
   </head>
-  <body></body>
+  <body>
+    <!-- Shown until the application mounts, at start and after a reload. -->
+    <div
+      id="boot-screen"
+      role="status"
+      style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#0b0b0f;color:#9ca3af;font-family:sans-serif"
+    >
+      Loading SlashIt…
+    </div>
+  </body>
 </html>

@@ -10,11 +10,15 @@ does not bring the view back.
 On WebKitGTK's `web-process-terminated` signal SlashIt:
 
 - appends one event to `logs/renderer.jsonl` in its data directory, and
-- shows a native notice outside the window.
+- on the first loss since it started, reloads the WebView once; on a later
+  loss, shows a native notice outside the window and leaves the view alone.
 
-One renderer's loss produces one event and one notice.
+The notice is also shown when the automatic reload commits no page within 30
+seconds. One renderer's loss produces one event. The limit of one reload lasts
+until SlashIt restarts, so a renderer that keeps dying cannot cause a loop.
 
-The event holds the time, WebKit's termination reason, the application version,
+The event holds the time, WebKit's termination reason, what was done
+(`reload` or `none`), the application version,
 channel and source commit, the WebKitGTK and Tauri versions, the backend
 process ID, whether the control channel answered a ping, and the number of
 agent runs and terminal sessions. A version that is not exactly
@@ -26,9 +30,20 @@ wider permissions are restricted before the event is written. If any of them
 is a link or belongs to another user, the event is not recorded and the notice
 says so. Nothing is uploaded.
 
-SlashIt does not reload or recreate the view, restart, quit, or stop work.
+SlashIt does not recreate the view, restart, quit, or stop work.
 
-## Recovery and its limits
+## What a reload keeps
+
+The reload starts the frontend again, behind a loading screen. The page reads
+the board, Task state and terminal sessions back from the backend and attaches
+to the terminals that are already running. It replays no earlier action: agent
+runs, queued work and terminals live in the backend, and approving, submitting
+and publishing happen only when a person asks. What was held by the page alone
+is lost, such as text not yet saved and dialogs that were open. A request the
+page had already sent carries on in the backend, but its answer has no page to
+return to; check the current state before repeating it.
+
+## When the view does not come back
 
 The notice names the affected instance's process ID and control-channel
 endpoint. Pass that endpoint to every command: without `--endpoint`, `slashit`
@@ -50,9 +65,6 @@ While agents or terminal sessions are running, Quit asks the window for
 confirmation. A window without a renderer cannot give it, and there is no
 command that forces the quit. Agent runs can be left to finish first; terminal
 sessions cannot be closed without the view.
-
-Restarting only the renderer is not supported. It has not been shown to keep
-the backend's work intact.
 
 ## Limits of the detection
 

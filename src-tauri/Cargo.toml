@@ -96,6 +96,12 @@ rustix = { version = "1", features = ["fs"] }
 # `renderer_watch`). The same version `wry` pins, so nothing new is compiled.
 webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Only the ignored renderer-loss test: its window, and
+# `terminate_web_process`.
+gtk = "0.18"
+webkit2gtk = { version = "=2.0.2", features = ["v2_34"] }
+
 [target.'cfg(windows)'.dependencies]
 # Job Objects and suspended process creation for owning a CodeRabbit run's
 # process tree (see `process_tree::TreeOwner`). Already in the lock file through
