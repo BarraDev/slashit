@@ -1588,14 +1588,14 @@ fn PrReviewModal(
             p.items.iter().filter(|i| i.needs_apply(push, dry, remake)).count()
         }))
     };
-    // Approvals ticked here for completed fixes, which Apply only records.
+    // Approvals given or removed here that the stored plan does not hold yet.
+    // Apply records both, also when no fix has work left.
     let unrecorded_approvals = move || {
         if dry_run.get() {
             return 0;
         }
         plan.with(|p| p.as_ref().map_or(0, |p| {
-            let recorded = recorded.get();
-            p.approved_fix_ids().iter().filter(|id| !recorded.contains(id)).count()
+            recorded.with(|recorded| p.unrecorded_approval_changes(recorded))
         }))
     };
     let unattributed_count = move || plan.with(|p| p.as_ref().map_or(0, |p| {
@@ -1603,15 +1603,16 @@ fn PrReviewModal(
     }));
     // Publishing is offered here only while a fix's commit is not verified on the
     // pull request, and never beside another operation of this dialog.
-    let publish_target = Memo::new(move |_| {
+    let publish_target = Memo::new(move |before: Option<&Option<Uuid>>| {
         if !show.get() || applying.get() || loading.get() || discussing.get() {
             return None;
         }
-        let owed = plan.with(|p| p.as_ref().is_some_and(|p| p.items.iter().any(|i| matches!(
-            i.fix_state(publication.get().as_ref()),
-            FixState::Committed | FixState::Publishing | FixState::PublishRefused | FixState::PublishUncertain
-        ))));
-        live_task.with(|t| t.as_ref().filter(|t| owed && t.pr_url.is_some() && t.branch_name.is_some()).map(|t| t.id))
+        let target = live_task.with(|t| t.as_ref().filter(|t| t.pr_url.is_some() && t.branch_name.is_some()).map(|t| t.id))?;
+        let offered = before.copied().flatten() == Some(target);
+        let owed = plan.with(|p| p.as_ref().is_some_and(|p| publication.with(|publication| {
+            dialog.delivery_check.with(|check| p.items.iter().any(|i| publication_owed(i, publication.as_ref(), check, offered)))
+        })));
+        owed.then_some(target)
     });
 
     // Question items the user has annotated, ready to send back to the agent.
@@ -2615,7 +2616,7 @@ fn PrReviewModal(
 }
 
 /// The Apply button's label for `pending` fixes with work left and `unrecorded`
-/// approvals of completed fixes, which Apply records without making a fix.
+/// approval changes (given or removed), which Apply records without making a fix.
 fn apply_label(pending: usize, unrecorded: usize, dry_run: bool) -> String {
     let fixes = if pending == 1 { "fix" } else { "fixes" };
     match (pending, unrecorded) {
@@ -2746,6 +2747,22 @@ fn reply_offered(i: &PrReviewItem, recorded: &[u64], check: &DeliveryCheck) -> b
     delivered_reply_fix(i)
         && i.comment_id.is_some_and(|id| recorded.contains(&id))
         && check.verifies(i)
+}
+
+/// Whether publication is offered for this item's commit: it is not on record as
+/// delivered, or it is and `check`, the current read of the pull request, does not
+/// verify it. A read still running establishes nothing, so it leaves the offer as
+/// it was (`offered`). Only an approved Fix is ever read, so no other can count
+/// as unverified.
+fn publication_owed(i: &PrReviewItem, publication: Option<&PrPublication>, check: &DeliveryCheck, offered: bool) -> bool {
+    match i.fix_state(publication) {
+        FixState::Committed | FixState::Publishing | FixState::PublishRefused | FixState::PublishUncertain => true,
+        FixState::Verified if i.approved && matches!(i.decision, PrReviewDecisionKind::Fix) => match check {
+            DeliveryCheck::Reading => offered,
+            DeliveryCheck::Confirmed(_) | DeliveryCheck::Failed(_) => !check.verifies(i),
+        },
+        _ => false,
+    }
 }
 
 /// Tooltip of the badge of a Fix whose change is not on the PR branch yet. What applying again does depends on Auto-push: with it
@@ -3200,7 +3217,12 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                                         } else if fix_done_init {
                                             let state = fix_item.fix_state(publication.get().as_ref());
                                             let confirmed = dialog.delivery_check.with(|c| c.verifies(&fix_item));
-                                            let (label, colors, hint) = fix_badge(state, fix_item.fix_commit.as_deref(), auto_push.get(), confirmed);
+                                            let (label, colors, hint) = fix_badge(
+                                                state,
+                                                fix_item.fix_commit.as_deref(),
+                                                auto_push.get() && !fix_item.fix_commit_recovered,
+                                                confirmed,
+                                            );
                                             view! {
                                                 <span
                                                     class=format!("inline-flex items-center gap-1 px-1.5 py-0.5 rounded {colors} font-medium text-[10px]")
@@ -5375,6 +5397,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_recorded_delivery_the_current_check_does_not_verify_can_be_published() {
+        use super::publication_owed;
+        let mut item = review_item(7, "fix", true);
+        item.fix_done = true;
+        item.fix_commit = Some("a".repeat(40));
+        item.fix_effect = Some(effect("tree-a"));
+        assert_eq!(item.fix_state(None), FixState::Verified);
+        let failed = DeliveryCheck::Failed("no network".to_string());
+        for unverified in [failed.clone(), DeliveryCheck::Confirmed(Vec::new()), verified_in(7, &"b".repeat(40))] {
+            assert!(publication_owed(&item, None, &unverified, false), "{unverified:?}");
+        }
+        assert!(!publication_owed(&item, None, &verified_in(7, &"a".repeat(40)), true));
+        // A running read neither shows the panel nor takes it away.
+        assert!(!publication_owed(&item, None, &DeliveryCheck::Reading, false));
+        assert!(publication_owed(&item, None, &DeliveryCheck::Reading, true));
+
+        let unapproved = PrReviewItem { approved: false, ..item.clone() };
+        assert!(!publication_owed(&unapproved, None, &failed, false), "it is never read");
+        let local = PrReviewItem { fix_commit: None, ..item.clone() };
+        assert!(!publication_owed(&local, None, &failed, false), "there is no commit to publish");
+        let committed = PrReviewItem { fix_uncommitted: true, ..item };
+        assert!(publication_owed(&committed, None, &DeliveryCheck::Reading, false));
+    }
+
     fn verified_in(comment_id: u64, commit: &str) -> DeliveryCheck {
         DeliveryCheck::Confirmed(vec![VerifiedFix { comment_id: Some(comment_id), commit: commit.to_string() }])
     }
@@ -5433,6 +5480,32 @@ mod tests {
             review_item(9, "fix", false),
         ];
         assert_eq!(plan.approved_fix_ids(), vec![7]);
+    }
+
+    #[test]
+    fn a_removed_approval_of_a_verified_fix_is_a_change_to_record() {
+        let mut plan = task_with_cached_plan(1).pr_review_plan.unwrap();
+        let mut item = review_item(7, "fix", true);
+        item.fix_done = true;
+        item.fix_commit = Some("a".repeat(40));
+        item.fix_effect = Some(effect("tree-a"));
+        assert_eq!(item.fix_state(None), FixState::Verified);
+        plan.items = vec![item.clone()];
+        let recorded = plan.approved_fix_ids();
+        assert_eq!(plan.unrecorded_approval_changes(&recorded), 0);
+
+        let unticked = PrReviewItem { approved: false, ..item.clone() };
+        let skipped = PrReviewItem { decision: crate::models::PrReviewDecisionKind::Skip, ..item.clone() };
+        for removed in [unticked, skipped] {
+            assert!(!removed.needs_apply(true, false, true), "no fix has work left");
+            plan.items = vec![removed.clone()];
+            assert_eq!(plan.unrecorded_approval_changes(&recorded), 1, "{removed:?}");
+            // One removed and one given are two changes, not none.
+            plan.items.push(review_item(8, "fix", true));
+            assert_eq!(plan.unrecorded_approval_changes(&recorded), 2);
+        }
+        plan.items = vec![item];
+        assert_eq!(plan.unrecorded_approval_changes(&[]), 1, "a given approval still counts");
     }
 
     /// A backlog Task at a saved position, with a priority.

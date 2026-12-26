@@ -4938,6 +4938,7 @@ async fn address_pr_review_command_never_lands_a_fabricated_success_after_anothe
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         }],
@@ -5457,6 +5458,7 @@ fn fix_item(comment_id: u64) -> PrReviewItem {
         reply_comment_id: None,
         fix_test_evidence: None,
         fix_commit: None,
+        fix_commit_recovered: false,
         fix_effect: None,
         proposed_change_override: None,
     }
@@ -7425,8 +7427,9 @@ async fn a_fix_that_deletes_a_file_and_changes_a_mode_is_committed_and_pushed() 
 }
 
 /// Once a person has resolved the unresolved record, the next apply
-/// runs only the fix that failed, then commits and pushes it with
-/// the one that succeeded earlier, and clears both commit markers.
+/// runs only the fix that failed and commits it. The earlier fix is found in
+/// the commit the person made, so Auto-push leaves both to an explicit
+/// publication, and once that is made both commit markers are cleared.
 /// Removing the partial edit alone does not release the record.
 #[tokio::test(flavor = "multi_thread")]
 async fn applying_again_after_a_failed_fix_commits_the_withheld_fixes() {
@@ -7499,13 +7502,20 @@ async fn applying_again_after_a_failed_fix_commits_the_withheld_fixes() {
     .await
     .expect("a clean checkout on the Task branch resolves");
     let (second, plan) =
-        apply_observed_on(&ledger, &task, plan, &worktree, no_jj, no_progress())
+        apply_observed_on(&ledger, &task, plan, &worktree, no_jj.clone(), no_progress())
             .await
             .expect("the apply reports per step");
 
     assert_eq!(claude.runs(), 3, "only the failed fix runs again");
-    assert!(second.pushed, "{:?}", second.push_error);
-    assert_eq!(second.push_branch.as_deref(), Some("task-branch"));
+    assert!(!second.pushed, "{second:?}");
+    assert!(plan.items[0].fix_commit_recovered && !plan.items[1].fix_commit_recovered, "{plan:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), None, "the manual commit is not auto-pushed");
+    // A person publishes the branch; the next apply sees both fixes on it.
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let (_, plan) = apply_observed_on(&ledger, &task, plan, &worktree, no_jj, no_progress())
+        .await
+        .expect("the apply reports per step");
+    assert_eq!(claude.runs(), 3, "no fix is made again");
     assert_eq!(
         git(&worktree, &["status", "--porcelain"]),
         "",
@@ -11389,6 +11399,7 @@ fn triaged_again(item: &PrReviewItem) -> PrReviewItem {
         fix_done: false,
         fix_uncommitted: false,
         fix_commit: None,
+        fix_commit_recovered: false,
         fix_effect: None,
         proposed_change_override: None,
         reply_posted: false,
@@ -12394,8 +12405,9 @@ async fn a_lost_commit_record_is_reconciled_once_and_delivery_only_from_the_remo
 
 /// A commit whose record was lost is found again, but that finding cannot be
 /// saved. Nothing is pushed then, nor by a later Apply that knows the commit from
-/// memory alone. Once a save succeeds, the same commit is pushed once, no fix is
-/// made or committed again, and the approval history is untouched.
+/// memory alone. Once a save succeeds, the recovered commit still waits for an
+/// explicit publication, no fix is made or committed again, and the approval
+/// history is untouched.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_attribution_save_is_never_followed_by_a_push() {
     let _guard = PATH_LOCK.lock().await;
@@ -12434,16 +12446,109 @@ async fn a_failed_attribution_save_is_never_followed_by_a_push() {
     drop(fault);
 
     let (resumed, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
-    assert!(resumed.pushed, "{resumed:?}");
-    assert_eq!(git(&repo.remote, &["rev-parse", "refs/heads/task-branch"]), tip);
+    assert!(!resumed.pushed && resumed.agent_summary.contains("Publish to PR"), "{resumed:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), None, "a recovered commit is not auto-pushed");
     let on_disk = stored_plan_after_restart(&state, &task).await;
-    assert!(on_disk.items.iter().all(|i| i.fix_commit.as_deref() == Some(tip.as_str())), "{on_disk:?}");
+    assert!(
+        on_disk.items.iter().all(|i| i.fix_commit.as_deref() == Some(tip.as_str()) && i.fix_commit_recovered),
+        "{on_disk:?}"
+    );
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
 
     let (again, _) = apply_on_board(&state, &task, plan, &worktree, no_jj, true).await;
     assert!(!again.pushed && again.push_error.is_none(), "nothing is owed any more: {again:?}");
     assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), tip, "no other commit is made");
     assert_eq!(claude.runs(), runs, "no fix is made again");
     assert_eq!(state.task.tasks.read().await[&task.id].human_review, approvals);
+}
+
+/// The only approval, of a fix already on the pull request, is removed. Apply
+/// records the removal, runs no agent, commits and pushes nothing, and keeps the
+/// fix's delivery records. With no approval left on record there is nothing to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_last_approval_of_a_delivered_fix_is_recorded() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+    assert!(first.pushed && !plan.items[0].fix_uncommitted, "{first:?}");
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone())
+        .await
+        .unwrap();
+    let task = state.task.tasks.read().await[&task.id].clone();
+    let (runs, tip) = (claude.runs(), git(&worktree, &["rev-parse", "task-branch"]));
+
+    let mut removed = plan.clone();
+    removed.items[0].approved = false;
+    let (result, updated) =
+        apply_on_board(&state, &task, removed.clone(), &worktree, no_jj, true).await;
+    assert!(!result.pushed && result.fixed_ids.is_empty() && result.push_error.is_none(), "{result:?}");
+    assert_eq!(updated, removed, "only the approval changes");
+    assert_eq!(claude.runs(), runs, "no fix is made");
+    assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), tip);
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, updated)
+        .await
+        .unwrap();
+    assert_eq!(stored_plan_after_restart(&state, &task).await, removed);
+
+    let task = state.task.tasks.read().await[&task.id].clone();
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let refused = address_pr_review_inner(
+        task,
+        worktree.to_str().unwrap().to_string(),
+        removed,
+        AddressPrReviewOptions { auto_push: true, dry_run: false, remake_unproven: false },
+        no_progress(),
+        cancel_rx,
+        crate::review_fix_residue::Ledger::of(&state),
+    )
+    .await;
+    assert!(refused.is_err_and(|e| e.contains("No approved fix items")));
+}
+
+/// The branch holds a commit nobody approved for publication, under a fix whose
+/// record was lost. Finding the fix again does not let Auto-push publish that
+/// ancestor, neither with the recovered commit nor with a newer fix made on top
+/// of it. After a person published the branch, Auto-push works again.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_push_never_publishes_the_ancestors_of_a_recovered_fix_commit() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    std::fs::write(worktree.join("unrelated.txt"), "not for publication\n").unwrap();
+    git(&worktree, &["add", "unrelated.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "unrelated"]);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, mut plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    let recovered = git(&worktree, &["rev-parse", "task-branch"]);
+    plan.items[0].fix_commit = None;
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone())
+        .await
+        .unwrap();
+
+    let (held, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+    assert_eq!(plan.items[0].fix_commit.as_deref(), Some(recovered.as_str()), "it is found again");
+    assert!(plan.items[0].fix_commit_recovered && plan.items[0].fix_uncommitted, "{plan:?}");
+    assert!(!held.pushed, "{held:?}");
+    assert!(held.agent_summary.contains("Publish to PR"), "{held:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), None, "the ancestor stays local");
+
+    let (newer, plan) =
+        apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj.clone(), true).await;
+    assert!(plan.items[1].fix_commit.is_some() && !plan.items[1].fix_commit_recovered, "{plan:?}");
+    assert!(!newer.pushed, "{newer:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), None, "nor does a newer fix carry it along");
+
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let (after, _) = apply_on_board(&state, &task, with_item(plan, 3), &worktree, no_jj, true).await;
+    assert!(after.pushed, "{after:?}");
 }
 
 /// An instruction is saved while the pull request is being read, and the read
@@ -12524,6 +12629,39 @@ async fn a_lost_commit_record_is_never_guessed() {
     let before = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
     assert_eq!(before.plan.items[0].fix_commit, None, "the open record comes first");
     assert!(adopt_committed_fixes(dir, "task-branch", &mut plan).await);
+}
+
+/// Two fixes were committed one after the other and both records were lost. The
+/// later commit still contains the earlier fix, but each fix is found in the
+/// commit that made it, so the one the pull request holds counts as delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_fix_is_found_in_its_own_commit_not_in_a_later_one() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    let first = git(&worktree, &["rev-parse", "task-branch"]);
+    let (_, mut plan) =
+        apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj, false).await;
+    let second = git(&worktree, &["rev-parse", "task-branch"]);
+    assert_eq!(git(&worktree, &["rev-parse", "task-branch~1"]), first, "one commit per fix");
+    plan.items.iter_mut().for_each(|i| i.fix_commit = None);
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan)
+        .await
+        .unwrap();
+    git(&worktree, &["push", "-q", "origin", &format!("{first}:refs/heads/task-branch")]);
+
+    let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert_eq!(read.refusal, None);
+    let commits: Vec<_> = read.plan.items.iter().map(|i| i.fix_commit.as_deref()).collect();
+    assert_eq!(commits, [Some(first.as_str()), Some(second.as_str())]);
+    let delivered: Vec<_> = read.verified.iter().map(|f| (f.comment_id, f.commit.clone())).collect();
+    assert_eq!(delivered, [(Some(1), first)], "only the published fix is delivered");
+    assert!(!read.plan.items[0].fix_uncommitted && read.plan.items[1].fix_uncommitted);
 }
 
 /// C') the same file, one item's change discarded: the other is

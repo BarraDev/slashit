@@ -478,7 +478,8 @@ impl PrReviewItem {
     }
 
     /// Whether Apply has something to do for this item: make the fix, commit it,
-    /// or (with `auto_push`) push its commit. A completed fix is not pending work;
+    /// or (with `auto_push`) push its commit, unless that commit was recovered, which
+    /// only Publish to PR pushes. A completed fix is not pending work;
     /// an unattributed one is made again only when `remake` asks for it. A dry run
     /// previews only the fixes an Apply would make.
     pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
@@ -490,7 +491,7 @@ impl PrReviewItem {
             FixState::Unattributed => remake && !self.reply_posted,
             FixState::Local => !dry_run,
             FixState::Verified => false,
-            _ => auto_push && !dry_run,
+            _ => auto_push && !dry_run && !self.fix_commit_recovered,
         }
     }
 
@@ -665,6 +666,7 @@ impl PrReviewPlan {
             item.fix_done = from.fix_done;
             item.fix_uncommitted = from.fix_uncommitted;
             item.fix_commit = from.fix_commit.clone();
+            item.fix_commit_recovered = from.fix_commit_recovered;
             item.fix_effect = from.fix_effect.clone();
             item.fix_test_evidence = from.fix_test_evidence.clone();
             item.reply_posted = from.reply_posted;
@@ -696,6 +698,16 @@ impl PrReviewPlan {
             .filter(|i| i.approved && matches!(i.decision, PrReviewDecisionKind::Fix))
             .filter_map(|i| i.comment_id)
             .collect()
+    }
+
+    /// How many approvals differ from the `recorded` ones (`approved_fix_ids` of
+    /// the stored plan), in either direction: given here and not recorded, or
+    /// recorded and since removed or switched away from Fix.
+    pub fn unrecorded_approval_changes(&self, recorded: &[u64]) -> usize {
+        let approved = self.approved_fix_ids();
+        let added = approved.iter().filter(|id| !recorded.contains(id)).count();
+        let removed = recorded.iter().filter(|id| !approved.contains(id)).count();
+        added + removed
     }
 
     /// Mirrors the backend rule of the same name, through the same shared
@@ -835,6 +847,10 @@ pub struct PrReviewItem {
     /// look like one saved before commits were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_commit: Option<String>,
+    /// Mirrors the backend field: `fix_commit` was found again after its record
+    /// was lost, so only Publish to PR pushes it, never Auto-push.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_recovered: bool,
     /// Mirrors the backend field; it must round trip for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_effect: Option<FixEffect>,
@@ -2096,6 +2112,9 @@ mod test_evidence_tests {
         let committed = PrReviewItem { fix_commit: Some("c1".into()), ..local.clone() };
         assert!(!committed.needs_apply(false, false, false), "committed is done when nothing is pushed");
         assert!(committed.needs_apply(true, false, false), "Auto-push still owes it a push");
+        let recovered = PrReviewItem { fix_commit_recovered: true, ..committed.clone() };
+        assert!(!recovered.needs_apply(true, false, true), "only Publish to PR pushes it");
+        assert_eq!(recovered.fix_state(None), FixState::Committed, "so Publish to PR is offered");
         let verified = PrReviewItem { fix_uncommitted: false, ..committed };
         assert!(!verified.needs_apply(true, false, true));
         let unattributed = PrReviewItem { fix_effect: None, ..local.clone() };

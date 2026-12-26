@@ -2213,6 +2213,13 @@ pub struct PrReviewItem {
     /// fix was made from; this records which commit holds the fix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_commit: Option<String>,
+    /// True when `fix_commit` was found again in the branch's history after its
+    /// record was lost. That proves which commit holds the fix, not that the
+    /// history under it may be published, so Auto-push never pushes it: only a
+    /// person's explicit Publish to PR does. It is set and cleared together
+    /// with `fix_commit`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_recovered: bool,
     /// What this item's fix agent changed in the checkout: the trees before
     /// and after its run. It is the evidence behind every claim that the fix
     /// is delivered, so it is kept for as long as the item stands behind a

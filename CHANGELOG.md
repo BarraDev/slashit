@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   shown as not delivered and was offered for Apply again.
 - PR Comment Review no longer offers completed fixes as pending work. A fix no
   commit can be shown to carry is made again only when a person asks for it.
+  Removing an approval, also the last one, can be recorded with Apply.
 - Each fix now shows whether it is local, committed, being published, refused,
   unconfirmed, of unknown commit, or verified on the pull request. A reply that
   cannot be posted yet is listed with the reason instead of being selectable.
@@ -38,7 +39,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fix as verified from an earlier check, and offers no reply to post.
 - The fixes made during an Apply, and the commit that carries them, are saved
   as they happen and before anything is pushed. A commit whose record was lost
-  is found again when the review is opened, and is never guessed.
+  is found again when the review is opened, and is never guessed. Auto-push does
+  not push such a commit or anything above it; publish it with Publish to PR.
 - The recovery panel no longer calls successful PR comment fixes that only wait
   for their commit unresolved.
 

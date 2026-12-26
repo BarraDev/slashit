@@ -1650,6 +1650,7 @@ fn carry_forward_reanalysis_lifecycle(
         // and neither answers the other's question).
         if prev_item.fix_done && item.fix_commit.is_none() {
             item.fix_commit = prev_item.fix_commit.clone();
+            item.fix_commit_recovered = prev_item.fix_commit_recovered;
         }
         if prev_item.fix_done && item.fix_effect.is_none() {
             item.fix_effect = prev_item.fix_effect.clone();
@@ -2255,6 +2256,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.fix_done = false;
         item.fix_uncommitted = false;
         item.fix_commit = None;
+        item.fix_commit_recovered = false;
         item.fix_effect = None;
         item.fix_test_evidence = None;
         item.reply_posted = false;
@@ -2314,6 +2316,7 @@ struct DeliveryRecord<'a> {
     fix_done: bool,
     fix_uncommitted: bool,
     fix_commit: Option<&'a str>,
+    fix_commit_recovered: bool,
     fix_effect: Option<&'a crate::domain::task::FixEffect>,
     fix_test_evidence: Option<&'a crate::domain::pr_reply_stage::FixTestEvidence>,
     reply_posted: bool,
@@ -2326,6 +2329,7 @@ fn delivery_record(item: &PrReviewItem) -> DeliveryRecord<'_> {
         fix_done: item.fix_done,
         fix_uncommitted: item.fix_uncommitted,
         fix_commit: item.fix_commit.as_deref(),
+        fix_commit_recovered: item.fix_commit_recovered,
         fix_effect: item.fix_effect.as_ref(),
         fix_test_evidence: item.fix_test_evidence.as_ref(),
         reply_posted: item.reply_posted,
@@ -2999,7 +3003,36 @@ pub async fn address_pr_review_inner(
         .map(|(idx, _)| idx)
         .collect();
     if approved_indices.is_empty() {
-        return Err("No approved fix items to apply".to_string());
+        // The person removed the last recorded approval. That is recorded by the
+        // caller saving this plan; there is nothing to make, commit or push.
+        // `last_apply` stays: it says when fixes were last made, and this made none.
+        let removes_an_approval = task.pr_review_plan.as_ref().is_some_and(|stored| {
+            stored
+                .items
+                .iter()
+                .any(|i| i.approved && matches!(i.decision, PrReviewDecision::Fix))
+        });
+        if options.dry_run || !removes_an_approval {
+            return Err("No approved fix items to apply".to_string());
+        }
+        let result = PrReviewApplyResult {
+            applied_at: chrono::Utc::now(),
+            agent_summary: "The removed approvals were recorded. No fix was made, committed or \
+                            pushed."
+                .to_string(),
+            fixed_ids: Vec::new(),
+            skipped_ids: plan.items.iter().filter_map(|i| i.comment_id).collect(),
+            pushed: false,
+            push_branch: None,
+            replies_posted: 0,
+            reply_errors: Vec::new(),
+            dry_run: false,
+            failed_ids: Vec::new(),
+            fix_errors: Vec::new(),
+            push_error: None,
+            auto_reply: Some(false),
+        };
+        return Ok((result, plan));
     }
     let total = approved_indices.len();
     eprintln!(
@@ -3367,6 +3400,7 @@ pub async fn address_pr_review_inner(
                         p.fix_done = true;
                         p.fix_uncommitted = true;
                         p.fix_commit = None;
+                        p.fix_commit_recovered = false;
                         p.fix_effect = effect.take();
                         // A fix made now is a new fix: evidence for an earlier
                         // one no longer describes it, so a Human attests again.
@@ -3732,6 +3766,7 @@ pub async fn address_pr_review_inner(
                             // nothing.
                             Survival::Present | Survival::Unknown => {
                                 item.fix_commit = Some(commit.clone());
+                                item.fix_commit_recovered = false;
                             }
                             // Weighed against the commit that took the
                             // checkout and not there. An item left without a
@@ -3852,7 +3887,36 @@ pub async fn address_pr_review_inner(
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
         }
-        if committed_ok && !to_push.is_empty() && options.auto_push && !push_held_for_review {
+        // A recovered attribution says which commit holds a fix, not that the
+        // history under it may be published. A push also publishes every ancestor,
+        // so a newer fix commit is held with it, until a person publishes it.
+        let push_held_for_recovery = committed_ok
+            && !to_push.is_empty()
+            && options.auto_push
+            && !push_held_for_review
+            && recovered_commit_is_unpublished(&working_dir, task.branch_name.as_deref(), &updated_plan).await;
+        if push_held_for_recovery {
+            let note = format!(
+                "the commit of a review fix was found again after its record was lost, and the \
+                 history under it was not checked, so Auto-push pushed nothing. Review and publish \
+                 it with Publish to PR.{unpushed_replies_note}"
+            );
+            progress(PrReviewProgress {
+                task_id: task_id_str.clone(),
+                kind: "push_held_for_recovery".to_string(),
+                current: None,
+                total: None,
+                comment_id: None,
+                message: Some(note.clone()),
+            });
+            agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+        }
+        if committed_ok
+            && !to_push.is_empty()
+            && options.auto_push
+            && !push_held_for_review
+            && !push_held_for_recovery
+        {
             progress(PrReviewProgress {
                 task_id: task_id_str.clone(),
                 kind: "push_started".to_string(),
@@ -4009,23 +4073,22 @@ const ADOPTION_DEPTH: &str = "50";
 /// never recorded: SlashIt stopped, or could not save, between the two. Returns
 /// whether any item changed. Running it again changes nothing.
 ///
-/// A commit is accepted only when it takes the branch from the tree one of
-/// these fixes started from to the tree one of them left, both exactly, and the
-/// fix's own effect is in it and still in the branch's tip. A commit that also
-/// holds anything else does not match, so nothing is attributed by guess. The
-/// caller rules out an unresolved scope record.
+/// A fix is attributed to a commit only when its effect is a link of the chain
+/// that leads exactly from the tree of the commit's parent to the commit's own
+/// tree ([`effects_between`]), and that effect is in the commit and still in the
+/// branch's tip. A commit that also holds anything else has no such chain, and a
+/// later commit that merely still contains an earlier fix does not have that fix
+/// in its chain, so nothing is attributed by guess. The caller rules out an unresolved scope record. The item is marked
+/// `fix_commit_recovered`, so Auto-push does not publish what lies under it.
 async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrReviewPlan) -> bool {
     use crate::worktree::delivery::{effect_survives_in, Survival};
-    let owed: Vec<(usize, crate::domain::task::FixEffect)> = plan
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| {
-            matches!(i.decision, PrReviewDecision::Fix) && i.fix_done && i.fix_commit.is_none()
-        })
-        .filter_map(|(idx, i)| Some((idx, i.fix_effect.clone()?)))
-        .collect();
-    if owed.is_empty() {
+    let owed = plan.items.iter().any(|i| {
+        matches!(i.decision, PrReviewDecision::Fix)
+            && i.fix_done
+            && i.fix_commit.is_none()
+            && i.fix_effect.is_some()
+    });
+    if !owed {
         return false;
     }
     let reference = format!("refs/heads/{branch}");
@@ -4042,34 +4105,107 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
     let Some(&(tip, _)) = history.first() else {
         return false;
     };
-    // Newest first, each commit beside its first parent.
-    let candidates: Vec<&str> = history
-        .windows(2)
-        .filter(|pair| {
-            owed.iter().any(|(_, e)| e.after_tree == pair[0].1)
-                && owed.iter().any(|(_, e)| e.before_tree == pair[1].1)
-        })
-        .map(|pair| pair[0].0)
-        .collect();
     let mut adopted = false;
-    for (idx, effect) in owed {
-        for &commit in &candidates {
-            let holds = |at: &str| {
-                let at = at.to_string();
-                let effect = effect.clone();
-                async move {
-                    effect_survives_in(working_dir, &effect.before_tree, &effect.after_tree, &at).await
-                        == Survival::Present
-                }
-            };
-            if holds(commit).await && (commit == tip || holds(tip).await) {
-                plan.items[idx].fix_commit = Some(commit.to_string());
-                adopted = true;
-                break;
+    // Newest first, each commit beside its first parent.
+    for pair in history.windows(2) {
+        let ((commit, tree), (_, parent_tree)) = (pair[0], pair[1]);
+        // A fix already on record for this commit is part of its chain too; one
+        // on record for another commit is not.
+        let links: Vec<(usize, &crate::domain::task::FixEffect)> = plan
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i.decision, PrReviewDecision::Fix) && i.fix_done)
+            .filter(|(_, i)| i.fix_commit.as_deref().is_none_or(|c| c == commit))
+            .filter_map(|(idx, i)| Some((idx, i.fix_effect.as_ref()?)))
+            .collect();
+        let mut found = Vec::new();
+        for (idx, effect) in effects_between(&links, parent_tree, tree) {
+            if plan.items[idx].fix_commit.is_some() {
+                continue;
             }
+            let (before, after) = (&effect.before_tree, &effect.after_tree);
+            if effect_survives_in(working_dir, before, after, commit).await == Survival::Present
+                && (commit == tip
+                    || effect_survives_in(working_dir, before, after, tip).await
+                        == Survival::Present)
+            {
+                found.push(idx);
+            }
+        }
+        for idx in found {
+            plan.items[idx].fix_commit = Some(commit.to_string());
+            plan.items[idx].fix_commit_recovered = true;
+            adopted = true;
         }
     }
     adopted
+}
+
+/// The effects that lead, each starting from the tree the previous one left,
+/// from the tree `from` to the tree `to`. Empty when no such chain exists. Only
+/// shortest chains count, so edits that were made and undone again, and so lead
+/// back to a tree already passed, are not part of the answer.
+fn effects_between<'a>(
+    effects: &[(usize, &'a crate::domain::task::FixEffect)],
+    from: &str,
+    to: &str,
+) -> Vec<(usize, &'a crate::domain::task::FixEffect)> {
+    // How many effects lead from `from` to each tree they reach.
+    let mut steps = std::collections::HashMap::from([(from, 0usize)]);
+    let mut reached = std::collections::VecDeque::from([from]);
+    while let Some(tree) = reached.pop_front() {
+        let next = steps[tree] + 1;
+        for (_, effect) in effects.iter().filter(|(_, e)| e.before_tree == tree) {
+            if !steps.contains_key(effect.after_tree.as_str()) {
+                steps.insert(&effect.after_tree, next);
+                reached.push_back(&effect.after_tree);
+            }
+        }
+    }
+    // Back from `to`, along the effects that brought it one step closer.
+    let mut chain = Vec::new();
+    let mut ends = vec![to];
+    while let Some(&end) = ends.last() {
+        let Some(&at) = steps.get(end) else { break };
+        let layer: Vec<_> = effects
+            .iter()
+            .filter(|(_, e)| {
+                ends.contains(&e.after_tree.as_str())
+                    && steps.get(e.before_tree.as_str()).is_some_and(|s| s + 1 == at)
+            })
+            .copied()
+            .collect();
+        ends = layer.iter().map(|(_, e)| e.before_tree.as_str()).collect();
+        chain.extend(layer);
+    }
+    chain
+}
+
+/// Whether a recovered fix commit (`fix_commit_recovered`), of any item, is not
+/// on `origin`'s branch as it is now. A remote that cannot be read proves no
+/// publication, so the answer is then yes.
+async fn recovered_commit_is_unpublished(
+    working_dir: &str,
+    branch: Option<&str>,
+    plan: &PrReviewPlan,
+) -> bool {
+    let recovered: Vec<&str> = plan
+        .items
+        .iter()
+        .filter(|i| i.fix_commit_recovered)
+        .filter_map(|i| i.fix_commit.as_deref())
+        .collect();
+    if recovered.is_empty() {
+        return false;
+    }
+    let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, branch).await;
+    for commit in recovered {
+        if !remote.contains(commit).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// The closing instruction of a message saying review fixes were not committed
@@ -4447,6 +4583,7 @@ async fn delivered_against_remote(
         };
         if hopeless {
             plan.items[idx].fix_commit = None;
+            plan.items[idx].fix_commit_recovered = false;
             plan.items[idx].fix_effect = None;
             plan.items[idx].fix_test_evidence = None;
         }
@@ -4700,6 +4837,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
     let mut settled = stored.clone();
     for (item, seen) in settled.items.iter_mut().zip(&plan.items) {
         item.fix_commit = seen.fix_commit.clone();
+        item.fix_commit_recovered = seen.fix_commit_recovered;
         item.fix_uncommitted = seen.fix_uncommitted;
     }
     // With nothing to record no lease is needed, but the plan read before the
@@ -6468,6 +6606,7 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         })
@@ -14741,6 +14880,7 @@ mod tests {
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
         }
@@ -16709,6 +16849,7 @@ mod review_plan_provenance {
         let item = PrReviewItem {
             fix_done: true,
             fix_commit: Some("c1".into()),
+            fix_commit_recovered: false,
             fix_effect: Some(FixEffect {
                 before_tree: "b".into(),
                 after_tree: "t".into(),
@@ -16773,6 +16914,7 @@ mod review_plan_provenance {
             fix_done: false,
             fix_uncommitted: false,
             fix_commit: None,
+            fix_commit_recovered: false,
             fix_effect: None,
             proposed_change_override: None,
             reply_posted: false,
@@ -17393,6 +17535,7 @@ mod review_plan_provenance {
                 p.items[0].fix_commit = Some("0ldcommit".into())
             }),
             ("fix_commit forgotten", |p| p.items[0].fix_commit = None),
+            ("fix_commit_recovered changed", |p| p.items[0].fix_commit_recovered = true),
             ("fix_effect replaced", |p| {
                 p.items[0].fix_effect.as_mut().unwrap().after_tree = "other".into()
             }),
