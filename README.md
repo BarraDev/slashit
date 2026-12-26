@@ -265,7 +265,14 @@ Security vulnerabilities should be reported privately; see [SECURITY.md](SECURIT
 
 ## Sponsors
 
-SlashIt is supported by [CodeRabbit](https://coderabbit.ai), which provides AI code review for the project.
+<a href="https://coderabbit.ai">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/coderabbit-dark.png">
+    <img src="docs/assets/coderabbit-light.png" alt="CodeRabbit" width="180">
+  </picture>
+</a>
+
+CodeRabbit is our code review sponsor. It gives this project higher review limits for its AI pull request reviews.
 
 ## License
 
