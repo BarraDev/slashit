@@ -274,6 +274,8 @@ Security vulnerabilities should be reported privately; see [SECURITY.md](SECURIT
 
 CodeRabbit is our code review sponsor. It gives this project higher review limits for its AI pull request reviews.
 
+Thank you, CodeRabbit, for sponsoring SlashIt and increasing our review limits.
+
 ## License
 
 SlashIt is licensed under the [Mozilla Public License 2.0](LICENSE). The history of the change from Apache-2.0 is in [LICENSE-HISTORY.md](LICENSE-HISTORY.md).
