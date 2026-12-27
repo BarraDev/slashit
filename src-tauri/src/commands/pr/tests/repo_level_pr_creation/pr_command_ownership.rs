@@ -4939,6 +4939,7 @@ async fn address_pr_review_command_never_lands_a_fabricated_success_after_anothe
             fix_test_evidence: None,
             fix_commit: None,
             fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
             fix_effect: None,
             proposed_change_override: None,
         }],
@@ -5460,6 +5461,7 @@ fn fix_item(comment_id: u64) -> PrReviewItem {
         fix_test_evidence: None,
         fix_commit: None,
         fix_commit_recovered: false,
+        fix_unproven_on_pr: false,
         fix_effect: None,
         proposed_change_override: None,
     }
@@ -9100,7 +9102,7 @@ async fn a_fix_whose_edits_were_discarded_before_a_commit_gets_no_fixed_reply() 
     assert!(
         second
             .agent_summary
-            .contains("does not make them again unless \"Make unattributed fixes again\" is ticked"),
+            .contains("does not make them again unless \"Make unconfirmed fixes again\" is ticked"),
         "the way to make them again is the opt-in: {}",
         second.agent_summary
     );
@@ -11403,6 +11405,7 @@ fn triaged_again(item: &PrReviewItem) -> PrReviewItem {
         fix_uncommitted: false,
         fix_commit: None,
         fix_commit_recovered: false,
+        fix_unproven_on_pr: false,
         fix_effect: None,
         proposed_change_override: None,
         reply_posted: false,
@@ -12309,6 +12312,96 @@ async fn an_item_whose_neighbouring_line_was_edited_keeps_its_commit_unclaimed()
     assert_eq!(first.fix_commit.as_deref(), Some(tip.as_str()), "{first:?}");
     assert!(first.fix_effect.is_some() && first.fix_uncommitted, "{first:?}");
     assert!(!plan.items[1].fix_uncommitted, "{:?}", plan.items[1]);
+}
+
+/// Two fixes are published in one commit. The change of the first is ambiguous
+/// there, and the second is overwritten on the pull request later. Both are recorded
+/// as on the pull request without being confirmed, with their evidence. An
+/// Apply finds nothing to do for them, with Auto-push off or on, until a person
+/// asks for them to be made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_published_fix_that_is_ambiguous_or_gone_is_not_pending_work() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let notes = worktree.join("notes.txt");
+    std::fs::write(&notes, "one\nkeep\nthree\nfour\nfive\nsix\nseven\neight\n").unwrap();
+    git(&worktree, &["add", "-A"]);
+    git(&worktree, &["commit", "-q", "-m", "notes"]);
+    git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
+    let claude = EditingClaude::install(
+        &repo.remote,
+        "case \"$n\" in 1) sed -i 's/^four$/FOUR/' notes.txt;; 2) sed -i 's/^five$/FIVE/' notes.txt;; *) echo again > \"again-$n.txt\";; esac",
+    );
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, plan) = apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj.clone(), true).await;
+    let commit = git(&worktree, &["rev-parse", "task-branch"]);
+    assert_eq!(repo.remote_has_branch("task-branch").as_deref(), Some(commit.as_str()));
+    assert!(plan.items[0].fix_unproven_on_pr && plan.items[0].fix_uncommitted, "{plan:?}");
+    assert!(!plan.items[1].fix_unproven_on_pr && !plan.items[1].fix_uncommitted, "{plan:?}");
+
+    let overwritten = std::fs::read_to_string(&notes).unwrap().replace("FIVE", "other");
+    std::fs::write(&notes, overwritten).unwrap();
+    git(&worktree, &["commit", "-q", "-am", "overwrite the second fix"]);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let tip = git(&worktree, &["rev-parse", "task-branch"]);
+    let set_head = |head: &str| {
+        std::fs::write(
+            claude.gh.with_file_name("pr_head.json"),
+            format!("{{\"headRefOid\":\"{head}\",\"state\":\"OPEN\"}}"),
+        )
+        .unwrap();
+    };
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone()).await.unwrap();
+    // A pull request at another head says nothing about either fix.
+    set_head(&"f".repeat(40));
+    let lagging = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert!(lagging.refusal.is_some(), "{lagging:?}");
+    assert_eq!(lagging.plan.items, plan.items);
+
+    set_head(&tip);
+    let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert!(read.refusal.is_none() && read.verified.is_empty(), "{read:?}");
+    for item in &read.plan.items {
+        assert!(item.fix_unproven_on_pr && item.fix_uncommitted, "{item:?}");
+        assert!(item.fix_commit.as_deref() == Some(commit.as_str()) && item.fix_effect.is_some(), "{item:?}");
+    }
+    let again = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert_eq!(again.plan, read.plan, "asking again changes nothing");
+
+    let mut stored = read.plan;
+    stored.analyzed_head_oid = Some(tip.clone());
+    let runs = claude.runs();
+    for (auto_push, remake_unproven) in [(false, false), (true, false), (true, true)] {
+        let options = AddressPrReviewOptions { auto_push, dry_run: false, remake_unproven };
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (result, applied) = test_programs::scope(
+            [("jj", no_jj.clone())],
+            address_pr_review_inner(
+                task.clone(),
+                worktree.to_str().unwrap().to_string(),
+                stored.clone(),
+                options,
+                no_progress(),
+                cancel_rx,
+                crate::review_fix_residue::Ledger::of(&state),
+            ),
+        )
+        .await
+        .unwrap();
+        if remake_unproven {
+            assert_eq!(claude.runs(), runs + 2, "both are made again when asked for: {result:?}");
+            assert!(applied.items.iter().all(|i| i.fix_commit.as_deref() != Some(commit.as_str())));
+            assert!(applied.items.iter().all(|i| !i.fix_unproven_on_pr), "{applied:?}");
+        } else {
+            assert_eq!(claude.runs(), runs, "auto_push {auto_push}");
+            assert!(!result.pushed && result.push_error.is_none(), "{result:?}");
+            assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), tip);
+            assert_eq!(applied.items[0], stored.items[0], "the ambiguous fix keeps its evidence");
+        }
+    }
 }
 
 /// A completed batch is not pending work. Entering Apply again makes none of it

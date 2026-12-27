@@ -358,6 +358,7 @@ async fn delivered_review_fixes(
     let candidates = delivery_candidates(&plan);
     let delivered = delivered_against_remote(working_dir, branch, &mut plan, remote, &candidates).await;
     let mut fixes: Vec<DeliveredFix> = delivered
+        .delivered
         .into_iter()
         .filter_map(|index| {
             let item = &plan.items[index];
@@ -420,6 +421,7 @@ async fn write_publication_settling(
                                 && item.fix_effect.as_ref() == Some(&fix.effect)
                             {
                                 item.fix_uncommitted = false;
+                                item.fix_unproven_on_pr = false;
                             }
                         }
                     }
@@ -1313,6 +1315,7 @@ mod orchestration {
                 fix_uncommitted: true,
                 fix_commit: Some(commit.to_string()),
                 fix_commit_recovered: false,
+                fix_unproven_on_pr: false,
                 fix_effect: Some(effect),
                 proposed_change_override: None,
                 reply_posted: false,

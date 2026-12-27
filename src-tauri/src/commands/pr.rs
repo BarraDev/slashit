@@ -1669,6 +1669,7 @@ fn carry_forward_reanalysis_lifecycle(
         if prev_item.fix_done && item.fix_commit.is_none() {
             item.fix_commit = prev_item.fix_commit.clone();
             item.fix_commit_recovered = prev_item.fix_commit_recovered;
+            item.fix_unproven_on_pr = prev_item.fix_unproven_on_pr;
         }
         if prev_item.fix_done && item.fix_effect.is_none() {
             item.fix_effect = prev_item.fix_effect.clone();
@@ -2070,7 +2071,8 @@ pub struct AddressPrReviewOptions {
     #[serde(default)]
     pub dry_run: bool,
     /// Make again the fixes recorded as done that no commit can be shown to
-    /// carry ([`PrReviewItem::fix_has_no_provenance`]). Off unless the caller
+    /// carry, or whose commit is on the pull request without their change being
+    /// found there ([`PrReviewItem::fix_may_be_remade`]). Off unless the caller
     /// asks for it: such a fix may already be in the branch, inside a commit it
     /// shares with others, so it is never repeated as if it were pending.
     #[serde(default)]
@@ -2276,6 +2278,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.fix_uncommitted = false;
         item.fix_commit = None;
         item.fix_commit_recovered = false;
+        item.fix_unproven_on_pr = false;
         item.fix_effect = None;
         item.fix_test_evidence = None;
         item.reply_posted = false;
@@ -2336,6 +2339,7 @@ struct DeliveryRecord<'a> {
     fix_uncommitted: bool,
     fix_commit: Option<&'a str>,
     fix_commit_recovered: bool,
+    fix_unproven_on_pr: bool,
     fix_effect: Option<&'a crate::domain::task::FixEffect>,
     fix_test_evidence: Option<&'a crate::domain::pr_reply_stage::FixTestEvidence>,
     reply_posted: bool,
@@ -2349,6 +2353,7 @@ fn delivery_record(item: &PrReviewItem) -> DeliveryRecord<'_> {
         fix_uncommitted: item.fix_uncommitted,
         fix_commit: item.fix_commit.as_deref(),
         fix_commit_recovered: item.fix_commit_recovered,
+        fix_unproven_on_pr: item.fix_unproven_on_pr,
         fix_effect: item.fix_effect.as_ref(),
         fix_test_evidence: item.fix_test_evidence.as_ref(),
         reply_posted: item.reply_posted,
@@ -3091,15 +3096,13 @@ pub async fn address_pr_review_inner(
     // not pending work, so it is made again only when the person asks for that
     // (`remake_unproven`), never on load or backfill: the new fix is committed
     // and recorded like any other, and a reply waits for that commit to be on
-    // the remote. A dry run only previews these: its plan keeps saying they are
-    // made.
+    // the remote. A fix whose commit is on the pull request, but whose change was
+    // not found there, is made again on the same request: nothing else can settle
+    // it. A dry run only previews these: its plan keeps saying they are made.
     let remade: Vec<usize> = approved_indices
         .iter()
         .copied()
-        .filter(|&idx| {
-            let item = &updated_plan.items[idx];
-            options.remake_unproven && item.fix_has_no_provenance() && !item.reply_posted
-        })
+        .filter(|&idx| options.remake_unproven && updated_plan.items[idx].fix_may_be_remade())
         .collect();
     if !options.dry_run {
         for &idx in &remade {
@@ -3424,6 +3427,7 @@ pub async fn address_pr_review_inner(
                         p.fix_uncommitted = true;
                         p.fix_commit = None;
                         p.fix_commit_recovered = false;
+                        p.fix_unproven_on_pr = false;
                         p.fix_effect = effect.take();
                         // A fix made now is a new fix: evidence for an earlier
                         // one no longer describes it, so a Human attests again.
@@ -3530,7 +3534,7 @@ pub async fn address_pr_review_inner(
     // were not seen on the remote: an earlier apply's commit whose push
     // failed, was cancelled or was switched off. Both sets are replayed
     // without running their fix agents again, and a fix whose commit the
-    // remote already holds is in neither. The replies note counts only the
+    // remote already holds is in neither, also when its change was not found there. The replies note counts only the
     // posted replies of these.
     // What `origin` holds now decides what is still owed a push: a commit a
     // force-push dropped is owed again, and one it already holds is not.
@@ -3548,7 +3552,7 @@ pub async fn address_pr_review_inner(
         plan.items
             .iter()
             .enumerate()
-            .filter(|(_, i)| approved_fix(i) && i.fix_commit.is_some())
+            .filter(|(_, i)| approved_fix(i) && i.fix_commit.is_some() && !i.fix_unproven_on_pr)
             .map(|(idx, _)| idx)
             .collect()
     };
@@ -3821,7 +3825,7 @@ pub async fn address_pr_review_inner(
                     let note = format!(
                         "the changes made by some review fixes are no longer in the task checkout, \
                          so no commit carries them and they get no reply. Applying again does not \
-                         make them again unless \"Make unattributed fixes again\" is \
+                         make them again unless \"Make unconfirmed fixes again\" is \
                          ticked.{unpushed_replies_note}"
                     );
                     // Informational only: not a push error (nothing failed,
@@ -4293,6 +4297,8 @@ struct SettledDelivery {
     /// The plan indices of the fixes whose commit `origin` holds now: the only
     /// ones a reply may call fixed.
     indices: std::collections::HashSet<usize>,
+    /// The fixes whose commit `origin` holds without their change being found there.
+    unproven: std::collections::HashSet<usize>,
     /// How many approved fixes were made and not proven delivered.
     owed_delivery: u32,
     /// Why the remote could not be asked, if it could not.
@@ -4343,7 +4349,8 @@ async fn commit_is_unreachable_locally(
 ///
 /// The plan's `fix_uncommitted` is updated to match what was seen: cleared for
 /// a fix whose commit the remote holds, and set again for one it no longer
-/// holds (a force-push that dropped it). Neither change is read back as
+/// holds (a force-push that dropped it). `fix_unproven_on_pr` is set while the
+/// remote holds the commit and the change was not found in it. Neither change is read back as
 /// proof.
 async fn settle_delivery(
     working_dir: &str,
@@ -4370,6 +4377,7 @@ async fn settle_delivery(
     };
     let mut settled = SettledDelivery {
         indices: Default::default(),
+        unproven: Default::default(),
         owed_delivery: owing(plan, &Default::default()),
         unavailable: None,
         remote_tip: None,
@@ -4410,8 +4418,9 @@ async fn settle_delivery(
     let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, Some(branch)).await;
     settled.unavailable = remote.unavailable().map(str::to_string);
     settled.remote_tip = remote.tip().map(str::to_string);
-    settled.indices =
-        delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
+    let found = delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
+    settled.indices = found.delivered;
+    settled.unproven = found.unproven;
     settled.owed_delivery = owing(plan, &settled.indices);
     settled
 }
@@ -4446,6 +4455,9 @@ struct PullRequestRead {
     /// and surviving effect, the recorded pull request is the branch's own, and
     /// GitHub's head for that pull request is the tip the read observed.
     verified: std::collections::HashSet<usize>,
+    /// The approved fixes whose commit is on the pull request, but whose change this
+    /// read did not find there. Established under the same head check as `verified`.
+    unproven: std::collections::HashSet<usize>,
     /// Why nothing more is verified, when the read could not establish it.
     refusal: Option<String>,
     /// Approved fixes still owed delivery: not verified by this read and not
@@ -4471,19 +4483,23 @@ async fn read_pull_request_fixes(
 ) -> PullRequestRead {
     let mut staged = plan.clone();
     let settled = settle_delivery(working_dir, task, &mut staged, only).await;
-    // Clearing proof (a commit, effect or test record removed) is the only
-    // change that needs the head. Setting `fix_uncommitted` only withholds, and
+    // Clearing proof (a commit, effect or test record removed) and saying that a
+    // commit is on the pull request are the changes that need the head. Setting `fix_uncommitted` only withholds, and
     // with no delivery claimed and no remote tip, there is no head to compare.
     let clears_proof = staged.items.iter().zip(&plan.items).any(|(s, p)| {
         s.fix_commit != p.fix_commit
             || s.fix_effect != p.fix_effect
             || s.fix_test_evidence != p.fix_test_evidence
     });
-    if settled.indices.is_empty() && (!clears_proof || settled.remote_tip.is_none()) {
+    if settled.indices.is_empty()
+        && settled.unproven.is_empty()
+        && (!clears_proof || settled.remote_tip.is_none())
+    {
         *plan = staged;
         return PullRequestRead {
             owed_delivery: settled.owed_delivery,
             verified: Default::default(),
+            unproven: Default::default(),
             refusal: settled.unavailable,
         };
     }
@@ -4497,11 +4513,13 @@ async fn read_pull_request_fixes(
             PullRequestRead {
                 owed_delivery: settled.owed_delivery,
                 verified: settled.indices,
+                unproven: settled.unproven,
                 refusal: settled.unavailable,
             }
         }
         Err(why) => PullRequestRead {
             verified: Default::default(),
+            unproven: Default::default(),
             owed_delivery: delivery_candidates(plan)
                 .into_iter()
                 .filter(|&idx| only.is_none_or(|o| o == idx) && !plan.items[idx].reply_posted)
@@ -4574,11 +4592,20 @@ fn delivery_candidates(plan: &PrReviewPlan) -> Vec<usize> {
         .collect()
 }
 
+/// What a remote branch holds of the fixes asked about. A fix in neither set has
+/// no commit there.
+struct RemoteFixes {
+    /// Commit and change are both there.
+    delivered: std::collections::HashSet<usize>,
+    /// The commit is there, and the change was not found: gone, or ambiguous.
+    unproven: std::collections::HashSet<usize>,
+}
+
 /// The per-item rule of [`settle_delivery`], against a remote branch already
-/// read: which of `candidates` have their commit in `remote` with their
-/// recorded effect still in its tip. The plan's `fix_uncommitted` (and, for a
-/// fix that can never be proven, `fix_commit`/`fix_effect`) is updated as
-/// [`settle_delivery`] documents. Reads Git only; the caller decides whether
+/// read: which of `candidates` have their commit in `remote`, and whether their
+/// recorded effect is still in its tip. The plan's `fix_uncommitted` and
+/// `fix_unproven_on_pr` (and, for a fix that can never be proven,
+/// `fix_commit`/`fix_effect`) are updated as [`settle_delivery`] documents. Reads Git only; the caller decides whether
 /// the remote branch speaks for the pull request.
 async fn delivered_against_remote(
     working_dir: &str,
@@ -4586,8 +4613,10 @@ async fn delivered_against_remote(
     plan: &mut PrReviewPlan,
     remote: &crate::worktree::delivery::RemoteBranch,
     candidates: &[usize],
-) -> std::collections::HashSet<usize> {
+) -> RemoteFixes {
     let mut delivered = std::collections::HashSet::new();
+    let mut unproven = std::collections::HashSet::new();
+    let remote_was_read = remote.tip().is_some() || remote.is_absent();
     for &idx in candidates {
         let Some(commit) = plan.items[idx].fix_commit.clone() else {
             continue;
@@ -4613,10 +4642,17 @@ async fn delivered_against_remote(
         };
         if on_remote && verdict == Survival::Present {
             plan.items[idx].fix_uncommitted = false;
+            plan.items[idx].fix_unproven_on_pr = false;
             delivered.insert(idx);
             continue;
         }
         plan.items[idx].fix_uncommitted = true;
+        if on_remote {
+            unproven.insert(idx);
+        }
+        if remote_was_read {
+            plan.items[idx].fix_unproven_on_pr = on_remote;
+        }
         if plan.items[idx].reply_posted {
             continue;
         }
@@ -4636,11 +4672,12 @@ async fn delivered_against_remote(
         if hopeless {
             plan.items[idx].fix_commit = None;
             plan.items[idx].fix_commit_recovered = false;
+            plan.items[idx].fix_unproven_on_pr = false;
             plan.items[idx].fix_effect = None;
             plan.items[idx].fix_test_evidence = None;
         }
     }
-    delivered
+    RemoteFixes { delivered, unproven }
 }
 
 /// The lifecycle stage of one approved Fix item, as a Sync derived it. Read-only:
@@ -4822,7 +4859,9 @@ pub struct ReconciledPrReview {
 /// and posts nothing, and changes no approval. Asking again changes nothing.
 ///
 /// Evidence is never dropped here: a fix the branch no longer holds is marked as
-/// not delivered, and only Apply or Sync decides that its proof is of no use.
+/// not delivered, one whose commit is there without its change being found is
+/// marked as that ([`PrReviewItem::fix_unproven_on_pr`]), and only Apply or Sync
+/// decides that its proof is of no use.
 #[tauri::command]
 pub async fn reconcile_pr_review_fixes(
     _gui: GuiMutation,
@@ -4872,8 +4911,10 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
             }
             if read.verified.contains(&idx) {
                 plan.items[idx].fix_uncommitted = false;
+                plan.items[idx].fix_unproven_on_pr = false;
             } else if read.refusal.is_none() {
                 plan.items[idx].fix_uncommitted = true;
+                plan.items[idx].fix_unproven_on_pr = read.unproven.contains(&idx);
             }
         }
     }
@@ -4891,6 +4932,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         item.fix_commit = seen.fix_commit.clone();
         item.fix_commit_recovered = seen.fix_commit_recovered;
         item.fix_uncommitted = seen.fix_uncommitted;
+        item.fix_unproven_on_pr = seen.fix_unproven_on_pr;
     }
     settled.recovered_commits = plan.recovered_commits.clone();
     // With nothing to record no lease is needed, but the plan read before the
@@ -6665,6 +6707,7 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             fix_test_evidence: None,
             fix_commit: None,
             fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
             fix_effect: None,
             proposed_change_override: None,
         })
@@ -14940,6 +14983,7 @@ mod tests {
             fix_test_evidence: None,
             fix_commit: None,
             fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
             fix_effect: None,
             proposed_change_override: None,
         }
@@ -16911,6 +16955,7 @@ mod review_plan_provenance {
             fix_done: true,
             fix_commit: Some("c1".into()),
             fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
             fix_effect: Some(FixEffect {
                 before_tree: "b".into(),
                 after_tree: "t".into(),
@@ -16976,6 +17021,7 @@ mod review_plan_provenance {
             fix_uncommitted: false,
             fix_commit: None,
             fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
             fix_effect: None,
             proposed_change_override: None,
             reply_posted: false,
@@ -17606,6 +17652,7 @@ mod review_plan_provenance {
                 p.items[0].fix_done = false
             }),
             ("fix_uncommitted set", |p| p.items[0].fix_uncommitted = true),
+            ("fix_unproven_on_pr set", |p| p.items[0].fix_unproven_on_pr = true),
         ];
         for (name, mutate) in cases {
             let mut sent = stored.clone();

@@ -1567,7 +1567,7 @@ fn PrReviewModal(
     let show_only_new = RwSignal::new(false);
     let discussing = RwSignal::new(false);
 
-    // Asked for in this dialog opening: make unattributed fixes again.
+    // Asked for in this dialog opening: make unconfirmed fixes again.
     let remake_unproven = RwSignal::new(false);
     Effect::new(move |_| {
         dialog.generation.track();
@@ -1598,7 +1598,7 @@ fn PrReviewModal(
             recorded.with(|recorded| p.unrecorded_approval_changes(recorded))
         }))
     };
-    let unattributed_count = move || plan.with(|p| p.as_ref().map_or(0, |p| {
+    let unconfirmed_count = move || plan.with(|p| p.as_ref().map_or(0, |p| {
         p.items.iter().filter(|i| i.needs_apply(false, true, true) && i.fix_done).count()
     }));
     // Publishing is offered here only while a fix's commit is not verified on the
@@ -2510,10 +2510,10 @@ fn PrReviewModal(
                                 />
                                 "Dry run (no edits)"
                             </label>
-                            <Show when=move || { unattributed_count() > 0 }>
+                            <Show when=move || { unconfirmed_count() > 0 }>
                                 <label
                                     class="flex items-center gap-1.5 cursor-pointer"
-                                    title="These fixes were made, but no commit can be shown to carry them. They may already be in the branch: check the changes first. Tick to have Apply make them again."
+                                    title="These fixes were made, but no commit can be shown to carry them, or their commit is on the pull request and the fix was not found there. They may be in the branch: check the changes first. Tick to have Apply make them again."
                                 >
                                     <input
                                         type="checkbox"
@@ -2523,7 +2523,7 @@ fn PrReviewModal(
                                         on:change=move |ev| remake_unproven.set(event_target_checked(&ev))
                                         disabled=move || busy()
                                     />
-                                    {move || format!("Make unattributed fixes again ({})", unattributed_count())}
+                                    {move || format!("Make unconfirmed fixes again ({})", unconfirmed_count())}
                                 </label>
                             </Show>
                         </div>
@@ -2681,6 +2681,11 @@ fn fix_badge(state: FixState, commit: Option<&str>, auto_push: bool, confirmed: 
             amber,
             "The fix was made, but no commit can be shown to carry it, so it is not called delivered. It may be in the branch: check the changes. Apply does not make it again unless you ask for that.",
         ),
+        FixState::Unproven => (
+            format!("? {short} is on the PR, fix not confirmed"),
+            amber,
+            "The commit that carries this fix is on the pull request, but the fix could not be found there: it was changed or reverted, or an edit beside it makes that unclear. There is nothing left to push. Check the pull request, and ask for the fix to be made again only if it is missing.",
+        ),
         FixState::Committed | FixState::Pending | FixState::Failed => {
             (format!("⚠ Committed in {short}, not verified on the PR"), amber, fix_not_delivered_hint(auto_push))
         }
@@ -2750,7 +2755,7 @@ fn reply_offered(i: &PrReviewItem, recorded: &[u64], check: &DeliveryCheck) -> b
 }
 
 /// Whether publication is offered for this item's commit: it is not on record as
-/// delivered, or it is and `check`, the current read of the pull request, does not
+/// on the pull request, or it is and `check`, the current read of the pull request, does not
 /// verify it. A read still running establishes nothing, so it leaves the offer as
 /// it was (`offered`). Only an approved Fix is ever read, so no other can count
 /// as unverified.
@@ -5420,6 +5425,13 @@ mod tests {
         assert!(!publication_owed(&local, None, &failed, false), "there is no commit to publish");
         let committed = PrReviewItem { fix_uncommitted: true, ..item };
         assert!(publication_owed(&committed, None, &DeliveryCheck::Reading, false));
+        // Ambiguous or reverted, its commit is already on the pull request.
+        let unproven = PrReviewItem { fix_unproven_on_pr: true, ..committed };
+        for check in [DeliveryCheck::Reading, DeliveryCheck::Confirmed(Vec::new()), failed] {
+            assert!(!publication_owed(&unproven, None, &check, true), "{check:?}");
+        }
+        let (label, _, hint) = super::fix_badge(unproven.fix_state(None), unproven.fix_commit.as_deref(), true, false);
+        assert!(label.contains("on the PR") && !hint.contains("Publish"), "{label}: {hint}");
     }
 
     fn verified_in(comment_id: u64, commit: &str) -> DeliveryCheck {

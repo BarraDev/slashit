@@ -31,6 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   shown as not delivered and was offered for Apply again. When it cannot be told
   whether a fix is still in place, it is not shown as delivered, but its commit
   and test evidence are kept.
+- A fix whose commit is on the pull request, but whose change was not found
+  there, is shown as that. This happens when it was changed or reverted, or when
+  an edit beside it makes its place unclear. It is no longer offered for Apply
+  or Publish to PR, and can be made again with "Make unconfirmed fixes again".
 - PR Comment Review no longer offers completed fixes as pending work. A fix no
   commit can be shown to carry is made again only when a person asks for it.
   Removing an approval, also the last one, can be recorded with Apply.

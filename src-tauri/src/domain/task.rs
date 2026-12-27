@@ -2252,6 +2252,15 @@ pub struct PrReviewItem {
     /// [`PrReviewPlan::recovered_commits`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix_commit_recovered: bool,
+    /// True when the last read of the pull request found `fix_commit` on its
+    /// branch but could not find the fix's change there: it was reverted or
+    /// overwritten since, or another edit beside it makes its position
+    /// ambiguous. It is no delivery, so `fix_uncommitted` stays set and no reply
+    /// may claim the fix. It also is no pending work: there is nothing left to
+    /// commit or push. It describes `fix_commit` and is cleared with it, and only a
+    /// remote that was read changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_unproven_on_pr: bool,
     /// What this item's fix agent changed in the checkout: the trees before
     /// and after its run. It is the evidence behind every claim that the fix
     /// is delivered, so it is kept for as long as the item stands behind a
@@ -2334,6 +2343,14 @@ impl PrReviewItem {
     /// may already be in the branch.
     pub fn fix_has_no_provenance(&self) -> bool {
         self.fix_done && self.fix_effect.is_none()
+    }
+
+    /// Whether an Apply asked to (`remake_unproven`) makes this completed fix
+    /// again: nothing can prove it, or its commit is on the pull request and its
+    /// change was not found there. An answered fix is never made again.
+    pub fn fix_may_be_remade(&self) -> bool {
+        !self.reply_posted
+            && (self.fix_has_no_provenance() || (self.fix_done && self.fix_unproven_on_pr))
     }
 }
 

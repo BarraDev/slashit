@@ -406,6 +406,7 @@ fn full_task(project_id: Uuid) -> Task {
             fix_uncommitted: true,
             fix_commit: Some(commit('8')),
             fix_commit_recovered: true,
+            fix_unproven_on_pr: true,
             proposed_change_override: Some("human".into()),
             fix_effect: Some(FixEffect { before_tree: commit('9'), after_tree: commit('0') }),
             reply_posted: true,

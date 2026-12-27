@@ -448,6 +448,9 @@ pub enum FixState {
     PublishUncertain,
     /// Made, but no commit can be shown to carry it. It may be in one.
     Unattributed,
+    /// Its commit is on the pull request, but its change was not found there: it was
+    /// changed or reverted since, or an edit beside it makes that impossible to tell.
+    Unproven,
     /// The pull request's branch was read and holds it.
     Verified,
 }
@@ -469,6 +472,10 @@ impl PrReviewItem {
         if !self.fix_uncommitted {
             return FixState::Verified;
         }
+        // The commit was seen on the pull request, so publishing it again is moot.
+        if self.fix_unproven_on_pr {
+            return FixState::Unproven;
+        }
         match publication.filter(|p| p.commit == commit).map(|p| &p.state) {
             Some(PublicationState::Pending) => FixState::Publishing,
             Some(PublicationState::Refused { .. }) => FixState::PublishRefused,
@@ -480,7 +487,7 @@ impl PrReviewItem {
     /// Whether Apply has something to do for this item: make the fix, commit it,
     /// or (with `auto_push`) push its commit, unless that commit was recovered, which
     /// only Publish to PR pushes. A completed fix is not pending work;
-    /// an unattributed one is made again only when `remake` asks for it. A dry run
+    /// an unattributed or unproven one is made again only when `remake` asks for it. A dry run
     /// previews only the fixes an Apply would make.
     pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
         if !self.approved || !matches!(self.decision, PrReviewDecisionKind::Fix) {
@@ -488,7 +495,7 @@ impl PrReviewItem {
         }
         match self.fix_state(None) {
             FixState::Pending | FixState::Failed => true,
-            FixState::Unattributed => remake && !self.reply_posted,
+            FixState::Unattributed | FixState::Unproven => remake && !self.reply_posted,
             FixState::Local => !dry_run,
             FixState::Verified => false,
             _ => auto_push && !dry_run && !self.fix_commit_recovered,
@@ -503,7 +510,10 @@ impl PrReviewItem {
             FixState::Pending | FixState::Failed => Some("The fix is not made yet. Apply makes it."),
             FixState::Local => Some("The fix is not committed yet. Apply commits it without making it again."),
             FixState::Unattributed => Some(
-                "No commit can be shown to carry this fix. Check the published changes. If the fix is missing, use \"Make unattributed fixes again\".",
+                "No commit can be shown to carry this fix. Check the published changes. If the fix is missing, use \"Make unconfirmed fixes again\".",
+            ),
+            FixState::Unproven => Some(
+                "The commit is on the pull request, but this fix could not be found there: it was changed or reverted, or an edit beside it makes that unclear. Check the pull request. If the fix is there, answer the comment on GitHub. If it is missing, use \"Make unconfirmed fixes again\".",
             ),
             FixState::Verified => match self.test_evidence_status() {
                 TestEvidenceStatus::Current(_) => None,
@@ -667,6 +677,7 @@ impl PrReviewPlan {
             item.fix_uncommitted = from.fix_uncommitted;
             item.fix_commit = from.fix_commit.clone();
             item.fix_commit_recovered = from.fix_commit_recovered;
+            item.fix_unproven_on_pr = from.fix_unproven_on_pr;
             item.fix_effect = from.fix_effect.clone();
             item.fix_test_evidence = from.fix_test_evidence.clone();
             item.reply_posted = from.reply_posted;
@@ -851,6 +862,10 @@ pub struct PrReviewItem {
     /// was lost, so only Publish to PR pushes it, never Auto-push.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix_commit_recovered: bool,
+    /// Mirrors the backend field: `fix_commit` is on the pull request, but the
+    /// last read did not find the fix's change there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_unproven_on_pr: bool,
     /// Mirrors the backend field; it must round trip for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_effect: Option<FixEffect>,
@@ -2100,6 +2115,12 @@ mod test_evidence_tests {
                 "another commit's record says nothing about this fix"
             );
         }
+        let unproven = PrReviewItem { fix_unproven_on_pr: true, ..committed.clone() };
+        assert_eq!(unproven.fix_state(None), FixState::Unproven);
+        let published = publication("c1", serde_json::json!({ "kind": "published" }));
+        assert_eq!(unproven.fix_state(Some(&published)), FixState::Unproven);
+        let refusal = unproven.reply_refusal().expect("nothing is claimed");
+        assert!(!refusal.contains("Publish its commit") && refusal.contains("again"), "{refusal}");
         let verified = PrReviewItem { fix_uncommitted: false, ..committed };
         assert_eq!(verified.fix_state(None), FixState::Verified);
     }
@@ -2120,6 +2141,20 @@ mod test_evidence_tests {
         let unattributed = PrReviewItem { fix_effect: None, ..local.clone() };
         assert!(!unattributed.needs_apply(true, false, false), "never repeated by itself");
         assert!(unattributed.needs_apply(true, false, true), "only when asked for");
+        for commit_recovered in [false, true] {
+            let unproven = PrReviewItem {
+                fix_commit: Some("c1".into()),
+                fix_unproven_on_pr: true,
+                fix_commit_recovered: commit_recovered,
+                ..local.clone()
+            };
+            for auto_push in [false, true] {
+                assert!(!unproven.needs_apply(auto_push, false, false), "its commit is on the pull request");
+                assert!(unproven.needs_apply(auto_push, false, true), "the person can ask for it again");
+            }
+            let answered = PrReviewItem { reply_posted: true, ..unproven };
+            assert!(!answered.needs_apply(true, false, true));
+        }
         let unapproved = PrReviewItem { approved: false, fix_done: false, ..local };
         assert!(!unapproved.needs_apply(true, false, true));
     }
