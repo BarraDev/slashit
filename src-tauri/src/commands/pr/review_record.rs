@@ -169,13 +169,24 @@ async fn publish(state: &crate::AppState, task_id: Uuid) -> Result<String, Strin
     let edited = run_cmd("gh", &["pr", "edit", &pr_url, "--body", &updated], &dir).await;
     // What GitHub holds now decides, not what the command reported.
     let now = read_description(&dir, &pr_url).await;
-    let holds = matches!(&now, Ok((_, body)) if body.replace("\r\n", "\n").contains(&record.section()));
-    if holds {
-        return Ok(pr_url);
-    }
+    let unconfirmed = match now {
+        // Exactly one intact section, equal to this record's.
+        Ok((head, body)) if head == record.commit => {
+            let body = body.replace("\r\n", "\n");
+            if record.upsert(&body).is_ok_and(|again| again == body) {
+                return Ok(pr_url);
+            }
+            "Adding it again is safe.".to_string()
+        }
+        Ok((head, _)) => format!(
+            "The pull request moved to {head} during the edit, and the record is for {}. The \
+             description may still include it.",
+            record.commit
+        ),
+        Err(e) => format!("{e}. Adding it again is safe."),
+    };
     Err(format!(
-        "The review record is not confirmed in the pull request description{}. Adding it again is \
-         safe.",
+        "The review record is not confirmed in the pull request description{}. {unconfirmed}",
         edited.err().map(|e| format!(": {e}")).unwrap_or_default()
     ))
 }

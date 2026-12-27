@@ -202,9 +202,11 @@ async fn a_record_of_another_commit_is_left_out_and_blocks_nothing() {
 
 /// Add the record twice, with a `gh` whose `pr view` answers the original
 /// description until `pr edit` ran. With `edit_fails`, the edit changes nothing
-/// and reports failure. `head` is the pull request's, or the record's commit.
+/// and reports failure. `head` is the pull request's, or the record's commit;
+/// `head_after_edit` is one it advances to while being edited.
 async fn publish_twice(
     head: Option<&str>,
+    head_after_edit: Option<&str>,
     edit_fails: bool,
 ) -> (Result<String, String>, Result<String, String>, usize) {
     let repo = RepoFixture::new();
@@ -212,11 +214,16 @@ async fn publish_twice(
     let head = head.unwrap_or(&tip);
     let record = record_for(&tip);
     let dir = tempfile::tempdir().unwrap();
-    let view = |body: &str| serde_json::json!({ "headRefOid": head, "body": body }).to_string();
-    std::fs::write(dir.path().join("view"), view("Original")).unwrap();
+    let view = |head: &str, body: &str| {
+        serde_json::json!({ "headRefOid": head, "body": body }).to_string()
+    };
+    std::fs::write(dir.path().join("view"), view(head, "Original")).unwrap();
     std::fs::write(
         dir.path().join("after"),
-        view(&record.upsert("Original").unwrap()),
+        view(
+            head_after_edit.unwrap_or(head),
+            &record.upsert("Original").unwrap(),
+        ),
     )
     .unwrap();
     let edit = if edit_fails { "exit 1" } else { "cp after view" };
@@ -250,19 +257,30 @@ async fn publish_twice(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn adding_the_record_to_a_pull_request_twice_edits_it_once() {
-    let result = publish_twice(None, false).await;
+    let result = publish_twice(None, None, false).await;
     assert_eq!(result, (Ok(URL.into()), Ok(URL.into()), 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pull_request_at_another_commit_is_not_edited() {
-    let (first, _, edits) = publish_twice(Some(&"b".repeat(40)), false).await;
+    let (first, _, edits) = publish_twice(Some(&"b".repeat(40)), None, false).await;
     assert!(first.unwrap_err().contains("was not changed"));
     assert_eq!(edits, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_edit_is_not_reported_as_added() {
-    let (first, _, _) = publish_twice(None, true).await;
+    let (first, _, _) = publish_twice(None, None, true).await;
     assert!(first.unwrap_err().contains("not confirmed"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_that_advances_during_the_edit_is_not_reported_as_added() {
+    let advanced = "c".repeat(40);
+    let (first, second, edits) = publish_twice(None, Some(&advanced), false).await;
+    let refusal = first.unwrap_err();
+    assert!(refusal.contains("not confirmed"), "{refusal}");
+    assert!(refusal.contains(&format!("moved to {advanced}")), "{refusal}");
+    assert!(second.unwrap_err().contains("was not changed"));
+    assert_eq!(edits, 1);
 }
