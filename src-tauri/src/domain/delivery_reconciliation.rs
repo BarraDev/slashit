@@ -130,6 +130,46 @@ pub struct DeliveryProof {
     pub real_parent: Option<String>,
     /// The composed tree; `None` when nothing had to be composed.
     pub composed_tree: Option<String>,
+    /// The approved paths the merge does not hold exactly as approved. It
+    /// informs the person; reverted work already refused before this.
+    pub approved_paths: Vec<PathEvolution>,
+}
+
+/// Where a commit that changed an approved path after the approval came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOrigin {
+    /// The base branch advanced.
+    BaseBranch,
+    /// A merge on the Task's side whose result differs from every parent.
+    Integration,
+    /// A follow-up on the Task's branch.
+    TaskBranch,
+    /// The merge commit is the merged head, so Git cannot tell the sides apart.
+    Undetermined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LaterChange {
+    pub commit: String,
+    pub origin: ChangeOrigin,
+}
+
+/// What the merge holds of one approved path that later commits changed. Only
+/// lines that appear exactly once on one side of the approved change count.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PathEvolution {
+    pub path: String,
+    /// The merge has the path exactly as the Task's base did.
+    pub back_to_task_base: bool,
+    pub added_lines: u32,
+    /// Added lines still in the merge.
+    pub added_lines_present: u32,
+    pub removed_lines: u32,
+    /// Removed lines the merge has again.
+    pub removed_lines_present: u32,
+    /// Newest first. Empty when the path's history could not be searched.
+    pub changes: Vec<LaterChange>,
 }
 
 /// What a reviewer says became of one requirement or difference.

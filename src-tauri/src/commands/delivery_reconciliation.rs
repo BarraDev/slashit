@@ -1068,7 +1068,13 @@ impl Composer {
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
-            .args([NO_REPLACE, "-c", "core.attributesFile=/dev/null"])
+            .args([
+                NO_REPLACE,
+                "-c",
+                "core.attributesFile=/dev/null",
+                "-c",
+                "core.quotePath=false",
+            ])
             .args(args)
             .current_dir(self.dir.path())
             .stdin(std::process::Stdio::null())
@@ -1097,6 +1103,37 @@ impl Composer {
         args.extend(merge_base.as_deref());
         args.extend([parent, head]);
         self.git(&args).await
+    }
+
+    /// The paths on which two trees differ, one of them possibly only here.
+    async fn differing(&self, a: &str, b: &str) -> Result<Vec<String>, String> {
+        let args = ["diff-tree", "-r", "--name-only", "--no-renames", a, b];
+        match self.git(&args).await? {
+            (Some(0), out, _) => Ok(out.lines().map(str::to_string).collect()),
+            (_, _, stderr) => Err(format!(
+                "Git could not compare the composed tree: {stderr}. Nothing was changed."
+            )),
+        }
+    }
+}
+
+/// The paths a conflicted `merge-tree --name-only` lists: after the tree, up
+/// to the blank line before its messages.
+fn conflicted_paths(out: &str) -> Vec<String> {
+    out.lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `paths` for a sentence, bounded.
+fn named(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    match (shown.is_empty(), paths.len() - shown.len()) {
+        (true, _) => "paths Git did not name".to_string(),
+        (_, 0) => shown.join(", "),
+        (_, more) => format!("{} and {more} more", shown.join(", ")),
     }
 }
 
@@ -1156,6 +1193,39 @@ struct BaseStep<'a> {
     result: &'a str,
 }
 
+/// Approved work a step took back: where, and what shows it.
+struct TookBack {
+    path: String,
+    how: String,
+}
+
+/// `line`, bounded for a message.
+fn shown_line(line: &[u8]) -> String {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim();
+    let mut shown: String = text.chars().take(80).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    shown
+}
+
+/// How often `line` appears.
+fn count_of(counts: &HashMap<Vec<u8>, usize>, line: &[u8]) -> usize {
+    counts.get(line).copied().unwrap_or(0)
+}
+
+/// The lines only `counts` has, exactly once: in `counts` and not in `other`.
+fn own_lines<'a>(
+    counts: &'a HashMap<Vec<u8>, usize>,
+    other: &'a HashMap<Vec<u8>, usize>,
+) -> impl Iterator<Item = &'a Vec<u8>> {
+    counts
+        .iter()
+        .filter(|(line, count)| **count == 1 && count_of(other, line) == 0)
+        .map(|(line, _)| line)
+}
+
 /// The first path on which the base branch took back part of the approved
 /// change that it already held by content, whatever commits brought it there
 /// (a cherry-pick, a squash), or `None`.
@@ -1164,12 +1234,16 @@ struct BaseStep<'a> {
 /// approved file and not in the Task's base, the reverse for a removed line,
 /// a file mode the approval set, or a whole file entry. Repeated lines such as
 /// closing braces say nothing about whose they are.
+///
+/// Only what the base held can be taken back. A base that still had a line the
+/// approval removed never held that removal, so adding more copies of the line
+/// (another function with the same signature, say) is the base advancing.
 async fn base_took_back(
     repo: &Path,
     task_base: &str,
     approved: &str,
     step: BaseStep<'_>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<TookBack>, String> {
     let before = tree_entries(repo, task_base).await?;
     let after = tree_entries(repo, approved).await?;
     let held = tree_entries(repo, step.held).await?;
@@ -1186,9 +1260,16 @@ async fn base_took_back(
         if a == b || h == t {
             continue;
         }
-        let named = || Some(String::from_utf8_lossy(path).into_owned());
+        let took_back = |how: String| {
+            Some(TookBack {
+                path: String::from_utf8_lossy(path).into_owned(),
+                how,
+            })
+        };
         if h == a && ours.get(path) == a && t == b && result.get(path) == b {
-            return Ok(named());
+            return Ok(took_back(
+                "the whole file is back to what the Task's base had".to_string(),
+            ));
         }
         // The mode is judged apart from the content, which may have evolved. A
         // file the approval added had the plain mode to go back to.
@@ -1199,7 +1280,10 @@ async fn base_took_back(
             && mode(t) != approved_mode
             && mode(result.get(path)) != approved_mode
         {
-            return Ok(named());
+            return Ok(took_back(format!(
+                "the approved file mode {} is gone",
+                approved_mode.unwrap_or_default()
+            )));
         }
         let b = line_counts(repo, b).await?;
         let a = line_counts(repo, a).await?;
@@ -1207,18 +1291,56 @@ async fn base_took_back(
         let t = line_counts(repo, t).await?;
         let o = line_counts(repo, ours.get(path)).await?;
         let r = line_counts(repo, result.get(path)).await?;
-        let n = |m: &HashMap<Vec<u8>, usize>, l: &Vec<u8>| m.get(l).copied().unwrap_or(0);
-        let lost = a.iter().any(|(l, count)| {
-            *count == 1 && n(&b, l) == 0 && n(&h, l) > n(&t, l) && n(&o, l) > n(&r, l)
-        });
-        let restored = b.iter().any(|(l, count)| {
-            *count == 1 && n(&a, l) == 0 && n(&t, l) > n(&h, l) && n(&r, l) > n(&o, l)
-        });
-        if lost || restored {
-            return Ok(named());
+        // The smallest line, so the same evidence always names the same one.
+        let lost = own_lines(&a, &b)
+            .filter(|l| count_of(&h, l) > count_of(&t, l) && count_of(&o, l) > count_of(&r, l))
+            .min();
+        if let Some(line) = lost {
+            return Ok(took_back(format!(
+                "a line the approval added is gone: `{}`",
+                shown_line(line)
+            )));
+        }
+        let restored = own_lines(&b, &a)
+            .filter(|l| {
+                count_of(&h, l) == 0 && count_of(&t, l) > 0 && count_of(&r, l) > count_of(&o, l)
+            })
+            .min();
+        if let Some(line) = restored {
+            return Ok(took_back(format!(
+                "a line the approval removed is back: `{}`",
+                shown_line(line)
+            )));
         }
     }
     Ok(None)
+}
+
+/// Why an acknowledgment stays blocked and what a person can do about it.
+/// `finding` names the commits; `paths` are where approved work is in doubt.
+fn blocked(plan: &rules::MergedReconciliation, finding: &str, paths: &[String]) -> String {
+    let quoted: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|p| crate::worktree::integration::shell_quote(p))
+        .collect();
+    let scope = if quoted.is_empty() {
+        String::new()
+    } else {
+        format!(" -- {}", quoted.join(" "))
+    };
+    let (approved, merge) = (&plan.approved_commit, &plan.merge_commit);
+    format!(
+        "{finding} Nothing was changed.\n\
+         Compared: Task base {}, approved commit {approved}, merged head {}, merge commit \
+         {merge}.\n\
+         What you can do: inspect it with `git --literal-pathspecs diff {approved} {merge}{scope}`. \
+         If approved work is missing, open a follow-up Task that restores it from the approved \
+         commit. This merge cannot be acknowledged; if you accept it as it is, moving the Task to \
+         Done yourself records that decision without this proof. Until then the Task, its branch \
+         and its Checkout are kept.",
+        plan.base_commit, plan.merged_head
+    )
 }
 
 /// Refuse when a commit of the base branch that reached the head after the
@@ -1286,7 +1408,9 @@ async fn refuse_base_reverts(
                 theirs: commit,
                 result: head,
             };
-            if let Some(path) = base_took_back(repo, &plan.base_commit, approved, step).await? {
+            if let Some(TookBack { path, how }) =
+                base_took_back(repo, &plan.base_commit, approved, step).await?
+            {
                 let which = if head == plan.merge_commit {
                     format!(
                         "Commit {commit}, which may belong to the base branch or the Task branch \
@@ -1295,14 +1419,96 @@ async fn refuse_base_reverts(
                 } else {
                     format!("Base branch commit {commit}, now part of the merged head,")
                 };
-                return Err(format!(
-                    "{which} took back approved work in {path}; the approved work may have been \
-                     reverted. Nothing was changed."
+                return Err(blocked(
+                    plan,
+                    &format!(
+                        "{which} took back approved work that its parent {parent} held in {path}: \
+                         {how}. The approved work may have been reverted."
+                    ),
+                    &[path],
                 ));
             }
         }
     }
     Ok(())
+}
+
+/// What became, by the merge commit, of each path the approval changed that
+/// the merge does not hold as approved, and which commits changed it since.
+/// Evidence for the person: it says what is there, never why.
+async fn path_evolution(
+    repo: &Path,
+    plan: &rules::MergedReconciliation,
+    integrated_on: &str,
+) -> Result<Vec<rules::PathEvolution>, String> {
+    let (approved, merge) = (plan.approved_commit.as_str(), plan.merge_commit.as_str());
+    let since: HashSet<Vec<u8>> = diff_paths(repo, approved, merge).await?.into_iter().collect();
+    let mut changed = diff_paths(repo, &plan.base_commit, approved).await?;
+    changed.retain(|path| since.contains(path));
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let before = tree_entries(repo, &plan.base_commit).await?;
+    let after = tree_entries(repo, approved).await?;
+    let merged = tree_entries(repo, merge).await?;
+    let without = format!("^{approved}");
+    let mut evolved = Vec::with_capacity(changed.len());
+    for path in changed {
+        let mut changes = Vec::new();
+        // A lossy name would search for another file, so none is listed.
+        if let Ok(name) = std::str::from_utf8(&path) {
+            // Without `--parents`, a merge is listed only when its file differs
+            // from every parent's: one that just carries a side is not a change.
+            let listed = restack::git_text(
+                repo,
+                &[
+                    NO_REPLACE,
+                    "--literal-pathspecs",
+                    "rev-list",
+                    "--full-history",
+                    "--no-commit-header",
+                    "--format=%H %P",
+                    &plan.merged_head,
+                    integrated_on,
+                    &without,
+                    "--",
+                    name,
+                ],
+            )
+            .await?;
+            for line in listed.lines() {
+                let mut ids = line.split_whitespace();
+                let Some(commit) = ids.next() else { continue };
+                let origin = if plan.merged_head == plan.merge_commit {
+                    rules::ChangeOrigin::Undetermined
+                } else if is_ancestor(repo, commit, integrated_on).await? {
+                    rules::ChangeOrigin::BaseBranch
+                } else if ids.count() > 1 {
+                    rules::ChangeOrigin::Integration
+                } else {
+                    rules::ChangeOrigin::TaskBranch
+                };
+                changes.push(rules::LaterChange {
+                    commit: commit.to_string(),
+                    origin,
+                });
+            }
+        }
+        let b = line_counts(repo, before.get(&path)).await?;
+        let a = line_counts(repo, after.get(&path)).await?;
+        let m = line_counts(repo, merged.get(&path)).await?;
+        let size = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        evolved.push(rules::PathEvolution {
+            back_to_task_base: merged.get(&path) == before.get(&path),
+            added_lines: size(own_lines(&a, &b).count()),
+            added_lines_present: size(own_lines(&a, &b).filter(|l| count_of(&m, l) > 0).count()),
+            removed_lines: size(own_lines(&b, &a).count()),
+            removed_lines_present: size(own_lines(&b, &a).filter(|l| count_of(&m, l) > 0).count()),
+            path: String::from_utf8_lossy(&path).into_owned(),
+            changes,
+        });
+    }
+    Ok(evolved)
 }
 
 /// Whether `common_base` already contains any commit the Task added up to
@@ -1373,12 +1579,14 @@ async fn prove_delivery(
         common_base,
         real_parent,
         composed_tree: None,
+        approved_paths: Vec::new(),
     };
     let first_parent = format!("{merge}^1^{{commit}}");
     let integrated_on =
         restack::git_text(repo, &[NO_REPLACE, "rev-parse", "--verify", &first_parent]).await?;
     refuse_base_reverts(repo, plan, &integrated_on).await?;
     if proof.merged_head_tree == proof.integrated_tree {
+        proof.approved_paths = path_evolution(repo, plan, &integrated_on).await?;
         return Ok(proof);
     }
     let differ = format!(
@@ -1401,10 +1609,16 @@ async fn prove_delivery(
     let composed = match code {
         Some(0) => out.lines().next().unwrap_or_default().to_string(),
         Some(1) => {
-            return Err(format!(
-                "{differ}, and composing the merged head with the squash's parent {parent} \
-                 conflicts. Nothing was changed."
-            ))
+            let paths = conflicted_paths(&out);
+            return Err(blocked(
+                plan,
+                &format!(
+                    "{differ}, and composing the merged head with the squash's parent {parent} \
+                     conflicts in {}.",
+                    named(&paths)
+                ),
+                &paths,
+            ));
         }
         _ => {
             return Err(format!(
@@ -1414,17 +1628,26 @@ async fn prove_delivery(
         }
     };
     if composed != proof.integrated_tree {
-        return Err(format!(
-            "{differ}, and composing the merged head with the squash's parent {parent} gives \
-             {composed}, which does not reproduce it. Nothing was changed."
+        let paths = composer.differing(&composed, &proof.integrated_tree).await?;
+        return Err(blocked(
+            plan,
+            &format!(
+                "{differ}, and composing the merged head with the squash's parent {parent} gives \
+                 {composed}, which does not reproduce it in {}.",
+                named(&paths)
+            ),
+            &paths,
         ));
     }
     if holds_task_commits(repo, &plan.base_commit, &plan.approved_commit, base).await? {
         let task_base = plan.base_commit.as_str();
         let (code, out, stderr) = composer.compose(Some(task_base), parent, head).await?;
-        let survives = match code {
-            Some(0) => out.lines().next() == Some(proof.integrated_tree.as_str()),
-            Some(1) => false,
+        let doubtful = match code {
+            Some(0) => match out.lines().next().unwrap_or_default() {
+                tree if tree == proof.integrated_tree => None,
+                tree => Some(composer.differing(tree, &proof.integrated_tree).await?),
+            },
+            Some(1) => Some(conflicted_paths(&out)),
             _ => {
                 return Err(format!(
                     "The common base {base} already holds approved commits, and Git could not \
@@ -1433,13 +1656,18 @@ async fn prove_delivery(
                 ))
             }
         };
-        if !survives {
-            return Err(format!(
-                "The common base {base} already holds commits between the Task's base {task_base} \
-                 and the approval, and the merge does not keep everything the merged head changed \
-                 since that Task base. The approved work may have been reverted, or those are base \
-                 branch commits merged into the Task branch before approval that the base changed \
-                 later; SlashIt cannot tell the two apart. Nothing was changed."
+        if let Some(paths) = doubtful {
+            return Err(blocked(
+                plan,
+                &format!(
+                    "The common base {base} already holds commits between the Task's base {task_base} \
+                     and the approval, and the merge does not keep everything the merged head changed \
+                     since that Task base, in {}. The approved work may have been reverted, or those \
+                     are base branch commits merged into the Task branch before approval that the base \
+                     changed later; SlashIt cannot tell the two apart.",
+                    named(&paths)
+                ),
+                &paths,
             ));
         }
     }
@@ -1452,18 +1680,23 @@ async fn prove_delivery(
             theirs: parent,
             result: merge,
         };
-        if let Some(path) =
+        if let Some(TookBack { path, how }) =
             base_took_back(repo, &plan.base_commit, &plan.approved_commit, step).await?
         {
-            return Err(format!(
-                "The common base {base} already held approved work in {path} and the merge \
-                 commit's parent {parent} took it back; the approved work may have been reverted. \
-                 Nothing was changed."
+            return Err(blocked(
+                plan,
+                &format!(
+                    "The common base {base} already held approved work in {path} and the merge \
+                     commit's parent {parent} took it back: {how}. The approved work may have \
+                     been reverted."
+                ),
+                &[path],
             ));
         }
     }
     proof.mode = rules::ProofMode::ComposedContent;
     proof.composed_tree = Some(composed);
+    proof.approved_paths = path_evolution(repo, plan, &integrated_on).await?;
     Ok(proof)
 }
 
@@ -1505,8 +1738,11 @@ async fn verify_evolved(
         // No publication record exists (a historical delivery): ancestry of the
         // approved commit in the merged head is the remaining link.
         return Err(format!(
-            "The merged head {} does not descend from the approved commit {}. Nothing was \
-             changed.",
+            "The merged head {} does not descend from the approved commit {}: the branch was \
+             restacked, rebased or replaced after the approval, so what changed since cannot be \
+             shown. Nothing was changed. Reconcile merged delivery can still finish the Task if \
+             the merge holds every approved path unchanged; otherwise open a follow-up Task for \
+             what is missing.",
             plan.merged_head, plan.approved_commit
         ));
     }

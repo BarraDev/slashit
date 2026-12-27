@@ -431,13 +431,25 @@ layers are shown apart, and confirming is a human action in the app.
   in the merge commit or in any base commit that reached the head after approval
   (by a merge or a fast-forward), a line the approval added or removed exactly
   once, a file mode the approval set (judged apart from the content, which may
-  have evolved), or a whole file. An approved path that is not valid UTF-8, and
+  have evolved), or a whole file. Only what the base held can be taken back: a
+  base that still had a line the approval removed, and adds more copies of it,
+  has advanced and does not refuse. An approved path that is not valid UTF-8, and
   that the head changed after approval, refuses because its history cannot be
   searched. Repeated lines are not evidence, so a revert made only
   of repeated lines is not detected. When the base branch was fast-forwarded to
   the merged head, the Task branch's own follow-ups cannot be told from base
   commits, so a follow-up before the head that rewrote approved work refuses
   too, although the trees are identical.
+- **What changed approved paths.** The preview lists each approved path the merge
+  does not hold as approved: how many of the lines the approval added are there,
+  how many it removed are present again, whether the file is back to the Task's
+  base, and each commit that changed it since, as a base advance, an integration
+  merge, or a follow-up on the Task branch. This informs the person and does not
+  gate: a follow-up or an integration merge on the Task's side that dropped
+  approved work is shown, not refused.
+- **A blocked acknowledgment** for reverted or unproven content names the paths
+  and commits, a command to inspect them, and the ways out: a follow-up Task for
+  missing work, or moving the Task to Done as the person's own decision.
 - **Local work.** Uncommitted or unmerged local work refuses whatever anyone
   says about its value.
 - **Confirmation.** It is bound to the pull request, the commits, the base

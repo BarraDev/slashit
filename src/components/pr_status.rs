@@ -20,7 +20,7 @@ use crate::models::{
     ChecksState, ExternalRef, Mergeability, PrKey, PrState, PrStatus, PrStatusEntry, ReviewDecision,
     Task, TaskStatus,
 };
-use crate::services::pr_service::EvolvedAcknowledgmentPreview;
+use crate::services::pr_service::{EvolvedAcknowledgmentPreview, PathEvolution};
 use crate::services::{list_pr_statuses, refresh_pr_status};
 
 /// How old a reading may be before it is shown as stale: two background poll
@@ -733,7 +733,7 @@ pub fn PullRequestSection(
                             refresh_tasks.try_run(());
                             toast::success("Merged delivery verified and Task reconciled.".to_string());
                         }
-                        Err(error) => toast::error(format!("Could not reconcile the merged delivery: {error}")),
+                        Err(error) => toast::error(format!("Could not reconcile the merged delivery: {error} If the work changed after your approval, use \"Review merged changes since approval\" to see the evidence and decide.")),
                     }
                     reconciling.set(false);
                 });
@@ -843,7 +843,7 @@ pub fn PullRequestSection(
                                 {move || if ack_busy.get() { "Checking…" } else { "Review merged changes since approval…" }}
                             </button>
                             {move || ack_error.get().map(|e| view! {
-                                <p data-testid="task-drawer-ack-error" role="alert" class="text-xs text-red-300 break-words">{e}</p>
+                                <p data-testid="task-drawer-ack-error" role="alert" class="text-xs text-red-300 break-words whitespace-pre-line">{e}</p>
                             })}
                             {move || ack_preview.get().map(|p| view! {
                                 <AcknowledgmentPreview preview=p busy=ack_busy on_confirm=on_confirm_ack />
@@ -888,6 +888,38 @@ pub fn classification_label(classification: &str) -> &'static str {
         "better_outside_merge" => "Pending decision: better alternative outside the merge",
         _ => "Not verified",
     }
+}
+
+/// Where a later change to an approved path came from, in words.
+pub fn origin_label(origin: &str) -> &'static str {
+    match origin {
+        "base_branch" => "Base branch advanced",
+        "integration" => "Integration merge on the Task's side",
+        "task_branch" => "Follow-up on the Task branch",
+        _ => "Task branch or base branch (Git cannot tell)",
+    }
+}
+
+/// What the merge still holds of an approved path, and whether part of the
+/// approved change is missing from it.
+pub fn path_evolution_text(path: &PathEvolution) -> (String, bool) {
+    if path.back_to_task_base {
+        return (
+            "The merge has this path exactly as it was before the Task (absent, if the Task added it): none of the approved change to it is there.".to_string(),
+            true,
+        );
+    }
+    if path.added_lines == 0 && path.removed_lines == 0 {
+        return ("Changed after approval; no distinct line shows what remains of the approved change.".to_string(), true);
+    }
+    let missing = path.added_lines_present < path.added_lines || path.removed_lines_present > 0;
+    (
+        format!(
+            "{} of {} distinct lines the approval added are in the merge; {} of {} it removed are present again.",
+            path.added_lines_present, path.added_lines, path.removed_lines_present, path.removed_lines
+        ),
+        missing,
+    )
 }
 
 /// What the assessment amounts to, in words. Anything unknown is not verified.
@@ -942,6 +974,31 @@ fn AcknowledgmentPreview(
                     Some(tree) => format!("Composition result: tree {tree}, equal to the integrated tree"),
                     None => "Composition result: not needed".to_string(),
                 }}</p>
+                {(!proof.approved_paths.is_empty()).then(|| view! {
+                    <div data-testid="task-drawer-ack-approved-paths" class="space-y-1">
+                        <p>{format!("{} approved path(s) changed after your approval. The base branch did not take back approved work it already held; check that later changes keep what you approved:", proof.approved_paths.len())}</p>
+                        <ul class="list-disc pl-4 space-y-1">
+                            {proof.approved_paths.into_iter().map(|p| {
+                                let (text, missing) = path_evolution_text(&p);
+                                view! {
+                                    <li>
+                                        <p class="text-white/90">{p.path}</p>
+                                        <p class=if missing { "text-amber-300" } else { "" }>{text}</p>
+                                        {p.changes.is_empty().then(|| view! { <p>"The commits that changed it could not be listed."</p> })}
+                                        {(!p.changes.is_empty()).then(|| view! {
+                                            <details>
+                                                <summary class="cursor-pointer">{format!("Commits that changed it since: {}", p.changes.len())}</summary>
+                                                {p.changes.into_iter().map(|c| view! {
+                                                    <p class="text-white/50">{format!("{}: {}", origin_label(&c.origin), c.commit)}</p>
+                                                }).collect_view()}
+                                            </details>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    </div>
+                })}
                 <p>{format!("{} path(s) differ between the approved commit and the merged head:", differing_paths.len())}</p>
                 <ul data-testid="task-drawer-ack-differences" class="list-disc pl-4">
                     {differing_paths.into_iter().map(|d| view! { <li>{d}</li> }).collect_view()}
@@ -1065,6 +1122,24 @@ mod tests {
             .get(&PrKey { repo: "o/r".to_string(), number })
             .and_then(|s| s.entry.status.as_ref())
             .map(|s| s.checks)
+    }
+
+    #[test]
+    fn a_changed_approved_path_says_what_is_missing() {
+        let path = |back, added, present, again| PathEvolution {
+            path: "a.rs".to_string(),
+            back_to_task_base: back,
+            added_lines: added,
+            added_lines_present: present,
+            removed_lines: 1,
+            removed_lines_present: again,
+            changes: vec![],
+        };
+        assert!(!path_evolution_text(&path(false, 3, 3, 0)).1);
+        assert!(path_evolution_text(&path(false, 3, 2, 0)).1);
+        assert!(path_evolution_text(&path(false, 3, 3, 1)).1);
+        assert!(path_evolution_text(&path(true, 3, 0, 1)).0.contains("none of the approved change"));
+        assert!(origin_label("something_new").contains("cannot tell"));
     }
 
     #[test]

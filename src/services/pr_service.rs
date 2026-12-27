@@ -462,6 +462,28 @@ pub struct DeliveryProof {
     pub common_base: Option<String>,
     pub real_parent: Option<String>,
     pub composed_tree: Option<String>,
+    #[serde(default)]
+    pub approved_paths: Vec<PathEvolution>,
+}
+
+/// A commit that changed an approved path after the approval.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LaterChange {
+    pub commit: String,
+    /// `base_branch`, `integration`, `task_branch` or `undetermined`.
+    pub origin: String,
+}
+
+/// What the merge holds of an approved path that later commits changed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PathEvolution {
+    pub path: String,
+    pub back_to_task_base: bool,
+    pub added_lines: u32,
+    pub added_lines_present: u32,
+    pub removed_lines: u32,
+    pub removed_lines_present: u32,
+    pub changes: Vec<LaterChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]

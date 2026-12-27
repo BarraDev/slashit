@@ -20,6 +20,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   assessment warns about work left out and never changes the proof.
   Confirmation is refused if the Task Checkout changed, and what was shown is
   recorded in `delivery-acknowledgments/<task-id>.json` there.
+  The preview also lists each approved path that later commits changed, what
+  the merge keeps of it, and whether each commit was a base advance, an
+  integration merge or a follow-up. A merge that stays blocked names the
+  commits, the paths and what can be done.
+
+### Fixed
+
+- Acknowledging a merged pull request is no longer refused as a possible revert
+  when the base branch only added more copies of a line that the approved change
+  had removed.
 
 ## [0.0.5]
 
