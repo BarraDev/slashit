@@ -772,6 +772,7 @@ pub struct ReviewRecord {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct ReviewRecordStatus {
     pub tip: Option<String>,
+    pub tip_error: Option<String>,
     pub record: Option<ReviewRecord>,
 }
 

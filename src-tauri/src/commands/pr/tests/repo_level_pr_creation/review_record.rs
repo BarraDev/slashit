@@ -173,8 +173,8 @@ async fn a_record_too_long_for_the_new_pull_request_is_left_out_and_reported() {
 }
 
 /// Open a pull request with a record for `record_commit`, or for the published
-/// commit. Returns that commit and what `gh` was given.
-async fn created_body(record_commit: Option<&str>) -> (String, String) {
+/// commit. Returns that commit, what `gh` was given and the omission notices.
+async fn created_body(record_commit: Option<&str>) -> (String, String, Vec<String>) {
     let _guard = PATH_LOCK.lock().await;
     let repo = RepoFixture::new();
     let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
@@ -183,21 +183,97 @@ async fn created_body(record_commit: Option<&str>) -> (String, String) {
     let state = app.state::<crate::AppState>();
     state.task.tasks.write().await.get_mut(&id).unwrap().review_record =
         Some(record_for(record_commit.unwrap_or(&tip)));
+    let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+    state.set_event_sink(sink.clone());
     create_pr_inner(&state, &id.to_string()).await.expect("create");
-    (tip, mock.read_log())
+    let notices = sink
+        .recorded()
+        .iter()
+        .filter(|(event, _)| event == "pr-review-record-omitted")
+        .filter_map(|(_, message)| message.as_str().map(str::to_string))
+        .collect();
+    (tip, mock.read_log(), notices)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_pull_request_carries_the_record_of_the_published_commit() {
-    let (tip, log) = created_body(None).await;
+    let (tip, log, notices) = created_body(None).await;
+    assert!(notices.is_empty(), "{notices:?}");
     assert!(log.contains("## Async-safety review record"), "{log}");
     assert!(log.contains(&format!("Reviewed commit: {tip}")), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_record_of_another_commit_is_left_out_and_blocks_nothing() {
-    let (_, log) = created_body(Some(&"a".repeat(40))).await;
+async fn a_record_of_another_commit_is_left_out_reported_and_blocks_nothing() {
+    let other = "a".repeat(40);
+    let (tip, log, notices) = created_body(Some(&other)).await;
     assert!(!log.contains("Async-safety review record"), "{log}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(&other) && notices[0].contains(&tip), "{notices:?}");
+}
+
+/// Publish with a `gh` that never answers the `hung` subcommand.
+async fn publish_with_hung_gh(hung: &str) -> String {
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let dir = tempfile::tempdir().unwrap();
+    let view = serde_json::json!({ "headRefOid": tip, "body": "Original" }).to_string();
+    std::fs::write(dir.path().join("view"), view).unwrap();
+    let gh = dir.path().join("gh");
+    write_executable(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncd '{}'\n[ \"$2\" = {hung} ] && exec sleep 600\ncat view\n",
+            dir.path().display()
+        ),
+    );
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&id).unwrap();
+        task.review_record = Some(record_for(&tip));
+        task.pr_url = Some(URL.to_string());
+    }
+    let publication = super::super::super::review_record::publish(
+        &state,
+        id,
+        std::time::Duration::from_secs(3),
+    );
+    let answer = test_programs::scope(
+        [("gh", gh.clone())],
+        tokio::time::timeout(std::time::Duration::from_secs(60), publication),
+    )
+    .await;
+    answer.expect("bounded").expect_err("hung gh")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gh_that_never_answers_the_read_ends_the_publication() {
+    let refusal = publish_with_hung_gh("view").await;
+    assert!(refusal.contains("did not answer"), "{refusal}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gh_that_never_answers_the_edit_is_reported_as_unconfirmed() {
+    let refusal = publish_with_hung_gh("edit").await;
+    assert!(refusal.contains("not confirmed"), "{refusal}");
+    assert!(refusal.contains("did not answer"), "{refusal}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_branch_is_reported_and_not_taken_for_a_moved_one() {
+    let repo = RepoFixture::new();
+    repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    state.task.tasks.write().await.get_mut(&id).unwrap().branch_name = None;
+
+    let status = get_task_review_record(app.state(), id.to_string())
+        .await
+        .expect("status");
+    assert_eq!(status.tip, None);
+    assert!(status.tip_error.is_some());
 }
 
 /// Add the record twice, with a `gh` whose `pr view` answers the original

@@ -7,10 +7,16 @@
 //! request. Neither path reads or writes the Human Review record.
 
 use super::*;
+use crate::acp::v1::process::{run_bounded_shared_on_for_task, BoundedError};
 use crate::domain::review_record::{validate, ReviewRecord};
+use std::time::Duration;
 
 /// GitHub's limit for a pull request description.
 const BODY_LIMIT: usize = 65_536;
+
+/// How long each `gh` call of a publication may run. The Task's lifecycle lease
+/// is held across them, and shutdown waits for the command.
+const GH_BOUND: Duration = Duration::from_secs(30);
 
 /// Told to the person when a new pull request is opened without its record.
 const OMITTED_EVENT: &str = "pr-review-record-omitted";
@@ -45,6 +51,8 @@ fn refuse_while_owned(state: &crate::AppState, task_id: Uuid) -> Result<(), Stri
 pub struct ReviewRecordStatus {
     /// The commit the Task's branch is at now.
     pub tip: Option<String>,
+    /// Why the tip could not be read, which is not the same as having none.
+    pub tip_error: Option<String>,
     pub record: Option<ReviewRecord>,
 }
 
@@ -55,17 +63,24 @@ pub async fn get_task_review_record(
     task_id: String,
 ) -> Result<ReviewRecordStatus, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    status(&state, task_uuid).await
+}
+
+async fn status(state: &crate::AppState, task_id: Uuid) -> Result<ReviewRecordStatus, String> {
     let record = state
         .task
         .tasks
         .read()
         .await
-        .get(&task_uuid)
+        .get(&task_id)
         .ok_or("Task not found")?
         .review_record
         .clone();
-    let tip = task_branch_tip_read_only(&state, task_uuid).await.ok().flatten();
-    Ok(ReviewRecordStatus { tip, record })
+    let (tip, tip_error) = match task_branch_tip_read_only(state, task_id).await {
+        Ok(tip) => (tip, None),
+        Err(e) => (None, Some(e)),
+    };
+    Ok(ReviewRecordStatus { tip, tip_error, record })
 }
 
 /// Store the record for `commit`, which must be what the Task's branch is at.
@@ -136,10 +151,16 @@ pub async fn publish_task_review_record(
     task_id: String,
 ) -> Result<String, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
-    publish(&state, task_uuid).await
+    publish(&state, task_uuid, GH_BOUND).await
 }
 
-async fn publish(state: &crate::AppState, task_id: Uuid) -> Result<String, String> {
+/// Owned by the command that awaits it: its [`GuiMutation`] makes shutdown wait,
+/// and each `gh` process tree is supervised and ended after `bound`.
+pub(super) async fn publish(
+    state: &crate::AppState,
+    task_id: Uuid,
+    bound: Duration,
+) -> Result<String, String> {
     let dir = resolve_repository_dir(state, task_id).await?;
     // Held until the edit is confirmed, so the record cannot be replaced, no
     // pull request operation can start and the Project cannot be removed.
@@ -149,7 +170,7 @@ async fn publish(state: &crate::AppState, task_id: Uuid) -> Result<String, Strin
     let record = task.review_record.as_ref().ok_or("No review record is attached to this Task.")?;
     let pr_url = pr_url_for_task(&task)?;
 
-    let (head, body) = read_description(&dir, &pr_url).await?;
+    let (head, body) = read_description(task_id, &dir, &pr_url, bound).await?;
     if head != record.commit {
         return Err(format!(
             "The pull request is at {head}, and the review record is for {}, so the description \
@@ -166,9 +187,12 @@ async fn publish(state: &crate::AppState, task_id: Uuid) -> Result<String, Strin
                     not changed."
             .to_string());
     }
-    let edited = run_cmd("gh", &["pr", "edit", &pr_url, "--body", &updated], &dir).await;
+    // `gh pr edit` replaces the whole description and takes no expected
+    // version, so an edit made on GitHub since the read above is overwritten.
+    let edit = ["pr", "edit", pr_url.as_str(), "--body", updated.as_str()];
+    let edited = gh(task_id, &dir, &edit, bound).await;
     // What GitHub holds now decides, not what the command reported.
-    let now = read_description(&dir, &pr_url).await;
+    let now = read_description(task_id, &dir, &pr_url, bound).await;
     let unconfirmed = match now {
         // Exactly one intact section, equal to this record's.
         Ok((head, body)) if head == record.commit => {
@@ -191,9 +215,41 @@ async fn publish(state: &crate::AppState, task_id: Uuid) -> Result<String, Strin
     ))
 }
 
+/// Run `gh` in `dir`, ending its process tree after `bound`.
+async fn gh(task_id: Uuid, dir: &str, args: &[&str], bound: Duration) -> Result<String, String> {
+    let mut command = crate::host_process::tokio_command(program("gh"));
+    command.args(args).current_dir(dir).env("GH_PROMPT_DISABLED", "1");
+    let run = run_bounded_shared_on_for_task(
+        task_id,
+        dir,
+        &mut command,
+        bound,
+        // Room for the longest description, escaped as JSON.
+        1024 * 1024,
+        std::future::pending(),
+    )
+    .await
+    .map_err(|error| match error {
+        BoundedError::TimedOutWithOutput { .. } => {
+            format!("gh did not answer within {} seconds and was stopped", bound.as_secs())
+        }
+        other => format!("gh did not finish: {other:?}"),
+    })?;
+    if !run.status.success() {
+        return Err(format!("gh failed: {}", String::from_utf8_lossy(&run.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
 /// The pull request's head commit and description.
-async fn read_description(dir: &str, pr_url: &str) -> Result<(String, String), String> {
-    let out = run_cmd("gh", &["pr", "view", pr_url, "--json", "headRefOid,body"], dir)
+async fn read_description(
+    task_id: Uuid,
+    dir: &str,
+    pr_url: &str,
+    bound: Duration,
+) -> Result<(String, String), String> {
+    let view = ["pr", "view", pr_url, "--json", "headRefOid,body"];
+    let out = gh(task_id, dir, &view, bound)
         .await
         .map_err(|e| format!("could not read the pull request from GitHub: {e}"))?;
     let json: serde_json::Value =

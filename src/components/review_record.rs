@@ -57,7 +57,8 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
 
     let tip = move || status.with(|s| s.as_ref().and_then(|s| s.tip.clone()));
     let recorded = move || status.with(|s| s.as_ref().and_then(|s| s.record.as_ref().map(|r| r.commit.clone())));
-    let linked = move || task.with(|t| t.as_ref().is_some_and(|t| t.pr_url.is_some()));
+    let linked = move || task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()));
+    let tip_error = move || status.with(|s| s.as_ref().and_then(|s| s.tip_error.clone()));
 
     let unchanged = move || {
         status.with(|s| {
@@ -103,10 +104,16 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
                 <p data-testid="review-record-state" class="text-xs text-white/70">
                     {move || match (recorded(), tip()) {
                         (None, _) => "No record is attached.".to_string(),
+                        (Some(at), None) if tip_error().is_some() => format!("Attached for {}.", short(&at)),
                         (Some(at), Some(now)) if at == now => format!("Attached for {}, where the branch is now.", short(&at)),
                         (Some(at), _) => format!("Attached for {}, which is not where the branch is now.", short(&at)),
                     }}
                 </p>
+                {move || tip_error().map(|e| view! {
+                    <p data-testid="review-record-tip-error" class="text-xs text-amber-200/80">
+                        {format!("The branch could not be read: {e}")}
+                    </p>
+                })}
                 <textarea
                     data-testid="review-record-text"
                     aria-label="Async-safety review record"

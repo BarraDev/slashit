@@ -8347,13 +8347,17 @@ async fn create_pr_reserved(
     let mut pr_body = build_public_pr_body(&pr_source, &pr_repo, template.as_deref());
     // The review record travels only with the commit it is about.
     let mut record_omitted = None;
-    if let Some(record) = pr_source
-        .review_record
-        .as_ref()
-        .filter(|r| r.commit == attempt.commit)
-    {
+    if let Some(record) = pr_source.review_record.as_ref() {
         // Evidence, not a gate: a record that cannot be added blocks nothing.
-        match review_record::add_to_new_body(record, &pr_body) {
+        let added = if record.commit == attempt.commit {
+            review_record::add_to_new_body(record, &pr_body)
+        } else {
+            Err(format!(
+                "it is for commit {}, and the pull request was opened for {}",
+                record.commit, attempt.commit
+            ))
+        };
+        match added {
             Ok(body) => pr_body = body,
             Err(e) => record_omitted = Some(e),
         }
