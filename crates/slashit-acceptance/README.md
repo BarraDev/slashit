@@ -113,6 +113,7 @@ creates `target/acceptance` remain available in their GitHub Actions step logs.
 Publication policy: the CI failure artifact is an allowlist of
 `journey-timings*.jsonl`, `*/journey-result.json`, `*/*-start-summary.json`,
 `*/coordinator-diagnostics.json`, `*/card-open-diagnostics.json`,
+`*/apply-click-diagnostics.json`,
 `*/conversation-diagnostics.json`, `*/failure-summary.json` and
 `*/*-failure-diagnostics.json` only. Page source, screenshots, native driver
 status, URLs, window titles, provider logs, prompts and model answers stay on
@@ -185,6 +186,18 @@ number of attempts, a fixed word for a driver error, and booleans and a card
 count for what the page showed, including whether the expected Project is in the
 rail and selected (`null` when the step names none).
 `card_diagnostics::tests` covers that no message text is copied into it.
+
+`apply-click-diagnostics.json` covers one press: Apply in PR Comment Review when
+only an approval is left to record. The page is watched from before the fix is
+ticked and read after the press is answered, so nothing runs in between. Each
+sample is a state that differed from the one before: the label as a fixed word,
+enabled, the item's checkbox and decision, busy signals and the boxes of the
+dialog's stacked parts. For the button and the checkbox it holds the box, the
+clipping ancestors with their scroll, and the element at the point the driver
+aims for. `reach` sums that up as `hittable`, `clipped`, `covered`,
+`outside_viewport`, `no_box` or `absent`. `trusted_click_on_apply` says whether
+the driver's click arrived. `apply_click_diagnostics::tests` covers its bounds
+and that no page text is copied into it.
 
 The screenshot of such a failure is `<label>-screenshot.png` in the journey's
 `target/acceptance/` directory. A local run keeps it. CI does not upload it, so

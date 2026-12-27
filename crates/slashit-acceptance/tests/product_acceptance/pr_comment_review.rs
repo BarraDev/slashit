@@ -16,6 +16,7 @@
 
 use super::human_review::{approve_and_open_the_pull_request, click, install_fakes, open_card_menu};
 use super::*;
+use slashit_acceptance::apply_click_diagnostics::{self, Step};
 use slashit_acceptance::fake_gh::FakeGh;
 
 pub(super) const MODAL: &str = "[data-testid=\"pr-review-modal\"]";
@@ -85,7 +86,7 @@ async fn journey(context: &TestContext) -> Result<()> {
 
     // Launch two: the dialog, with every approval and selection made by hand.
     let session = context.start_session("review").await?;
-    let outcome = review(session.driver(), &gh, &executed, &root).await;
+    let outcome = review(session.driver(), &gh, &executed, &root, context.artifacts_dir()).await;
     context.close_session_with(session, "review", outcome).await?;
 
     // Between launches, the stored plan records the approval of the contributor's
@@ -246,7 +247,7 @@ fn rev(directory: &Path, spec: &str) -> Result<String> {
 /// The dialog as a person sees it on the first launch. Nothing is approved
 /// yet, so no reply is offered, and only the approvals and selections the
 /// person makes move anything.
-async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: &Path) -> Result<()> {
+async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: &Path, artifacts: &Path) -> Result<()> {
     open_dialog(driver, executed).await?;
     await_count(driver, ITEM, 6).await?;
     for comment in [THREAD_RENAME, THREAD_TEST, THREAD_MESSAGE, PR_CHANGELOG, PR_DOCS] {
@@ -398,11 +399,13 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
         bail!("Apply is offered for a batch whose fixes are all completed");
     }
     // Ticking the contributor's completed fix leaves only its approval to record.
-    click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of a completed fix").await?;
-    await_text(driver, APPLY, |t| t.contains("Record approvals"), "the label for an approval alone").await?;
-    let before_apply = gh.invocations()?.len();
-    click(driver, APPLY, "Apply").await?;
-    let refusal = await_text(driver, ERROR, |t| !t.is_empty(), "Apply's refusal").await?;
+    // The page is watched throughout and read only once the step is over, so a
+    // refused press leaves what the button looked like when it was refused.
+    apply_click_diagnostics::watch(driver, APPLY, &format!("{ITEM}[data-comment-id=\"{THREAD_RETRY}\"]")).await;
+    let mut step = Step::Tick;
+    let applied = record_approval_alone(driver, gh, &mut step).await;
+    apply_click_diagnostics::finish(driver, artifacts, step, applied.as_ref().err()).await;
+    let (before_apply, refusal) = applied?;
     if !refusal.contains("does not record the checkout state") {
         bail!("Apply was not refused for its missing provenance: {refusal:?}");
     }
@@ -557,6 +560,22 @@ pub(super) async fn open_dialog(driver: &WebDriver, executed: &ExecutedTask) -> 
     click(driver, MENU_ANALYZE, "Analyze PR comments").await?;
     ui::visible(driver, MODAL).await.context("the PR Comment Review did not open")?;
     Ok(())
+}
+
+/// Ticks the contributor's completed fix and presses Apply, which then has only
+/// that approval to record. Returns how many `gh` calls came before the press,
+/// and the refusal shown after it. `step` holds how far it got.
+async fn record_approval_alone(driver: &WebDriver, gh: &FakeGh, step: &mut Step) -> Result<(usize, String)> {
+    click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of a completed fix").await?;
+    *step = Step::AwaitLabel;
+    await_text(driver, APPLY, |t| t.contains("Record approvals"), "the label for an approval alone").await?;
+    let before_apply = gh.invocations()?.len();
+    *step = Step::Press;
+    click(driver, APPLY, "Apply").await?;
+    *step = Step::AwaitRefusal;
+    let refusal = await_text(driver, ERROR, |t| !t.is_empty(), "Apply's refusal").await?;
+    *step = Step::Done;
+    Ok((before_apply, refusal))
 }
 
 /// Whether a recorded `gh` call wrote to the pull request: a PR-level comment
