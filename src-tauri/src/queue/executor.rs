@@ -39,6 +39,7 @@ fn worker_scratch_rule(checkout: &str) -> String {
 }
 
 /// The instruction files a custom Workspace root contributes to a Worker.
+use super::lifecycle_commands::Verdict;
 const WORKSPACE_CONTEXT_FILES: [&str; 2] = ["CLAUDE.md", "AGENTS.md"];
 /// A larger file is skipped rather than truncated, so the Worker never gets a cut-off instruction.
 const WORKSPACE_CONTEXT_MAX_BYTES: u64 = 32 * 1024;
@@ -7844,6 +7845,22 @@ impl TaskExecutor {
         let claude_slot = process_registrations.clone();
         let opencode_trees = task_trees.clone();
         let claude_trees = task_trees;
+        // Read once, before the run starts: a later change applies to the next run.
+        let lifecycle_commands = {
+            let project_id = self.tasks.read().await.get(&task_id).map(|t| t.project_id);
+            match project_id {
+                Some(id) => self
+                    .projects
+                    .read()
+                    .await
+                    .get(&id)
+                    .map(|p| p.lifecycle_commands.clone())
+                    .unwrap_or_default(),
+                None => Default::default(),
+            }
+        };
+        let command_trees = self.unconfirmed_trees.clone();
+        let command_slot = process_registrations.clone();
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         // Named before the future exists so the registered run can already be
         // asked its status; the future records the execution under this id.
@@ -8153,6 +8170,7 @@ impl TaskExecutor {
             // stopped. A listener that reacts by reading the task back then
             // sees where it settled, not a run that still looks live.
             let mut ending: Option<AgentEvent> = None;
+            let mut stopped_in_commands = false;
             let stopped = tokio::select! {
                 biased;
 
@@ -8219,6 +8237,53 @@ impl TaskExecutor {
                                     break 'finished;
                                 }
                             }
+                            // The Project's commands gate the commit. This future
+                            // owns them, so a stop cancels and awaits them.
+                            for (point, command) in lifecycle_commands.in_order() {
+                                record_output(&logs, execution_id, LogLevel::Info, format!("Running the {} command", point.label())).await;
+                                let report = super::lifecycle_commands::run(
+                                    super::lifecycle_commands::Invocation {
+                                        point,
+                                        command,
+                                        task_id,
+                                        run,
+                                        checkout: &working_dir_for_commit,
+                                        data_dir: storage.paths().data_dir(),
+                                    },
+                                    cancelled.clone(),
+                                    |authority| register_task_process(&command_trees, task_id, &command_slot, authority),
+                                )
+                                .await;
+                                let passed = report.verdict == Verdict::Passed;
+                                let level = if passed { LogLevel::Info } else { LogLevel::Error };
+                                record_output(&logs, execution_id, level, report.summary.clone()).await;
+                                match report.verdict {
+                                    Verdict::Passed => {}
+                                    Verdict::Cancelled => {
+                                        stopped_in_commands = true;
+                                        break 'finished;
+                                    }
+                                    Verdict::Blocked { termination_confirmed } => {
+                                        let message = format!(
+                                            "{} Nothing was committed and the task was not sent to AI review; the changes remain in the Task Checkout.",
+                                            report.summary
+                                        );
+                                        let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
+                                        // Confirmed ended and nothing committed, so an
+                                        // ordinary retry is safe; otherwise recovery.
+                                        Self::set_task_error_static_with_provider_exit(&tasks, &storage, &events, task_id, &message, Some(ended), termination_confirmed).await;
+                                        ending = Some(AgentEvent::Error { task_id: task_id.to_string(), message });
+                                        break 'finished;
+                                    }
+                                }
+                            }
+                            // A stop that arrived as the last command finished
+                            // still wins over the commit.
+                            if !lifecycle_commands.is_empty() && *cancelled.borrow() {
+                                stopped_in_commands = true;
+                                break 'finished;
+                            }
+
                             // A run whose work could not be committed has
                             // not finished its task: it fails the same way a
                             // failed run does, and is not reviewed.
@@ -8339,7 +8404,7 @@ impl TaskExecutor {
                 _ = cancelled.changed() => true,
             };
 
-            if stopped {
+            if stopped || stopped_in_commands {
                 let message = "Stopped — ending the agent".to_string();
                 record_output(&logs, execution_id, LogLevel::Info, message.clone()).await;
                 events.agent_event(AgentEvent::Log {
@@ -12738,6 +12803,7 @@ mod tests {
             state_location: crate::config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -32780,6 +32846,142 @@ VERDICT: APPROVED"
             let on_disk = w.on_disk();
             assert_eq!(on_disk.status, TaskStatus::Error);
             assert_eq!(on_disk.error_message, task.error_message);
+        }
+
+        /// A world whose Project runs `post_run` and `pre_commit`, and a
+        /// stand-in Worker that leaves one file of work.
+        async fn lifecycle_world(
+            post_run: &str,
+            pre_commit: &str,
+        ) -> (World, crate::test_helpers::FakeProgram) {
+            use crate::domain::project::{LifecycleCommand, LifecycleCommands};
+            let w = world(Class::Created).await;
+            git_in(&w.repo, &["config", "user.email", "t@example.com"]);
+            git_in(&w.repo, &["config", "user.name", "T"]);
+            let command = |script: &str| {
+                Some(LifecycleCommand {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), script.into()],
+                    timeout_secs: 60,
+                })
+            };
+            w.executor
+                .projects
+                .write()
+                .await
+                .get_mut(&w.project_id)
+                .unwrap()
+                .lifecycle_commands = LifecycleCommands {
+                post_run: command(post_run),
+                pre_commit: command(pre_commit),
+            };
+            let agent = crate::test_helpers::FakeProgram::install(
+                "claude",
+                "cat >/dev/null; printf 'worker\\n' >> order.txt; \
+                 printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-worker\",\"permissionMode\":\"auto\"}'; \
+                 printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'",
+            )
+            .await;
+            (w, agent)
+        }
+
+        fn checkout_of(task: &Task) -> std::path::PathBuf {
+            task.worktree_path.clone().expect("the Task has a checkout").into()
+        }
+
+        async fn wait_for_file(w: &World, name: &str) -> std::path::PathBuf {
+            for _ in 0..400 {
+                if let Some(path) = w.in_memory().await.worktree_path {
+                    let file = std::path::Path::new(&path).join(name);
+                    if file.exists() {
+                        return file;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("{name} never appeared in the Task Checkout");
+        }
+
+        #[tokio::test]
+        async fn lifecycle_commands_run_in_order_before_the_commit() {
+            let (w, _agent) =
+                lifecycle_world("echo post >> order.txt", "echo pre >> order.txt").await;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::AiReview, "{:?}", task.error_message);
+            let checkout = checkout_of(&task);
+            assert_eq!(
+                git_in(&checkout, &["show", "HEAD:order.txt"]).trim(),
+                "worker\npost\npre"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failing_lifecycle_command_commits_nothing_and_stops_the_later_one() {
+            let (w, _agent) =
+                lifecycle_world("echo why-it-failed >&2; exit 7", "touch pre-ran").await;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::Error);
+            let error = task.error_message.clone().unwrap_or_default();
+            assert!(
+                error.contains("post-run")
+                    && error.contains("exit status: 7")
+                    && error.contains("why-it-failed"),
+                "{error}"
+            );
+            let checkout = checkout_of(&task);
+            assert!(!checkout.join("pre-ran").exists());
+            assert!(checkout.join("order.txt").exists(), "the work is preserved");
+            assert!(git_in(&checkout, &["status", "--porcelain"]).contains("order.txt"));
+            // Confirmed ended and uncommitted: an ordinary retry is allowed.
+            assert_eq!(task.worker_recovery_refusal(), None);
+            assert_eq!(w.on_disk().status, TaskStatus::Error);
+        }
+
+        #[tokio::test]
+        async fn a_failing_pre_commit_command_commits_nothing() {
+            let (w, _agent) = lifecycle_world("true", "exit 1").await;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::Error);
+            assert!(git_in(&checkout_of(&task), &["status", "--porcelain"]).contains("order.txt"));
+        }
+
+        /// Stop and shutdown both end the running command and commit nothing.
+        /// While it runs, the file holds only the run's start, which a restart
+        /// reads as an unfinished run, never as success.
+        #[tokio::test]
+        async fn stop_and_shutdown_end_a_running_lifecycle_command() {
+            for shutdown in [false, true] {
+                let (w, _agent) = lifecycle_world(
+                    "touch running; sleep 30; touch survived",
+                    "touch pre-ran",
+                )
+                .await;
+                assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+                let running = wait_for_file(&w, "running").await;
+                let checkout = running.parent().unwrap().to_path_buf();
+                let during = w.on_disk();
+                assert_eq!(during.status, TaskStatus::InProgress);
+                assert!(matches!(
+                    during.worker_handoff.as_ref().map(|h| &h.stage),
+                    Some(crate::domain::task::WorkerHandoffStage::Started {})
+                ));
+                let head = git_in(&checkout, &["rev-parse", "HEAD"]);
+
+                if shutdown {
+                    w.executor.quiesce_for_shutdown().await.expect("shutdown");
+                } else {
+                    w.executor.stop_task(w.task_id).await.expect("stop");
+                }
+
+                assert!(!w.executor.is_task_running(w.task_id).await);
+                assert!(!checkout.join("survived").exists());
+                assert!(!checkout.join("pre-ran").exists());
+                assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), head);
+                assert_ne!(w.on_disk().status, TaskStatus::AiReview);
+            }
         }
 
         /// Wait for the run to leave In Progress, and return the task.

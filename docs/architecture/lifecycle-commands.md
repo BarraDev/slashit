@@ -1,0 +1,50 @@
+# Project lifecycle commands
+
+A Project can name two commands that run in a Task Checkout around the delivery
+of a coding Worker's run. They are the same for every Worker provider.
+
+| Point | When it runs |
+|---|---|
+| `post_run` | After a Worker run ended successfully. |
+| `pre_commit` | After `post_run`, immediately before SlashIt commits the run's changes. |
+
+Both gate that commit. Files a command changes in the checkout are part of it.
+Neither runs after a Worker run that failed or was stopped. They do **not** run
+before the commits made by the AI review's fix agent or by pull request comment
+fixes.
+
+## Configuration
+
+Set in the Project's repository settings. Each command is a program, its
+arguments (executed directly, without a shell) and a timeout from 1 to 3600
+seconds (default 600). Only the desktop app can set them: the CLI, the Project
+Coordinator and a portable import cannot, because the commands run code on this
+computer. A run uses the commands configured when it started.
+
+The command runs with SlashIt's environment and the person's permissions. It is
+not sandboxed, and it usually runs code the Worker just wrote.
+
+## Outcomes
+
+Only exit status 0, with the output retained, lets the run go on.
+
+| Outcome | Task |
+|---|---|
+| Nonzero exit, timeout, could not start, too much output, unknown exit status | `Error`, nothing committed, checkout kept. Retry the Task: the Worker runs again on the same checkout and the commands run again. |
+| End of the process tree not confirmed, or a process outlived the command | Worker recovery, as for any run whose processes may still be writing. |
+| Stop or shutdown | The command's tree is ended and awaited; nothing is committed. |
+| SlashIt exits during a command | The run was never recorded as committed, so startup treats it as an unfinished run. |
+
+The process is launched by the same bounded supervisor as other owned
+processes, with exclusive access to the checkout and a durable resource hold.
+A descendant that leaves the process group (for example with `setsid`) is not
+observed unless it keeps an output pipe open.
+
+## Retained output
+
+Each command's outcome, stdout (at most 8 MiB) and the start of stderr are
+written to `lifecycle-logs/<task id>/run-<n>-<point>.log` in the application
+data directory, readable by the owner only. A command that times out keeps what
+was read; one that is cancelled or exceeds the output limit keeps no output.
+The files are not redacted and are not removed when the Task is deleted. The
+run's log quotes the end of each stream with known secret forms masked.

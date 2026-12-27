@@ -1959,6 +1959,7 @@ mod tests {
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
                     base_sync: Default::default(),
+                    lifecycle_commands: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,
@@ -2133,6 +2134,7 @@ mod tests {
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
                     base_sync: Default::default(),
+                    lifecycle_commands: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,
@@ -2451,6 +2453,7 @@ mod tests {
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
                     base_sync: Default::default(),
+                    lifecycle_commands: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,
@@ -2833,6 +2836,7 @@ mod tests {
                     state_location: crate::config::paths::StateLocation::External,
                     base: None,
                     base_sync: Default::default(),
+                    lifecycle_commands: Default::default(),
                     agent_type: crate::domain::project::AgentType::ClaudeCode,
                     agent_config: crate::domain::project::AgentConfig {
                         agent_type: crate::domain::project::AgentType::ClaudeCode,

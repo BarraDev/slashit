@@ -10,6 +10,7 @@
 //! reported.
 
 use crate::commands::gui_admission::GuiMutation;
+use crate::domain::project::LifecycleCommands;
 use crate::domain::{BaseSync, Project, ProjectBase};
 use crate::worktree::resolve_default_base;
 use crate::worktree::readiness::{readiness, Readiness};
@@ -231,6 +232,37 @@ pub(crate) async fn set_project_base_sync_core(
     report(state, project_id).await
 }
 
+/// The commands the project runs in a Task Checkout around Worker delivery.
+#[tauri::command]
+pub async fn get_project_lifecycle_commands(
+    state: tauri::State<'_, crate::AppState>,
+    project_id: String,
+) -> Result<LifecycleCommands, String> {
+    let project_id = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    let (project, _) = project_and_path(&state, project_id).await?;
+    Ok(project.lifecycle_commands)
+}
+
+/// Replace the project's lifecycle commands. A person's action only: the
+/// commands run code on this computer. A run already started keeps the
+/// commands it started with.
+#[tauri::command]
+pub async fn set_project_lifecycle_commands(
+    _gui: GuiMutation,
+    state: tauri::State<'_, crate::AppState>,
+    project_id: String,
+    commands: LifecycleCommands,
+) -> Result<LifecycleCommands, String> {
+    let project_id = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
+    commands.validate()?;
+    let saved = commands.clone();
+    record_project(&state, project_id, "save the project's lifecycle commands", |project| {
+        project.lifecycle_commands = commands;
+    })
+    .await?;
+    Ok(saved)
+}
+
 /// Ask origin for its default branch and record it locally
 /// (`git remote set-head origin --auto`), on explicit request.
 #[tauri::command]
@@ -389,6 +421,7 @@ mod tests {
                 state_location: crate::config::paths::StateLocation::External,
                 base: Some(ProjectBase::LocalBranch { branch: "trunk".to_string() }),
                 base_sync: Default::default(),
+                lifecycle_commands: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: crate::domain::AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,

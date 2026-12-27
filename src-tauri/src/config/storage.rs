@@ -3621,6 +3621,7 @@ baz = 123
             state_location: StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -3677,6 +3678,7 @@ baz = 123
             state_location: crate::config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -4180,6 +4182,7 @@ user_name = "Test"
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
                 base_sync: Default::default(),
+                lifecycle_commands: Default::default(),
                 agent_type: AgentType::ClaudeCode,
                 agent_config: AgentConfig {
                     agent_type: AgentType::ClaudeCode,
@@ -4280,6 +4283,7 @@ user_name = "Test"
             state_location: crate::config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,

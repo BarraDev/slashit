@@ -4,7 +4,7 @@
 //! Uses the fallible `raw_invoke` binding: an initialization or a detection
 //! that fails must say why.
 
-use crate::models::repository_setup::{InitPreview, Readiness, VcsInitKind};
+use crate::models::repository_setup::{InitPreview, LifecycleCommands, Readiness, VcsInitKind};
 use crate::models::Repository;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -65,6 +65,25 @@ pub async fn set_project_base_sync(project_id: String, fetch_remote: bool) -> Re
     call(
         "set_project_base_sync",
         serde_json::json!({ "projectId": project_id, "fetchRemote": fetch_remote }),
+    )
+    .await
+}
+
+pub async fn get_project_lifecycle_commands(project_id: String) -> Result<LifecycleCommands, String> {
+    call(
+        "get_project_lifecycle_commands",
+        serde_json::json!({ "projectId": project_id }),
+    )
+    .await
+}
+
+pub async fn set_project_lifecycle_commands(
+    project_id: String,
+    commands: LifecycleCommands,
+) -> Result<LifecycleCommands, String> {
+    call(
+        "set_project_lifecycle_commands",
+        serde_json::json!({ "projectId": project_id, "commands": commands }),
     )
     .await
 }

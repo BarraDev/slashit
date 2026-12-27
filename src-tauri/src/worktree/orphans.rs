@@ -947,6 +947,7 @@ mod tests {
                 state_location: crate::config::paths::StateLocation::External,
                 base: None,
                 base_sync: Default::default(),
+                lifecycle_commands: Default::default(),
                 agent_type: crate::domain::AgentType::ClaudeCode,
                 agent_config: crate::domain::AgentConfig {
                     agent_type: crate::domain::AgentType::ClaudeCode,

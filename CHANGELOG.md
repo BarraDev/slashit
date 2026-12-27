@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- A project can run a post-run and a pre-commit command in the task checkout
+  after a successful Worker run, before its changes are committed. A failure or
+  timeout commits nothing and keeps the checkout. Set them in the project's
+  repository settings.
 - On Linux, SlashIt now reports the loss of the window's WebKit renderer
   process: a native notice outside the window, and one event in
   `logs/renderer.jsonl` in SlashIt's data directory. It does not reload,

@@ -545,6 +545,29 @@ async fn run_bounded_on_access_registered(
     ).await
 }
 
+/// Runs a bounded process that may write `resource`, a Task's checkout.
+pub(crate) async fn run_bounded_exclusive_for_task(
+    resource: &str,
+    task_id: Uuid,
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+    stop: impl std::future::Future<Output = BoundedStop>,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_on_access_registered_stoppable(
+        command,
+        resource,
+        timeout,
+        max_output,
+        stop,
+        ResourceAccess::Exclusive,
+        Some(task_id),
+        register,
+    )
+    .await
+}
+
 /// This boundary passes distinct launch, admission, and owner-registration inputs.
 #[allow(clippy::too_many_arguments)]
 async fn run_bounded_on_access_registered_stoppable(

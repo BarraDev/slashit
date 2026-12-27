@@ -119,6 +119,7 @@ async fn fixture_with(detach: bool, remote: Option<&str>) -> Fx {
             state_location: crate::config::paths::StateLocation::External,
             base: Some(base.clone()),
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: crate::domain::AgentType::ClaudeCode,
             agent_config: crate::domain::AgentConfig {
                 agent_type: crate::domain::AgentType::ClaudeCode,
