@@ -433,20 +433,26 @@ layers are shown apart, and confirming is a human action in the app.
   once, a file mode the approval set (judged apart from the content, which may
   have evolved), or a whole file. Only what the base held can be taken back: a
   base that still had a line the approval removed, and adds more copies of it,
-  has advanced and does not refuse. An approved path that is not valid UTF-8, and
+  has advanced and does not refuse. Neither does a side branch that forked before
+  the line or file existed. An approved path that is not valid UTF-8, and
   that the head changed after approval, refuses because its history cannot be
   searched. Repeated lines are not evidence, so a revert made only
   of repeated lines is not detected. When the base branch was fast-forwarded to
   the merged head, the Task branch's own follow-ups cannot be told from base
   commits, so a follow-up before the head that rewrote approved work refuses
-  too, although the trees are identical.
+  too, although the trees are identical. A path the merge has exactly as the
+  Task's base did refuses whichever side put it back. The one exception is shown
+  with a warning instead: an ordinary follow-up on the Task branch deleted a file
+  the approval had added (or renamed it, which looks the same), and other approved
+  changes remain.
 - **What changed approved paths.** The preview lists each approved path the merge
   does not hold as approved: how many of the lines the approval added are there,
-  how many it removed are present again, whether the file is back to the Task's
-  base, and each commit that changed it since, as a base advance, an integration
-  merge, or a follow-up on the Task branch. This informs the person and does not
-  gate: a follow-up or an integration merge on the Task's side that dropped
-  approved work is shown, not refused.
+  how many it removed are present again, whether a file mode the approval set is
+  gone, and each commit that changed it or merged a change to it since, as a base
+  advance, an integration merge, or a follow-up on the Task branch. This informs
+  the person and does not gate: a follow-up or an integration merge on the Task's
+  side that dropped part of the approved change to a path is shown, not refused.
+  The confirmation record keeps this list.
 - **A blocked acknowledgment** for reverted or unproven content names the paths
   and commits, a command to inspect them, and the ways out: a follow-up Task for
   missing work, or moving the Task to Done as the person's own decision.

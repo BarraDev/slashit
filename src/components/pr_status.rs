@@ -909,17 +909,22 @@ pub fn path_evolution_text(path: &PathEvolution) -> (String, bool) {
             true,
         );
     }
-    if path.added_lines == 0 && path.removed_lines == 0 {
-        return ("Changed after approval; no distinct line shows what remains of the approved change.".to_string(), true);
+    let (mut text, mut missing) = if path.added_lines == 0 && path.removed_lines == 0 {
+        ("Changed after approval; no distinct line shows what remains of the approved change.".to_string(), true)
+    } else {
+        (
+            format!(
+                "{} of {} distinct lines the approval added are in the merge; {} of {} it removed are present again.",
+                path.added_lines_present, path.added_lines, path.removed_lines_present, path.removed_lines
+            ),
+            path.added_lines_present < path.added_lines || path.removed_lines_present > 0,
+        )
+    };
+    if let Some(mode) = &path.lost_mode {
+        text.push_str(&format!(" The approved file mode {mode} is gone."));
+        missing = true;
     }
-    let missing = path.added_lines_present < path.added_lines || path.removed_lines_present > 0;
-    (
-        format!(
-            "{} of {} distinct lines the approval added are in the merge; {} of {} it removed are present again.",
-            path.added_lines_present, path.added_lines, path.removed_lines_present, path.removed_lines
-        ),
-        missing,
-    )
+    (text, missing)
 }
 
 /// What the assessment amounts to, in words. Anything unknown is not verified.
@@ -976,7 +981,7 @@ fn AcknowledgmentPreview(
                 }}</p>
                 {(!proof.approved_paths.is_empty()).then(|| view! {
                     <div data-testid="task-drawer-ack-approved-paths" class="space-y-1">
-                        <p>{format!("{} approved path(s) changed after your approval. The base branch did not take back approved work it already held; check that later changes keep what you approved:", proof.approved_paths.len())}</p>
+                        <p>{format!("{} approved path(s) changed after your approval. No revert by the base branch was detected (one made only of repeated lines would not be); check that later changes keep what you approved:", proof.approved_paths.len())}</p>
                         <ul class="list-disc pl-4 space-y-1">
                             {proof.approved_paths.into_iter().map(|p| {
                                 let (text, missing) = path_evolution_text(&p);
@@ -987,7 +992,7 @@ fn AcknowledgmentPreview(
                                         {p.changes.is_empty().then(|| view! { <p>"The commits that changed it could not be listed."</p> })}
                                         {(!p.changes.is_empty()).then(|| view! {
                                             <details>
-                                                <summary class="cursor-pointer">{format!("Commits that changed it since: {}", p.changes.len())}</summary>
+                                                <summary class="cursor-pointer">{format!("Commits that changed it or merged a change to it since: {}", p.changes.len())}</summary>
                                                 {p.changes.into_iter().map(|c| view! {
                                                     <p class="text-white/50">{format!("{}: {}", origin_label(&c.origin), c.commit)}</p>
                                                 }).collect_view()}
@@ -1129,6 +1134,7 @@ mod tests {
         let path = |back, added, present, again| PathEvolution {
             path: "a.rs".to_string(),
             back_to_task_base: back,
+            lost_mode: None,
             added_lines: added,
             added_lines_present: present,
             removed_lines: 1,
@@ -1138,6 +1144,9 @@ mod tests {
         assert!(!path_evolution_text(&path(false, 3, 3, 0)).1);
         assert!(path_evolution_text(&path(false, 3, 2, 0)).1);
         assert!(path_evolution_text(&path(false, 3, 3, 1)).1);
+        let mode = PathEvolution { lost_mode: Some("100755".to_string()), ..path(false, 3, 3, 0) };
+        let (text, missing) = path_evolution_text(&mode);
+        assert!(missing && text.contains("file mode 100755 is gone"));
         assert!(path_evolution_text(&path(true, 3, 0, 1)).0.contains("none of the approved change"));
         assert!(origin_label("something_new").contains("cannot tell"));
     }

@@ -131,7 +131,8 @@ pub struct DeliveryProof {
     /// The composed tree; `None` when nothing had to be composed.
     pub composed_tree: Option<String>,
     /// The approved paths the merge does not hold exactly as approved. It
-    /// informs the person; reverted work already refused before this.
+    /// informs the person; a path wholly back to the Task's base refuses
+    /// instead, unless the Task branch deleted a file the approval added.
     pub approved_paths: Vec<PathEvolution>,
 }
 
@@ -141,7 +142,8 @@ pub struct DeliveryProof {
 pub enum ChangeOrigin {
     /// The base branch advanced.
     BaseBranch,
-    /// A merge on the Task's side whose result differs from every parent.
+    /// A merge on the Task's side whose file differs from at least one parent's.
+    /// It may only carry a change the other parent made.
     Integration,
     /// A follow-up on the Task's branch.
     TaskBranch,
@@ -162,6 +164,8 @@ pub struct PathEvolution {
     pub path: String,
     /// The merge has the path exactly as the Task's base did.
     pub back_to_task_base: bool,
+    /// The file mode the approval set, when the merge has the file with another.
+    pub lost_mode: Option<String>,
     pub added_lines: u32,
     /// Added lines still in the merge.
     pub added_lines_present: u32,

@@ -479,6 +479,9 @@ pub struct LaterChange {
 pub struct PathEvolution {
     pub path: String,
     pub back_to_task_base: bool,
+    /// The approved file mode, when the merge has another.
+    #[serde(default)]
+    pub lost_mode: Option<String>,
     pub added_lines: u32,
     pub added_lines_present: u32,
     pub removed_lines: u32,

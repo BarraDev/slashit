@@ -315,6 +315,8 @@ struct AcknowledgmentRecord<'a> {
     confirmed_at: chrono::DateTime<chrono::Utc>,
     #[serde(flatten)]
     acknowledgment: &'a rules::EvolvedAcknowledgment,
+    /// What the merge held of each approved path that changed since.
+    approved_paths: &'a [rules::PathEvolution],
     assessment_author: Option<&'a str>,
     warning: Option<String>,
 }
@@ -324,11 +326,13 @@ struct AcknowledgmentRecord<'a> {
 fn record_acknowledgment(
     path: &Path,
     acknowledgment: &rules::EvolvedAcknowledgment,
+    approved_paths: &[rules::PathEvolution],
     shown: &rules::FunctionalAssessment,
 ) -> Result<(), String> {
     let record = AcknowledgmentRecord {
         confirmed_at: chrono::Utc::now(),
         acknowledgment,
+        approved_paths,
         assessment_author: shown.author.as_deref(),
         warning: shown.reservation(),
     };
@@ -1164,6 +1168,37 @@ fn mode(entry: Option<&String>) -> Option<&str> {
     entry.and_then(|e| e.split(' ').next())
 }
 
+/// The file mode the approval set: `after`'s, when `before` had another. A file
+/// the approval added had the plain mode to go back to.
+fn set_mode<'a>(before: Option<&String>, after: Option<&'a String>) -> Option<&'a str> {
+    mode(after).filter(|m| *m != mode(before).unwrap_or("100644"))
+}
+
+/// The files at each best common ancestor of the Task's base and `commit`: the
+/// Task's base itself when `commit` descends from it. None for unrelated
+/// histories.
+async fn fork_points(
+    repo: &Path,
+    task_base: &str,
+    commit: &str,
+) -> Result<Vec<HashMap<Vec<u8>, String>>, String> {
+    let (code, out, stderr) = restack::git_ran(
+        repo,
+        &[NO_REPLACE, "merge-base", "--all", task_base, commit],
+    )
+    .await?;
+    if !matches!(code, Some(0 | 1)) {
+        return Err(format!(
+            "git could not find where {commit} left the Task's base: {stderr}. Nothing was changed."
+        ));
+    }
+    let mut forks = Vec::new();
+    for fork in out.lines() {
+        forks.push(tree_entries(repo, fork).await?);
+    }
+    Ok(forks)
+}
+
 /// How often each non-blank line appears in the file `entry` names.
 async fn line_counts(
     repo: &Path,
@@ -1237,7 +1272,10 @@ fn own_lines<'a>(
 ///
 /// Only what the base held can be taken back. A base that still had a line the
 /// approval removed never held that removal, so adding more copies of the line
-/// (another function with the same signature, say) is the base advancing.
+/// (another function with the same signature, say) is the base advancing. Nor
+/// did a side branch that forked before the line or the file existed: what it
+/// lacks counts as removed only if it was there when it left the Task's base
+/// ([`fork_points`]).
 async fn base_took_back(
     repo: &Path,
     task_base: &str,
@@ -1253,6 +1291,8 @@ async fn base_took_back(
     let mut paths: Vec<&Vec<u8>> = before.keys().chain(after.keys()).collect();
     paths.sort();
     paths.dedup();
+    // Read only when something the approval removed is back.
+    let mut forks: Option<Vec<HashMap<Vec<u8>, String>>> = None;
     for path in paths {
         let (b, a) = (before.get(path), after.get(path));
         let (h, t) = (held.get(path), theirs.get(path));
@@ -1266,15 +1306,16 @@ async fn base_took_back(
                 how,
             })
         };
-        if h == a && ours.get(path) == a && t == b && result.get(path) == b {
+        // An absent file is not the approved deletion if it was never there; the
+        // line check below judges that case.
+        if h == a && a.is_some() && ours.get(path) == a && t == b && result.get(path) == b {
             return Ok(took_back(
                 "the whole file is back to what the Task's base had".to_string(),
             ));
         }
-        // The mode is judged apart from the content, which may have evolved. A
-        // file the approval added had the plain mode to go back to.
-        let approved_mode = mode(a);
-        if approved_mode.is_some_and(|m| m != mode(b).unwrap_or("100644"))
+        // The mode is judged apart from the content, which may have evolved.
+        let approved_mode = set_mode(b, a);
+        if approved_mode.is_some()
             && mode(h) == approved_mode
             && mode(ours.get(path)) == approved_mode
             && mode(t) != approved_mode
@@ -1301,12 +1342,24 @@ async fn base_took_back(
                 shown_line(line)
             )));
         }
-        let restored = own_lines(&b, &a)
+        let mut restored: Vec<&Vec<u8>> = own_lines(&b, &a)
             .filter(|l| {
                 count_of(&h, l) == 0 && count_of(&t, l) > 0 && count_of(&r, l) > count_of(&o, l)
             })
-            .min();
-        if let Some(line) = restored {
+            .collect();
+        if restored.is_empty() {
+            continue;
+        }
+        let forks = match &mut forks {
+            Some(read) => read,
+            unread => unread.insert(fork_points(repo, task_base, step.held).await?),
+        };
+        let mut had = HashSet::new();
+        for fork in forks.iter() {
+            had.extend(line_counts(repo, fork.get(path)).await?.into_keys());
+        }
+        restored.retain(|l| had.contains(*l));
+        if let Some(line) = restored.into_iter().min() {
             return Ok(took_back(format!(
                 "a line the approval removed is back: `{}`",
                 shown_line(line)
@@ -1457,8 +1510,8 @@ async fn path_evolution(
         let mut changes = Vec::new();
         // A lossy name would search for another file, so none is listed.
         if let Ok(name) = std::str::from_utf8(&path) {
-            // Without `--parents`, a merge is listed only when its file differs
-            // from every parent's: one that just carries a side is not a change.
+            // A merge is left out only when its file matches every parent's, so
+            // one that just carries a side's change is listed too.
             let listed = restack::git_text(
                 repo,
                 &[
@@ -1500,6 +1553,9 @@ async fn path_evolution(
         let size = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         evolved.push(rules::PathEvolution {
             back_to_task_base: merged.get(&path) == before.get(&path),
+            lost_mode: set_mode(before.get(&path), after.get(&path))
+                .filter(|m| merged.get(&path).is_some_and(|e| mode(Some(e)) != Some(*m)))
+                .map(str::to_string),
             added_lines: size(own_lines(&a, &b).count()),
             added_lines_present: size(own_lines(&a, &b).filter(|l| count_of(&m, l) > 0).count()),
             removed_lines: size(own_lines(&b, &a).count()),
@@ -1509,6 +1565,84 @@ async fn path_evolution(
         });
     }
     Ok(evolved)
+}
+
+/// Whether an ordinary follow-up on the Task's branch deleted `path`, a file
+/// the approval added, and no merge on the Task's side dropped it.
+async fn follow_up_deleted(repo: &Path, path: &rules::PathEvolution) -> Result<bool, String> {
+    let mut deleted = false;
+    for change in &path.changes {
+        if change.origin == rules::ChangeOrigin::BaseBranch {
+            continue;
+        }
+        // With `-m`, a merge is compared with each of its parents.
+        let dropped = restack::git_text(
+            repo,
+            &[
+                NO_REPLACE,
+                "--literal-pathspecs",
+                "diff-tree",
+                "-r",
+                "-m",
+                "--no-commit-id",
+                "--no-renames",
+                "--diff-filter=D",
+                "--name-only",
+                &change.commit,
+                "--",
+                &path.path,
+            ],
+        )
+        .await?;
+        if dropped.is_empty() {
+            continue;
+        }
+        if change.origin != rules::ChangeOrigin::TaskBranch {
+            return Ok(false);
+        }
+        deleted = true;
+    }
+    Ok(deleted)
+}
+
+/// Refuse when the merge has an approved path exactly as the Task's base did,
+/// whichever side put it back: nothing of the approved change to it is there.
+///
+/// One case is shown with a warning instead: a follow-up on the Task's branch
+/// deleted a file the approval had added (a stray log, say) while other
+/// approved changes remain. That commit is the Task's own explicit deletion.
+async fn refuse_full_reversions(
+    repo: &Path,
+    plan: &rules::MergedReconciliation,
+    evolved: &[rules::PathEvolution],
+) -> Result<(), String> {
+    let back: Vec<&rules::PathEvolution> = evolved.iter().filter(|p| p.back_to_task_base).collect();
+    if back.is_empty() {
+        return Ok(());
+    }
+    let approved = diff_paths(repo, &plan.base_commit, &plan.approved_commit).await?;
+    let nothing_left = back.len() == approved.len();
+    let merged = tree_entries(repo, &plan.merge_commit).await?;
+    let mut refused = Vec::new();
+    for path in back {
+        let absent = !merged.contains_key(path.path.as_bytes());
+        if nothing_left || !absent || !follow_up_deleted(repo, path).await? {
+            refused.push(path.path.clone());
+        }
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(blocked(
+        plan,
+        &format!(
+            "The merge has {} exactly as the Task's base did, so none of the approved change \
+             there is in it. The approved work may have been reverted, or a file the Task added \
+             may have been renamed or moved later; SlashIt cannot tell the two apart.",
+            named(&refused)
+        ),
+        &refused,
+    ))
 }
 
 /// Whether `common_base` already contains any commit the Task added up to
@@ -1587,6 +1721,7 @@ async fn prove_delivery(
     refuse_base_reverts(repo, plan, &integrated_on).await?;
     if proof.merged_head_tree == proof.integrated_tree {
         proof.approved_paths = path_evolution(repo, plan, &integrated_on).await?;
+        refuse_full_reversions(repo, plan, &proof.approved_paths).await?;
         return Ok(proof);
     }
     let differ = format!(
@@ -1697,6 +1832,7 @@ async fn prove_delivery(
     proof.mode = rules::ProofMode::ComposedContent;
     proof.composed_tree = Some(composed);
     proof.approved_paths = path_evolution(repo, plan, &integrated_on).await?;
+    refuse_full_reversions(repo, plan, &proof.approved_paths).await?;
     Ok(proof)
 }
 
@@ -1826,7 +1962,7 @@ pub(crate) async fn reconcile_merged_with(
         if *ack != observed {
             return Err(PREVIEW_AGAIN.to_string());
         }
-        shown = Some(assessment);
+        shown = Some((proof.approved_paths, assessment));
     }
     #[cfg(test)]
     test_pause(task_id, PausePoint::AfterVerify).await;
@@ -1978,8 +2114,9 @@ pub(crate) async fn reconcile_merged_with(
     let checkout_lock = hold_checkout(Path::new(&repo), &task, pre_checkout.as_ref()).await?;
     #[cfg(test)]
     test_pause(task_id, PausePoint::CheckoutHeld).await;
-    if let (Some(ack), Some(shown)) = (acknowledgment, shown.as_ref()) {
-        record_acknowledgment(&acknowledgment_record(state, task_id), ack, shown)?;
+    if let (Some(ack), Some((approved_paths, assessment))) = (acknowledgment, shown.as_ref()) {
+        let record = acknowledgment_record(state, task_id);
+        record_acknowledgment(&record, ack, approved_paths, assessment)?;
     }
 
     let key = plan.key.clone();

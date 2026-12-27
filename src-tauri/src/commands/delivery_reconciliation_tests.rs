@@ -2771,6 +2771,7 @@ async fn a_base_that_only_repeats_a_line_the_approval_removed_is_advancement() {
         vec![rules::PathEvolution {
             path: "lib.txt".to_string(),
             back_to_task_base: false,
+            lost_mode: None,
             added_lines: 1,
             added_lines_present: 1,
             // `fn one(` and the signature; the merge has the signature again.
@@ -2805,6 +2806,11 @@ async fn a_base_that_only_repeats_a_line_the_approval_removed_is_advancement() {
     assert!(
         record["warning"].as_str().unwrap().contains("R2"),
         "the residue stays recorded as open: {record}"
+    );
+    assert_eq!(
+        record["approved_paths"],
+        serde_json::to_value(&shown.proof.approved_paths).unwrap(),
+        "the evidence shown is recorded"
     );
     let kept = std::fs::read_to_string(assessment_file(&f.state, f.task_id)).unwrap();
     assert_eq!(kept, supplied.to_string());
@@ -2844,6 +2850,7 @@ async fn a_follow_up_that_supersedes_an_approved_path_is_shown_with_what_is_miss
         vec![rules::PathEvolution {
             path: "a.txt".to_string(),
             back_to_task_base: false,
+            lost_mode: None,
             added_lines: 1,
             added_lines_present: 0,
             removed_lines: 0,
@@ -2854,6 +2861,130 @@ async fn a_follow_up_that_supersedes_an_approved_path_is_shown_with_what_is_miss
             }],
         }]
     );
+}
+
+/// Make `head` the merged head and squash it unchanged onto the Task's base.
+async fn deliver_head(f: &mut Fixture, head: String) {
+    f.head = head;
+    hold_head(f).await;
+    let base = f.task().await.base_commit.unwrap();
+    let tree = tree_of(f, &f.head);
+    resquash(f, &tree, &[&base]).await;
+}
+
+/// `a.txt` and `b.txt` (added) and `README.md` (changed) approved, then `undone` put back
+/// to the Task's base by a follow-up, or by an integration merge.
+async fn put_back(undone: &[&str], by_merge: bool) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    std::fs::write(f.worktree.join("README.md"), "approved text\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "change the readme").await;
+    let tree = tree_edited(&f, &f.approved, |dir| {
+        for path in undone {
+            if try_git(dir, &["cat-file", "-e", &format!("{base}:{path}")]) {
+                git(dir, &["checkout", &base, "--", path]);
+            } else {
+                git(dir, &["rm", "-q", path]);
+            }
+        }
+    });
+    let mut parents = vec![f.approved.clone()];
+    if by_merge {
+        let side = tree_with(&f, &base, "side.txt", Some("s\n"));
+        parents.push(commit_tree(&f, &side, &[&base]));
+    }
+    let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+    let head = commit_tree(&f, &tree, &parents);
+    deliver_head(&mut f, head).await;
+    f
+}
+
+#[tokio::test]
+async fn an_approved_path_the_task_side_put_back_is_blocked() {
+    for (undone, by_merge, named) in [
+        (&["README.md"][..], false, "README.md"),
+        (&["README.md"][..], true, "README.md"),
+        (&["a.txt"][..], true, "a.txt"),
+        // Nothing approved is left, whoever deleted it.
+        (&["README.md", "a.txt", "b.txt"][..], false, "README.md, a.txt, b.txt"),
+    ] {
+        let f = put_back(undone, by_merge).await;
+        let wanted = format!("The merge has {named} exactly as the Task's base did");
+        assert_preview_refused(&f, &wanted).await;
+        assert_preview_refused(&f, "renamed or moved later").await;
+    }
+}
+
+#[tokio::test]
+async fn an_added_file_a_follow_up_deleted_is_shown_while_other_work_remains() {
+    let f = put_back(&["a.txt"], false).await;
+    let shown = preview(&f).await.expect("the Task's own explicit deletion");
+    let path = &shown.proof.approved_paths[0];
+    assert_eq!((path.path.as_str(), path.back_to_task_base), ("a.txt", true));
+    assert_eq!(path.changes[0].origin, rules::ChangeOrigin::TaskBranch);
+}
+
+#[tokio::test]
+async fn a_side_branch_older_than_the_removed_line_took_nothing_back() {
+    // The side branch forked before `lib.txt` had the signature, or before
+    // `lib.txt` existed, and adds its own function with it.
+    for file_existed in [true, false] {
+        let mut f = fixture(Followup::OtherPath).await;
+        let init = f.task().await.base_commit.unwrap();
+        let old = if file_existed { "// lib\n" } else { "" };
+        let fork = match file_existed {
+            true => commit_tree(&f, &tree_with(&f, &init, "lib.txt", Some(old)), &[&init]),
+            false => init,
+        };
+        let with = |f: &Fixture, on: &str, text: String| {
+            tree_with(f, on, "lib.txt", Some(&format!("{old}{text}")))
+        };
+        let task_base = commit_tree(&f, &with(&f, &fork, code(&["one"])), &[&fork]);
+        f.approved = commit_tree(&f, &with(&f, &task_base, APPROVED_LIB.into()), &[&task_base]);
+        git(&f.worktree, &["reset", "-q", "--hard", &f.approved]);
+        // The base branch: the side branch, merged after the approval. A commit
+        // before its function makes the merge's second parent lack it too.
+        let quiet = commit_tree(&f, &tree_with(&f, &fork, "side.txt", Some("s\n")), &[&fork]);
+        let side = commit_tree(&f, &with(&f, &quiet, code(&["two"])), &[&quiet]);
+        let merged_side = commit_tree(
+            &f,
+            &with(&f, &task_base, code(&["one", "two"])),
+            &[&task_base, &side],
+        );
+        let base = commit_tree(&f, &tree_of(&f, &merged_side), &[&merged_side, &quiet]);
+        let tree = with(&f, &f.approved, format!("{APPROVED_LIB}{}", code(&["two"])));
+        f.head = commit_tree(&f, &tree, &[&f.approved, &base]);
+        hold_head(&f).await;
+        {
+            let mut tasks = f.state.task.tasks.write().await;
+            let task = tasks.get_mut(&f.task_id).unwrap();
+            task.base_commit = Some(task_base);
+            task.human_review.record_arrival();
+            task.human_review
+                .approve(Some(f.approved.clone()), chrono::Utc::now());
+        }
+        resquash(&mut f, &tree, &[&base]).await;
+        let shown = preview(&f).await.expect("the side branch never held the removal");
+        assert!(shown.proof.approved_paths.iter().any(|p| p.path == "lib.txt"));
+    }
+}
+
+#[tokio::test]
+async fn an_approved_executable_bit_a_follow_up_dropped_is_shown() {
+    let mut f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["update-index", "--chmod=+x", "a.txt"]);
+    git(&f.worktree, &["checkout-index", "-f", "a.txt"]);
+    approve_checkout(&mut f, "make it executable").await;
+    let plain = tree_edited(&f, &f.approved, |dir| {
+        git(dir, &["update-index", "--chmod=-x", "a.txt"]);
+    });
+    let head = commit_tree(&f, &plain, &[&f.approved]);
+    deliver_head(&mut f, head).await;
+    let shown = preview(&f).await.expect("the text is delivered");
+    let path = &shown.proof.approved_paths[0];
+    assert_eq!(path.lost_mode.as_deref(), Some("100755"));
+    assert_eq!(path.added_lines_present, path.added_lines);
 }
 
 #[tokio::test]
