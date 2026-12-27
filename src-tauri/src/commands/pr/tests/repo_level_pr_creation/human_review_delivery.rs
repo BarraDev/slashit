@@ -1134,6 +1134,7 @@ async fn discussing_a_removed_projects_review_questions_makes_no_github_call() {
         raw_plan: String::new(),
         last_apply: None,
         fixed_content: Vec::new(),
+        recovered_commits: Vec::new(),
         analyzed_head_oid: None,
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,

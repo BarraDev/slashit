@@ -4945,6 +4945,7 @@ async fn address_pr_review_command_never_lands_a_fabricated_success_after_anothe
         raw_plan: "durable-marker-before-apply".to_string(),
         last_apply: None,
         fixed_content: Vec::new(),
+        recovered_commits: Vec::new(),
     };
     let options = AddressPrReviewOptions {
         auto_push: false,
@@ -5513,6 +5514,7 @@ async fn a_cancelled_review_apply_does_not_commit_export_or_push_its_earlier_fix
         raw_plan: String::new(),
         last_apply: None,
         fixed_content: Vec::new(),
+        recovered_commits: Vec::new(),
     };
     let options = AddressPrReviewOptions {
         auto_push: true,
@@ -5848,6 +5850,7 @@ async fn task_with_one_fix(
         raw_plan: String::new(),
         last_apply: None,
         fixed_content: Vec::new(),
+        recovered_commits: Vec::new(),
     };
     (task, plan)
 }
@@ -12586,6 +12589,117 @@ async fn auto_push_never_publishes_the_ancestors_of_a_recovered_fix_commit() {
     assert!(after.pushed, "{after:?}");
 }
 
+/// The comment of a recovered, unpublished fix is edited and analyzed again by the
+/// real command, and SlashIt restarts. The new wording's item names no commit any
+/// more, but the branch still holds it: the fix made for the new wording is its
+/// descendant, and Auto-push publishes neither. That is so whether the commit was
+/// found before the edit or only by the analysis itself. A person's own
+/// publication releases the hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reanalyzed_comment_does_not_release_the_hold_on_a_recovered_commit() {
+    use tauri::Manager;
+
+    let _guard = PATH_LOCK.lock().await;
+    for found_before_the_edit in [true, false] {
+        let repo = RepoFixture::new();
+        let worktree = task_checkout_for_review(&repo, false);
+        let claude = EditingClaude::install(&repo.remote, "");
+        let (state, tmp) = build_test_state().await;
+        let no_jj = tmp.path().join("no-such-jj");
+        let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+        let (_, mut plan) =
+            apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+        let recovered = git(&worktree, &["rev-parse", "task-branch"]);
+        plan.items[0].fix_commit = None;
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone())
+            .await
+            .unwrap();
+        if found_before_the_edit {
+            let (held, found) =
+                apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+            assert!(!held.pushed && found.items[0].fix_commit_recovered, "{held:?}");
+            save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, found)
+                .await
+                .unwrap();
+        }
+
+        // GitHub now has another text for comment 1, and the triage answers it.
+        let head = "a".repeat(40);
+        write_executable(
+            &claude.gh,
+            &format!(
+                r#"#!/bin/sh
+case "$*" in
+  *'pr list'*) echo '[{{"url":"https://github.com/testorg/testrepo/pull/405","isCrossRepository":false}}]' ;;
+  *graphql*) echo '{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"nodes":[]}}}}}}}}}}' ;;
+  *'pulls/405/comments'*) echo '[{{"id":1,"body":"please fix it differently","user":{{"login":"rev"}},"author_association":"OWNER"}}]' ;;
+  *'--paginate'*) echo '[]' ;;
+  *'pr view'*) echo '{{"headRefOid":"{head}","state":"OPEN","reviewDecision":null,"reviews":[],"comments":[]}}' ;;
+  *) echo 4242 ;;
+esac
+"#
+            ),
+        );
+        let agent = claude.gh.with_file_name("claude");
+        let fixer = std::fs::read_to_string(&agent).unwrap();
+        write_executable(
+            &agent,
+            r#"#!/bin/sh
+cat > /dev/null
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s","model":"fixture-model","permissionMode":"auto"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"s","result":"{\"items\":[{\"comment_id\":1,\"summary\":\"again\",\"decision\":\"fix\"}]}"}'
+"#,
+        );
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<crate::AppState>();
+        analyze_pr_comments(GuiMutation::untracked(), app.state(), task.id.to_string())
+            .await
+            .expect("the edited comment is analyzed");
+        write_executable(&agent, &fixer);
+
+        // The restart: only the board file is left.
+        let task = state
+            .storage
+            .load_project_tasks(task.project_id)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == task.id)
+            .unwrap();
+        state.task.tasks.write().await.insert(task.id, task.clone());
+        let stored = task.pr_review_plan.clone().unwrap();
+        assert_eq!(stored.comments[0].body, "please fix it differently");
+        let item = &stored.items[0];
+        assert!(item.approved && !item.fix_done, "the new wording needs its own fix: {item:?}");
+        assert!(item.fix_commit.is_none() && !item.fix_commit_recovered, "{item:?}");
+        assert_eq!(stored.recovered_commits, [recovered.clone()], "{found_before_the_edit}");
+
+        // The browser's copy knows nothing of the held commits.
+        let sent = PrReviewPlan { recovered_commits: Vec::new(), ..stored };
+        let (result, after) =
+            apply_on_board(&state, &task, sent, &worktree, no_jj.clone(), true).await;
+        let newer = after.items[0].fix_commit.clone().expect("the new fix is committed");
+        assert_ne!(newer, recovered);
+        git(&worktree, &["merge-base", "--is-ancestor", &recovered, &newer]);
+        assert!(!result.pushed, "{result:?}");
+        assert!(result.agent_summary.contains("Publish to PR"), "{result:?}");
+        assert_eq!(repo.remote_has_branch("task-branch"), None, "{found_before_the_edit}");
+
+        // A plan saved without the held commits does not drop them either.
+        let bare = PrReviewPlan { recovered_commits: Vec::new(), ..after };
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, bare.clone())
+            .await
+            .unwrap();
+        let kept = stored_plan_after_restart(&state, &task).await;
+        assert_eq!(kept.recovered_commits, [recovered.clone()]);
+
+        git(&worktree, &["push", "-q", "origin", "task-branch"]);
+        let (released, _) =
+            apply_on_board(&state, &task, with_item(kept, 2), &worktree, no_jj, true).await;
+        assert!(released.pushed, "{released:?}");
+    }
+}
+
 /// A recovered commit that was amended away, of an item no longer approved, can
 /// never be published, so it does not hold back the push of another fix.
 #[tokio::test(flavor = "multi_thread")]
@@ -12897,25 +13011,28 @@ async fn a_later_commit_that_keeps_the_effect_keeps_the_proof() {
     }
 }
 
-/// C2 edits only the line beside C1's change. No reply claims the fix, its commit,
-/// change and tests stay on record, and Auto-push does not push the older commit
-/// again, which the remote would refuse.
+/// C2 edits only the line beside C1's change, or moves the lines around the change
+/// to the other side of the lines below them, rewriting all but one of those. No
+/// reply claims the fix, its commit, change and tests stay on record, and
+/// Auto-push does not push the older commit again, which the remote would refuse.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_commit_that_makes_the_position_ambiguous_keeps_the_evidence() {
     let _guard = PATH_LOCK.lock().await;
-    let (synced, synced_plan, applied, applied_plan) = delivered_then_c2(|w, _| {
-        let t = std::fs::read_to_string(w.join("notes.txt")).unwrap();
-        std::fs::write(w.join("notes.txt"), t.replace("keep", "KEEP")).unwrap();
-    })
-    .await;
-    assert_eq!((synced, applied), (0, 0));
-    for plan in [&synced_plan, &applied_plan] {
-        let item = &plan.items[0];
-        assert!(item.fix_commit.is_some() && item.fix_effect.is_some(), "{item:?}");
-        assert!(item.fix_test_evidence.is_some() && item.fix_uncommitted, "{item:?}");
+    for c2 in [
+        "ONE\nKEEP\nthree\nfour\nfive\nsix\nseven\neight\n",
+        "new a\nsix\nnew b\nnew c\nONE\nkeep\nthree\nfour\n",
+    ] {
+        let (synced, synced_plan, applied, applied_plan) =
+            delivered_then_c2(|w, _| std::fs::write(w.join("notes.txt"), c2).unwrap()).await;
+        assert_eq!((synced, applied), (0, 0), "{c2}");
+        for plan in [&synced_plan, &applied_plan] {
+            let item = &plan.items[0];
+            assert!(item.fix_commit.is_some() && item.fix_effect.is_some(), "{item:?}");
+            assert!(item.fix_test_evidence.is_some() && item.fix_uncommitted, "{item:?}");
+        }
+        let result = applied_plan.last_apply.as_ref().expect("the Apply is recorded");
+        assert!(!result.pushed && result.push_error.is_none(), "{result:?}");
     }
-    let result = applied_plan.last_apply.as_ref().expect("the Apply is recorded");
-    assert!(!result.pushed && result.push_error.is_none(), "{result:?}");
 }
 
 /// C2 reverts C1, or rewrites the very line C1 changed: C1 stays an

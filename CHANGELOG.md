@@ -43,6 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   as they happen and before anything is pushed. A commit whose record was lost
   is found again when the review is opened, and is never guessed. Auto-push does
   not push such a commit or anything above it; publish it with Publish to PR.
+  This holds also after the comment was edited and analyzed again.
 - The recovery panel no longer calls successful PR comment fixes that only wait
   for their commit unresolved.
 

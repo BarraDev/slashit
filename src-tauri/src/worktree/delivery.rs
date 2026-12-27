@@ -301,8 +301,9 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
                 let Some(redo) = path_diff("-U3", reverted, commit.into(), path.into()).await else {
                     return Survival::Unknown;
                 };
-                let found = hunk_markers(&redo.stdout);
-                made == found || moved.as_ref() == Some(&found)
+                // Being at the same line numbers is not enough: lines of the same
+                // length may have been put where the hunk was moved from.
+                moved.as_ref() == Some(&hunk_markers(&redo.stdout))
             } else {
                 // A hunk with less context on one side was made at that end of the
                 // file, and Git takes it out only there. Lines added past it leave
@@ -369,25 +370,31 @@ fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
 }
 
 /// Whether `put` holds a block of `taken`, so that the block may have been carried
-/// from one to the other: a run of consecutive lines that is more than half of the
-/// shorter one, or that has three lines with a letter or digit. A few common lines,
-/// such as a closing brace, are not a block. Blank lines are not in either.
+/// from one to the other: any one line with a letter or digit, or a run of
+/// consecutive lines that is more than half of the shorter one. One such line is
+/// enough, because the rest of what was moved past may have been rewritten. Only a
+/// few lines without words, such as a closing brace, say nothing: independent
+/// edits share them. Blank lines are not in either.
 fn carries_block(taken: &[String], put: &[String]) -> bool {
     let shorter = taken.len().min(put.len());
     if shorter == 0 {
         return false;
     }
+    let has_words = |line: &&String| line.chars().any(char::is_alphanumeric);
+    let worded: std::collections::HashSet<&String> = taken.iter().filter(has_words).collect();
+    if put.iter().any(|line| worded.contains(line)) {
+        return true;
+    }
     // Too much to compare: the careful answer.
     if taken.len().saturating_mul(put.len()) > 25_000_000 {
         return true;
     }
-    // For each line of `put`, the run ending there: its lines, and those with words.
-    let mut runs = vec![(0usize, 0usize); put.len() + 1];
+    // For each line of `put`, the length of the run ending there.
+    let mut runs = vec![0usize; put.len() + 1];
     for line in taken {
-        let words = usize::from(line.chars().any(char::is_alphanumeric));
         for i in (0..put.len()).rev() {
-            runs[i + 1] = if put[i] == *line { (runs[i].0 + 1, runs[i].1 + words) } else { (0, 0) };
-            if runs[i + 1].0 * 2 > shorter || runs[i + 1].1 >= 3 {
+            runs[i + 1] = if put[i] == *line { runs[i] + 1 } else { 0 };
+            if runs[i + 1] * 2 > shorter {
                 return true;
             }
         }
@@ -833,6 +840,27 @@ mod tests {
             Survival::Absent,
             "reverted"
         );
+    }
+
+    /// The fix was moved past ten lines, of which nine were rewritten. The one line
+    /// left of them is on the other side of the hunk, so the hunk may have been
+    /// relocated and is never delivered, also when it ends up at the line numbers
+    /// it was made at. Two independent fixes with no such line are both delivered.
+    #[tokio::test]
+    async fn a_hunk_relocated_past_one_shared_line_is_never_present() {
+        let base = numbered(1..=40);
+        let fixed = base.replace("line 30\n", "fixed 30\n");
+        let block = numbered(11..=40).replace("line 30\n", "fixed 30\n");
+        let rewritten = |kept: &str| -> String {
+            (1..=10).map(|n| if n == 5 { format!("{kept}\n") } else { format!("other {n}\n") }).collect()
+        };
+        let put_there: String = (1..=10).map(|n| format!("inserted {n}\n")).collect();
+        for (label, above) in [("moved up", ""), ("same line numbers", put_there.as_str())] {
+            let shared = format!("{above}{block}{}", rewritten("line 5"));
+            assert_eq!(verdict_of(&base, &fixed, &shared).await, Survival::Unknown, "{label}");
+            let independent = format!("{above}{block}{}", rewritten("other 5"));
+            assert_eq!(verdict_of(&base, &fixed, &independent).await, Survival::Present, "{label}");
+        }
     }
 
     /// Whether the change was moved or everything around it was cannot be told.

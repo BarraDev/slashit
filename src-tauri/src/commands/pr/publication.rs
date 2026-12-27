@@ -1338,6 +1338,7 @@ mod orchestration {
                 raw_plan: String::new(),
                 last_apply: None,
                 fixed_content: Vec::new(),
+                recovered_commits: Vec::new(),
             };
             let mut tasks = self.state.task.tasks.write().await;
             tasks.get_mut(&self.task_id).unwrap().pr_review_plan = Some(plan);

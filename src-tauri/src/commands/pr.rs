@@ -1205,6 +1205,7 @@ pub async fn analyze_pr_comments(
                 raw_plan: String::new(),
                 last_apply: None,
                 fixed_content: Vec::new(),
+                recovered_commits: Vec::new(),
                 analyzed_head_oid: Some(head_oid),
                 analyzed_pr_state: pr_state,
                 analyzed_worktree_oid: Some(facts.tip),
@@ -1231,6 +1232,10 @@ pub async fn analyze_pr_comments(
             items: Vec::new(),
             raw_plan: String::new(),
             last_apply: prior_plan.as_ref().and_then(|p| p.last_apply.clone()),
+            recovered_commits: prior_plan
+                .as_ref()
+                .map(PrReviewPlan::held_recovered_commits)
+                .unwrap_or_default(),
             fixed_content: prior_plan.map(|p| p.fixed_content).unwrap_or_default(),
             analyzed_head_oid: Some(head_oid),
             analyzed_pr_state: pr_state,
@@ -1247,11 +1252,12 @@ pub async fn analyze_pr_comments(
     // The snapshot the carry-forward and the final save use is read under the
     // helper lease. A Sync or Apply that recorded a reply or fix during the
     // fetch above is in it; the earlier clone would be written back over it.
-    let (stored_plan, task_records) = {
+    let (mut stored_plan, unsettled, task_records) = {
         let tasks = state.task.tasks.read().await;
         let stored = tasks.get(&task_uuid);
         (
             stored.and_then(|t| t.pr_review_plan.clone()),
+            stored.is_some_and(|t| t.review_fix_residue.is_some()),
             stored
                 .map(|t| t.pr_reply_records.clone())
                 .unwrap_or_default(),
@@ -1260,6 +1266,17 @@ pub async fn analyze_pr_comments(
     // The records outlive the plan: a plan for another pull request is replaced
     // below, and its PR-level reply facts are kept under that pull request.
     let records = pr_reply_records_for(task_records, stored_plan.as_ref());
+    // Before this analysis drops the fix of an edited comment, a commit whose
+    // record was lost is found again: afterwards nothing would say that the
+    // branch holds it, and Auto-push would publish it under a newer fix.
+    if let (Some(stored), Some(branch), false) =
+        (stored_plan.as_mut(), task.branch_name.as_deref(), unsettled)
+    {
+        adopt_committed_fixes(&working_dir, branch, stored).await;
+    }
+    // Held whichever pull request the stored plan was for: the branch is the same.
+    let recovered_commits =
+        stored_plan.as_ref().map(PrReviewPlan::held_recovered_commits).unwrap_or_default();
     let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
     let (mut items, raw_output) = triage_pr_comments(
         &task,
@@ -1312,6 +1329,7 @@ pub async fn analyze_pr_comments(
         raw_plan: raw_output,
         last_apply: prior_plan.and_then(|p| p.last_apply),
         fixed_content,
+        recovered_commits,
         analyzed_head_oid: Some(head_oid),
         analyzed_pr_state: pr_state,
         analyzed_worktree_oid: Some(facts.tip),
@@ -2247,6 +2265,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
     let mut content = plan.clone();
     content.last_apply = None;
     content.fixed_content.clear();
+    content.recovered_commits.clear();
     content.human_edit_revision = 0;
     for item in &mut content.items {
         item.decision = PrReviewDecision::Fix;
@@ -3054,6 +3073,10 @@ pub async fn address_pr_review_inner(
     // is what we hand back to the caller; the in-loop snapshot of an item is
     // cloned so we don't hold a borrow across the async agent call.
     let mut updated_plan = plan;
+    // The browser's copy does not carry the held commits.
+    if let Some(stored) = task.pr_review_plan.as_ref() {
+        updated_plan.keep_recovered_commits_of(stored);
+    }
     // The PR-review apply operation: its scope record is keyed by this id, and
     // `apply_ran` says whether any of its items ran a fix agent.
     let apply_op = Uuid::new_v4();
@@ -4146,6 +4169,7 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
             plan.items[idx].fix_commit_recovered = true;
             adopted = true;
         }
+        plan.recovered_commits = plan.held_recovered_commits();
     }
     adopted
 }
@@ -4190,8 +4214,8 @@ fn effects_between<'a>(
     chain
 }
 
-/// Whether a recovered fix commit (`fix_commit_recovered`), of any item, is not
-/// on `origin`'s branch as it is now. A remote that cannot be read proves no
+/// Whether a recovered fix commit ([`PrReviewPlan::recovered_commits`]), whether
+/// or not an item still names it, is not on `origin`'s branch as it is now. A remote that cannot be read proves no
 /// publication, so the answer is then yes. A commit the local branch no longer
 /// reaches (amended or rebased away) is ignored: no push of the branch can
 /// publish it, and neither can a person.
@@ -4200,17 +4224,12 @@ async fn recovered_commit_is_unpublished(
     branch: Option<&str>,
     plan: &PrReviewPlan,
 ) -> bool {
-    let recovered: Vec<&str> = plan
-        .items
-        .iter()
-        .filter(|i| i.fix_commit_recovered)
-        .filter_map(|i| i.fix_commit.as_deref())
-        .collect();
+    let recovered = plan.held_recovered_commits();
     if recovered.is_empty() {
         return false;
     }
     let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, branch).await;
-    for commit in recovered {
+    for commit in &recovered {
         if !remote.contains(commit).await
             && !commit_is_unreachable_locally(working_dir, branch, commit).await
         {
@@ -4873,6 +4892,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         item.fix_commit_recovered = seen.fix_commit_recovered;
         item.fix_uncommitted = seen.fix_uncommitted;
     }
+    settled.recovered_commits = plan.recovered_commits.clone();
     // With nothing to record no lease is needed, but the plan read before the
     // remote may be stale by now, and the caller shows what is returned here.
     let _lease = if settled == stored {
@@ -5751,12 +5771,14 @@ async fn save_review_plan_on_task(
 
 /// Saves `task_id`'s review plan and, when given, its reply records, in one
 /// write of the Task. Records are kept apart from the plan so a re-analysis
-/// cannot erase them; see [`PrReplyRecord`].
+/// cannot erase them; see [`PrReplyRecord`]. The recovered commits the stored
+/// plan holds are kept whatever `plan` says, so a plan made without them, by a new
+/// analysis or from the browser's copy, cannot release the hold.
 async fn save_review_state_on_task(
     tasks: &Tasks,
     storage: &Storage,
     task_id: Uuid,
-    plan: PrReviewPlan,
+    mut plan: PrReviewPlan,
     records: Option<Vec<PrReplyRecord>>,
 ) -> Result<(), String> {
     let mut tasks_w = tasks.write().await;
@@ -5768,6 +5790,9 @@ async fn save_review_state_on_task(
             "Task {task_id} no longer exists, so its review plan was not saved"
         ));
     };
+    if let Some(stored) = task.pr_review_plan.as_ref() {
+        plan.keep_recovered_commits_of(stored);
+    }
     let project_id = task.project_id;
     let now = chrono::Utc::now();
 
@@ -13353,6 +13378,7 @@ mod tests {
             raw_plan: marker.to_string(),
             last_apply: None,
             fixed_content: Vec::new(),
+            recovered_commits: Vec::new(),
         }
     }
 
@@ -14984,6 +15010,7 @@ mod tests {
             raw_plan: String::new(),
             last_apply: applied_at.map(|t| real_apply_at(t, fixed_ids, Some(true))),
             fixed_content: fixed,
+            recovered_commits: Vec::new(),
         }
     }
 
@@ -16374,6 +16401,7 @@ mod review_plan_provenance {
             raw_plan: String::new(),
             last_apply: None,
             fixed_content: Vec::new(),
+            recovered_commits: Vec::new(),
             analyzed_head_oid: head.map(str::to_string),
             analyzed_worktree_oid: head.map(str::to_string),
             analyzed_worktree_fingerprint: None,
@@ -16970,6 +16998,7 @@ mod review_plan_provenance {
             raw_plan: String::new(),
             last_apply: None,
             fixed_content: Vec::new(),
+            recovered_commits: Vec::new(),
             analyzed_head_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_fingerprint: None,

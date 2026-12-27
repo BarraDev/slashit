@@ -1879,6 +1879,15 @@ pub struct PrReviewPlan {
     /// [`PrReviewPlan::fixed_content_is_current`] for what that means.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_content: Vec<FixedContent>,
+    /// Every commit that was ever found again after its record was lost (see
+    /// [`PrReviewItem::fix_commit_recovered`]). It belongs to the branch, not to an
+    /// item: an edited comment, a new analysis or a fix made again drops the
+    /// item's `fix_commit`, and the commit is still under everything made after
+    /// it. Auto-push pushes nothing while one of these is not on the remote. Only
+    /// the backend writes it, and every save keeps what the stored plan holds, so
+    /// a copy without it cannot release the hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered_commits: Vec<String>,
     /// The pull request's head commit when this plan was analyzed. Apply
     /// refuses unless the head is still this commit. `None` for every plan
     /// saved before it was recorded: such a plan is unknown and must be
@@ -1947,6 +1956,28 @@ impl PrReviewItem {
 }
 
 impl PrReviewPlan {
+    /// Keep holding every recovered commit `prior` names, on the plan or on one
+    /// of its items.
+    pub fn keep_recovered_commits_of(&mut self, prior: &PrReviewPlan) {
+        for commit in prior.held_recovered_commits() {
+            if !self.recovered_commits.contains(&commit) {
+                self.recovered_commits.push(commit);
+            }
+        }
+    }
+
+    /// The commits [`PrReviewPlan::recovered_commits`] holds, and those only an
+    /// item names.
+    pub fn held_recovered_commits(&self) -> Vec<String> {
+        let mut held = self.recovered_commits.clone();
+        for item in self.items.iter().filter(|i| i.fix_commit_recovered) {
+            if let Some(commit) = item.fix_commit.as_ref().filter(|c| !held.contains(c)) {
+                held.push(commit.clone());
+            }
+        }
+        held
+    }
+
     /// The stored comment `comment_id` names, only when that number is unique
     /// in the plan. The analysis withholds a number that two comments share,
     /// but a legacy plan can still hold one, and a number shared by comments
@@ -2217,7 +2248,8 @@ pub struct PrReviewItem {
     /// record was lost. That proves which commit holds the fix, not that the
     /// history under it may be published, so Auto-push never pushes it: only a
     /// person's explicit Publish to PR does. It is set and cleared together
-    /// with `fix_commit`.
+    /// with `fix_commit`; the hold itself outlives both, in
+    /// [`PrReviewPlan::recovered_commits`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix_commit_recovered: bool,
     /// What this item's fix agent changed in the checkout: the trees before
