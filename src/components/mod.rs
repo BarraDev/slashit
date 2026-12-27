@@ -2,6 +2,7 @@
 #![allow(unused_imports)]
 
 pub mod agent_requests;
+pub mod pending_requests;
 pub mod app_layout;
 pub mod attention;
 pub mod sidebar;

@@ -18,6 +18,7 @@ use crate::components::board_prefs::{
 };
 use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
+use crate::components::pending_requests::PendingRequests;
 use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
@@ -370,6 +371,25 @@ pub fn Kanban(
 
     // The task whose drawer is open, if any.
     let drawer_task = RwSignal::new(None::<Uuid>);
+    // Agent requests waiting for a person. A chip opens the drawer on one.
+    let focused_request = RwSignal::new(None::<Uuid>);
+    let pending_requests = PendingRequests::new(
+        focused_request,
+        Callback::new(move |(task, request): (Uuid, Uuid)| {
+            focused_request.set(Some(request));
+            drawer_task.set(Some(task));
+        }),
+    );
+    provide_context(pending_requests);
+    pending_requests.poll();
+    // Leaving the drawer's Task, however it happens, forgets the request.
+    Effect::new(move |previous: Option<Option<Uuid>>| {
+        let open = drawer_task.get();
+        if previous.is_some_and(|before| before.is_some() && before != open) {
+            focused_request.set(None);
+        }
+        open
+    });
 
     // Board or List, Detailed or Compact cards: kept across reloads.
     let board_prefs = BoardPrefs::load();
@@ -715,7 +735,12 @@ pub fn Kanban(
     let deliveries = Deliveries::get();
     let needs_you = Memo::new(move |_| {
         tasks_signal.with(|tasks| {
-            attention_order(tasks, column_rank, |id| deliveries.is_some_and(|d| d.in_flight(id)))
+            attention_order(
+                tasks,
+                column_rank,
+                |id| deliveries.is_some_and(|d| d.in_flight(id)),
+                |id| pending_requests.has(id),
+            )
         })
     });
     // The rail shows this project's count from here, so the two always agree.

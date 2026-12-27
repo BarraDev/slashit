@@ -586,6 +586,7 @@ pub fn run() {
             preview_merged_acknowledgment,
             approve_task_again,
             list_agent_requests,
+            list_pending_agent_requests,
             decide_agent_request,
             get_approval_status,
             get_worker_recovery_evidence,

@@ -642,6 +642,47 @@ pub(crate) async fn delivery_state(
     }))
 }
 
+/// Every request, on any task, that is waiting for a person right now.
+///
+/// Answered, refused, expired and invalidated requests are left out, and so is
+/// an authorization that waits only for the agent to use it. The branch is read
+/// only for tasks whose record says a request is still pending.
+pub(crate) async fn pending_requests(state: &crate::AppState) -> Vec<AgentRequestView> {
+    let now = Utc::now();
+    let waiting: Vec<Task> = state
+        .task
+        .tasks
+        .read()
+        .await
+        .values()
+        .filter(|task| {
+            task.agent_requests
+                .iter()
+                .any(|r| r.state(task, None, now) == RequestState::Pending)
+        })
+        .cloned()
+        .collect();
+    let mut pending = Vec::new();
+    for task in waiting {
+        let tip = shown_tip(state, task.id).await;
+        pending.extend(
+            task.agent_requests
+                .iter()
+                .map(|request| view(&task, request, tip.as_deref()))
+                .filter(|view| view.state == RequestState::Pending),
+        );
+    }
+    pending.sort_by_key(|v| (v.request.requested_at, v.request.id));
+    pending
+}
+
+#[tauri::command]
+pub async fn list_pending_agent_requests(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<Vec<AgentRequestView>, String> {
+    Ok(pending_requests(&state).await)
+}
+
 #[tauri::command]
 pub async fn list_agent_requests(
     state: tauri::State<'_, crate::AppState>,

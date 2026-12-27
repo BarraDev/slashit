@@ -78,6 +78,7 @@ const READ_ONLY: &[&str] = &[
     "get_coordinator_observed_model",
     "greet",
     "list_agent_requests",
+    "list_pending_agent_requests",
     "get_theme",
     "list_themes",
     "get_appearance_mode",

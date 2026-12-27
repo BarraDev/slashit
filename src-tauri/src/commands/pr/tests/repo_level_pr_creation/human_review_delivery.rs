@@ -472,6 +472,54 @@ mod agent_delivery {
         fx.nothing_was_published();
     }
 
+    /// What the board is told waits for a person, through each way a
+    /// request stops waiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_request_still_waiting_for_a_person_is_listed_as_pending() {
+        async fn listed(fx: &Fx) -> Vec<(Uuid, Uuid)> {
+            crate::commands::agent_requests::pending_requests(&fx.state)
+                .await
+                .into_iter()
+                .map(|r| (r.task_id, r.request.id))
+                .collect()
+        }
+        let fx = fixture().await;
+        assert!(listed(&fx).await.is_empty());
+
+        // Answered.
+        fx.approve_in_panel().await;
+        let id = fx.asked("open_pr").await;
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)]);
+        fx.person(id, true).await.expect("authorized");
+        assert!(listed(&fx).await.is_empty(), "the agent's turn, not a person's");
+
+        // Expired.
+        fx.amend(|t| {
+            t.agent_requests.clear();
+        })
+        .await;
+        fx.asked("open_pr").await;
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        fx.amend(move |t| t.agent_requests[0].expires_at = past).await;
+        assert!(listed(&fx).await.is_empty());
+
+        // Refused.
+        fx.amend(|t| t.agent_requests.clear()).await;
+        let id = fx.asked("open_pr").await;
+        fx.person(id, false).await.expect("refused");
+        assert!(listed(&fx).await.is_empty());
+
+        // Cancelled: the branch leaves the commit, then the task leaves review.
+        fx.amend(|t| t.agent_requests.clear()).await;
+        let id = fx.asked("open_pr").await;
+        fx.commit_on_branch();
+        assert!(listed(&fx).await.is_empty());
+        fx.move_branch(&fx.commit);
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)], "a read records nothing");
+        fx.amend(|t| t.status = TaskStatus::Backlog).await;
+        assert!(listed(&fx).await.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_branch_that_moves_after_authorization_invalidates_it_for_good() {
         let fx = fixture().await;

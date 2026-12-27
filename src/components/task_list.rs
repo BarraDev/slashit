@@ -10,6 +10,7 @@ use wasm_bindgen::JsCast;
 use crate::components::attention::{delivery_in_flight, AttentionChip};
 use crate::components::board_prefs::{BoardPrefs, CardDensity};
 use crate::components::done_window::DoneWindowFooter;
+use crate::components::pending_requests::RequestChips;
 use crate::components::kanban::{column_title, menu_anchor};
 use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_card::{CategoryBadge, CompactPhaseIndicator, CompactProgressBar, PriorityBadge, listed_progress};
@@ -160,6 +161,7 @@ fn TaskRow(
                 <div class="flex flex-wrap items-center gap-1.5">
                     <span class="text-xs text-white/70">{move || task.with(|t| column_title(&t.status))}</span>
                     {move || task.with(|t| t.needs_you(delivery_in_flight(t.id))).map(|reason| view! { <AttentionChip reason=reason /> })}
+                    <RequestChips task_id=task.with_untracked(|t| t.id) />
                 </div>
             </td>
             <td class=CELL data-testid="task-row-priority">
@@ -189,5 +191,71 @@ fn TaskRow(
                 </button>
             </td>
         </tr>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::pending_requests::{tests::request, PendingRequests};
+    use leptos::tachys::view::RenderHtml;
+    use uuid::Uuid;
+
+    fn task(id: u128) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(id), "project_id": Uuid::from_u128(99),
+            "title": "t", "description": null, "status": "human_review", "model": "m",
+            "planning_mode": false, "dependencies": [], "workspace_id": null, "jj_change_id": null,
+            "category": "feature", "priority": "medium", "complexity": "moderate",
+            "impact": "medium", "security_severity": "none", "phase": "idle",
+            "phase_progress": 0, "overall_progress": 0, "subtasks": [], "sequence_number": 1,
+            "position": 0,
+            "github_issue_url": null, "gitlab_issue_url": null, "linear_ticket_id": null,
+            "pr_url": null, "qa_signoff": null, "human_review": { "arrivals": 1, "entries": [] },
+            "stuck_since": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_rendered_row_shows_only_its_own_pending_request() {
+        let owner = leptos::reactive::owner::Owner::new();
+        owner.with(|| {
+            let pending = PendingRequests::new(RwSignal::new(None), Callback::new(|_| {}));
+            provide_context(pending);
+            let list = || {
+                let (_, set_show) = signal(false);
+                let (_, set_pos) = signal((0, 0));
+                let (_, set_task) = signal(None::<Task>);
+                view! {
+                    <TaskList
+                        tasks=Signal::stored(vec![task(1), task(2)])
+                        total=Signal::stored(2)
+                        older_done=Signal::stored(0)
+                        show_all_done=Signal::stored(false)
+                        on_set_show_all_done=Callback::new(|_| {})
+                        sort=Signal::stored(TaskSort::default())
+                        on_task_click=Callback::new(|_| {})
+                        set_show_context_menu=set_show
+                        set_context_menu_pos=set_pos
+                        set_context_menu_task=set_task
+                    />
+                }
+                .to_html()
+            };
+
+            pending.replace(vec![request(2, 5, "request_changes", "pending")]);
+            let html = list();
+            let rows: Vec<&str> = html.split("data-testid=\"task-row\"").skip(1).collect();
+            assert_eq!(rows.len(), 2, "{html}");
+            let with_chip: Vec<bool> = rows.iter().map(|r| r.contains("task-request-chip")).collect();
+            assert_eq!(with_chip.iter().filter(|c| **c).count(), 1, "{html}");
+            assert!(html.contains(&Uuid::from_u128(5).to_string()), "{html}");
+            assert!(html.contains("Agent asks for changes"), "{html}");
+
+            pending.replace(Vec::new());
+            assert!(!list().contains("task-request-chip"));
+        });
     }
 }

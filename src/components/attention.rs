@@ -130,11 +130,13 @@ pub fn attention_order(
     tasks: &[Task],
     column_rank: impl Fn(&TaskStatus) -> usize,
     in_flight: impl Fn(Uuid) -> bool,
+    request_pending: impl Fn(Uuid) -> bool,
 ) -> Vec<(Uuid, AttentionReason)> {
     let mut found: Vec<(usize, i32, Uuid, AttentionReason)> = tasks
         .iter()
         .filter_map(|t| {
             t.needs_you(in_flight(t.id))
+                .or_else(|| request_pending(t.id).then_some(AttentionReason::AgentRequest))
                 .map(|reason| (column_rank(&t.status), t.position, t.id, reason))
         })
         .collect();
@@ -158,7 +160,7 @@ pub fn next_after(order: &[Uuid], current: Option<Uuid>) -> Option<Uuid> {
 /// Classes for a reason's chip: red for a failure, violet for a review,
 /// amber for a pull request that was not created, orange for an integration
 /// that was started and not finished, fuchsia for a pull request whose
-/// outcome is unknown.
+/// outcome is unknown, teal for an agent's request.
 pub fn chip_classes(reason: AttentionReason) -> &'static str {
     match reason {
         AttentionReason::Recovery => "bg-red-500/15 text-red-200 border-red-500/40",
@@ -171,6 +173,7 @@ pub fn chip_classes(reason: AttentionReason) -> &'static str {
         AttentionReason::PrCreateUnconfirmed => {
             "bg-fuchsia-500/15 text-fuchsia-200 border-fuchsia-400/40"
         }
+        AttentionReason::AgentRequest => "bg-teal-500/15 text-teal-200 border-teal-400/40",
     }
 }
 
@@ -275,7 +278,7 @@ mod tests {
             task("error", 7, 4),
             task("in_progress", 0, 5),
         ];
-        let order = attention_order(&tasks, rank, |_| false);
+        let order = attention_order(&tasks, rank, |_| false, |_| false);
         assert_eq!(
             order,
             vec![
@@ -286,7 +289,7 @@ mod tests {
         );
 
         let delivering = Uuid::from_u128(3);
-        let order = attention_order(&tasks, rank, |id| id == delivering);
+        let order = attention_order(&tasks, rank, |id| id == delivering, |_| false);
         assert_eq!(
             order.len(),
             2,
@@ -316,16 +319,35 @@ mod tests {
         let id = Uuid::from_u128(6);
         let reason = AttentionReason::PrCreateUnconfirmed;
         assert_eq!(
-            attention_order(std::slice::from_ref(&waiting), rank, |_| false),
+            attention_order(std::slice::from_ref(&waiting), rank, |_| false, |_| false),
             vec![(id, reason)]
         );
         assert!(
-            attention_order(std::slice::from_ref(&waiting), rank, |_| true).is_empty(),
+            attention_order(std::slice::from_ref(&waiting), rank, |_| true, |_| false).is_empty(),
             "a pull request being opened right now is what SlashIt is waiting on"
         );
 
         waiting.pr_create_unconfirmed = None;
-        assert!(attention_order(&[waiting], rank, |_| false).is_empty());
+        assert!(attention_order(&[waiting], rank, |_| false, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_pending_request_joins_the_walk_without_replacing_another_reason() {
+        let mut approved = task("human_review", 0, 1);
+        approved.human_review = serde_json::from_value(serde_json::json!({
+            "arrivals": 1,
+            "entries": [{ "arrival": 1, "sequence": 1, "decision": "approved", "decided_at": "2026-01-01T00:00:00Z" }],
+        }))
+        .unwrap();
+        let failed = task("error", 0, 2);
+        let order = attention_order(&[approved, failed], rank, |_| false, |_| true);
+        assert_eq!(
+            order,
+            vec![
+                (Uuid::from_u128(2), AttentionReason::Failed),
+                (Uuid::from_u128(1), AttentionReason::AgentRequest),
+            ]
+        );
     }
 
     #[test]
@@ -335,5 +357,6 @@ mod tests {
         assert!(chip_classes(AttentionReason::PrNotCreated).contains("amber"));
         assert!(chip_classes(AttentionReason::IntegrationUnfinished).contains("orange"));
         assert!(chip_classes(AttentionReason::PrCreateUnconfirmed).contains("fuchsia"));
+        assert!(chip_classes(AttentionReason::AgentRequest).contains("teal"));
     }
 }

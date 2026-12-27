@@ -122,7 +122,9 @@ can do.
 
 ## Limitations
 
-- A pending request is shown only in its Task's drawer. It raises no
-  notification and does not add the Task to the attention list.
+- A pending request is shown on its Task's Board card and List row, counts in
+  "Needs you", and is decided only in the Task's drawer. It raises no
+  notification. The board and the project rail read it on a timer, so a change
+  can take a few seconds to appear.
 - A request to approve covers a first decision on the changes. Approving again
   after a branch moved stays in the Human Review panel.
