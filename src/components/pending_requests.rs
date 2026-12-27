@@ -30,6 +30,8 @@ pub struct PendingRequests {
     /// Reads started, and the newest one applied: a slow older answer never
     /// replaces a newer one.
     reads: StoredValue<(u64, u64)>,
+    /// Reads not yet answered.
+    unanswered: StoredValue<u32>,
 }
 
 impl PendingRequests {
@@ -39,6 +41,7 @@ impl PendingRequests {
             focused,
             open,
             reads: StoredValue::new((0, 0)),
+            unanswered: StoredValue::new(0),
         }
     }
 
@@ -47,7 +50,13 @@ impl PendingRequests {
         self.refresh();
         let timer = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
             POLL_MS,
-            move || self.refresh(),
+            move || {
+                // The backend reads Git to answer, so a slow repository must
+                // not collect one more read every tick.
+                if self.unanswered.try_get_value() == Some(0) {
+                    self.refresh();
+                }
+            },
         )));
         on_cleanup(move || timer.dispose());
     }
@@ -61,8 +70,11 @@ impl PendingRequests {
         }) else {
             return;
         };
+        self.unanswered.try_update_value(|n| *n += 1);
         spawn_local(async move {
-            let Ok(list) = list_pending_agent_requests().await else {
+            let answer = list_pending_agent_requests().await;
+            self.unanswered.try_update_value(|n| *n -= 1);
+            let Ok(list) = answer else {
                 return;
             };
             let newest = self.reads.try_update_value(|(_, applied)| {

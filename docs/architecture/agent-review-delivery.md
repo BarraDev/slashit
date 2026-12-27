@@ -125,6 +125,9 @@ can do.
 - A pending request is shown on its Task's Board card and List row, counts in
   "Needs you", and is decided only in the Task's drawer. It raises no
   notification. The board and the project rail read it on a timer, so a change
-  can take a few seconds to appear.
+  can take a few seconds to appear. A request whose branch no longer exists is
+  left off the cards, rows and count.
+- Only these three requests are surfaced. An agent's clarification questions
+  are not: SlashIt keeps no record of pending ones.
 - A request to approve covers a first decision on the changes. Approving again
   after a branch moved stays in the Human Review panel.

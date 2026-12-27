@@ -516,6 +516,12 @@ mod agent_delivery {
         assert!(listed(&fx).await.is_empty());
         fx.move_branch(&fx.commit);
         assert_eq!(listed(&fx).await, [(fx.task_id, id)], "a read records nothing");
+
+        // The branch is deleted: nothing can authorize the request.
+        git(&fx.repo.checkout, &["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
+        assert!(listed(&fx).await.is_empty());
+        fx.move_branch(&fx.commit);
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)]);
         fx.amend(|t| t.status = TaskStatus::Backlog).await;
         assert!(listed(&fx).await.is_empty());
     }

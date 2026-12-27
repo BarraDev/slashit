@@ -90,10 +90,15 @@ fn find(task: &Task, request_id: Uuid) -> Result<&AgentRequest, String> {
 /// The branch tip for a read, which must not change the repository. `None` when
 /// it cannot be read in time.
 async fn shown_tip(state: &crate::AppState, task_id: Uuid) -> Option<String> {
+    read_tip(state, task_id).await.ok()?
+}
+
+/// [`shown_tip`], keeping a branch that does not exist (`Ok(None)`) apart from
+/// one that could not be read (`Err`).
+async fn read_tip(state: &crate::AppState, task_id: Uuid) -> Result<Option<String>, String> {
     tokio::time::timeout(COVERAGE_READ_BOUND, task_branch_tip_read_only(state, task_id))
         .await
-        .ok()?
-        .ok()?
+        .map_err(|_| "Reading the branch took too long.".to_string())?
 }
 
 /// One durable change of one request, with its precondition checked in the same
@@ -645,8 +650,11 @@ pub(crate) async fn delivery_state(
 /// Every request, on any task, that is waiting for a person right now.
 ///
 /// Answered, refused, expired and invalidated requests are left out, and so is
-/// an authorization that waits only for the agent to use it. The branch is read
-/// only for tasks whose record says a request is still pending.
+/// an authorization that waits only for the agent to use it, as is every request
+/// of a task whose branch no longer exists, since none of those can be
+/// authorized. A branch that cannot be read keeps its requests listed. The
+/// branch is read only for tasks whose record says a request is still pending,
+/// and those reads run together, so one slow repository costs one read bound.
 pub(crate) async fn pending_requests(state: &crate::AppState) -> Vec<AgentRequestView> {
     let now = Utc::now();
     let waiting: Vec<Task> = state
@@ -662,13 +670,18 @@ pub(crate) async fn pending_requests(state: &crate::AppState) -> Vec<AgentReques
         })
         .cloned()
         .collect();
+    let tips = futures::future::join_all(waiting.iter().map(|task| read_tip(state, task.id))).await;
     let mut pending = Vec::new();
-    for task in waiting {
-        let tip = shown_tip(state, task.id).await;
+    for (task, tip) in waiting.iter().zip(tips) {
+        let tip = match tip {
+            Ok(Some(tip)) => Some(tip),
+            Ok(None) => continue,
+            Err(_) => None,
+        };
         pending.extend(
             task.agent_requests
                 .iter()
-                .map(|request| view(&task, request, tip.as_deref()))
+                .map(|request| view(task, request, tip.as_deref()))
                 .filter(|view| view.state == RequestState::Pending),
         );
     }

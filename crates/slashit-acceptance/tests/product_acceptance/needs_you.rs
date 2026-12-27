@@ -624,3 +624,151 @@ async fn compare_projects(driver: &WebDriver, first: &GitFixture, second: &GitFi
     await_rail(driver, &b.project_id, None).await?;
     await_header(driver, 2).await
 }
+
+// --- Journey F: agent requests on the board and the list ---------------------
+
+const REQUEST_CHIP: &str = "[data-testid=\"task-request-chip\"]";
+const STALE_NOTICE: &str = "[data-testid=\"agent-request-stale\"]";
+const DRAWER_REQUEST: &str = "[data-testid=\"agent-request\"]";
+
+/// A request filed over the control channel shows on its card and its row, and
+/// survives switching between them. Its chip opens the drawer on that request,
+/// highlighted and focused. Refusing it there is not reported back as a stale
+/// request; a chip pressed for a request refused meanwhile is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_request_chip_opens_its_request_and_says_when_it_is_stale() {
+    let context = TestContext::new("needs_you_agent_request").expect("harness setup");
+    let outcome = agent_request_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn agent_request_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (agent, _gh) = install_fakes(context, &root)?;
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    let socket = context.state().runtime_dir().join(slashit_ipc::APPLICATION).join("slashit.sock");
+    let session = context.start_session("agent-request").await?;
+    let outcome = answer_agent_requests(session.driver(), &agent, &repository, socket).await;
+    context.close_session_with(session, "agent-request", outcome).await
+}
+
+/// File a request to approve `commit`, as `slashit request` does.
+async fn file_request(socket: &Path, task_id: &str, commit: &str) -> Result<String> {
+    let options = slashit_ipc::client::ClientOptions {
+        endpoint: slashit_ipc::Endpoint::Unix { path: socket.to_path_buf() },
+        token: None,
+        wait: RENDER_DEADLINE,
+    };
+    let request = slashit_ipc::IpcRequest::RequestOperation {
+        task_id: task_id.to_string(),
+        operation: "approve".to_string(),
+        commit: commit.to_string(),
+        actor: "journey-agent".to_string(),
+        feedback: None,
+    };
+    let response = slashit_ipc::client::send(&request, &options).await?;
+    if !response.ok {
+        bail!("the request was not filed: {:?}", response.error);
+    }
+    response.data["id"]
+        .as_str()
+        .map(str::to_string)
+        .with_context(|| format!("the filed request has no id: {}", response.data))
+}
+
+async fn await_page(driver: &WebDriver, what: &str, script: &str, args: Vec<Value>) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if page(driver, script, args.clone()).await? == Value::Bool(true) {
+            return Ok(());
+        }
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!("the window never showed {what}");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+async fn await_present(driver: &WebDriver, selector: &str, present: bool) -> Result<()> {
+    await_page(
+        driver,
+        &format!("{selector} to be {}", if present { "shown" } else { "gone" }),
+        "return !!document.querySelector(arguments[0]) === arguments[1];",
+        vec![Value::String(selector.to_string()), Value::Bool(present)],
+    )
+    .await
+}
+
+async fn answer_agent_requests(
+    driver: &WebDriver,
+    agent: &FakeAgent,
+    repository: &GitFixture,
+    socket: PathBuf,
+) -> Result<()> {
+    let executed = execute_one_task(driver, agent, repository).await?;
+    let commit = git_support::git_out(&executed.worktree_path, &["rev-parse", "HEAD"])?.trim().to_string();
+    show_on_board(driver, &executed.project_id, HUMAN_REVIEW_COLUMN, &executed.title).await?;
+
+    // On the card, then on the row, and on the card again.
+    let request = file_request(&socket, &executed.id, &commit).await?;
+    let chip = format!("{REQUEST_CHIP}[data-request-id=\"{request}\"]");
+    await_present(driver, &format!("[data-card-task-id=\"{}\"] {chip}", executed.id), true).await?;
+    click(driver, "[data-testid=\"tasks-view-list\"]", "the List view").await?;
+    let row_chip = format!("[data-testid=\"task-row\"] {chip}");
+    await_present(driver, &row_chip, true).await?;
+
+    // The row's chip opens the drawer on that request.
+    click(driver, &row_chip, "the request chip").await?;
+    let shown = format!("[data-agent-request-id=\"{request}\"]");
+    await_page(
+        driver,
+        "the request highlighted and focused in the drawer",
+        "const e = document.querySelector(arguments[0]); \
+         return !!e && e === document.activeElement && e.classList.contains('ring-2');",
+        vec![Value::String(shown)],
+    )
+    .await?;
+    await_present(driver, STALE_NOTICE, false).await?;
+
+    // The person's own answer is not a stale request.
+    click(driver, "[data-testid=\"agent-request-refuse\"]", "Refuse").await?;
+    await_present(driver, DRAWER_REQUEST, false).await?;
+    await_present(driver, STALE_NOTICE, false).await?;
+    click(driver, "[data-testid=\"task-drawer-close\"]", "Close").await?;
+    await_present(driver, &row_chip, false).await?;
+    click(driver, "[data-testid=\"tasks-view-board\"]", "the Board view").await?;
+    await_present(driver, KANBAN_BOARD, true).await?;
+    await_present(driver, REQUEST_CHIP, false).await?;
+
+    // Refused elsewhere while its chip is still on screen. Decided and pressed
+    // in one script, so no board poll can remove the chip in between. A new
+    // commit, since a refusal stands for the commit it answered.
+    git(&executed.worktree_path, &["commit", "--allow-empty", "-m", "Another revision"])?;
+    let commit = git_support::git_out(&executed.worktree_path, &["rev-parse", "HEAD"])?.trim().to_string();
+    let request = file_request(&socket, &executed.id, &commit).await?;
+    let chip = format!("{REQUEST_CHIP}[data-request-id=\"{request}\"]");
+    await_present(driver, &chip, true).await?;
+    page(
+        driver,
+        "const chip = document.querySelector(arguments[0]); \
+         window.__TAURI__.core.invoke('decide_agent_request', { taskId: arguments[1], \
+         requestId: arguments[2], commit: arguments[3], authorize: false, feedback: null }) \
+         .then(() => chip.click()); return true;",
+        vec![
+            Value::String(chip.clone()),
+            Value::String(executed.id.clone()),
+            Value::String(request),
+            Value::String(commit),
+        ],
+    )
+    .await?;
+    await_page(
+        driver,
+        "the notice that the request was already refused",
+        "const e = document.querySelector(arguments[0]); \
+         return !!e && e.textContent.includes('already refused');",
+        vec![Value::String(STALE_NOTICE.to_string())],
+    )
+    .await?;
+    await_present(driver, &chip, false).await
+}

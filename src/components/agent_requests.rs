@@ -103,6 +103,15 @@ pub fn AgentRequestsPanel(
             busy.set(false);
             return;
         }
+        // The person has now acted on it, so what becomes of it is not news:
+        // without this, their own answer reads as a stale request. Cleared
+        // before the call, since a poll may see the decision before the reply
+        // arrives. A decision that fails says why in the error line.
+        if let Some(board) = board {
+            if board.focused.get_untracked() == Some(request.id) {
+                board.focused.set(None);
+            }
+        }
         spawn_local(async move {
             let answer = decide_agent_request(
                 task_id.to_string(),
@@ -147,7 +156,10 @@ pub fn AgentRequestsPanel(
     // Bring the request this drawer was opened for into view, once.
     let revealed = StoredValue::new(None::<Uuid>);
     Effect::new(move |_| {
-        let Some(id) = focused() else { return };
+        let Some(id) = focused() else {
+            revealed.set_value(None);
+            return;
+        };
         if revealed.get_value() == Some(id) || !requests.with(|all| all.iter().any(|r| r.id == id)) {
             return;
         }
