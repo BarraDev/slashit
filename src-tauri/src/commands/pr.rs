@@ -8346,15 +8346,16 @@ async fn create_pr_reserved(
     let template = read_pr_template(&working_dir).await;
     let mut pr_body = build_public_pr_body(&pr_source, &pr_repo, template.as_deref());
     // The review record travels only with the commit it is about.
+    let mut record_omitted = None;
     if let Some(record) = pr_source
         .review_record
         .as_ref()
         .filter(|r| r.commit == attempt.commit)
     {
         // Evidence, not a gate: a record that cannot be added blocks nothing.
-        match record.upsert(&pr_body) {
+        match review_record::add_to_new_body(record, &pr_body) {
             Ok(body) => pr_body = body,
-            Err(e) => eprintln!("[pr] review record left out: {e}"),
+            Err(e) => record_omitted = Some(e),
         }
     }
     let mut create_args = vec![
@@ -8369,6 +8370,10 @@ async fn create_pr_reserved(
             reconcile_failed_pr_create(state, task_uuid, &working_dir, &attempt, error).await?
         }
     };
+
+    if let Some(reason) = record_omitted {
+        review_record::report_omitted(state, &pr_url, &reason);
+    }
 
     if let Some(authorized) = exact {
         authorized.reached(PublicationReach::PullRequest(pr_url.clone()));

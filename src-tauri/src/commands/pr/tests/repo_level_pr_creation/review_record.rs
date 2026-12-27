@@ -83,6 +83,95 @@ async fn a_record_attaches_only_to_the_branch_commit_and_changes_nothing_else() 
     assert_eq!(after.status, before.status);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_commits_record_is_not_relabelled_and_private_locations_are_refused() {
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    let earlier = "a".repeat(40);
+    state.task.tasks.write().await.get_mut(&id).unwrap().review_record =
+        Some(record_for(&earlier));
+    let attach = |text: String| {
+        attach_task_review_record(
+            GuiMutation::untracked(),
+            app.state(),
+            id.to_string(),
+            tip.clone(),
+            text,
+        )
+    };
+
+    let refusal = attach(complete()).await.expect_err("unchanged record");
+    assert!(refusal.contains("earlier commit"), "{refusal}");
+    let private = complete().replacen("stated", "see slashit-private/notes", 1);
+    let refusal = attach(private).await.expect_err("private location");
+    assert!(refusal.contains("private location"), "{refusal}");
+    assert_eq!(
+        task_of(&app, id).await.review_record.map(|r| r.commit),
+        Some(earlier)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owned_task_takes_no_record_and_publishes_none() {
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    let executor = crate::test_helpers::attach_test_executor(&state);
+    let Ok(_owner) = executor
+        .try_begin_pr_helper(id, crate::queue::PrHelperPurpose::Editing)
+        .await
+    else {
+        panic!("the helper is admitted");
+    };
+
+    let attached = attach_task_review_record(
+        GuiMutation::untracked(),
+        app.state(),
+        id.to_string(),
+        tip,
+        complete(),
+    )
+    .await
+    .expect_err("owned");
+    let published =
+        publish_task_review_record(GuiMutation::untracked(), app.state(), id.to_string())
+            .await
+            .expect_err("owned");
+    for refusal in [attached, published] {
+        assert!(refusal.contains("in progress"), "{refusal}");
+    }
+    assert!(task_of(&app, id).await.review_record.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_too_long_for_the_new_pull_request_is_left_out_and_reported() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let mock = MockGh::setup(URL, r#"{"state":"OPEN"}"#);
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+    state.set_event_sink(sink.clone());
+    {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&id).unwrap();
+        task.review_record = Some(record_for(&tip));
+        task.pr_description = Some("d".repeat(65_500));
+    }
+
+    create_pr_inner(&state, &id.to_string()).await.expect("create");
+
+    assert!(!mock.read_log().contains("Async-safety review record"));
+    assert!(sink.recorded().iter().any(|(event, message)| {
+        event == "pr-review-record-omitted"
+            && message.as_str().is_some_and(|m| m.contains("too long"))
+    }));
+}
+
 /// Open a pull request with a record for `record_commit`, or for the published
 /// commit. Returns that commit and what `gh` was given.
 async fn created_body(record_commit: Option<&str>) -> (String, String) {

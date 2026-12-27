@@ -49,6 +49,23 @@ pub fn subscribe_pr_review_progress<F: Fn(PrReviewProgress) + 'static>(handler: 
     cb.forget();
 }
 
+/// Call `handler` with the message of each new pull request that was opened
+/// without its review record. The listener lives for the whole session.
+pub fn listen_review_record_omitted(handler: impl Fn(String) + 'static) {
+    let cb = Closure::wrap(Box::new(move |event: JsValue| {
+        let payload = js_sys::Reflect::get(&event, &JsValue::from_str("payload"))
+            .unwrap_or(JsValue::NULL);
+        if let Some(message) = payload.as_string() {
+            handler(message);
+        }
+    }) as Box<dyn Fn(JsValue)>);
+    let promise = tauri_event_listen("pr-review-record-omitted", &cb);
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = JsFuture::from(promise).await;
+    });
+    cb.forget();
+}
+
 async fn invoke(cmd: &str, args: JsValue) -> Result<JsValue, String> {
     JsFuture::from(raw_invoke(cmd, args))
         .await

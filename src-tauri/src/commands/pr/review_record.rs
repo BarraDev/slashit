@@ -12,6 +12,35 @@ use crate::domain::review_record::{validate, ReviewRecord};
 /// GitHub's limit for a pull request description.
 const BODY_LIMIT: usize = 65_536;
 
+/// Told to the person when a new pull request is opened without its record.
+const OMITTED_EVENT: &str = "pr-review-record-omitted";
+
+/// The new pull request's description with the record, or why it is left out.
+pub(super) fn add_to_new_body(record: &ReviewRecord, body: &str) -> Result<String, String> {
+    let updated = record.upsert(body)?;
+    if updated.chars().count() > BODY_LIMIT {
+        return Err("the description with it is too long for GitHub".to_string());
+    }
+    Ok(updated)
+}
+
+pub(super) fn report_omitted(state: &crate::AppState, pr_url: &str, reason: &str) {
+    use crate::events::EventSinkExt;
+    let message =
+        format!("{pr_url} was opened without the async-safety review record: {reason}.");
+    eprintln!("[pr] {message}");
+    state.events().emit(OMITTED_EVENT, &message);
+}
+
+fn refuse_while_owned(state: &crate::AppState, task_id: Uuid) -> Result<(), String> {
+    if state.executor.get().is_some_and(|e| e.pr_helper_owns(task_id)) {
+        return Err("A pull request operation for this Task is in progress, so nothing was done \
+                    with the review record. Wait for it to finish, then try again."
+            .to_string());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ReviewRecordStatus {
     /// The commit the Task's branch is at now.
@@ -63,7 +92,7 @@ async fn attach(
     let dir = resolve_repository_dir(state, task_id).await?;
     let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
     // A delivery in flight has already read the record it publishes.
-    refuse_description_write_while_owned(state, task_id)?;
+    refuse_while_owned(state, task_id)?;
     let task = state.task.tasks.read().await.get(&task_id).cloned().ok_or("Task not found")?;
     if description::private_markers(&dir, &task).iter().any(|m| text.contains(m.as_str())) {
         return Err("The review record names a private location, and it is published. Remove it \
@@ -73,6 +102,12 @@ async fn attach(
     if task_branch_tip_read_only(state, task_id).await?.as_deref() != Some(commit) {
         return Err("The Task's branch is not at the commit this record is for, so nothing was \
                     attached."
+            .to_string());
+    }
+    // An earlier commit's review is not relabelled as this one's.
+    if task.review_record.as_ref().is_some_and(|r| r.commit != commit && r.text == text) {
+        return Err("This is the record of an earlier commit, unchanged, so it was not attached. \
+                    Review this commit and update the record."
             .to_string());
     }
     let record = ReviewRecord {
@@ -105,10 +140,14 @@ pub async fn publish_task_review_record(
 }
 
 async fn publish(state: &crate::AppState, task_id: Uuid) -> Result<String, String> {
+    let dir = resolve_repository_dir(state, task_id).await?;
+    // Held until the edit is confirmed, so the record cannot be replaced, no
+    // pull request operation can start and the Project cannot be removed.
+    let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
+    refuse_while_owned(state, task_id)?;
     let task = state.task.tasks.read().await.get(&task_id).cloned().ok_or("Task not found")?;
     let record = task.review_record.as_ref().ok_or("No review record is attached to this Task.")?;
     let pr_url = pr_url_for_task(&task)?;
-    let dir = resolve_repository_dir(state, task_id).await?;
 
     let (head, body) = read_description(&dir, &pr_url).await?;
     if head != record.commit {

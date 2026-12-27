@@ -17,6 +17,14 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
+/// Whether `draft` is the stored record of another commit than `tip`,
+/// unchanged. Attaching it would pass an old review off as this commit's.
+fn is_earlier_record(draft: &str, record: Option<(&str, &str)>, tip: Option<&str>) -> bool {
+    record.is_some_and(|(commit, text)| {
+        tip.is_some_and(|tip| tip != commit) && draft.trim().replace("\r\n", "\n") == text
+    })
+}
+
 #[component]
 pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoView {
     let status = RwSignal::new(None::<ReviewRecordStatus>);
@@ -50,6 +58,16 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
     let tip = move || status.with(|s| s.as_ref().and_then(|s| s.tip.clone()));
     let recorded = move || status.with(|s| s.as_ref().and_then(|s| s.record.as_ref().map(|r| r.commit.clone())));
     let linked = move || task.with(|t| t.as_ref().is_some_and(|t| t.pr_url.is_some()));
+
+    let unchanged = move || {
+        status.with(|s| {
+            let s = s.as_ref();
+            let record = s
+                .and_then(|s| s.record.as_ref())
+                .map(|r| (r.commit.as_str(), r.text.as_str()));
+            draft.with(|d| is_earlier_record(d, record, s.and_then(|s| s.tip.as_deref())))
+        })
+    };
 
     // The commit sent is the one the button names.
     let attach = move |_| {
@@ -97,11 +115,16 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
                     prop:value=move || draft.get()
                     on:input=move |ev| draft.set(event_target_value(&ev))
                 ></textarea>
+                <Show when=unchanged>
+                    <p data-testid="review-record-earlier" class="text-xs text-amber-200/80">
+                        "This is the earlier commit's record. Review the new commit and update it before attaching."
+                    </p>
+                </Show>
                 <div class="flex flex-wrap gap-2">
                     <button
                         data-testid="review-record-attach"
                         class="px-3 py-1.5 rounded-lg text-sm bg-white/5 text-white/80 hover:bg-white/10 disabled:opacity-50"
-                        disabled=move || busy.get() || tip().is_none() || draft.with(|d| d.trim().is_empty())
+                        disabled=move || busy.get() || tip().is_none() || unchanged() || draft.with(|d| d.trim().is_empty())
                         on:click=attach
                     >
                         {move || match tip() {
@@ -123,5 +146,19 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
                 {move || message.get().map(|m| view! { <p role="status" class="text-xs text-amber-200/80">{m}</p> })}
             </div>
         </details>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_earlier_record;
+
+    #[test]
+    fn only_an_unchanged_record_of_another_commit_is_held_back() {
+        let record = Some(("old", "Verdict: APPROVE"));
+        assert!(is_earlier_record("Verdict: APPROVE\n", record, Some("new")));
+        assert!(!is_earlier_record("Verdict: INCONCLUSIVE", record, Some("new")));
+        assert!(!is_earlier_record("Verdict: APPROVE", record, Some("old")));
+        assert!(!is_earlier_record("Verdict: APPROVE", None, Some("new")));
     }
 }
