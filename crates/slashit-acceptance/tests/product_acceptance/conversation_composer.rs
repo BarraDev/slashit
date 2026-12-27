@@ -134,6 +134,24 @@ async fn open_settings(driver: &WebDriver) -> Result<()> {
     ui::visible(driver, SETTINGS_SECTION).await.map(|_| ())
 }
 
+/// Click a send-key choice once it accepts clicks. The choices are on screen but
+/// disabled until the stored value is read, and WebDriver reports a click on a
+/// disabled radio button as done although the page gets no `change` event.
+async fn choose_send_key(driver: &WebDriver, selector: &str) -> Result<()> {
+    let choice = ui::visible(driver, selector).await?;
+    let choice = &choice;
+    ui::await_enabled("the send key choice", ui::ELEMENT_TIMEOUT, Duration::from_millis(50), || async move {
+        Ok(ui::ControlReading {
+            label: String::new(),
+            shown: choice.is_displayed().await?,
+            enabled: choice.is_enabled().await?,
+            context: "the stored send key was not read".to_string(),
+        })
+    }).await?;
+    ui::click(choice, selector).await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn enter_sends_when_chosen_in_settings_and_the_choice_survives_restart() {
     let context = TestContext::new("conversation_composer_enter_mode").expect("harness setup");
@@ -145,7 +163,7 @@ async fn enter_sends_when_chosen_in_settings_and_the_choice_survives_restart() {
         // Choose Enter-sends in General settings. The Settings page is opened the way the
         // other Settings journeys open it, which does not depend on the Project rail.
         open_settings(session.driver()).await?;
-        ui::click(&ui::visible(session.driver(), ENTER_MODE).await?, ENTER_MODE).await?;
+        choose_send_key(session.driver(), ENTER_MODE).await?;
 
         open_conversations(session.driver(), &project_id).await?;
         await_text(session.driver(), HINT, "Enter sends. Shift+Enter adds a new line.").await?;
