@@ -12273,6 +12273,41 @@ async fn an_item_moved_by_a_later_item_in_the_same_file_keeps_its_commit() {
     }
 }
 
+/// Two items each append to the same file. Git can take the first one's lines out
+/// only at the end of the file, where they no longer are, but both are in the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_items_appending_to_one_file_both_keep_their_commit() {
+    let _guard = PATH_LOCK.lock().await;
+    let (result, plan, tip) = two_fixes_then(
+        "printf 'fn a() {\\n}\\n' >> notes.txt",
+        "printf 'fn b() {\\n}\\n' >> notes.txt",
+        |_| {},
+    )
+    .await;
+    assert!(result.pushed, "{result:?}");
+    for item in &plan.items {
+        assert_eq!(item.fix_commit.as_deref(), Some(tip.as_str()), "{item:?}");
+        assert!(!item.fix_uncommitted, "seen on the pull request's branch: {item:?}");
+    }
+}
+
+/// A later item edits the line beside an earlier item's change. The earlier one is
+/// not claimed as delivered, but it keeps its commit and its recorded change.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_whose_neighbouring_line_was_edited_keeps_its_commit_unclaimed() {
+    let _guard = PATH_LOCK.lock().await;
+    let (_, plan, tip) = two_fixes_then(
+        "sed -i 's/^four$/FOUR/' notes.txt",
+        "sed -i 's/^five$/FIVE/' notes.txt",
+        |_| {},
+    )
+    .await;
+    let first = &plan.items[0];
+    assert_eq!(first.fix_commit.as_deref(), Some(tip.as_str()), "{first:?}");
+    assert!(first.fix_effect.is_some() && first.fix_uncommitted, "{first:?}");
+    assert!(!plan.items[1].fix_uncommitted, "{:?}", plan.items[1]);
+}
+
 /// A completed batch is not pending work. Entering Apply again makes none of it
 /// again, not even a fix that no commit can be shown to carry, commits nothing
 /// and keeps every attribution. Beside a new item, only the new item is made.
@@ -12549,6 +12584,31 @@ async fn auto_push_never_publishes_the_ancestors_of_a_recovered_fix_commit() {
     git(&worktree, &["push", "-q", "origin", "task-branch"]);
     let (after, _) = apply_on_board(&state, &task, with_item(plan, 3), &worktree, no_jj, true).await;
     assert!(after.pushed, "{after:?}");
+}
+
+/// A recovered commit that was amended away, of an item no longer approved, can
+/// never be published, so it does not hold back the push of another fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_commit_the_branch_lost_does_not_hold_auto_push() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, mut plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    plan.items[0].fix_commit_recovered = true;
+    plan.items[0].approved = false;
+    let dir = worktree.to_str().unwrap();
+    assert!(recovered_commit_is_unpublished(dir, Some("task-branch"), &plan).await);
+
+    git(&worktree, &["commit", "-q", "--amend", "-m", "amended"]);
+    assert!(!recovered_commit_is_unpublished(dir, Some("task-branch"), &plan).await);
+    let (result, plan) =
+        apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj, true).await;
+    assert!(result.pushed, "{result:?}");
+    assert!(!plan.items[1].fix_uncommitted, "{plan:?}");
 }
 
 /// An instruction is saved while the pull request is being read, and the read
@@ -12835,6 +12895,27 @@ async fn a_later_commit_that_keeps_the_effect_keeps_the_proof() {
             "{label}"
         );
     }
+}
+
+/// C2 edits only the line beside C1's change. No reply claims the fix, its commit,
+/// change and tests stay on record, and Auto-push does not push the older commit
+/// again, which the remote would refuse.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_commit_that_makes_the_position_ambiguous_keeps_the_evidence() {
+    let _guard = PATH_LOCK.lock().await;
+    let (synced, synced_plan, applied, applied_plan) = delivered_then_c2(|w, _| {
+        let t = std::fs::read_to_string(w.join("notes.txt")).unwrap();
+        std::fs::write(w.join("notes.txt"), t.replace("keep", "KEEP")).unwrap();
+    })
+    .await;
+    assert_eq!((synced, applied), (0, 0));
+    for plan in [&synced_plan, &applied_plan] {
+        let item = &plan.items[0];
+        assert!(item.fix_commit.is_some() && item.fix_effect.is_some(), "{item:?}");
+        assert!(item.fix_test_evidence.is_some() && item.fix_uncommitted, "{item:?}");
+    }
+    let result = applied_plan.last_apply.as_ref().expect("the Apply is recorded");
+    assert!(!result.pushed && result.push_error.is_none(), "{result:?}");
 }
 
 /// C2 reverts C1, or rewrites the very line C1 changed: C1 stays an

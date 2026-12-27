@@ -3759,11 +3759,12 @@ pub async fn address_pr_review_inner(
                             None => Survival::Absent,
                         };
                         match verdict {
-                            // Present, or Git could not be asked: the commit is
-                            // recorded with its effect, which is checked again
-                            // against the remote branch before any reply, so a
-                            // transient failure here loses nothing and claims
-                            // nothing.
+                            // Present, or it cannot be told (Git could not be
+                            // asked, or another fix's edits make the position
+                            // ambiguous): the commit is recorded with its
+                            // effect, which is checked again against the remote
+                            // branch before any reply, so this loses nothing
+                            // and claims nothing.
                             Survival::Present | Survival::Unknown => {
                                 item.fix_commit = Some(commit.clone());
                                 item.fix_commit_recovered = false;
@@ -3855,7 +3856,11 @@ pub async fn address_pr_review_inner(
         // about a Task that is awaiting its Human Review decision, so for a Task
         // nobody has approved the fixes stay in the local branch, as they do with
         // auto-push off, and nothing reaches the remote branch.
-        let to_push = owed_a_push(&updated_plan);
+        let mut to_push = owed_a_push(&updated_plan);
+        if committed_ok && options.auto_push && !to_push.is_empty() {
+            to_push =
+                not_on_remote(&working_dir, task.branch_name.as_deref(), &updated_plan, to_push).await;
+        }
         // An unresolved scope record means the checkout's content is not known to be the
         // plan's, whichever Apply left it. Nothing is published while it stands, so an
         // unsettled commit kept by an earlier Apply is not pushed by a later one.
@@ -4075,8 +4080,8 @@ const ADOPTION_DEPTH: &str = "50";
 ///
 /// A fix is attributed to a commit only when its effect is a link of the chain
 /// that leads exactly from the tree of the commit's parent to the commit's own
-/// tree ([`effects_between`]), and that effect is in the commit and still in the
-/// branch's tip. A commit that also holds anything else has no such chain, and a
+/// tree ([`effects_between`]), and that effect is not shown to be gone from the
+/// commit or from the branch's tip. A commit that also holds anything else has no such chain, and a
 /// later commit that merely still contains an earlier fix does not have that fix
 /// in its chain, so nothing is attributed by guess. The caller rules out an unresolved scope record. The item is marked
 /// `fix_commit_recovered`, so Auto-push does not publish what lies under it.
@@ -4125,10 +4130,13 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
                 continue;
             }
             let (before, after) = (&effect.before_tree, &effect.after_tree);
-            if effect_survives_in(working_dir, before, after, commit).await == Survival::Present
+            // The chain already shows that this commit took the edits, so a position
+            // that cannot be told is no reason to leave it unnamed. Delivery is
+            // checked again against the remote branch.
+            if effect_survives_in(working_dir, before, after, commit).await != Survival::Absent
                 && (commit == tip
                     || effect_survives_in(working_dir, before, after, tip).await
-                        == Survival::Present)
+                        != Survival::Absent)
             {
                 found.push(idx);
             }
@@ -4184,7 +4192,9 @@ fn effects_between<'a>(
 
 /// Whether a recovered fix commit (`fix_commit_recovered`), of any item, is not
 /// on `origin`'s branch as it is now. A remote that cannot be read proves no
-/// publication, so the answer is then yes.
+/// publication, so the answer is then yes. A commit the local branch no longer
+/// reaches (amended or rebased away) is ignored: no push of the branch can
+/// publish it, and neither can a person.
 async fn recovered_commit_is_unpublished(
     working_dir: &str,
     branch: Option<&str>,
@@ -4201,11 +4211,34 @@ async fn recovered_commit_is_unpublished(
     }
     let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, branch).await;
     for commit in recovered {
-        if !remote.contains(commit).await {
+        if !remote.contains(commit).await
+            && !commit_is_unreachable_locally(working_dir, branch, commit).await
+        {
             return true;
         }
     }
     false
+}
+
+/// The fixes of `owed` whose commit `origin`'s branch does not hold now. A fix can
+/// be on the remote and still not be proven there, and pushing its commit again
+/// would be refused once the remote has moved past it. A remote that cannot be
+/// read leaves every fix owed, so the push itself reports why.
+async fn not_on_remote(
+    working_dir: &str,
+    branch: Option<&str>,
+    plan: &PrReviewPlan,
+    owed: Vec<usize>,
+) -> Vec<usize> {
+    let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, branch).await;
+    let mut missing = Vec::new();
+    for idx in owed {
+        match plan.items[idx].fix_commit.as_deref() {
+            Some(commit) if remote.contains(commit).await => {}
+            _ => missing.push(idx),
+        }
+    }
+    missing
 }
 
 /// The closing instruction of a message saying review fixes were not committed
@@ -4573,7 +4606,7 @@ async fn delivered_against_remote(
         // or the commit can never reach the remote because this repository's
         // branch no longer contains it (amended, rebased away). An Apply
         // asked to (`remake_unproven`) then makes the fix again. A verdict of `Unknown` (Git could
-        // not be asked) keeps everything: it says nothing.
+        // not be asked, or the change's position is ambiguous) keeps everything: it says nothing.
         let hopeless = if on_remote {
             verdict == Survival::Absent
         } else if remote.is_absent() || remote.unavailable().is_none() {

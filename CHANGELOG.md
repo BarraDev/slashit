@@ -28,7 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Fixes that share one commit are each attributed to it, also when another fix
   in the same file moved their lines. Before, such a fix lost its commit, was
-  shown as not delivered and was offered for Apply again.
+  shown as not delivered and was offered for Apply again. When it cannot be told
+  whether a fix is still in place, it is not shown as delivered, but its commit
+  and test evidence are kept.
 - PR Comment Review no longer offers completed fixes as pending work. A fix no
   commit can be shown to carry is made again only when a person asks for it.
   Removing an approval, also the last one, can be recorded with Apply.

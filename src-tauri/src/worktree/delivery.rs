@@ -97,11 +97,12 @@ pub enum Survival {
     /// The change is in the commit, where it was made.
     Present,
     /// The change is not in the commit, or can never be shown to be: an edit
-    /// removed or moved it, a path cannot be named, or the trees that record
+    /// removed or overwrote it, a path cannot be named, or the trees that record
     /// the change no longer exist. The evidence is of no further use.
     Absent,
     /// Git could not be asked (it would not start, or failed on objects that
-    /// exist). Nothing is known; the evidence must be kept.
+    /// exist), or the change's own lines were left alone but where they belong
+    /// cannot be told. Nothing may be claimed; the evidence must be kept.
     Unknown,
 }
 
@@ -118,14 +119,20 @@ pub enum Survival {
 /// the hunk positions the agent's change had, or those positions moved by
 /// exactly the lines other edits added or removed above them. A move counts
 /// only when the diff from the agent's tree to the commit leaves every line of
-/// the hunk, its context included, untouched, and carries no line from one side
+/// the hunk, its context included, untouched, and carries no block from one side
 /// of the hunk to the other ([`shifted_markers`]). A hunk that only fits
-/// somewhere else in the file therefore does not count. The
+/// somewhere else in the file therefore does not count. A hunk at the start or
+/// end of the file, which Git reverse-applies only there, counts by that same
+/// diff once another edit extends the file past it. The
 /// positions are compared from the diffs themselves, never from what Git
 /// prints in words, so the user's language cannot loosen the rule. Fixes that
 /// share a file but not its hunks are both present, also when one of them moves
-/// the other's lines; overlapping or discarded edits are not, a false negative
-/// being acceptable and a false positive not.
+/// the other's lines.
+///
+/// A change that fails these checks is [`Survival::Absent`] only when the diff
+/// shows its own lines removed, overwritten or put back
+/// ([`own_change_is_gone`]). Otherwise, as when another fix edits its context, it
+/// is [`Survival::Unknown`]: not claimed, and not forgotten either.
 ///
 /// Git runs with the C locale, with the user's diff, rename and whitespace
 /// settings turned off. A path that is not valid UTF-8, or trees that are gone,
@@ -225,16 +232,27 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
     let index = std::env::temp_dir().join(format!("slashit-effect-{id}.index"));
     let patch_file = std::env::temp_dir().join(format!("slashit-effect-{id}.patch"));
     let verdict = async {
-        if !succeeded(&git(strings(&["read-tree", commit]), Some(index.clone())).await) {
-            return Survival::Unknown;
-        }
+        let path_diff = |context: &'static str, from: String, to: String, path: String| {
+            let mut args = strings(&["diff-tree", "-p", context, "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-color"]);
+            args.extend([from, to, "--".to_string(), path]);
+            async move { git(args, None).await.filter(|o| o.status.success()) }
+        };
+        let mut unplaced = false;
         for path in needs_patch {
-            let diff = git(
-                strings(&["diff-tree", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-color", before, after, "--", path]),
-                None,
-            )
-            .await;
-            let Some(diff) = diff.filter(|o| o.status.success()) else { return Survival::Unknown };
+            // Each path starts from the commit.
+            if !succeeded(&git(strings(&["read-tree", commit]), Some(index.clone())).await) {
+                return Survival::Unknown;
+            }
+            let Some(diff) = path_diff("-U3", before.into(), after.into(), path.into()).await else {
+                return Survival::Unknown;
+            };
+            // The agent's own lines, and what other edits did after it.
+            let own = path_diff("-U0", before.into(), after.into(), path.into()).await;
+            let since = path_diff("-U0", after.into(), commit.into(), path.into()).await;
+            let (Some(own), Some(since)) = (own, since) else { return Survival::Unknown };
+            let (Some(own), Some(since)) = (edits_of(&own.stdout), edits_of(&since.stdout)) else {
+                return Survival::Unknown;
+            };
             if diff.stdout.is_empty() || tokio::fs::write(&patch_file, &diff.stdout).await.is_err() {
                 return Survival::Unknown;
             }
@@ -250,56 +268,56 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
                 a.push(p.clone());
                 git(a, Some(index.clone()))
             };
-            // Still applicable forwards: the change is not there.
+            // Still applicable forwards: the change is not there, or a place like
+            // the one it was made at exists elsewhere in the file.
             let forward = apply(false, true).await;
             if forward.is_none() {
                 return Survival::Unknown;
             }
             if succeeded(&forward) {
-                return Survival::Absent;
+                if own_change_is_gone(&own, &since, true) {
+                    return Survival::Absent;
+                }
+                unplaced = true;
+                continue;
             }
+            let made = hunk_markers(&diff.stdout);
+            let moved = shifted_markers(&made, &since);
             // Take the change out of a scratch copy of the commit's tree.
-            // Git exits non-zero when it does not fit at all.
+            // Git exits non-zero when it does not fit.
             let reversed = apply(true, false).await;
             if reversed.is_none() {
                 return Survival::Unknown;
             }
-            if !succeeded(&reversed) {
-                return Survival::Absent;
-            }
-            let Some(tree) = git(strings(&["write-tree"]), Some(index.clone())).await.filter(|o| o.status.success()) else {
-                return Survival::Unknown;
+            let in_place = if succeeded(&reversed) {
+                let Some(tree) = git(strings(&["write-tree"]), Some(index.clone())).await.filter(|o| o.status.success()) else {
+                    return Survival::Unknown;
+                };
+                let reverted = String::from_utf8_lossy(&tree.stdout).trim().to_string();
+                // Putting it back must be a change at the same places the agent
+                // made it: a hunk that only fit elsewhere moves them. Other edits
+                // to the same file, such as another fix in the same commit, may
+                // have moved it whole.
+                let Some(redo) = path_diff("-U3", reverted, commit.into(), path.into()).await else {
+                    return Survival::Unknown;
+                };
+                let found = hunk_markers(&redo.stdout);
+                made == found || moved.as_ref() == Some(&found)
+            } else {
+                // A hunk with less context on one side was made at that end of the
+                // file, and Git takes it out only there. Lines added past it leave
+                // it whole, unless they are the very lines it took out.
+                !made.is_empty() && moved.is_some() && !puts_back(&own, &since)
             };
-            let reverted = String::from_utf8_lossy(&tree.stdout).trim().to_string();
-            // Putting it back must be a change at the same places the agent
-            // made it: a hunk that only fit elsewhere moves them.
-            let redo = git(
-                strings(&["diff-tree", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-color", &reverted, commit, "--", path]),
-                None,
-            )
-            .await;
-            let Some(redo) = redo.filter(|o| o.status.success()) else { return Survival::Unknown };
-            let (made, found) = (hunk_markers(&diff.stdout), hunk_markers(&redo.stdout));
-            if made != found {
-                // Not where the agent left it. Other edits to the same file, such
-                // as another fix in the same commit, may have moved it whole.
-                let since = git(
-                    strings(&["diff-tree", "-p", "-U0", "--no-renames", "--no-ext-diff", "--no-color", after, commit, "--", path]),
-                    None,
-                )
-                .await;
-                let Some(since) = since.filter(|o| o.status.success()) else { return Survival::Unknown };
-                let moved = edits_of(&since.stdout).and_then(|since| shifted_markers(&made, &since));
-                if moved.as_ref() != Some(&found) {
+            if !in_place {
+                if own_change_is_gone(&own, &since, false) {
                     return Survival::Absent;
                 }
-            }
-            // Next path starts from the commit again.
-            if !succeeded(&git(strings(&["read-tree", commit]), Some(index.clone())).await) {
-                return Survival::Unknown;
+                unplaced = true;
             }
         }
-        Survival::Present
+        // Only now: a later path may still show that the change is gone.
+        if unplaced { Survival::Unknown } else { Survival::Present }
     }
     .await;
     let _ = tokio::fs::remove_file(&index).await;
@@ -319,12 +337,12 @@ fn marker_ranges(marker: &str) -> Option<((i64, i64), (i64, i64))> {
     Some((range(old)?, range(new)?))
 }
 
-/// One hunk of a diff without context: where its removed lines were, how many
-/// lines it adds, and the text of both. Blank lines are left out of the text and
-/// the rest is trimmed, since it only serves to recognize a line put elsewhere.
+/// One hunk of a diff without context: where its removed and added lines are, and
+/// the text of both. Blank lines are left out of the text and the rest is trimmed,
+/// since it only serves to recognize a line put elsewhere.
 struct Edit {
     removed_at: (i64, i64),
-    added_len: i64,
+    added_at: (i64, i64),
     removed: Vec<String>,
     added: Vec<String>,
 }
@@ -334,8 +352,8 @@ fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
     let mut edits: Vec<Edit> = Vec::new();
     for line in String::from_utf8_lossy(patch).lines() {
         if line.starts_with("@@ -") {
-            let (removed_at, (_, added_len)) = marker_ranges(line.split(" @@").next().unwrap_or(line))?;
-            edits.push(Edit { removed_at, added_len, removed: Vec::new(), added: Vec::new() });
+            let (removed_at, added_at) = marker_ranges(line.split(" @@").next().unwrap_or(line))?;
+            edits.push(Edit { removed_at, added_at, removed: Vec::new(), added: Vec::new() });
         } else if let Some(edit) = edits.last_mut() {
             let (side, text) = match line.as_bytes().first() {
                 Some(b'-') => (&mut edit.removed, line[1..].trim()),
@@ -350,16 +368,75 @@ fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
     Some(edits)
 }
 
+/// Whether `put` holds a block of `taken`, so that the block may have been carried
+/// from one to the other: a run of consecutive lines that is more than half of the
+/// shorter one, or that has three lines with a letter or digit. A few common lines,
+/// such as a closing brace, are not a block. Blank lines are not in either.
+fn carries_block(taken: &[String], put: &[String]) -> bool {
+    let shorter = taken.len().min(put.len());
+    if shorter == 0 {
+        return false;
+    }
+    // Too much to compare: the careful answer.
+    if taken.len().saturating_mul(put.len()) > 25_000_000 {
+        return true;
+    }
+    // For each line of `put`, the run ending there: its lines, and those with words.
+    let mut runs = vec![(0usize, 0usize); put.len() + 1];
+    for line in taken {
+        let words = usize::from(line.chars().any(char::is_alphanumeric));
+        for i in (0..put.len()).rev() {
+            runs[i + 1] = if put[i] == *line { (runs[i].0 + 1, runs[i].1 + words) } else { (0, 0) };
+            if runs[i + 1].0 * 2 > shorter || runs[i + 1].1 >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the edits `since` add back a block that the agent's edits `own` removed.
+fn puts_back(own: &[Edit], since: &[Edit]) -> bool {
+    own.iter().any(|o| since.iter().any(|e| carries_block(&o.removed, &e.added)))
+}
+
+/// Whether the edits `since`, from the agent's tree to a commit, undid or
+/// overwrote any of the agent's edits `own`: they remove a line it added without
+/// adding it again there, or put back exactly what it only deleted, at that place
+/// or, with `fits_forward` (the agent's patch applies to the commit), anywhere.
+///
+/// Edits next to those lines, or between two of them, do not count. A change
+/// without lines, to a binary file, has no other sign than that it no longer
+/// fits, so it is gone.
+fn own_change_is_gone(own: &[Edit], since: &[Edit], fits_forward: bool) -> bool {
+    own.is_empty()
+        || own.iter().any(|o| {
+            let (start, len) = o.added_at;
+            since.iter().any(|e| {
+                let (at, removed) = e.removed_at;
+                if len > 0 {
+                    let overlaps = removed > 0 && at < start + len && start < at + removed;
+                    let kept = e.removed.is_empty() || e.added.windows(e.removed.len()).any(|w| w == e.removed);
+                    overlaps && !kept
+                } else {
+                    // A range of no lines names the line it follows.
+                    let here = at <= start + 1 && start <= at + removed;
+                    !o.removed.is_empty() && e.added == o.removed && (here || fits_forward)
+                }
+            })
+        })
+}
+
 /// Where the hunks `made` (in the agent's tree) are after the edits `since`,
 /// from that tree to a commit. `None` when any of those edits touches a line of
 /// a hunk or its context, or falls between two of its lines, so the hunk was not
 /// merely moved.
 ///
-/// `None` as well when a line is removed on one side of a hunk and added on the
-/// other. A diff shows a block that was moved past other lines as those lines
-/// moved past the block whenever the block is the larger of the two, so the
-/// untouched hunk may be the very thing that was relocated. Which of them moved
-/// cannot be told, and the location is refused.
+/// `None` as well when a block is removed on one side of a hunk and added on the
+/// other ([`carries_block`]). A diff shows a block that was moved past other lines
+/// as those lines moved past the block whenever the block is the larger of the two,
+/// so the untouched hunk may be the very thing that was relocated. Which of them
+/// moved cannot be told, so `None` is not proof that the change is gone.
 fn shifted_markers(made: &[String], since: &[Edit]) -> Option<Vec<String>> {
     let text = |start: i64, len: i64| if len == 1 { start.to_string() } else { format!("{start},{len}") };
     made.iter()
@@ -373,7 +450,7 @@ fn shifted_markers(made: &[String], since: &[Edit]) -> Option<Vec<String>> {
             let mut shift = 0;
             let (mut above, mut below) = (Vec::new(), Vec::new());
             for edit in since {
-                let ((at, removed), added) = (edit.removed_at, edit.added_len);
+                let ((at, removed), added) = (edit.removed_at, edit.added_at.1);
                 // A range of no lines names the line it follows.
                 let (first, end) = if removed == 0 { (at + 1, at) } else { (at, at + removed - 1) };
                 if end < start && first <= start {
@@ -386,8 +463,7 @@ fn shifted_markers(made: &[String], since: &[Edit]) -> Option<Vec<String>> {
                 }
             }
             let crossed = |from: &[&Edit], to: &[&Edit]| {
-                let put: std::collections::HashSet<&String> = to.iter().flat_map(|e| &e.added).collect();
-                from.iter().flat_map(|e| &e.removed).any(|line| put.contains(line))
+                from.iter().any(|e| to.iter().any(|other| carries_block(&e.removed, &other.added)))
             };
             if crossed(&above, &below) || crossed(&below, &above) {
                 return None;
@@ -726,6 +802,108 @@ mod tests {
         assert_eq!(since(&["@@ -10,0 +11"]), None, "inside, after its first line");
         assert_eq!(since(&["@@ -17 +17"]), None, "its last context line");
         assert_eq!(since(&["@@ -8,3 +8"]), None, "reaches its first context line");
+    }
+
+    /// The verdict on a fix that turned a file from `base` into `fixed`, against a
+    /// commit where the file is `committed`.
+    async fn verdict_of(base: &str, fixed: &str, committed: &str) -> Survival {
+        let (_tmp, work) = checkout_with_origin();
+        std::fs::write(work.join("f"), base).unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "base file"]);
+        let effect = effect_of(&work, |w| std::fs::write(w.join("f"), fixed).unwrap()).await;
+        std::fs::write(work.join("f"), committed).unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "both"]);
+        let commit = git(&work, &["rev-parse", "HEAD"]);
+        effect_survives_in(work.to_str().unwrap(), &effect.0, &effect.1, &commit).await
+    }
+
+    /// One fix removes a block above, another adds one below, and the two share
+    /// only common lines such as a closing brace. The change between them moved.
+    #[tokio::test]
+    async fn common_lines_removed_above_and_added_below_do_not_hide_a_moved_change() {
+        let old = "if stale {\n    drop_it();\n}\n";
+        let base = format!("{}{old}{}", numbered(1..=10), numbered(11..=40));
+        let fixed = base.replace("line 25\n", "fixed 25\n");
+        let both = format!("{}fn added() {{\n    work();\n}}\n", fixed.replace(old, ""));
+        assert_eq!(verdict_of(&base, &fixed, &both).await, Survival::Present);
+        assert_eq!(
+            verdict_of(&base, &fixed, &both.replace("fixed 25\n", "line 25\n")).await,
+            Survival::Absent,
+            "reverted"
+        );
+    }
+
+    /// Whether the change was moved or everything around it was cannot be told.
+    /// It is not claimed, and its evidence is not given up.
+    #[tokio::test]
+    async fn an_ambiguous_position_is_unknown_not_absent() {
+        let base = numbered(1..=40);
+        let fixed = base.replace("line 30\n", "fixed 30\n");
+        let block = numbered(11..=35).replace("line 30\n", "fixed 30\n");
+        let relocated = format!("{block}{}{}", numbered(1..=10), numbered(36..=40));
+        assert_eq!(verdict_of(&base, &fixed, &relocated).await, Survival::Unknown);
+        let beside = fixed.replace("line 31\n", "other 31\n");
+        assert_eq!(verdict_of(&base, &fixed, &beside).await, Survival::Unknown, "only its context was edited");
+    }
+
+    /// Git takes a hunk at an end of the file out only there. Another fix that
+    /// extends the file past it does not remove it.
+    #[tokio::test]
+    async fn a_change_at_an_end_of_the_file_survives_another_fix_extending_it() {
+        let base = numbered(1..=20);
+        let test = |name: &str| format!("\nfn {name}() {{\n    check_{name}();\n}}\n");
+        let fixed = format!("{base}{}", test("a"));
+        assert_eq!(verdict_of(&base, &fixed, &format!("{fixed}{}", test("b"))).await, Survival::Present, "appended");
+        assert_eq!(
+            verdict_of(&base, &fixed, &format!("{base}{}", test("b"))).await,
+            Survival::Absent,
+            "replaced by the other fix"
+        );
+        let first = format!("use a;\n{base}");
+        assert_eq!(verdict_of(&base, &first, &format!("use b;\n{first}")).await, Survival::Present, "prepended");
+        assert_eq!(verdict_of(&base, &first, &format!("use b;\n{base}")).await, Survival::Absent);
+
+        // Lines taken off the end and put back with more after them.
+        let shorter = numbered(1..=18);
+        assert_ne!(verdict_of(&base, &shorter, &format!("{base}more\n")).await, Survival::Present, "put back");
+        assert_eq!(verdict_of(&base, &shorter, &format!("{shorter}more\n")).await, Survival::Present);
+    }
+
+    /// Two fixes each add a test before the brace that closes the module. The
+    /// second one edits the first one's context, so the first is not proven, but
+    /// its lines are all there and its evidence is kept.
+    #[tokio::test]
+    async fn a_change_whose_context_another_fix_extended_keeps_its_evidence() {
+        let head = format!("mod tests {{\n{}", numbered(1..=10));
+        let test = |name: &str| format!("\n    fn {name}() {{\n        check_{name}();\n    }}\n");
+        let base = format!("{head}}}\n");
+        let fixed = format!("{head}{}}}\n", test("a"));
+        let both = format!("{head}{}{}}}\n", test("a"), test("b"));
+        assert_ne!(verdict_of(&base, &fixed, &both).await, Survival::Absent);
+    }
+
+    /// A later path that shows the change is gone counts, also after an ambiguous one.
+    #[tokio::test]
+    async fn an_ambiguous_path_does_not_hide_one_that_is_gone() {
+        let (_tmp, work) = checkout_with_origin();
+        let put = |f: &str, g: &str| {
+            std::fs::write(work.join("f"), f).unwrap();
+            std::fs::write(work.join("g"), g).unwrap();
+        };
+        let base = numbered(1..=20);
+        let fixed = base.replace("line 10\n", "fixed 10\n");
+        put(&base, &base);
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "base files"]);
+        let effect = effect_of(&work, |_| put(&fixed, &fixed)).await;
+        put(&fixed.replace("line 11\n", "other 11\n"), &base.replace("line 10\n", "rewritten\n"));
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-q", "-m", "mixed"]);
+        let commit = git(&work, &["rev-parse", "HEAD"]);
+        let verdict = effect_survives_in(work.to_str().unwrap(), &effect.0, &effect.1, &commit).await;
+        assert_eq!(verdict, Survival::Absent);
     }
 
     /// A change that only toggles a file's executable bit survives only if
