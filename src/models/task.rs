@@ -570,10 +570,11 @@ impl PrReviewItem {
         }
     }
 
-    /// Whether a fix for this item was already made, so its instruction is
-    /// no longer editable (the backend refuses the edit as well).
+    /// Whether a fix for this item stands as made, so its instruction is
+    /// no longer editable (the backend refuses the edit as well). A remake that
+    /// failed keeps the earlier fix's commit and effect, but is pending again.
     pub fn instruction_is_locked(&self) -> bool {
-        self.fix_done || self.fix_commit.is_some() || self.fix_effect.is_some()
+        self.fix_done
     }
 
     /// Mirrors the backend rule (`applicable_evidence`): evidence applies only
@@ -2137,6 +2138,8 @@ mod test_evidence_tests {
         assert_eq!(PrReviewItem { fix_done: false, ..local.clone() }.fix_state(None), FixState::Pending);
         let failed = PrReviewItem { fix_done: false, last_error: Some("e".into()), ..local.clone() };
         assert_eq!(failed.fix_state(None), FixState::Failed);
+        let failed_remake = PrReviewItem { fix_commit: Some("c1".into()), ..failed.clone() };
+        assert!(local.instruction_is_locked() && !failed_remake.instruction_is_locked());
         assert_eq!(PrReviewItem { fix_effect: None, ..local.clone() }.fix_state(None), FixState::Unattributed);
 
         let committed = PrReviewItem { fix_commit: Some("c1".into()), ..local };

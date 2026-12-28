@@ -12808,7 +12808,8 @@ async fn a_reanalyzed_comment_does_not_release_the_hold_on_a_recovered_commit() 
     use tauri::Manager;
 
     let _guard = PATH_LOCK.lock().await;
-    for found_before_the_edit in [true, false] {
+    // `stopped`: SlashIt stopped after the commit, with its "commit started" record standing.
+    for (found_before_the_edit, stopped) in [(true, false), (false, false), (false, true)] {
         let repo = RepoFixture::new();
         let worktree = task_checkout_for_review(&repo, false);
         let claude = EditingClaude::install(&repo.remote, "");
@@ -12861,6 +12862,42 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
         let app = tauri::test::mock_app();
         app.manage(state);
         let state = app.state::<crate::AppState>();
+        if stopped {
+            let attempt_id = Uuid::new_v4();
+            let before = {
+                let mut tasks = state.task.tasks.write().await;
+                let stored = tasks.get_mut(&task.id).unwrap();
+                stored.review_fix_residue = Some(crate::domain::task::ReviewFixResidue {
+                    attempt_id,
+                    branch: "task-branch".to_string(),
+                    checkout_path: worktree.to_str().unwrap().to_string(),
+                    base_head: git(&worktree, &["rev-parse", "task-branch~1"]),
+                    reason: crate::review_fix_apply::APPLY_COMMIT_STARTED_REASON.to_string(),
+                    commit_authorized: false,
+                    apply_scope: true,
+                    awaiting_commit: false,
+                });
+                stored.pr_review_plan.clone()
+            };
+            let refused =
+                analyze_pr_comments(GuiMutation::untracked(), app.state(), task.id.to_string())
+                    .await
+                    .expect_err("the lost commit would be forgotten");
+            assert!(refused.contains("Re-analysis refused"), "{refused}");
+            assert_eq!(state.task.tasks.read().await[&task.id].pr_review_plan, before);
+            let ledger = crate::review_fix_residue::Ledger::of(&state);
+            crate::review_fix_residue::resolve(
+                &ledger.authority,
+                &ledger.tasks,
+                &state.project.projects,
+                &ledger.storage,
+                task.id,
+                attempt_id,
+                None,
+            )
+            .await
+            .expect("a clean checkout on the Task branch resolves");
+        }
         analyze_pr_comments(GuiMutation::untracked(), app.state(), task.id.to_string())
             .await
             .expect("the edited comment is analyzed");

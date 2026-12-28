@@ -57,13 +57,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   change the answer.
   Only the real history counts: a local replace ref or graft neither hides such a
   commit nor makes a fix look published.
-  This holds also after the comment was edited and analyzed again.
+  This holds also after the comment was edited and analyzed again. While an
+  unresolved fix record may stand for such a commit, analyzing again is refused
+  until the record is resolved.
   It holds after going back to 0.0.5, too. The Task board stays readable there.
   0.0.5 shows such a Task as having an unresolved fix, with the commit named,
   refuses to resolve it, and applies and publishes nothing for that Task. Return
   to this version and use Publish to PR to release it. Amending or
   rebasing the commit away does not release it. See "Downgrading to
   0.0.5" in the installation guide.
+- When making a fix again fails, its instruction can be corrected before the
+  next try.
 - A remote that stops answering no longer keeps a Task busy while SlashIt reads the
   pull request's branch. Each query ends after 60 seconds, or at once when the Task
   is moved during Apply or before a publication, and nothing is pushed on an answer

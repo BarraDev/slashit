@@ -1253,12 +1253,12 @@ pub async fn analyze_pr_comments(
     // The snapshot the carry-forward and the final save use is read under the
     // helper lease. A Sync or Apply that recorded a reply or fix during the
     // fetch above is in it; the earlier clone would be written back over it.
-    let (mut stored_plan, unsettled, task_records) = {
+    let (mut stored_plan, residue, task_records) = {
         let tasks = state.task.tasks.read().await;
         let stored = tasks.get(&task_uuid);
         (
             stored.and_then(|t| t.pr_review_plan.clone()),
-            stored.is_some_and(|t| t.review_fix_residue.is_some()),
+            stored.and_then(|t| t.review_fix_residue.clone()),
             stored
                 .map(|t| t.pr_reply_records.clone())
                 .unwrap_or_default(),
@@ -1270,8 +1270,21 @@ pub async fn analyze_pr_comments(
     // Before this analysis drops the fix of an edited comment, a commit whose
     // record was lost is found again: afterwards nothing would say that the
     // branch holds it, and Auto-push would publish it under a newer fix.
-    if let (Some(stored), Some(branch), false) =
-        (stored_plan.as_mut(), task.branch_name.as_deref(), unsettled)
+    // An unresolved record rules that search out, and the commit it may stand for
+    // would be forgotten the same way, so the analysis waits for its resolution.
+    // Fixes known to still await their commit are in the checkout, not in one.
+    if residue.as_ref().is_some_and(|r| !r.awaiting_commit)
+        && stored_plan.as_ref().is_some_and(may_have_lost_commit)
+    {
+        return Err(
+            "Re-analysis refused: this Task has an unresolved fix, and fixes already made may \
+             be in a commit that was not recorded. Resolve the unresolved fix in the Task \
+             drawer, then re-analyze. Nothing was changed."
+                .to_string(),
+        );
+    }
+    if let (Some(stored), Some(branch), None) =
+        (stored_plan.as_mut(), task.branch_name.as_deref(), residue)
     {
         adopt_committed_fixes(&working_dir, branch, stored).await;
     }
@@ -2429,10 +2442,11 @@ fn refuse_stale_human_edits(stored: &PrReviewPlan, sent: &PrReviewPlan) -> Resul
     Ok(())
 }
 
-/// Whether the item's fix was already made: done, committed or recorded with
-/// its effect.
+/// Whether the item's fix stands as made. The commit and effect alone do not say
+/// so: [`PrReviewPlan::withdraw_fix`] keeps them as evidence of the earlier fix
+/// when a remake is started, and a remake that failed needs its instruction again.
 fn fix_delivered(item: &PrReviewItem) -> bool {
-    item.fix_done || item.fix_commit.is_some() || item.fix_effect.is_some()
+    item.fix_done
 }
 
 /// Records, on a copy that passed [`refuse_stale_analysis`], that it changes
@@ -4161,6 +4175,17 @@ async fn checkpoint_plan(
 /// How far back on the task branch a lost fix commit is looked for.
 const ADOPTION_DEPTH: &str = "50";
 
+/// Whether the plan holds a made fix with a recorded effect and no commit: its
+/// commit may have been made and its record lost.
+fn may_have_lost_commit(plan: &PrReviewPlan) -> bool {
+    plan.items.iter().any(|i| {
+        matches!(i.decision, PrReviewDecision::Fix)
+            && i.fix_done
+            && i.fix_commit.is_none()
+            && i.fix_effect.is_some()
+    })
+}
+
 /// Names the commit of each fix whose edits were committed but whose commit was
 /// never recorded: SlashIt stopped, or could not save, between the two. Returns
 /// whether any item changed. Running it again changes nothing.
@@ -4174,13 +4199,7 @@ const ADOPTION_DEPTH: &str = "50";
 /// `fix_commit_recovered`, so Auto-push does not publish what lies under it.
 async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrReviewPlan) -> bool {
     use crate::worktree::delivery::{effect_survives_in, Survival};
-    let owed = plan.items.iter().any(|i| {
-        matches!(i.decision, PrReviewDecision::Fix)
-            && i.fix_done
-            && i.fix_commit.is_none()
-            && i.fix_effect.is_some()
-    });
-    if !owed {
+    if !may_have_lost_commit(plan) {
         return false;
     }
     let reference = format!("refs/heads/{branch}");
@@ -15644,6 +15663,33 @@ mod tests {
                 with_saved_instructions(stored, &overriding(stored, Some("again"))).unwrap_err();
             assert!(err.contains("already made"), "{err}");
         }
+    }
+
+    /// A remake that failed keeps the earlier fix's commit and effect, but the
+    /// fix is pending again, so its instruction can be corrected before a retry.
+    #[test]
+    fn the_instruction_of_a_failed_remake_can_be_saved() {
+        let mut item = fresh_item(42);
+        item.fix_done = true;
+        item.fix_commit = Some("a".repeat(40));
+        item.fix_effect = Some(crate::domain::task::FixEffect {
+            before_tree: "b".repeat(40),
+            after_tree: "c".repeat(40),
+        });
+        let mut stored = prior_plan(
+            vec![item],
+            vec![comment_text(42, "a", None)],
+            Some("2024-06-01T00:00:00Z"),
+            vec![],
+        );
+        assert!(with_saved_instructions(&stored, &overriding(&stored, Some("again"))).is_err());
+
+        stored.withdraw_fix(0);
+        let saved =
+            with_saved_instructions(&stored, &overriding(&stored, Some("again"))).unwrap();
+        assert_eq!(saved.items[0].proposed_change_override.as_deref(), Some("again"));
+        assert_eq!(saved.items[0].fix_commit, stored.items[0].fix_commit);
+        assert_eq!(saved.items[0].fix_effect, stored.items[0].fix_effect);
     }
 
     #[test]
