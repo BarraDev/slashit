@@ -1985,6 +1985,13 @@ pub(crate) mod tests {
         storage
             .save_project_tasks(id, &[done.clone(), backlog.clone()])
             .unwrap();
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: "a".repeat(40),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        storage.save_review_record(done.id, &record).unwrap();
+        let record_file = storage.paths().review_record_file(done.id);
         let tasks = board(vec![done, backlog]);
         let projects = RwLock::new(HashMap::from([(id, project)]));
 
@@ -1998,6 +2005,7 @@ pub(crate) mod tests {
         );
 
         assert!(!projects.read().await.contains_key(&id));
+        assert!(!record_file.exists());
         assert!(!pointer.exists());
         assert!(!document.exists());
         assert!(!storage

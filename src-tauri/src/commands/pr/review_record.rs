@@ -5,7 +5,7 @@
 //! A new pull request includes the record when it is for the commit being
 //! published. The description of a pull request that already exists is never
 //! edited: GitHub offers no conditional update, so an edit could overwrite a
-//! concurrent one. Nothing here reads or writes the Human Review record.
+//! concurrent one. The person is told instead. Nothing here reads or writes the Human Review record.
 
 use super::*;
 use crate::domain::review_record::{validate, ReviewRecord};
@@ -13,7 +13,7 @@ use crate::domain::review_record::{validate, ReviewRecord};
 /// GitHub's limit for a pull request description.
 const BODY_LIMIT: usize = 65_536;
 
-/// Told to the person when a new pull request is opened without its record.
+/// Told to the person when this request leaves a record out of a pull request.
 const OMITTED_EVENT: &str = "pr-review-record-omitted";
 
 /// The new pull request's description with the record, or why it is left out.
@@ -31,6 +31,36 @@ pub(super) fn report_omitted(state: &crate::AppState, pr_url: &str, reason: &str
         format!("{pr_url} was opened without the async-safety review record: {reason}.");
     eprintln!("[pr] {message}");
     state.events().emit(OMITTED_EVENT, &message);
+}
+
+/// Say that a pull request which already existed was not given the Task's
+/// record. Silent when the Task has none.
+pub(super) fn report_existing(state: &crate::AppState, task_id: Uuid, pr_url: &str) {
+    use crate::events::EventSinkExt;
+    let reason = match load(state, task_id) {
+        Ok(None) => return,
+        Ok(Some(record)) => format!(
+            "The async-safety review record attached for commit {} was not added by this \
+             request. If the description does not already carry it, add it by hand.",
+            record.commit
+        ),
+        Err(e) => format!("The async-safety review record was not added: {e}"),
+    };
+    let message =
+        format!("{pr_url} already existed, so its description was not changed. {reason}");
+    eprintln!("[pr] {message}");
+    state.events().emit(OMITTED_EVENT, &message);
+}
+
+/// The stored record. One that cannot be read is never overwritten, since a
+/// newer version may have written it, so the refusal says how to replace it.
+fn load(state: &crate::AppState, task_id: Uuid) -> Result<Option<ReviewRecord>, String> {
+    state.storage.load_review_record(task_id).map_err(|e| {
+        format!(
+            "{e:#}. The file was left as it is. To attach a new record, move or delete that file, \
+             then reopen the Task."
+        )
+    })
 }
 
 fn refuse_while_owned(state: &crate::AppState, task_id: Uuid) -> Result<(), String> {
@@ -65,7 +95,7 @@ async fn status(state: &crate::AppState, task_id: Uuid) -> Result<ReviewRecordSt
     if !state.task.tasks.read().await.contains_key(&task_id) {
         return Err("Task not found".to_string());
     }
-    let record = state.storage.load_review_record(task_id).map_err(|e| format!("{e:#}"))?;
+    let record = load(state, task_id)?;
     let (tip, tip_error) = match task_branch_tip_read_only(state, task_id).await {
         Ok(tip) => (tip, None),
         Err(e) => (None, Some(e)),
@@ -110,7 +140,7 @@ async fn attach(
             .to_string());
     }
     // An earlier commit's review is not relabelled as this one's.
-    let previous = state.storage.load_review_record(task_id).map_err(|e| format!("{e:#}"))?;
+    let previous = load(state, task_id)?;
     if previous.is_some_and(|r| r.commit != commit && r.text == text) {
         return Err("This is the record of an earlier commit, unchanged, so it was not attached. \
                     Review this commit and update the record."

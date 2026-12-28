@@ -181,7 +181,7 @@ pub fn PrDescriptionEditor(
     view! {
         <div data-testid="pr-description-editor" class="space-y-2">
             <label class="block text-xs text-white/50" for="pr-description">
-                "Public pull request description. This is exactly what is published; the Task's own instructions are not."
+                "Public pull request description. It is published as written; a new pull request also gets any async-safety review record attached for the published commit, added below it. The Task's own instructions are not published."
             </label>
             <textarea
                 id="pr-description"

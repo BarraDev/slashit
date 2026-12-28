@@ -188,9 +188,27 @@ struct Created {
     notices: Vec<String>,
 }
 
+fn omitted_notices(sink: &crate::events::RecordingEventSink) -> Vec<String> {
+    sink.recorded()
+        .iter()
+        .filter(|(event, _)| event == "pr-review-record-omitted")
+        .filter_map(|(_, message)| message.as_str().map(str::to_string))
+        .collect()
+}
+
 /// Open a pull request, with `record` deciding what is attached given the
 /// published commit.
 async fn created(record: impl FnOnce(&str) -> Option<ReviewRecord>) -> Created {
+    created_with(|state, id, tip| {
+        if let Some(record) = record(tip) {
+            store(state, id, &record);
+        }
+    })
+    .await
+}
+
+/// [`created`], with `prepare` free to leave anything where the record is kept.
+async fn created_with(prepare: impl FnOnce(&crate::AppState, Uuid, &str)) -> Created {
     let _guard = PATH_LOCK.lock().await;
     let repo = RepoFixture::new();
     let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
@@ -199,18 +217,11 @@ async fn created(record: impl FnOnce(&str) -> Option<ReviewRecord>) -> Created {
     let state = app.state::<crate::AppState>();
     state.task.tasks.write().await.get_mut(&id).unwrap().pr_description =
         Some("Adds the feature.".to_string());
-    if let Some(record) = record(&tip) {
-        store(&state, id, &record);
-    }
+    prepare(&state, id, &tip);
     let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
     state.set_event_sink(sink.clone());
     create_pr_inner(&state, &id.to_string()).await.expect("create");
-    let notices = sink
-        .recorded()
-        .iter()
-        .filter(|(event, _)| event == "pr-review-record-omitted")
-        .filter_map(|(_, message)| message.as_str().map(str::to_string))
-        .collect();
+    let notices = omitted_notices(&sink);
     let log = mock.read_log();
     let (_, rest) = log.split_once("\npr\ncreate\n").expect("pr create");
     let (_, rest) = rest.split_once("\n--body\n").expect("--body");
@@ -271,4 +282,100 @@ async fn an_unreadable_branch_is_reported_and_not_taken_for_a_moved_one() {
         .expect("status");
     assert_eq!(status.tip, None);
     assert!(status.tip_error.is_some());
+}
+
+/// Leave a record file this build cannot parse.
+fn corrupt(state: &crate::AppState, id: Uuid) -> std::path::PathBuf {
+    store(state, id, &record_for(&"a".repeat(40)));
+    let path = state.storage.paths().review_record_file(id);
+    std::fs::write(&path, b"not json").unwrap();
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_record_blocks_no_pull_request_and_is_reported() {
+    let result = created_with(|state, id, _| {
+        corrupt(state, id);
+    })
+    .await;
+    assert_eq!(result.body, "Adds the feature.");
+    let [notice] = result.notices.as_slice() else {
+        panic!("one notice: {:?}", result.notices);
+    };
+    assert!(notice.contains("Failed to parse review record"), "{notice}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_record_is_not_overwritten_and_the_refusal_says_how_to_recover() {
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let (app, id, _tmp) = seeded(&repo).await;
+    let path = corrupt(&app.state::<crate::AppState>(), id);
+
+    let refusal = attach_task_review_record(
+        GuiMutation::untracked(),
+        app.state(),
+        id.to_string(),
+        tip,
+        complete(),
+    )
+    .await
+    .expect_err("unreadable record");
+
+    assert!(refusal.contains("move or delete that file"), "{refusal}");
+    assert_eq!(std::fs::read(path).unwrap(), b"not json");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_pull_request_is_not_edited_and_the_missing_record_is_reported() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let listed = format!(
+        r#"[{{"url":"{URL}","headRefName":"task-branch","isCrossRepository":false}}]"#
+    );
+    let mock = MockGh::setup_answering(
+        URL,
+        r#"{"state":"OPEN"}"#,
+        &[(
+            "pr list --head task-branch --state all --limit 30 --json url,headRefName,isCrossRepository"
+                .to_string(),
+            format!("printf '%s' '{listed}'"),
+        )],
+    );
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    store(&state, id, &record_for(&tip));
+    let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+    state.set_event_sink(sink.clone());
+
+    let url = create_pr_inner(&state, &id.to_string()).await.expect("link");
+
+    assert_eq!(url, URL);
+    let log = mock.read_log();
+    assert!(!log.contains("\npr\ncreate\n") && !log.contains("\npr\nedit\n"), "{log}");
+    let notices = omitted_notices(&sink);
+    let [notice] = notices.as_slice() else {
+        panic!("one notice: {notices:?}");
+    };
+    assert!(notice.contains(URL) && notice.contains(&tip), "{notice}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_task_removes_its_record() {
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let (app, id, _tmp) = seeded(&repo).await;
+    store(&app.state::<crate::AppState>(), id, &record_for(&tip));
+
+    let deleted = crate::commands::task::delete_task(
+        GuiMutation::untracked(),
+        app.state(),
+        id.to_string(),
+    )
+    .await
+    .expect("delete");
+
+    assert!(deleted);
+    assert!(attached(&app, id).is_none());
 }

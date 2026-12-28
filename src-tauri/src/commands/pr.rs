@@ -8131,6 +8131,7 @@ async fn create_pr_reserved(
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
         }
+        review_record::report_existing(state, task_uuid, &existing_pr_url);
         // Classified rather than flattened. A cleanup this refused is a task that
         // is simply not finished, and the refusal is already persisted onto its
         // card as `error_message`; the pull request is real either way and the
@@ -8278,6 +8279,7 @@ async fn create_pr_reserved(
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
         }
+        review_record::report_existing(state, task_uuid, &existing_pr_url);
         // Classified rather than flattened. A cleanup this refused is a task that
         // is simply not finished, and the refusal is already persisted onto its
         // card as `error_message`; the pull request is real either way and the

@@ -49,8 +49,8 @@ pub fn subscribe_pr_review_progress<F: Fn(PrReviewProgress) + 'static>(handler: 
     cb.forget();
 }
 
-/// Call `handler` with the message of each new pull request that was opened
-/// without its review record. The listener lives for the whole session.
+/// Call `handler` with the message about each pull request that was not given
+/// its Task's review record. The listener lives for the whole session.
 pub fn listen_review_record_omitted(handler: impl Fn(String) + 'static) {
     let cb = Closure::wrap(Box::new(move |event: JsValue| {
         let payload = js_sys::Reflect::get(&event, &JsValue::from_str("payload"))

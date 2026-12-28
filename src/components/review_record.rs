@@ -106,7 +106,7 @@ pub fn ReviewRecordPanel(
             <summary class="text-xs font-semibold uppercase tracking-wide text-white/50">"Async-safety review record"</summary>
             <div class="space-y-2 pt-2">
                 <p class="text-xs text-white/50">
-                    "Paste the record in the format of docs/engineering/async-safety.md. A new pull request for that commit carries it. The description of an existing pull request is not changed. Attaching it approves nothing."
+                    "Paste the record in the format of docs/engineering/async-safety.md. A new pull request for that commit carries it. The description of an existing pull request is not changed, so add it there by hand. Attaching it approves nothing."
                 </p>
                 <p data-testid="review-record-state" class="text-xs text-white/70">
                     {move || match (recorded(), tip()) {

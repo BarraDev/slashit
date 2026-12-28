@@ -807,7 +807,26 @@ fn settled_from_unknown_of(record: &PrPublication) -> Option<String> {
     }
 }
 
+/// [`publish_request`], then tell the person when the published commit's pull
+/// request was not given the Task's review record.
 async fn publish(
+    state: &crate::AppState,
+    task_id: Uuid,
+    confirmed_branch: &str,
+    commit: &str,
+    pr_url: &str,
+    inspected_remote_head: &str,
+) -> Result<PrPublication, String> {
+    let record =
+        publish_request(state, task_id, confirmed_branch, commit, pr_url, inspected_remote_head)
+            .await?;
+    if record.state == (PublicationState::Published {}) {
+        super::review_record::report_existing(state, task_id, &record.pr_url);
+    }
+    Ok(record)
+}
+
+async fn publish_request(
     state: &crate::AppState,
     task_id: Uuid,
     confirmed_branch: &str,
@@ -1411,6 +1430,34 @@ mod orchestration {
         );
         record.push_destination = Some(fx.remote.to_string_lossy().into_owned());
         record
+    }
+
+    #[tokio::test]
+    async fn publishing_reports_that_the_review_record_is_not_in_the_pull_request() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        fx.state.set_event_sink(sink.clone());
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: c1.clone(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        fx.state.storage.save_review_record(fx.task_id, &record).unwrap();
+        test_seam::fix_observation(true, BRANCH, true);
+
+        publish(&fx.state, fx.task_id, BRANCH, &c1, PR).await.unwrap();
+
+        let told: Vec<String> = sink
+            .recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .filter_map(|(_, message)| message.as_str().map(str::to_string))
+            .collect();
+        let [notice] = told.as_slice() else {
+            panic!("one notice: {told:?}");
+        };
+        assert!(notice.contains(PR) && notice.contains(&c1), "{notice}");
     }
 
     #[tokio::test]
