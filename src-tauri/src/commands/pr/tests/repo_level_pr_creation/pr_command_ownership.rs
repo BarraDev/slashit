@@ -13054,6 +13054,48 @@ async fn a_recovered_commit_the_branch_lost_does_not_hold_auto_push() {
     assert!(!plan.items[1].fix_uncommitted, "{plan:?}");
 }
 
+/// A delivered and answered fix keeps its commit after a rewrite of the branch was
+/// force-pushed. That commit is owed no push: applying again reports no push error,
+/// and a new fix is still pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_fix_whose_commit_was_rewritten_away_does_not_block_auto_push() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, mut plan) =
+        apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+    assert!(first.pushed, "{first:?}");
+    plan.items[0].reply_posted = true;
+    let lost = plan.items[0].fix_commit.clone().unwrap();
+
+    git(&worktree, &["commit", "-q", "--amend", "-m", "amended"]);
+    git(&worktree, &["push", "-q", "--force", "origin", "task-branch"]);
+    let amended = git(&worktree, &["rev-parse", "task-branch"]);
+    assert_ne!(amended, lost);
+
+    let (again, plan) =
+        apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+    assert!(!again.pushed && again.push_error.is_none(), "{again:?}");
+    let item = &plan.items[0];
+    assert!(item.approved && item.reply_posted && item.fix_commit_off_branch, "{item:?}");
+    assert_eq!(item.fix_commit.as_deref(), Some(lost.as_str()), "the evidence is kept");
+    assert_eq!(repo.remote_has_branch("task-branch"), Some(amended.clone()));
+    assert_eq!(claude.runs(), 1, "an answered fix is not made again");
+
+    let (result, plan) =
+        apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj, true).await;
+    assert!(result.pushed && result.push_error.is_none(), "{result:?}");
+    let newer = git(&worktree, &["rev-parse", "task-branch"]);
+    assert_ne!(newer, amended);
+    assert_eq!(plan.items[1].fix_commit.as_deref(), Some(newer.as_str()));
+    assert!(!plan.items[1].fix_uncommitted, "{plan:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), Some(newer));
+}
+
 /// The commit of a fix was amended away, with Auto-push off. Reconciling says so
 /// instead of calling the fix committed, keeps its evidence, and lets it be made again.
 /// A recovered commit stays held here, but no longer blocks the previous release,

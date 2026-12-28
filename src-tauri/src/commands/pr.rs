@@ -3585,7 +3585,9 @@ pub async fn address_pr_review_inner(
     // were not seen on the remote: an earlier apply's commit whose push
     // failed, was cancelled or was switched off. Both sets are replayed
     // without running their fix agents again, and a fix whose commit the
-    // remote already holds is in neither, also when its change was not found there. The replies note counts only the
+    // remote already holds is in neither, also when its change was not found there.
+    // Neither is one whose commit was amended or rebased away: no push of the branch
+    // can deliver it, and an answered fix keeps that commit. The replies note counts only the
     // posted replies of these.
     // What `origin` holds now decides what is still owed a push: a commit a
     // force-push dropped is owed again, and one it already holds is not.
@@ -3605,7 +3607,12 @@ pub async fn address_pr_review_inner(
         plan.items
             .iter()
             .enumerate()
-            .filter(|(_, i)| approved_fix(i) && i.fix_commit.is_some() && !i.fix_unproven_on_pr)
+            .filter(|(_, i)| {
+                approved_fix(i)
+                    && i.fix_commit.is_some()
+                    && !i.fix_unproven_on_pr
+                    && !i.fix_commit_off_branch
+            })
             .map(|(idx, _)| idx)
             .collect()
     };
