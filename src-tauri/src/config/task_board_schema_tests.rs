@@ -181,7 +181,7 @@ fn checkout_evidence(task: &Task) -> ExistingCheckoutEvidence {
 /// One Task with every optional field set, every list non-empty, every flag
 /// that is omitted when false set to true, and the first variant of each
 /// tagged payload.
-fn full_task(project_id: Uuid) -> Task {
+pub(super) fn full_task(project_id: Uuid) -> Task {
     let mut task = crate::test_helpers::create_test_task("Full");
     task.project_id = project_id;
     task.description = Some("described".into());

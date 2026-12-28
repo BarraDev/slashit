@@ -1886,6 +1886,7 @@ pub struct PrReviewPlan {
     /// it. Auto-push pushes nothing while one of these is not on the remote. Only
     /// the backend writes it, and every save keeps what the stored plan holds, so
     /// a copy without it cannot release the hold.
+    /// The board never stores it under this name; see `config/fix_attribution.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_commits: Vec<String>,
     /// The pull request's head commit when this plan was analyzed. Apply

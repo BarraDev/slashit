@@ -12793,6 +12793,72 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
     }
 }
 
+/// The previous release runs on the board of a Task with a recovered, unpublished
+/// commit, and then this one again. The previous release knows no hold, but the
+/// record it finds stops its Apply, so Auto-push publishes nothing. A person
+/// resolving that record there and a new analysis do not release the hold here:
+/// only a publication does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_downgrade_and_a_return_do_not_let_auto_push_publish_a_recovered_commit() {
+    use crate::config::fix_attribution_tests::{previous_release_reads, previous_release_writes};
+
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, mut plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    let recovered = git(&worktree, &["rev-parse", "task-branch"]);
+    plan.items[0].fix_commit = None;
+    let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
+    assert!(plan.items[0].fix_commit_recovered, "{plan:?}");
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan).await.unwrap();
+    let board = state.storage.tasks_board_files(task.project_id).remove(0);
+
+    // The previous release. Its Apply has the same check of the unresolved record,
+    // and nothing in what it read names a recovered commit.
+    let mut old = previous_release_reads(&std::fs::read_to_string(&board).unwrap())
+        .expect("the previous release reads the board");
+    let old_task = old.iter().find(|t| t.id == task.id).unwrap().clone();
+    let old_plan = old_task.pr_review_plan.clone().unwrap();
+    assert!(old_plan.held_recovered_commits().is_empty());
+    assert_eq!(old_plan.items[0].fix_commit.as_deref(), Some(recovered.as_str()));
+    state.task.tasks.write().await.insert(task.id, old_task.clone());
+    for plan in [old_plan.clone(), with_item(old_plan, 2)] {
+        let (result, _) =
+            apply_on_board(&state, &old_task, plan, &worktree, no_jj.clone(), true).await;
+        assert!(!result.pushed, "{result:?}");
+        assert_eq!(repo.remote_has_branch("task-branch"), None);
+        assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), recovered, "nothing on top");
+    }
+
+    // There, a person resolves the record and the comments are analyzed again.
+    for old_task in old.iter_mut().filter(|t| t.id == task.id) {
+        old_task.review_fix_residue = None;
+        old_task.pr_review_plan.as_mut().unwrap().items.clear();
+    }
+    std::fs::write(&board, previous_release_writes(old)).unwrap();
+
+    // This release again, from the board file alone.
+    let plan = stored_plan_after_restart(&state, &task).await;
+    assert_eq!(plan.recovered_commits, [recovered]);
+    let back = state.storage.load_project_tasks(task.project_id).unwrap();
+    let back = back.into_iter().find(|t| t.id == task.id).unwrap();
+    assert!(back.review_fix_residue.is_none());
+    state.task.tasks.write().await.insert(task.id, back.clone());
+    let (held, plan) =
+        apply_on_board(&state, &back, with_item(plan, 2), &worktree, no_jj.clone(), true).await;
+    assert!(plan.items[0].fix_commit.is_some(), "the new fix is committed: {held:?}");
+    assert!(!held.pushed, "{held:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), None);
+
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let (after, _) = apply_on_board(&state, &back, with_item(plan, 3), &worktree, no_jj, true).await;
+    assert!(after.pushed, "{after:?}");
+}
+
 /// A recovered commit that was amended away, of an item no longer approved, can
 /// never be published, so it does not hold back the push of another fix.
 #[tokio::test(flavor = "multi_thread")]

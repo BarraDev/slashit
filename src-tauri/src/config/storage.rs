@@ -79,6 +79,17 @@ pub struct ProjectTasksFile {
     pub tasks: Vec<Task>,
 }
 
+impl ProjectTasksFile {
+    /// The board a save writes, in the form the previous release can also read.
+    /// See [`super::fix_attribution`].
+    pub(super) fn of(tasks: &[Task]) -> Self {
+        Self {
+            version: TASKS_FILE_VERSION,
+            tasks: tasks.iter().map(super::fix_attribution::stored_form).collect(),
+        }
+    }
+}
+
 /// A configuration-class write (`config.toml`, the workspace registry, the
 /// feature flags) that did not complete, and what that means for the file.
 ///
@@ -1665,6 +1676,9 @@ impl Storage {
             Ok(file) => {
                 let mut tasks = file.tasks;
                 for task in &mut tasks {
+                    if let Err(reason) = super::fix_attribution::restore(task) {
+                        return unreadable(reason);
+                    }
                     migrate_task_refs(task);
                 }
                 TasksFileState::Board(tasks)
@@ -1962,10 +1976,7 @@ impl Storage {
         let legacy = self.legacy_tasks_path(project_id);
         self.ensure_board_replaceable(project_id, &path, &legacy)?;
 
-        let tasks_file = ProjectTasksFile {
-            version: TASKS_FILE_VERSION,
-            tasks: tasks.to_vec(),
-        };
+        let tasks_file = ProjectTasksFile::of(tasks);
         let contents = toml::to_string_pretty(&tasks_file).context("Failed to serialize tasks")?;
 
         let staged = slashit_durable_fs::stage(&path, contents.as_bytes(), slashit_durable_fs::Permissions::Preserve)
@@ -2015,10 +2026,7 @@ impl Storage {
         if self.tasks_board_files(project_id).iter().any(|file| file.exists()) {
             anyhow::bail!("a Task board already exists for this Project");
         }
-        let tasks_file = ProjectTasksFile {
-            version: TASKS_FILE_VERSION,
-            tasks: tasks.to_vec(),
-        };
+        let tasks_file = ProjectTasksFile::of(tasks);
         let contents = toml::to_string_pretty(&tasks_file).context("Failed to serialize tasks")?;
         slashit_durable_fs::stage(&path, contents.as_bytes(), slashit_durable_fs::Permissions::Preserve)
             .map_err(|e| write_failure(e, "stage tasks file"))
