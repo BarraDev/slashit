@@ -450,6 +450,93 @@ async fn an_existing_pull_request_is_not_edited_and_the_missing_record_is_report
     assert!(notice.contains(URL) && notice.contains(&tip), "{notice}");
 }
 
+/// `gh` listing [`URL`] as the branch's open pull request, with `answers`.
+fn mock_with_existing_pr(mut answers: Vec<(String, String)>) -> MockGh {
+    let listed = format!(
+        r#"[{{"url":"{URL}","headRefName":"task-branch","isCrossRepository":false}}]"#
+    );
+    answers.push((
+        "pr list --head task-branch --state all --limit 30 --json url,headRefName,isCrossRepository"
+            .to_string(),
+        format!("printf '%s' '{listed}'"),
+    ));
+    MockGh::setup_answering(URL, r#"{"state":"OPEN"}"#, &answers)
+}
+
+/// The read-back waits on GitHub, so the link must not wait behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_read_back_does_not_delay_the_pull_request_link() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let gate = tempfile::tempdir().expect("tempdir");
+    let (reading, release) = (gate.path().join("reading"), gate.path().join("release"));
+    let _mock = MockGh::setup_answering(
+        URL,
+        r#"{"state":"OPEN"}"#,
+        &[(
+            format!("pr view {URL} --json headRefOid,body"),
+            format!(
+                "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; printf '{{}}'",
+                reading.display(),
+                release.display()
+            ),
+        )],
+    );
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    store(&state, id, &record_for(&tip));
+
+    let id_text = id.to_string();
+    let watch = async {
+        while !reading.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let linked = task_of(&app, id).await.pr_url;
+        std::fs::write(&release, "").unwrap();
+        linked
+    };
+    let (created, linked) = tokio::join!(create_pr_inner(&state, &id_text), watch);
+
+    assert_eq!(created.expect("create"), URL);
+    assert_eq!(linked.as_deref(), Some(URL), "linked while the read-back was waiting");
+}
+
+/// The push lands and a later step of the same delivery fails: here the
+/// remote cannot be read again, because its `post-receive` hook moved it away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_after_the_push_landed_still_reports_the_missing_record() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    crate::test_helpers::write_executable(
+        &repo.remote.join("hooks").join("post-receive"),
+        &format!("#!/bin/sh\nmv '{0}' '{0}.gone'\n", repo.remote.display()),
+    );
+    let _mock = mock_with_existing_pr(Vec::new());
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    crate::lifecycle::record(&state.task.tasks, &state.storage, id, &|staged| {
+        let task = staged.get_mut(&id).expect("task");
+        task.status = TaskStatus::HumanReview;
+        task.human_review.approve(Some(tip.clone()), chrono::Utc::now());
+    })
+    .await
+    .expect("approve");
+    store(&state, id, &record_for(&tip));
+    let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+    state.set_event_sink(sink.clone());
+
+    create_pr_inner(&state, &id.to_string()).await.expect_err("the remote is gone");
+
+    assert!(repo.remote.with_extension("git.gone").exists(), "the push landed");
+    let notices = omitted_notices(&sink);
+    let [notice] = notices.as_slice() else {
+        panic!("one notice: {notices:?}");
+    };
+    assert!(notice.contains(URL) && notice.contains(&tip), "{notice}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_task_removes_its_record() {
     let repo = RepoFixture::new();

@@ -2561,6 +2561,37 @@ mod published {
     /// as they are, so nothing is rewritten and nothing is
     /// pushed; only the pull request is retargeted.
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_restack_reports_that_the_review_record_is_for_the_replaced_commit() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        let approved = p.landed.child_tip.clone();
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: approved.clone(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        p.state.storage.save_review_record(p.task_id, &record).unwrap();
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        p.state.set_event_sink(sink.clone());
+
+        let outcome = p.restack().await.expect("restack");
+
+        let told: Vec<String> = sink
+            .recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .filter_map(|(_, message)| message.as_str().map(str::to_string))
+            .collect();
+        let [notice] = told.as_slice() else {
+            panic!("one notice: {told:?}");
+        };
+        assert!(
+            notice.contains(&approved) && notice.contains(&outcome.new_tip),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_published_child_after_a_merge_commit_is_only_retargeted() {
         let _guard = PATH_LOCK.lock().await;
         let p = published(Spec::new(Landing::Merge), "task-parent").await;

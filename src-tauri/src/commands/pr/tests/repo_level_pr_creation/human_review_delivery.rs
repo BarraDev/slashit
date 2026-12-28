@@ -1442,6 +1442,7 @@ async fn an_approval_withdrawn_between_the_reads_and_the_push_gate_publishes_not
         PR_URL,
         &None,
         None,
+        &mut false,
     )
     .await
     .err()
@@ -1494,6 +1495,7 @@ async fn a_failed_pending_write_prevents_the_approved_existing_pr_push() {
             PR_URL,
             &None,
             None,
+            &mut false,
         )
         .await
         .expect_err("a failed Pending write must refuse the push")
@@ -3182,6 +3184,7 @@ async fn push_to_existing_pr(
         PR_URL,
         &None,
         None,
+        &mut false,
     )
     .await
 }

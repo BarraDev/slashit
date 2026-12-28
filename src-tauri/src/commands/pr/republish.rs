@@ -717,14 +717,44 @@ async fn approved_tip_note(repo: &Path, backup: &str, previous_tip: &str) -> Str
     }
 }
 
-/// Carry a pending restack as far as it can go from what is actually in the
-/// repository, and finish it.
+/// [`advance_steps`], then tell the person when the restacked commit's pull
+/// request is not confirmed to carry the Task's review record. That is owed
+/// whenever origin holds the commit, including when a later step then failed.
 async fn advance(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    ctx: &Context,
+    pending: PendingRepublish,
+    reservation: &Option<crate::queue::PrHelperLease>,
+) -> Result<RepublishOutcome, String> {
+    let mut landed = None;
+    let outcome = advance_steps(state, task_uuid, ctx, pending, reservation, &mut landed).await;
+    if let Some(commit) = landed {
+        let pr_url = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_uuid)
+            .and_then(|task| pr_url_for_task(task).ok());
+        if let Some(pr_url) = pr_url {
+            let dir = &ctx.working_dir;
+            review_record::report(state, task_uuid, dir, &pr_url, Some(&commit), None).await;
+        }
+    }
+    outcome
+}
+
+/// Carry a pending restack as far as it can go from what is actually in the
+/// repository, and finish it. `landed` is set to the restacked commit once
+/// origin is known to hold it.
+async fn advance_steps(
     state: &crate::AppState,
     task_uuid: Uuid,
     ctx: &Context,
     mut pending: PendingRepublish,
     reservation: &Option<crate::queue::PrHelperLease>,
+    landed: &mut Option<String>,
 ) -> Result<RepublishOutcome, String> {
     // Before any rewrite, backup ref or push, for an initial and a resumed
     // restack alike. Discard does not come through here and stays available.
@@ -900,6 +930,7 @@ async fn advance(
             ));
         }
     }
+    *landed = Some(rewritten.clone());
     #[cfg(test)]
     crash_after(Stage::Pushed)?;
 

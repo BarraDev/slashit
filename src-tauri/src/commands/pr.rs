@@ -7613,6 +7613,7 @@ async fn publish_approved_to_existing_pr(
     pr_url: &str,
     reservation: &Option<crate::queue::PrHelperLease>,
     exact: Option<&AuthorizedDelivery>,
+    landed: &mut bool,
 ) -> Result<(), String> {
     refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
     refuse_unless_still_approved(state, task_id).await?;
@@ -7625,9 +7626,13 @@ async fn publish_approved_to_existing_pr(
         }
         // An interrupted request may name an earlier commit or branch. Read
         // that exact push ref before deciding whether it reached the remote.
-        let (_, pending_remote) =
+        let (pending_relation, pending_remote) =
             remote_branch_relation_at(working_dir, &pending_branch, &pending_commit, &push_url)
                 .await?;
+        // Noted before the settlement is recorded, which can fail.
+        *landed = pending_branch == branch
+            && pending_commit == tip
+            && matches!(pending_relation, RemoteBranchRelation::At | RemoteBranchRelation::Contains);
         if publication::reconcile_approved_publication(
             state,
             task_id,
@@ -7654,6 +7659,7 @@ async fn publish_approved_to_existing_pr(
         // Already on the remote (an earlier attempt pushed it): the outcome is
         // still recorded, so the link that follows finds the evidence it needs.
         RemoteBranchRelation::At | RemoteBranchRelation::Contains => {
+            *landed = true;
             // The pull request carries the delivery from here on, so a failed
             // evidence write is reported with its URL, not as an unpublished attempt.
             if let Some(authorized) = exact {
@@ -7752,6 +7758,7 @@ async fn publish_approved_to_existing_pr(
         if let Ok((RemoteBranchRelation::At | RemoteBranchRelation::Contains, remote_after)) =
             &read_back
         {
+            *landed = true;
             if let Some(authorized) = exact {
                 authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
             }
@@ -7789,6 +7796,7 @@ async fn publish_approved_to_existing_pr(
     // The push landed at `tip`: record the outcome before the caller links the
     // pull request. A failed record holds the link, and the retry finds the
     // remote At `tip` and records it then.
+    *landed = true;
     if let Some(authorized) = exact {
         authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
     }
@@ -8116,7 +8124,8 @@ async fn create_pr_reserved(
         // without force, so an approved fix held locally reaches the pull
         // request instead of being linked without it.
         if let (true, Some(tip)) = (approved_delivery, publish_tip.as_deref()) {
-            publish_approved_to_existing_pr(
+            let mut landed = false;
+            let published = publish_approved_to_existing_pr(
                 state,
                 task_uuid,
                 &working_dir,
@@ -8125,15 +8134,29 @@ async fn create_pr_reserved(
                 &existing_pr_url,
                 &reservation,
                 exact,
+                &mut landed,
             )
-            .await?;
+            .await;
+            if let Err(error) = published {
+                // The commit can be on the pull request even so, for example
+                // when recording the outcome is what failed.
+                if landed {
+                    review_record::report(
+                        state,
+                        task_uuid,
+                        &working_dir,
+                        &existing_pr_url,
+                        Some(tip),
+                        None,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
         }
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
         }
-        let published = publish_tip.as_deref().filter(|_| approved_delivery);
-        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, published, None)
-            .await;
         // Classified rather than flattened. A cleanup this refused is a task that
         // is simply not finished, and the refusal is already persisted onto its
         // card as `error_message`; the pull request is real either way and the
@@ -8142,9 +8165,13 @@ async fn create_pr_reserved(
         // entirely: what SlashIt holds does not match what happened, so the URL
         // travels back inside the error and asking again rediscovers this same
         // PR rather than opening a second one.
-        if let Err(failure) =
-            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await
-        {
+        let linked =
+            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await;
+        // Only after the link: the read-back waits on GitHub.
+        let published = publish_tip.as_deref().filter(|_| approved_delivery);
+        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, published, None)
+            .await;
+        if let Err(failure) = linked {
             if let Some(message) = pr_link_error(&failure, &existing_pr_url) {
                 return Err(message);
             }
@@ -8281,8 +8308,6 @@ async fn create_pr_reserved(
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
         }
-        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, Some(&commit), None)
-            .await;
         // Classified rather than flattened. A cleanup this refused is a task that
         // is simply not finished, and the refusal is already persisted onto its
         // card as `error_message`; the pull request is real either way and the
@@ -8291,9 +8316,12 @@ async fn create_pr_reserved(
         // entirely: what SlashIt holds does not match what happened, so the URL
         // travels back inside the error and asking again rediscovers this same
         // PR rather than opening a second one.
-        if let Err(failure) =
-            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await
-        {
+        let linked =
+            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await;
+        // Only after the link: the read-back waits on GitHub.
+        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, Some(&commit), None)
+            .await;
+        if let Err(failure) = linked {
             if let Some(message) = pr_link_error(&failure, &existing_pr_url) {
                 return Err(message);
             }
@@ -8385,11 +8413,6 @@ async fn create_pr_reserved(
         }
     };
 
-    // After a failed create, the URL may be another creator's pull request,
-    // which never received the body assembled here.
-    let commit = Some(attempt.commit.as_str());
-    review_record::report(state, task_uuid, &working_dir, &pr_url, commit, record_omitted).await;
-
     if let Some(authorized) = exact {
         authorized.reached(PublicationReach::PullRequest(pr_url.clone()));
     }
@@ -8401,7 +8424,13 @@ async fn create_pr_reserved(
     // entirely: what SlashIt holds does not match what happened, so the URL
     // travels back inside the error and asking again rediscovers this same
     // PR rather than opening a second one.
-    if let Err(failure) = link_pr_to_task_reserved(state, task_uuid, &pr_url, reservation).await {
+    let linked = link_pr_to_task_reserved(state, task_uuid, &pr_url, reservation).await;
+    // Only after the link: the read-back waits on GitHub. After a failed
+    // create, the URL may be another creator's pull request, which never
+    // received the body assembled here.
+    let commit = Some(attempt.commit.as_str());
+    review_record::report(state, task_uuid, &working_dir, &pr_url, commit, record_omitted).await;
+    if let Err(failure) = linked {
         if let Some(message) = pr_link_error(&failure, &pr_url) {
             return Err(message);
         }
