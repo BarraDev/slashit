@@ -139,6 +139,8 @@ fn held_task() -> Task {
     assert!(plan.items.iter().any(|i| i.fix_commit_recovered && i.fix_unproven_on_pr));
     plan.recovered_commits = plan.held_recovered_commits();
     assert!(plan.recovered_commits.len() > 1);
+    // Each of them is still on the branch, so each one blocks the previous release.
+    plan.off_branch_commits.clear();
     assert!(task.branch_name.is_some() && task.review_fix_residue.is_some());
     task
 }
@@ -243,9 +245,34 @@ fn a_fact_that_holds_nothing_back_leaves_no_protective_record() {
     assert_eq!(json(&loaded(&storage, task.project_id)), json(&task));
 
     // Nothing to carry at all: the board is what the previous release writes itself.
-    task.pr_review_plan.as_mut().unwrap().items.iter_mut().for_each(|i| i.fix_unproven_on_pr = false);
+    task.pr_review_plan.as_mut().unwrap().items.iter_mut().for_each(|i| {
+        i.fix_unproven_on_pr = false;
+        i.fix_commit_off_branch = false;
+    });
     let previous = previous_release_reads(&saved(&storage, &task)).unwrap();
     assert_eq!(json(&previous[0]), json(&task));
+}
+
+/// The branch lost one held commit: only the other one blocks the previous release.
+/// With all of them lost nothing blocks it, and this release still knows every one.
+#[test]
+fn a_commit_the_branch_lost_does_not_block_the_previous_release() {
+    let (_dir, storage) = storage();
+    let mut task = held_task();
+    task.review_fix_residue = None;
+    let held = task.pr_review_plan.as_ref().unwrap().recovered_commits.clone();
+    for lost in [held[..1].to_vec(), held.clone()] {
+        task.pr_review_plan.as_mut().unwrap().off_branch_commits = lost.clone();
+        let previous = previous_release_reads(&saved(&storage, &task)).unwrap();
+        match previous[0].review_fix_residue_refusal() {
+            Some(refusal) => {
+                assert!(lost.len() < held.len(), "{refusal}");
+                assert!(!refusal.contains(&held[0]) && refusal.contains(&held[1]), "{refusal}");
+            }
+            None => assert_eq!(lost, held),
+        }
+        assert_eq!(json(&loaded(&storage, task.project_id)), json(&task));
+    }
 }
 
 /// Builds made before this form wrote the facts under their own names.

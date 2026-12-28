@@ -1891,6 +1891,12 @@ pub struct PrReviewPlan {
     /// The board never stores it under this name; see `config/fix_attribution.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_commits: Vec<String>,
+    /// The held commits the last reconciliation found neither on the task branch nor
+    /// in the linked pull request's head: amended or rebased away. They stay held,
+    /// because the branch can be put back on one, but the previous release is not
+    /// blocked for them (`config/fix_attribution.rs`): no push of the branch publishes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_branch_commits: Vec<String>,
     /// The pull request's head commit when this plan was analyzed. Apply
     /// refuses unless the head is still this commit. `None` for every plan
     /// saved before it was recorded: such a plan is unknown and must be
@@ -1964,6 +1970,12 @@ impl PrReviewPlan {
     pub fn keep_recovered_commits_of(&mut self, prior: &PrReviewPlan) {
         for commit in prior.held_recovered_commits() {
             if !self.recovered_commits.contains(&commit) {
+                // Of a commit this copy knows, it also knows where that was last seen.
+                if prior.off_branch_commits.contains(&commit)
+                    && !self.off_branch_commits.contains(&commit)
+                {
+                    self.off_branch_commits.push(commit.clone());
+                }
                 self.recovered_commits.push(commit);
             }
         }
@@ -1973,6 +1985,7 @@ impl PrReviewPlan {
     /// person published them, so there is nothing left to hold back.
     pub fn release_recovered_commits(&mut self, published: &[String]) {
         self.recovered_commits.retain(|c| !published.contains(c));
+        self.off_branch_commits.retain(|c| !published.contains(c));
         for item in &mut self.items {
             if item.fix_commit.as_ref().is_some_and(|c| published.contains(c)) {
                 item.fix_commit_recovered = false;
@@ -2287,6 +2300,14 @@ pub struct PrReviewItem {
     /// remote that was read changes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix_unproven_on_pr: bool,
+    /// True when the last read of the pull request found `fix_commit` neither on its
+    /// branch nor on the task branch: it was amended or rebased away, so no
+    /// push of the branch can deliver it. The change itself may still be on the branch in
+    /// another commit, so the fix is made again only on request. The evidence is
+    /// kept, because the branch can be put back. It describes `fix_commit` and is
+    /// cleared with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_off_branch: bool,
     /// What this item's fix agent changed in the checkout: the trees before
     /// and after its run. It is the evidence behind every claim that the fix
     /// is delivered, so it is kept for as long as the item stands behind a
@@ -2372,11 +2393,11 @@ impl PrReviewItem {
     }
 
     /// Whether an Apply asked to (`remake_unproven`) makes this completed fix
-    /// again: nothing can prove it, or its commit is on the pull request and its
-    /// change was not found there. An answered fix is never made again.
+    /// again: nothing can prove it, its commit is on the pull request and its
+    /// change was not found there, or the task branch no longer has its commit. An answered fix is never made again.
     pub fn fix_may_be_remade(&self) -> bool {
         !self.reply_posted
-            && (self.fix_has_no_provenance() || (self.fix_done && self.fix_unproven_on_pr))
+            && (self.fix_has_no_provenance() || (self.fix_done && (self.fix_unproven_on_pr || self.fix_commit_off_branch)))
     }
 }
 

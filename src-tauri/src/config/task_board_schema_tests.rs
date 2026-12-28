@@ -407,6 +407,7 @@ pub(super) fn full_task(project_id: Uuid) -> Task {
             fix_commit: Some(commit('8')),
             fix_commit_recovered: true,
             fix_unproven_on_pr: true,
+            fix_commit_off_branch: true,
             proposed_change_override: Some("human".into()),
             fix_effect: Some(FixEffect { before_tree: commit('9'), after_tree: commit('0') }),
             reply_posted: true,
@@ -458,6 +459,7 @@ pub(super) fn full_task(project_id: Uuid) -> Task {
         }),
         fixed_content: vec![FixedContent { comment_id: 1, fingerprint: "print".into() }],
         recovered_commits: vec![commit('d')],
+        off_branch_commits: vec![commit('d')],
     });
     task.activity = every_activity_kind()
         .into_iter()

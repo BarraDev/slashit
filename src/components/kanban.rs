@@ -7,7 +7,7 @@ use gloo_timers::callback::Timeout;
 use crate::models::{Task, TaskStatus};
 use crate::models::task::{
     FixTestEvidence, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecisionKind,
-    FixState, PrPublication, PrReviewItem, PrReviewPlan, TestEvidenceSource, TestEvidenceStatus,
+    FixState, PrPublication, PrReviewItem, PrReviewPlan, PublicationHistory, TestEvidenceSource, TestEvidenceStatus,
 };
 use crate::components::{TaskCard, TaskDrawer, TaskEditModal, TaskEditMode, toast, TaskContextMenu, DiffModal};
 use crate::components::close_without_merge_dialog::{CloseWithoutMergeDialog, PendingClose};
@@ -637,6 +637,7 @@ pub fn Kanban(
         stage_refresh: RwSignal::new(0_u64),
         delivery_read: RwSignal::new(0_u64),
         delivery_check: RwSignal::new(DeliveryCheck::Reading),
+        publication_history: RwSignal::new(None),
     };
     let on_analyze_pr_comments = Callback::new({
         let project_id = project_id.clone();
@@ -1285,6 +1286,9 @@ struct PrReviewDialog {
     delivery_read: RwSignal<u64>,
     /// What the latest read established about the plan shown.
     delivery_check: RwSignal<DeliveryCheck>,
+    /// Which fix commits are under the commit of the publication record last read. It names
+    /// that commit, so it never speaks for another record.
+    publication_history: RwSignal<Option<PublicationHistory>>,
 }
 
 /// Whether the stored delivery records were confirmed on the pull request now.
@@ -1421,7 +1425,9 @@ impl PrReviewDialog {
         let mut adopted = false;
         if let Ok(Some(answer)) = answer {
             adopted = self.adopt_reconciled(opening, answer.plan.clone());
-            if !adopted {
+            if adopted {
+                self.publication_history.set(answer.publication_history.clone());
+            } else {
                 check = DeliveryCheck::Failed(
                     "The review shown here is not the stored one that was checked. Close it and open it again.".to_string(),
                 );
@@ -2513,7 +2519,7 @@ fn PrReviewModal(
                             <Show when=move || { unconfirmed_count() > 0 }>
                                 <label
                                     class="flex items-center gap-1.5 cursor-pointer"
-                                    title="These fixes were made, but no commit can be shown to carry them, or their commit is on the pull request and the fix was not found there. They may be in the branch: check the changes first. Tick to have Apply make them again."
+                                    title="These fixes were made, but no commit can be shown to carry them, or their commit is on the pull request and the fix was not found there, or their commit was amended or rebased away. They may be in the branch: check the changes first. Tick to have Apply make them again."
                                 >
                                     <input
                                         type="checkbox"
@@ -2685,6 +2691,11 @@ fn fix_badge(state: FixState, commit: Option<&str>, auto_push: bool, confirmed: 
             format!("? {short} is on the PR, fix not confirmed"),
             amber,
             "The commit that carries this fix is on the pull request, but the fix could not be found there: it was changed or reverted, or an edit beside it makes that unclear. There is nothing left to push. Check the pull request, and ask for the fix to be made again only if it is missing.",
+        ),
+        FixState::OffBranch => (
+            format!("? {short} is no longer on the branch"),
+            amber,
+            "The commit that carried this fix was amended or rebased away: neither the task branch nor the pull request has it, so publishing cannot deliver it. The fix may still be on the branch in another commit. Check the task's changes, and ask for the fix to be made again only if it is missing.",
         ),
         FixState::Committed | FixState::Pending | FixState::Failed => {
             (format!("⚠ Committed in {short}, not verified on the PR"), amber, fix_not_delivered_hint(auto_push))
@@ -3220,7 +3231,9 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                                                 </span>
                                             }.into_any()
                                         } else if fix_done_init {
-                                            let state = fix_item.fix_state(publication.get().as_ref());
+                                            let state = dialog.publication_history.with(|history| {
+                                                fix_item.fix_state_in(publication.get().as_ref(), history.as_ref())
+                                            });
                                             let confirmed = dialog.delivery_check.with(|c| c.verifies(&fix_item));
                                             let (label, colors, hint) = fix_badge(
                                                 state,
@@ -4709,6 +4722,7 @@ mod tests {
             stage_refresh: RwSignal::new(0),
             delivery_read: RwSignal::new(0),
             delivery_check: RwSignal::new(DeliveryCheck::Reading),
+            publication_history: RwSignal::new(None),
         })
     }
 
@@ -5324,6 +5338,7 @@ mod tests {
             reply_stages: Vec::new(),
             verified: Vec::new(),
             refusal: None,
+            publication_history: None,
         };
         assert_eq!(super::delivery_check_of(&Ok(Some(read.clone()))), DeliveryCheck::Confirmed(Vec::new()));
         read.refusal = Some("no network".to_string());
@@ -5432,6 +5447,11 @@ mod tests {
         }
         let (label, _, hint) = super::fix_badge(unproven.fix_state(None), unproven.fix_commit.as_deref(), true, false);
         assert!(label.contains("on the PR") && !hint.contains("Publish"), "{label}: {hint}");
+        // Amended away, it is on no branch a publication could push.
+        let lost = PrReviewItem { fix_unproven_on_pr: false, fix_commit_off_branch: true, ..unproven };
+        assert!(!publication_owed(&lost, None, &DeliveryCheck::Confirmed(Vec::new()), true));
+        let (label, _, _) = super::fix_badge(lost.fix_state(None), lost.fix_commit.as_deref(), false, false);
+        assert!(label.contains("no longer on the branch"), "{label}");
     }
 
     fn verified_in(comment_id: u64, commit: &str) -> DeliveryCheck {
@@ -5453,6 +5473,7 @@ mod tests {
             reply_stages: Vec::new(),
             verified: vec![VerifiedFix { comment_id: Some(7), commit: commit.clone() }],
             refusal: None,
+            publication_history: None,
         };
         answer.plan.items[0].fix_done = true;
         answer.plan.items[0].fix_commit = Some(commit.clone());

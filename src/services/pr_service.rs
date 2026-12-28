@@ -416,6 +416,9 @@ pub struct ReconciledPrReview {
     /// Why the pull request could not be checked. `plan` then holds what an
     /// earlier check recorded.
     pub refusal: Option<String>,
+    /// Which fix commits the Task's publication record is also about.
+    #[serde(default)]
+    pub publication_history: Option<crate::models::task::PublicationHistory>,
 }
 
 /// Makes the stored plan agree with the task branch and the pull request as they

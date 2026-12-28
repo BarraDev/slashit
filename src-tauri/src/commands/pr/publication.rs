@@ -422,6 +422,7 @@ async fn write_publication_settling(
                             {
                                 item.fix_uncommitted = false;
                                 item.fix_unproven_on_pr = false;
+                                item.fix_commit_off_branch = false;
                             }
                         }
                     }
@@ -1316,6 +1317,7 @@ mod orchestration {
                 fix_commit: Some(commit.to_string()),
                 fix_commit_recovered: false,
                 fix_unproven_on_pr: false,
+                fix_commit_off_branch: false,
                 fix_effect: Some(effect),
                 proposed_change_override: None,
                 reply_posted: false,
@@ -1342,6 +1344,7 @@ mod orchestration {
                 last_apply: None,
                 fixed_content: Vec::new(),
                 recovered_commits: Vec::new(),
+                off_branch_commits: Vec::new(),
             };
             let mut tasks = self.state.task.tasks.write().await;
             tasks.get_mut(&self.task_id).unwrap().pr_review_plan = Some(plan);

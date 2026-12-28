@@ -1206,6 +1206,7 @@ pub async fn analyze_pr_comments(
                 last_apply: None,
                 fixed_content: Vec::new(),
                 recovered_commits: Vec::new(),
+                off_branch_commits: Vec::new(),
                 analyzed_head_oid: Some(head_oid),
                 analyzed_pr_state: pr_state,
                 analyzed_worktree_oid: Some(facts.tip),
@@ -1235,6 +1236,10 @@ pub async fn analyze_pr_comments(
             recovered_commits: prior_plan
                 .as_ref()
                 .map(PrReviewPlan::held_recovered_commits)
+                .unwrap_or_default(),
+            off_branch_commits: prior_plan
+                .as_ref()
+                .map(|p| p.off_branch_commits.clone())
                 .unwrap_or_default(),
             fixed_content: prior_plan.map(|p| p.fixed_content).unwrap_or_default(),
             analyzed_head_oid: Some(head_oid),
@@ -1277,6 +1282,8 @@ pub async fn analyze_pr_comments(
     // Held whichever pull request the stored plan was for: the branch is the same.
     let recovered_commits =
         stored_plan.as_ref().map(PrReviewPlan::held_recovered_commits).unwrap_or_default();
+    let off_branch_commits =
+        stored_plan.as_ref().map(|p| p.off_branch_commits.clone()).unwrap_or_default();
     let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
     let (mut items, raw_output) = triage_pr_comments(
         &task,
@@ -1330,6 +1337,7 @@ pub async fn analyze_pr_comments(
         last_apply: prior_plan.and_then(|p| p.last_apply),
         fixed_content,
         recovered_commits,
+        off_branch_commits,
         analyzed_head_oid: Some(head_oid),
         analyzed_pr_state: pr_state,
         analyzed_worktree_oid: Some(facts.tip),
@@ -1670,6 +1678,7 @@ fn carry_forward_reanalysis_lifecycle(
             item.fix_commit = prev_item.fix_commit.clone();
             item.fix_commit_recovered = prev_item.fix_commit_recovered;
             item.fix_unproven_on_pr = prev_item.fix_unproven_on_pr;
+            item.fix_commit_off_branch = prev_item.fix_commit_off_branch;
         }
         if prev_item.fix_done && item.fix_effect.is_none() {
             item.fix_effect = prev_item.fix_effect.clone();
@@ -2268,6 +2277,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
     content.last_apply = None;
     content.fixed_content.clear();
     content.recovered_commits.clear();
+    content.off_branch_commits.clear();
     content.human_edit_revision = 0;
     for item in &mut content.items {
         item.decision = PrReviewDecision::Fix;
@@ -2279,6 +2289,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.fix_commit = None;
         item.fix_commit_recovered = false;
         item.fix_unproven_on_pr = false;
+        item.fix_commit_off_branch = false;
         item.fix_effect = None;
         item.fix_test_evidence = None;
         item.reply_posted = false;
@@ -2340,6 +2351,7 @@ struct DeliveryRecord<'a> {
     fix_commit: Option<&'a str>,
     fix_commit_recovered: bool,
     fix_unproven_on_pr: bool,
+    fix_commit_off_branch: bool,
     fix_effect: Option<&'a crate::domain::task::FixEffect>,
     fix_test_evidence: Option<&'a crate::domain::pr_reply_stage::FixTestEvidence>,
     reply_posted: bool,
@@ -2354,6 +2366,7 @@ fn delivery_record(item: &PrReviewItem) -> DeliveryRecord<'_> {
         fix_commit: item.fix_commit.as_deref(),
         fix_commit_recovered: item.fix_commit_recovered,
         fix_unproven_on_pr: item.fix_unproven_on_pr,
+        fix_commit_off_branch: item.fix_commit_off_branch,
         fix_effect: item.fix_effect.as_ref(),
         fix_test_evidence: item.fix_test_evidence.as_ref(),
         reply_posted: item.reply_posted,
@@ -3097,8 +3110,8 @@ pub async fn address_pr_review_inner(
     // (`remake_unproven`), never on load or backfill: the new fix is committed
     // and recorded like any other, and a reply waits for that commit to be on
     // the remote. A fix whose commit is on the pull request, but whose change was
-    // not found there, is made again on the same request: nothing else can settle
-    // it. A dry run only previews these: its plan keeps saying they are made.
+    // not found there, or whose commit the task branch no longer has, is made again on
+    // the same request: nothing else can settle it. A dry run only previews these: its plan keeps saying they are made.
     // Each keeps its record until its own agent is launched: a cancelled Apply, a
     // stop or a refused launch leaves the others the completed fixes they are.
     let remade: Vec<usize> = approved_indices
@@ -3457,6 +3470,7 @@ pub async fn address_pr_review_inner(
                         p.fix_commit = None;
                         p.fix_commit_recovered = false;
                         p.fix_unproven_on_pr = false;
+                        p.fix_commit_off_branch = false;
                         p.fix_effect = effect.take();
                         // A fix made now is a new fix: evidence for an earlier
                         // one no longer describes it, so a Human attests again.
@@ -4210,6 +4224,7 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
         for idx in found {
             plan.items[idx].fix_commit = Some(commit.to_string());
             plan.items[idx].fix_commit_recovered = true;
+            plan.off_branch_commits.retain(|c| c != commit);
             adopted = true;
         }
         plan.recovered_commits = plan.held_recovered_commits();
@@ -4390,6 +4405,8 @@ struct SettledDelivery {
     indices: std::collections::HashSet<usize>,
     /// The fixes whose commit `origin` holds without their change being found there.
     unproven: std::collections::HashSet<usize>,
+    /// See [`RemoteFixes::off_branch`].
+    off_branch: std::collections::HashSet<usize>,
     /// How many approved fixes were made and not proven delivered.
     owed_delivery: u32,
     /// Why the remote could not be asked, if it could not.
@@ -4412,12 +4429,17 @@ async fn commit_is_unreachable_locally(
     let Ok(Some(local_tip)) = restack::exact_ref(dir, &format!("refs/heads/{branch}")).await else {
         return false;
     };
+    history_lacks(working_dir, &local_tip, commit).await
+}
+
+/// Whether `commit` is neither `tip` nor one of its ancestors. A commit this
+/// repository does not have is in no history it has. Any doubt answers `false`.
+async fn history_lacks(working_dir: &str, tip: &str, commit: &str) -> bool {
+    use crate::worktree::restack;
+    let dir = std::path::Path::new(working_dir);
     match restack::has_commit(dir, commit).await {
         Ok(false) => true,
-        Ok(true) => matches!(
-            restack::is_ancestor(dir, commit, &local_tip).await,
-            Ok(false)
-        ),
+        Ok(true) => matches!(restack::is_ancestor(dir, commit, tip).await, Ok(false)),
         Err(_) => false,
     }
 }
@@ -4469,6 +4491,7 @@ async fn settle_delivery(
     let mut settled = SettledDelivery {
         indices: Default::default(),
         unproven: Default::default(),
+        off_branch: Default::default(),
         owed_delivery: owing(plan, &Default::default()),
         unavailable: None,
         remote_tip: None,
@@ -4499,6 +4522,7 @@ async fn settle_delivery(
     let found = delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
     settled.indices = found.delivered;
     settled.unproven = found.unproven;
+    settled.off_branch = found.off_branch;
     settled.owed_delivery = owing(plan, &settled.indices);
     settled
 }
@@ -4555,6 +4579,9 @@ struct PullRequestRead {
     /// The approved fixes whose commit is on the pull request, but whose change this
     /// read did not find there. Established under the same head check as `verified`.
     unproven: std::collections::HashSet<usize>,
+    /// The approved fixes whose commit neither the pull request's branch, as read, nor the
+    /// task branch has. Also known when the remote has no such branch at all.
+    off_branch: std::collections::HashSet<usize>,
     /// Why nothing more is verified, when the read could not establish it.
     refusal: Option<String>,
     /// Approved fixes still owed delivery: not verified by this read and not
@@ -4597,6 +4624,7 @@ async fn read_pull_request_fixes(
             owed_delivery: settled.owed_delivery,
             verified: Default::default(),
             unproven: Default::default(),
+            off_branch: settled.off_branch,
             refusal: settled.unavailable,
         };
     }
@@ -4611,12 +4639,14 @@ async fn read_pull_request_fixes(
                 owed_delivery: settled.owed_delivery,
                 verified: settled.indices,
                 unproven: settled.unproven,
+                off_branch: settled.off_branch,
                 refusal: settled.unavailable,
             }
         }
         Err(why) => PullRequestRead {
             verified: Default::default(),
             unproven: Default::default(),
+            off_branch: Default::default(),
             owed_delivery: delivery_candidates(plan)
                 .into_iter()
                 .filter(|&idx| only.is_none_or(|o| o == idx) && !plan.items[idx].reply_posted)
@@ -4696,12 +4726,15 @@ struct RemoteFixes {
     delivered: std::collections::HashSet<usize>,
     /// The commit is there, and the change was not found: gone, or ambiguous.
     unproven: std::collections::HashSet<usize>,
+    /// The commit is not there, and the task branch does not have it either: amended
+    /// or rebased away.
+    off_branch: std::collections::HashSet<usize>,
 }
 
 /// The per-item rule of [`settle_delivery`], against a remote branch already
 /// read: which of `candidates` have their commit in `remote`, and whether their
-/// recorded effect is still in its tip. The plan's `fix_uncommitted` and
-/// `fix_unproven_on_pr` (and, for a fix that can never be proven,
+/// recorded effect is still in its tip. The plan's `fix_uncommitted`,
+/// `fix_unproven_on_pr` and `fix_commit_off_branch` (and, for a fix that can never be proven,
 /// `fix_commit`/`fix_effect`) are updated as [`settle_delivery`] documents. Reads Git only; the caller decides whether
 /// the remote branch speaks for the pull request.
 async fn delivered_against_remote(
@@ -4713,6 +4746,7 @@ async fn delivered_against_remote(
 ) -> RemoteFixes {
     let mut delivered = std::collections::HashSet::new();
     let mut unproven = std::collections::HashSet::new();
+    let mut off_branch = std::collections::HashSet::new();
     let remote_was_read = remote.tip().is_some() || remote.is_absent();
     for &idx in candidates {
         let Some(commit) = plan.items[idx].fix_commit.clone() else {
@@ -4740,6 +4774,7 @@ async fn delivered_against_remote(
         if on_remote && verdict == Survival::Present {
             plan.items[idx].fix_uncommitted = false;
             plan.items[idx].fix_unproven_on_pr = false;
+            plan.items[idx].fix_commit_off_branch = false;
             delivered.insert(idx);
             continue;
         }
@@ -4748,7 +4783,13 @@ async fn delivered_against_remote(
             unproven.insert(idx);
         }
         if remote_was_read {
+            let lost = !on_remote
+                && commit_is_unreachable_locally(working_dir, Some(branch), &commit).await;
             plan.items[idx].fix_unproven_on_pr = on_remote;
+            plan.items[idx].fix_commit_off_branch = lost;
+            if lost {
+                off_branch.insert(idx);
+            }
         }
         if plan.items[idx].reply_posted {
             continue;
@@ -4761,20 +4802,19 @@ async fn delivered_against_remote(
         // not be asked, or the change's position is ambiguous) keeps everything: it says nothing.
         let hopeless = if on_remote {
             verdict == Survival::Absent
-        } else if remote.is_absent() || remote.unavailable().is_none() {
-            commit_is_unreachable_locally(working_dir, Some(branch), &commit).await
         } else {
-            false
+            off_branch.contains(&idx)
         };
         if hopeless {
             plan.items[idx].fix_commit = None;
             plan.items[idx].fix_commit_recovered = false;
             plan.items[idx].fix_unproven_on_pr = false;
+            plan.items[idx].fix_commit_off_branch = false;
             plan.items[idx].fix_effect = None;
             plan.items[idx].fix_test_evidence = None;
         }
     }
-    RemoteFixes { delivered, unproven }
+    RemoteFixes { delivered, unproven, off_branch }
 }
 
 /// The lifecycle stage of one approved Fix item, as a Sync derived it. Read-only:
@@ -4948,6 +4988,30 @@ pub struct ReconciledPrReview {
     /// Why this read could not establish what the pull request holds. The plan
     /// then keeps what an earlier read recorded, which is not confirmed now.
     pub refusal: Option<String>,
+    /// Which fix commits the Task's publication record is also about.
+    pub publication_history: Option<PublicationHistory>,
+}
+
+/// The fix commits that are in the history of a publication's commit: publishing
+/// `commit` publishes each of them. Commit history never changes, so this stays true
+/// for exactly this commit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PublicationHistory {
+    pub commit: String,
+    pub fix_commits: Vec<String>,
+}
+
+/// The [`PublicationHistory`] of `commit` among the fix commits `plan` names.
+async fn publication_history(working_dir: &str, plan: &PrReviewPlan, commit: &str) -> PublicationHistory {
+    let mut fix_commits: Vec<String> = Vec::new();
+    for fix in plan.items.iter().filter_map(|i| i.fix_commit.as_ref()) {
+        if !fix_commits.contains(fix)
+            && matches!(is_real_ancestor(working_dir, fix, commit).await, Ok(true))
+        {
+            fix_commits.push(fix.clone());
+        }
+    }
+    PublicationHistory { commit: commit.to_string(), fix_commits }
 }
 
 /// Makes the Task's review plan agree with its branch and its pull request:
@@ -4957,7 +5021,8 @@ pub struct ReconciledPrReview {
 ///
 /// Evidence is never dropped here: a fix the branch no longer holds is marked as
 /// not delivered, one whose commit is there without its change being found is
-/// marked as that ([`PrReviewItem::fix_unproven_on_pr`]), and only Apply or Sync
+/// marked as that ([`PrReviewItem::fix_unproven_on_pr`]), one whose commit was amended or
+/// rebased away is marked as that ([`PrReviewItem::fix_commit_off_branch`]), and only Apply or Sync
 /// decides that its proof is of no use.
 #[tauri::command]
 pub async fn reconcile_pr_review_fixes(
@@ -5009,9 +5074,14 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
             if read.verified.contains(&idx) {
                 plan.items[idx].fix_uncommitted = false;
                 plan.items[idx].fix_unproven_on_pr = false;
+                plan.items[idx].fix_commit_off_branch = false;
             } else if read.refusal.is_none() {
                 plan.items[idx].fix_uncommitted = true;
                 plan.items[idx].fix_unproven_on_pr = read.unproven.contains(&idx);
+                plan.items[idx].fix_commit_off_branch = read.off_branch.contains(&idx);
+            } else if plan.items[idx].fix_uncommitted && read.off_branch.contains(&idx) {
+                // The remote has no such branch, so only what the task branch lost is known.
+                plan.items[idx].fix_commit_off_branch = true;
             }
         }
     }
@@ -5030,6 +5100,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         item.fix_commit_recovered = seen.fix_commit_recovered;
         item.fix_uncommitted = seen.fix_uncommitted;
         item.fix_unproven_on_pr = seen.fix_unproven_on_pr;
+        item.fix_commit_off_branch = seen.fix_commit_off_branch;
     }
     settled.recovered_commits = plan.recovered_commits.clone();
     // A held commit the linked pull request's head has was published by a person. The
@@ -5039,16 +5110,35 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
     if !held.is_empty() && read.refusal.is_none() {
         match linked_pr_head(&working_dir, &task).await {
             Ok(head) => {
+                let mut off_branch = Vec::new();
                 for commit in held {
                     if head.holds(&working_dir, &commit).await {
                         published.push(commit);
+                    } else if history_lacks(&working_dir, &head.tip, &commit).await
+                        && commit_is_unreachable_locally(
+                            &working_dir,
+                            task.branch_name.as_deref(),
+                            &commit,
+                        )
+                        .await
+                    {
+                        off_branch.push(commit);
                     }
+                }
+                if settled.off_branch_commits != off_branch {
+                    // Named on the plan itself, so the save takes this answer about each.
+                    settled.recovered_commits = settled.held_recovered_commits();
+                    settled.off_branch_commits = off_branch;
                 }
             }
             Err(why) => eprintln!("[pr-review] recovered commits of task {task_uuid} stay held: {why}"),
         }
         settled.release_recovered_commits(&published);
     }
+    let publication_history = match task.pr_publication.as_ref() {
+        Some(record) => Some(publication_history(&working_dir, &settled, &record.commit).await),
+        None => None,
+    };
     // With nothing to record no lease is needed, but the plan read before the
     // remote may be stale by now, and the caller shows what is returned here.
     let _lease = if settled == stored {
@@ -5082,7 +5172,13 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         )
         .await?;
     }
-    Ok(Some(ReconciledPrReview { plan: settled, reply_stages, verified, refusal: read.refusal }))
+    Ok(Some(ReconciledPrReview {
+        plan: settled,
+        reply_stages,
+        verified,
+        refusal: read.refusal,
+        publication_history,
+    }))
 }
 
 /// Core logic of `sync_pr_review_replies` without a store, for tests that do
@@ -6843,6 +6939,7 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             fix_commit: None,
             fix_commit_recovered: false,
             fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: None,
             proposed_change_override: None,
         })
@@ -13582,6 +13679,7 @@ mod tests {
             last_apply: None,
             fixed_content: Vec::new(),
             recovered_commits: Vec::new(),
+            off_branch_commits: Vec::new(),
         }
     }
 
@@ -15144,6 +15242,7 @@ mod tests {
             fix_commit: None,
             fix_commit_recovered: false,
             fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: None,
             proposed_change_override: None,
         }
@@ -15215,6 +15314,7 @@ mod tests {
             last_apply: applied_at.map(|t| real_apply_at(t, fixed_ids, Some(true))),
             fixed_content: fixed,
             recovered_commits: Vec::new(),
+            off_branch_commits: Vec::new(),
         }
     }
 
@@ -16606,6 +16706,7 @@ mod review_plan_provenance {
             last_apply: None,
             fixed_content: Vec::new(),
             recovered_commits: Vec::new(),
+            off_branch_commits: Vec::new(),
             analyzed_head_oid: head.map(str::to_string),
             analyzed_worktree_oid: head.map(str::to_string),
             analyzed_worktree_fingerprint: None,
@@ -17116,6 +17217,7 @@ mod review_plan_provenance {
             fix_commit: Some("c1".into()),
             fix_commit_recovered: false,
             fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: Some(FixEffect {
                 before_tree: "b".into(),
                 after_tree: "t".into(),
@@ -17182,6 +17284,7 @@ mod review_plan_provenance {
             fix_commit: None,
             fix_commit_recovered: false,
             fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: None,
             proposed_change_override: None,
             reply_posted: false,
@@ -17205,6 +17308,7 @@ mod review_plan_provenance {
             last_apply: None,
             fixed_content: Vec::new(),
             recovered_commits: Vec::new(),
+            off_branch_commits: Vec::new(),
             analyzed_head_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_fingerprint: None,

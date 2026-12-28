@@ -4940,6 +4940,7 @@ async fn address_pr_review_command_never_lands_a_fabricated_success_after_anothe
             fix_commit: None,
             fix_commit_recovered: false,
             fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: None,
             proposed_change_override: None,
         }],
@@ -4947,6 +4948,7 @@ async fn address_pr_review_command_never_lands_a_fabricated_success_after_anothe
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
+        off_branch_commits: Vec::new(),
     };
     let options = AddressPrReviewOptions {
         auto_push: false,
@@ -5462,6 +5464,7 @@ fn fix_item(comment_id: u64) -> PrReviewItem {
         fix_commit: None,
         fix_commit_recovered: false,
         fix_unproven_on_pr: false,
+        fix_commit_off_branch: false,
         fix_effect: None,
         proposed_change_override: None,
     }
@@ -5517,6 +5520,7 @@ async fn a_cancelled_review_apply_does_not_commit_export_or_push_its_earlier_fix
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
+        off_branch_commits: Vec::new(),
     };
     let options = AddressPrReviewOptions {
         auto_push: true,
@@ -5853,6 +5857,7 @@ async fn task_with_one_fix(
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
+        off_branch_commits: Vec::new(),
     };
     (task, plan)
 }
@@ -11406,6 +11411,7 @@ fn triaged_again(item: &PrReviewItem) -> PrReviewItem {
         fix_commit: None,
         fix_commit_recovered: false,
         fix_unproven_on_pr: false,
+        fix_commit_off_branch: false,
         fix_effect: None,
         proposed_change_override: None,
         reply_posted: false,
@@ -13046,6 +13052,135 @@ async fn a_recovered_commit_the_branch_lost_does_not_hold_auto_push() {
         apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj, true).await;
     assert!(result.pushed, "{result:?}");
     assert!(!plan.items[1].fix_uncommitted, "{plan:?}");
+}
+
+/// The commit of a fix was amended away, with Auto-push off. Reconciling says so
+/// instead of calling the fix committed, keeps its evidence, and lets it be made again.
+/// A recovered commit stays held here, but no longer blocks the previous release,
+/// which no publication could undo. Putting the branch back restores both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fix_commit_amended_away_is_reported_and_can_be_made_again() {
+    use crate::config::fix_attribution_tests::previous_release_reads;
+
+    let _guard = PATH_LOCK.lock().await;
+    for recovered in [false, true] {
+        let repo = RepoFixture::new();
+        let worktree = task_checkout_for_review(&repo, false);
+        git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
+        let base = git(&worktree, &["rev-parse", "task-branch"]);
+        let claude = EditingClaude::install(&repo.remote, "");
+        let (state, tmp) = build_test_state().await;
+        let no_jj = tmp.path().join("no-such-jj");
+        let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+        let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+        let commit = git(&worktree, &["rev-parse", "task-branch"]);
+        assert_eq!(plan.items[0].fix_commit.as_deref(), Some(commit.as_str()));
+        std::fs::write(
+            claude.gh.with_file_name("pr_head.json"),
+            format!("{{\"headRefOid\":\"{base}\",\"state\":\"OPEN\"}}"),
+        )
+        .unwrap();
+        if recovered {
+            let mut tasks = state.task.tasks.write().await;
+            let stored = tasks.get_mut(&task.id).unwrap().pr_review_plan.as_mut().unwrap();
+            stored.items[0].fix_commit = None;
+        }
+        let board = state.storage.tasks_board_files(task.project_id).remove(0);
+        let previous_is_blocked = || {
+            let tasks = previous_release_reads(&std::fs::read_to_string(&board).unwrap()).unwrap();
+            tasks.iter().any(|t| t.id == task.id && t.review_fix_residue.is_some())
+        };
+        let before = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        assert!(before.refusal.is_none(), "{before:?}");
+        let item = &before.plan.items[0];
+        assert!(!item.fix_commit_off_branch && !item.fix_may_be_remade(), "{item:?}");
+        assert_eq!(item.fix_commit_recovered, recovered);
+        assert_eq!(previous_is_blocked(), recovered);
+
+        git(&worktree, &["commit", "-q", "--amend", "-m", "amended"]);
+        let lost = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        let item = &lost.plan.items[0];
+        assert!(item.fix_commit_off_branch && item.fix_may_be_remade(), "{item:?}");
+        assert!(item.fix_uncommitted && item.fix_effect.is_some(), "the evidence is kept: {item:?}");
+        assert_eq!(item.fix_commit.as_deref(), Some(commit.as_str()));
+        assert_eq!(lost.plan.held_recovered_commits().len(), usize::from(recovered));
+        assert!(!previous_is_blocked());
+        let after_restart = state.storage.load_project_tasks(task.project_id).unwrap();
+        assert_eq!(after_restart[0].pr_review_plan.as_ref(), Some(&lost.plan));
+        let again = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        assert_eq!(again.plan, lost.plan, "asking again changes nothing");
+
+        let amended = git(&worktree, &["rev-parse", "task-branch"]);
+        git(&worktree, &["reset", "-q", "--hard", &commit]);
+        let back = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        assert_eq!(back.plan, before.plan, "the branch has the commit again");
+        assert_eq!(previous_is_blocked(), recovered);
+
+        git(&worktree, &["reset", "-q", "--hard", &amended]);
+        let lost = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        let runs = claude.runs();
+        let mut stored = lost.plan;
+        stored.analyzed_head_oid = Some(base.clone());
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (result, applied) = test_programs::scope(
+            [("jj", no_jj)],
+            address_pr_review_inner(
+                task.clone(),
+                worktree.to_str().unwrap().to_string(),
+                stored,
+                AddressPrReviewOptions { auto_push: false, dry_run: false, remake_unproven: true },
+                no_progress(),
+                cancel_rx,
+                crate::review_fix_residue::Ledger::of(&state),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claude.runs(), runs + 1, "{result:?}");
+        let item = &applied.items[0];
+        let tip = git(&worktree, &["rev-parse", "task-branch"]);
+        assert_eq!(item.fix_commit.as_deref(), Some(tip.as_str()), "{result:?}");
+        assert!(!item.fix_commit_off_branch && !item.fix_commit_recovered, "{item:?}");
+    }
+}
+
+/// Publishing the tip publishes the fix commits under it, so a reconciliation names
+/// them beside the record, and no commit that is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconciliation_names_the_fix_commits_under_a_publication() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    let first = git(&worktree, &["rev-parse", "task-branch"]);
+    apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj, false).await;
+    let second = git(&worktree, &["rev-parse", "task-branch"]);
+    assert_ne!(first, second);
+    let none = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert_eq!(none.publication_history, None);
+    for (published, expected) in [(&first, vec![first.clone()]), (&second, vec![first.clone(), second.clone()])] {
+        let now = chrono::Utc::now();
+        state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_publication =
+            Some(crate::domain::publication::PrPublication {
+                request_id: Uuid::new_v4(),
+                commit: published.clone(),
+                branch: "task-branch".to_string(),
+                pr_url: task.pr_url.clone().unwrap(),
+                remote_before: None,
+                push_destination: None,
+                state: crate::domain::publication::PublicationState::Refused { reason: "r".to_string() },
+                requested_at: now,
+                updated_at: now,
+                settled_from_unknown: None,
+            });
+        let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        let history = read.publication_history.expect("a record stands");
+        assert_eq!((&history.commit, history.fix_commits), (published, expected));
+    }
 }
 
 /// What the linked pull request shows while Auto-push decides about a fix made on

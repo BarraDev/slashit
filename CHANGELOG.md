@@ -35,6 +35,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   there, is shown as that. This happens when it was changed or reverted, or when
   an edit beside it makes its place unclear. It is no longer offered for Apply
   or Publish to PR, and can be made again with "Make unconfirmed fixes again".
+- A fix whose commit was amended or rebased away is shown as no longer on the
+  branch, with Auto-push off and for a recovered commit too. It is not offered for
+  Publish to PR, and can be made again with "Make unconfirmed fixes again".
+- When a newer commit is being published, was refused or is unconfirmed, the
+  fixes in the commits under it show that as well.
 - PR Comment Review no longer offers completed fixes as pending work. A fix no
   commit can be shown to carry is made again only when a person asks for it.
   Removing an approval, also the last one, can be recorded with Apply.
@@ -54,7 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   It holds after going back to 0.0.5, too. The Task board stays readable there.
   0.0.5 shows such a Task as having an unresolved fix, with the commit named,
   refuses to resolve it, and applies and publishes nothing for that Task. Return
-  to this version and use Publish to PR to release it. See "Downgrading to
+  to this version and use Publish to PR to release it. A commit that was amended or
+  rebased away does not block the Task there. See "Downgrading to
   0.0.5" in the installation guide.
 - A completed fix that is made again, and fails or is interrupted, is pending after
   a restart. Before, an earlier Apply could show it as completed.

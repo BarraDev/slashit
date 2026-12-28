@@ -237,6 +237,12 @@ head of the Task's linked pull request. Finding it only on a branch of `origin`
 is not enough. A Task whose commit was published but not read again yet is still
 blocked in 0.0.5.
 
+If the commit was amended or rebased away, no push of the branch publishes it. The
+block then ends when PR Comment Review, opened in this version, finds the commit
+neither on the Task branch nor in that pull request's head. This version still
+remembers the commit, but 0.0.5 does not: if you put the branch back on it, open
+the review here before you go back to 0.0.5.
+
 To keep working on such a Task in 0.0.5 instead, roll back the board and the Git
 state together:
 

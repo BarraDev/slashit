@@ -446,6 +446,9 @@ pub enum FixState {
     PublishRefused,
     /// Publishing its commit has an unknown outcome.
     PublishUncertain,
+    /// Its commit was amended or rebased away: neither the task branch nor the pull
+    /// request has it. The change may still be on the branch in another commit.
+    OffBranch,
     /// Made, but no commit can be shown to carry it. It may be in one.
     Unattributed,
     /// Its commit is on the pull request, but its change was not found there: it was
@@ -456,9 +459,19 @@ pub enum FixState {
 }
 
 impl PrReviewItem {
-    /// The state of this item's fix. `publication` is the Task's record, which
-    /// counts only when it names the commit that carries this fix.
+    /// [`PrReviewItem::fix_state_in`], where only a publication of the fix's own commit counts.
     pub fn fix_state(&self, publication: Option<&PrPublication>) -> FixState {
+        self.fix_state_in(publication, None)
+    }
+
+    /// The state of this item's fix. `publication` is the Task's record, which
+    /// counts only when it names the commit that carries this fix, or a commit that
+    /// `history` shows to have that one under it.
+    pub fn fix_state_in(
+        &self,
+        publication: Option<&PrPublication>,
+        history: Option<&PublicationHistory>,
+    ) -> FixState {
         if !self.fix_done {
             return if self.last_error.is_some() { FixState::Failed } else { FixState::Pending };
         }
@@ -476,7 +489,17 @@ impl PrReviewItem {
         if self.fix_unproven_on_pr {
             return FixState::Unproven;
         }
-        match publication.filter(|p| p.commit == commit).map(|p| &p.state) {
+        // No push of the branch can publish a commit the branch does not have.
+        if self.fix_commit_off_branch {
+            return FixState::OffBranch;
+        }
+        let carries = |p: &&PrPublication| {
+            p.commit == commit
+                || history.is_some_and(|h| {
+                    h.commit == p.commit && h.fix_commits.iter().any(|c| c == commit)
+                })
+        };
+        match publication.filter(carries).map(|p| &p.state) {
             Some(PublicationState::Pending) => FixState::Publishing,
             Some(PublicationState::Refused { .. }) => FixState::PublishRefused,
             Some(PublicationState::Unknown { .. }) => FixState::PublishUncertain,
@@ -487,7 +510,8 @@ impl PrReviewItem {
     /// Whether Apply has something to do for this item: make the fix, commit it,
     /// or (with `auto_push`) push its commit, unless that commit was recovered, which
     /// only Publish to PR pushes. A completed fix is not pending work;
-    /// an unattributed or unproven one is made again only when `remake` asks for it. A dry run
+    /// one whose commit is unknown, unproven or off the branch is made again only when
+    /// `remake` asks for it. A dry run
     /// previews only the fixes an Apply would make.
     pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
         if !self.approved || !matches!(self.decision, PrReviewDecisionKind::Fix) {
@@ -495,7 +519,7 @@ impl PrReviewItem {
         }
         match self.fix_state(None) {
             FixState::Pending | FixState::Failed => true,
-            FixState::Unattributed | FixState::Unproven => remake && !self.reply_posted,
+            FixState::Unattributed | FixState::Unproven | FixState::OffBranch => remake && !self.reply_posted,
             FixState::Local => !dry_run,
             FixState::Verified => false,
             _ => auto_push && !dry_run && !self.fix_commit_recovered,
@@ -514,6 +538,9 @@ impl PrReviewItem {
             ),
             FixState::Unproven => Some(
                 "The commit is on the pull request, but this fix could not be found there: it was changed or reverted, or an edit beside it makes that unclear. Check the pull request. If the fix is there, answer the comment on GitHub. If it is missing, use \"Make unconfirmed fixes again\".",
+            ),
+            FixState::OffBranch => Some(
+                "The task branch no longer has this fix's commit: it was amended or rebased away. Check the task's changes. If the fix is in them, answer the comment on GitHub after publishing. If it is missing, use \"Make unconfirmed fixes again\".",
             ),
             FixState::Verified => match self.test_evidence_status() {
                 TestEvidenceStatus::Current(_) => None,
@@ -678,6 +705,7 @@ impl PrReviewPlan {
             item.fix_commit = from.fix_commit.clone();
             item.fix_commit_recovered = from.fix_commit_recovered;
             item.fix_unproven_on_pr = from.fix_unproven_on_pr;
+            item.fix_commit_off_branch = from.fix_commit_off_branch;
             item.fix_effect = from.fix_effect.clone();
             item.fix_test_evidence = from.fix_test_evidence.clone();
             item.reply_posted = from.reply_posted;
@@ -866,6 +894,10 @@ pub struct PrReviewItem {
     /// last read did not find the fix's change there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fix_unproven_on_pr: bool,
+    /// Mirrors the backend field: the last read found `fix_commit` neither on the task
+    /// branch nor on the pull request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_off_branch: bool,
     /// Mirrors the backend field; it must round trip for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_effect: Option<FixEffect>,
@@ -1068,6 +1100,14 @@ pub struct PrPublication {
     pub state: PublicationState,
     pub requested_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Mirrors the backend type of the same name: the fix commits in the history of the
+/// publication's `commit`. It says nothing about a publication of another commit.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PublicationHistory {
+    pub commit: String,
+    pub fix_commits: Vec<String>,
 }
 
 /// Mirrors the backend `RevisionComparison`: what changes going from `from` to
@@ -2121,8 +2161,37 @@ mod test_evidence_tests {
         assert_eq!(unproven.fix_state(Some(&published)), FixState::Unproven);
         let refusal = unproven.reply_refusal().expect("nothing is claimed");
         assert!(!refusal.contains("Publish its commit") && refusal.contains("again"), "{refusal}");
+        let off_branch = PrReviewItem { fix_commit_off_branch: true, ..committed.clone() };
+        assert_eq!(off_branch.fix_state(None), FixState::OffBranch);
+        let refused = publication("c1", serde_json::json!({ "kind": "refused", "reason": "r" }));
+        assert_eq!(off_branch.fix_state(Some(&refused)), FixState::OffBranch, "publishing cannot help");
+        let refusal = off_branch.reply_refusal().expect("nothing is claimed");
+        assert!(!refusal.contains("Publish its commit") && refusal.contains("again"), "{refusal}");
         let verified = PrReviewItem { fix_uncommitted: false, ..committed };
         assert_eq!(verified.fix_state(None), FixState::Verified);
+    }
+
+    /// Publishing a newer commit publishes the fix commits under it, so its state is
+    /// theirs too, but only for the commit whose history was read.
+    #[test]
+    fn a_publication_speaks_for_the_fix_commits_under_it() {
+        let fix = PrReviewItem { fix_commit: Some("c1".into()), ..made_fix(1) };
+        let history = |commit: &str, fixes: &[&str]| PublicationHistory {
+            commit: commit.into(),
+            fix_commits: fixes.iter().map(|c| c.to_string()).collect(),
+        };
+        for (state, expected) in [
+            (serde_json::json!({ "kind": "pending" }), FixState::Publishing),
+            (serde_json::json!({ "kind": "refused", "reason": "r" }), FixState::PublishRefused),
+            (serde_json::json!({ "kind": "unknown", "reason": "r" }), FixState::PublishUncertain),
+            (serde_json::json!({ "kind": "published" }), FixState::Committed),
+        ] {
+            let tip = publication("tip", state);
+            assert_eq!(fix.fix_state_in(Some(&tip), Some(&history("tip", &["c1"]))), expected);
+            for other in [history("tip", &["c2"]), history("earlier", &["c1"])] {
+                assert_eq!(fix.fix_state_in(Some(&tip), Some(&other)), FixState::Committed);
+            }
+        }
     }
 
     #[test]
@@ -2141,15 +2210,16 @@ mod test_evidence_tests {
         let unattributed = PrReviewItem { fix_effect: None, ..local.clone() };
         assert!(!unattributed.needs_apply(true, false, false), "never repeated by itself");
         assert!(unattributed.needs_apply(true, false, true), "only when asked for");
-        for commit_recovered in [false, true] {
+        for (commit_recovered, off_branch) in [(false, false), (true, false), (false, true), (true, true)] {
             let unproven = PrReviewItem {
                 fix_commit: Some("c1".into()),
-                fix_unproven_on_pr: true,
+                fix_unproven_on_pr: !off_branch,
+                fix_commit_off_branch: off_branch,
                 fix_commit_recovered: commit_recovered,
                 ..local.clone()
             };
             for auto_push in [false, true] {
-                assert!(!unproven.needs_apply(auto_push, false, false), "its commit is on the pull request");
+                assert!(!unproven.needs_apply(auto_push, false, false), "no push is left to make");
                 assert!(unproven.needs_apply(auto_push, false, true), "the person can ask for it again");
             }
             let answered = PrReviewItem { reply_posted: true, ..unproven };

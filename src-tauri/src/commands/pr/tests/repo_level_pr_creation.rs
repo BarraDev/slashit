@@ -2299,6 +2299,7 @@ async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
+        off_branch_commits: Vec::new(),
     };
     state
         .task

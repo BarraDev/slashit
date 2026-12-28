@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! How a Task board stores the review-fix facts the previous release does not know.
 //!
-//! [`PrReviewPlan::recovered_commits`], [`PrReviewItem::fix_commit_recovered`] and
-//! [`PrReviewItem::fix_unproven_on_pr`] are not declared by the previous release,
+//! [`PrReviewPlan::recovered_commits`], [`PrReviewPlan::off_branch_commits`],
+//! [`PrReviewItem::fix_commit_recovered`], [`PrReviewItem::fix_unproven_on_pr`] and
+//! [`PrReviewItem::fix_commit_off_branch`] are not declared by the previous release,
 //! whose types refuse an unknown key, so one of them written under its own name
 //! would make that release refuse the whole board. Dropping them instead would
 //! release the hold that keeps Auto-push from publishing a recovered commit.
@@ -11,7 +12,8 @@
 //!
 //! * a carrier in `pr_reply_records`, a list it keeps verbatim through every save
 //!   and re-analysis. The carrier's host is not a host, so no reply matches it;
-//! * while a commit is held, a `review_fix_residue` under [`HOLD_ATTEMPT`]. The
+//! * while a commit is held that the task branch was not found to have lost
+//!   ([`PrReviewPlan::off_branch_commits`]), a `review_fix_residue` under [`HOLD_ATTEMPT`]. The
 //!   previous release cannot know the hold, but it applies, pushes and publishes
 //!   nothing while such a record stands. Its Resolve clears a record only when the
 //!   record names the Task's own branch, so this one names no branch at all
@@ -25,6 +27,8 @@
 //! [`PrReviewPlan::recovered_commits`]: crate::domain::task::PrReviewPlan::recovered_commits
 //! [`PrReviewItem::fix_commit_recovered`]: crate::domain::task::PrReviewItem::fix_commit_recovered
 //! [`PrReviewItem::fix_unproven_on_pr`]: crate::domain::task::PrReviewItem::fix_unproven_on_pr
+//! [`PrReviewPlan::off_branch_commits`]: crate::domain::task::PrReviewPlan::off_branch_commits
+//! [`PrReviewItem::fix_commit_off_branch`]: crate::domain::task::PrReviewItem::fix_commit_off_branch
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -45,9 +49,13 @@ struct Carried {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recovered_commits: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    off_branch_commits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recovered: Vec<FixRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unproven: Vec<FixRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    off_branch: Vec<FixRef>,
     /// The Task's own unresolved record, when the protective one stands in its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     residue: Option<ReviewFixResidue>,
@@ -81,6 +89,7 @@ pub(super) fn stored_form(task: &Task) -> Task {
     };
     let mut carried = Carried {
         recovered_commits: plan.held_recovered_commits(),
+        off_branch_commits: std::mem::take(&mut plan.off_branch_commits),
         ..Carried::default()
     };
     plan.recovered_commits.clear();
@@ -91,14 +100,25 @@ pub(super) fn stored_form(task: &Task) -> Task {
         if std::mem::take(&mut item.fix_unproven_on_pr) {
             carried.unproven.extend(FixRef::of(item));
         }
+        if std::mem::take(&mut item.fix_commit_off_branch) {
+            carried.off_branch.extend(FixRef::of(item));
+        }
     }
-    if let Some(held) = carried.recovered_commits.first() {
+    // A commit the branch lost is published by no push of it, and only a push
+    // of it could end the hold, so the previous release would be blocked for good.
+    let blocking: Vec<String> = carried
+        .recovered_commits
+        .iter()
+        .filter(|c| !carried.off_branch_commits.contains(c))
+        .cloned()
+        .collect();
+    if let Some(held) = blocking.first() {
         let hold = ReviewFixResidue {
             attempt_id: HOLD_ATTEMPT,
             branch: held_branch(task.branch_name.as_deref()),
             checkout_path: task.worktree_path.clone().unwrap_or_default(),
             base_head: held.clone(),
-            reason: hold_reason(&carried.recovered_commits, task.review_fix_residue.as_ref()),
+            reason: hold_reason(&blocking, task.review_fix_residue.as_ref()),
             commit_authorized: false,
             apply_scope: false,
             awaiting_commit: false,
@@ -160,11 +180,18 @@ pub(super) fn restore(task: &mut Task) -> Result<(), String> {
                 plan.recovered_commits.push(commit);
             }
         }
+        for commit in carried.off_branch_commits {
+            if !plan.off_branch_commits.contains(&commit) {
+                plan.off_branch_commits.push(commit);
+            }
+        }
         for item in &mut plan.items {
             item.fix_commit_recovered |= carried.recovered.iter().any(|f| f.names(item));
             // The previous release clears `fix_uncommitted` once it proved the fix delivered.
             item.fix_unproven_on_pr |=
                 item.fix_uncommitted && carried.unproven.iter().any(|f| f.names(item));
+            item.fix_commit_off_branch |=
+                item.fix_uncommitted && carried.off_branch.iter().any(|f| f.names(item));
         }
         // The previous release cannot clear the hold. A board without it was changed
         // by hand or written by a development build whose hold could be resolved:
