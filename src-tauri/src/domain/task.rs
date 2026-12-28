@@ -1886,17 +1886,12 @@ pub struct PrReviewPlan {
     /// it. Auto-push pushes no commit above one of these that the linked pull
     /// request does not hold. Only
     /// the backend writes it, and every save keeps what the stored plan holds, so
-    /// a copy without it cannot release the hold. Only a read that finds the commit
+    /// a copy without it cannot release the hold. A commit the branch lost stays held:
+    /// the branch can be put back on it. Only a read that finds the commit
     /// in the linked pull request's head releases it ([`PrReviewPlan::release_recovered_commits`]).
     /// The board never stores it under this name; see `config/fix_attribution.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_commits: Vec<String>,
-    /// The held commits the last reconciliation found neither on the task branch nor
-    /// in the linked pull request's head: amended or rebased away. They stay held,
-    /// because the branch can be put back on one, but the previous release is not
-    /// blocked for them (`config/fix_attribution.rs`): no push of the branch publishes them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub off_branch_commits: Vec<String>,
     /// The pull request's head commit when this plan was analyzed. Apply
     /// refuses unless the head is still this commit. `None` for every plan
     /// saved before it was recorded: such a plan is unknown and must be
@@ -1970,12 +1965,6 @@ impl PrReviewPlan {
     pub fn keep_recovered_commits_of(&mut self, prior: &PrReviewPlan) {
         for commit in prior.held_recovered_commits() {
             if !self.recovered_commits.contains(&commit) {
-                // Of a commit this copy knows, it also knows where that was last seen.
-                if prior.off_branch_commits.contains(&commit)
-                    && !self.off_branch_commits.contains(&commit)
-                {
-                    self.off_branch_commits.push(commit.clone());
-                }
                 self.recovered_commits.push(commit);
             }
         }
@@ -1985,7 +1974,6 @@ impl PrReviewPlan {
     /// person published them, so there is nothing left to hold back.
     pub fn release_recovered_commits(&mut self, published: &[String]) {
         self.recovered_commits.retain(|c| !published.contains(c));
-        self.off_branch_commits.retain(|c| !published.contains(c));
         for item in &mut self.items {
             if item.fix_commit.as_ref().is_some_and(|c| published.contains(c)) {
                 item.fix_commit_recovered = false;

@@ -139,8 +139,6 @@ fn held_task() -> Task {
     assert!(plan.items.iter().any(|i| i.fix_commit_recovered && i.fix_unproven_on_pr));
     plan.recovered_commits = plan.held_recovered_commits();
     assert!(plan.recovered_commits.len() > 1);
-    // Each of them is still on the branch, so each one blocks the previous release.
-    plan.off_branch_commits.clear();
     assert!(task.branch_name.is_some() && task.review_fix_residue.is_some());
     task
 }
@@ -253,26 +251,32 @@ fn a_fact_that_holds_nothing_back_leaves_no_protective_record() {
     assert_eq!(json(&previous[0]), json(&task));
 }
 
-/// The branch lost one held commit: only the other one blocks the previous release.
-/// With all of them lost nothing blocks it, and this release still knows every one.
+/// A held commit the branch was found to have lost still blocks the previous release:
+/// the branch can be put back on it while only that release runs. A development build
+/// wrote such a commit without the block; its board loads and is blocked at the next save.
 #[test]
-fn a_commit_the_branch_lost_does_not_block_the_previous_release() {
+fn a_commit_the_branch_lost_still_blocks_the_previous_release() {
     let (_dir, storage) = storage();
     let mut task = held_task();
     task.review_fix_residue = None;
-    let held = task.pr_review_plan.as_ref().unwrap().recovered_commits.clone();
-    for lost in [held[..1].to_vec(), held.clone()] {
-        task.pr_review_plan.as_mut().unwrap().off_branch_commits = lost.clone();
-        let previous = previous_release_reads(&saved(&storage, &task)).unwrap();
-        match previous[0].review_fix_residue_refusal() {
-            Some(refusal) => {
-                assert!(lost.len() < held.len(), "{refusal}");
-                assert!(!refusal.contains(&held[0]) && refusal.contains(&held[1]), "{refusal}");
-            }
-            None => assert_eq!(lost, held),
-        }
-        assert_eq!(json(&loaded(&storage, task.project_id)), json(&task));
-    }
+    let plan = task.pr_review_plan.as_mut().unwrap();
+    plan.items.iter_mut().for_each(|i| i.fix_commit_off_branch = i.fix_commit.is_some());
+    let held = plan.recovered_commits.clone();
+    let mut previous = previous_release_reads(&saved(&storage, &task)).unwrap();
+    let refusal = previous[0].review_fix_residue_refusal().expect("it refuses to act");
+    assert!(held.iter().all(|commit| refusal.contains(commit)), "{refusal}");
+
+    previous[0].review_fix_residue = None;
+    let carrier = &mut previous[0].pr_reply_records.last_mut().unwrap().repository;
+    let mut carried: serde_json::Value = serde_json::from_str(carrier).unwrap();
+    carried["off_branch_commits"] = serde_json::json!(held);
+    *carrier = carried.to_string();
+    let path = storage.tasks_board_files(task.project_id).remove(0);
+    std::fs::write(&path, previous_release_writes(previous)).unwrap();
+    let read = loaded(&storage, task.project_id);
+    assert_eq!(json(&read), json(&task));
+    let previous = previous_release_reads(&saved(&storage, &read)).unwrap();
+    assert!(previous[0].review_fix_residue_refusal().is_some());
 }
 
 /// Builds made before this form wrote the facts under their own names.

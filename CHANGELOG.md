@@ -61,8 +61,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   It holds after going back to 0.0.5, too. The Task board stays readable there.
   0.0.5 shows such a Task as having an unresolved fix, with the commit named,
   refuses to resolve it, and applies and publishes nothing for that Task. Return
-  to this version and use Publish to PR to release it. A commit that was amended or
-  rebased away does not block the Task there. See "Downgrading to
+  to this version and use Publish to PR to release it. Amending or
+  rebasing the commit away does not release it. See "Downgrading to
   0.0.5" in the installation guide.
 - A remote that stops answering no longer keeps a Task busy while SlashIt reads the
   pull request's branch. Each query ends after 60 seconds, or at once when the Task

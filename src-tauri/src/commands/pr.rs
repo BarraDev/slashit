@@ -1207,7 +1207,6 @@ pub async fn analyze_pr_comments(
                 last_apply: None,
                 fixed_content: Vec::new(),
                 recovered_commits: Vec::new(),
-                off_branch_commits: Vec::new(),
                 analyzed_head_oid: Some(head_oid),
                 analyzed_pr_state: pr_state,
                 analyzed_worktree_oid: Some(facts.tip),
@@ -1237,10 +1236,6 @@ pub async fn analyze_pr_comments(
             recovered_commits: prior_plan
                 .as_ref()
                 .map(PrReviewPlan::held_recovered_commits)
-                .unwrap_or_default(),
-            off_branch_commits: prior_plan
-                .as_ref()
-                .map(|p| p.off_branch_commits.clone())
                 .unwrap_or_default(),
             fixed_content: prior_plan.map(|p| p.fixed_content).unwrap_or_default(),
             analyzed_head_oid: Some(head_oid),
@@ -1283,8 +1278,6 @@ pub async fn analyze_pr_comments(
     // Held whichever pull request the stored plan was for: the branch is the same.
     let recovered_commits =
         stored_plan.as_ref().map(PrReviewPlan::held_recovered_commits).unwrap_or_default();
-    let off_branch_commits =
-        stored_plan.as_ref().map(|p| p.off_branch_commits.clone()).unwrap_or_default();
     let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
     let (mut items, raw_output) = triage_pr_comments(
         &task,
@@ -1338,7 +1331,6 @@ pub async fn analyze_pr_comments(
         last_apply: prior_plan.and_then(|p| p.last_apply),
         fixed_content,
         recovered_commits,
-        off_branch_commits,
         analyzed_head_oid: Some(head_oid),
         analyzed_pr_state: pr_state,
         analyzed_worktree_oid: Some(facts.tip),
@@ -2278,7 +2270,6 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
     content.last_apply = None;
     content.fixed_content.clear();
     content.recovered_commits.clear();
-    content.off_branch_commits.clear();
     content.human_edit_revision = 0;
     for item in &mut content.items {
         item.decision = PrReviewDecision::Fix;
@@ -3384,10 +3375,10 @@ pub async fn address_pr_review_inner(
                     // the helper committed. Any other move, such as a reset to an
                     // unrelated commit, fails the item too: the commit guard checks only
                     // the branch name and would commit onto that foreign lineage.
-                    Ok(now) => match run_cmd("git", &["merge-base", &head, &now], &working_dir).await {
-                        Ok(base) if base.trim() == head => Err(committed_itself.to_string()),
+                    Ok(now) => match is_real_ancestor(&working_dir, &head, &now).await {
+                        Ok(true) => Err(committed_itself.to_string()),
                         // Another branch is refused by the commit's own branch check.
-                        Ok(_) => match run_cmd("git", &["symbolic-ref", "-q", "HEAD"], &working_dir).await {
+                        Ok(false) => match run_cmd("git", &["symbolic-ref", "-q", "HEAD"], &working_dir).await {
                             Ok(reference) if Some(reference.trim()) == task.branch_name.as_deref().map(|b| format!("refs/heads/{b}")).as_deref() => Err(
                                 "The fix agent moved the Task branch to a commit that does not descend from the tip it started from. SlashIt does not commit or push onto that history, so this fix is not applied, and the Task Checkout stays unresolved until a person resolves it.".to_string(),
                             ),
@@ -4248,7 +4239,6 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
         for idx in found {
             plan.items[idx].fix_commit = Some(commit.to_string());
             plan.items[idx].fix_commit_recovered = true;
-            plan.off_branch_commits.retain(|c| c != commit);
             adopted = true;
         }
         plan.recovered_commits = plan.held_recovered_commits();
@@ -4330,7 +4320,7 @@ async fn linked_pr_head(
         return Err("this task has no linked pull request for its branch".to_string());
     };
     refuse_unless_own_pull_request(working_dir, branch, pr_url).await?;
-    let (destination, _) = origin_push_destination(working_dir).await?;
+    let (destination, _) = origin_push_destination(working_dir, stop).await?;
     let remote = refresh_push_branch(working_dir, branch, &destination, stop).await?;
     let tip = remote
         .tip()
@@ -5160,30 +5150,12 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         if let Err(why) = &head {
             eprintln!("[pr-review] recovered commits of task {task_uuid} stay held: {why}");
         }
-        let mut off_branch = Vec::new();
-        for commit in held {
-            let gone_from_remote = match &head {
-                Ok(head) if head.holds(&working_dir, &commit).await => {
+        if let Ok(head) = &head {
+            for commit in held {
+                if head.holds(&working_dir, &commit).await {
                     published.push(commit);
-                    continue;
                 }
-                Ok(head) => history_lacks(&working_dir, &head.tip, &commit).await,
-                // Without the remote, only an earlier answer can stand, and only while the
-                // task branch still lacks the commit: one that is back there can be
-                // pushed, so the previous release must be kept from it again.
-                Err(_) => settled.off_branch_commits.contains(&commit),
-            };
-            if gone_from_remote
-                && commit_is_unreachable_locally(&working_dir, task.branch_name.as_deref(), &commit)
-                    .await
-            {
-                off_branch.push(commit);
             }
-        }
-        if settled.off_branch_commits != off_branch {
-            // Named on the plan itself, so the save takes this answer about each.
-            settled.recovered_commits = settled.held_recovered_commits();
-            settled.off_branch_commits = off_branch;
         }
         settled.release_recovered_commits(&published);
     }
@@ -8262,7 +8234,7 @@ async fn remote_branch_relation_at(
         stop,
     )
     .await?;
-    let fetched = run_git_in(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"]).await?;
+    let fetched = query_remote(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"], stop).await?;
     if fetched != remote_tip {
         return Err(
             "The branch on GitHub moved while SlashIt was checking it, so nothing was pushed. \
@@ -8277,15 +8249,21 @@ async fn remote_branch_relation_at(
     }
 }
 
-pub(super) async fn origin_push_destination(working_dir: &str) -> Result<(String, String), String> {
+/// The one URL a push to `origin` goes to, and its identity without credentials.
+/// Bounded, and ended early once `stop` is set, like the reads of the remote it names.
+pub(super) async fn origin_push_destination(
+    working_dir: &str,
+    stop: Stop<'_>,
+) -> Result<(String, String), String> {
     let prefix = jj_git_dir_arg(working_dir)
         .await?
         .into_iter()
         .collect::<Vec<_>>();
-    let output = run_git_in(
+    let output = query_remote(
         working_dir,
         &prefix,
         &["remote", "get-url", "--push", "--all", "origin"],
+        stop,
     )
     .await?;
     let urls: Vec<_> = output
@@ -8340,7 +8318,7 @@ pub(super) async fn refresh_push_branch(
     )
     .await
     .map_err(|error| redact_urls_in(&error))?;
-    let fetched = run_git_in(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"]).await?;
+    let fetched = query_remote(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"], stop).await?;
     if fetched != head {
         return Err("The push destination branch moved while SlashIt was checking it. Nothing was pushed; try again.".into());
     }
@@ -8376,9 +8354,9 @@ async fn publish_approved_to_existing_pr(
 ) -> Result<(), String> {
     refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
     refuse_unless_still_approved(state, task_id).await?;
-    let (push_url, push_destination) = origin_push_destination(working_dir).await?;
     // Ends the remote reads before the push when the task is moved meanwhile.
     let stop = reservation.as_ref().map(|r| r.cancel_receiver());
+    let (push_url, push_destination) = origin_push_destination(working_dir, stop.as_ref()).await?;
     if let Some((pending_branch, pending_commit, pending_destination)) =
         publication::pending_approved_publication_identity(state, task_id).await
     {
@@ -8465,7 +8443,8 @@ async fn publish_approved_to_existing_pr(
     // The reads above are waits too: the approval and the cancellation are read
     // again by the gate, just before git is spawned.
     let stopped_before_push = std::sync::atomic::AtomicBool::new(false);
-    let (_, current_destination) = origin_push_destination(working_dir).await?;
+    // Not stopped early: the gate below refuses a cancelled push and settles its record.
+    let (_, current_destination) = origin_push_destination(working_dir, None).await?;
     if current_destination != push_destination {
         publication::refuse_approved_publication_before_push(
             state,
@@ -13415,25 +13394,7 @@ pub(crate) async fn commit_is_ancestor_read_only(
             "{ancestor:?} and {descendant:?} must both be full object IDs to be compared"
         ));
     }
-    // A non-colocated jj repository has no `.git` for Git to find here, so the
-    // query names the Git store behind it, as the other reads of it do.
-    let mut args: Vec<String> = jj_git_dir_arg(working_dir).await?.into_iter().collect();
-    args.extend(["merge-base", "--is-ancestor", ancestor, descendant].map(String::from));
-    let output = crate::host_process::tokio_command(program("git"))
-        .args(&args)
-        .current_dir(working_dir)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run git: {e}"))?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(format!(
-            "git could not tell whether {ancestor} is an ancestor of {descendant}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-    }
+    is_real_ancestor(working_dir, ancestor, descendant).await
 }
 
 /// [`branch_tip_read_only`] within `bound`. Expiry drops the read, and each
@@ -13750,7 +13711,6 @@ mod tests {
             last_apply: None,
             fixed_content: Vec::new(),
             recovered_commits: Vec::new(),
-            off_branch_commits: Vec::new(),
         }
     }
 
@@ -15385,7 +15345,6 @@ mod tests {
             last_apply: applied_at.map(|t| real_apply_at(t, fixed_ids, Some(true))),
             fixed_content: fixed,
             recovered_commits: Vec::new(),
-            off_branch_commits: Vec::new(),
         }
     }
 
@@ -16777,7 +16736,6 @@ mod review_plan_provenance {
             last_apply: None,
             fixed_content: Vec::new(),
             recovered_commits: Vec::new(),
-            off_branch_commits: Vec::new(),
             analyzed_head_oid: head.map(str::to_string),
             analyzed_worktree_oid: head.map(str::to_string),
             analyzed_worktree_fingerprint: None,
@@ -17379,7 +17337,6 @@ mod review_plan_provenance {
             last_apply: None,
             fixed_content: Vec::new(),
             recovered_commits: Vec::new(),
-            off_branch_commits: Vec::new(),
             analyzed_head_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_fingerprint: None,

@@ -175,13 +175,14 @@ pub async fn exact_ref(dir: &Path, refname: &str) -> Result<Option<String>, Stri
     }))
 }
 
-/// Whether the repository has the commit `oid`. Only for a full object ID.
+/// Whether the repository has the commit `oid`. Only for a full object ID. A partial
+/// clone is not let ask its remote for it, which could take forever.
 pub async fn has_commit(dir: &Path, oid: &str) -> Result<bool, String> {
     if !is_full_object_id(oid) {
         return Ok(false);
     }
     let spec = format!("{oid}^{{commit}}");
-    let ran = run(dir, &["--no-replace-objects", "cat-file", "-e", &spec], &[]).await?;
+    let ran = run(dir, &["--no-replace-objects", "cat-file", "-e", &spec], &[("GIT_NO_LAZY_FETCH", "1".to_string())]).await?;
     match ran.code {
         Some(0) => Ok(true),
         // This Git version reports an absent full object with this explicit

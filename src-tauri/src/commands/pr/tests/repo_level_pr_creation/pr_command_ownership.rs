@@ -4948,7 +4948,6 @@ async fn address_pr_review_command_never_lands_a_fabricated_success_after_anothe
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
-        off_branch_commits: Vec::new(),
     };
     let options = AddressPrReviewOptions {
         auto_push: false,
@@ -5520,7 +5519,6 @@ async fn a_cancelled_review_apply_does_not_commit_export_or_push_its_earlier_fix
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
-        off_branch_commits: Vec::new(),
     };
     let options = AddressPrReviewOptions {
         auto_push: true,
@@ -5857,7 +5855,6 @@ async fn task_with_one_fix(
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
-        off_branch_commits: Vec::new(),
     };
     (task, plan)
 }
@@ -13098,8 +13095,8 @@ async fn an_answered_fix_whose_commit_was_rewritten_away_does_not_block_auto_pus
 
 /// The commit of a fix was amended away, with Auto-push off. Reconciling says so
 /// instead of calling the fix committed, keeps its evidence, and lets it be made again.
-/// A recovered commit stays held here, but no longer blocks the previous release,
-/// which no publication could undo. Putting the branch back restores both.
+/// A recovered commit stays held, and keeps blocking the previous release: the branch
+/// can be put back on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fix_commit_amended_away_is_reported_and_can_be_made_again() {
     use crate::config::fix_attribution_tests::previous_release_reads;
@@ -13146,7 +13143,7 @@ async fn a_fix_commit_amended_away_is_reported_and_can_be_made_again() {
         assert!(item.fix_uncommitted && item.fix_effect.is_some(), "the evidence is kept: {item:?}");
         assert_eq!(item.fix_commit.as_deref(), Some(commit.as_str()));
         assert_eq!(lost.plan.held_recovered_commits().len(), usize::from(recovered));
-        assert!(!previous_is_blocked());
+        assert_eq!(previous_is_blocked(), recovered);
         let after_restart = state.storage.load_project_tasks(task.project_id).unwrap();
         assert_eq!(after_restart[0].pr_review_plan.as_ref(), Some(&lost.plan));
         let again = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
@@ -13379,9 +13376,21 @@ async fn a_push_allowed_by_the_linked_head_needs_that_head_at_its_destination() 
     assert_eq!(repo.remote_has_branch("task-branch"), Some(newer));
 }
 
+/// Which read of the push destination does not answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StalledRead {
+    /// `git remote get-url`, which names the destination.
+    Url,
+    /// The destination itself.
+    Remote,
+}
+
 /// A push destination that is not `origin`'s fetch URL and that can stop answering.
 struct StallingDestination {
     _tmp: tempfile::TempDir,
+    /// The `git` to run in place of Git, so that naming the destination can stall too.
+    git: PathBuf,
+    stalled_url: PathBuf,
     stalled: PathBuf,
     pids: PathBuf,
     services: PathBuf,
@@ -13407,22 +13416,42 @@ impl StallingDestination {
                 repo.remote
             ),
         );
+        let (shim, stalled_url) = (tmp.path().join("git"), tmp.path().join("stalled-url"));
+        write_executable(
+            &shim,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in *'remote get-url --push --all origin'*)\n\
+                   if [ -f {stalled_url:?} ]; then\n\
+                     sleep 300 &\n\
+                     echo \"$$ $!\" > {pids:?}.new && mv {pids:?}.new {pids:?}\n\
+                     wait\n\
+                   fi ;;\n\
+                 esac\n\
+                 exec git \"$@\"\n"
+            ),
+        );
         git(&repo.checkout, &["config", "protocol.ext.allow", "always"]);
         let url = format!("ext::{} %S", transport.display());
         git(&repo.checkout, &["config", "remote.origin.pushurl", &url]);
-        Self { _tmp: tmp, stalled, pids, services }
+        Self { _tmp: tmp, git: shim, stalled_url, stalled, pids, services }
     }
 
-    fn stall(&self) {
+    fn stall(&self, read: StalledRead) {
         let _ = std::fs::remove_file(&self.pids);
-        std::fs::write(&self.stalled, "").unwrap();
+        let marker = match read {
+            StalledRead::Url => &self.stalled_url,
+            StalledRead::Remote => &self.stalled,
+        };
+        std::fs::write(marker, "").unwrap();
     }
 
     fn answer(&self) {
-        std::fs::remove_file(&self.stalled).unwrap();
+        let _ = std::fs::remove_file(&self.stalled_url);
+        let _ = std::fs::remove_file(&self.stalled);
     }
 
-    /// The stalled transport and the process it started, once a query reached it.
+    /// The stalled program and the process it started, once a query reached it.
     fn stalled_pids(&self) -> Option<Vec<i32>> {
         let pids = std::fs::read_to_string(&self.pids).ok()?;
         Some(pids.split_whitespace().map(|p| p.parse().unwrap()).collect())
@@ -13472,8 +13501,14 @@ async fn a_stalled_push_destination_releases_the_task_and_pushes_nothing() {
 
     // `moved`: the Task is moved during the query, under the real deadline.
     // `published`: a person already published the commit.
-    for (moved, published) in [(false, false), (true, false), (false, true)] {
-        let case = format!("moved: {moved}, published: {published}");
+    for (read, moved, published) in [
+        (StalledRead::Url, false, false),
+        (StalledRead::Url, true, false),
+        (StalledRead::Remote, false, false),
+        (StalledRead::Remote, true, false),
+        (StalledRead::Remote, false, true),
+    ] {
+        let case = format!("{read:?}, moved: {moved}, published: {published}");
         let mut plan = plan.clone();
         if published {
             let remote = repo.remote.to_str().unwrap();
@@ -13484,14 +13519,14 @@ async fn a_stalled_push_destination_releases_the_task_and_pushes_nothing() {
         } else {
             plan.analyzed_head_oid = Some(base.clone());
         }
-        destination.stall();
+        destination.stall(read);
         let lease = executor
             .try_begin_pr_helper(task.id, crate::queue::PrHelperPurpose::Editing)
             .await
             .unwrap_or_else(|_| panic!("{case}: the Task is free"));
         let cancel_rx = lease.cancel_receiver();
         let apply = test_programs::scope(
-            [("jj", no_jj.clone())],
+            [("jj", no_jj.clone()), ("git", destination.git.clone())],
             address_pr_review_inner(
                 task.clone(),
                 worktree.to_str().unwrap().to_string(),
@@ -13547,13 +13582,12 @@ async fn a_stalled_push_destination_releases_the_task_and_pushes_nothing() {
     assert_eq!(repo.remote_has_branch("task-branch"), Some(pinned));
 }
 
-/// A recovered commit was amended away, so the previous release is not blocked. The
-/// commit then comes back to the branch while the pull request's push destination does
-/// not answer. Whether it is published is unknown, so the hold is not released, and the
-/// previous release is blocked again. The control: once the destination answers and the
-/// linked head has the commit, both end.
+/// A recovered commit was amended away and nobody published it. The previous release
+/// stays blocked, because the Task branch can be put back on the commit while only that
+/// release runs, and it would push it. That holds whether or not the push destination
+/// answers. The control: once the linked head has the commit, the block ends.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unreadable_destination_does_not_leave_a_returned_commit_to_the_previous_release() {
+async fn a_commit_the_branch_lost_is_never_left_to_the_previous_release() {
     use crate::config::fix_attribution_tests::previous_release_reads;
     use crate::worktree::remote_read::TEST_DEADLINE;
 
@@ -13570,41 +13604,56 @@ async fn an_unreadable_destination_does_not_leave_a_returned_commit_to_the_previ
     plan.items[0].fix_commit = None;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan).await.unwrap();
     let board = state.storage.tasks_board_files(task.project_id).remove(0);
-    let previous_is_blocked = || {
+    let previous_refusal = || {
         let tasks = previous_release_reads(&std::fs::read_to_string(&board).unwrap()).unwrap();
-        tasks.iter().any(|t| t.id == task.id && t.review_fix_residue.is_some())
+        tasks.iter().find(|t| t.id == task.id).unwrap().review_fix_residue_refusal()
     };
     let destination = StallingDestination::install(&repo);
-    let stalled_read = || {
-        destination.stall();
-        TEST_DEADLINE.scope(
-            std::time::Duration::from_secs(2),
-            reconcile_pr_review_fixes_inner(&state, task.id),
-        )
-    };
 
     reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
-    assert!(previous_is_blocked());
+    assert!(previous_refusal().unwrap().contains(&recovered));
     git(&worktree, &["commit", "-q", "--amend", "-m", "amended"]);
     let lost = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
-    assert_eq!(lost.plan.off_branch_commits, [recovered.clone()]);
-    assert!(!previous_is_blocked());
+    assert!(lost.refusal.is_none() && lost.plan.items[0].fix_commit_off_branch, "{lost:?}");
+    assert!(previous_refusal().unwrap().contains(&recovered));
 
-    let still_lost = stalled_read().await.unwrap().unwrap();
-    assert_eq!(still_lost.plan.off_branch_commits, [recovered.clone()], "nothing contradicts it");
-    destination.answer();
-
+    // The ref returns, and the board is only read by the previous release from here.
     git(&worktree, &["reset", "-q", "--hard", &recovered]);
-    let back = stalled_read().await.unwrap().unwrap();
-    assert!(back.plan.off_branch_commits.is_empty(), "{back:?}");
+    assert!(previous_refusal().unwrap().contains(&recovered));
+
+    destination.stall(StalledRead::Remote);
+    let deadline = std::time::Duration::from_secs(2);
+    let back = TEST_DEADLINE
+        .scope(deadline, reconcile_pr_review_fixes_inner(&state, task.id))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(back.plan.held_recovered_commits(), [recovered]);
-    assert!(previous_is_blocked());
+    assert!(previous_refusal().is_some());
     destination.answer();
 
     git(&worktree, &["push", "-q", repo.remote.to_str().unwrap(), "task-branch"]);
     let released = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
     assert!(released.plan.held_recovered_commits().is_empty(), "{released:?}");
-    assert!(!previous_is_blocked());
+    assert!(previous_refusal().is_none());
+}
+
+/// Whether an approved commit was rewritten is asked of the commits themselves.
+#[tokio::test]
+async fn approval_coverage_ignores_a_false_parent() {
+    for shown_by in [FalseParent::ReplaceRef, FalseParent::Graft] {
+        let repo = RepoFixture::new();
+        let commit = |message: &str| {
+            git(&repo.checkout, &["commit", "-q", "--allow-empty", "-m", message]);
+            git(&repo.checkout, &["rev-parse", "HEAD"])
+        };
+        let (base, approved, tip) = (commit("base"), commit("approved"), commit("tip"));
+        shown_by.show(&repo, &tip, &base);
+        assert!(!git(&repo.checkout, &["rev-list", &tip]).contains(&approved), "{shown_by:?}");
+        let dir = repo.checkout.to_str().unwrap();
+        assert_eq!(commit_is_ancestor_read_only(dir, &approved, &tip).await, Ok(true));
+        assert_eq!(commit_is_ancestor_read_only(dir, &tip, &approved).await, Ok(false));
+    }
 }
 
 /// How this repository shows a commit with another parent than it has.
@@ -13634,7 +13683,7 @@ impl FalseParent {
 
 /// A replace ref or graft hides a recovered commit from the history above it. A push
 /// sends the real commits, so the commit still holds Auto-push back, and it is not taken
-/// for one the branch lost: the previous release stays blocked. The control: with the
+/// for one the branch lost. The previous release stays blocked. The control: with the
 /// same false history in place, a published commit allows the push of what is above it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_false_parent_does_not_hide_a_recovered_commit_from_a_push() {
@@ -13673,7 +13722,6 @@ async fn a_false_parent_does_not_hide_a_recovered_commit_from_a_push() {
 
         let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
         assert!(read.refusal.is_none(), "{shown_by:?}: {read:?}");
-        assert!(read.plan.off_branch_commits.is_empty(), "{shown_by:?}: {read:?}");
         assert!(!read.plan.items[0].fix_commit_off_branch, "{shown_by:?}: {read:?}");
         let board = state.storage.tasks_board_files(task.project_id).remove(0);
         let old = previous_release_reads(&std::fs::read_to_string(&board).unwrap()).unwrap();

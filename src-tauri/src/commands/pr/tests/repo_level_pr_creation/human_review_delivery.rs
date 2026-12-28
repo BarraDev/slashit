@@ -1135,7 +1135,6 @@ async fn discussing_a_removed_projects_review_questions_makes_no_github_call() {
         last_apply: None,
         fixed_content: Vec::new(),
         recovered_commits: Vec::new(),
-        off_branch_commits: Vec::new(),
         analyzed_head_oid: None,
         analyzed_worktree_oid: None,
         analyzed_worktree_fingerprint: None,
@@ -3338,7 +3337,7 @@ async fn a_pending_record_whose_push_landed_is_settled_without_pushing() {
     let _mock = MockGh::setup(PR_URL, r#"{"state":"OPEN"}"#);
     let (state, _tmp) = build_test_state().await;
     let task_id = approved_task_for_push(&repo, &state, "task-pending-landed", &sha).await;
-    let destination = origin_push_destination(repo.checkout.to_str().unwrap())
+    let destination = origin_push_destination(repo.checkout.to_str().unwrap(), None)
         .await
         .expect("the push destination")
         .1;

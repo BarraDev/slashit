@@ -459,7 +459,6 @@ pub(super) fn full_task(project_id: Uuid) -> Task {
         }),
         fixed_content: vec![FixedContent { comment_id: 1, fingerprint: "print".into() }],
         recovered_commits: vec![commit('d')],
-        off_branch_commits: vec![commit('d')],
     });
     task.activity = every_activity_kind()
         .into_iter()

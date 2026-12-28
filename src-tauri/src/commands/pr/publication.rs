@@ -464,7 +464,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
     pr_url: &str,
 ) -> Result<(), String> {
     let working_dir = resolve_repository_dir(state, task_id).await?;
-    let (push_url, configured_destination) = origin_push_destination(&working_dir).await?;
+    let (push_url, configured_destination) = origin_push_destination(&working_dir, None).await?;
     let existing = state
         .task
         .tasks
@@ -868,9 +868,9 @@ async fn publish(
     if replay == Replay::AlreadyPublished {
         return Ok(existing.expect("replay names an existing record"));
     }
-    let (push_url, push_destination) = origin_push_destination(&working_dir).await?;
     // Ends the remote reads before the push when the task is moved meanwhile.
     let stop = lease.as_ref().map(|l| l.cancel_receiver());
+    let (push_url, push_destination) = origin_push_destination(&working_dir, stop.as_ref()).await?;
 
     if replay == Replay::MustReconcile {
             let record = existing.expect("replay names an existing record");
@@ -982,7 +982,7 @@ async fn publish(
         let (open, head_branch, own) = observe_pull_request(&working_dir, &branch, pr_url)
             .await
             .map_err(|e| format!("the pull request could not be read again before the push, so nothing was pushed: {e}"))?;
-        let (_, current_destination) = origin_push_destination(&working_dir)
+        let (_, current_destination) = origin_push_destination(&working_dir, stop.as_ref())
             .await
             .map_err(|e| format!("the push destination could not be rechecked before publication: {e}"))?;
         if current_destination != push_destination {
@@ -1024,7 +1024,8 @@ async fn publish(
     };
     // The push itself requires the remote branch to still be the inspected head,
     // so a move after the re-read above is refused rather than pushed over.
-    let (_, current_destination) = origin_push_destination(&working_dir).await?;
+    // Not stopped early: the gate above refuses a cancelled push and settles its record.
+    let (_, current_destination) = origin_push_destination(&working_dir, None).await?;
     if current_destination != push_destination {
         record.state = PublicationState::Refused {
             reason: "The push destination changed before publication. Nothing was pushed; confirm the publication again.".into(),
@@ -1347,7 +1348,6 @@ mod orchestration {
                 last_apply: None,
                 fixed_content: Vec::new(),
                 recovered_commits: Vec::new(),
-                off_branch_commits: Vec::new(),
             };
             let mut tasks = self.state.task.tasks.write().await;
             tasks.get_mut(&self.task_id).unwrap().pr_review_plan = Some(plan);
@@ -2552,6 +2552,7 @@ mod orchestration {
         let c1 = fx.commit("one");
         let (_, original_destination) = super::origin_push_destination(
             fx.checkout.to_str().unwrap(),
+            None,
         )
         .await
         .unwrap();
@@ -2600,7 +2601,7 @@ mod orchestration {
         );
         git(&fx.checkout, &["remote", "set-url", "--add", "--push", "origin", extra.to_str().unwrap()]);
 
-        let error = super::origin_push_destination(fx.checkout.to_str().unwrap())
+        let error = super::origin_push_destination(fx.checkout.to_str().unwrap(), None)
             .await
             .unwrap_err();
 
@@ -2612,7 +2613,7 @@ mod orchestration {
         let fx = fixture().await;
         let c1 = fx.commit("one");
         git(&fx.checkout, &["push", "-q", "origin", &format!("{c1}:refs/heads/{BRANCH}")]);
-        let (_, destination) = super::origin_push_destination(fx.checkout.to_str().unwrap()).await.unwrap();
+        let (_, destination) = super::origin_push_destination(fx.checkout.to_str().unwrap(), None).await.unwrap();
         let mut pending = pending_record(&fx, &c1, &fx.base);
         pending.push_destination = Some(destination);
         fx.leave_record(pending).await;
@@ -2620,7 +2621,7 @@ mod orchestration {
         let record = publish(&fx.state, fx.task_id, BRANCH, &c1, PR).await.unwrap();
 
         assert_eq!(record.state, PublicationState::Published {});
-        assert_eq!(record.push_destination, super::origin_push_destination(fx.checkout.to_str().unwrap()).await.ok().map(|(_, id)| id));
+        assert_eq!(record.push_destination, super::origin_push_destination(fx.checkout.to_str().unwrap(), None).await.ok().map(|(_, id)| id));
         assert_eq!(fx.remote_head().as_deref(), Some(c1.as_str()));
     }
 
