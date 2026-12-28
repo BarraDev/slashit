@@ -207,12 +207,38 @@ async fn created(record: impl FnOnce(&str) -> Option<ReviewRecord>) -> Created {
     .await
 }
 
+/// What reading the pull request back answers.
+fn view_answer(head: &str, body: &str) -> String {
+    serde_json::json!({ "headRefOid": head, "body": body }).to_string()
+}
+
 /// [`created`], with `prepare` free to leave anything where the record is kept.
 async fn created_with(prepare: impl FnOnce(&crate::AppState, Uuid, &str)) -> Created {
+    created_reading_back(prepare, |_| None).await
+}
+
+/// [`created_with`], where `read_back` is GitHub's answer when the pull request
+/// is read back. `None` leaves it unreadable.
+async fn created_reading_back(
+    prepare: impl FnOnce(&crate::AppState, Uuid, &str),
+    read_back: impl FnOnce(&str) -> Option<String>,
+) -> Created {
     let _guard = PATH_LOCK.lock().await;
     let repo = RepoFixture::new();
     let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
-    let mock = MockGh::setup(URL, r#"{"state":"OPEN"}"#);
+    let views = tempfile::tempdir().expect("tempdir");
+    let view = views.path().join("view.json");
+    if let Some(answer) = read_back(&tip) {
+        std::fs::write(&view, answer).unwrap();
+    }
+    let mock = MockGh::setup_answering(
+        URL,
+        r#"{"state":"OPEN"}"#,
+        &[(
+            format!("pr view {URL} --json headRefOid,body"),
+            format!("cat '{}'", view.display()),
+        )],
+    );
     let (app, id, _tmp) = seeded(&repo).await;
     let state = app.state::<crate::AppState>();
     state.task.tasks.write().await.get_mut(&id).unwrap().pr_description =
@@ -229,24 +255,59 @@ async fn created_with(prepare: impl FnOnce(&crate::AppState, Uuid, &str)) -> Cre
     Created { tip, body: body.to_string(), notices }
 }
 
+/// The body a new pull request is given for a record of `tip`.
+fn body_with_record(tip: &str) -> String {
+    format!(
+        "Adds the feature.\n\n## Async-safety review record\n\nReviewed commit: {tip}\n\nThis \
+         record is evidence. It is not an approval, and does not by itself show an \
+         independent review.\n\n```text\n{}\n```",
+        complete()
+    )
+}
+
+/// A new pull request for a branch with a record, read back as `read_back`
+/// answers for the published commit.
+async fn created_and_read_back(read_back: impl FnOnce(&str) -> Option<String>) -> Created {
+    created_reading_back(|state, id, tip| store(state, id, &record_for(tip)), read_back).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_pull_request_carries_the_record_of_the_published_commit() {
     let plain = created(|_| None).await;
     assert_eq!(plain.body, "Adds the feature.");
-    let with = created(|tip| Some(record_for(tip))).await;
-    let expected = format!(
-        "Adds the feature.\n\n## Async-safety review record\n\nReviewed commit: {}\n\nThis \
-         record is evidence. It is not an approval, and does not by itself show an \
-         independent review.\n\n```text\n{}\n```",
-        with.tip,
-        complete()
-    );
-    assert_eq!(with.body, expected);
+    assert!(plain.notices.is_empty(), "{:?}", plain.notices);
+    let with = created_and_read_back(|tip| {
+        Some(view_answer(tip, &body_with_record(tip).replace('\n', "\r\n")))
+    })
+    .await;
+    assert_eq!(with.body, body_with_record(&with.tip));
     assert!(with.notices.is_empty(), "{:?}", with.notices);
 }
 
+/// A pull request URL alone does not show that the record arrived, for example
+/// when another creator opened it while this request failed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_record_of_another_commit_is_left_out_reported_and_blocks_nothing() {
+async fn a_pull_request_read_back_without_the_section_or_head_is_not_taken_as_confirmed() {
+    let missing = created_and_read_back(|tip| Some(view_answer(tip, "Adds the feature."))).await;
+    let other = "b".repeat(40);
+    let moved =
+        created_and_read_back(|tip| Some(view_answer(&other, &body_with_record(tip)))).await;
+    let unread = created_and_read_back(|_| None).await;
+
+    for (result, expected) in [
+        (missing, "Add it by hand"),
+        (moved, "do not add it unless the head is"),
+        (unread, "could not be read back"),
+    ] {
+        let [notice] = result.notices.as_slice() else {
+            panic!("one notice: {:?}", result.notices);
+        };
+        assert!(notice.contains(expected) && notice.contains(&result.tip), "{notice}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_of_another_commit_is_left_out_not_offered_and_blocks_nothing() {
     let other = "a".repeat(40);
     let result = created(|_| Some(record_for(&other))).await;
     assert_eq!(result.body, "Adds the feature.");
@@ -254,19 +315,46 @@ async fn a_record_of_another_commit_is_left_out_reported_and_blocks_nothing() {
         panic!("one notice: {:?}", result.notices);
     };
     assert!(notice.contains(&other) && notice.contains(&result.tip), "{notice}");
+    assert!(notice.contains("Do not add it"), "{notice}");
 }
 
+/// Within GitHub's character limit, but more than one argument of `gh` can
+/// hold: 40,000 characters of four bytes each.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_record_too_long_for_the_new_pull_request_is_left_out_and_reported() {
-    let result = created(|tip| {
-        Some(ReviewRecord { text: "r".repeat(65_500), ..record_for(tip) })
-    })
+async fn a_multibyte_record_too_large_to_send_is_left_out_and_blocks_nothing() {
+    let result = created_reading_back(
+        |state, id, tip| {
+            let text = "\u{1F512}".repeat(40_000);
+            store(state, id, &ReviewRecord { text, ..record_for(tip) });
+        },
+        |tip| Some(view_answer(tip, "Adds the feature.")),
+    )
     .await;
     assert_eq!(result.body, "Adds the feature.");
     let [notice] = result.notices.as_slice() else {
         panic!("one notice: {:?}", result.notices);
     };
-    assert!(notice.contains("too long"), "{notice}");
+    assert!(notice.contains("too large"), "{notice}");
+}
+
+/// The record is checked again against the repository it is published from,
+/// which may not be the one it was attached against.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_naming_a_private_location_is_not_published() {
+    let result = created_reading_back(
+        |state, id, tip| {
+            let text = complete().replacen("stated", "see slashit-private/notes", 1);
+            store(state, id, &ReviewRecord { text, ..record_for(tip) });
+        },
+        |tip| Some(view_answer(tip, "Adds the feature.")),
+    )
+    .await;
+    assert_eq!(result.body, "Adds the feature.");
+    let [notice] = result.notices.as_slice() else {
+        panic!("one notice: {:?}", result.notices);
+    };
+    assert!(notice.contains("do not add it as it is"), "{notice}");
+    assert!(!notice.contains("slashit-private"), "{notice}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -303,6 +391,7 @@ async fn an_unreadable_record_blocks_no_pull_request_and_is_reported() {
         panic!("one notice: {:?}", result.notices);
     };
     assert!(notice.contains("Failed to parse review record"), "{notice}");
+    assert!(notice.contains(URL), "{notice}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

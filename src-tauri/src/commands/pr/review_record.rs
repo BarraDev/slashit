@@ -5,51 +5,149 @@
 //! A new pull request includes the record when it is for the commit being
 //! published. The description of a pull request that already exists is never
 //! edited: GitHub offers no conditional update, so an edit could overwrite a
-//! concurrent one. The person is told instead. Nothing here reads or writes the Human Review record.
+//! concurrent one. A pull request URL does not show that the record arrived, so
+//! the pull request is read back, and the person is told unless it is at the
+//! record's commit and carries its section. Nothing here reads or writes the
+//! Human Review record.
 
 use super::*;
 use crate::domain::review_record::{validate, ReviewRecord};
 
-/// GitHub's limit for a pull request description.
-const BODY_LIMIT: usize = 65_536;
+/// The largest description this attaches a record to, in bytes. GitHub's limit
+/// is 65,536 characters, and the description is one argument of `gh`, which a
+/// larger one cannot start: Linux refuses an argument over 131,072 bytes, and
+/// Windows a command line over 32,767 UTF-16 units.
+const BODY_LIMIT: usize = if cfg!(windows) { 30_000 } else { 65_536 };
 
-/// Told to the person when this request leaves a record out of a pull request.
+/// Told to the person when a record is not confirmed in a pull request.
 const OMITTED_EVENT: &str = "pr-review-record-omitted";
 
+/// Whether the record's text names a private location of the repository it
+/// would be published from.
+fn names_private_location(record: &ReviewRecord, repo_dir: &str, task: &Task) -> bool {
+    description::private_markers(repo_dir, task).iter().any(|m| record.text.contains(m.as_str()))
+}
+
 /// The new pull request's description with the record, or why it is left out.
-pub(super) fn add_to_new_body(record: &ReviewRecord, body: &str) -> Result<String, String> {
+/// `repo_dir` is the repository the pull request is opened from.
+pub(super) fn add_to_new_body(
+    record: &ReviewRecord,
+    body: &str,
+    repo_dir: &str,
+    task: &Task,
+) -> Result<String, String> {
+    if names_private_location(record, repo_dir, task) {
+        return Err("it names a private location".to_string());
+    }
+    // An argument holding NUL cannot be passed to `gh` at all.
+    if record.text.contains('\0') {
+        return Err("it holds a NUL character".to_string());
+    }
     let updated = record.append_to(body);
-    if updated.chars().count() > BODY_LIMIT {
-        return Err("the description with it is too long for GitHub".to_string());
+    if updated.len() > BODY_LIMIT {
+        return Err("the description with it is too large to send".to_string());
     }
     Ok(updated)
 }
 
-pub(super) fn report_omitted(state: &crate::AppState, pr_url: &str, reason: &str) {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishedBody {
+    head_ref_oid: String,
+    body: String,
+}
+
+async fn read_published(repo_dir: &str, pr_url: &str) -> Result<PublishedBody, String> {
+    let args = ["pr", "view", pr_url, "--json", "headRefOid,body"];
+    let answer = tokio::time::timeout(COVERAGE_READ_BOUND, run_query("gh", &args, repo_dir))
+        .await
+        .map_err(|_| "GitHub did not answer in time".to_string())??;
+    serde_json::from_str(&answer).map_err(|e| format!("GitHub's answer could not be read: {e}"))
+}
+
+/// Tell the person when the pull request is not confirmed to carry the Task's
+/// record at the record's commit. Silent when the Task has no record, or when
+/// the pull request is read back at that commit with the record's section.
+///
+/// `published` is the commit this request put on the branch, when it did, and
+/// `left_out` is why a new pull request was not sent the record.
+pub(super) async fn report(
+    state: &crate::AppState,
+    task_id: Uuid,
+    repo_dir: &str,
+    pr_url: &str,
+    published: Option<&str>,
+    left_out: Option<String>,
+) {
     use crate::events::EventSinkExt;
-    let message =
-        format!("{pr_url} was opened without the async-safety review record: {reason}.");
+    let problem = match load(state, task_id) {
+        Ok(None) => return,
+        Err(e) => format!("its async-safety review record was not added: {e}"),
+        Ok(Some(record)) => {
+            let found = unconfirmed(state, task_id, repo_dir, pr_url, published, &record).await;
+            match (found, left_out) {
+                (None, _) => return,
+                (Some(problem), Some(reason)) => {
+                    format!("{problem} It was left out when opening it: {reason}.")
+                }
+                (Some(problem), None) => problem,
+            }
+        }
+    };
+    let message = format!("{pr_url} is open, but {problem}");
     eprintln!("[pr] {message}");
     state.events().emit(OMITTED_EVENT, &message);
 }
 
-/// Say that a pull request which already existed was not given the Task's
-/// record. Silent when the Task has none.
-pub(super) fn report_existing(state: &crate::AppState, task_id: Uuid, pr_url: &str) {
-    use crate::events::EventSinkExt;
-    let reason = match load(state, task_id) {
-        Ok(None) => return,
-        Ok(Some(record)) => format!(
-            "The async-safety review record attached for commit {} was not added by this \
-             request. If the description does not already carry it, add it by hand.",
-            record.commit
-        ),
-        Err(e) => format!("The async-safety review record was not added: {e}"),
+/// Why `record` is not confirmed in the pull request, if it is not. A record is
+/// only ever offered for adding by hand to the commit it is about.
+async fn unconfirmed(
+    state: &crate::AppState,
+    task_id: Uuid,
+    repo_dir: &str,
+    pr_url: &str,
+    published: Option<&str>,
+    record: &ReviewRecord,
+) -> Option<String> {
+    let commit = &record.commit;
+    if let Some(published) = published.filter(|p| p != commit) {
+        return Some(format!(
+            "the attached async-safety review record is for commit {commit}, not the published \
+             {published}. Do not add it to this pull request; review {published} and attach its \
+             record."
+        ));
+    }
+    let found = match read_published(repo_dir, pr_url).await {
+        Ok(found) => found,
+        Err(e) => {
+            return Some(format!(
+                "it could not be read back, so it is not known whether it carries the \
+                 async-safety review record for commit {commit}: {e}."
+            ))
+        }
     };
-    let message =
-        format!("{pr_url} already existed, so its description was not changed. {reason}");
-    eprintln!("[pr] {message}");
-    state.events().emit(OMITTED_EVENT, &message);
+    if found.head_ref_oid != *commit {
+        return Some(format!(
+            "its head is {}, and the attached async-safety review record is for commit {commit}. \
+             The record is not confirmed for that head, so do not add it unless the head is \
+             {commit}.",
+            found.head_ref_oid
+        ));
+    }
+    if found.body.replace("\r\n", "\n").contains(&record.section()) {
+        return None;
+    }
+    let task = state.task.tasks.read().await.get(&task_id).cloned();
+    let advice = match task {
+        Some(task) if names_private_location(record, repo_dir, &task) => {
+            "The record names a private location, so do not add it as it is."
+        }
+        _ => "Add it by hand.",
+    };
+    Some(format!(
+        "its description does not carry the async-safety review record for its head {commit}. \
+         {advice}"
+    ))
 }
 
 /// The stored record. One that cannot be read is never overwritten, since a
@@ -124,33 +222,37 @@ async fn attach(
     text: &str,
 ) -> Result<ReviewRecord, String> {
     let text = validate(text)?;
-    let dir = resolve_repository_dir(state, task_id).await?;
     let _lease = crate::commands::project::lease_active_task(state, task_id).await?;
     // A delivery in flight has already read the record it publishes.
     refuse_while_owned(state, task_id)?;
     let task = state.task.tasks.read().await.get(&task_id).cloned().ok_or("Task not found")?;
-    if description::private_markers(&dir, &task).iter().any(|m| text.contains(m.as_str())) {
+    // One resolution, so the privacy check and the commit check are about the
+    // same repository even if the Project is relinked meanwhile.
+    let dir = resolve_repository_dir(state, task_id).await?;
+    let branch = task.branch_name.clone().ok_or("This task has no branch recorded.")?;
+    let record = ReviewRecord {
+        commit: commit.to_string(),
+        text,
+        attached_at: chrono::Utc::now(),
+    };
+    if names_private_location(&record, &dir, &task) {
         return Err("The review record names a private location, and it is published. Remove it \
                     and attach again."
             .to_string());
     }
-    if task_branch_tip_read_only(state, task_id).await?.as_deref() != Some(commit) {
+    let tip = branch_tip_read_bounded(&dir, &branch, COVERAGE_READ_BOUND).await?;
+    if tip.as_deref() != Some(commit) {
         return Err("The Task's branch is not at the commit this record is for, so nothing was \
                     attached."
             .to_string());
     }
     // An earlier commit's review is not relabelled as this one's.
     let previous = load(state, task_id)?;
-    if previous.is_some_and(|r| r.commit != commit && r.text == text) {
+    if previous.is_some_and(|r| r.commit != commit && r.text == record.text) {
         return Err("This is the record of an earlier commit, unchanged, so it was not attached. \
                     Review this commit and update the record."
             .to_string());
     }
-    let record = ReviewRecord {
-        commit: commit.to_string(),
-        text,
-        attached_at: chrono::Utc::now(),
-    };
     state.storage.save_review_record(task_id, &record).map_err(|e| format!("{e:#}"))?;
     Ok(record)
 }

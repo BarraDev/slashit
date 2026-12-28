@@ -140,7 +140,7 @@ pub async fn apply(
     }
     drop(repositories_r);
 
-    let (project, tasks, normalization, repository_remote) =
+    let (project, tasks, mut normalization, repository_remote) =
         materialize(decoded.payload).map_err(ApplyError::Bundle)?;
     let project_name = project.name.clone();
     let task_count = tasks.len() as u32;
@@ -160,6 +160,19 @@ pub async fn apply(
             return Err(ApplyError::Failed(format!(
                 "the state of Project {project_id} could not be read, so nothing was imported: {e:#}"
             )))
+        }
+    }
+
+    // An import keeps Task ids. A review record still on disk under one was not
+    // in the bundle, so the imported Task must not show it.
+    for task in &tasks {
+        match live.storage.set_aside_review_record(task.id) {
+            Ok(false) => {}
+            Ok(true) => normalization.push(Normalization {
+                task_id: task.id,
+                reason: "leftover_review_record_set_aside",
+            }),
+            Err(e) => return Err(ApplyError::Failed(format!("{e:#}, so nothing was imported"))),
         }
     }
 

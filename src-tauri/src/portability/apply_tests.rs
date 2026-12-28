@@ -1519,3 +1519,38 @@ async fn an_import_whose_configuration_is_not_confirmed_keeps_its_record() {
         vec![project_id()]
     );
 }
+
+/// An import keeps Task ids, so a record left on disk under one must not become
+/// the imported Task's evidence.
+#[tokio::test]
+async fn a_leftover_review_record_is_set_aside_and_not_attached_to_the_imported_task() {
+    let (source_tmp, source) = test_ctx().await;
+    seed(&source, None, &fixture_tasks()).await;
+    let bytes = exported_bytes(&source, &source_tmp).await;
+    let task_id = bundle::decode(&bytes).unwrap().payload.tasks[0].id;
+    let (_target_tmp, target) = test_ctx().await;
+    let record = crate::domain::review_record::ReviewRecord {
+        commit: "a".repeat(40),
+        text: "left behind".to_string(),
+        attached_at: chrono::Utc::now(),
+    };
+    target.storage.save_review_record(task_id, &record).unwrap();
+    let file = target.storage.paths().review_record_file(task_id);
+    let records = file.parent().unwrap().to_path_buf();
+
+    let report = apply::apply(live(&target), &bytes, &checksum_of(&bytes))
+        .await
+        .expect("import");
+
+    assert!(target.storage.load_review_record(task_id).unwrap().is_none());
+    assert!(report
+        .normalization
+        .iter()
+        .any(|n| n.task_id == task_id && n.reason == "leftover_review_record_set_aside"));
+    let kept: Vec<_> = fs::read_dir(records).unwrap().map(|e| e.unwrap().path()).collect();
+    let [kept] = kept.as_slice() else {
+        panic!("one file: {kept:?}");
+    };
+    assert_eq!(kept.extension().unwrap(), "orphaned");
+    assert!(fs::read_to_string(kept).unwrap().contains("left behind"));
+}

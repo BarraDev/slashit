@@ -8131,7 +8131,9 @@ async fn create_pr_reserved(
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
         }
-        review_record::report_existing(state, task_uuid, &existing_pr_url);
+        let published = publish_tip.as_deref().filter(|_| approved_delivery);
+        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, published, None)
+            .await;
         // Classified rather than flattened. A cleanup this refused is a task that
         // is simply not finished, and the refusal is already persisted onto its
         // card as `error_message`; the pull request is real either way and the
@@ -8279,7 +8281,8 @@ async fn create_pr_reserved(
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
         }
-        review_record::report_existing(state, task_uuid, &existing_pr_url);
+        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, Some(&commit), None)
+            .await;
         // Classified rather than flattened. A cleanup this refused is a task that
         // is simply not finished, and the refusal is already persisted onto its
         // card as `error_message`; the pull request is real either way and the
@@ -8337,6 +8340,8 @@ async fn create_pr_reserved(
         eprintln!("[pr] pull request repository unknown, so no Issue is closed: {e}");
         String::new()
     });
+    // For the review record's privacy check, read before the re-check below.
+    let record_task = state.task.tasks.read().await.get(&task_uuid).cloned();
     #[cfg(test)]
     after_slug_hook::run(&working_dir);
     // The lookup is a `gh` call, so an approval can be withdrawn or a
@@ -8353,18 +8358,19 @@ async fn create_pr_reserved(
     match state.storage.load_review_record(task_uuid) {
         Ok(None) => {}
         Ok(Some(record)) if record.commit == attempt.commit => {
-            match review_record::add_to_new_body(&record, &pr_body) {
+            let added = record_task
+                .as_ref()
+                .ok_or_else(|| "Task not found".to_string())
+                .and_then(|task| {
+                    review_record::add_to_new_body(&record, &pr_body, &working_dir, task)
+                });
+            match added {
                 Ok(body) => pr_body = body,
                 Err(e) => record_omitted = Some(e),
             }
         }
-        Ok(Some(record)) => {
-            record_omitted = Some(format!(
-                "it is for commit {}, and the pull request was opened for {}",
-                record.commit, attempt.commit
-            ));
-        }
-        Err(e) => record_omitted = Some(format!("{e:#}")),
+        // Another commit's record, or one that cannot be read: `report` says so.
+        Ok(Some(_)) | Err(_) => {}
     }
     let mut create_args = vec![
         "pr", "create", "--title", &pr_title, "--body", &pr_body, "--head", &branch,
@@ -8379,9 +8385,10 @@ async fn create_pr_reserved(
         }
     };
 
-    if let Some(reason) = record_omitted {
-        review_record::report_omitted(state, &pr_url, &reason);
-    }
+    // After a failed create, the URL may be another creator's pull request,
+    // which never received the body assembled here.
+    let commit = Some(attempt.commit.as_str());
+    review_record::report(state, task_uuid, &working_dir, &pr_url, commit, record_omitted).await;
 
     if let Some(authorized) = exact {
         authorized.reached(PublicationReach::PullRequest(pr_url.clone()));

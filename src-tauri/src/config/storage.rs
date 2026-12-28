@@ -531,6 +531,24 @@ impl Storage {
         Ok(())
     }
 
+    /// Keep a record left behind for `task_id` from being read as the record of
+    /// a new Task with that id: rename it, without deleting or replacing
+    /// anything. Returns whether there was one.
+    pub fn set_aside_review_record(&self, task_id: Uuid) -> Result<bool> {
+        let path = self.paths.review_record_file(task_id);
+        let aside = path.with_extension(format!("{}.orphaned", Uuid::new_v4()));
+        match fs::rename(&path, &aside) {
+            Ok(()) => {
+                eprintln!("Warning: a review record left by an earlier Task was set aside as {aside:?}");
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("Failed to set aside review record {path:?}"))
+            }
+        }
+    }
+
     /// Best effort: a record left behind belongs to no Task and is never read.
     pub fn delete_review_record(&self, task_id: Uuid) {
         let path = self.paths.review_record_file(task_id);

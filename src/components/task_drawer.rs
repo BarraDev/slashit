@@ -566,6 +566,16 @@ pub fn TaskDrawer(
         issue_address.with(|address| drawer_holds_unsaved_text(review_unsaved.get(), record_unsaved.get(), address))
     });
 
+    // A dependency link opens another Task, so it is held back like a step.
+    let dependency_blocked = RwSignal::new(false);
+    let open_dependency = Callback::new(move |id: Uuid| {
+        if unsaved.get_untracked() {
+            dependency_blocked.set(true);
+        } else {
+            on_open.run(id);
+        }
+    });
+
     // Focus the drawer when it opens, so Escape closes it without a click.
     let drawer_ref = NodeRef::<leptos::html::Aside>::new();
     Effect::new(move |_| {
@@ -758,8 +768,13 @@ pub fn TaskDrawer(
                     {move || task.get().map(|t| view! { <TaskSummary task=t /> })}
 
                     {move || task.get().filter(|t| !t.dependencies.is_empty()).map(|t| view! {
-                        <DependencyList task=t tasks=tasks on_open=on_open />
+                        <DependencyList task=t tasks=tasks on_open=open_dependency />
                     })}
+                    <Show when=move || dependency_blocked.get() && unsaved.get()>
+                        <p data-testid="task-drawer-dependency-unsaved" role="alert" class="text-xs text-amber-200">
+                            "Text here is not sent yet (a Request Changes draft, a review record or a GitHub issue address). Send it or clear it to open that Task; nothing was discarded."
+                        </p>
+                    </Show>
 
                     // The GitHub Issues this task links. Kept mounted while the task exists, so a typed address survives a poll.
                     <Show when=move || task.with(|t| t.is_some())>

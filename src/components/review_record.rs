@@ -38,22 +38,39 @@ pub fn ReviewRecordPanel(
 ) -> impl IntoView {
     let status = RwSignal::new(None::<ReviewRecordStatus>);
     let draft = RwSignal::new(String::new());
+    // Set once the person types: the box is theirs then, also when emptied.
+    let typed = RwSignal::new(false);
     let busy = RwSignal::new(false);
-    let message = RwSignal::new(None::<String>);
+    // The attach result is kept apart from a failed read, so neither hides the other.
+    let result = RwSignal::new(None::<String>);
+    let read_error = RwSignal::new(None::<String>);
+    // Only the answer to the latest read is applied.
+    let latest = StoredValue::new(0u64);
 
     let load = move || {
+        let Some(mine) = latest.try_update_value(|n| {
+            *n += 1;
+            *n
+        }) else {
+            return;
+        };
         spawn_local(async move {
-            match get_task_review_record(task_id.to_string()).await {
+            let answer = get_task_review_record(task_id.to_string()).await;
+            if latest.try_get_value() != Some(mine) {
+                return;
+            }
+            match answer {
                 Ok(answer) => {
-                    if draft.try_with_untracked(|d| d.is_empty()) == Some(true) {
-                        if let Some(record) = &answer.record {
-                            draft.try_set(record.text.clone());
-                        }
+                    let seed = typed.try_get_untracked() == Some(false)
+                        && draft.try_with_untracked(|d| d.is_empty()) == Some(true);
+                    if let Some(record) = answer.record.as_ref().filter(|_| seed) {
+                        draft.try_set(record.text.clone());
                     }
                     status.try_set(Some(answer));
+                    read_error.try_set(None);
                 }
                 Err(e) => {
-                    message.try_set(Some(e));
+                    read_error.try_set(Some(e));
                 }
             }
         });
@@ -69,7 +86,8 @@ pub fn ReviewRecordPanel(
             let stored = s.as_ref().and_then(|s| s.record.as_ref()).map(|r| r.text.as_str());
             draft.with(|d| is_unattached(d, stored))
         });
-        unsaved.set(held);
+        // An attach in flight holds the drawer too, so its result is seen.
+        unsaved.set(held || busy.get());
     });
     on_cleanup(move || {
         unsaved.try_set(false);
@@ -93,10 +111,22 @@ pub fn ReviewRecordPanel(
     let attach = move |_| {
         let Some(commit) = tip() else { return };
         busy.set(true);
+        result.set(None);
         let text = draft.get_untracked();
         spawn_local(async move {
-            let answer = attach_task_review_record(task_id.to_string(), commit, text).await;
-            message.try_set(answer.err());
+            match attach_task_review_record(task_id.to_string(), commit, text).await {
+                Ok(record) => {
+                    result.try_set(Some(format!("Attached to {}.", short(&record.commit))));
+                    status.try_update(|s| {
+                        if let Some(s) = s {
+                            s.record = Some(record);
+                        }
+                    });
+                }
+                Err(e) => {
+                    result.try_set(Some(e));
+                }
+            }
             busy.try_set(false);
             load();
         });
@@ -127,7 +157,10 @@ pub fn ReviewRecordPanel(
                     rows="10"
                     class="w-full rounded-lg bg-black/40 border border-white/10 p-2 text-sm font-mono text-white/85"
                     prop:value=move || draft.get()
-                    on:input=move |ev| draft.set(event_target_value(&ev))
+                    on:input=move |ev| {
+                        typed.set(true);
+                        draft.set(event_target_value(&ev));
+                    }
                 ></textarea>
                 <Show when=unchanged>
                     <p data-testid="review-record-earlier" class="text-xs text-amber-200/80">
@@ -147,7 +180,8 @@ pub fn ReviewRecordPanel(
                         }}
                     </button>
                 </div>
-                {move || message.get().map(|m| view! { <p role="status" class="text-xs text-amber-200/80">{m}</p> })}
+                {move || result.get().map(|m| view! { <p data-testid="review-record-result" role="status" class="text-xs text-white/70">{m}</p> })}
+                {move || read_error.get().map(|m| view! { <p role="alert" class="text-xs text-amber-200/80">{m}</p> })}
             </div>
         </details>
     }

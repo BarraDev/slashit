@@ -23,7 +23,8 @@ pub const FIELDS: [&str; 8] = [
 
 const VERDICTS: [&str; 3] = ["APPROVE", "REQUEST CHANGES", "INCONCLUSIVE"];
 
-/// Leaves room for the description in GitHub's 65536-character body.
+/// In bytes, to leave room for the description in the body a pull request can
+/// be opened with.
 const TEXT_LIMIT: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,8 +39,11 @@ pub struct ReviewRecord {
 /// The trimmed text, or why it is not the record the standard asks for.
 pub fn validate(text: &str) -> Result<String, String> {
     let text = text.trim().replace("\r\n", "\n");
-    if text.chars().count() > TEXT_LIMIT {
-        return Err(format!("The review record is longer than {TEXT_LIMIT} characters."));
+    if text.len() > TEXT_LIMIT {
+        return Err(format!("The review record is larger than {TEXT_LIMIT} bytes."));
+    }
+    if text.contains('\0') {
+        return Err("The review record holds a NUL character.".to_string());
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut starts = Vec::with_capacity(FIELDS.len());
@@ -139,6 +143,9 @@ mod tests {
             format!("Verdict: APPROVE\n{}", good.trim_end_matches("Verdict: APPROVE")),
             good.replacen("Contract and invariants:\nstated", "Contract and invariants:", 1),
             complete("LGTM"),
+            complete("APPROVE").replacen("stated", "a\0b", 1),
+            // Few characters, many bytes.
+            complete("APPROVE").replacen("stated", &"\u{1F512}".repeat(TEXT_LIMIT / 4), 1),
         ] {
             assert!(validate(&bad).is_err(), "{bad}");
         }

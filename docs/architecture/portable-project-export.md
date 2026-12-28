@@ -48,6 +48,10 @@ Changed, and reported in `normalization`:
 - A reviewer model is trimmed, or cleared when it is empty or whitespace-only.
   Reported as `reviewer_model_trimmed` or `reviewer_model_cleared`. An absent
   model is stored as none and is not reported.
+- An async-safety review record still on this computer under an imported Task id
+  is not in the bundle. It is renamed to `<id>.<random>.orphaned` beside the
+  records, never attached to the imported Task and never deleted. Reported as
+  `leftover_review_record_set_aside`, by apply only.
 
 Kept as records, not verified: QA sign-off, review decisions and the timeline.
 They show what the exporting instance recorded. They confer no authority,
