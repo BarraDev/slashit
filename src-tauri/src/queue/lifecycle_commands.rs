@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use crate::acp::v1::process::{run_bounded_exclusive_for_task, BoundedError, BoundedStop};
+use crate::acp::v1::process::{
+    run_bounded_exclusive_for_task, BoundedError, BoundedStop, Capture,
+};
 use crate::domain::project::{LifecycleCommand, LifecyclePoint};
 use crate::process_tree::ProcessAuthority;
 
@@ -75,6 +77,7 @@ pub(crate) async fn run(
     let guarded = crate::process_tree::end_with_this_process(&mut process);
     #[cfg(not(unix))]
     let guarded = Ok::<(), std::io::Error>(());
+    let capture = Capture::default();
     // Never started unguarded: it could then outlive SlashIt.
     let finished = match guarded {
         // The lifeline is held until the command is over, and then ends
@@ -86,6 +89,7 @@ pub(crate) async fn run(
                 &mut process,
                 Duration::from_secs(command.timeout_secs.into()),
                 MAX_STDOUT_BYTES,
+                capture.clone(),
                 stop,
                 register,
             )
@@ -94,50 +98,48 @@ pub(crate) async fn run(
         Err(error) => Err(BoundedError::NotStarted(error)),
     };
 
-    let none = (Vec::new(), Vec::new());
     let blocked = |termination_confirmed| Verdict::Blocked { termination_confirmed };
-    let (mut verdict, outcome, (stdout, stderr)) = match finished {
-        Ok(done) if done.status.success() => {
-            (Verdict::Passed, "passed".to_string(), (done.stdout, done.stderr))
+    let (mut verdict, outcome) = match finished {
+        Ok(done) if done.status.success() => (Verdict::Passed, "passed".to_string()),
+        Ok(done) => (blocked(true), format!("failed ({})", done.status)),
+        Err(BoundedError::Cancelled) => (Verdict::Cancelled, "was cancelled".to_string()),
+        Err(BoundedError::NotStarted(error)) => (blocked(true), format!("could not be started: {error}")),
+        Err(BoundedError::TimedOutWithOutput { output_open: false, .. }) => {
+            (blocked(true), format!("timed out after {}s and was ended", command.timeout_secs))
         }
-        Ok(done) => (blocked(true), format!("failed ({})", done.status), (done.stdout, done.stderr)),
-        Err(BoundedError::Cancelled) => (Verdict::Cancelled, "was cancelled".to_string(), none),
-        Err(BoundedError::NotStarted(error)) => (blocked(true), format!("could not be started: {error}"), none),
-        Err(BoundedError::TimedOutWithOutput { stdout, stderr }) => (
-            blocked(true),
-            format!("timed out after {}s and was ended", command.timeout_secs),
-            (stdout, stderr),
+        Err(BoundedError::TimedOutWithOutput { output_open: true, .. }) => (
+            blocked(false),
+            format!("timed out after {}s, and a process it started outlived it", command.timeout_secs),
         ),
         Err(BoundedError::OutputTooLarge(limit)) => {
-            (blocked(true), format!("was ended for writing more than {limit} bytes of output"), none)
+            (blocked(true), format!("was ended for writing more than {limit} bytes of output"))
         }
-        Err(BoundedError::Ended(reason)) | Err(BoundedError::Read(reason)) => {
-            (blocked(true), format!("has an unknown outcome: {reason}"), none)
-        }
-        Err(BoundedError::ExitStatusUnavailable { reason, stdout, stderr }) => {
-            (blocked(true), format!("has an unknown outcome: {reason}"), (stdout, stderr))
+        Err(BoundedError::Ended(reason))
+        | Err(BoundedError::Read(reason))
+        | Err(BoundedError::ExitStatusUnavailable { reason, .. }) => {
+            (blocked(true), format!("has an unknown outcome: {reason}"))
         }
         // A descendant outside the tree still holds a pipe, so it is alive.
-        Err(BoundedError::OutputDrainTimedOut { stdout, stderr }) => (
+        Err(BoundedError::OutputDrainTimedOut { .. }) => (
             blocked(false),
             "has an unknown outcome: a process it started outlived it".to_string(),
-            (stdout, stderr),
         ),
-        Err(BoundedError::Unconfirmed(reason)) => (blocked(false), format!("could not be confirmed ended: {reason}"), none),
-        Err(BoundedError::UnconfirmedWithOutput { reason, stdout, stderr }) => {
-            (blocked(false), format!("could not be confirmed ended: {reason}"), (stdout, stderr))
+        Err(BoundedError::Unconfirmed(reason))
+        | Err(BoundedError::UnconfirmedWithOutput { reason, .. }) => {
+            (blocked(false), format!("could not be confirmed ended: {reason}"))
         }
         Err(BoundedError::RecoveryRequired { hold_id, reason }) => (
             blocked(false),
             format!("needs resource recovery (hold {hold_id}): {reason}"),
-            none,
         ),
     };
+    let (stdout, stderr) = capture.snapshot();
 
-    let argv: Vec<&str> = std::iter::once(command.program.as_str())
-        .chain(command.args.iter().map(String::as_str))
-        .collect();
-    let mut summary = format!("The {} command {argv:?} {outcome}.", point.label());
+    let mut summary = format!(
+        "The {} command `{}` {outcome}.",
+        point.label(),
+        redacted_argv(command)
+    );
     let path = data_dir
         .join("lifecycle-logs")
         .join(task_id.to_string())
@@ -172,11 +174,27 @@ fn retain(path: &Path, outcome: &str, stdout: &[u8], stderr: &[u8]) -> Result<()
         .map_err(|e| e.to_string())
 }
 
+/// The command line with known secret forms masked. An argument with spaces is
+/// quoted, so that a secret value of several words is masked whole.
+fn redacted_argv(command: &LifecycleCommand) -> String {
+    let words: Vec<String> = std::iter::once(&command.program)
+        .chain(&command.args)
+        .map(|word| {
+            if word.is_empty() || word.contains(char::is_whitespace) {
+                format!("\"{word}\"")
+            } else {
+                word.clone()
+            }
+        })
+        .collect();
+    slashit_activity::redact(&words.join(" "))
+}
+
 fn tail(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.trim_end();
+    // Redacted whole: a cut could remove the prefix a secret is known by.
+    let text = slashit_activity::redact(&String::from_utf8_lossy(bytes));
     let skip = text.chars().count().saturating_sub(TAIL_CHARS);
-    slashit_activity::redact(&text.chars().skip(skip).collect::<String>())
+    text.chars().skip(skip).collect()
 }
 
 #[cfg(all(test, unix))]
@@ -258,12 +276,45 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_timeout_with_an_escaped_writer_needs_recovery() {
+        let fx = Fx::new();
+        let (_stop, cancelled) = running();
+        let report = fx.run("setsid sh -c 'echo $$ > escaped; exec sleep 30' & sleep 30", 1, cancelled).await;
+        let pid = std::fs::read_to_string(fx.dir.path().join("escaped")).unwrap();
+        // Safety: ends only the process this test's own script started.
+        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+        assert_eq!(report.verdict, Verdict::Blocked { termination_confirmed: false }, "{}", report.summary);
+    }
+
+    #[tokio::test]
+    async fn an_over_limit_command_keeps_what_was_read() {
+        let fx = Fx::new();
+        let (_stop, cancelled) = running();
+        let report = fx.run("echo first; head -c 9000000 /dev/zero", 30, cancelled).await;
+        assert_eq!(report.verdict, Verdict::Blocked { termination_confirmed: true }, "{}", report.summary);
+        assert!(report.summary.contains("more than"), "{}", report.summary);
+        assert!(fx.retained().contains("first"));
+    }
+
+    #[tokio::test]
+    async fn secrets_are_masked_in_the_command_line_and_in_a_cut_tail() {
+        let fx = Fx::new();
+        let (_stop, cancelled) = running();
+        // The token straddles the start of the quoted tail.
+        let script = "printf 'ghp_abcdefghijklmnopqrstuvwxyz0123 '; printf '%01980d' 0; exit 1 # --token hunter2secret";
+        let report = fx.run(script, 30, cancelled).await;
+        assert!(!report.summary.contains("hunter2secret"), "{}", report.summary);
+        assert!(!report.summary.contains("uvwxyz0123 0"), "{}", report.summary);
+    }
+
+    #[tokio::test]
     async fn cancellation_ends_the_command_and_never_reads_as_success() {
         let fx = Fx::new();
         let (stop, cancelled) = running();
         let started = fx.dir.path().join("started");
         let (report, ()) = tokio::join!(
-            fx.run("touch started; sleep 30; touch survived", 60, cancelled),
+            fx.run("echo before-stop; touch started; sleep 30; touch survived", 60, cancelled),
             async {
                 while !started.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -273,6 +324,7 @@ mod tests {
         );
         assert_eq!(report.verdict, Verdict::Cancelled, "{}", report.summary);
         assert!(!fx.dir.path().join("survived").exists());
+        assert!(fx.retained().contains("before-stop"));
     }
 
     #[tokio::test]

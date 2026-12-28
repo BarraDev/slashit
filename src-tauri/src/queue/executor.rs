@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::lifecycle_commands::Verdict;
 use super::retained_trees::{self, Attempt, RetainedTrees};
 use crate::agents::coding_run::{CodingRunEvent, CodingRunner};
 use crate::agents::opencode_run::OpenCodeRunConfig;
@@ -39,7 +40,6 @@ fn worker_scratch_rule(checkout: &str) -> String {
 }
 
 /// The instruction files a custom Workspace root contributes to a Worker.
-use super::lifecycle_commands::Verdict;
 const WORKSPACE_CONTEXT_FILES: [&str; 2] = ["CLAUDE.md", "AGENTS.md"];
 /// A larger file is skipped rather than truncated, so the Worker never gets a cut-off instruction.
 const WORKSPACE_CONTEXT_MAX_BYTES: u64 = 32 * 1024;
@@ -8285,10 +8285,13 @@ impl TaskExecutor {
                                         break 'finished;
                                     }
                                     Verdict::Blocked { termination_confirmed } => {
-                                        let message = format!(
+                                        let mut message = format!(
                                             "{} Nothing was committed and the task was not sent to AI review; the changes remain in the Task Checkout.",
                                             report.summary
                                         );
+                                        if !termination_confirmed {
+                                            message.push_str(" A process may still be running there: if Settings lists a resource hold for this checkout, resolve it before running the task again.");
+                                        }
                                         let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
                                         // Confirmed ended and nothing committed, so an
                                         // ordinary retry is safe; otherwise recovery.
@@ -33036,6 +33039,98 @@ VERDICT: APPROVED"
             assert!(!kinds(&task)
                 .iter()
                 .any(|kind| matches!(kind, ActivityKind::RunCompleted { .. })));
+        }
+
+        /// The app half of the retry tests below, run in its own process
+        /// because resource recovery is configured once per process. In an
+        /// ordinary test run it returns at once.
+        #[tokio::test]
+        async fn lifecycle_retry_launcher() {
+            let Ok(failure) = std::env::var("SLASHIT_HOOK_RETRY_FAILURE") else {
+                return;
+            };
+            let (fail, expected, timeout_secs) = match failure.as_str() {
+                "nonzero" => ("exit 1", "exit status: 1", 60),
+                // `sleep` holds both pipes when the deadline passes.
+                "timeout" => ("sleep 30", "timed out", 1),
+                other => panic!("unknown failure {other}"),
+            };
+            // Fails the first time only.
+            let (w, _agent) = lifecycle_world(
+                "true",
+                &format!("[ -e .tried ] || {{ : > .tried; {fail}; }}"),
+            )
+            .await;
+            w.executor
+                .projects
+                .write()
+                .await
+                .get_mut(&w.project_id)
+                .unwrap()
+                .lifecycle_commands
+                .pre_commit
+                .as_mut()
+                .unwrap()
+                .timeout_secs = timeout_secs;
+            let recovery = w.executor.resource_recovery.clone();
+            assert!(crate::acp::v1::process::RunRegistry::configure_resource_recovery(recovery.clone()).is_ok());
+
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::Error);
+            let error = task.error_message.clone().unwrap_or_default();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(task.worker_recovery_refusal(), None, "{error}");
+            assert!(recovery.unresolved().is_empty(), "{:?}", recovery.unresolved());
+
+            for _ in 0..200 {
+                if !w.executor.is_task_running(w.task_id).await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            // What moving the Task back to In Progress writes.
+            let task_id = w.task_id;
+            crate::lifecycle::commit_task(&w.executor.tasks, &w.executor.storage, task_id, &|staged: &mut HashMap<Uuid, Task>| {
+                let task = staged.get_mut(&task_id).unwrap();
+                task.status = TaskStatus::InProgress;
+                task.record_move(&TaskStatus::Error);
+                task.reset_execution_state();
+            })
+            .await
+            .expect("retry the Task");
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::AiReview, "{:?}", task.error_message);
+            assert_eq!(
+                git_in(&checkout_of(&task), &["show", "HEAD:order.txt"]).trim(),
+                "worker\nworker"
+            );
+        }
+
+        fn assert_retry_passes_after(failure: &str) {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "--nocapture"])
+                .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_retry_launcher")
+                .env("SLASHIT_HOOK_RETRY_FAILURE", failure)
+                .output()
+                .expect("start the app process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        #[test]
+        fn a_task_retries_after_a_failed_lifecycle_command() {
+            assert_retry_passes_after("nonzero");
+        }
+
+        #[test]
+        fn a_task_retries_after_a_timed_out_lifecycle_command() {
+            assert_retry_passes_after("timeout");
         }
 
         /// The app half of the abrupt-death test below, run in its own process

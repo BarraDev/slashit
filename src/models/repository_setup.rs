@@ -231,6 +231,47 @@ pub fn sync_refusal_message(refusal: &str, read_back: Result<&Readiness, &str>) 
     }
 }
 
+/// Mirrors `domain::project::LifecycleCommand`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct LifecycleCommand {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub timeout_secs: u32,
+}
+
+impl LifecycleCommand {
+    /// The command typed one argument per line, the program first. Blank
+    /// text is no command. Nothing is split on spaces or read by a shell.
+    pub fn from_form(lines: &str, timeout_secs: &str) -> Result<Option<Self>, String> {
+        let mut words = lines.trim_end().lines().map(str::to_string);
+        let Some(program) = words.next() else {
+            return Ok(None);
+        };
+        let timeout_secs = timeout_secs
+            .trim()
+            .parse()
+            .map_err(|_| "The timeout must be a whole number of seconds.".to_string())?;
+        Ok(Some(Self { program, args: words.collect(), timeout_secs }))
+    }
+
+    pub fn as_lines(&self) -> String {
+        std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Mirrors `domain::project::LifecycleCommands`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct LifecycleCommands {
+    #[serde(default)]
+    pub post_run: Option<LifecycleCommand>,
+    #[serde(default)]
+    pub pre_commit: Option<LifecycleCommand>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,47 +358,6 @@ mod tests {
             Ok(None)
         );
     }
-}
-
-/// Mirrors `domain::project::LifecycleCommand`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
-pub struct LifecycleCommand {
-    pub program: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub timeout_secs: u32,
-}
-
-impl LifecycleCommand {
-    /// The command typed one argument per line, the program first. Blank
-    /// text is no command. Nothing is split on spaces or read by a shell.
-    pub fn from_form(lines: &str, timeout_secs: &str) -> Result<Option<Self>, String> {
-        let mut words = lines.trim_end().lines().map(str::to_string);
-        let Some(program) = words.next() else {
-            return Ok(None);
-        };
-        let timeout_secs = timeout_secs
-            .trim()
-            .parse()
-            .map_err(|_| "The timeout must be a whole number of seconds.".to_string())?;
-        Ok(Some(Self { program, args: words.collect(), timeout_secs }))
-    }
-
-    pub fn as_lines(&self) -> String {
-        std::iter::once(self.program.as_str())
-            .chain(self.args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-/// Mirrors `domain::project::LifecycleCommands`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
-pub struct LifecycleCommands {
-    #[serde(default)]
-    pub post_run: Option<LifecycleCommand>,
-    #[serde(default)]
-    pub pre_commit: Option<LifecycleCommand>,
 }
 
 #[cfg(test)]

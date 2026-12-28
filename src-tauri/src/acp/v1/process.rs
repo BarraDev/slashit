@@ -375,8 +375,10 @@ pub(crate) enum BoundedError {
     /// unavailable, so its operation result cannot be treated as success.
     ExitStatusUnavailable { reason: String, stdout: Vec<u8>, stderr: Vec<u8> },
     /// The deadline passed while streams were open. The bounded output read so
-    /// far is retained for callers that can use partial diagnostics.
-    TimedOutWithOutput { stdout: Vec<u8>, stderr: Vec<u8> },
+    /// far is retained for callers that can use partial diagnostics. The tree is
+    /// ended and the streams then drained; `output_open` means a writer outside
+    /// the tree kept one open past that drain, so the resource stays held.
+    TimedOutWithOutput { stdout: Vec<u8>, stderr: Vec<u8>, output_open: bool },
     /// The owned process tree ended, but an escaped descendant kept a captured
     /// output pipe open past the bounded drain period.
     OutputDrainTimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
@@ -422,6 +424,21 @@ impl From<ResourceAccess> for crate::resource_recovery::ResourceHoldAccess {
 }
 
 const OUTPUT_DRAIN_BOUND: Duration = Duration::from_secs(2);
+
+/// What a run has written so far, kept by the caller so it can be read after
+/// any outcome, including those whose error carries no output.
+#[derive(Clone, Default)]
+pub(crate) struct Capture {
+    stdout: Arc<StdMutex<Vec<u8>>>,
+    stderr: Arc<StdMutex<Vec<u8>>>,
+}
+
+impl Capture {
+    /// Stdout and stderr, each bounded by the run's output limit.
+    pub(crate) fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
+        (snapshot(&self.stdout), snapshot(&self.stderr))
+    }
+}
 
 /// A finished run: its exit status and both of its output streams.
 #[derive(Debug)]
@@ -476,6 +493,7 @@ pub(crate) async fn run_bounded_shared_on_for_task(
         command,
         timeout,
         max_output,
+        Capture::default(),
         async move { cancelled.await; BoundedStop::Cancelled },
         Some(resource),
         ResourceAccess::Shared,
@@ -514,6 +532,7 @@ pub(crate) async fn run_bounded_on_registered_stoppable_shared_for_task_with_reg
         command,
         timeout,
         max_output,
+        Capture::default(),
         stop,
         Some(resource),
         ResourceAccess::Shared,
@@ -546,23 +565,29 @@ async fn run_bounded_on_access_registered(
 }
 
 /// Runs a bounded process that may write `resource`, a Task's checkout.
+/// `capture` receives its output as it is read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_bounded_exclusive_for_task(
     resource: &str,
     task_id: Uuid,
     command: &mut Command,
     timeout: Duration,
     max_output: u64,
+    capture: Capture,
     stop: impl std::future::Future<Output = BoundedStop>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_on_access_registered_stoppable(
+    run_bounded_core(
         command,
-        resource,
         timeout,
         max_output,
+        capture,
         stop,
+        Some(resource),
         ResourceAccess::Exclusive,
         Some(task_id),
+        &RETAINED,
+        start_tree,
         register,
     )
     .await
@@ -584,6 +609,7 @@ async fn run_bounded_on_access_registered_stoppable(
         command,
         timeout,
         max_output,
+        Capture::default(),
         stop,
         Some(resource),
         access,
@@ -608,7 +634,7 @@ pub(crate) async fn run_bounded_with(
     registry: &RunRegistry,
     launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_core(command, timeout, max_output, async move { cancelled.await; BoundedStop::Cancelled }, resource, ResourceAccess::Exclusive, None, registry, launch, |_| {}).await
+    run_bounded_core(command, timeout, max_output, Capture::default(), async move { cancelled.await; BoundedStop::Cancelled }, resource, ResourceAccess::Exclusive, None, registry, launch, |_| {}).await
 }
 
 // This boundary carries the process launch, resource registry, and owner registration.
@@ -617,6 +643,7 @@ async fn run_bounded_core(
     command: &mut Command,
     timeout: Duration,
     max_output: u64,
+    capture: Capture,
     stop: impl std::future::Future<Output = BoundedStop>,
     resource: Option<&str>,
     access: ResourceAccess,
@@ -694,6 +721,7 @@ async fn run_bounded_core(
             let owner = RunOwner {
                 authority: Some(authority),
                 _registration: registration,
+                deadline_end_failed: AtomicBool::new(false),
             };
             let outcome = match owner.end(CONFIRM_WAIT).await {
                 Ok(()) => BoundedError::Ended(message),
@@ -718,6 +746,7 @@ async fn run_bounded_core(
     let owner = RunOwner {
         authority: Some(authority),
         _registration: registration,
+        deadline_end_failed: AtomicBool::new(false),
     };
     // Closing stdin tells the run nothing more is coming.
     drop(stdin);
@@ -729,6 +758,7 @@ async fn run_bounded_core(
         stderr,
         &owner,
         max_output,
+        capture,
         deadline,
         stop,
         admission,
@@ -740,7 +770,11 @@ async fn run_bounded_core(
     let outcome = match finished {
         Ok(run) => Ok(run),
         Err(error) => {
-            let ended = end_run(&owner, error).await;
+            let ended = if owner.deadline_end_failed.load(Ordering::SeqCst) {
+                error
+            } else {
+                end_run(&owner, error).await
+            };
             if let Some(ticket) = ticket.as_ref() {
                 let output_write_unconfirmed = output_completed.load(Ordering::SeqCst)
                     && !output_recorded.load(Ordering::SeqCst);
@@ -779,6 +813,7 @@ async fn run_bounded_core(
 struct RunOwner {
     authority: Option<ProcessAuthority>,
     _registration: Option<ResourceRegistration>,
+    deadline_end_failed: AtomicBool,
 }
 
 impl RunOwner {
@@ -891,7 +926,6 @@ impl Drop for Admission {
 }
 
 type CapturedStreams = Result<(Vec<u8>, Vec<u8>), BoundedError>;
-type Deadline<T> = Result<T, tokio::time::error::Elapsed>;
 
 /// Owns bounded stream collection and its in-process admission guard.
 struct OutputDrainOwner {
@@ -1808,6 +1842,7 @@ mod registry_tests {
         });
         let active = RunOwner {
             authority: Some(authority.clone()),
+            deadline_end_failed: AtomicBool::new(false),
             _registration: Some(registry.register(Some("checkout".to_owned()), authority)),
         };
         let bound = Duration::from_millis(10);
@@ -2180,6 +2215,7 @@ async fn collect_run(
     stderr: ChildStderr,
     owner: &RunOwner,
     max_output: u64,
+    capture: Capture,
     deadline: tokio::time::Instant,
     stop: impl std::future::Future<Output = BoundedStop>,
     admission: Admission,
@@ -2188,8 +2224,7 @@ async fn collect_run(
     output_recorded: Arc<AtomicBool>,
 ) -> Result<BoundedRun, BoundedError> {
     let authority = owner.authority();
-    let captured_stdout = Arc::new(StdMutex::new(Vec::new()));
-    let captured_stderr = Arc::new(StdMutex::new(Vec::new()));
+    let Capture { stdout: captured_stdout, stderr: captured_stderr } = capture;
     let stdout_capture = captured_stdout.clone();
     let stderr_capture = captured_stderr.clone();
     let collect_stdout = captured_stdout.clone();
@@ -2218,19 +2253,22 @@ async fn collect_run(
         let report = finished_report(&mut exit);
         tokio::pin!(report);
         enum Selection {
-            Streams(Deadline<CapturedStreams>),
-            Report(Deadline<Result<ExitReport, watch::error::RecvError>>),
+            Streams(CapturedStreams),
+            Report(Result<ExitReport, watch::error::RecvError>),
             Stopped(BoundedStop),
         }
         let selected = tokio::select! {
-            streams = tokio::time::timeout_at(deadline, output.stream()) => Selection::Streams(streams),
-            report = tokio::time::timeout_at(deadline, &mut report) => Selection::Report(report),
+            streams = output.stream() => Selection::Streams(streams),
+            report = &mut report => Selection::Report(report),
             reason = &mut stop => Selection::Stopped(reason),
+            // The deadline ends the run the way a stop does: end the tree,
+            // then drain, so only a writer outside the tree leaves a hold.
+            _ = tokio::time::sleep_until(deadline) => Selection::Stopped(BoundedStop::TimedOut),
         };
         let (stdout, stderr, report) = match selected {
             Selection::Streams(streams) => {
                 let (stdout, stderr) = match streams {
-                    Ok(Ok(streams)) => {
+                    Ok(streams) => {
                         output.streams_completed();
                         was_output_completed.store(true, Ordering::SeqCst);
                         if let Some(ticket) = ticket.as_ref() {
@@ -2242,7 +2280,7 @@ async fn collect_run(
                         }
                         streams
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         output.streams_abandoned();
                         if let Some(ticket) = ticket.as_ref() {
                             ticket.output_read_failed().map_err(|failure| BoundedError::RecoveryRequired {
@@ -2252,15 +2290,11 @@ async fn collect_run(
                         }
                         return Err(error);
                     }
-                    Err(_) => return Err(BoundedError::TimedOutWithOutput {
-                        stdout: snapshot(&collect_stdout),
-                        stderr: snapshot(&collect_stderr),
-                    }),
                 };
                 let report = match tokio::time::timeout_at(deadline, &mut report).await {
                     Ok(Ok(report)) => report,
                     Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
-                    Err(_) => return Err(BoundedError::TimedOutWithOutput { stdout, stderr }),
+                    Err(_) => return Err(BoundedError::TimedOutWithOutput { stdout, stderr, output_open: false }),
                 };
                 if matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))) {
                     if let Some(ticket) = ticket.as_ref() {
@@ -2274,12 +2308,8 @@ async fn collect_run(
             }
             Selection::Report(report) => {
                 let report = match report {
-                    Ok(Ok(report)) => report,
-                    Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
-                    Err(_) => return Err(BoundedError::TimedOutWithOutput {
-                        stdout: snapshot(&collect_stdout),
-                        stderr: snapshot(&collect_stderr),
-                    }),
+                    Ok(report) => report,
+                    Err(_) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
                 };
                 if !matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))) {
                     let reason = match &report {
@@ -2333,9 +2363,14 @@ async fn collect_run(
                 (stdout, stderr, report)
             }
             Selection::Stopped(reason) => {
-                if let Err(reason) = owner.end(CONFIRM_WAIT).await {
+                if let Err(end_failure) = owner.end(CONFIRM_WAIT).await {
+                    // The deadline has had its one bounded attempt to end the
+                    // tree; a stop gets a second one from the caller.
+                    if reason == BoundedStop::TimedOut {
+                        owner.deadline_end_failed.store(true, Ordering::SeqCst);
+                    }
                     return Err(BoundedError::UnconfirmedWithOutput {
-                        reason,
+                        reason: end_failure,
                         stdout: snapshot(&collect_stdout),
                         stderr: snapshot(&collect_stderr),
                     });
@@ -2346,6 +2381,7 @@ async fn collect_run(
                         reason: error.to_string(),
                     })?;
                 }
+                let mut output_open = false;
                 match tokio::time::timeout(OUTPUT_DRAIN_BOUND, output.stream()).await {
                     Ok(Ok(_)) => {
                         output.streams_completed();
@@ -2369,13 +2405,17 @@ async fn collect_run(
                         }
                         output.complete();
                     }
-                    Err(_) => output.drain_timed_out()?,
+                    Err(_) => {
+                        output.drain_timed_out()?;
+                        output_open = true;
+                    }
                 }
                 return Err(match reason {
                     BoundedStop::Cancelled => BoundedError::Cancelled,
                     BoundedStop::TimedOut => BoundedError::TimedOutWithOutput {
                         stdout: snapshot(&collect_stdout),
                         stderr: snapshot(&collect_stderr),
+                        output_open,
                     },
                 });
             }
@@ -2491,7 +2531,7 @@ async fn end_run(owner: &RunOwner, failure: BoundedError) -> BoundedError {
     match owner.end(CONFIRM_WAIT).await {
         Ok(()) => failure,
         Err(reason) => match failure {
-            BoundedError::TimedOutWithOutput { stdout, stderr }
+            BoundedError::TimedOutWithOutput { stdout, stderr, .. }
             | BoundedError::OutputDrainTimedOut { stdout, stderr }
             | BoundedError::UnconfirmedWithOutput { stdout, stderr, .. } => {
                 BoundedError::UnconfirmedWithOutput { reason, stdout, stderr }
@@ -3851,6 +3891,7 @@ exec sleep 30"#,
         let owner = RunOwner {
             authority: Some(authority),
             _registration: None,
+            deadline_end_failed: AtomicBool::new(false),
         };
         let registry = RunRegistry::new();
         let admission = registry.admit(None).unwrap();
@@ -3860,6 +3901,7 @@ exec sleep 30"#,
             stderr,
             &owner,
             1024,
+            Capture::default(),
             tokio::time::Instant::now() + Duration::from_secs(5),
             std::future::pending(),
             admission,

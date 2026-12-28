@@ -31,7 +31,7 @@ Only exit status 0, with the output retained, lets the run go on.
 | Outcome | Task |
 |---|---|
 | Nonzero exit, timeout, could not start, too much output, unknown exit status | `Error`, nothing committed, checkout kept. Retry the Task: the Worker runs again on the same checkout and the commands run again. |
-| End of the process tree not confirmed, or a process outlived the command | Worker recovery, as for any run whose processes may still be writing. |
+| End of the process tree not confirmed, or a process outlived the command, including past its timeout | Worker recovery, as for any run whose processes may still be writing. A resource hold on the checkout may remain; resolve it in Settings. |
 | Stop or shutdown | The command's tree is ended and awaited; nothing is committed. |
 | SlashIt is killed or crashes during a command | The command's process group is ended. The outcome is unknown: startup moves the Task to Worker recovery and keeps the checkout's resource hold. Nothing runs again on its own. |
 
@@ -50,7 +50,8 @@ Windows the Job Object covers this.
 
 Each command's outcome, stdout (at most 8 MiB) and the start of stderr are
 written to `lifecycle-logs/<task id>/run-<n>-<point>.log` in the application
-data directory, readable by the owner only. A command that times out keeps what
-was read; one that is cancelled or exceeds the output limit keeps no output.
-The files are not redacted and are not removed when the Task is deleted. The
-run's log quotes the end of each stream with known secret forms masked.
+data directory, readable by the owner only. A command that is cancelled, times
+out or exceeds the output limit keeps what was read until then. The captured
+output is not redacted, and the files are not removed when the Task is deleted.
+The command line, and the end of each stream quoted in the run's log, have known
+secret forms masked.
