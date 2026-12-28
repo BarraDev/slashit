@@ -77,7 +77,9 @@ pub(crate) async fn run(
     let guarded = Ok::<(), std::io::Error>(());
     // Never started unguarded: it could then outlive SlashIt.
     let finished = match guarded {
-        Ok(()) => {
+        // The lifeline is held until the command is over, and then ends
+        // whatever its group still holds, even after a failed exec.
+        Ok(_lifeline) => {
             run_bounded_exclusive_for_task(
                 checkout,
                 task_id,

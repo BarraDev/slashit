@@ -41,8 +41,10 @@ A descendant that leaves the process group (for example with `setsid`) is not
 observed unless it keeps an output pipe open, and it is not ended when SlashIt
 dies.
 
-On Unix a small watcher process in the command's group ends the group when
-SlashIt's end of a pipe closes. On Windows the Job Object does the same.
+On Unix a small watcher process in the command's group ends the group when the
+command's run is over (including a program that could not be executed) or
+SlashIt dies. It learns of both through a pipe that belongs to that command. On
+Windows the Job Object covers this.
 
 ## Retained output
 

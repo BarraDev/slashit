@@ -134,25 +134,20 @@ pub(crate) fn start(command: &mut Command) -> Result<(Leader, Arc<dyn Kernel>), 
 /// SlashIt. Windows needs nothing: closing the Job Object already does it.
 ///
 /// A small watcher is forked into the child's own group before the program
-/// executes. It blocks on a pipe whose write end only this process holds, and
-/// kills its group when that pipe closes. Being a member, it pins the group id,
-/// and the supervisor's own end of the group ends it too. A descendant that
-/// leaves the group is not reached.
+/// executes. It blocks on a pipe belonging to this command and kills its group
+/// when the returned [`Lifeline`] is dropped, or when this process dies. Being a
+/// member, it pins the group id, and the supervisor's own end of the group ends
+/// it too. A descendant that leaves the group is not reached.
+///
+/// Keep the [`Lifeline`] until the run is over. Dropping it is what ends the
+/// watcher of a spawn that failed after the fork (a failed exec), which no
+/// supervisor owns.
 ///
 /// The command must be spawned as a group leader, as [`start`] does.
 #[cfg(unix)]
-pub(crate) fn end_with_this_process(command: &mut Command) -> io::Result<()> {
+pub(crate) fn end_with_this_process(command: &mut Command) -> io::Result<Lifeline> {
     use std::os::fd::AsRawFd as _;
-    static LIFELINE: std::sync::OnceLock<(io::PipeReader, io::PipeWriter)> =
-        std::sync::OnceLock::new();
-    let (reader, _) = match LIFELINE.get() {
-        Some(pipe) => pipe,
-        None => {
-            let pipe = io::pipe()?;
-            LIFELINE.get_or_init(|| pipe)
-        }
-    };
-    let lifeline = reader.as_raw_fd();
+    let (reader, writer) = io::pipe()?;
     // Safety: `sysconf` only reads a limit; read here, before any fork.
     let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as libc::c_int;
     // Safety: between fork and exec this calls `fork`, `waitpid` and `_exit`,
@@ -160,6 +155,8 @@ pub(crate) fn end_with_this_process(command: &mut Command) -> io::Result<()> {
     // allocates or takes a lock.
     unsafe {
         command.pre_exec(move || {
+            // The closure owns the read end, so it is open for every spawn.
+            let lifeline = reader.as_raw_fd();
             // Forked twice, so the program never sees a child it did not start.
             let middle = libc::fork();
             if middle < 0 {
@@ -184,7 +181,22 @@ pub(crate) fn end_with_this_process(command: &mut Command) -> io::Result<()> {
             Ok(())
         });
     }
-    Ok(())
+    Ok(Lifeline(writer))
+}
+
+/// The write end of one command's watcher pipe, from [`end_with_this_process`].
+#[cfg(unix)]
+#[must_use = "dropping the lifeline ends the command's process group"]
+pub(crate) struct Lifeline(io::PipeWriter);
+
+#[cfg(unix)]
+impl Drop for Lifeline {
+    fn drop(&mut self) {
+        // A byte, not only the close: a process another thread forked and has
+        // not yet executed still holds a copy of this end, which delays EOF.
+        // The write fails only when no read end is left, so no watcher is.
+        let _ = io::Write::write_all(&mut self.0, &[0]);
+    }
 }
 
 /// The watcher of [`end_with_this_process`], in the forked process. It keeps
@@ -208,8 +220,8 @@ unsafe fn watch_lifeline(lifeline: libc::c_int, open_max: libc::c_int) -> ! {
     }
     libc::chdir(c"/".as_ptr());
     let mut byte = 0u8;
-    // Nothing is ever written: a return means the writer is gone, or the pipe
-    // cannot be watched, and either way the group must not be left running.
+    // A return means the lifeline was dropped, its writer is gone, or the pipe
+    // cannot be watched, and every way the group must not be left running.
     while libc::read(0, std::ptr::from_mut(&mut byte).cast(), 1) < 0
         && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
     {}
@@ -1744,6 +1756,56 @@ pub(crate) mod windows_tests {
         child.start_kill();
         if let Some(std_child) = child.take_child() {
             let _ = reaped(&mut reap(std_child)).await;
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lifeline_tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+
+    fn group_exists(pgid: libc::pid_t) -> bool {
+        // Safety: signal 0 only asks whether the group has a member.
+        unsafe { libc::killpg(pgid, 0) == 0 }
+    }
+
+    #[test]
+    fn a_failed_exec_after_the_hook_leaves_no_watcher() {
+        let mut command = Command::new("/nonexistent/slashit-lifecycle-program");
+        let lifeline = end_with_this_process(&mut command).unwrap();
+        // Control: hooks run in order, so this one reports only after the
+        // watcher was forked successfully.
+        let (mut reported, report) = io::pipe().unwrap();
+        // Safety: `getpgrp` and `write` are async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                let group = libc::getpgrp().to_ne_bytes();
+                match libc::write(report.as_raw_fd(), group.as_ptr().cast(), group.len()) {
+                    n if n == group.len() as isize => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
+            });
+        }
+        // Stands for a copy held by a concurrently forked process.
+        let _copy = lifeline.0.try_clone().unwrap();
+
+        match start(&mut command) {
+            Err(StartError::NotCreated(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+            _ => panic!("the exec must fail"),
+        }
+        drop(command);
+        let mut group = [0; std::mem::size_of::<libc::pid_t>()];
+        reported.read_exact(&mut group).unwrap();
+        let group = libc::pid_t::from_ne_bytes(group);
+        assert!(group_exists(group), "the hook's watcher is what keeps the group");
+
+        drop(lifeline);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while group_exists(group) {
+            assert!(std::time::Instant::now() < deadline, "the watcher outlived the failed spawn");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
