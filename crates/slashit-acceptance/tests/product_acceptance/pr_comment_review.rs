@@ -218,7 +218,7 @@ fn plan_json(pr_url: &str, commit: &str, effect: &Value) -> Value {
 }
 
 /// The one board on disk that holds the Task.
-fn board_holding(root: &Path, task_id: &str) -> Result<PathBuf> {
+pub(super) fn board_holding(root: &Path, task_id: &str) -> Result<PathBuf> {
     let mut holders = Vec::new();
     for file in toml_files(root)? {
         let Ok(text) = std::fs::read_to_string(&file) else { continue };

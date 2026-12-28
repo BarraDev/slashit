@@ -11,9 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Board cards and List rows now show each agent request that is waiting for a
   person: a pull request to authorize, or a proposed approval or change
   request. Selecting one opens the Task on that request, and says so if it was
-  answered, cancelled or expired meanwhile. The "Needs you" count includes
-  Tasks whose only pending item is such a request. Clarification questions from
-  an agent are not surfaced: SlashIt keeps no record of pending ones.
+  answered, cancelled or expired meanwhile. Unanswered questions from the PR
+  comment review show the same way, and lead to the question in the Task and
+  from there into PR review. The "Needs you" count includes Tasks whose only
+  pending item is such a request or question. Those review questions are the
+  only clarification questions SlashIt records.
 - On Linux, SlashIt now reports the loss of the window's WebKit renderer
   process: a native notice outside the window, and one event in
   `logs/renderer.jsonl` in SlashIt's data directory. It does not reload,

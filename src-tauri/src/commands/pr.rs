@@ -30,7 +30,7 @@ mod republish;
 pub use republish::{RepublishOutcome, RepublishStatus};
 
 mod inspection;
-pub(crate) use inspection::{check_head, pr_comment_review};
+pub use inspection::*;
 
 mod publication;
 pub use publication::*;

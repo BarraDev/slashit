@@ -18,7 +18,7 @@ use crate::components::board_prefs::{
 };
 use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
-use crate::components::pending_requests::PendingRequests;
+use crate::components::pending_requests::{reveal, AnswerQuestion, PendingRequests};
 use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
@@ -371,15 +371,14 @@ pub fn Kanban(
 
     // The task whose drawer is open, if any.
     let drawer_task = RwSignal::new(None::<Uuid>);
-    // Agent requests waiting for a person. A chip opens the drawer on one.
+    // Agent requests and questions waiting for a person. A chip opens the
+    // drawer on one.
     let focused_request = RwSignal::new(None::<Uuid>);
     let pending_requests = PendingRequests::new(
         focused_request,
-        Callback::new(move |(task, request): (Uuid, Uuid)| {
-            focused_request.set(Some(request));
-            drawer_task.set(Some(task));
-        }),
+        Callback::new(move |task| drawer_task.set(Some(task))),
     );
+    let focused_question = pending_requests.focused_question;
     provide_context(pending_requests);
     pending_requests.poll();
     // Leaving the drawer's Task, however it happens, forgets the request.
@@ -387,6 +386,7 @@ pub fn Kanban(
         let open = drawer_task.get();
         if previous.is_some_and(|before| before.is_some() && before != open) {
             focused_request.set(None);
+            focused_question.set(None);
         }
         open
     });
@@ -705,6 +705,45 @@ pub fn Kanban(
             });
         }
     });
+
+    // Answering a question opens PR review on the Task as the backend holds it
+    // now: the board's copy may predate the plan, and opening a Task without
+    // one analyzes it again.
+    provide_context(AnswerQuestion(Callback::new({
+        let project_id = project_id.clone();
+        move |(task_id, comment_id): (Uuid, u64)| {
+            let project_id = project_id.clone();
+            spawn_local(async move {
+                let tasks = match crate::services::list_tasks(project_id).await {
+                    Ok(tasks) => tasks,
+                    Err(e) => {
+                        toast::error(format!("Failed to open PR review: {}", e));
+                        return;
+                    }
+                };
+                let waiting = tasks.into_iter().find(|t| {
+                    t.id == task_id
+                        && t.pr_review_plan.as_ref().is_some_and(|p| {
+                            p.items.iter().any(|i| {
+                                i.comment_id == Some(comment_id)
+                                    && matches!(i.decision, PrReviewDecisionKind::Question)
+                            })
+                        })
+                });
+                let Some(task) = waiting else {
+                    pending_requests.refresh();
+                    return;
+                };
+                drawer_task.try_set(None);
+                on_analyze_pr_comments.try_run(task);
+                request_animation_frame(move || {
+                    reveal(format!(
+                        "[data-testid=\"pr-review-item\"][data-comment-id=\"{comment_id}\"]"
+                    ))
+                });
+            });
+        }
+    })));
 
     let on_private_email_pr_error = Callback::new({
         move |task: Task| {
@@ -1490,6 +1529,8 @@ fn PrReviewModal(
     // whose related comment hasn't been updated since the last apply.
     let item_visible = move |it: &PrReviewItem, p: &PrReviewPlan| -> bool {
         if !show_only_new.get() { return true; }
+        // An unanswered question stays in sight, so its chip can lead to it.
+        if matches!(it.decision, PrReviewDecisionKind::Question) { return true; }
         let Some(la) = last_apply.get() else { return true; };
         let Some(cid) = it.comment_id else { return true; };
         let Some(comment) = p.comments.iter().find(|c| c.id == Some(cid)) else { return true; };
@@ -2805,7 +2846,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
     let test_evidence = render_test_evidence(&item, row, true);
 
     view! {
-        <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string())>
+        <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string()) tabindex="-1">
             <div class="flex items-start gap-3">
                 <input
                     type="checkbox"

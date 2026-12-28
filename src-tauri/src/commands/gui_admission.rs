@@ -79,6 +79,7 @@ const READ_ONLY: &[&str] = &[
     "greet",
     "list_agent_requests",
     "list_pending_agent_requests",
+    "list_pending_review_questions",
     "get_theme",
     "list_themes",
     "get_appearance_mode",

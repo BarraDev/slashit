@@ -10,7 +10,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use uuid::Uuid;
 
-use crate::components::pending_requests::{stale_notice, PendingRequests};
+use crate::components::pending_requests::{reveal, stale_notice, PendingRequests};
 use crate::models::Task;
 use crate::services::agent_request_service::{
     decide_agent_request, list_agent_requests, AgentRequestView, RequestState, RequestedOperation,
@@ -164,7 +164,7 @@ pub fn AgentRequestsPanel(
             return;
         }
         revealed.set_value(Some(id));
-        request_animation_frame(move || reveal_request(id));
+        request_animation_frame(move || reveal(format!("[data-agent-request-id=\"{id}\"]")));
     });
 
     view! {
@@ -269,20 +269,6 @@ pub fn AgentRequestsPanel(
                 })}
             </section>
         </Show>
-    }
-}
-
-/// Scroll the request into view and give it keyboard focus.
-fn reveal_request(id: Uuid) {
-    use wasm_bindgen::JsCast;
-    let selector = format!("[data-agent-request-id=\"{id}\"]");
-    let element = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.query_selector(&selector).ok().flatten())
-        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
-    if let Some(element) = element {
-        element.scroll_into_view();
-        let _ = element.focus();
     }
 }
 

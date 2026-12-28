@@ -66,13 +66,20 @@ pub async fn get_attention_summary(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Vec<ProjectAttention>, String> {
     // Read first: it takes the task lock itself.
-    let requested: HashSet<Uuid> = crate::commands::agent_requests::pending_requests(&state)
+    let mut requested: HashSet<Uuid> = crate::commands::agent_requests::pending_requests(&state)
         .await
         .into_iter()
         .map(|r| r.task_id)
         .collect();
     let tasks = state.task.tasks.read().await;
     let deliveries = &state.task.deliveries;
+    // A PR review question waits for a person as an agent request does.
+    requested.extend(
+        tasks
+            .values()
+            .filter(|task| !crate::commands::pr::pending_questions(task).is_empty())
+            .map(|task| task.id),
+    );
     let mut summary = summarize(&tasks, |id| deliveries.contains(id), |id| requested.contains(&id));
     let projects = state.project.projects.read().await;
     summary.retain(|p| projects.get(&p.project_id).is_some_and(|project| !project.is_removed()));

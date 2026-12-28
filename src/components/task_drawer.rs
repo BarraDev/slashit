@@ -782,6 +782,9 @@ pub fn TaskDrawer(
                     // What an external agent asked a person to decide.
                     <crate::components::agent_requests::AgentRequestsPanel task_id=task_id apply_task=apply_task viewed_tip=viewed_tip />
 
+                    // What the PR review agent asked a person.
+                    <crate::components::pending_requests::ReviewQuestionsPanel task_id=task_id />
+
                     // A request to open the pull request that was never answered, and
                     // what the person did about it.
                     <crate::components::unconfirmed_pr::UnconfirmedPrPanel task_id=task_id task=task apply_task=apply_task />
