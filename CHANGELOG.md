@@ -55,6 +55,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   request already holds it; publish it with Publish to PR. The check is made for
   the exact commit that is pushed, so a branch that moves meanwhile does not
   change the answer.
+  Only the real history counts: a local replace ref or graft neither hides such a
+  commit nor makes a fix look published.
   This holds also after the comment was edited and analyzed again.
   It holds after going back to 0.0.5, too. The Task board stays readable there.
   0.0.5 shows such a Task as having an unresolved fix, with the commit named,
@@ -62,6 +64,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to this version and use Publish to PR to release it. A commit that was amended or
   rebased away does not block the Task there. See "Downgrading to
   0.0.5" in the installation guide.
+- A remote that stops answering no longer keeps a Task busy while SlashIt reads the
+  pull request's branch. Each query ends after 60 seconds, or at once when the Task
+  is moved during Apply or before a publication, and nothing is pushed on an answer
+  that did not arrive.
 - A completed fix that is made again, and fails or is interrupted, is pending after
   a restart. Before, an earlier Apply could show it as completed.
 - The recovery panel no longer calls successful PR comment fixes that only wait

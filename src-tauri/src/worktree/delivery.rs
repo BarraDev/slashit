@@ -16,6 +16,7 @@
 
 use std::path::Path;
 
+use super::remote_read::{self, Stop};
 use super::restack;
 
 /// The tree of everything in the checkout at `working_dir`: tracked changes,
@@ -135,12 +136,13 @@ pub enum Survival {
 /// is [`Survival::Unknown`]: not claimed, and not forgotten either.
 ///
 /// Git runs with the C locale, with the user's diff, rename and whitespace
-/// settings turned off. A path that is not valid UTF-8, or trees that are gone,
+/// settings turned off, and reads the objects themselves, not what a replace ref
+/// shows in their place. A path that is not valid UTF-8, or trees that are gone,
 /// are [`Survival::Absent`]; a Git that cannot be run is [`Survival::Unknown`].
 pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, commit: &str) -> Survival {
     let git = |args: Vec<String>, index: Option<std::path::PathBuf>| async move {
         let mut cmd = crate::host_process::tokio_command("git");
-        cmd.args(["--literal-pathspecs", "-c", "apply.ignoreWhitespace=false", "-c", "apply.whitespace=nowarn"])
+        cmd.args(["--no-replace-objects", "--literal-pathspecs", "-c", "apply.ignoreWhitespace=false", "-c", "apply.whitespace=nowarn"])
             .args(&args)
             .env("LC_ALL", "C")
             .env("LANGUAGE", "C")
@@ -480,6 +482,28 @@ fn shifted_markers(made: &[String], since: &[Edit]) -> Option<Vec<String>> {
         .collect()
 }
 
+/// Whether `origin` has exactly this branch now. An empty successful answer is a
+/// definite absence; a query that failed, timed out or was stopped is an error.
+async fn origin_has_branch(dir: &str, branch: &str, stop: Stop<'_>) -> Result<bool, String> {
+    let refname = format!("refs/heads/{branch}");
+    let listed = remote_read::query("git".into(), dir, &["ls-remote", "--heads", "origin", &refname], stop)
+        .await
+        .map_err(|e| format!("git ls-remote failed: {e}"))?;
+    Ok(listed.lines().any(|line| line.ends_with(&format!("\t{refname}"))))
+}
+
+/// [`restack::fetch_remote_branch`], bounded and stoppable.
+async fn fetch_tracking(dir: &str, branch: &str, stop: Stop<'_>) -> Result<String, String> {
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let refspec = format!("+refs/heads/{branch}:{tracking}");
+    remote_read::query("git".into(), dir, &["fetch", "--no-tags", "--quiet", "origin", &refspec], stop)
+        .await
+        .map_err(|e| format!("Could not fetch {branch} from origin: {e}"))?;
+    restack::exact_ref(Path::new(dir), &tracking)
+        .await?
+        .ok_or_else(|| format!("{tracking} does not exist after fetching {branch} from origin"))
+}
+
 /// Where `origin` held a pull request's branch when it was last refreshed.
 pub struct RemoteBranch {
     dir: std::path::PathBuf,
@@ -494,14 +518,25 @@ impl RemoteBranch {
     /// commit, and [`RemoteBranch::unavailable`] says why. There is no
     /// fallback to a remote-tracking ref from an earlier run, which a
     /// force-push may have made stale.
+    ///
+    /// Each query is bounded (see [`super::remote_read`]).
     pub async fn refresh(working_dir: &str, branch: Option<&str>) -> Self {
+        Self::refresh_until(working_dir, branch, None).await
+    }
+
+    /// [`RemoteBranch::refresh`], ended early once `stop` is set. Nothing is proven then.
+    pub(crate) async fn refresh_until(
+        working_dir: &str,
+        branch: Option<&str>,
+        stop: Stop<'_>,
+    ) -> Self {
         let dir = std::path::PathBuf::from(working_dir);
         let (tip, absent) = match branch {
             None => (Err("this task records no branch".to_string()), false),
             Some(branch) => match super::checked_task_branch(branch) {
-                Ok(branch) => match restack::remote_branch_exists(&dir, branch).await {
+                Ok(branch) => match origin_has_branch(working_dir, branch, stop).await {
                     Ok(false) => (Err(format!("origin has no branch {branch}")), true),
-                    Ok(true) => (restack::fetch_remote_branch(&dir, branch).await, false),
+                    Ok(true) => (fetch_tracking(working_dir, branch, stop).await, false),
                     Err(e) => (Err(e), false),
                 },
                 Err(e) => (Err(e.to_string()), false),
@@ -540,9 +575,10 @@ impl RemoteBranch {
     /// Whether `commit` is the remote branch's tip or one of its ancestors.
     /// Contains exactly this commit: an equal change under another commit ID
     /// is not it. A commit this repository does not have is not contained.
+    /// Replace refs and grafts of this repository say nothing about the remote.
     pub async fn contains(&self, commit: &str) -> bool {
         let Ok(tip) = &self.tip else { return false };
-        matches!(restack::is_ancestor(&self.dir, commit, tip).await, Ok(true))
+        matches!(restack::is_real_ancestor(&self.dir, commit, tip).await, Ok(true))
     }
 }
 

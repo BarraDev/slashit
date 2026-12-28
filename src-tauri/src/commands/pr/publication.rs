@@ -125,7 +125,7 @@ pub async fn inspect_task_publication(
 }
 
 async fn compare(repo: &str, from: &str, commit: &str) -> RevisionComparison {
-    let from_is_ancestor = restack::is_ancestor(std::path::Path::new(repo), from, commit).await.ok();
+    let from_is_ancestor = restack::is_real_ancestor(std::path::Path::new(repo), from, commit).await.ok();
     let (diff, unavailable) = match committed_task_diff(repo, from, commit).await {
         Ok(diff) => (diff, None),
         Err(error) => (TaskDiff::default(), Some(error.to_string())),
@@ -479,7 +479,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         .map_or((configured_destination, push_url), |recorded| {
             (recorded.clone(), recorded)
         });
-    let remote = refresh_push_branch(&working_dir, branch, &read_url).await?;
+    let remote = refresh_push_branch(&working_dir, branch, &read_url, None).await?;
     record_approved_publication_inner(
         state,
         task_id,
@@ -796,7 +796,7 @@ async fn commit_on_remote(working_dir: &str, commit: &str, head: &Option<String>
     match head {
         None => Some(false),
         Some(h) if h == commit => Some(true),
-        Some(h) => restack::is_ancestor(dir, commit, h).await.ok(),
+        Some(h) => restack::is_real_ancestor(dir, commit, h).await.ok(),
     }
 }
 
@@ -869,13 +869,15 @@ async fn publish(
         return Ok(existing.expect("replay names an existing record"));
     }
     let (push_url, push_destination) = origin_push_destination(&working_dir).await?;
+    // Ends the remote reads before the push when the task is moved meanwhile.
+    let stop = lease.as_ref().map(|l| l.cancel_receiver());
 
     if replay == Replay::MustReconcile {
             let record = existing.expect("replay names an existing record");
             if record.push_destination.as_deref() != Some(push_destination.as_str()) {
                 return Err("The earlier publication has missing or changed push-destination evidence. Its outcome remains unresolved; no new push was made.".into());
             }
-            let remote = refresh_push_branch(&working_dir, &record.branch, &push_url).await?;
+            let remote = refresh_push_branch(&working_dir, &record.branch, &push_url, stop.as_ref()).await?;
             let remote_now = remote_head_of(&remote);
             let on_remote = match &remote_now {
                 Ok(head) => commit_on_remote(&working_dir, &record.commit, head).await,
@@ -933,10 +935,10 @@ async fn publish(
     refuse_if_pr_operation_cancelled(&lease, "reading the pull request")?;
     let local_tip = task_branch_tip(state, task_id).await?;
     let (open, head_branch, own) = observe_pull_request(&working_dir, &branch, pr_url).await?;
-    let remote = refresh_push_branch(&working_dir, &branch, &push_url).await?;
+    let remote = refresh_push_branch(&working_dir, &branch, &push_url, stop.as_ref()).await?;
     let remote_head = remote_head_of(&remote)?;
     let remote_head_is_ancestor = match &remote_head {
-        Some(head) => matches!(restack::is_ancestor(std::path::Path::new(&working_dir), head, commit).await, Ok(true)),
+        Some(head) => matches!(restack::is_real_ancestor(std::path::Path::new(&working_dir), head, commit).await, Ok(true)),
         None => false,
     };
     let observed = StartObservation {
@@ -986,7 +988,7 @@ async fn publish(
         if current_destination != push_destination {
             return Err("The push destination changed after inspection. Nothing was pushed; confirm the publication again.".into());
         }
-        let remote = refresh_push_branch(&working_dir, &branch, &push_url).await?;
+        let remote = refresh_push_branch(&working_dir, &branch, &push_url, stop.as_ref()).await?;
         let head = remote_head_of(&remote)
             .map_err(|e| format!("the remote branch could not be read again before the push, so nothing was pushed: {e}"))?;
         Ok::<_, String>(StartObservation {
@@ -1051,7 +1053,8 @@ async fn publish(
         write_publication(state, task_id, Some(&pending), &record).await.map_err(record_write_failure)?;
         return Ok(record);
     }
-    let remote_read = refresh_push_branch(&working_dir, &branch, &push_url).await?;
+    // The push was sent, so its outcome is read even when the owner was ended since.
+    let remote_read = refresh_push_branch(&working_dir, &branch, &push_url, None).await?;
     let remote_after = remote_head_of(&remote_read);
     let settled = classify_outcome(commit, remote_head.as_deref(), &remote_after, &push);
     // Only a read-back that found the commit is evidence for the review fixes.
