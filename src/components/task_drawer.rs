@@ -79,9 +79,10 @@ fn review_neighbour(tasks: &[Task], current: Uuid, step: ReviewStep) -> Option<U
 }
 
 /// Whether the drawer holds unsent text that a step to another Task would
-/// discard: the Request Changes draft or the GitHub issue address being typed.
-fn drawer_holds_unsaved_text(review_draft: bool, issue_address: &str) -> bool {
-    review_draft || draft_is_unsaved(issue_address)
+/// discard: the Request Changes draft, an unattached review record or the
+/// GitHub issue address being typed.
+fn drawer_holds_unsaved_text(review_draft: bool, record_draft: bool, issue_address: &str) -> bool {
+    review_draft || record_draft || draft_is_unsaved(issue_address)
 }
 
 fn review_step(tasks: &[Task], current: Uuid, step: ReviewStep, unsaved: bool) -> StepOutcome {
@@ -99,8 +100,8 @@ fn ReviewStepper(
     task_id: Uuid,
     tasks: ReadSignal<Vec<Task>>,
     on_open: Callback<Uuid>,
-    /// Whether the drawer holds text (an unsent Request Changes draft or a
-    /// GitHub issue address) that moving to another Task would discard.
+    /// Whether the drawer holds text (an unsent Request Changes draft, review
+    /// record or GitHub issue address) that moving to another Task would discard.
     unsaved: Signal<bool>,
 ) -> impl IntoView {
     let in_column = Memo::new(move |_| tasks.with(|all| review_column(all).contains(&task_id)));
@@ -154,7 +155,7 @@ fn ReviewStepper(
                 </div>
                 <Show when=move || blocked.get() && unsaved.get()>
                     <p data-testid="task-drawer-review-unsaved" role="alert" class="text-xs text-amber-200">
-                        "Text here is not sent yet (a Request Changes draft or a GitHub issue address). Send it or clear it to move to another Task; nothing was discarded."
+                        "Text here is not sent yet (a Request Changes draft, a review record or a GitHub issue address). Send it or clear it to move to another Task; nothing was discarded."
                     </p>
                 </Show>
             </div>
@@ -556,12 +557,13 @@ pub fn TaskDrawer(
     let close = move |_| on_close.run(());
 
     // Unsent text a step to another Task would discard: the Human Review
-    // draft and the GitHub issue address being typed. A step is blocked while
-    // either holds text.
+    // draft, the review record and the GitHub issue address being typed. A
+    // step is blocked while any holds text.
     let review_unsaved = RwSignal::new(false);
+    let record_unsaved = RwSignal::new(false);
     let issue_address = RwSignal::new(String::new());
     let unsaved = Signal::derive(move || {
-        issue_address.with(|address| drawer_holds_unsaved_text(review_unsaved.get(), address))
+        issue_address.with(|address| drawer_holds_unsaved_text(review_unsaved.get(), record_unsaved.get(), address))
     });
 
     // Focus the drawer when it opens, so Escape closes it without a click.
@@ -803,7 +805,7 @@ pub fn TaskDrawer(
                     </Show>
 
                     <Show when=move || task.with(|t| t.as_ref().is_some_and(|t| t.branch_name.is_some()))>
-                        <crate::components::review_record::ReviewRecordPanel task_id=task_id task=task />
+                        <crate::components::review_record::ReviewRecordPanel task_id=task_id task=task unsaved=record_unsaved />
                     </Show>
 
                     // Output and, where there are any, changes; then how the
@@ -1301,10 +1303,11 @@ mod tests {
 
     #[test]
     fn either_unsent_draft_holds_the_drawer() {
-        assert!(!drawer_holds_unsaved_text(false, ""));
-        assert!(!drawer_holds_unsaved_text(false, "  "));
-        assert!(drawer_holds_unsaved_text(true, ""));
-        assert!(drawer_holds_unsaved_text(false, "o/r"));
+        assert!(!drawer_holds_unsaved_text(false, false, ""));
+        assert!(!drawer_holds_unsaved_text(false, false, "  "));
+        assert!(drawer_holds_unsaved_text(true, false, ""));
+        assert!(drawer_holds_unsaved_text(false, false, "o/r"));
+        assert!(drawer_holds_unsaved_text(false, true, ""));
     }
 
     /// A Human Review Task whose run record says `run_mode`, configured as

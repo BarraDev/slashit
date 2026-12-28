@@ -26,9 +26,6 @@ const VERDICTS: [&str; 3] = ["APPROVE", "REQUEST CHANGES", "INCONCLUSIVE"];
 /// Leaves room for the description in GitHub's 65536-character body.
 const TEXT_LIMIT: usize = 20_000;
 
-const START: &str = "<!-- slashit:async-safety-review:start -->";
-const END: &str = "<!-- slashit:async-safety-review:end -->";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewRecord {
@@ -43,9 +40,6 @@ pub fn validate(text: &str) -> Result<String, String> {
     let text = text.trim().replace("\r\n", "\n");
     if text.chars().count() > TEXT_LIMIT {
         return Err(format!("The review record is longer than {TEXT_LIMIT} characters."));
-    }
-    if text.contains("<!--") {
-        return Err("The review record must not contain HTML comments.".to_string());
     }
     let lines: Vec<&str> = text.lines().collect();
     let mut starts = Vec::with_capacity(FIELDS.len());
@@ -93,34 +87,18 @@ impl ReviewRecord {
             .unwrap_or(0);
         let fence = "`".repeat((longest + 1).max(3));
         format!(
-            "{START}\n## Async-safety review record\n\nReviewed commit: {}\n\nThis record is \
+            "## Async-safety review record\n\nReviewed commit: {}\n\nThis record is \
              evidence. It is not an approval, and does not by itself show an independent \
-             review.\n\n{fence}text\n{}\n{fence}\n{END}",
+             review.\n\n{fence}text\n{}\n{fence}",
             self.commit, self.text
         )
     }
 
-    /// `body` with this record's section replacing an earlier one, or appended.
-    /// Applying it twice gives the same body. Refused when the markers are not
-    /// one intact pair, so no other text is ever cut.
-    pub fn upsert(&self, body: &str) -> Result<String, String> {
+    /// A new pull request's description with this record at the end.
+    pub fn append_to(&self, body: &str) -> String {
+        let body = body.trim_end();
         let section = self.section();
-        let starts: Vec<usize> = body.match_indices(START).map(|(i, _)| i).collect();
-        let ends: Vec<usize> = body.match_indices(END).map(|(i, _)| i).collect();
-        match (starts.as_slice(), ends.as_slice()) {
-            ([], []) => {
-                let body = body.trim_end();
-                Ok(if body.is_empty() { section } else { format!("{body}\n\n{section}") })
-            }
-            ([start], [end]) if start < end => Ok(format!(
-                "{}{section}{}",
-                &body[..*start],
-                &body[*end + END.len()..]
-            )),
-            _ => Err("The pull request description has damaged review record markers, so it was \
-                      not changed. Remove them on GitHub and try again."
-                .to_string()),
-        }
+        if body.is_empty() { section } else { format!("{body}\n\n{section}") }
     }
 }
 
@@ -161,23 +139,9 @@ mod tests {
             format!("Verdict: APPROVE\n{}", good.trim_end_matches("Verdict: APPROVE")),
             good.replacen("Contract and invariants:\nstated", "Contract and invariants:", 1),
             complete("LGTM"),
-            format!("{good}\n<!-- hidden"),
         ] {
             assert!(validate(&bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn upsert_keeps_the_description_and_never_duplicates() {
-        let first = record("one").upsert("Description").unwrap();
-        assert!(first.starts_with("Description\n\n"));
-        assert_eq!(record("one").upsert(&first).unwrap(), first);
-        let edited = format!("{first}\n\nAfterword");
-        let second = record("two").upsert(&edited).unwrap();
-        assert!(second.starts_with("Description\n\n") && second.ends_with("\n\nAfterword"));
-        assert_eq!(second.matches(START).count(), 1);
-        assert!(second.contains("\ntwo\n") && !second.contains("\none\n"));
-        assert!(record("x").upsert(&format!("{START} broken")).is_err());
     }
 
     #[test]

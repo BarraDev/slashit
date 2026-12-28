@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::config::paths::{AppPaths, ProjectKey};
+use crate::domain::review_record::ReviewRecord;
 use crate::domain::task::ExternalRef;
 use crate::domain::{AgentConfig, Conversation, Project, Repository, Task};
 use super::conversations::ConversationDraft;
@@ -507,6 +508,37 @@ impl Storage {
         write_private_atomic(&self.paths.conversation_draft_file(project_id), &bytes)
             .map_err(|e| write_failure(e, "atomically persist Conversation draft"))?;
         Ok(true)
+    }
+
+    /// The review record attached to a Task, if any.
+    pub fn load_review_record(&self, task_id: Uuid) -> Result<Option<ReviewRecord>> {
+        let path = self.paths.review_record_file(task_id);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("Failed to read review record {path:?}")),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("Failed to parse review record {path:?}"))
+    }
+
+    /// Replace a Task's review record. The caller holds the Task's lease.
+    pub fn save_review_record(&self, task_id: Uuid, record: &ReviewRecord) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(record).context("Failed to serialize review record")?;
+        write_private_atomic(&self.paths.review_record_file(task_id), &bytes)
+            .map_err(|e| write_failure(e, "save the review record"))?;
+        Ok(())
+    }
+
+    /// Best effort: a record left behind belongs to no Task and is never read.
+    pub fn delete_review_record(&self, task_id: Uuid) {
+        let path = self.paths.review_record_file(task_id);
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Warning: Failed to remove review record {path:?}: {error}");
+            }
+        }
     }
 
     fn delete_project_conversation_documents(&self, project_id: Uuid) -> Result<()> {

@@ -791,9 +791,3 @@ pub async fn attach_task_review_record(
     let response = invoke("attach_task_review_record", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
-
-pub async fn publish_task_review_record(task_id: String) -> Result<String, String> {
-    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
-    let response = invoke("publish_task_review_record", args).await?;
-    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
-}

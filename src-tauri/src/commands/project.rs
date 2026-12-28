@@ -989,6 +989,9 @@ async fn delete_project_committed(
                  pending; the next start finishes it: {error}"
             ));
         }
+        for task in tasks_w.values().filter(|task| task.project_id == id) {
+            storage.delete_review_record(task.id);
+        }
         tasks_w.retain(|_, task| task.project_id != id);
         storage
             .clear_project_tasks_deletion_pending(id)

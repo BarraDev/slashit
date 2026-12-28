@@ -1765,6 +1765,7 @@ pub async fn delete(ctx: TerminalizeCtx<'_>, task_id: Uuid) -> Result<bool, Term
     }
 
     tasks_w.remove(&task_id);
+    storage.delete_review_record(task_id);
     Ok(true)
 }
 

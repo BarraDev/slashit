@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Attaching the async-safety review record to the commit the branch is at,
-//! and adding it to an existing pull request's description. Evidence only:
-//! nothing here approves the Task.
+//! Attaching the async-safety review record to the commit the branch is at.
+//! Evidence only: nothing here approves the Task.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -9,8 +8,7 @@ use uuid::Uuid;
 
 use crate::models::Task;
 use crate::services::pr_service::{
-    attach_task_review_record, get_task_review_record, publish_task_review_record,
-    ReviewRecordStatus,
+    attach_task_review_record, get_task_review_record, ReviewRecordStatus,
 };
 
 fn short(commit: &str) -> &str {
@@ -25,8 +23,19 @@ fn is_earlier_record(draft: &str, record: Option<(&str, &str)>, tip: Option<&str
     })
 }
 
+/// Whether `draft` holds text that leaving the Task would lose.
+fn is_unattached(draft: &str, stored: Option<&str>) -> bool {
+    let draft = draft.trim().replace("\r\n", "\n");
+    !draft.is_empty() && stored != Some(draft.as_str())
+}
+
 #[component]
-pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoView {
+pub fn ReviewRecordPanel(
+    task_id: Uuid,
+    task: Memo<Option<Task>>,
+    /// Set while the box holds text that is not attached.
+    unsaved: RwSignal<bool>,
+) -> impl IntoView {
     let status = RwSignal::new(None::<ReviewRecordStatus>);
     let draft = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
@@ -55,9 +64,19 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
         load();
     });
 
+    Effect::new(move |_| {
+        let held = status.with(|s| {
+            let stored = s.as_ref().and_then(|s| s.record.as_ref()).map(|r| r.text.as_str());
+            draft.with(|d| is_unattached(d, stored))
+        });
+        unsaved.set(held);
+    });
+    on_cleanup(move || {
+        unsaved.try_set(false);
+    });
+
     let tip = move || status.with(|s| s.as_ref().and_then(|s| s.tip.clone()));
     let recorded = move || status.with(|s| s.as_ref().and_then(|s| s.record.as_ref().map(|r| r.commit.clone())));
-    let linked = move || task.with(|t| t.as_ref().is_some_and(|t| t.authoritative_pr_url().is_some()));
     let tip_error = move || status.with(|s| s.as_ref().and_then(|s| s.tip_error.clone()));
 
     let unchanged = move || {
@@ -82,24 +101,12 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
             load();
         });
     };
-    let add_to_pr = move |_| {
-        busy.set(true);
-        spawn_local(async move {
-            let answer = publish_task_review_record(task_id.to_string()).await;
-            message.try_set(Some(match answer {
-                Ok(url) => format!("The review record is in the description of {url}."),
-                Err(e) => e,
-            }));
-            busy.try_set(false);
-        });
-    };
-
     view! {
         <details data-testid="review-record" class="rounded-lg border border-white/10 bg-white/[0.03] p-3">
             <summary class="text-xs font-semibold uppercase tracking-wide text-white/50">"Async-safety review record"</summary>
             <div class="space-y-2 pt-2">
                 <p class="text-xs text-white/50">
-                    "Paste the record in the format of docs/engineering/async-safety.md. It is published with the reviewed commit. Attaching it approves nothing."
+                    "Paste the record in the format of docs/engineering/async-safety.md. A new pull request for that commit carries it. The description of an existing pull request is not changed. Attaching it approves nothing."
                 </p>
                 <p data-testid="review-record-state" class="text-xs text-white/70">
                     {move || match (recorded(), tip()) {
@@ -139,16 +146,6 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
                             None => "No commit to attach to".to_string(),
                         }}
                     </button>
-                    <Show when=move || linked() && recorded().is_some()>
-                        <button
-                            data-testid="review-record-publish"
-                            class="px-3 py-1.5 rounded-lg text-sm bg-white/5 text-white/80 hover:bg-white/10 disabled:opacity-50"
-                            disabled=move || busy.get()
-                            on:click=add_to_pr
-                        >
-                            "Add to pull request description"
-                        </button>
-                    </Show>
                 </div>
                 {move || message.get().map(|m| view! { <p role="status" class="text-xs text-amber-200/80">{m}</p> })}
             </div>
@@ -158,7 +155,15 @@ pub fn ReviewRecordPanel(task_id: Uuid, task: Memo<Option<Task>>) -> impl IntoVi
 
 #[cfg(test)]
 mod tests {
-    use super::is_earlier_record;
+    use super::{is_earlier_record, is_unattached};
+
+    #[test]
+    fn typed_text_that_is_not_attached_is_unsaved() {
+        assert!(is_unattached("Verdict: APPROVE", None));
+        assert!(is_unattached("edited", Some("stored")));
+        assert!(!is_unattached("stored\n", Some("stored")));
+        assert!(!is_unattached("  ", Some("stored")));
+    }
 
     #[test]
     fn only_an_unchanged_record_of_another_commit_is_held_back() {

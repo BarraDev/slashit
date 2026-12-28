@@ -200,11 +200,6 @@ fn full_task(project_id: Uuid) -> Task {
     task.pr_url = Some("https://github.com/o/r/pull/1".into());
     task.pr_description = Some("Adds the feature.".into());
     task.pr_description_for = Some(commit('a'));
-    task.review_record = Some(crate::domain::review_record::ReviewRecord {
-        commit: commit('a'),
-        text: "Verdict: APPROVE".into(),
-        attached_at: at(1),
-    });
     task.external_refs = vec![
         ExternalRef::GithubIssue {
             url: "https://github.com/o/r/issues/1".into(),

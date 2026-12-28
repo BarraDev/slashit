@@ -391,6 +391,12 @@ impl AppPaths {
         self.conversations_dir().join(format!("{project_id}.draft"))
     }
 
+    /// The async-safety review record of a Task. It is not part of the Task
+    /// board, so a build without this feature still reads the board.
+    pub fn review_record_file(&self, task_id: Uuid) -> PathBuf {
+        self.data_dir.join("review-records").join(format!("{task_id}.json"))
+    }
+
     /// Durable recovery records for Project deletions whose Conversation
     /// cleanup may not have completed before process exit.
     pub fn pending_project_conversation_deletion_file(&self, project_id: Uuid) -> PathBuf {

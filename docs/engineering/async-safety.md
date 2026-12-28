@@ -75,8 +75,8 @@ Verdict: APPROVE / REQUEST CHANGES / INCONCLUSIVE
 
 In SlashIt, the Task drawer's "Async-safety review record" attaches the record
 to the commit the Task branch is at. A new pull request for that commit carries
-it in its description; an existing one gets it on request. Attaching is not
-approval.
+it in its description. The description of an existing pull request is not
+changed. Attaching is not approval.
 
 Reviewers check the record against the diff. A reviewer who finds a rule
 broken by the diff, and not by the description alone, requests changes. A

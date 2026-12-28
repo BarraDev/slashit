@@ -621,7 +621,6 @@ pub fn run() {
             set_task_pr_description,
             get_task_review_record,
             attach_task_review_record,
-            publish_task_review_record,
             get_published_restack_status,
             restack_published_task,
             discard_published_restack,
