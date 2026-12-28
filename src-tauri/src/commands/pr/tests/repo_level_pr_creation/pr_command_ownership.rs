@@ -12404,6 +12404,118 @@ async fn a_published_fix_that_is_ambiguous_or_gone_is_not_pending_work() {
     }
 }
 
+/// Three completed fixes are asked to be made again, and the Apply ends before it
+/// reaches all of them: cancelled after the first, or refused before any agent
+/// starts. A fix whose agent never started keeps its whole record, in the returned
+/// plan and on disk, and an ordinary Apply does not make it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_remake_leaves_the_fixes_it_did_not_reach_completed() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Interruption {
+        CancelledAfterTheFirst,
+        CancelledBeforeTheFirstStarts,
+        LeaseHeld,
+        SecondAgentFails,
+    }
+    use Interruption::*;
+    let _guard = PATH_LOCK.lock().await;
+    for how in [CancelledAfterTheFirst, CancelledBeforeTheFirstStarts, LeaseHeld, SecondAgentFails] {
+        let repo = RepoFixture::new();
+        let worktree = task_checkout_for_review(&repo, false);
+        // Runs 1 to 3 make the batch, so run 5 is the second fix made again.
+        let failing = if how == SecondAgentFails { "if [ \"$n\" -eq 5 ]; then exit 1; fi" } else { "" };
+        let claude = EditingClaude::install(&repo.remote, failing);
+        let (state, tmp) = build_test_state().await;
+        let no_jj = tmp.path().join("no-such-jj");
+        let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+        let batch = with_item(with_item(plan, 2), 3);
+        let (_, mut plan) =
+            apply_on_board(&state, &task, batch, &worktree, no_jj.clone(), true).await;
+        // The first two are on the pull request without being found there, and
+        // the third has no change on record.
+        for item in &mut plan.items[..2] {
+            item.fix_uncommitted = true;
+            item.fix_unproven_on_pr = true;
+        }
+        plan.items[2].fix_commit = None;
+        plan.items[2].fix_effect = None;
+        // The latest Apply names none of them, so nothing restores a lost flag.
+        plan.last_apply = None;
+        assert!(plan.items.iter().all(|i| i.fix_may_be_remade()), "{how:?}: {plan:?}");
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone())
+            .await
+            .unwrap();
+        let runs = claude.runs();
+        assert_eq!(runs, 3);
+
+        let working_dir = worktree.to_str().unwrap().to_string();
+        let lease_path = crate::queue::task_provider_lease_path(&state.storage, task.id);
+        let lease = (how == LeaseHeld)
+            .then(|| crate::agents::provider_lease::acquire(&lease_path).unwrap());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let sink: ProgressSink = Arc::new(move |e: PrReviewProgress| {
+            let cancel_on = match how {
+                CancelledAfterTheFirst => "item_succeeded",
+                CancelledBeforeTheFirstStarts => "item_started",
+                LeaseHeld | SecondAgentFails => return,
+            };
+            if e.kind == cancel_on {
+                cancel_tx.send(true).unwrap();
+            }
+        });
+        let apply_plan = |plan, remake_unproven, sink, cancel_rx| {
+            test_programs::scope(
+                [("jj", no_jj.clone())],
+                address_pr_review_inner(
+                    task.clone(),
+                    working_dir.clone(),
+                    plan,
+                    AddressPrReviewOptions { auto_push: false, dry_run: false, remake_unproven },
+                    sink,
+                    cancel_rx,
+                    crate::review_fix_residue::Ledger::of(&state),
+                ),
+            )
+        };
+        let (result, returned) = apply_plan(plan.clone(), true, sink, cancel_rx).await.unwrap();
+        drop(lease);
+
+        let (ran, untouched): (usize, &[usize]) = match how {
+            CancelledAfterTheFirst => (1, &[1, 2]),
+            CancelledBeforeTheFirstStarts | LeaseHeld => (0, &[0, 1, 2]),
+            SecondAgentFails => (3, &[]),
+        };
+        assert_eq!(claude.runs(), runs + ran, "{how:?}: {result:?}");
+        let failed: &[u64] = match how {
+            CancelledAfterTheFirst => &[],
+            CancelledBeforeTheFirstStarts => &[1],
+            LeaseHeld => &[1, 2, 3],
+            SecondAgentFails => &[2],
+        };
+        assert_eq!(result.failed_ids, failed, "{how:?}: {result:?}");
+        let stored = state.storage.load_project_tasks(task.project_id).unwrap();
+        // Saved by the checkpoint after the first fix, not by the end of the Apply.
+        let on_disk = stored[0].pr_review_plan.as_ref().unwrap();
+        for &idx in untouched {
+            for after in [&returned.items[idx], &on_disk.items[idx]] {
+                let before = &plan.items[idx];
+                assert!(after.fix_done, "{how:?}: {after:?}");
+                assert_eq!(after.fix_commit, before.fix_commit, "{how:?}");
+                assert_eq!(after.fix_effect, before.fix_effect, "{how:?}");
+            }
+        }
+        if how == SecondAgentFails {
+            assert!(!returned.items[1].fix_done, "its agent started: {:?}", returned.items[1]);
+            assert!(returned.items[0].fix_done && returned.items[2].fix_done, "{returned:?}");
+            continue;
+        }
+
+        let (_open, cancel_rx) = tokio::sync::watch::channel(false);
+        let (again, _) = apply_plan(returned, false, no_progress(), cancel_rx).await.unwrap();
+        assert_eq!(claude.runs(), runs + ran, "{how:?}: made again without being asked: {again:?}");
+    }
+}
+
 /// A completed batch is not pending work. Entering Apply again makes none of it
 /// again, not even a fix that no commit can be shown to carry, commits nothing
 /// and keeps every attribution. Beside a new item, only the new item is made.

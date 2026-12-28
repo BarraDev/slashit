@@ -3099,17 +3099,13 @@ pub async fn address_pr_review_inner(
     // the remote. A fix whose commit is on the pull request, but whose change was
     // not found there, is made again on the same request: nothing else can settle
     // it. A dry run only previews these: its plan keeps saying they are made.
+    // Each keeps its record until its own agent process has started: a cancelled
+    // Apply, a stop or a refused launch leaves the others the completed fixes they are.
     let remade: Vec<usize> = approved_indices
         .iter()
         .copied()
         .filter(|&idx| options.remake_unproven && updated_plan.items[idx].fix_may_be_remade())
         .collect();
-    if !options.dry_run {
-        for &idx in &remade {
-            updated_plan.items[idx].fix_done = false;
-        }
-    }
-
     // A commit whose record was lost is found again, not made again. An open
     // scope record says the checkout is unsettled, so nothing is read from it.
     if !options.dry_run && task.review_fix_residue.is_none() {
@@ -3122,7 +3118,9 @@ pub async fn address_pr_review_inner(
     // could do either over edits the plan does not own.
     if !options.dry_run
         && approved_indices.iter().any(|&idx| {
-            !updated_plan.items[idx].fix_done || owes_a_commit(&updated_plan.items[idx])
+            !updated_plan.items[idx].fix_done
+                || remade.contains(&idx)
+                || owes_a_commit(&updated_plan.items[idx])
         })
     {
         let snapshot = crate::worktree::delivery::checkout_snapshot(&working_dir).await;
@@ -3160,6 +3158,7 @@ pub async fn address_pr_review_inner(
             break;
         }
         let item = updated_plan.items[orig_idx].clone();
+        let make_fix = !item.fix_done || remade.contains(&orig_idx);
         let current = loop_idx + 1;
         let label = item
             .comment_id
@@ -3178,7 +3177,7 @@ pub async fn address_pr_review_inner(
         // --- Dry-run path: agent only, never touch plan state -----------------
         // A preview covers what an Apply would make, so not a completed fix
         // unless it was asked to be made again.
-        if options.dry_run && (!item.fix_done || remade.contains(&orig_idx)) {
+        if options.dry_run && make_fix {
             let single = vec![&item];
             let prompt = build_review_fix_prompt(
                 &task,
@@ -3239,7 +3238,7 @@ pub async fn address_pr_review_inner(
         }
 
         // --- Already fully done — skip silently ------------------------------
-        if item.fix_done && (item.reply_posted || options.dry_run) {
+        if !make_fix && (item.reply_posted || options.dry_run) {
             per_item_summaries.push(format!(
                 "## Item {}/{} — comment {}: {} — already addressed (skipped)\n",
                 current, total, label, item.summary,
@@ -3255,8 +3254,8 @@ pub async fn address_pr_review_inner(
             continue;
         }
 
-        // --- Run agent only if the fix isn't already on disk -----------------
-        if !item.fix_done {
+        // --- Run agent only if the fix isn't already on disk, or is remade ----
+        if make_fix {
             let single = vec![&item];
             let prompt = build_review_fix_prompt(
                 &task,
@@ -3311,14 +3310,19 @@ pub async fn address_pr_review_inner(
                                 residue_attempt = Some(attempt);
                                 apply_ran = true;
                                 head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
-                                run_claude_pr_helper_for_task(
+                                // From the start of its process the agent may change what the
+                                // earlier fix left, so only then does a remade fix stop being done.
+                                let fix_done = &mut updated_plan.items[orig_idx].fix_done;
+                                run_claude_pr_helper_with_task(
                                     prompt,
                                     working_dir.clone(),
                                     true,
                                     cancel_rx.clone(),
                                     lease,
-                                    ledger.resource_recovery.clone(),
-                                    task.id,
+                                    Some(task.id),
+                                    Some(ledger.resource_recovery.clone()),
+                                    None,
+                                    move || *fix_done = false,
                                 )
                                 .await
                             }
@@ -7311,7 +7315,7 @@ async fn run_claude_pr_helper(
     lease: Option<crate::agents::provider_lease::ProviderLease>,
 ) -> Result<String, String> {
     run_claude_pr_helper_with_task(
-        prompt, working_dir, can_edit, cancel_rx, lease, None, None, None,
+        prompt, working_dir, can_edit, cancel_rx, lease, None, None, None, || {},
     )
     .await
 }
@@ -7334,10 +7338,13 @@ async fn run_claude_pr_helper_for_task(
         Some(task_id),
         Some(resource_recovery),
         None,
+        || {},
     )
     .await
 }
 
+/// `on_started` runs once, when the helper's process exists. A launch refused
+/// or cancelled before that never calls it.
 #[allow(clippy::too_many_arguments)]
 async fn run_claude_pr_helper_with_task(
     prompt: String,
@@ -7348,6 +7355,7 @@ async fn run_claude_pr_helper_with_task(
     task_id: Option<Uuid>,
     resource_recovery: Option<std::sync::Arc<crate::resource_recovery::ResourceRecovery>>,
     model: Option<&str>,
+    on_started: impl FnOnce(),
 ) -> Result<String, String> {
     eprintln!(
         "[pr-review] spawning claude helper (can_edit={}, prompt_chars={})",
@@ -7370,11 +7378,16 @@ async fn run_claude_pr_helper_with_task(
                 task_id,
                 resource_recovery
                     .expect("Task-bound PR helpers carry their AppState recovery service"),
-                |_| {},
+                |_| on_started(),
             )
             .await
         }
-        None => crate::agents::runner::ClaudeRunner::start_leased(config, lease).await,
+        None => {
+            crate::agents::runner::ClaudeRunner::start_leased_registered(config, lease, |_| {
+                on_started()
+            })
+            .await
+        }
     }
     .map_err(|e| format!("Failed to spawn claude: {}", e))?;
 
