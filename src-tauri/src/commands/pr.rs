@@ -3099,8 +3099,8 @@ pub async fn address_pr_review_inner(
     // the remote. A fix whose commit is on the pull request, but whose change was
     // not found there, is made again on the same request: nothing else can settle
     // it. A dry run only previews these: its plan keeps saying they are made.
-    // Each keeps its record until its own agent process has started: a cancelled
-    // Apply, a stop or a refused launch leaves the others the completed fixes they are.
+    // Each keeps its record until its own agent is launched: a cancelled Apply, a
+    // stop or a refused launch leaves the others the completed fixes they are.
     let remade: Vec<usize> = approved_indices
         .iter()
         .copied()
@@ -3298,6 +3298,9 @@ pub async fn address_pr_review_inner(
             // HEAD before the helper runs. A helper with a shell can commit on the
             // Task branch itself, and that commit is not the plan's.
             let mut head_before_run: Option<String> = None;
+            // What the plan said of a completed fix before it was withdrawn to be made again.
+            let mut withdrawn: Option<Option<PrReviewApplyResult>> = None;
+            let mut agent_started = false;
             let outcome = match launch {
                 Err(error) => Err(error),
                 Ok(()) => match crate::agents::provider_lease::acquire_proven(&provider_lease_path) {
@@ -3311,20 +3314,34 @@ pub async fn address_pr_review_inner(
                                 apply_ran = true;
                                 head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
                                 // From the start of its process the agent may change what the
-                                // earlier fix left, so only then does a remade fix stop being done.
-                                let fix_done = &mut updated_plan.items[orig_idx].fix_done;
-                                run_claude_pr_helper_with_task(
-                                    prompt,
-                                    working_dir.clone(),
-                                    true,
-                                    cancel_rx.clone(),
-                                    lease,
-                                    Some(task.id),
-                                    Some(ledger.resource_recovery.clone()),
-                                    None,
-                                    move || *fix_done = false,
-                                )
-                                .await
+                                // earlier fix left, so a fix made again stops being done, on disk
+                                // too, before that: a stop during the run or a failed run must not
+                                // read as the completed fix after a restart.
+                                let recorded = if item.fix_done {
+                                    withdrawn = Some(updated_plan.last_apply.clone());
+                                    updated_plan.withdraw_fix(orig_idx);
+                                    checkpoint_plan(&ledger, task.id, &updated_plan).await
+                                } else {
+                                    Ok(())
+                                };
+                                match recorded {
+                                    Ok(()) => {
+                                        let started = &mut agent_started;
+                                        run_claude_pr_helper_with_task(
+                                            prompt,
+                                            working_dir.clone(),
+                                            true,
+                                            cancel_rx.clone(),
+                                            lease,
+                                            Some(task.id),
+                                            Some(ledger.resource_recovery.clone()),
+                                            None,
+                                            move || *started = true,
+                                        )
+                                        .await
+                                    }
+                                    Err(error) => Err(format!("{error}, so no fix agent was launched")),
+                                }
                             }
                             Err(error) => Err(error),
                         },
@@ -3334,6 +3351,14 @@ pub async fn address_pr_review_inner(
                     )),
                 },
             };
+            // No agent touched what the earlier fix left, so it is the completed fix it was.
+            if let (Some(last_apply), false) = (withdrawn, agent_started) {
+                updated_plan.items[orig_idx].fix_done = true;
+                updated_plan.last_apply = last_apply;
+                if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                    fix_errors.push(format!("comment {label}: {e}"));
+                }
+            }
             // A helper that committed by itself failed this item: no commit or push
             // is built on a commit SlashIt did not make. The record stays, so the
             // checkout is unresolved until a person resolves it.
@@ -3474,6 +3499,12 @@ pub async fn address_pr_review_inner(
                     }
                     fix_errors.push(format!("comment {}: {}", label, e));
                     updated_plan.items[orig_idx].last_error = Some(e.clone());
+                    // Why the fix failed is kept through a stop, like a fix that was made.
+                    if agent_started {
+                        if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                            fix_errors.push(format!("comment {label}: {e}"));
+                        }
+                    }
                     per_item_summaries.push(format!(
                         "## Item {}/{} — comment {}: {} — FAILED\n\n{}",
                         current, total, label, item.summary, e,
@@ -3923,19 +3954,29 @@ pub async fn address_pr_review_inner(
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
         }
+        let push_wanted =
+            committed_ok && !to_push.is_empty() && options.auto_push && !push_held_for_review;
+        // The push publishes the newest commit the plan owes a push, never the tip: a
+        // commit above it was not made for these fixes. It is fixed here, once, and
+        // every later check and the push itself are about this commit, so a branch
+        // that moves meanwhile changes neither what was checked nor what is pushed.
+        let pinned = if push_wanted {
+            Some(owed_push_commit(&working_dir, &updated_plan, &to_push).await)
+        } else {
+            None
+        };
         // A recovered attribution says which commit holds a fix, not that the
         // history under it may be published. A push also publishes every ancestor,
         // so a newer fix commit is held with it, until a person publishes it.
-        let push_held_for_recovery = committed_ok
-            && !to_push.is_empty()
-            && options.auto_push
-            && !push_held_for_review
-            && recovered_commit_is_unpublished(&working_dir, task.branch_name.as_deref(), &updated_plan).await;
-        if push_held_for_recovery {
+        let recovery = match &pinned {
+            Some(Ok(commit)) => check_recovered_ancestors(&working_dir, &task, &updated_plan, commit).await,
+            _ => Ok(None),
+        };
+        if let Err(why) = &recovery {
             let note = format!(
                 "the commit of a review fix was found again after its record was lost, and the \
-                 history under it was not checked, so Auto-push pushed nothing. Review and publish \
-                 it with Publish to PR.{unpushed_replies_note}"
+                 history under it was not checked, so Auto-push pushed nothing: {why}. Review and \
+                 publish it with Publish to PR.{unpushed_replies_note}"
             );
             progress(PrReviewProgress {
                 task_id: task_id_str.clone(),
@@ -3947,12 +3988,7 @@ pub async fn address_pr_review_inner(
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
         }
-        if committed_ok
-            && !to_push.is_empty()
-            && options.auto_push
-            && !push_held_for_review
-            && !push_held_for_recovery
-        {
+        if let (Some(pinned), Ok(published)) = (pinned, recovery) {
             progress(PrReviewProgress {
                 task_id: task_id_str.clone(),
                 kind: "push_started".to_string(),
@@ -3979,8 +4015,6 @@ pub async fn address_pr_review_inner(
             // The head may have moved while the fixes were being made. It is
             // read again here, so a push never lands on a review the plan did
             // not analyze.
-            // The push publishes the newest commit the plan owes a push, never the
-            // tip: a commit above it was not made for these fixes.
             let gated_push = match ensure_plan_matches_pr_head(&pr_url, &updated_plan)
                 .await
                 .map_err(|e| {
@@ -3988,9 +4022,10 @@ pub async fn address_pr_review_inner(
                         "The fixes were made and kept in the checkout, but were not pushed: {e}"
                     )
                 }) {
-                Ok(()) => match owed_push_commit(&working_dir, &updated_plan, &to_push).await {
+                Ok(()) => match pinned {
                     Ok(commit) => {
-                        push_commit_gated(&working_dir, &branch, &commit, &stop_if_cancelled).await
+                        push_commit_gated(&working_dir, &branch, &commit, published.as_ref(), &stop_if_cancelled)
+                            .await
                     }
                     Err(e) => Err(e),
                 },
@@ -4222,29 +4257,81 @@ fn effects_between<'a>(
     chain
 }
 
-/// Whether a recovered fix commit ([`PrReviewPlan::recovered_commits`]), whether
-/// or not an item still names it, is not on `origin`'s branch as it is now. A remote that cannot be read proves no
-/// publication, so the answer is then yes. A commit the local branch no longer
-/// reaches (amended or rebased away) is ignored: no push of the branch can
-/// publish it, and neither can a person.
-async fn recovered_commit_is_unpublished(
-    working_dir: &str,
-    branch: Option<&str>,
-    plan: &PrReviewPlan,
-) -> bool {
-    let recovered = plan.held_recovered_commits();
-    if recovered.is_empty() {
-        return false;
+/// The head of the Task's linked pull request, as its push destination held it when
+/// it was read.
+struct LinkedPrHead {
+    /// The one URL a push to `origin` goes to.
+    destination: String,
+    tip: String,
+}
+
+impl LinkedPrHead {
+    /// Whether `commit` is this head or one of its ancestors. Any doubt answers `false`.
+    async fn holds(&self, working_dir: &str, commit: &str) -> bool {
+        matches!(is_real_ancestor(working_dir, commit, &self.tip).await, Ok(true))
     }
-    let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, branch).await;
-    for commit in &recovered {
-        if !remote.contains(commit).await
-            && !commit_is_unreachable_locally(working_dir, branch, commit).await
-        {
-            return true;
+}
+
+/// Reads the head of the pull request linked to `task`: the pull request is this
+/// repository's own for the task branch, and GitHub names as its head the commit
+/// that the push destination's branch is at. A branch that merely has the right
+/// name on `origin` is not that.
+async fn linked_pr_head(working_dir: &str, task: &Task) -> Result<LinkedPrHead, String> {
+    let (Some(branch), Some(pr_url)) = (task.branch_name.as_deref(), task.pr_url.as_deref()) else {
+        return Err("this task has no linked pull request for its branch".to_string());
+    };
+    refuse_unless_own_pull_request(working_dir, branch, pr_url).await?;
+    let (destination, _) = origin_push_destination(working_dir).await?;
+    let remote = refresh_push_branch(working_dir, branch, &destination).await?;
+    let tip = remote
+        .tip()
+        .ok_or("the task branch is not on the remote it is pushed to")?
+        .to_string();
+    check_pr_head_is_remote_tip(pr_url, Some(&tip)).await?;
+    Ok(LinkedPrHead { destination, tip })
+}
+
+/// Whether pushing exactly `commit` would publish a recovered fix commit
+/// ([`PrReviewPlan::recovered_commits`]), whether or not an item still names it, that
+/// no person published. `Err` says why the push is held.
+///
+/// Only the history of `commit` counts, never where the local branch is: that is what
+/// a push of `commit` publishes. A recovered commit that is not in it (amended or
+/// rebased away) holds nothing back. One that is needs the linked pull request's head
+/// to hold it already. That head is returned, and the push must go to the same
+/// destination while it is still there.
+async fn check_recovered_ancestors(
+    working_dir: &str,
+    task: &Task,
+    plan: &PrReviewPlan,
+    commit: &str,
+) -> Result<Option<LinkedPrHead>, String> {
+    let dir = std::path::Path::new(working_dir);
+    let mut carried = Vec::new();
+    for held in plan.held_recovered_commits() {
+        // A commit this repository does not have is in no history it can push.
+        let elsewhere = matches!(crate::worktree::restack::has_commit(dir, &held).await, Ok(false))
+            || matches!(is_real_ancestor(working_dir, &held, commit).await, Ok(false));
+        if !elsewhere {
+            carried.push(held);
         }
     }
-    false
+    if carried.is_empty() {
+        return Ok(None);
+    }
+    let head = linked_pr_head(working_dir, task)
+        .await
+        .map_err(|why| why.trim_end_matches('.').to_string())?;
+    for held in &carried {
+        if !head.holds(working_dir, held).await {
+            return Err(format!(
+                "the head of the linked pull request, {}, does not hold {}",
+                short_oid(&head.tip),
+                short_oid(held)
+            ));
+        }
+    }
+    Ok(Some(head))
 }
 
 /// The fixes of `owed` whose commit `origin`'s branch does not hold now. A fix can
@@ -4402,22 +4489,9 @@ async fn settle_delivery(
         );
         return settled;
     };
-    match own_pr_url_for_branch(working_dir, branch).await {
-        Ok(Some(head_url)) if same_pull_request(&head_url, pr_url) => {}
-        Ok(_) => {
-            settled.unavailable = Some(
-                "the recorded pull request is not this repository's pull request for the task \
-                 branch, so the branch's contents say nothing about it"
-                    .to_string(),
-            );
-            return settled;
-        }
-        Err(error) => {
-            settled.unavailable = Some(format!(
-                "could not verify the recorded pull request's head branch: {error}"
-            ));
-            return settled;
-        }
+    if let Err(why) = refuse_unless_own_pull_request(working_dir, branch, pr_url).await {
+        settled.unavailable = Some(why);
+        return settled;
     }
     let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, Some(branch)).await;
     settled.unavailable = remote.unavailable().map(str::to_string);
@@ -4427,6 +4501,25 @@ async fn settle_delivery(
     settled.unproven = found.unproven;
     settled.owed_delivery = owing(plan, &settled.indices);
     settled
+}
+
+/// Refuses unless `pr_url` is this repository's own pull request for `branch`.
+async fn refuse_unless_own_pull_request(
+    working_dir: &str,
+    branch: &str,
+    pr_url: &str,
+) -> Result<(), String> {
+    match own_pr_url_for_branch(working_dir, branch).await {
+        Ok(Some(head_url)) if same_pull_request(&head_url, pr_url) => Ok(()),
+        Ok(_) => Err(
+            "the recorded pull request is not this repository's pull request for the task \
+             branch, so the branch's contents say nothing about it"
+                .to_string(),
+        ),
+        Err(error) => Err(format!(
+            "could not verify the recorded pull request's head branch: {error}"
+        )),
+    }
 }
 
 /// [`settle_delivery`] asked again for one item, immediately before its reply
@@ -4939,17 +5032,20 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         item.fix_unproven_on_pr = seen.fix_unproven_on_pr;
     }
     settled.recovered_commits = plan.recovered_commits.clone();
-    // A held commit the pull request's branch has was published by a person. The hold
-    // ends here, also for the previous release, which cannot check the remote for it.
+    // A held commit the linked pull request's head has was published by a person. The
+    // hold ends here, also for the previous release, which cannot check that for it.
     let mut published = Vec::new();
     let held = settled.held_recovered_commits();
     if !held.is_empty() && read.refusal.is_none() {
-        let branch = task.branch_name.as_deref();
-        let remote = crate::worktree::delivery::RemoteBranch::refresh(&working_dir, branch).await;
-        for commit in held {
-            if remote.contains(&commit).await {
-                published.push(commit);
+        match linked_pr_head(&working_dir, &task).await {
+            Ok(head) => {
+                for commit in held {
+                    if head.holds(&working_dir, &commit).await {
+                        published.push(commit);
+                    }
+                }
             }
+            Err(why) => eprintln!("[pr-review] recovered commits of task {task_uuid} stay held: {why}"),
         }
         settled.release_recovered_commits(&published);
     }
@@ -12769,17 +12865,13 @@ pub(super) async fn push_reviewed_commit_to_url_gated(
     .map(|_| ())
 }
 
-/// Refuse unless `ancestor` is an ancestor of `commit` in the commit objects
-/// themselves.
-async fn require_real_ancestor(
-    working_dir: &str,
-    git_dir: &[String],
-    ancestor: &str,
-    commit: &str,
-) -> Result<(), String> {
+/// Whether `ancestor` is `commit` or one of its ancestors in the commit objects
+/// themselves, which are what a push sends: replace refs and grafts are ignored.
+/// `Err` when Git could not tell.
+async fn is_real_ancestor(working_dir: &str, ancestor: &str, commit: &str) -> Result<bool, String> {
     let no_grafts = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let status = crate::host_process::tokio_command(program("git"))
-        .args(git_dir)
+        .args(jj_git_dir_arg(working_dir).await?)
         .args([
             "--no-replace-objects",
             "merge-base",
@@ -12794,14 +12886,23 @@ async fn require_real_ancestor(
         .await
         .map_err(|e| format!("Failed to run git: {e}"))?
         .status;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(
-            "The commit could not be shown to be a fast-forward of the reviewed remote head."
-                .to_string(),
-        )
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "Git could not tell whether {} is in the history of {}",
+            short_oid(ancestor),
+            short_oid(commit)
+        )),
     }
+}
+
+/// Refuse unless [`is_real_ancestor`].
+async fn require_real_ancestor(working_dir: &str, ancestor: &str, commit: &str) -> Result<(), String> {
+    if let Ok(true) = is_real_ancestor(working_dir, ancestor, commit).await {
+        return Ok(());
+    }
+    Err("The commit could not be shown to be a fast-forward of the reviewed remote head.".to_string())
 }
 
 /// Whether `git push --porcelain` reported every branch update as rejected. A
@@ -12862,7 +12963,7 @@ async fn push_task_branch(
     let refspec = format!("{source}:refs/heads/{branch}");
     let mut options = vec!["-u".to_string()];
     if let Some((commit, expected)) = lease {
-        require_real_ancestor(working_dir, &git_args, expected, commit)
+        require_real_ancestor(working_dir, expected, commit)
             .await
             .map_err(NotSent)?;
         options.push("--porcelain".to_string());
@@ -12938,10 +13039,15 @@ async fn owed_push_commit(
 
 /// Pushes `commit` to the remote `branch`. The task branch may be ahead of
 /// `commit`: commits above it are not the plan's, and they stay local.
+///
+/// With `published`, a check that allowed this push only because of what that head
+/// holds, the push goes to that destination, only as a fast-forward of that head and
+/// only while the branch is still there.
 async fn push_commit_gated(
     working_dir: &str,
     branch: &str,
     commit: &str,
+    published: Option<&LinkedPrHead>,
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<String, String> {
     let branch = checked_task_branch(branch)?;
@@ -12969,14 +13075,20 @@ async fn push_commit_gated(
         git_args.push(git_dir);
     }
     let refspec = format!("{commit}:refs/heads/{branch}");
-    git_args.extend(["push", "-u", "--", "origin", &refspec].map(String::from));
+    git_args.extend(["push", "-u"].map(String::from));
+    if let Some(head) = published {
+        require_real_ancestor(working_dir, &head.tip, commit).await?;
+        git_args.push(format!("--force-with-lease=refs/heads/{branch}:{}", head.tip));
+    }
+    let destination = published.map_or("origin", |head| head.destination.as_str());
+    git_args.extend(["--", destination, &refspec].map(String::from));
     #[cfg(test)]
     before_gate_hook::run(working_dir);
     before_push()?;
     let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
     run_cmd("git", &git_args, working_dir)
         .await
-        .map_err(|e| format!("git push failed: {}", e))?;
+        .map_err(|e| format!("git push failed: {}", redact_urls_in(&e)))?;
     // A push by object ID cannot record the upstream.
     track_pushed_branch(working_dir, branch).await?;
     Ok(branch.to_string())

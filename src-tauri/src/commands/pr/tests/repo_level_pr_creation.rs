@@ -270,7 +270,7 @@ async fn an_owed_push_publishes_the_fix_commit_and_not_the_tip_above_it() {
     git(&repo.checkout, &["commit", "-q", "-m", "agent commit"]);
     let tip = git(&repo.checkout, &["rev-parse", "HEAD"]);
 
-    let pushed = push_commit_gated(&dir, "task-branch", &fix, &|| Ok(()))
+    let pushed = push_commit_gated(&dir, "task-branch", &fix, None, &|| Ok(()))
         .await
         .expect("the owed fix commit is pushed");
     assert_eq!(pushed, "task-branch");

@@ -46,13 +46,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The fixes made during an Apply, and the commit that carries them, are saved
   as they happen and before anything is pushed. A commit whose record was lost
   is found again when the review is opened, and is never guessed. Auto-push does
-  not push such a commit or anything above it; publish it with Publish to PR.
+  not push such a commit or anything above it, unless the head of the linked pull
+  request already holds it; publish it with Publish to PR. The check is made for
+  the exact commit that is pushed, so a branch that moves meanwhile does not
+  change the answer.
   This holds also after the comment was edited and analyzed again.
   It holds after going back to 0.0.5, too. The Task board stays readable there.
   0.0.5 shows such a Task as having an unresolved fix, with the commit named,
   refuses to resolve it, and applies and publishes nothing for that Task. Return
   to this version and use Publish to PR to release it. See "Downgrading to
   0.0.5" in the installation guide.
+- A completed fix that is made again, and fails or is interrupted, is pending after
+  a restart. Before, an earlier Apply could show it as completed.
 - The recovery panel no longer calls successful PR comment fixes that only wait
   for their commit unresolved.
 

@@ -1883,10 +1883,11 @@ pub struct PrReviewPlan {
     /// [`PrReviewItem::fix_commit_recovered`]). It belongs to the branch, not to an
     /// item: an edited comment, a new analysis or a fix made again drops the
     /// item's `fix_commit`, and the commit is still under everything made after
-    /// it. Auto-push pushes nothing while one of these is not on the remote. Only
+    /// it. Auto-push pushes no commit above one of these that the linked pull
+    /// request does not hold. Only
     /// the backend writes it, and every save keeps what the stored plan holds, so
     /// a copy without it cannot release the hold. Only a read that finds the commit
-    /// on the remote releases it ([`PrReviewPlan::release_recovered_commits`]).
+    /// in the linked pull request's head releases it ([`PrReviewPlan::release_recovered_commits`]).
     /// The board never stores it under this name; see `config/fix_attribution.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_commits: Vec<String>,
@@ -1968,7 +1969,7 @@ impl PrReviewPlan {
         }
     }
 
-    /// Stop holding the commits in `published`, which were found on the remote: a
+    /// Stop holding the commits in `published`, which the linked pull request holds: a
     /// person published them, so there is nothing left to hold back.
     pub fn release_recovered_commits(&mut self, published: &[String]) {
         self.recovered_commits.retain(|c| !published.contains(c));
@@ -2078,6 +2079,18 @@ impl PrReviewPlan {
             applied_at,
             self.generated_at <= applied_at,
         )
+    }
+
+    /// The completed fix of item `idx` is about to be made again, so it is not done.
+    /// The last Apply stops naming it too, or
+    /// [`PrReviewPlan::backfill_lifecycle_from_last_apply`] would read a fix that
+    /// failed or was interrupted as the completed one after a restart. What is
+    /// recorded of the earlier fix's commit and effect stays.
+    pub fn withdraw_fix(&mut self, idx: usize) {
+        self.items[idx].fix_done = false;
+        if let (Some(id), Some(last)) = (self.items[idx].comment_id, self.last_apply.as_mut()) {
+            last.fixed_ids.retain(|fixed| *fixed != id);
+        }
     }
 
     /// Derive per-item `fix_done` and `reply_posted` from the persisted

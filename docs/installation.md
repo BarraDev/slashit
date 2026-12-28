@@ -232,16 +232,29 @@ pushes and publishes nothing for the Task, and does not finish or remove it.
 Approvals and history stay as they are. Other Tasks work normally.
 
 To release the Task, open it in this version again and use Publish to PR. The
-block ends when PR Comment Review, opened after that, finds the commit on the pull
-request's branch. A Task whose commit was published but not read again yet is still
+block ends when PR Comment Review, opened after that, finds the commit in the
+head of the Task's linked pull request. Finding it only on a branch of `origin`
+is not enough. A Task whose commit was published but not read again yet is still
 blocked in 0.0.5.
 
-To keep working on such a Task in 0.0.5 instead, restore the backup taken before
-the first launch of this version, as described under [Back up](#back-up). Restore
-all of it together. A board from before the upgrade does not name the commit, so
-with the Task branch still where this version left it, 0.0.5 can push that commit.
-The Git state in the backup must come from the same moment as the board. Do not
-edit the board by hand to remove the block, for the same reason. This restore
+To keep working on such a Task in 0.0.5 instead, roll back the board and the Git
+state together:
+
+1. Note the commit that "Fix unresolved" names.
+2. Quit SlashIt and `slashitd`.
+3. Restore the backup taken before the first launch of this version, all of it, as
+   described under [Back up](#back-up). The board and each repository's Git state
+   must come from the same backup. Never restore only one of them: an older board
+   does not name the commit, so with the Task branch still where this version left
+   it, 0.0.5 can push that commit.
+4. Before starting 0.0.5, run `git merge-base --is-ancestor <commit> <task-branch>`
+   in the repository. If it succeeds, the commit was already on the Task branch
+   when the backup was made. 0.0.5 then has nothing that holds it back, so review
+   that history first, and keep Auto-push off for that Task until you have. If the
+   commit is unknown or the command fails without a message, the branch does not
+   hold it.
+
+Do not edit the board by hand to remove the block, for the same reason. This
 procedure has not been tested with a 0.0.5 binary.
 
 The block covers commits this version has already found again. If SlashIt was
