@@ -2056,6 +2056,7 @@ pub(crate) mod tests {
             };
             storage.save_review_record(task.id, &record).unwrap();
             let task_id = task.id;
+            let board_bytes = std::fs::read(&tasks_file).unwrap();
             let tasks = board(vec![task]);
             let projects = RwLock::new(HashMap::from([(id, project)]));
 
@@ -2067,7 +2068,13 @@ pub(crate) mod tests {
             );
 
             assert!(!tasks_file.exists());
-            assert!(storage.load_review_record(task_id).unwrap().is_some(), "{kind:?}");
+
+            // A power loss undoes the unlink, and the next start reads the board.
+            std::fs::write(&tasks_file, board_bytes).unwrap();
+            let restarted = Storage::with_paths(storage.paths().clone());
+            let restored = restarted.load_project_tasks(id).unwrap();
+            assert!(restored.iter().any(|t| t.id == task_id), "{kind:?}");
+            assert!(restarted.load_review_record(task_id).unwrap().is_some(), "{kind:?}");
         }
     }
 

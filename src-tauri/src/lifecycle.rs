@@ -4247,6 +4247,14 @@ mod tests {
             };
             world.storage.save_review_record(id, &record).unwrap();
 
+            let board = world
+                .storage
+                .tasks_board_files(world.project_id)
+                .into_iter()
+                .find(|file| file.exists())
+                .expect("the seeded board");
+            let board_bytes = std::fs::read(&board).unwrap();
+
             // The second board write is the removal.
             let fault = (!confirmed).then(|| {
                 fault::fail_after(Stage::SyncDirectory, std::io::ErrorKind::Unsupported, 1)
@@ -4254,10 +4262,14 @@ mod tests {
             assert!(delete(world.ctx(), id).await.expect("the delete succeeds"));
             drop(fault);
 
-            assert_eq!(
-                world.storage.load_review_record(id).unwrap().is_none(),
-                confirmed
-            );
+            // A power loss undoes an unconfirmed removal, and only that one.
+            if !confirmed {
+                std::fs::write(&board, board_bytes).unwrap();
+            }
+            let restarted = Storage::with_paths(world.storage_paths.clone());
+            let restored = restarted.load_project_tasks(world.project_id).unwrap();
+            assert_eq!(restored.iter().any(|t| t.id == id), !confirmed);
+            assert_eq!(restarted.load_review_record(id).unwrap().is_some(), !confirmed);
         }
     }
 
