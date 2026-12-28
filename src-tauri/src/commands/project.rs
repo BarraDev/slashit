@@ -989,8 +989,12 @@ async fn delete_project_committed(
                  pending; the next start finishes it: {error}"
             ));
         }
-        for task in tasks_w.values().filter(|task| task.project_id == id) {
-            storage.delete_review_record(task.id);
+        // A board whose unlink is not confirmed can come back with its Tasks,
+        // so their review records stay.
+        if storage.task_files_removal_confirmed(&owed_files) {
+            for task in tasks_w.values().filter(|task| task.project_id == id) {
+                storage.delete_review_record(task.id);
+            }
         }
         tasks_w.retain(|_, task| task.project_id != id);
         storage
@@ -2030,6 +2034,41 @@ pub(crate) mod tests {
             .unwrap()
             .projects
             .contains_key(&id.to_string()));
+    }
+
+    /// Unlinking a board is not durable until its directory is synchronized. A
+    /// board that can come back keeps its Tasks' review records.
+    #[tokio::test]
+    async fn a_project_deletion_that_cannot_confirm_the_board_unlink_keeps_review_records() {
+        use slashit_durable_fs::{fault, Stage};
+        for kind in [std::io::ErrorKind::Unsupported, std::io::ErrorKind::Other] {
+            let (storage, _temp) = create_test_storage();
+            storage.save_config(&AppConfig::default()).unwrap();
+            let project = make_test_project(Uuid::new_v4());
+            let id = project.id;
+            let task = board_task(id);
+            let tasks_file = board_tasks_file(id, &storage);
+            storage.save_project_tasks(id, std::slice::from_ref(&task)).unwrap();
+            let record = crate::domain::review_record::ReviewRecord {
+                commit: "a".repeat(40),
+                text: "stored".to_string(),
+                attached_at: chrono::Utc::now(),
+            };
+            storage.save_review_record(task.id, &record).unwrap();
+            let task_id = task.id;
+            let tasks = board(vec![task]);
+            let projects = RwLock::new(HashMap::from([(id, project)]));
+
+            let _fault = fault::fail_at_file(Stage::SyncDirectory, kind, "tasks");
+            assert!(
+                delete_project_committed(&projects, &tasks, &storage, None, None, id)
+                    .await
+                    .unwrap()
+            );
+
+            assert!(!tasks_file.exists());
+            assert!(storage.load_review_record(task_id).unwrap().is_some(), "{kind:?}");
+        }
     }
 
     #[tokio::test]

@@ -536,7 +536,7 @@ impl Storage {
     /// anything. Returns whether there was one.
     pub fn set_aside_review_record(&self, task_id: Uuid) -> Result<bool> {
         let path = self.paths.review_record_file(task_id);
-        let aside = path.with_extension(format!("{}.orphaned", Uuid::new_v4()));
+        let aside = self.paths.orphaned_review_record_file(task_id, Uuid::new_v4());
         match fs::rename(&path, &aside) {
             Ok(()) => {
                 eprintln!("Warning: a review record left by an earlier Task was set aside as {aside:?}");
@@ -2082,6 +2082,25 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    /// Whether the removal of `board_files` is confirmed to survive a power
+    /// loss, so that data which only matters while a board names its Task may
+    /// be removed too. A directory that cannot be synchronized confirms
+    /// nothing. A missing legacy directory never held a board.
+    pub fn task_files_removal_confirmed(&self, board_files: &[PathBuf]) -> bool {
+        board_files.iter().all(|file| {
+            let Some(dir) = file.parent() else {
+                return false;
+            };
+            match slashit_durable_fs::sync_directory(dir) {
+                Ok(sync) => sync == slashit_durable_fs::DirectorySync::Synced,
+                Err(error) => {
+                    error.kind() == std::io::ErrorKind::NotFound
+                        && dir == self.paths.legacy_tasks_dir()
+                }
+            }
+        })
     }
 
     /// The files that may hold this project's board: its routed `tasks.toml`
