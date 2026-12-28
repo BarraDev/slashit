@@ -129,6 +129,94 @@ pub(crate) fn start(command: &mut Command) -> Result<(Leader, Arc<dyn Kernel>), 
     windows::start(command)
 }
 
+/// Ends `command`'s process group if this process dies while it runs, however it
+/// dies. Without this a group led by the child outlives an abrupt death of
+/// SlashIt. Windows needs nothing: closing the Job Object already does it.
+///
+/// A small watcher is forked into the child's own group before the program
+/// executes. It blocks on a pipe whose write end only this process holds, and
+/// kills its group when that pipe closes. Being a member, it pins the group id,
+/// and the supervisor's own end of the group ends it too. A descendant that
+/// leaves the group is not reached.
+///
+/// The command must be spawned as a group leader, as [`start`] does.
+#[cfg(unix)]
+pub(crate) fn end_with_this_process(command: &mut Command) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    static LIFELINE: std::sync::OnceLock<(io::PipeReader, io::PipeWriter)> =
+        std::sync::OnceLock::new();
+    let (reader, _) = match LIFELINE.get() {
+        Some(pipe) => pipe,
+        None => {
+            let pipe = io::pipe()?;
+            LIFELINE.get_or_init(|| pipe)
+        }
+    };
+    let lifeline = reader.as_raw_fd();
+    // Safety: `sysconf` only reads a limit; read here, before any fork.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as libc::c_int;
+    // Safety: between fork and exec this calls `fork`, `waitpid` and `_exit`,
+    // and the watcher calls only async-signal-safe functions. Nothing
+    // allocates or takes a lock.
+    unsafe {
+        command.pre_exec(move || {
+            // Forked twice, so the program never sees a child it did not start.
+            let middle = libc::fork();
+            if middle < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if middle == 0 {
+                match libc::fork() {
+                    0 => watch_lifeline(lifeline, open_max),
+                    watcher => libc::_exit(i32::from(watcher < 0)),
+                }
+            }
+            let mut status = 0;
+            while libc::waitpid(middle, &mut status, 0) < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// The watcher of [`end_with_this_process`], in the forked process. It keeps
+/// only the pipe, so it holds no output stream, lock or spawn status open.
+///
+/// # Safety
+/// Only for a freshly forked process that never returns to Rust code.
+#[cfg(unix)]
+unsafe fn watch_lifeline(lifeline: libc::c_int, open_max: libc::c_int) -> ! {
+    if libc::dup2(lifeline, 0) < 0 {
+        libc::kill(0, libc::SIGKILL);
+    }
+    #[cfg(target_os = "linux")]
+    let closed = libc::syscall(libc::SYS_close_range, 1u32, u32::MAX, 0u32) == 0;
+    #[cfg(not(target_os = "linux"))]
+    let closed = false;
+    if !closed {
+        for fd in 1..open_max {
+            libc::close(fd);
+        }
+    }
+    libc::chdir(c"/".as_ptr());
+    let mut byte = 0u8;
+    // Nothing is ever written: a return means the writer is gone, or the pipe
+    // cannot be watched, and either way the group must not be left running.
+    while libc::read(0, std::ptr::from_mut(&mut byte).cast(), 1) < 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+    {}
+    libc::kill(0, libc::SIGKILL);
+    libc::_exit(0)
+}
+
 /// The leader of one tree, owned from the moment the operating system created
 /// it. Dropping an unreaped leader ends it.
 ///

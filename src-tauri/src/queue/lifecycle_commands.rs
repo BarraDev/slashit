@@ -6,7 +6,8 @@
 //! the command's owner: Stop and shutdown cancel it and wait for it. The
 //! process is launched by the bounded supervisor in `acp::v1::process`, which
 //! owns its tree, enforces the timeout, keeps an unconfirmed tree and records
-//! the durable hold on the checkout. Only [`Verdict::Passed`] lets the run go
+//! the durable hold on the checkout. If SlashIt itself dies, the command's
+//! process group is ended by `process_tree::end_with_this_process`. Only [`Verdict::Passed`] lets the run go
 //! on; every other answer blocks the commit.
 //!
 //! The command inherits SlashIt's environment (less the AppImage library
@@ -70,16 +71,26 @@ pub(crate) async fn run(
         let _ = cancelled.wait_for(|stop| *stop).await;
         BoundedStop::Cancelled
     };
-    let finished = run_bounded_exclusive_for_task(
-        checkout,
-        task_id,
-        &mut process,
-        Duration::from_secs(command.timeout_secs.into()),
-        MAX_STDOUT_BYTES,
-        stop,
-        register,
-    )
-    .await;
+    #[cfg(unix)]
+    let guarded = crate::process_tree::end_with_this_process(&mut process);
+    #[cfg(not(unix))]
+    let guarded = Ok::<(), std::io::Error>(());
+    // Never started unguarded: it could then outlive SlashIt.
+    let finished = match guarded {
+        Ok(()) => {
+            run_bounded_exclusive_for_task(
+                checkout,
+                task_id,
+                &mut process,
+                Duration::from_secs(command.timeout_secs.into()),
+                MAX_STDOUT_BYTES,
+                stop,
+                register,
+            )
+            .await
+        }
+        Err(error) => Err(BoundedError::NotStarted(error)),
+    };
 
     let none = (Vec::new(), Vec::new());
     let blocked = |termination_confirmed| Verdict::Blocked { termination_confirmed };

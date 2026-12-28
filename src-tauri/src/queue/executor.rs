@@ -1894,6 +1894,27 @@ fn retain_unconfirmed_tree(
 /// by its own waits, so this only bounds the lifecycle lease held meanwhile.
 const SETTLE_LOCK_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Test seam: a run of a task registered here waits, after its last lifecycle
+/// command and before its commit, until it is told to stop.
+#[cfg(test)]
+static HELD_BEFORE_COMMIT: std::sync::Mutex<Vec<(Uuid, tokio::sync::oneshot::Sender<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn hold_before_commit(task_id: Uuid, mut cancelled: tokio::sync::watch::Receiver<bool>) {
+    let held = {
+        let mut registered = HELD_BEFORE_COMMIT.lock().unwrap_or_else(|p| p.into_inner());
+        registered
+            .iter()
+            .position(|(id, _)| *id == task_id)
+            .map(|index| registered.swap_remove(index))
+    };
+    if let Some((_, entered)) = held {
+        let _ = entered.send(());
+        let _ = cancelled.wait_for(|stop| *stop).await;
+    }
+}
+
 /// Test seam: a Stop for a task registered here pauses after it has listed the
 /// task's attempts and before it locks any of them.
 #[cfg(test)]
@@ -8277,6 +8298,8 @@ impl TaskExecutor {
                                     }
                                 }
                             }
+                            #[cfg(test)]
+                            hold_before_commit(task_id, cancelled.clone()).await;
                             // A stop that arrived as the last command finished
                             // still wins over the commit.
                             if !lifecycle_commands.is_empty() && *cancelled.borrow() {
@@ -32982,6 +33005,171 @@ VERDICT: APPROVED"
                 assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), head);
                 assert_ne!(w.on_disk().status, TaskStatus::AiReview);
             }
+        }
+
+        /// A Stop that lands after the last command passed, and before the
+        /// commit, still commits nothing.
+        #[tokio::test]
+        async fn stop_between_the_last_lifecycle_command_and_the_commit_commits_nothing() {
+            let (w, _agent) =
+                lifecycle_world("echo post >> order.txt", "echo pre >> order.txt").await;
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            HELD_BEFORE_COMMIT.lock().unwrap().push((w.task_id, entered_tx));
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+                .await
+                .expect("the last command finished")
+                .unwrap();
+            let checkout = checkout_of(&w.in_memory().await);
+            let head = git_in(&checkout, &["rev-parse", "HEAD"]);
+
+            w.executor.stop_task(w.task_id).await.expect("stop");
+
+            assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), head);
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("order.txt")).unwrap(),
+                "worker\npost\npre\n"
+            );
+            assert!(git_in(&checkout, &["status", "--porcelain"]).contains("order.txt"));
+            let task = w.on_disk();
+            assert_eq!(task.status, TaskStatus::Backlog, "{:?}", task.error_message);
+            assert!(!kinds(&task)
+                .iter()
+                .any(|kind| matches!(kind, ActivityKind::RunCompleted { .. })));
+        }
+
+        /// The app half of the abrupt-death test below, run in its own process
+        /// so it can be killed. In an ordinary test run it returns at once.
+        #[tokio::test]
+        async fn lifecycle_crash_launcher() {
+            let Ok(ready) = std::env::var("SLASHIT_HOOK_CRASH_READY") else {
+                return;
+            };
+            // The command leads its group, so `$$` is the group to look for.
+            let (w, _agent) = lifecycle_world(
+                "echo run >> runs; (sleep 60; touch survived) & echo $$ > pgid; wait",
+                "touch pre-ran",
+            )
+            .await;
+            // What the desktop app keeps on disk, so a restart can read it.
+            let by_id = |id: &Uuid| id.to_string();
+            w.executor
+                .storage
+                .save_config(&crate::config::storage::AppConfig {
+                    projects: w.executor.projects.read().await.iter()
+                        .map(|(id, p)| (by_id(id), p.clone()))
+                        .collect(),
+                    repositories: w.executor.repositories.read().await.iter()
+                        .map(|(id, r)| (by_id(id), r.clone()))
+                        .collect(),
+                    ..Default::default()
+                })
+                .expect("save the configuration");
+            let recovery = Arc::new(
+                crate::resource_recovery::ResourceRecovery::open(w.executor.storage.clone())
+                    .expect("recovery records"),
+            );
+            assert!(crate::acp::v1::process::RunRegistry::configure_resource_recovery(recovery).is_ok());
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let pgid = wait_for_file(&w, "pgid").await;
+            let checkout = pgid.parent().unwrap().to_path_buf();
+            let mut group = String::new();
+            while !group.ends_with('\n') {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                group = std::fs::read_to_string(&pgid).unwrap();
+            }
+            let report = serde_json::json!({
+                "root": w.temps[0].path(),
+                "task_id": w.task_id,
+                "checkout": checkout,
+                "head": git_in(&checkout, &["rev-parse", "HEAD"]),
+                "pgid": group.trim().parse::<i32>().unwrap(),
+            });
+            let partial = format!("{ready}.partial");
+            std::fs::write(&partial, report.to_string()).unwrap();
+            std::fs::rename(partial, ready).unwrap();
+            std::future::pending::<()>().await;
+        }
+
+        /// SIGKILL, so SlashIt runs no cleanup of its own: the command's whole
+        /// group still ends, and the restart keeps the outcome unknown instead
+        /// of committing, reviewing or running anything again.
+        #[tokio::test]
+        async fn an_abrupt_app_death_during_a_lifecycle_command_leaves_no_orphan_or_rerun() {
+            // Everything the killed process creates goes under here.
+            let scratch = tempfile::TempDir::new().unwrap();
+            let ready = scratch.path().join("ready.json");
+            let mut app = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "--nocapture"])
+                .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_crash_launcher")
+                .env("SLASHIT_HOOK_CRASH_READY", &ready)
+                .env("TMPDIR", scratch.path())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("start the app process");
+            for _ in 0..1200 {
+                if ready.exists() || app.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let report = std::fs::read_to_string(&ready);
+            // `Child::kill` is SIGKILL on Unix.
+            let _ = app.kill();
+            app.wait().unwrap();
+            let report: serde_json::Value =
+                serde_json::from_str(&report.expect("the command never started")).unwrap();
+            let pgid = report["pgid"].as_i64().unwrap() as libc::pid_t;
+            assert!(pgid > 1);
+
+            // Safety: signal 0 delivers nothing; it only asks whether the group exists.
+            let group_exists = || unsafe { libc::killpg(pgid, 0) } == 0;
+            for _ in 0..200 {
+                if !group_exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(!group_exists(), "the command outlived the app");
+
+            let root = std::path::PathBuf::from(report["root"].as_str().unwrap());
+            let checkout = std::path::PathBuf::from(report["checkout"].as_str().unwrap());
+            let task_id: Uuid = report["task_id"].as_str().unwrap().parse().unwrap();
+            let paths = Arc::new(crate::config::paths::AppPaths::with_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("cache"),
+                root.join("runtime"),
+            ));
+            // Twice: a second restart must not turn the unknown into a retry.
+            for _ in 0..2 {
+                let (state, _) = crate::app_core::build_state_with_paths(paths.clone())
+                    .await
+                    .expect("restart");
+                let task = state.task.tasks.read().await[&task_id].clone();
+                assert_eq!(task.status, TaskStatus::Error);
+                assert!(task.worker_recovery_refusal().is_some(), "{:?}", task.error_message);
+                assert!(matches!(
+                    task.worker_handoff.as_ref().map(|h| &h.stage),
+                    Some(crate::domain::task::WorkerHandoffStage::RecoveryRequired {
+                        observed_commit: None,
+                        ..
+                    })
+                ));
+                assert!(state
+                    .resource_recovery
+                    .blocks_resource(
+                        checkout.to_str().unwrap(),
+                        crate::resource_recovery::ResourceHoldAccess::Exclusive,
+                    )
+                    .unwrap());
+            }
+            assert_eq!(std::fs::read_to_string(checkout.join("runs")).unwrap(), "run\n");
+            assert!(!checkout.join("survived").exists() && !checkout.join("pre-ran").exists());
+            assert_eq!(
+                git_in(&checkout, &["rev-parse", "HEAD"]),
+                report["head"].as_str().unwrap()
+            );
         }
 
         /// Wait for the run to leave In Progress, and return the task.

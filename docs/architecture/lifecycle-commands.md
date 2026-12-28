@@ -33,12 +33,16 @@ Only exit status 0, with the output retained, lets the run go on.
 | Nonzero exit, timeout, could not start, too much output, unknown exit status | `Error`, nothing committed, checkout kept. Retry the Task: the Worker runs again on the same checkout and the commands run again. |
 | End of the process tree not confirmed, or a process outlived the command | Worker recovery, as for any run whose processes may still be writing. |
 | Stop or shutdown | The command's tree is ended and awaited; nothing is committed. |
-| SlashIt exits during a command | The run was never recorded as committed, so startup treats it as an unfinished run. |
+| SlashIt is killed or crashes during a command | The command's process group is ended. The outcome is unknown: startup moves the Task to Worker recovery and keeps the checkout's resource hold. Nothing runs again on its own. |
 
 The process is launched by the same bounded supervisor as other owned
 processes, with exclusive access to the checkout and a durable resource hold.
 A descendant that leaves the process group (for example with `setsid`) is not
-observed unless it keeps an output pipe open.
+observed unless it keeps an output pipe open, and it is not ended when SlashIt
+dies.
+
+On Unix a small watcher process in the command's group ends the group when
+SlashIt's end of a pipe closes. On Windows the Job Object does the same.
 
 ## Retained output
 
