@@ -129,7 +129,7 @@ can do.
   left off the cards, rows and count.
 - Besides these three requests, the board surfaces the unanswered Question
   items of a Task's stored PR review plan, the only clarification questions
-  SlashIt records. A question stops being listed once it is decided, the Task
-  is Done, or its pull request is merged, closed or no longer the linked one.
+  SlashIt records. A question stops being listed once it is decided and that
+  decision is saved, the Task is Done, or its pull request is merged, closed or no longer the linked one.
 - A request to approve covers a first decision on the changes. Approving again
   after a branch moved stays in the Human Review panel.

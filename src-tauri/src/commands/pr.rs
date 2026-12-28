@@ -1733,8 +1733,8 @@ pub async fn discuss_pr_review_questions(
     Ok(merged)
 }
 
-/// Saves the Human's fix-instruction overrides, and nothing else, without
-/// running an agent or reading the PR. It does not check the PR head or the
+/// Saves the Human's fix-instruction overrides and answers to Question items,
+/// and nothing else, without running an agent or reading the PR. It does not check the PR head or the
 /// checkout: nothing is executed, and Apply checks both before any fix runs.
 /// This is how a Human clears an override that blocks re-analysis.
 #[tauri::command]
@@ -1896,10 +1896,11 @@ fn record_attestation(
     Ok(())
 }
 
-/// The stored plan with only the sent copy's overrides taken from it. The
-/// copy must be the stored analysis at the stored revision, and a delivered
-/// fix's override cannot change ([`refuse_stale_analysis`]). A changed
-/// override clears that item's approval, which was given for the old one.
+/// The stored plan with only the sent copy's overrides, and its decisions on
+/// stored Question items, taken from it. The copy must be the stored analysis
+/// at the stored revision, and a delivered fix's override cannot change
+/// ([`refuse_stale_analysis`]). A changed override or decision clears that
+/// item's approval; only Apply and Discuss record one.
 fn with_saved_instructions(
     stored: &PrReviewPlan,
     sent: &PrReviewPlan,
@@ -1913,6 +1914,14 @@ fn with_saved_instructions(
         }
     }
     stamp_human_edit_revision(stored, &mut saved);
+    for (item, sent_item) in saved.items.iter_mut().zip(&sent.items) {
+        if item.decision == PrReviewDecision::Question && sent_item.decision != item.decision {
+            item.decision = sent_item.decision.clone();
+            item.approved = false;
+            // A copy that still shows the question must not put it back.
+            saved.human_edit_revision = stored.human_edit_revision + 1;
+        }
+    }
     Ok(saved)
 }
 
@@ -2364,8 +2373,8 @@ fn refuse_stale_analysis(stored: &PrReviewPlan, sent: &PrReviewPlan) -> Result<(
 fn refuse_stale_human_edits(stored: &PrReviewPlan, sent: &PrReviewPlan) -> Result<(), String> {
     if sent.human_edit_revision != stored.human_edit_revision {
         return Err(
-            "Another save changed this review's fix instructions after this copy was loaded. \
-             Reload the review, then try again. Nothing was changed."
+            "Another save changed this review's fix instructions or answers after this copy was \
+             loaded. Reload the review, then try again. Nothing was changed."
                 .to_string(),
         );
     }
@@ -14831,7 +14840,7 @@ mod tests {
         assert!(refuse_unassociable_overrides(&[], &cleared, &[]).is_ok());
     }
 
-    /// Only the overrides are saved: drafts, delivery records and the original
+    /// Of an already decided item only the override is saved: drafts, delivery records and the original
     /// proposal come from the stored plan, and a changed override clears its
     /// item's approval while an unchanged item keeps its own.
     #[test]
@@ -14863,6 +14872,30 @@ mod tests {
                 .items[1]
                 .fix_done
         );
+    }
+
+    #[test]
+    fn saving_keeps_the_answer_to_a_question_and_no_other_decision() {
+        let mut question = fresh_item(1);
+        question.decision = PrReviewDecision::Question;
+        let stored = prior_plan(
+            vec![question, fresh_item(2)],
+            vec![comment_text(1, "a", None), comment_text(2, "b", None)],
+            None,
+            vec![],
+        );
+        for answer in [PrReviewDecision::Skip, PrReviewDecision::Fix] {
+            let mut sent = stored.clone();
+            sent.items[0].decision = answer.clone();
+            sent.items[0].approved = true;
+            sent.items[1].decision = PrReviewDecision::Skip;
+            let saved = with_saved_instructions(&stored, &sent).unwrap();
+            assert_eq!(saved.items[0].decision, answer);
+            assert!(!saved.items[0].approved);
+            assert_eq!(saved.items[1].decision, PrReviewDecision::Fix);
+            let err = with_saved_instructions(&saved, &stored).unwrap_err();
+            assert!(err.contains("Reload the review"), "{err}");
+        }
     }
 
     #[test]

@@ -781,7 +781,7 @@ const SEEDED_PR: &str = "https://github.com/octo/widgets/pull/12";
 
 /// A request's chip opens the drawer on that request, which says so when that
 /// request expires. A PR review question shows on the card and the row, and its
-/// chip leads to the same question in PR review.
+/// chip leads to the same question in PR review, where rejecting it clears it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_opened_request_says_when_it_expires_and_a_question_chip_reaches_its_question() {
     let context = TestContext::new("needs_you_expiry_and_question").expect("harness setup");
@@ -904,5 +904,20 @@ async fn follow_both_chips(driver: &WebDriver, executed: &ExecutedTask, request:
          return !!e && e === document.activeElement;",
         vec![Value::String("[data-testid=\"pr-review-item\"][data-comment-id=\"7001\"]".to_string())],
     )
-    .await
+    .await?;
+
+    // Rejecting it and saving clears it from the row and the card.
+    page(
+        driver,
+        "const s = document.querySelector('[data-testid=\"pr-review-item\"][data-comment-id=\"7001\"] select'); \
+         s.value = 'skip'; s.dispatchEvent(new Event('change', { bubbles: true }));",
+        vec![],
+    )
+    .await?;
+    click(driver, "[data-testid=\"pr-review-save-instructions\"]", "Save instructions").await?;
+    await_present(driver, &format!("{row} {QUESTION_CHIP}"), false).await?;
+    click(driver, "[data-testid=\"pr-review-close\"]", "Close").await?;
+    click(driver, "[data-testid=\"tasks-view-board\"]", "the Board view").await?;
+    await_present(driver, &card, true).await?;
+    await_present(driver, &format!("{card} {QUESTION_CHIP}"), false).await
 }

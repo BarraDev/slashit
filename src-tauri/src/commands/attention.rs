@@ -6,7 +6,6 @@
 //! say "this project needs you" -- the project rail, today -- without
 //! loading whole boards to find out.
 
-use crate::commands::gui_admission::GuiMutation;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
@@ -62,7 +61,6 @@ pub fn summarize(
 
 #[tauri::command]
 pub async fn get_attention_summary(
-    _gui: GuiMutation,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Vec<ProjectAttention>, String> {
     // Read first: it takes the task lock itself.

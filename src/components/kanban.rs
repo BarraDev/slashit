@@ -1762,9 +1762,10 @@ fn PrReviewModal(
         });
     };
 
-    // Saves only the instructions, with no agent run and no PR-head check, so
+    // Saves only the instructions and question answers, with no agent run and no PR-head check, so
     // the Human can clear an override that blocks re-analysis. The drafts
     // stay; the plan takes the saved revision.
+    let pending_requests = use_context::<PendingRequests>();
     let on_save_instructions = move |_| {
         let Some(task_value) = task.get() else { return; };
         let Some(opening) = dialog.opening() else { return; };
@@ -1784,6 +1785,10 @@ fn PrReviewModal(
                             t.pr_review_plan = Some(saved);
                         }
                     });
+                    // An answered question leaves the board at once.
+                    if let Some(pending) = pending_requests {
+                        pending.refresh();
+                    }
                     toast::success("Instructions saved".to_string());
                 }
                 Err(e) => {
@@ -2351,7 +2356,7 @@ fn PrReviewModal(
                                 data-testid="pr-review-save-instructions"
                                 on:click=on_save_instructions
                                 disabled=move || busy() || plan.with(|p| p.is_none())
-                                title="Save your fix instructions without running any agent"
+                                title="Save your fix instructions and your Fix or Skip answers to questions, without running any agent"
                             >
                                 "Save instructions"
                             </button>
@@ -3043,7 +3048,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                         placeholder="Tell the agent what to do (e.g. 'go ahead and fix it', or 'no, the issue is X — re-evaluate')."
                     ></textarea>
                     <p class="mt-1 text-[10px] text-amber-300/70">
-                        "Notes on Question items are sent by the \"Re-discuss N questions\" button below — not by Apply or Dry-run."
+                        "Notes on Question items are sent by the \"Re-discuss N questions\" button below — not by Apply or Dry-run. To answer without the agent, choose Fix or Skip, then Save instructions."
                     </p>
                 </label>
             })}

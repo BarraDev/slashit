@@ -37,11 +37,52 @@ pub struct PendingRequests {
     pub focused_question: RwSignal<Option<u64>>,
     /// Open the drawer of a task.
     open: Callback<Uuid>,
-    /// Reads started, and the newest one applied: a slow older answer never
-    /// replaces a newer one.
-    reads: StoredValue<(u64, u64)>,
-    /// Reads not yet answered.
-    unanswered: StoredValue<u32>,
+    /// Requests and questions are read apart: only the request read asks Git,
+    /// so a slow repository does not hold back the questions.
+    request_reads: StoredValue<Reads>,
+    question_reads: StoredValue<Reads>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Reads {
+    started: u64,
+    /// The newest one applied: a slow older answer never replaces a newer one.
+    applied: u64,
+    unanswered: u32,
+}
+
+/// Run one read and hand its answer to `apply`, unless a newer one was already
+/// applied. A timer tick (`only_if_idle`) does not add to an unanswered read,
+/// so a slow one does not collect one more every tick.
+fn read<T: 'static>(
+    reads: StoredValue<Reads>,
+    only_if_idle: bool,
+    answer: impl std::future::Future<Output = Result<T, String>> + 'static,
+    apply: impl FnOnce(T) + 'static,
+) {
+    let ticket = reads.try_update_value(|r| {
+        if only_if_idle && r.unanswered > 0 {
+            return None;
+        }
+        r.started += 1;
+        r.unanswered += 1;
+        Some(r.started)
+    });
+    let Some(Some(ticket)) = ticket else {
+        return;
+    };
+    spawn_local(async move {
+        let answer = answer.await;
+        let newest = reads.try_update_value(|r| {
+            r.unanswered -= 1;
+            let newest = ticket > r.applied;
+            r.applied = r.applied.max(ticket);
+            newest
+        });
+        if let (Some(true), Ok(answer)) = (newest, answer) {
+            apply(answer);
+        }
+    });
 }
 
 impl PendingRequests {
@@ -52,8 +93,8 @@ impl PendingRequests {
             questions: RwSignal::new(HashMap::new()),
             focused_question: RwSignal::new(None),
             open,
-            reads: StoredValue::new((0, 0)),
-            unanswered: StoredValue::new(0),
+            request_reads: StoredValue::new(Reads::default()),
+            question_reads: StoredValue::new(Reads::default()),
         }
     }
 
@@ -62,13 +103,7 @@ impl PendingRequests {
         self.refresh();
         let timer = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
             POLL_MS,
-            move || {
-                // The backend reads Git to answer, so a slow repository must
-                // not collect one more read every tick.
-                if self.unanswered.try_get_value() == Some(0) {
-                    self.refresh();
-                }
-            },
+            move || self.read_both(true),
         )));
         on_cleanup(move || timer.dispose());
     }
@@ -76,30 +111,15 @@ impl PendingRequests {
     /// Read now. A failed read keeps what is shown: opening a request reads it
     /// again, and deciding one is checked by the backend.
     pub fn refresh(self) {
-        let Some(ticket) = self.reads.try_update_value(|(started, _)| {
-            *started += 1;
-            *started
-        }) else {
-            return;
-        };
-        self.unanswered.try_update_value(|n| *n += 1);
-        spawn_local(async move {
-            let answer = list_pending_agent_requests().await;
-            let questions = list_pending_review_questions().await;
-            self.unanswered.try_update_value(|n| *n -= 1);
-            let newest = self.reads.try_update_value(|(_, applied)| {
-                let newest = ticket > *applied;
-                *applied = (*applied).max(ticket);
-                newest
-            });
-            if newest == Some(true) {
-                if let Ok(list) = answer {
-                    self.replace(list);
-                }
-                if let Ok(list) = questions {
-                    self.replace_questions(list);
-                }
-            }
+        self.read_both(false);
+    }
+
+    fn read_both(self, only_if_idle: bool) {
+        read(self.request_reads, only_if_idle, list_pending_agent_requests(), move |list| {
+            self.replace(list)
+        });
+        read(self.question_reads, only_if_idle, list_pending_review_questions(), move |list| {
+            self.replace_questions(list)
         });
     }
 
