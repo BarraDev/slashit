@@ -28,14 +28,16 @@ use crate::domain::task::{PrReviewApplyResult, PrReviewPlan};
 pub enum PrApplyOutcome {
     /// Every approved fix was handled and nothing was reported as failed.
     Completed,
-    /// It ran to the end, but a fix, the commit or the push failed.
-    CompletedWithErrors,
-    /// The Task was stopped or moved while it ran.
+    /// Some fixes were made, but another fix, the commit or the push failed.
+    Partial,
+    /// The Task was stopped or moved while it ran. Fixes made before that
+    /// stay in the checkout.
     Cancelled,
-    /// It was refused or failed without a result.
+    /// It was refused, failed without a result, or made no fix.
     Failed,
-    /// It ended without reporting anything (a panic or a dropped run).
-    Interrupted,
+    /// It ended without reporting anything (a panic or a dropped run), so what
+    /// it did is not known.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -197,7 +199,7 @@ impl Drop for PrApplyRun {
     fn drop(&mut self) {
         if !self.finished {
             self.close(
-                PrApplyOutcome::Interrupted,
+                PrApplyOutcome::Unknown,
                 Some(
                     "The Apply stopped without reporting a result. Check the Task Checkout \
                      before applying again."
@@ -259,12 +261,12 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_run_is_interrupted() {
+    fn a_dropped_run_has_an_unknown_outcome() {
         let operations = PrApplyOperations::default();
         let task = Uuid::new_v4();
         drop(operations.begin(task, false, &plan()).expect("begin"));
         let shown = operations.get(task).expect("kept");
-        assert_eq!(shown.outcome, Some(PrApplyOutcome::Interrupted));
+        assert_eq!(shown.outcome, Some(PrApplyOutcome::Unknown));
         assert!(shown.error.is_some());
     }
 }

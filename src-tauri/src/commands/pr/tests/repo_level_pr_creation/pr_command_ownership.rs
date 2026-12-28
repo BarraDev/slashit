@@ -456,6 +456,61 @@ async fn a_duplicate_or_redundant_apply_is_refused() {
     assert_eq!(refusal, crate::pr_apply::ALREADY_RUNNING);
 }
 
+/// With nothing to make, commit or push, Apply records a new approval and
+/// nothing else: no agent run, no operation and the same `last_apply`.
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_records_a_new_approval_without_running_anything() {
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let url = "https://github.com/testorg/testrepo/pull/1";
+    let mut item = fix_item(1);
+    item.approved = false;
+    item.fix_done = true;
+    item.fix_commit = Some("c0ffee1".to_string());
+    item.fix_effect = Some(crate::domain::task::FixEffect {
+        before_tree: "a".to_string(),
+        after_tree: "b".to_string(),
+    });
+    let stored: PrReviewPlan = serde_json::from_value(serde_json::json!({
+        "generated_at": "2026-01-01T00:00:00Z",
+        "pr_url": url,
+        "review_decision": null,
+        "comments": [{
+            "id": 1, "kind": "inline", "author": "r",
+            "author_association": "CONTRIBUTOR", "body": "please", "url": url
+        }],
+        "items": [item],
+        "raw_plan": ""
+    }))
+    .unwrap();
+    {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&task_id).unwrap();
+        task.pr_url = Some(url.to_string());
+        task.pr_review_plan = Some(stored.clone());
+    }
+    let mut sent = stored.clone();
+    sent.items[0].approved = true;
+    let options = AddressPrReviewOptions {
+        auto_push: false,
+        dry_run: false,
+    };
+
+    let answer = run_pr_apply(&state, task_id, sent, options, no_progress())
+        .await
+        .expect("the approval is recorded");
+
+    assert!(answer.approvals_only);
+    assert!(state.pr_applies.get(task_id).is_none());
+    let saved = state.task.tasks.read().await[&task_id]
+        .pr_review_plan
+        .clone()
+        .expect("kept");
+    assert!(saved.items[0].approved);
+    assert_eq!(saved.last_apply, stored.last_apply);
+}
+
 /// An Apply that fails without a result is recorded as failed, with why, and
 /// under the analysis it was started from.
 #[tokio::test(flavor = "multi_thread")]
@@ -509,9 +564,15 @@ fn an_apply_outcome_names_how_it_ended() {
     for result in [&failed_push, &failed_fix] {
         assert_eq!(
             apply_outcome(false, Some(result)),
-            PrApplyOutcome::CompletedWithErrors
+            PrApplyOutcome::Partial
         );
     }
+    let mut nothing_fixed = failed_fix.clone();
+    nothing_fixed.fixed_ids.clear();
+    assert_eq!(
+        apply_outcome(false, Some(&nothing_fixed)),
+        PrApplyOutcome::Failed
+    );
     assert_eq!(apply_outcome(true, Some(&clean)), PrApplyOutcome::Cancelled);
     assert_eq!(apply_outcome(true, None), PrApplyOutcome::Cancelled);
     assert_eq!(apply_outcome(false, None), PrApplyOutcome::Failed);

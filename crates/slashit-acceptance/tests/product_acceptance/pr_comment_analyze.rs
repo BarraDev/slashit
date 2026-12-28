@@ -23,7 +23,7 @@ use slashit_acceptance::fake_gh::{FakeGh, ScriptedRead};
 /// The findings the triage helper returns and the GitHub data behind them: one
 /// review, one conversation comment, and three inline comments. The inline
 /// comment in a resolved thread is not a finding, so it must not be listed.
-const COLLABORATOR_INLINE: u64 = 2001;
+pub(super) const COLLABORATOR_INLINE: u64 = 2001;
 const CONTRIBUTOR_INLINE: u64 = 2002;
 const RESOLVED_INLINE: u64 = 2003;
 const CONVERSATION: u64 = 3001;
@@ -71,7 +71,7 @@ async fn journey(context: &TestContext) -> Result<()> {
 /// What GitHub answers for the pull request, scripted the way its API does: the
 /// `gh pr view` answer names reviews and comments by node id, and the REST
 /// lists give their numeric ids under the same node ids.
-fn script_github(gh: &FakeGh, pr_url: &str) -> Result<()> {
+pub(super) fn script_github(gh: &FakeGh, pr_url: &str) -> Result<()> {
     let head = pr_head(gh)?;
     let at = |fragment: &str| format!("{pr_url}{fragment}");
     gh.script_pr_view_of(
@@ -175,7 +175,7 @@ fn script_github(gh: &FakeGh, pr_url: &str) -> Result<()> {
 
 /// The triage the helper returns, in the single-line JSON its prompt asks for.
 /// Each run keeps only the items for its own comments, so one answer serves both.
-fn script_triage(agent: &FakeAgent) -> Result<()> {
+pub(super) fn script_triage(agent: &FakeAgent) -> Result<()> {
     let answer = json!({"items": [
         {"comment_id": COLLABORATOR_INLINE, "summary": "Rename the helper", "decision": "fix",
          "reasoning": "The name does not say what the helper does.", "proposed_change": "Rename the helper."},
@@ -204,7 +204,7 @@ fn pr_head(gh: &FakeGh) -> Result<String> {
 }
 
 /// The triage prompts the helper was given, one per batch.
-fn triage_prompts(agent: &FakeAgent) -> Result<Vec<String>> {
+pub(super) fn triage_prompts(agent: &FakeAgent) -> Result<Vec<String>> {
     Ok(agent
         .invocations()?
         .into_iter()
@@ -225,7 +225,7 @@ fn item_row(comment: u64) -> String {
 
 /// Waits for the analyzed items. A visible error ends the wait at once, with its
 /// text, so a failed analysis is never mistaken for a slow one.
-async fn await_analysis(driver: &WebDriver) -> Result<()> {
+pub(super) async fn await_analysis(driver: &WebDriver) -> Result<()> {
     let started = Instant::now();
     loop {
         if count(driver, ERROR).await? > 0 {

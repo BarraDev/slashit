@@ -10,9 +10,10 @@
 //! a person's approval of a fix. The journey then uses the rendered PR Comment
 //! Review: it checks the replies offered for approved fixes, sends a tampered
 //! approval through the command boundary, posts one selected reply, posts the
-//! uncertain reply only after accepting its duplicate risk, presses Apply, and
-//! reopens the dialog after a restart. Every public write is read back from the
-//! fake `gh`, which holds the exact body it was given.
+//! uncertain reply only after accepting its duplicate risk, records one more
+//! approval through Apply with Auto-push off, and reopens the dialog after a
+//! restart. Every public write is read back from the fake `gh`, which holds the
+//! exact body it was given.
 
 use super::human_review::{approve_and_open_the_pull_request, click, install_fakes, open_card_menu};
 use super::*;
@@ -29,7 +30,7 @@ const DUPLICATE: &str = "[data-testid=\"pr-review-reply-duplicate\"]";
 const NO_REPLY: &str = "[data-testid=\"pr-review-no-reply\"]";
 const NO_REPLY_ITEM: &str = "[data-testid=\"pr-review-no-reply-item\"]";
 pub(super) const POST: &str = "[data-testid=\"pr-review-post-replies\"]";
-const APPLY: &str = "[data-testid=\"pr-review-apply\"]";
+pub(super) const APPLY: &str = "[data-testid=\"pr-review-apply\"]";
 pub(super) const ERROR: &str = "[data-testid=\"pr-review-error\"]";
 pub(super) const CLOSE: &str = "[data-testid=\"pr-review-close\"]";
 const UNRECORDED: &str = "[data-testid=\"pr-review-unrecorded\"]";
@@ -87,11 +88,6 @@ async fn journey(context: &TestContext) -> Result<()> {
     let session = context.start_session("review").await?;
     let outcome = review(session.driver(), &gh, &executed, &root).await;
     context.close_session_with(session, "review", outcome).await?;
-
-    // Between launches, the stored plan records the approval of the contributor's
-    // fix, as Apply does. The journey cannot run Apply on this seeded plan (it has
-    // no checkout provenance), so the record is written directly.
-    record_apply_approval(&root, &executed.id, THREAD_RETRY)?;
 
     // Launch three: the restart shows what the stored plan records, and nothing else.
     let session = context.start_session("reopened").await?;
@@ -388,24 +384,11 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     }
     await_count(driver, &reply_row(PR_DOCS), 0).await?;
 
-    // Apply never publishes a reply, whatever happens to it. This plan has no
-    // checkout provenance, so Apply refuses it before any edit or reply. It must
-    // be refused, and the refusal must post nothing.
-    let before_apply = gh.invocations()?.len();
-    click(driver, APPLY, "Apply").await?;
-    let refusal = await_text(driver, ERROR, |t| !t.is_empty(), "Apply's refusal").await?;
-    if !refusal.contains("does not record the checkout state") {
-        bail!("Apply was not refused for its missing provenance: {refusal:?}");
-    }
-    let after_apply = gh.invocations()?;
-    if after_apply.len() < before_apply {
-        bail!("the fake gh history shrank");
-    }
-    if after_apply[before_apply..].iter().any(|args| publishes(args)) {
-        bail!("Apply reached GitHub with a public write: {:?}", &after_apply[before_apply..]);
-    }
-    if gh.posts()?.len() != 2 {
-        bail!("Apply changed the public replies: {:?}", gh.posts()?);
+    // Every approved fix is made and committed and every approval is recorded,
+    // so Apply has nothing to do.
+    await_text(driver, APPLY, |t| t.contains("Nothing to apply"), "the idle Apply button").await?;
+    if !disabled(driver, APPLY).await? {
+        bail!("Apply is enabled with nothing to make, push or record");
     }
 
     // Closing and reopening shows the stored plan: the two replies still pending
@@ -472,6 +455,30 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     }
     if gh.posts()?.len() != 2 {
         bail!("reopening the dialog posted a reply: {:?}", gh.posts()?);
+    }
+
+    // With Auto-push off, Apply records a new approval and does nothing else:
+    // no agent run, no commit and no public write.
+    click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of the contributor's fix").await?;
+    await_text(driver, APPLY, |t| t.contains("Record approvals"), "the record-only Apply button").await?;
+    let before_apply = gh.invocations()?.len();
+    click(driver, APPLY, "Record approvals").await?;
+    await_count(driver, &reply_row(THREAD_RETRY), 1).await?;
+    if count(driver, ERROR).await? != 0 {
+        bail!("recording the approval failed: {:?}", text_of(driver, ERROR).await?);
+    }
+    let plan = board_plan(root, &executed.id)?;
+    let recorded = plan["items"]
+        .as_array()
+        .context("the stored plan has no items")?
+        .iter()
+        .any(|i| i["comment_id"].as_u64() == Some(THREAD_RETRY) && i["approved"] == json!(true));
+    if !recorded {
+        bail!("Apply did not record the approval of comment {THREAD_RETRY}");
+    }
+    let after_apply = gh.invocations()?;
+    if after_apply.iter().skip(before_apply).any(|args| publishes(args)) || gh.posts()?.len() != 2 {
+        bail!("recording an approval made a public write: {:?}", &after_apply[before_apply..]);
     }
     Ok(())
 }
@@ -558,35 +565,6 @@ pub(super) fn publishes(args: &[String]) -> bool {
     is_comment || is_write
 }
 
-/// Records a person's approval of one fix in the stored plan, which is what Apply
-/// does when it runs that fix. Written while the app is closed, so the next
-/// launch loads it from the board.
-fn record_apply_approval(root: &Path, task_id: &str, comment: u64) -> Result<()> {
-    let file = board_holding(root, task_id)?;
-    let mut document: toml::Value = std::fs::read_to_string(&file)?.parse()?;
-    let task = document
-        .get_mut("tasks")
-        .and_then(toml::Value::as_array_mut)
-        .context("the board has no task list")?
-        .iter_mut()
-        .find(|t| t.get("id").and_then(toml::Value::as_str) == Some(task_id))
-        .context("the task is missing from its board")?;
-    let items = task
-        .get_mut("pr_review_plan")
-        .and_then(|plan| plan.get_mut("items"))
-        .and_then(toml::Value::as_array_mut)
-        .context("the stored plan has no items")?;
-    let item = items
-        .iter_mut()
-        .find(|i| i.get("comment_id").and_then(toml::Value::as_integer) == i64::try_from(comment).ok())
-        .context("the stored plan has no such item")?;
-    item.as_table_mut()
-        .context("the stored item is not a table")?
-        .insert("approved".to_string(), toml::Value::Boolean(true));
-    std::fs::write(&file, toml::to_string(&document)?)
-        .with_context(|| format!("could not write {}", file.display()))
-}
-
 pub(super) fn board_plan(root: &Path, task_id: &str) -> Result<Value> {
     let file = board_holding(root, task_id)?;
     let document: toml::Value = std::fs::read_to_string(&file)?.parse()?;
@@ -667,7 +645,7 @@ pub(super) async fn await_count(driver: &WebDriver, selector: &str, expected: us
     }
 }
 
-async fn await_gone(driver: &WebDriver, selector: &str, what: &str) -> Result<()> {
+pub(super) async fn await_gone(driver: &WebDriver, selector: &str, what: &str) -> Result<()> {
     let started = Instant::now();
     while count(driver, selector).await? > 0 {
         if started.elapsed() > RENDER_DEADLINE {

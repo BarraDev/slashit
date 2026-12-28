@@ -1478,13 +1478,14 @@ impl PrReviewDialog {
     }
 }
 
-/// The error to show for an Apply that was cancelled, failed or interrupted.
+/// The error to show for an Apply that did not complete cleanly.
 fn apply_failure_message(op: &PrApplyOperation) -> Option<String> {
     let ended = match op.outcome? {
         PrApplyOutcome::Cancelled => "Apply was cancelled",
         PrApplyOutcome::Failed => "Failed to apply PR fixes",
-        PrApplyOutcome::Interrupted => "Apply was interrupted",
-        PrApplyOutcome::Completed | PrApplyOutcome::CompletedWithErrors => return None,
+        PrApplyOutcome::Partial => "Apply only partly completed",
+        PrApplyOutcome::Unknown => "Apply outcome is unknown",
+        PrApplyOutcome::Completed => return None,
     };
     let why = op.error.as_deref().unwrap_or_default();
     Some(format!("{ended}: {why}"))
@@ -1501,6 +1502,15 @@ fn apply_may_owe_work(plan: &PrReviewPlan, auto_push: bool) -> bool {
                     && matches!(i.decision, PrReviewDecisionKind::Fix)
                     && i.fix_commit.is_some()
             }))
+}
+
+/// Shown when the backend stops reporting an Apply it reported as running.
+const APPLY_OUTCOME_LOST: &str = "Apply outcome is unknown: SlashIt no longer reports it. Check \
+                                  the Task Checkout and the pull request before applying again.";
+
+/// Whether `plan` approves a fix that is not among the `recorded` approvals.
+fn approves_beyond(plan: &PrReviewPlan, recorded: &[u64]) -> bool {
+    plan.approved_fix_ids().iter().any(|id| !recorded.contains(id))
 }
 
 /// How many times in a row the first read of an Apply may fail before the
@@ -1558,7 +1568,14 @@ fn follow_pr_apply(
                         return;
                     }
                 }
-                Ok(None) => return,
+                Ok(None) => {
+                    if was_running {
+                        overall.set(None);
+                        dialog.applying.set(false);
+                        dialog.report_failure(opening, APPLY_OUTCOME_LOST.to_string());
+                    }
+                    return;
+                }
                 // A failed read says nothing about the Apply.
                 Err(_) if was_running => {}
                 Err(_) => {
@@ -1603,12 +1620,21 @@ fn PrReviewModal(
             .count())
         .unwrap_or(0);
 
-    // Approved fixes exist, but a real Apply would have nothing left to do.
-    let nothing_to_apply = move || {
+    // Approved fixes exist, but a real Apply would make, commit and push none.
+    let nothing_owed = move || {
         !dry_run.get()
             && approved_fix_count() > 0
             && plan.with(|p| p.as_ref().is_some_and(|p| !apply_may_owe_work(p, auto_push.get())))
     };
+    // An approval the stored plan does not hold yet, which Apply records.
+    let approves_anew = move || {
+        plan.with(|p| {
+            p.as_ref()
+                .is_some_and(|p| dialog.recorded.with(|held| approves_beyond(p, held)))
+        })
+    };
+    let records_only = move || nothing_owed() && approves_anew();
+    let nothing_to_apply = move || nothing_owed() && !approves_anew();
 
     // Question items the user has annotated, ready to send back to the agent.
     let pending_discussion_count = move || plan.get()
@@ -1766,6 +1792,7 @@ fn PrReviewModal(
         };
         // Clear the prior preview/report and any stale error so the user
         // doesn't stare at the previous run's output while the new one runs.
+        let previous_apply = last_apply.get_untracked();
         last_apply.set(None);
         error.set(None);
         // Reset per-item status + overall counter so the previous run's
@@ -1778,20 +1805,28 @@ fn PrReviewModal(
             match address_pr_review(task_id.clone(), current_plan, opts).await {
                 Ok(result) => {
                     // A stopped Apply still returns what it did, so how it
-                    // ended is read from the operation.
-                    let failure = get_pr_apply_operation(task_id.clone())
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|op| apply_failure_message(&op));
+                    // ended is read from the operation. Recording approvals
+                    // is no operation: an earlier one says nothing about it.
+                    let approvals_only = result.approvals_only;
+                    let failure = if approvals_only {
+                        None
+                    } else {
+                        get_pr_apply_operation(task_id.clone())
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|op| apply_failure_message(&op))
+                    };
                     let pushed = result.pushed;
                     let replies = result.replies_posted;
                     let errs = result.reply_errors.len();
                     let was_dry_run = result.dry_run;
                     if dialog.shows(opening) {
-                        last_apply.set(Some(result));
+                        last_apply.set(if approvals_only { previous_apply } else { Some(result) });
                     }
-                    let mut msg = if was_dry_run {
+                    let mut msg = if approvals_only {
+                        String::from("Approvals recorded. Nothing was run or pushed. ")
+                    } else if was_dry_run {
                         String::from("Dry-run complete. ")
                     } else {
                         String::from("Applied. ")
@@ -2501,7 +2536,9 @@ fn PrReviewModal(
                             <button
                                 class="px-4 py-1.5 rounded-lg text-sm bg-yellow-500 text-black font-medium hover:bg-yellow-400 transition-colors disabled:opacity-40 disabled:hover:bg-yellow-500"
                                 data-testid="pr-review-apply"
-                                title=move || if nothing_to_apply() {
+                                title=move || if records_only() {
+                                    "Records your approvals. Every approved fix is already made and committed, so no agent runs and nothing is pushed."
+                                } else if nothing_to_apply() {
                                     "Every approved fix is already made and committed, and none is waiting to be pushed by this Apply. Post owed replies from the replies list, or publish an unpushed commit with Publish to PR."
                                 } else {
                                     "Edits code for approved Fix items and commits it (pushes when Auto-push is on). Replies are not posted here; select them in the replies list. Closing this window does not stop it."
@@ -2522,6 +2559,8 @@ fn PrReviewModal(
                                         Some((cur, tot)) => format!("{} fix {} of {}", label, cur, tot),
                                         None => format!("{}...", label),
                                     }
+                                } else if records_only() {
+                                    "Record approvals".to_string()
                                 } else if nothing_to_apply() {
                                     "Nothing to apply".to_string()
                                 } else if dry_run.get() {
@@ -4618,6 +4657,15 @@ mod tests {
         plan.items[0].fix_commit = Some("c0ffee1".to_string());
         assert!(super::apply_may_owe_work(&plan, true), "a force-push may have dropped it");
         assert!(!super::apply_may_owe_work(&plan, false));
+    }
+
+    #[test]
+    fn only_an_approval_not_yet_recorded_is_new() {
+        let mut plan = task_with_cached_plan(1).pr_review_plan.expect("a plan");
+        plan.items[0].approved = true;
+        let id = plan.items[0].comment_id.expect("an id");
+        assert!(super::approves_beyond(&plan, &[]));
+        assert!(!super::approves_beyond(&plan, &[id]));
     }
 
     #[test]

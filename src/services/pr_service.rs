@@ -244,10 +244,10 @@ pub async fn address_pr_review(
 #[serde(rename_all = "snake_case")]
 pub enum PrApplyOutcome {
     Completed,
-    CompletedWithErrors,
+    Partial,
     Cancelled,
     Failed,
-    Interrupted,
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]

@@ -2084,7 +2084,7 @@ pub async fn address_pr_review(
     task_id: String,
     plan: PrReviewPlan,
     options: AddressPrReviewOptions,
-) -> Result<PrReviewApplyResult, String> {
+) -> Result<PrApplyResponse, String> {
     use tauri::Emitter;
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
     let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
@@ -2093,6 +2093,16 @@ pub async fn address_pr_review(
         }
     });
     run_pr_apply(&state, task_uuid, plan, options, progress).await
+}
+
+/// What an Apply command answers.
+#[derive(Debug, serde::Serialize)]
+pub struct PrApplyResponse {
+    #[serde(flatten)]
+    pub result: PrReviewApplyResult,
+    /// Only new approvals were saved: no agent ran and nothing was committed
+    /// or pushed. The stored `last_apply` is left as it was.
+    pub approvals_only: bool,
 }
 
 /// The latest Apply of the Task in this process, running or finished, so a
@@ -2115,7 +2125,7 @@ async fn run_pr_apply(
     plan: PrReviewPlan,
     options: AddressPrReviewOptions,
     emit: ProgressSink,
-) -> Result<PrReviewApplyResult, String> {
+) -> Result<PrApplyResponse, String> {
     if state.pr_applies.is_running(task_uuid) {
         return Err(crate::pr_apply::ALREADY_RUNNING.to_string());
     }
@@ -2137,7 +2147,25 @@ async fn run_pr_apply(
         && !sent.apply_owes_work(options.auto_push)
         && !(options.auto_push && remote_owes_a_push(state, task_uuid, &sent).await?)
     {
-        return Err(NOTHING_TO_APPLY.to_string());
+        record_approvals(state, task_uuid, plan).await?;
+        return Ok(PrApplyResponse {
+            result: PrReviewApplyResult {
+                applied_at: chrono::Utc::now(),
+                agent_summary: String::new(),
+                fixed_ids: Vec::new(),
+                skipped_ids: Vec::new(),
+                pushed: false,
+                push_branch: None,
+                replies_posted: 0,
+                reply_errors: Vec::new(),
+                dry_run: false,
+                failed_ids: Vec::new(),
+                fix_errors: Vec::new(),
+                push_error: None,
+                auto_reply: Some(false),
+            },
+            approvals_only: true,
+        });
     }
 
     let run = state
@@ -2155,13 +2183,13 @@ async fn run_pr_apply(
     match outcome {
         Ok((result, saved)) => {
             let ended = apply_outcome(cancelled, Some(&result));
-            let error = cancelled.then(|| {
-                "The Task was stopped or changed while its review fixes were being applied."
-                    .to_string()
-            });
+            let error = apply_outcome_detail(ended, &result);
             let saved = (!dry_run).then_some(saved);
             run.finish(ended, error, Some(result.clone()), saved);
-            Ok(result)
+            Ok(PrApplyResponse {
+                result,
+                approvals_only: false,
+            })
         }
         Err(error) => {
             let ended = apply_outcome(cancelled, None);
@@ -2182,12 +2210,72 @@ fn apply_outcome(
         _ if cancelled => PrApplyOutcome::Cancelled,
         None => PrApplyOutcome::Failed,
         Some(r)
-            if !r.failed_ids.is_empty() || !r.fix_errors.is_empty() || r.push_error.is_some() =>
+            if r.failed_ids.is_empty() && r.fix_errors.is_empty() && r.push_error.is_none() =>
         {
-            PrApplyOutcome::CompletedWithErrors
+            PrApplyOutcome::Completed
         }
-        Some(_) => PrApplyOutcome::Completed,
+        Some(r) if r.fixed_ids.is_empty() && !r.pushed => PrApplyOutcome::Failed,
+        Some(_) => PrApplyOutcome::Partial,
     }
+}
+
+/// What the dialog says about an Apply that returned a result but did not
+/// complete cleanly.
+fn apply_outcome_detail(
+    outcome: crate::pr_apply::PrApplyOutcome,
+    result: &PrReviewApplyResult,
+) -> Option<String> {
+    use crate::pr_apply::PrApplyOutcome;
+    match outcome {
+        PrApplyOutcome::Completed => None,
+        PrApplyOutcome::Cancelled => Some(format!(
+            "The Task was stopped or changed while its review fixes were being applied. \
+             Fixes made before that: {}.",
+            result.fixed_ids.len()
+        )),
+        _ => Some(
+            result
+                .fix_errors
+                .iter()
+                .chain(&result.push_error)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    }
+}
+
+/// Saves the approvals of the sent plan when the Apply has no fix, commit or
+/// push to make, so an approval can be recorded (and its reply later posted)
+/// without doing any work again. Refused when the sent plan approves nothing
+/// the stored plan does not. The checkout and the pull request head are not
+/// read, since neither is changed. The caller holds the Task's lease.
+async fn record_approvals(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    mut plan: PrReviewPlan,
+) -> Result<(), String> {
+    let task = state.task.tasks.read().await.get(&task_uuid).cloned();
+    let task = task.ok_or("Task not found")?;
+    let approved = |i: &crate::domain::task::PrReviewItem| {
+        i.approved && matches!(i.decision, PrReviewDecision::Fix)
+    };
+    let Some(stored) = task.pr_review_plan.as_ref().filter(|stored| {
+        plan.items
+            .iter()
+            .zip(&stored.items)
+            .any(|(sent, held)| approved(sent) && !approved(held))
+    }) else {
+        return Err(NOTHING_TO_APPLY.to_string());
+    };
+    crate::commands::project::refuse_if_project_removed(&state.project.projects, task.project_id)
+        .await?;
+    stored_plan_for_apply(Some(stored), &plan)?;
+    refuse_other_pull_request(&stored.pr_url, &pr_url_for_task(&task)?)?;
+    stamp_human_edit_revision(stored, &mut plan);
+    plan.backfill_lifecycle_from_last_apply();
+    plan.last_apply = stored.last_apply.clone();
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, plan).await
 }
 
 /// Whether reading the pull request's branch shows a committed fix owed a push
@@ -2213,8 +2301,8 @@ async fn remote_owes_a_push(
     Ok(read.apply_owes_work(true))
 }
 
-const NOTHING_TO_APPLY: &str = "Every approved fix is already made and committed, and none is \
-                                waiting to be pushed by this Apply, so nothing was run. Post \
+const NOTHING_TO_APPLY: &str = "Every approved fix is already recorded, made and committed, and \
+                                none is waiting to be pushed by this Apply, so nothing was run. Post \
                                 owed replies from the replies list, or publish an unpushed commit \
                                 with Publish to PR.";
 

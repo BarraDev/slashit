@@ -776,6 +776,10 @@ pub struct PrReviewApplyResult {
     /// `PrReviewApplyResult::auto_reply` doc for the full reasoning.
     #[serde(default)]
     pub auto_reply: Option<bool>,
+    /// The answer of an Apply that only saved new approvals: nothing ran and
+    /// this is not a `last_apply` to show. Never persisted.
+    #[serde(default, skip_serializing)]
+    pub approvals_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
