@@ -46,9 +46,11 @@ pub(crate) enum Verdict {
 #[derive(Debug)]
 pub(crate) struct Report {
     pub verdict: Verdict,
-    /// One paragraph naming the command, its outcome, the retained output
-    /// file and the end of each stream.
+    /// One paragraph naming the command, its outcome and the retained output
+    /// file.
     pub summary: String,
+    /// The end of each stream, one per line, each line led by a newline.
+    pub output: String,
 }
 
 pub(crate) struct Invocation<'a> {
@@ -153,13 +155,14 @@ pub(crate) async fn run(
             }
         }
     }
+    let mut output = String::new();
     for (name, bytes) in [("stdout", &stdout), ("stderr", &stderr)] {
         let text = tail(bytes);
         if !text.is_empty() {
-            summary.push_str(&format!("\n{name}: {text}"));
+            output.push_str(&format!("\n{name}: {text}"));
         }
     }
-    Report { verdict, summary }
+    Report { verdict, summary, output }
 }
 
 fn retain(path: &Path, outcome: &str, stdout: &[u8], stderr: &[u8]) -> Result<(), String> {
@@ -305,7 +308,7 @@ mod tests {
         let script = "printf 'ghp_abcdefghijklmnopqrstuvwxyz0123 '; printf '%01980d' 0; exit 1 # --token hunter2secret";
         let report = fx.run(script, 30, cancelled).await;
         assert!(!report.summary.contains("hunter2secret"), "{}", report.summary);
-        assert!(!report.summary.contains("uvwxyz0123 0"), "{}", report.summary);
+        assert!(!report.output.contains("uvwxyz0123 0"), "{}", report.output);
     }
 
     #[tokio::test]
@@ -325,6 +328,30 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Cancelled, "{}", report.summary);
         assert!(!fx.dir.path().join("survived").exists());
         assert!(fx.retained().contains("before-stop"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_observed_after_the_command_closes_its_output() {
+        let fx = Fx::new();
+        let (stop, cancelled) = running();
+        let started = fx.dir.path().join("started");
+        let (report, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                fx.run("exec >/dev/null 2>&1; touch started; sleep 30; touch survived", 60, cancelled),
+                async {
+                    while !started.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    // Lets the collector read both ends of file first.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    stop.send(true).unwrap();
+                }
+            )
+        })
+        .await
+        .expect("a stop ends a command that holds neither pipe");
+        assert_eq!(report.verdict, Verdict::Cancelled, "{}", report.summary);
+        assert!(!fx.dir.path().join("survived").exists());
     }
 
     #[tokio::test]

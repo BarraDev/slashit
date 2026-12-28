@@ -2291,10 +2291,19 @@ async fn collect_run(
                         return Err(error);
                     }
                 };
-                let report = match tokio::time::timeout_at(deadline, &mut report).await {
-                    Ok(Ok(report)) => report,
-                    Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
-                    Err(_) => return Err(BoundedError::TimedOutWithOutput { stdout, stderr, output_open: false }),
+                // The process can outlive both streams, so a stop and the
+                // deadline still apply. The caller ends the tree on any error.
+                let report = tokio::select! {
+                    report = &mut report => report.map_err(|_| {
+                        BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())
+                    })?,
+                    reason = &mut stop => return Err(match reason {
+                        BoundedStop::Cancelled => BoundedError::Cancelled,
+                        BoundedStop::TimedOut => BoundedError::TimedOutWithOutput { stdout, stderr, output_open: false },
+                    }),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return Err(BoundedError::TimedOutWithOutput { stdout, stderr, output_open: false });
+                    }
                 };
                 if matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))) {
                     if let Some(ticket) = ticket.as_ref() {

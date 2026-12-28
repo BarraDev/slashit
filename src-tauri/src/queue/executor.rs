@@ -8277,7 +8277,7 @@ impl TaskExecutor {
                                 .await;
                                 let passed = report.verdict == Verdict::Passed;
                                 let level = if passed { LogLevel::Info } else { LogLevel::Error };
-                                record_output(&logs, execution_id, level, report.summary.clone()).await;
+                                record_output(&logs, execution_id, level, format!("{}{}", report.summary, report.output)).await;
                                 match report.verdict {
                                     Verdict::Passed => {}
                                     Verdict::Cancelled => {
@@ -8286,12 +8286,14 @@ impl TaskExecutor {
                                     }
                                     Verdict::Blocked { termination_confirmed } => {
                                         let mut message = format!(
-                                            "{} Nothing was committed and the task was not sent to AI review; the changes remain in the Task Checkout.",
+                                            "{} SlashIt committed nothing and did not send the task to AI review; the Task Checkout was left as it is.",
                                             report.summary
                                         );
                                         if !termination_confirmed {
                                             message.push_str(" A process may still be running there: if Settings lists a resource hold for this checkout, resolve it before running the task again.");
                                         }
+                                        // Last, so a cut message keeps the guidance.
+                                        message.push_str(&report.output);
                                         let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
                                         // Confirmed ended and nothing committed, so an
                                         // ordinary retry is safe; otherwise recovery.
@@ -11810,11 +11812,11 @@ impl TaskExecutor {
     }
 
     /// Record a terminal provider failure separately from an interruption or
-    /// a failed Git/evidence boundary. Only `runner.wait()`'s terminal error
-    /// and a launch refused before any process was spawned use
-    /// `provider_ended_without_commit`: the provider is either confirmed ended
-    /// or was never spawned,
-    /// and the Git commit operation was not entered.
+    /// a failed Git/evidence boundary. `provider_ended_without_commit` is used
+    /// only for `runner.wait()`'s terminal error, a launch refused before any
+    /// process was spawned, and a lifecycle command that blocked the commit
+    /// with its tree confirmed ended. In each, no process of the run is left
+    /// running and SlashIt's Git commit was not entered.
     async fn set_task_error_static_with_provider_exit(
         tasks: &Tasks,
         storage: &crate::config::Storage,
