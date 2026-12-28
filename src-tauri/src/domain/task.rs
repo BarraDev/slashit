@@ -1879,13 +1879,14 @@ pub struct PrReviewPlan {
     /// [`PrReviewPlan::fixed_content_is_current`] for what that means.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_content: Vec<FixedContent>,
-    /// Every commit that was ever found again after its record was lost (see
+    /// Every unpublished commit that was found again after its record was lost (see
     /// [`PrReviewItem::fix_commit_recovered`]). It belongs to the branch, not to an
     /// item: an edited comment, a new analysis or a fix made again drops the
     /// item's `fix_commit`, and the commit is still under everything made after
     /// it. Auto-push pushes nothing while one of these is not on the remote. Only
     /// the backend writes it, and every save keeps what the stored plan holds, so
-    /// a copy without it cannot release the hold.
+    /// a copy without it cannot release the hold. Only a read that finds the commit
+    /// on the remote releases it ([`PrReviewPlan::release_recovered_commits`]).
     /// The board never stores it under this name; see `config/fix_attribution.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered_commits: Vec<String>,
@@ -1963,6 +1964,17 @@ impl PrReviewPlan {
         for commit in prior.held_recovered_commits() {
             if !self.recovered_commits.contains(&commit) {
                 self.recovered_commits.push(commit);
+            }
+        }
+    }
+
+    /// Stop holding the commits in `published`, which were found on the remote: a
+    /// person published them, so there is nothing left to hold back.
+    pub fn release_recovered_commits(&mut self, published: &[String]) {
+        self.recovered_commits.retain(|c| !published.contains(c));
+        for item in &mut self.items {
+            if item.fix_commit.as_ref().is_some_and(|c| published.contains(c)) {
+                item.fix_commit_recovered = false;
             }
         }
     }

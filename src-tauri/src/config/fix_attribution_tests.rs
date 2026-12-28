@@ -164,6 +164,9 @@ fn the_previous_release_reads_the_board_and_a_return_restores_every_fact() {
         }
         let hold = previous[0].review_fix_residue.as_ref().unwrap();
         assert!(!hold.apply_scope && !hold.awaiting_commit && !hold.commit_authorized, "{hold:?}");
+        // The previous release resolves only a record of the Task's own branch.
+        assert!(hold.branch.contains(' ') && hold.branch.contains(':'), "no branch: {hold:?}");
+        assert_eq!(json(&previous[0])["human_review"], json(&task)["human_review"]);
 
         let path = &storage.tasks_board_files(task.project_id)[0];
         std::fs::write(path, previous_release_writes(previous)).unwrap();
@@ -171,8 +174,20 @@ fn the_previous_release_reads_the_board_and_a_return_restores_every_fact() {
     }
 }
 
-/// A person resolves the record in the previous release, which then analyzes the
-/// comments again and starts an attempt of its own.
+/// A Task that records no branch now may record one later, so it is held as well.
+#[test]
+fn a_task_without_a_branch_is_held_too() {
+    let (_dir, storage) = storage();
+    let mut task = held_task();
+    task.branch_name = None;
+    let previous = previous_release_reads(&saved(&storage, &task)).unwrap();
+    assert!(previous[0].review_fix_residue_refusal().is_some_and(|r| r.contains("Publish to PR")));
+    assert_eq!(json(&loaded(&storage, task.project_id)), json(&task));
+}
+
+/// The previous release analyzes the comments again. The protective record is
+/// gone, or replaced, only where the board was changed by hand or a development
+/// build wrote a record that could be resolved.
 #[test]
 fn the_hold_survives_what_the_previous_release_does_to_the_plan() {
     let (_dir, storage) = storage();

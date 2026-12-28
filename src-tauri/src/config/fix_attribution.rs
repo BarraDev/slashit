@@ -13,10 +13,14 @@
 //!   and re-analysis. The carrier's host is not a host, so no reply matches it;
 //! * while a commit is held, a `review_fix_residue` under [`HOLD_ATTEMPT`]. The
 //!   previous release cannot know the hold, but it applies, pushes and publishes
-//!   nothing while such a record stands, until a person resolves it.
+//!   nothing while such a record stands. Its Resolve clears a record only when the
+//!   record names the Task's own branch, so this one names no branch at all
+//!   ([`held_branch`]) and Resolve refuses it. Clearing it there would leave
+//!   nothing to stop that release's Auto-push.
 //!
-//! Loading reverses both. A hold survives a person's Resolve in the previous
-//! release: this one still asks for an explicit publication.
+//! Loading reverses both, so only this release, which asks for an explicit
+//! publication, can release the hold. The previous release publishes nothing of
+//! such a Task; `docs/installation.md` describes that and how to go back fully.
 //!
 //! [`PrReviewPlan::recovered_commits`]: crate::domain::task::PrReviewPlan::recovered_commits
 //! [`PrReviewItem::fix_commit_recovered`]: crate::domain::task::PrReviewItem::fix_commit_recovered
@@ -88,10 +92,10 @@ pub(super) fn stored_form(task: &Task) -> Task {
             carried.unproven.extend(FixRef::of(item));
         }
     }
-    if let (Some(held), Some(branch)) = (carried.recovered_commits.first(), &task.branch_name) {
+    if let Some(held) = carried.recovered_commits.first() {
         let hold = ReviewFixResidue {
             attempt_id: HOLD_ATTEMPT,
-            branch: branch.clone(),
+            branch: held_branch(task.branch_name.as_deref()),
             checkout_path: task.worktree_path.clone().unwrap_or_default(),
             base_head: held.clone(),
             reason: hold_reason(&carried.recovered_commits, task.review_fix_residue.as_ref()),
@@ -116,14 +120,21 @@ pub(super) fn stored_form(task: &Task) -> Task {
     task
 }
 
+/// What the protective record names as its branch. Git allows neither a space nor
+/// a colon in a branch name, so no Task's branch ever equals it, and the previous
+/// release's Resolve always refuses the record.
+fn held_branch(branch: Option<&str>) -> String {
+    format!("held by a newer SlashIt: {}", branch.unwrap_or("no branch"))
+}
+
 /// The text a person reads in the previous release, beside its Resolve button.
 fn hold_reason(commits: &[String], own: Option<&ReviewFixResidue>) -> String {
     let own = own.map(|r| format!("{}. Also: ", r.reason)).unwrap_or_default();
     format!(
-        "{own}a newer SlashIt found the review fix commit {} again after its record was lost. \
-         Unless a person already published it, nobody has confirmed publishing it or the history \
-         under it, and this version cannot hold it back by itself. Review the branch before \
-         resolving this: afterwards Auto-push may publish it",
+        "{own}a newer SlashIt found the review fix commit {} again after its record was lost, and \
+         only a person may publish it and the history under it. This version cannot do that \
+         safely, so it refuses to resolve this record and publishes nothing of this Task. Open \
+         the Task in the newer SlashIt and use Publish to PR",
         commits.join(", ")
     )
 }
@@ -155,9 +166,9 @@ pub(super) fn restore(task: &mut Task) -> Result<(), String> {
             item.fix_unproven_on_pr |=
                 item.fix_uncommitted && carried.unproven.iter().any(|f| f.names(item));
         }
-        // Another record means a person resolved the hold there and an attempt
-        // followed, and none means a person resolved it: the Task's own record,
-        // which the hold also stood for, was resolved with it.
+        // The previous release cannot clear the hold. A board without it was changed
+        // by hand or written by a development build whose hold could be resolved:
+        // the Task's own record, which the hold also stood for, went with it.
         if task.review_fix_residue.as_ref().is_some_and(|r| r.attempt_id == HOLD_ATTEMPT) {
             task.review_fix_residue = carried.residue;
         }

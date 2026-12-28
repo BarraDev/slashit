@@ -12795,9 +12795,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
 
 /// The previous release runs on the board of a Task with a recovered, unpublished
 /// commit, and then this one again. The previous release knows no hold, but the
-/// record it finds stops its Apply, so Auto-push publishes nothing. A person
-/// resolving that record there and a new analysis do not release the hold here:
-/// only a publication does.
+/// record it finds stops its Apply, and its Resolve (the same source as here)
+/// refuses to clear that record, so Auto-push publishes neither the commit nor a
+/// fix on top of it. A new analysis there does not release the hold here: only a
+/// publication does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_downgrade_and_a_return_do_not_let_auto_push_publish_a_recovered_commit() {
     use crate::config::fix_attribution_tests::{previous_release_reads, previous_release_writes};
@@ -12814,6 +12815,21 @@ async fn a_downgrade_and_a_return_do_not_let_auto_push_publish_a_recovered_commi
     plan.items[0].fix_commit = None;
     let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), true).await;
     assert!(plan.items[0].fix_commit_recovered, "{plan:?}");
+    let reviews = {
+        let mut tasks = state.task.tasks.write().await;
+        let human_review = &mut tasks.get_mut(&task.id).unwrap().human_review;
+        human_review.arrivals = 1;
+        human_review.entries.push(crate::domain::task::HumanReviewEntry {
+            sequence: 1,
+            arrival: 1,
+            decision: crate::domain::task::HumanReviewDecision::Approved,
+            feedback: None,
+            decided_at: chrono::Utc::now(),
+            approved_tip: Some(git(&worktree, &["rev-parse", "task-branch~1"])),
+            tip_reconfirmed: false,
+        });
+        human_review.clone()
+    };
     save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan).await.unwrap();
     let board = state.storage.tasks_board_files(task.project_id).remove(0);
 
@@ -12826,7 +12842,25 @@ async fn a_downgrade_and_a_return_do_not_let_auto_push_publish_a_recovered_commi
     assert!(old_plan.held_recovered_commits().is_empty());
     assert_eq!(old_plan.items[0].fix_commit.as_deref(), Some(recovered.as_str()));
     state.task.tasks.write().await.insert(task.id, old_task.clone());
+    let ledger = crate::review_fix_residue::Ledger::of(&state);
     for plan in [old_plan.clone(), with_item(old_plan, 2)] {
+        // The checkout is clean and on the Task branch: all that Resolve asks for
+        // otherwise.
+        let hold = old_task.review_fix_residue.clone().expect("the record stands");
+        let refused = crate::review_fix_residue::resolve(
+            &ledger.authority,
+            &ledger.tasks,
+            &tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            &ledger.storage,
+            task.id,
+            hold.attempt_id,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("no longer matches"), "{refused}");
+        assert_eq!(state.task.tasks.read().await[&task.id].review_fix_residue, Some(hold));
+
         let (result, _) =
             apply_on_board(&state, &old_task, plan, &worktree, no_jj.clone(), true).await;
         assert!(!result.pushed, "{result:?}");
@@ -12834,9 +12868,8 @@ async fn a_downgrade_and_a_return_do_not_let_auto_push_publish_a_recovered_commi
         assert_eq!(git(&worktree, &["rev-parse", "task-branch"]), recovered, "nothing on top");
     }
 
-    // There, a person resolves the record and the comments are analyzed again.
+    // There, the comments are analyzed again.
     for old_task in old.iter_mut().filter(|t| t.id == task.id) {
-        old_task.review_fix_residue = None;
         old_task.pr_review_plan.as_mut().unwrap().items.clear();
     }
     std::fs::write(&board, previous_release_writes(old)).unwrap();
@@ -12846,7 +12879,8 @@ async fn a_downgrade_and_a_return_do_not_let_auto_push_publish_a_recovered_commi
     assert_eq!(plan.recovered_commits, [recovered]);
     let back = state.storage.load_project_tasks(task.project_id).unwrap();
     let back = back.into_iter().find(|t| t.id == task.id).unwrap();
-    assert!(back.review_fix_residue.is_none());
+    assert!(back.review_fix_residue.is_none(), "the hold is this release's own again");
+    assert_eq!(back.human_review, reviews, "the historical approval is kept");
     state.task.tasks.write().await.insert(task.id, back.clone());
     let (held, plan) =
         apply_on_board(&state, &back, with_item(plan, 2), &worktree, no_jj.clone(), true).await;
@@ -12855,6 +12889,16 @@ async fn a_downgrade_and_a_return_do_not_let_auto_push_publish_a_recovered_commi
     assert_eq!(repo.remote_has_branch("task-branch"), None);
 
     git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    // Reading the published branch ends the hold, so the previous release is not
+    // blocked for this Task any more.
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone()).await.unwrap();
+    let held = previous_release_reads(&std::fs::read_to_string(&board).unwrap()).unwrap();
+    assert!(held.iter().any(|t| t.id == task.id && t.review_fix_residue.is_some()));
+    let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert!(read.plan.held_recovered_commits().is_empty(), "{read:?}");
+    let free = previous_release_reads(&std::fs::read_to_string(&board).unwrap()).unwrap();
+    assert!(free.iter().any(|t| t.id == task.id && t.review_fix_residue.is_none()));
+
     let (after, _) = apply_on_board(&state, &back, with_item(plan, 3), &worktree, no_jj, true).await;
     assert!(after.pushed, "{after:?}");
 }

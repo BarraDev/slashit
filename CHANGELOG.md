@@ -48,11 +48,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is found again when the review is opened, and is never guessed. Auto-push does
   not push such a commit or anything above it; publish it with Publish to PR.
   This holds also after the comment was edited and analyzed again.
-  It holds after going back to 0.0.5 and returning, too. The Task board stays
-  readable there. 0.0.5 shows such a Task as having an unresolved fix, with the
-  commit named, and applies and publishes nothing until a person resolves it.
-  After that, 0.0.5 can push the commit; this version still asks for Publish
-  to PR.
+  It holds after going back to 0.0.5, too. The Task board stays readable there.
+  0.0.5 shows such a Task as having an unresolved fix, with the commit named,
+  refuses to resolve it, and applies and publishes nothing for that Task. Return
+  to this version and use Publish to PR to release it. See "Downgrading to
+  0.0.5" in the installation guide.
 - The recovery panel no longer calls successful PR comment fixes that only wait
   for their commit unresolved.
 

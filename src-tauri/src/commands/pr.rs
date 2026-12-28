@@ -4935,6 +4935,20 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         item.fix_unproven_on_pr = seen.fix_unproven_on_pr;
     }
     settled.recovered_commits = plan.recovered_commits.clone();
+    // A held commit the pull request's branch has was published by a person. The hold
+    // ends here, also for the previous release, which cannot check the remote for it.
+    let mut published = Vec::new();
+    let held = settled.held_recovered_commits();
+    if !held.is_empty() && read.refusal.is_none() {
+        let branch = task.branch_name.as_deref();
+        let remote = crate::worktree::delivery::RemoteBranch::refresh(&working_dir, branch).await;
+        for commit in held {
+            if remote.contains(&commit).await {
+                published.push(commit);
+            }
+        }
+        settled.release_recovered_commits(&published);
+    }
     // With nothing to record no lease is needed, but the plan read before the
     // remote may be stale by now, and the caller shows what is returned here.
     let _lease = if settled == stored {
@@ -4958,8 +4972,15 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         );
     }
     if settled != stored {
-        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, settled.clone())
-            .await?;
+        save_review_state_releasing(
+            &state.task.tasks,
+            &state.storage,
+            task_uuid,
+            settled.clone(),
+            None,
+            &published,
+        )
+        .await?;
     }
     Ok(Some(ReconciledPrReview { plan: settled, reply_stages, verified, refusal: read.refusal }))
 }
@@ -5820,8 +5841,21 @@ async fn save_review_state_on_task(
     tasks: &Tasks,
     storage: &Storage,
     task_id: Uuid,
+    plan: PrReviewPlan,
+    records: Option<Vec<PrReplyRecord>>,
+) -> Result<(), String> {
+    save_review_state_releasing(tasks, storage, task_id, plan, records, &[]).await
+}
+
+/// [`save_review_state_on_task`], which also stops holding the recovered commits in
+/// `published`: the caller just found those on the pull request's branch.
+async fn save_review_state_releasing(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
     mut plan: PrReviewPlan,
     records: Option<Vec<PrReplyRecord>>,
+    published: &[String],
 ) -> Result<(), String> {
     let mut tasks_w = tasks.write().await;
 
@@ -5834,6 +5868,7 @@ async fn save_review_state_on_task(
     };
     if let Some(stored) = task.pr_review_plan.as_ref() {
         plan.keep_recovered_commits_of(stored);
+        plan.release_recovered_commits(published);
     }
     let project_id = task.project_id;
     let now = chrono::Utc::now();

@@ -220,6 +220,35 @@ created after the backup, including new Tasks, is lost from SlashIt's state.
 Changes made on GitHub, such as pull requests and comments, are not restored by
 any file copy.
 
+### Downgrading to 0.0.5
+
+0.0.5 reads the boards this version writes. One kind of Task stays blocked there:
+a Task whose review fix commit this version found again after its record was
+lost, and that is not verified on the pull request yet. Only a person may publish
+such a commit, and 0.0.5 has no way to ask for that. So 0.0.5 shows the Task under
+"Fix unresolved", names the commit, and refuses Resolve with "the Task's branch or
+checkout no longer matches the unresolved fix". While that stands, it applies,
+pushes and publishes nothing for the Task, and does not finish or remove it.
+Approvals and history stay as they are. Other Tasks work normally.
+
+To release the Task, open it in this version again and use Publish to PR. The
+block ends when PR Comment Review, opened after that, finds the commit on the pull
+request's branch. A Task whose commit was published but not read again yet is still
+blocked in 0.0.5.
+
+To keep working on such a Task in 0.0.5 instead, restore the backup taken before
+the first launch of this version, as described under [Back up](#back-up). Restore
+all of it together. A board from before the upgrade does not name the commit, so
+with the Task branch still where this version left it, 0.0.5 can push that commit.
+The Git state in the backup must come from the same moment as the board. Do not
+edit the board by hand to remove the block, for the same reason. This restore
+procedure has not been tested with a 0.0.5 binary.
+
+The block covers commits this version has already found again. If SlashIt was
+stopped while it was committing review fixes, open PR Comment Review for that Task
+in this version once before downgrading. Nothing here limits a `git push` you run
+yourself.
+
 ### Downgrading to 0.0.4
 
 A Project's board is one file, and 0.0.5 can write Task fields that 0.0.4 does not
