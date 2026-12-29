@@ -374,8 +374,10 @@ it in one of these ways:
 
 - Reconcile the merged delivery, or acknowledge a merge whose head moved on
   after the approval. Both need Git evidence and keep every approval in history
-  (see [product-model.md](product-model.md)). A move to Done from PR Created or
-  Human Review, confirmed or not, is refused while the merge is held.
+  (see [product-model.md](product-model.md)). A move to Done from any other
+  column, confirmed or not, is refused while the merge is held. A Task that left
+  PR Created and Human Review is first moved back to Human Review and approved
+  again, because both paths need that column and a current approval.
 - Open a follow-up Task for the work the merge lacks, and keep or finish this
   one.
 - For an unsettled `pr_publication`, use Publish again to reconcile it first.
@@ -424,8 +426,8 @@ These paths complete a Task automatically on a merged answer, even though
 they reach `terminalize_leased` with `Origin::User`. Explicit Human
 completion stays a separate operation under its own authorization contract:
 reconciling or acknowledging a held merge has its own evidence, and a move to
-Done from PR Created or Human Review is refused while a hold stands, even as a
-confirmed close without merging.
+Done from any other column is refused while a hold stands, even as a confirmed
+close without merging.
 
 Deterministic regression tests for these paths use a fake `gh` answer, as
 the existing command tests do, and assert status, Task Checkout presence,

@@ -1947,6 +1947,33 @@ async fn assert_preview_refused(f: &Fixture, wanted: &str) {
     assert_eq!(untouched(f).await, before);
 }
 
+/// Leaving Human Review does not resolve a held merge, so Done stays refused,
+/// and the way back the refusal names reaches both ways to finish.
+#[tokio::test]
+async fn a_held_task_moved_to_backlog_cannot_reach_done_and_recovers_through_review() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state.task.tasks.write().await.get_mut(&f.task_id).unwrap().status = TaskStatus::HumanReview;
+    let move_to = |status| crate::commands::task::set_task_status(&f.state, f.task_id, status, Some(true));
+
+    move_to(TaskStatus::Backlog).await.expect("moved to Backlog");
+    let parked = serde_json::to_value(f.task().await).unwrap();
+    let refused = move_to(TaskStatus::Done).await.expect_err("the merge is still held");
+    assert!(refused.contains("Move the Task back to Human Review and approve"), "{refused}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), parked, "nothing was written");
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+
+    move_to(TaskStatus::HumanReview).await.expect("moved back");
+    f.assert_reconcile_refused("No approval of this Task is current").await;
+    crate::commands::human_review::approve_shown(&f.state, f.task_id, false)
+        .await
+        .expect("approved again");
+    preview(&f).await.expect("the acknowledgment preview is available");
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
+}
+
 #[tokio::test]
 async fn a_squash_onto_an_advanced_base_is_proven_by_composition_and_acknowledged() {
     let f = fixture(Followup::AdvancedBase).await;
@@ -3155,6 +3182,54 @@ async fn a_disposition_does_not_excuse_other_reversals() {
         write_assessment(&f, &dispose(&f, removals).to_string());
         assert_preview_refused(&f, "exactly as the Task's base did").await;
     }
+}
+
+/// Approve `a.txt` (added), `README.md` (changed, or deleted when `readme` is
+/// `None`) and, if `keep_b`, `b.txt` (added). A follow-up then deletes `a.txt`
+/// and `README.md`, and adds an unapproved `c.txt`.
+async fn approved_then_deleted(readme: Option<&str>, keep_b: bool) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    let file = f.worktree.join("README.md");
+    match readme {
+        Some(body) => std::fs::write(file, body).unwrap(),
+        None => std::fs::remove_file(file).unwrap(),
+    }
+    if !keep_b {
+        std::fs::remove_file(f.worktree.join("b.txt")).unwrap();
+    }
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "change the readme").await;
+    let tree = tree_edited(&f, &f.approved, |dir| {
+        git(dir, &["rm", "-q", "--ignore-unmatch", "a.txt", "README.md"]);
+        std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+        git(dir, &["add", "-A"]);
+    });
+    let head = commit_tree(&f, &tree, &[&f.approved]);
+    deliver_head(&mut f, head).await;
+    let removals =
+        serde_json::json!([{"paths": ["a.txt"], "explanation": "meant", "evidence": ["note"]}]);
+    write_assessment(&f, &dispose(&f, removals).to_string());
+    f
+}
+
+#[tokio::test]
+async fn a_changed_file_that_was_then_deleted_is_not_remaining_approved_work() {
+    let f = approved_then_deleted(Some("approved text\n"), false).await;
+    assert_preview_refused(&f, "The merge has a.txt exactly as the Task's base did").await;
+
+    // With other approved work in the merge, the deleted file is only shown.
+    let f = approved_then_deleted(Some("approved text\n"), true).await;
+    let shown = preview(&f).await.expect("b.txt remains");
+    let readme = shown.proof.approved_paths.iter().find(|p| p.path == "README.md");
+    let readme = readme.expect("listed");
+    assert!(!readme.back_to_task_base);
+    assert_eq!(readme.added_lines_present, 0);
+}
+
+#[tokio::test]
+async fn an_approved_deletion_the_merge_kept_is_remaining_approved_work() {
+    let f = approved_then_deleted(None, false).await;
+    preview(&f).await.expect("the approved deletion remains");
 }
 
 #[tokio::test]

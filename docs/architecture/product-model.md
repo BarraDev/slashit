@@ -404,8 +404,10 @@ states the product decisions both documents share.
     shows the reason. Its status, checkout, branch, approvals and publication
     record are kept, and nothing is cleaned up. A hold is not reconsidered
     automatically, because GitHub does not move a merged head. Moving the
-    Task to Done from PR Created or Human Review is refused while the merge is
-    held, even as a confirmed close without merging. A person finishes it by
+    Task to Done from any other column is refused while the merge is held, even
+    as a confirmed close without merging. A Task that left PR Created and Human
+    Review is first moved back to Human Review and approved again, because
+    leaving review withdrew its approval. A person finishes it by
     reconciling the merged delivery, or by acknowledging a merge whose head moved
     on (below), and publishes again first when the publication is unsettled.
     Missing work goes to a follow-up Task. A merge that neither path can verify

@@ -1670,8 +1670,10 @@ async fn follow_up_deleted(
 /// One case is shown with a warning instead: a follow-up on the Task's branch
 /// deleted a file the approval had added (a stray log, say), other approved
 /// changes remain, and the assessment records that exact path as removed on
-/// purpose. Git shows the deletion, never whether it was meant, so without that
-/// disposition it refuses too.
+/// purpose. A file the approval kept and the merge lacks is not work that
+/// remains; a deletion the approval made and the merge kept is. Git shows the
+/// deletion, never whether it was meant, so without that disposition it refuses
+/// too.
 async fn refuse_full_reversions(
     repo: &Path,
     plan: &rules::MergedReconciliation,
@@ -1684,8 +1686,13 @@ async fn refuse_full_reversions(
         return Ok(());
     }
     let approved = diff_paths(repo, &plan.base_commit, &plan.approved_commit).await?;
-    let nothing_left = back.len() == approved.len();
+    let before = tree_entries(repo, &plan.base_commit).await?;
+    let after = tree_entries(repo, &plan.approved_commit).await?;
     let merged = tree_entries(repo, &plan.merge_commit).await?;
+    let nothing_left = !approved.iter().any(|path| {
+        let now = merged.get(path);
+        now != before.get(path) && (now.is_some() || !after.contains_key(path))
+    });
     let mut refused = Vec::new();
     let mut undisposed = Vec::new();
     for path in back {
