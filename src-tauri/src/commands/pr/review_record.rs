@@ -92,7 +92,7 @@ pub(super) async fn report(
             }
         }
     };
-    let message = format!("{pr_url} is open, but {problem}");
+    let message = format!("For {pr_url}, {problem}");
     eprintln!("[pr] {message}");
     state.events().emit(OMITTED_EVENT, &message);
 }

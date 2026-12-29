@@ -24,8 +24,19 @@ fn is_earlier_record(draft: &str, record: Option<(&str, &str)>, tip: Option<&str
     })
 }
 
-/// The tip the draft was written for: the one shown when its text first
-/// appeared. An emptied box starts over.
+/// What fills an untouched, empty box: the stored record's text, and the
+/// commit that text was written for, which need not be where the branch is.
+fn seed<'a>(
+    typed: bool,
+    draft: &str,
+    record: Option<(&'a str, &'a str)>,
+) -> Option<(&'a str, &'a str)> {
+    record.filter(|_| !typed && draft.is_empty())
+}
+
+/// The commit the draft was written for: the stored record's for text filled
+/// in from it, otherwise the tip shown when the text first appeared. An
+/// emptied box starts over.
 fn bind_draft(bound: Option<String>, draft: &str, tip: Option<&str>) -> Option<String> {
     if draft.trim().is_empty() {
         None
@@ -79,12 +90,19 @@ pub fn ReviewRecordPanel(
             }
             match answer {
                 Ok(answer) => {
-                    let seed = typed.try_get_untracked() == Some(false)
-                        && draft.try_with_untracked(|d| d.is_empty()) == Some(true);
-                    if let Some(record) = answer.record.as_ref().filter(|_| seed) {
-                        draft.try_set(record.text.clone());
+                    let record = answer
+                        .record
+                        .as_ref()
+                        .map(|r| (r.commit.as_str(), r.text.as_str()));
+                    let seeded = typed
+                        .try_get_untracked()
+                        .zip(draft.try_get_untracked())
+                        .and_then(|(typed, draft)| seed(typed, &draft, record));
+                    if let Some((commit, text)) = seeded {
+                        draft.try_set(text.to_string());
+                        draft_tip.try_set(Some(commit.to_string()));
                     }
-                    // Text seeded here, or typed before any tip was read.
+                    // Text typed before any tip was read.
                     if let Some(text) = draft.try_get_untracked() {
                         draft_tip.try_update(|bound| {
                             *bound = bind_draft(bound.take(), &text, answer.tip.as_deref());
@@ -220,7 +238,7 @@ pub fn ReviewRecordPanel(
                         <div data-testid="review-record-moved" class="space-y-1 text-xs text-amber-200/80">
                             <p>
                                 {format!(
-                                    "The branch moved from {} to {} while this text was here. Review the new commit and update the record before attaching.",
+                                    "This text was written for {}, and the branch is now at {}. Review the new commit and update the record before attaching.",
                                     short(&from),
                                     short(&now),
                                 )}
@@ -266,7 +284,7 @@ pub fn ReviewRecordPanel(
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_draft, has_moved, is_earlier_record, is_unattached};
+    use super::{bind_draft, has_moved, is_earlier_record, is_unattached, seed};
 
     #[test]
     fn a_draft_stays_bound_to_the_tip_it_was_written_for() {
@@ -282,6 +300,18 @@ mod tests {
         // Text typed before any tip was read takes the first one read.
         let early = bind_draft(None, "text", None);
         assert_eq!(bind_draft(early, "text", Some("b")).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn an_edited_earlier_record_still_needs_the_new_commit_confirmed() {
+        let record = Some(("old", "Verdict: APPROVE"));
+        let (commit, text) = seed(false, "", record).unwrap();
+        let bound = bind_draft(Some(commit.to_string()), text, Some("new"));
+        let bound = bind_draft(bound, "Verdict: APPROVE.", Some("new"));
+        assert!(has_moved(bound.as_deref(), Some("new")));
+        // Text the person typed or emptied is not replaced.
+        assert_eq!(seed(true, "", record), None);
+        assert_eq!(seed(false, "typed", record), None);
     }
 
     #[test]

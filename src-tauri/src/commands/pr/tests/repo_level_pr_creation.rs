@@ -5013,9 +5013,9 @@ esac"#
         let cwd = working.path().to_str().unwrap();
 
         let not_started =
-            test_programs::scope([("gh", missing)], run_gh_pr_create(&["pr", "create"], "", cwd)).await;
+            test_programs::scope([("gh", missing)], run_gh_pr_create(&[], "", cwd)).await;
         let failed =
-            test_programs::scope([("gh", failing)], run_gh_pr_create(&["pr", "create"], "", cwd)).await;
+            test_programs::scope([("gh", failing)], run_gh_pr_create(&[], "", cwd)).await;
 
         assert!(
             matches!(not_started, Err(GhCreateError::NotSpawned(ref e)) if e.starts_with("Failed to run gh:")),

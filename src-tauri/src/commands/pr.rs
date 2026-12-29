@@ -8400,7 +8400,7 @@ async fn create_pr_reserved(
         // Another commit's record, or one that cannot be read: `report` says so.
         Ok(Some(_)) | Err(_) => {}
     }
-    let mut create_args = vec!["pr", "create", "--title", &pr_title, "--head", &branch];
+    let mut create_args = vec!["--title", &pr_title, "--head", &branch];
     if let Some(base) = base.base.as_deref() {
         create_args.extend(["--base", base]);
     }
@@ -8825,7 +8825,7 @@ fn write_pr_body_file(body: &str) -> std::io::Result<tempfile::TempPath> {
     Ok(file.into_temp_path())
 }
 
-/// Runs `gh pr create` with `args` and `body`, telling a process that could not be
+/// Runs `gh pr create` with the flags in `args` and with `body`, telling a process that could not be
 /// started from one that was started and failed. [`run_cmd`] cannot: its
 /// "Failed to run" covers the wait and the reading of the output too.
 ///
@@ -8837,13 +8837,10 @@ async fn run_gh_pr_create(args: &[&str], body: &str, cwd: &str) -> Result<String
     let body_file = write_pr_body_file(body).map_err(|e| {
         GhCreateError::NotSpawned(format!("The pull request description could not be written: {e}"))
     })?;
-    // `--body-file` follows the title, ahead of the branches.
-    let (before, after) = args.split_at(args.len().min(4));
     let child = crate::host_process::tokio_command(program("gh"))
-        .args(before)
-        .arg("--body-file")
+        .args(["pr", "create", "--body-file"])
         .arg(&*body_file)
-        .args(after)
+        .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
