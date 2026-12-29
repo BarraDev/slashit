@@ -1260,7 +1260,10 @@ pub async fn analyze_pr_comments(
     // The records outlive the plan: a plan for another pull request is replaced
     // below, and its PR-level reply facts are kept under that pull request.
     let records = pr_reply_records_for(task_records, stored_plan.as_ref());
-    let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
+    let mut prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
+    if let Some(prior) = prior_plan.as_mut() {
+        crate::review_answers::mark(&state.paths, task_uuid, prior)?;
+    }
     let (mut items, raw_output) = triage_pr_comments(
         &task,
         &pr_url,
@@ -1728,7 +1731,9 @@ pub async fn discuss_pr_review_questions(
     // analysis, a Sync or an Apply would overwrite what that run recorded, so
     // it is refused before the agent runs.
     let mut plan = plan;
-    if let Some(stored) = task.pr_review_plan.as_ref() {
+    let mut task = task;
+    if let Some(stored) = task.pr_review_plan.as_mut() {
+        crate::review_answers::mark(&state.paths, task_uuid, stored)?;
         refuse_stale_copy_for_discuss(stored, &plan)?;
         stamp_human_edit_revision(stored, &mut plan);
     }
@@ -1740,6 +1745,7 @@ pub async fn discuss_pr_review_questions(
         state.resource_recovery.clone(),
     )
     .await?;
+    crate::review_answers::record(&state.paths, task_uuid, &merged)?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, merged.clone()).await?;
     Ok(merged)
 }
@@ -1765,11 +1771,12 @@ pub async fn save_pr_review_instructions(
     };
     crate::commands::project::refuse_if_project_removed(&state.project.projects, task.project_id)
         .await?;
-    let stored = task
+    let mut stored = task
         .pr_review_plan
-        .as_ref()
         .ok_or("This Task has no stored review plan. Nothing was changed.")?;
-    let saved = with_saved_instructions(stored, &plan)?;
+    crate::review_answers::mark(&state.paths, task_uuid, &mut stored)?;
+    let saved = with_saved_instructions(&stored, &plan)?;
+    crate::review_answers::record(&state.paths, task_uuid, &saved)?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
     Ok(saved)
 }
@@ -2130,10 +2137,13 @@ pub async fn address_pr_review(
     };
     let (_lease, cancel_rx) = begin_pr_helper(&state, task_uuid, purpose).await?;
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
-    let task = {
+    let mut task = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
     };
+    if let Some(stored) = task.pr_review_plan.as_mut() {
+        crate::review_answers::mark(&state.paths, task_uuid, stored)?;
+    }
 
     // Refuse before anything is edited, pushed or replied to. The stored plan
     // is what the Task was analyzed under, so the plan sent by the webview
@@ -2180,8 +2190,9 @@ pub async fn address_pr_review(
     // A dry run is a preview. Saving its plan would persist the approvals the
     // browser sent, which only a real Apply or Discuss may record.
     if !dry_run {
-        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, updated_plan)
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, updated_plan.clone())
             .await?;
+        crate::review_answers::record(&state.paths, task_uuid, &updated_plan)?;
     }
     Ok(result)
 }

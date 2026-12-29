@@ -133,6 +133,10 @@ can do.
   decision is saved, the Task is Done, or its pull request is merged, closed or no longer the linked one.
   A saved answer can be changed until its fix is made. Re-analysis keeps it,
   unapproved, while the comment is unchanged; an edited comment is analyzed
-  afresh and can be asked about again.
+  afresh and can be asked about again. That a decision answered a question is
+  kept in the machine's data directory (`pr-question-answers/`), not on the
+  board, so earlier builds can still read the board. Without that file the
+  decision stays saved, but it can no longer be changed and re-analysis may
+  replace it.
 - A request to approve covers a first decision on the changes. Approving again
   after a branch moved stays in the Human Review panel.

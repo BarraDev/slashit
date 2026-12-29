@@ -298,6 +298,7 @@ impl<'a> Census<'a> {
         let known = vec![
             (p.external_projects_dir(), ConsumerKind::ProjectState, "Project boards"),
             (p.logs_dir(), ConsumerKind::Logs, "Logs"),
+            (p.pr_question_answers_dir(), ConsumerKind::ProjectState, "PR question answers"),
             (p.pr_helper_logs_dir(), ConsumerKind::Logs, "Pull request helper logs"),
             (p.terminal_sessions_file(), ConsumerKind::TerminalSessions, "Terminal sessions"),
             (p.config_file(), ConsumerKind::Configuration, "Settings"),

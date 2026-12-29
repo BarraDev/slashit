@@ -9,6 +9,7 @@ pub mod config;
 mod session;
 mod queue;
 pub mod review_fix_residue;
+mod review_answers;
 pub mod review_fix_apply;
 mod pty;
 mod host_process;

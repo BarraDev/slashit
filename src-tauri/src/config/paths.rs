@@ -373,6 +373,12 @@ impl AppPaths {
         self.data_dir.join("pr-helper-logs")
     }
 
+    /// Which PR review decisions answer a question, one file per Task
+    /// (`review_answers`). Kept off the board, so always under `data_dir`.
+    pub fn pr_question_answers_dir(&self) -> PathBuf {
+        self.data_dir.join("pr-question-answers")
+    }
+
     /// Durable Project Conversation documents and their primary references.
     /// Conversation documents are keyed by their own identity; the small
     /// per-Project pointer permits one primary Conversation today without

@@ -2278,8 +2278,10 @@ pub struct PrReviewItem {
     /// True while `decision` is a person's answer to a question the analysis
     /// asked. Such an answer can be saved again until its fix is made, and
     /// re-analysis keeps it while the comment is unchanged. Only the backend
-    /// sets it, from the stored plan; a sent copy's value is ignored.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// sets it, from the stored plan; a sent copy's value is ignored. Never
+    /// serialized, so earlier builds can still read the board: it is kept
+    /// beside it, by `review_answers`.
+    #[serde(skip)]
     pub question_answered: bool,
 }
 

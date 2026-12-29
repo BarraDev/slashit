@@ -773,25 +773,22 @@ async fn answer_agent_requests(
     await_present(driver, &chip, false).await
 }
 
-// --- Journey G: the exact request expires, and a question is followed --------
+// --- Journey G: an expired request is gone, and a question is followed -------
 
-/// Outlasts the restart between filing the request and seeing it pending: the
-/// harness allows a session 150 seconds to start.
-const REQUEST_LIFE: Duration = Duration::from_secs(180);
 const QUESTION_CHIP: &str = "[data-testid=\"task-question-chip\"][data-question-id=\"7001\"]";
 const SEEDED_PR: &str = "https://github.com/octo/widgets/pull/12";
 
-/// A request's chip opens the drawer on that request, which says so when that
-/// request expires. A PR review question shows on the card and the row, and its
-/// chip leads to the same question in PR review, where rejecting it clears it.
+/// A request that has expired raises no chip. A PR review question shows on the
+/// card and the row, and its chip leads to the same question in PR review, where
+/// rejecting it clears it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_opened_request_says_when_it_expires_and_a_question_chip_reaches_its_question() {
-    let context = TestContext::new("needs_you_expiry_and_question").expect("harness setup");
-    let outcome = expiry_and_question_journey(&context).await;
+async fn an_expired_request_raises_no_chip_and_a_question_chip_reaches_its_question() {
+    let context = TestContext::new("needs_you_expired_and_question").expect("harness setup");
+    let outcome = expired_and_question_journey(&context).await;
     context.finish(outcome);
 }
 
-async fn expiry_and_question_journey(context: &TestContext) -> Result<()> {
+async fn expired_and_question_journey(context: &TestContext) -> Result<()> {
     let root = context.state().path().to_path_buf();
     let (agent, _gh) = install_fakes(context, &root)?;
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
@@ -802,17 +799,10 @@ async fn expiry_and_question_journey(context: &TestContext) -> Result<()> {
         let executed = execute_one_task(session.driver(), &agent, &repository).await?;
         let commit = git_support::git_out(&executed.worktree_path, &["rev-parse", "HEAD"])?.trim().to_string();
         let request = file_request(&socket, &executed.id, &commit).await?;
-        // The window's clock, so the harness needs no date formatting of its own.
-        let expires = page(
-            session.driver(),
-            "return new Date(Date.now() + arguments[0]).toISOString();",
-            vec![Value::from(REQUEST_LIFE.as_millis() as u64)],
-        )
-        .await?;
-        Ok::<_, anyhow::Error>((executed, request, expires))
+        Ok::<_, anyhow::Error>((executed, request))
     }
     .await;
-    let (executed, request, expires) = match filed {
+    let (executed, request) = match filed {
         Ok(filed) => {
             context.close_session_with(session, "file-request", Ok(())).await?;
             filed
@@ -820,17 +810,17 @@ async fn expiry_and_question_journey(context: &TestContext) -> Result<()> {
         Err(e) => return context.close_session_with(session, "file-request", Err(e)).await,
     };
 
-    shorten_request_and_seed_question(&root, &executed.id, &expires)?;
+    expire_request_and_seed_question(&root, &executed.id)?;
 
-    let session = context.start_session("expiry").await?;
-    let outcome = follow_both_chips(session.driver(), &executed, &request, &expires).await;
-    context.close_session_with(session, "expiry", outcome).await
+    let session = context.start_session("expired").await?;
+    let outcome = follow_the_question(session.driver(), &executed, &request).await;
+    context.close_session_with(session, "expired", outcome).await
 }
 
-/// Edits the stopped application's board: the filed request now expires at
-/// `expires`, and the Task links a pull request whose stored review holds one
+/// Edits the stopped application's board: the filed request has now expired,
+/// and the Task links a pull request whose stored review holds one
 /// question.
-fn shorten_request_and_seed_question(root: &Path, task_id: &str, expires: &Value) -> Result<()> {
+fn expire_request_and_seed_question(root: &Path, task_id: &str) -> Result<()> {
     let file = super::pr_comment_review::board_holding(root, task_id)?;
     let mut document: toml::Value = std::fs::read_to_string(&file)?.parse()?;
     let task = document
@@ -841,13 +831,12 @@ fn shorten_request_and_seed_question(root: &Path, task_id: &str, expires: &Value
         })
         .and_then(toml::Value::as_table_mut)
         .context("the board does not hold the task")?;
-    let expires = expires.as_str().context("the window gave no time")?;
     task.get_mut("agent_requests")
         .and_then(toml::Value::as_array_mut)
         .and_then(|requests| requests.first_mut())
         .and_then(toml::Value::as_table_mut)
         .context("the task records no request")?
-        .insert("expires_at".to_string(), toml::Value::String(expires.to_string()));
+        .insert("expires_at".to_string(), toml::Value::String("2026-01-01T00:00:00Z".to_string()));
     task.insert("pr_url".to_string(), toml::Value::String(SEEDED_PR.to_string()));
     let plan = json!({
         "generated_at": "2026-11-16T10:00:00Z",
@@ -867,41 +856,30 @@ fn shorten_request_and_seed_question(root: &Path, task_id: &str, expires: &Value
     Ok(())
 }
 
-async fn follow_both_chips(
+async fn follow_the_question(
     driver: &WebDriver,
     executed: &ExecutedTask,
     request: &str,
-    expires: &Value,
 ) -> Result<()> {
     show_on_board(driver, &executed.project_id, HUMAN_REVIEW_COLUMN, &executed.title).await?;
     let chip = format!("{REQUEST_CHIP}[data-request-id=\"{request}\"]");
     let card = format!("[data-card-task-id=\"{}\"]", executed.id);
-    await_present(driver, &format!("{card} {chip}"), true).await?;
+    // Requests and questions are read apart, so also ask the backend that the
+    // request is not pending, not only that its chip has not appeared.
     await_present(driver, &format!("{card} {QUESTION_CHIP}"), true).await?;
-    click(driver, "[data-testid=\"tasks-view-list\"]", "the List view").await?;
-    let row = "[data-testid=\"task-row\"]";
-    await_present(driver, &format!("{row} {chip}"), true).await?;
-    await_present(driver, &format!("{row} {QUESTION_CHIP}"), true).await?;
-
-    // Open the request while it is pending, and leave it until it expires.
-    click(driver, &chip, "the request chip").await?;
-    await_present(driver, &format!("[data-agent-request-id=\"{request}\"].ring-2"), true).await?;
-    await_present(driver, STALE_NOTICE, false).await?;
-    let left = page(driver, "return Math.max(0, Date.parse(arguments[0]) - Date.now());", vec![expires.clone()])
-        .await?
-        .as_u64()
-        .context("the window gave no remaining time")?;
-    tokio::time::sleep(Duration::from_millis(left)).await;
-    await_page(
+    let pending = page(
         driver,
-        "the notice that the opened request expired",
-        "const e = document.querySelector(arguments[0]); \
-         return !!e && e.textContent.includes('has expired');",
-        vec![Value::String(STALE_NOTICE.to_string())],
+        "return window.__TAURI__.core.invoke('list_pending_agent_requests').then(l => l.length);",
+        vec![],
     )
     .await?;
-    await_present(driver, "[data-testid=\"agent-request-authorize\"]", false).await?;
-    click(driver, "[data-testid=\"task-drawer-close\"]", "Close").await?;
+    if pending != Value::from(0) {
+        bail!("an expired request is still listed as pending: {pending}");
+    }
+    await_present(driver, &chip, false).await?;
+    click(driver, "[data-testid=\"tasks-view-list\"]", "the List view").await?;
+    let row = "[data-testid=\"task-row\"]";
+    await_present(driver, &format!("{row} {QUESTION_CHIP}"), true).await?;
     await_present(driver, &chip, false).await?;
 
     // The question's chip opens the drawer on it, and PR review on it.

@@ -1305,6 +1305,65 @@ async fn saving_instructions_on_a_moved_head_makes_no_github_call() {
     assert_eq!(mock.read_log(), "", "no GitHub call was made");
 }
 
+/// Earlier builds refuse a board with a field they do not declare, so an
+/// answer adds none. That it was answered survives a restart beside the board.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_question_leaves_the_board_readable_by_earlier_builds() {
+    use crate::domain::task::PrReviewDecision;
+    use tauri::Manager;
+
+    let _guard = PATH_LOCK.lock().await;
+    let (state, _tmp) = build_test_state().await;
+    let task_id = seed_task(&state, "/tmp", Some("task-answer"), TaskStatus::HumanReview).await;
+    let (_, mut plan) = crate::test_helpers::create_test_pr_review_setup();
+    plan.items[0].decision = PrReviewDecision::Question;
+    let project_id = {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&task_id).unwrap();
+        task.pr_review_plan = Some(plan.clone());
+        task.project_id
+    };
+    let app = tauri::test::mock_app();
+    app.manage(state);
+    let state = app.state::<crate::AppState>();
+    let save = |sent: PrReviewPlan| {
+        save_pr_review_instructions(
+            GuiMutation::untracked(),
+            app.state(),
+            task_id.to_string(),
+            sent,
+        )
+    };
+    // What a restart holds: only what the board file says.
+    let reload = || async {
+        let loaded = state.storage.load_project_tasks(project_id).expect("the board loads");
+        let task = loaded.into_iter().find(|t| t.id == task_id).unwrap();
+        let plan = task.pr_review_plan.clone().unwrap();
+        state.task.tasks.write().await.insert(task_id, task);
+        plan
+    };
+
+    let mut sent = plan.clone();
+    sent.items[0].decision = PrReviewDecision::Skip;
+    let saved = save(sent).await.expect("the answer is saved");
+    assert!(saved.items[0].question_answered);
+    let board = toml::to_string(&reload().await).unwrap();
+    assert!(!board.contains("question_answered"), "{board}");
+
+    let mut changed = reload().await;
+    changed.items[0].decision = PrReviewDecision::Fix;
+    let saved = save(changed).await.expect("the answer can still be changed");
+    assert_eq!(saved.items[0].decision, PrReviewDecision::Fix);
+    assert!(saved.items[0].question_answered);
+
+    // A decision something else wrote is not the answer that was recorded.
+    let mut other = reload().await;
+    other.items[0].decision = PrReviewDecision::Skip;
+    crate::review_answers::mark(&state.paths, task_id, &mut other).unwrap();
+    assert!(!other.items[0].question_answered);
+}
+
 /// Address needs the Editing helper lease, which a removed Project's Task
 /// must not get. Checked on `begin_pr_helper` directly: `address_pr_review`
 /// takes an `AppHandle` that the mock cannot supply on this path.
