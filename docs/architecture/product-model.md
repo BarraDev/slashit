@@ -452,7 +452,12 @@ layers are shown apart, and confirming is a human action in the app.
   changes remain, and the assessment records that exact path as an intentional
   removal. Git shows a deletion but not whether it was meant, so without that
   disposition the refusal lists each path, the commit that deleted it and the
-  assessment file. The disposition excuses no other kind of reversal.
+  assessment file. The disposition excuses no other kind of reversal. Another
+  approved change remains only when the merge has a path exactly as approved (an
+  approved deletion included), a line the approval added, a removal the approval
+  made in a file that otherwise continues, or a mode that was the whole approved
+  change. A path that only differs from the Task's base, such as one replaced
+  with unrelated text, does not count.
 - **What changed approved paths.** The preview lists each approved path the merge
   does not hold as approved: how many of the lines the approval added are there,
   how many it removed are present again, whether a file mode the approval set is

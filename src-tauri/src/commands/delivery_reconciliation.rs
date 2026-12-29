@@ -1664,14 +1664,74 @@ async fn follow_up_deleted(
     Ok(deleted)
 }
 
+/// Whether the merge still holds part of the approved change to at least one
+/// path. A path that merely differs from the Task's base proves nothing: its
+/// approved content may have been replaced by something unrelated.
+///
+/// A path counts when the merge has it exactly as approved (a deletion
+/// included), or when [`content_remains`] finds the approved edit in it.
+async fn approved_work_remains(
+    repo: &Path,
+    plan: &rules::MergedReconciliation,
+    merged: &HashMap<Vec<u8>, String>,
+) -> Result<bool, String> {
+    let approved = diff_paths(repo, &plan.base_commit, &plan.approved_commit).await?;
+    let before = tree_entries(repo, &plan.base_commit).await?;
+    let after = tree_entries(repo, &plan.approved_commit).await?;
+    if approved.iter().any(|path| merged.get(path) == after.get(path)) {
+        return Ok(true);
+    }
+    for path in &approved {
+        // A file on one side only is an approved deletion undone, or an
+        // approved file gone.
+        let (Some(a), Some(m)) = (after.get(path), merged.get(path)) else {
+            continue;
+        };
+        let b = before.get(path);
+        // The approval changed only the mode, so the mode is its whole change.
+        if b.is_some_and(|b| b.split_once(' ').map(|e| e.1) == a.split_once(' ').map(|e| e.1)) {
+            if mode(Some(m)) == mode(Some(a)) {
+                return Ok(true);
+            }
+            continue;
+        }
+        let b = line_counts(repo, b).await?;
+        let a = line_counts(repo, Some(a)).await?;
+        let m = line_counts(repo, Some(m)).await?;
+        if content_remains(&b, &a, &m) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `merged` keeps part of the approved edit from `before` to `after`:
+/// a line it added, or, when it only removed lines, a removal in a file that
+/// still has other lines the approval left in place. An unrelated replacement
+/// lacks the removed lines too, so their absence alone shows nothing. Lines
+/// without a letter or digit, such as a closing brace, say nothing either.
+fn content_remains(
+    before: &HashMap<Vec<u8>, usize>,
+    after: &HashMap<Vec<u8>, usize>,
+    merged: &HashMap<Vec<u8>, usize>,
+) -> bool {
+    let telling = |line: &[u8]| String::from_utf8_lossy(line).chars().any(char::is_alphanumeric);
+    if own_lines(after, before).any(|l| telling(l) && count_of(merged, l) > 0) {
+        return true;
+    }
+    let only_removed = after.iter().all(|(l, n)| *n <= count_of(before, l));
+    only_removed
+        && own_lines(before, after).any(|l| telling(l) && count_of(merged, l) == 0)
+        && after.keys().any(|l| telling(l) && count_of(merged, l) > 0)
+}
+
 /// Refuse when the merge has an approved path exactly as the Task's base did,
 /// whichever side put it back: nothing of the approved change to it is there.
 ///
 /// One case is shown with a warning instead: a follow-up on the Task's branch
 /// deleted a file the approval had added (a stray log, say), other approved
 /// changes remain, and the assessment records that exact path as removed on
-/// purpose. A file the approval kept and the merge lacks is not work that
-/// remains; a deletion the approval made and the merge kept is. Git shows the
+/// purpose. What counts as remaining is [`approved_work_remains`]. Git shows the
 /// deletion, never whether it was meant, so without that disposition it refuses
 /// too.
 async fn refuse_full_reversions(
@@ -1685,14 +1745,8 @@ async fn refuse_full_reversions(
     if back.is_empty() {
         return Ok(());
     }
-    let approved = diff_paths(repo, &plan.base_commit, &plan.approved_commit).await?;
-    let before = tree_entries(repo, &plan.base_commit).await?;
-    let after = tree_entries(repo, &plan.approved_commit).await?;
     let merged = tree_entries(repo, &plan.merge_commit).await?;
-    let nothing_left = !approved.iter().any(|path| {
-        let now = merged.get(path);
-        now != before.get(path) && (now.is_some() || !after.contains_key(path))
-    });
+    let nothing_left = !approved_work_remains(repo, plan, &merged).await?;
     let mut refused = Vec::new();
     let mut undisposed = Vec::new();
     for path in back {

@@ -1524,8 +1524,8 @@ impl Task {
                     "This Task's delivery is not resolved: its pull request merged, but the merged \
                      delivery is held unverified. Use Reconcile merged delivery, or preview its \
                      acknowledgment if the merged head moved on after the approval. Both need a \
-                     current approval, so approve the Task first if it has none. Nothing was \
-                     changed."
+                     current approval, which is given in Human Review: if the Task has none, \
+                     review and approve it there first. Nothing was changed."
                         .to_string(),
                 )
             }
@@ -4689,6 +4689,9 @@ mod tests {
                 assert!(refusal.contains("Reconcile merged delivery"), "{status:?}: {refusal}");
                 assert!(refusal.contains("acknowledgment"), "{status:?}: {refusal}");
                 assert_eq!(refusal.contains("back to Human Review and approve"), !in_review, "{status:?}: {refusal}");
+                // Approval happens only in Human Review, never in PR Created.
+                assert!(refusal.contains("Human Review"), "{status:?}: {refusal}");
+                assert_eq!(refusal.contains("approval, which is given in Human Review"), in_review, "{status:?}: {refusal}");
                 // Neither can finish a pull request that already merged.
                 assert!(!refusal.contains("Wait for the merge"), "{status:?}: {refusal}");
                 assert!(!refusal.contains("without delivery"), "{status:?}: {refusal}");

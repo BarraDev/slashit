@@ -3232,6 +3232,86 @@ async fn an_approved_deletion_the_merge_kept_is_remaining_approved_work() {
     preview(&f).await.expect("the approved deletion remains");
 }
 
+/// `new.txt` (added) and `old.txt` (from `base` to `approved`) are approved. A
+/// follow-up deletes `new.txt`, which has a valid disposition, and leaves
+/// `old.txt` as `merged`.
+async fn approved_then_rewritten(base: &str, approved: &str, merged: &str) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    std::fs::write(f.worktree.join("old.txt"), base).unwrap();
+    std::fs::remove_file(f.worktree.join("a.txt")).unwrap();
+    std::fs::remove_file(f.worktree.join("b.txt")).unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    git(&f.worktree, &["commit", "-q", "-m", "old.txt before the approved change"]);
+    let task_base = git(&f.worktree, &["rev-parse", "HEAD"]);
+    std::fs::write(f.worktree.join("old.txt"), approved).unwrap();
+    std::fs::write(f.worktree.join("new.txt"), "approved file\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    f.state.task.tasks.write().await.get_mut(&f.task_id).unwrap().base_commit = Some(task_base);
+    approve_checkout(&mut f, "add new.txt and change old.txt").await;
+    let tree = tree_edited(&f, &f.approved, |dir| {
+        git(dir, &["rm", "-q", "new.txt"]);
+        std::fs::write(dir.join("old.txt"), merged).unwrap();
+        git(dir, &["add", "-A"]);
+    });
+    let head = commit_tree(&f, &tree, &[&f.approved]);
+    deliver_head(&mut f, head).await;
+    let removals =
+        serde_json::json!([{"paths": ["new.txt"], "explanation": "meant", "evidence": ["note"]}]);
+    write_assessment(&f, &dispose(&f, removals).to_string());
+    f
+}
+
+#[tokio::test]
+async fn a_replaced_file_is_not_remaining_approved_work() {
+    let f = approved_then_rewritten(
+        "one\ntwo\n",
+        "one\ntwo\napproved line\n",
+        "unrelated text\n",
+    )
+    .await;
+    assert_preview_refused(&f, "The merge has new.txt exactly as the Task's base did").await;
+}
+
+#[tokio::test]
+async fn a_file_that_evolved_around_the_approved_line_is_remaining_approved_work() {
+    let f = approved_then_rewritten(
+        "one\ntwo\n",
+        "one\ntwo\napproved line\n",
+        "one\nlater\napproved line\n",
+    )
+    .await;
+    let shown = preview(&f).await.expect("the approved line remains");
+    let removed = shown.proof.approved_paths.iter().find(|p| p.path == "new.txt");
+    assert_eq!(removed.and_then(|p| p.intentional_removal.as_deref()), Some("meant"));
+}
+
+#[test]
+fn only_part_of_the_approved_edit_counts_as_remaining() {
+    let lines = |text: &str| {
+        let mut counts = HashMap::new();
+        for line in text.lines() {
+            *counts.entry(line.as_bytes().to_vec()).or_insert(0) += 1;
+        }
+        counts
+    };
+    for (before, after, merged, remains, why) in [
+        ("a\nb", "a\nb\nnew", "z\nnew", true, "an added line"),
+        ("a\nb", "a\nb\nnew", "a\nb\nz", false, "only what the base had"),
+        ("a\nb", "a\nb\nnew", "z", false, "a replacement"),
+        ("a\nb", "a\nnew", "a\nz", false, "the approved line was replaced"),
+        ("", "fn a() {\n}", "fn z() {\n}", false, "only a shared brace"),
+        ("a\nb", "a", "a\nz", true, "a kept removal"),
+        ("a\nb", "a", "a\nb\nz", false, "a removal undone"),
+        ("a\nb", "a", "z", false, "a replacement after a removal"),
+    ] {
+        assert_eq!(
+            content_remains(&lines(before), &lines(after), &lines(merged)),
+            remains,
+            "{why}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_side_branch_older_than_the_removed_line_took_nothing_back() {
     // The side branch forked before `lib.txt` had the signature, or before
