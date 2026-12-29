@@ -146,26 +146,24 @@ pub(crate) fn start(command: &mut Command) -> Result<(Leader, Arc<dyn Kernel>), 
 /// The command must be spawned as a group leader, as [`start`] does.
 #[cfg(unix)]
 pub(crate) fn end_with_this_process(command: &mut Command) -> io::Result<Lifeline> {
-    use std::os::fd::AsRawFd as _;
     let (reader, writer) = io::pipe()?;
-    // Safety: `sysconf` only reads a limit; read here, before any fork.
-    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as libc::c_int;
-    fork_watcher_on_spawn(command, reader, writer.as_raw_fd(), open_max, true);
+    fork_watcher_on_spawn(command, reader, true);
     Ok(Lifeline(writer))
 }
 
-/// Installs the hook of [`end_with_this_process`]. `writer` is the pipe's
-/// write end, which the watcher must not keep: it would never see EOF.
-/// `close_range` false forces the descriptor-by-descriptor close.
+/// Installs the hook of [`end_with_this_process`]. `close_range` false forces
+/// the fallback that closes the listed descriptors one by one.
 #[cfg(unix)]
 fn fork_watcher_on_spawn(
     command: &mut Command,
     reader: io::PipeReader,
-    writer: libc::c_int,
-    open_max: libc::c_int,
     close_range: bool,
 ) {
     use std::os::fd::AsRawFd as _;
+    // Read before any fork. Used only where the open descriptors cannot be
+    // listed. Safety: `sysconf` only reads a limit.
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, libc::c_int::MAX.into())
+        as libc::c_int;
     // Safety: between fork and exec this calls `fork`, `waitpid` and `_exit`,
     // and the watcher calls only async-signal-safe functions. Nothing
     // allocates or takes a lock.
@@ -180,7 +178,7 @@ fn fork_watcher_on_spawn(
             }
             if middle == 0 {
                 match libc::fork() {
-                    0 => watch_lifeline(lifeline, writer, open_max, close_range),
+                    0 => watch_lifeline(lifeline, open_max, close_range),
                     watcher => libc::_exit(i32::from(watcher < 0)),
                 }
             }
@@ -215,20 +213,13 @@ impl Drop for Lifeline {
 }
 
 /// The watcher of [`end_with_this_process`], in the forked process. It keeps
-/// only the pipe, so it holds no output stream, lock or spawn status open.
+/// only the pipe, so it holds no output stream, lock, spawn status or other
+/// inherited descriptor open, the pipe's own write end included.
 ///
 /// # Safety
 /// Only for a freshly forked process that never returns to Rust code.
 #[cfg(unix)]
-unsafe fn watch_lifeline(
-    lifeline: libc::c_int,
-    writer: libc::c_int,
-    open_max: libc::c_int,
-    close_range: bool,
-) -> ! {
-    // By number, because the fallback below stops at `open_max` and the writer
-    // can lie above it. Before `dup2`, which may reuse the number.
-    libc::close(writer);
+unsafe fn watch_lifeline(lifeline: libc::c_int, open_max: libc::c_int, close_range: bool) -> ! {
     if libc::dup2(lifeline, 0) < 0 {
         libc::kill(0, libc::SIGKILL);
     }
@@ -239,7 +230,7 @@ unsafe fn watch_lifeline(
         let _ = close_range;
         false
     };
-    if !closed {
+    if !closed && !close_listed() {
         for fd in 1..open_max {
             libc::close(fd);
         }
@@ -253,6 +244,96 @@ unsafe fn watch_lifeline(
     {}
     libc::kill(0, libc::SIGKILL);
     libc::_exit(0)
+}
+
+/// Closes every open descriptor above 0, whatever its number, by listing
+/// `/proc/self/fd` without allocating. `false` when it cannot be listed.
+///
+/// # Safety
+/// Only for a single-threaded forked process that owns all its descriptors.
+#[cfg(target_os = "linux")]
+unsafe fn close_listed() -> bool {
+    // Frees a low number, so the listing opens even under a lowered limit.
+    libc::close(1);
+    let dir = libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+    if dir < 0 {
+        return false;
+    }
+    let mut entries = [0u8; 1024];
+    let mut closed_any = false;
+    let listed = loop {
+        let read = libc::syscall(libc::SYS_getdents64, dir, entries.as_mut_ptr(), entries.len());
+        if read < 0 {
+            break false;
+        }
+        if read == 0 {
+            // Another pass until one finds nothing left to close.
+            if !closed_any {
+                break true;
+            }
+            closed_any = false;
+            if libc::lseek(dir, 0, libc::SEEK_SET) < 0 {
+                break false;
+            }
+            continue;
+        }
+        let mut at = 0;
+        while at < read as usize {
+            // `linux_dirent64`: the record length at 16, the name from 19.
+            let length = usize::from(u16::from_ne_bytes([entries[at + 16], entries[at + 17]]));
+            let mut fd: libc::c_int = 0;
+            let mut numeric = false;
+            for &digit in entries[at + 19..at + length].iter().take_while(|&&c| c != 0) {
+                numeric = digit.is_ascii_digit();
+                if !numeric {
+                    break;
+                }
+                fd = fd * 10 + libc::c_int::from(digit - b'0');
+            }
+            if numeric && fd != 0 && fd != dir && libc::close(fd) == 0 {
+                closed_any = true;
+            }
+            at += length;
+        }
+    };
+    libc::close(dir);
+    listed
+}
+
+/// Closes every open descriptor above 0, whatever its number, as the kernel
+/// lists them. `false` when they cannot be listed.
+///
+/// # Safety
+/// Only for a single-threaded forked process that owns all its descriptors.
+#[cfg(target_os = "macos")]
+unsafe fn close_listed() -> bool {
+    let mut listed: [libc::proc_fdinfo; 128] = std::mem::zeroed();
+    loop {
+        let bytes = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            listed.as_mut_ptr().cast(),
+            std::mem::size_of_val(&listed) as libc::c_int,
+        );
+        if bytes <= 0 {
+            return false;
+        }
+        let mut closed_any = false;
+        for open in listed.iter().take(bytes as usize / std::mem::size_of::<libc::proc_fdinfo>()) {
+            if open.proc_fd != 0 && libc::close(open.proc_fd) == 0 {
+                closed_any = true;
+            }
+        }
+        if !closed_any {
+            return true;
+        }
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+unsafe fn close_listed() -> bool {
+    false
 }
 
 /// The leader of one tree, owned from the moment the operating system created
@@ -1790,7 +1871,8 @@ pub(crate) mod windows_tests {
 mod lifeline_tests {
     use super::*;
     use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd};
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 
     fn group_exists(pgid: libc::pid_t) -> bool {
         // Safety: signal 0 only asks whether the group has a member.
@@ -1835,43 +1917,88 @@ mod lifeline_tests {
         }
     }
 
-    /// Control for the test above: the hook and the exec both succeed. Only the
-    /// EOF of the writer, with no byte, ends the group, as when SlashIt dies.
-    #[test]
-    fn without_close_range_the_watcher_still_sees_eof_from_a_high_writer() {
-        use std::os::fd::{FromRawFd as _, OwnedFd};
-        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-        // The fallback closes only below this; the writer is placed above it.
-        const OPEN_MAX: libc::c_int = 900;
-        let (reader, writer) = io::pipe().unwrap();
-        // Safety: duplicates a descriptor this test owns and takes the result.
-        let high = unsafe {
-            let fd = libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, OPEN_MAX);
-            assert!(fd >= OPEN_MAX, "{}", io::Error::last_os_error());
-            OwnedFd::from_raw_fd(fd)
-        };
-        drop(writer);
-        let mut command = Command::new("sleep");
-        command.arg("30");
-        fork_watcher_on_spawn(&mut command, reader, high.as_raw_fd(), OPEN_MAX, false);
-        let mut child = command.as_std_mut().process_group(0).spawn().unwrap();
-        assert!(child.try_wait().unwrap().is_none(), "the program runs under the watcher");
+    /// Puts a duplicate of `fd` at or above `from`, closed by an exec.
+    fn duplicate_at(fd: &impl AsRawFd, from: libc::c_int) -> OwnedFd {
+        // Safety: duplicates an open descriptor and takes the result.
+        unsafe {
+            let high = libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, from);
+            assert!(high >= from, "{}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(high)
+        }
+    }
 
-        drop(high);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
+    /// A child of this test's own, ended and reaped however the test ends.
+    struct Reaped(std::process::Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                // Safety: ends only the group this test's own unreaped child leads.
+                unsafe { libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL) };
             }
-            if std::time::Instant::now() >= deadline {
-                // Safety: ends only the group this test's own child leads.
-                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-                let _ = child.wait();
-                panic!("the watcher never saw EOF");
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether every write end of `reader`'s pipe closes within the bound.
+    fn reaches_eof(reader: &mut io::PipeReader) -> bool {
+        let mut poll = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // Safety: one valid `pollfd`.
+        if unsafe { libc::poll(&mut poll, 1, 10_000) } != 1 {
+            return false;
+        }
+        matches!(reader.read(&mut [0]), Ok(0))
+    }
+
+    /// The watcher closes an unrelated inherited descriptor above the limit
+    /// in force when it starts, and still ends its group on the writer's EOF
+    /// alone, as when SlashIt dies. With and without `close_range`.
+    #[test]
+    fn the_watcher_closes_high_descriptors_and_ends_its_group_on_eof() {
+        for close_range in [true, false] {
+            // Above the lowered limit below, and within the 256 macOS starts with.
+            const HIGH: libc::c_int = 200;
+            let (reader, writer) = io::pipe().unwrap();
+            let writer_high = duplicate_at(&writer, HIGH);
+            drop(writer);
+            let (mut unrelated, held) = io::pipe().unwrap();
+            let held_high = duplicate_at(&held, HIGH);
+            drop(held);
+
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            // Safety: `getrlimit` and `setrlimit` are async-signal-safe and
+            // change only the forked child.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut limit: libc::rlimit = std::mem::zeroed();
+                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    limit.rlim_cur = 64;
+                    match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                        0 => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                });
             }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
+            fork_watcher_on_spawn(&mut command, reader, close_range);
+            let mut child = Reaped(command.as_std_mut().process_group(0).spawn().unwrap());
+            drop(held_high);
+            assert!(reaches_eof(&mut unrelated), "the watcher kept it (close_range: {close_range})");
+            assert!(child.0.try_wait().unwrap().is_none(), "the program runs under the watcher");
+
+            drop(writer_high);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(std::time::Instant::now() < deadline, "the watcher never saw EOF");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
     }
 }
 

@@ -8260,6 +8260,7 @@ impl TaskExecutor {
                             }
                             // The Project's commands gate the commit. This future
                             // owns them, so a stop cancels and awaits them.
+                            let log_dir = storage.paths().lifecycle_logs_dir(task_id);
                             for (point, command) in lifecycle_commands.in_order() {
                                 record_output(&logs, execution_id, LogLevel::Info, format!("Running the {} command", point.label())).await;
                                 let report = super::lifecycle_commands::run(
@@ -8269,7 +8270,7 @@ impl TaskExecutor {
                                         task_id,
                                         run,
                                         checkout: &working_dir_for_commit,
-                                        data_dir: storage.paths().data_dir(),
+                                        log_dir: &log_dir,
                                     },
                                     cancelled.clone(),
                                     |authority| register_task_process(&command_trees, task_id, &command_slot, authority),
@@ -32983,7 +32984,7 @@ VERDICT: APPROVED"
         async fn stop_and_shutdown_end_a_running_lifecycle_command() {
             for shutdown in [false, true] {
                 let (w, _agent) = lifecycle_world(
-                    "touch running; sleep 30; touch survived",
+                    "sleep 30 & echo $! > child; touch running; wait",
                     "touch pre-ran",
                 )
                 .await;
@@ -32997,6 +32998,14 @@ VERDICT: APPROVED"
                     Some(crate::domain::task::WorkerHandoffStage::Started {})
                 ));
                 let head = git_in(&checkout, &["rev-parse", "HEAD"]);
+                let child: libc::pid_t = std::fs::read_to_string(checkout.join("child"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                // Safety: signal 0 delivers nothing; it only asks whether it exists.
+                let child_exists = || unsafe { libc::kill(child, 0) } == 0;
+                assert!(child_exists(), "control: the background child runs until then");
 
                 if shutdown {
                     w.executor.quiesce_for_shutdown().await.expect("shutdown");
@@ -33005,7 +33014,14 @@ VERDICT: APPROVED"
                 }
 
                 assert!(!w.executor.is_task_running(w.task_id).await);
-                assert!(!checkout.join("survived").exists());
+                // Its parent is gone, so it is reaped shortly after it is ended.
+                for _ in 0..200 {
+                    if !child_exists() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                assert!(!child_exists(), "the background child outlived the run");
                 assert!(!checkout.join("pre-ran").exists());
                 assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), head);
                 assert_ne!(w.on_disk().status, TaskStatus::AiReview);
@@ -33110,19 +33126,43 @@ VERDICT: APPROVED"
             );
         }
 
+        /// A test's own app process, killed and reaped however the test ends.
+        struct AppProcess(std::process::Child);
+
+        impl Drop for AppProcess {
+            fn drop(&mut self) {
+                // Both are no-ops for a child already reaped.
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
         fn assert_retry_passes_after(failure: &str) {
-            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args(["--exact", "--nocapture"])
-                .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_retry_launcher")
-                .env("SLASHIT_HOOK_RETRY_FAILURE", failure)
-                .output()
-                .expect("start the app process");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
+            // A file, not a pipe: a full pipe would stall a child that is
+            // only polled.
+            let mut log = tempfile::tempfile().expect("output file");
+            let mut app = AppProcess(
+                std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args(["--exact", "--nocapture"])
+                    .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_retry_launcher")
+                    .env("SLASHIT_HOOK_RETRY_FAILURE", failure)
+                    .stdout(log.try_clone().expect("stdout"))
+                    .stderr(log.try_clone().expect("stderr"))
+                    .spawn()
+                    .expect("start the app process"),
             );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = app.0.try_wait().expect("poll the app process") {
+                    break status;
+                }
+                assert!(std::time::Instant::now() < deadline, "the app process did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
+            let mut output = String::new();
+            std::io::Seek::rewind(&mut log).expect("rewind");
+            std::io::Read::read_to_string(&mut log, &mut output).expect("read the output");
+            assert!(status.success() && output.contains("1 passed"), "{output}");
         }
 
         #[test]
@@ -33144,7 +33184,7 @@ VERDICT: APPROVED"
             };
             // The command leads its group, so `$$` is the group to look for.
             let (w, _agent) = lifecycle_world(
-                "echo run >> runs; (sleep 60; touch survived) & echo $$ > pgid; wait",
+                "echo run >> runs; sleep 60 & echo $! > child; echo $$ > pgid; wait",
                 "touch pre-ran",
             )
             .await;
@@ -33181,11 +33221,13 @@ VERDICT: APPROVED"
                 "checkout": checkout,
                 "head": git_in(&checkout, &["rev-parse", "HEAD"]),
                 "pgid": group.trim().parse::<i32>().unwrap(),
+                "child": std::fs::read_to_string(checkout.join("child")).unwrap().trim(),
             });
             let partial = format!("{ready}.partial");
             std::fs::write(&partial, report.to_string()).unwrap();
             std::fs::rename(partial, ready).unwrap();
-            std::future::pending::<()>().await;
+            // Far past the parent's SIGKILL, and bounded if the parent is gone.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
 
         /// SIGKILL, so SlashIt runs no cleanup of its own: the command's whole
@@ -33196,38 +33238,43 @@ VERDICT: APPROVED"
             // Everything the killed process creates goes under here.
             let scratch = tempfile::TempDir::new().unwrap();
             let ready = scratch.path().join("ready.json");
-            let mut app = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args(["--exact", "--nocapture"])
-                .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_crash_launcher")
-                .env("SLASHIT_HOOK_CRASH_READY", &ready)
-                .env("TMPDIR", scratch.path())
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .expect("start the app process");
+            let mut app = AppProcess(
+                std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args(["--exact", "--nocapture"])
+                    .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_crash_launcher")
+                    .env("SLASHIT_HOOK_CRASH_READY", &ready)
+                    .env("TMPDIR", scratch.path())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .expect("start the app process"),
+            );
             for _ in 0..1200 {
-                if ready.exists() || app.try_wait().unwrap().is_some() {
+                if ready.exists() || app.0.try_wait().unwrap().is_some() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             let report = std::fs::read_to_string(&ready);
-            // `Child::kill` is SIGKILL on Unix.
-            let _ = app.kill();
-            app.wait().unwrap();
             let report: serde_json::Value =
                 serde_json::from_str(&report.expect("the command never started")).unwrap();
             let pgid = report["pgid"].as_i64().unwrap() as libc::pid_t;
-            assert!(pgid > 1);
-
-            // Safety: signal 0 delivers nothing; it only asks whether the group exists.
+            let child: libc::pid_t = report["child"].as_str().unwrap().parse().unwrap();
+            assert!(pgid > 1 && child > 1);
+            // Safety: signal 0 delivers nothing; it only asks whether it exists.
             let group_exists = || unsafe { libc::killpg(pgid, 0) } == 0;
+            let child_exists = || unsafe { libc::kill(child, 0) } == 0;
+            assert!(group_exists() && child_exists(), "control: the tree runs until the app dies");
+            // `Child::kill` is SIGKILL on Unix.
+            app.0.kill().unwrap();
+            app.0.wait().unwrap();
+
             for _ in 0..200 {
-                if !group_exists() {
+                if !group_exists() && !child_exists() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            assert!(!group_exists(), "the command outlived the app");
+            assert!(!group_exists() && !child_exists(), "the command outlived the app");
 
             let root = std::path::PathBuf::from(report["root"].as_str().unwrap());
             let checkout = std::path::PathBuf::from(report["checkout"].as_str().unwrap());
@@ -33262,7 +33309,7 @@ VERDICT: APPROVED"
                     .unwrap());
             }
             assert_eq!(std::fs::read_to_string(checkout.join("runs")).unwrap(), "run\n");
-            assert!(!checkout.join("survived").exists() && !checkout.join("pre-ran").exists());
+            assert!(!checkout.join("pre-ran").exists());
             assert_eq!(
                 git_in(&checkout, &["rev-parse", "HEAD"]),
                 report["head"].as_str().unwrap()

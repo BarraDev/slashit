@@ -242,12 +242,14 @@ pub struct LifecycleCommand {
 
 impl LifecycleCommand {
     /// The command typed one argument per line, the program first. Blank
-    /// text is no command. Nothing is split on spaces or read by a shell.
+    /// text is no command. Nothing is split on spaces, trimmed or read by a
+    /// shell. One final newline ends the last line and adds no argument.
     pub fn from_form(lines: &str, timeout_secs: &str) -> Result<Option<Self>, String> {
-        let mut words = lines.trim_end().lines().map(str::to_string);
-        let Some(program) = words.next() else {
+        if lines.trim().is_empty() {
             return Ok(None);
-        };
+        }
+        let mut words = lines.strip_suffix('\n').unwrap_or(lines).split('\n').map(str::to_string);
+        let program = words.next().unwrap_or_default();
         let timeout_secs = timeout_secs
             .trim()
             .parse()
@@ -256,10 +258,15 @@ impl LifecycleCommand {
     }
 
     pub fn as_lines(&self) -> String {
-        std::iter::once(self.program.as_str())
+        let mut lines = std::iter::once(self.program.as_str())
             .chain(self.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        // An empty last argument needs its own line ended to be read back.
+        if self.args.last().is_some_and(String::is_empty) {
+            lines.push('\n');
+        }
+        lines
     }
 }
 
@@ -373,5 +380,18 @@ mod lifecycle_command_tests {
         assert_eq!(command.as_lines(), "sh\n-c\ncargo test --all");
         assert_eq!(LifecycleCommand::from_form("  \n", "x"), Ok(None));
         assert!(LifecycleCommand::from_form("make", "soon").is_err());
+    }
+
+    #[test]
+    fn spaces_and_empty_arguments_survive_the_form() {
+        for args in [vec!["a  "], vec!["a\t", ""], vec!["", ""], vec![" "], vec![""]] {
+            let command = LifecycleCommand {
+                program: "printf".into(),
+                args: args.into_iter().map(String::from).collect(),
+                timeout_secs: 5,
+            };
+            let read = LifecycleCommand::from_form(&command.as_lines(), "5");
+            assert_eq!(read, Ok(Some(command)));
+        }
     }
 }

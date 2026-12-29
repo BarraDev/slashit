@@ -59,7 +59,8 @@ pub(crate) struct Invocation<'a> {
     pub task_id: Uuid,
     pub run: u32,
     pub checkout: &'a str,
-    pub data_dir: &'a Path,
+    /// Where this Task's output files go, from `AppPaths::lifecycle_logs_dir`.
+    pub log_dir: &'a Path,
 }
 
 pub(crate) async fn run(
@@ -67,7 +68,7 @@ pub(crate) async fn run(
     mut cancelled: tokio::sync::watch::Receiver<bool>,
     register: impl FnOnce(ProcessAuthority),
 ) -> Report {
-    let Invocation { point, command, task_id, run, checkout, data_dir } = invocation;
+    let Invocation { point, command, task_id, run, checkout, log_dir } = invocation;
     let mut process = crate::host_process::tokio_command(&command.program);
     process.args(&command.args).current_dir(checkout);
     let stop = async move {
@@ -142,10 +143,7 @@ pub(crate) async fn run(
         point.label(),
         redacted_argv(command)
     );
-    let path = data_dir
-        .join("lifecycle-logs")
-        .join(task_id.to_string())
-        .join(format!("run-{run}-{}.log", point.label()));
+    let path = log_dir.join(format!("run-{run}-{}.log", point.label()));
     match retain(&path, &summary, &stdout, &stderr) {
         Ok(()) => summary.push_str(&format!(" Output: {}", path.display())),
         Err(error) => {
@@ -227,7 +225,7 @@ mod tests {
                     task_id: self.task_id,
                     run: 1,
                     checkout: self.dir.path().to_str().unwrap(),
-                    data_dir: self.dir.path(),
+                    log_dir: &self.dir.path().join("logs"),
                 },
                 cancelled,
                 |_| {},
@@ -236,8 +234,7 @@ mod tests {
         }
 
         fn retained(&self) -> String {
-            let path = self.dir.path().join("lifecycle-logs").join(self.task_id.to_string());
-            std::fs::read_to_string(path.join("run-1-pre-commit.log")).unwrap()
+            std::fs::read_to_string(self.dir.path().join("logs").join("run-1-pre-commit.log")).unwrap()
         }
     }
 
@@ -311,23 +308,62 @@ mod tests {
         assert!(!report.output.contains("uvwxyz0123 0"), "{}", report.output);
     }
 
+    fn alive(pid: libc::pid_t) -> bool {
+        // Safety: signal 0 delivers nothing; it only asks whether it exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    async fn ends(pid: libc::pid_t) -> bool {
+        for _ in 0..500 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The pid a script wrote to `path`, once the whole line is there.
+    async fn written_pid(path: &Path) -> libc::pid_t {
+        for _ in 0..1000 {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if let Some(Ok(pid)) = text.strip_suffix('\n').map(str::parse) {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the command never wrote {}", path.display());
+    }
+
     #[tokio::test]
     async fn cancellation_ends_the_command_and_never_reads_as_success() {
         let fx = Fx::new();
         let (stop, cancelled) = running();
-        let started = fx.dir.path().join("started");
-        let (report, ()) = tokio::join!(
-            fx.run("echo before-stop; touch started; sleep 30; touch survived", 60, cancelled),
+        let child = fx.dir.path().join("child");
+        let (report, pid) = tokio::join!(
+            fx.run("echo before-stop; sleep 30 & echo $! > child; wait", 60, cancelled),
             async {
-                while !started.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                let pid = written_pid(&child).await;
+                assert!(alive(pid), "control: the background child runs until the stop");
                 stop.send(true).unwrap();
+                pid
             }
         );
         assert_eq!(report.verdict, Verdict::Cancelled, "{}", report.summary);
-        assert!(!fx.dir.path().join("survived").exists());
+        assert!(ends(pid).await, "the background child outlived the stop");
         assert!(fx.retained().contains("before-stop"));
+    }
+
+    /// The program exiting does not finish its tree: what it left in the
+    /// background is ended before the command counts as passed.
+    #[tokio::test]
+    async fn a_background_child_left_by_a_passing_command_is_ended() {
+        let fx = Fx::new();
+        let (_stop, cancelled) = running();
+        let report = fx.run("sleep 30 >/dev/null 2>&1 & echo $! > child", 60, cancelled).await;
+        assert_eq!(report.verdict, Verdict::Passed, "{}", report.summary);
+        let pid = written_pid(&fx.dir.path().join("child")).await;
+        assert!(ends(pid).await, "the background child outlived the command");
     }
 
     #[tokio::test]
@@ -366,7 +402,7 @@ mod tests {
                 task_id: fx.task_id,
                 run: 1,
                 checkout: fx.dir.path().to_str().unwrap(),
-                data_dir: fx.dir.path(),
+                log_dir: fx.dir.path(),
             },
             cancelled,
             |_| {},

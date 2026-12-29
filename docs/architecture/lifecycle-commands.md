@@ -37,6 +37,9 @@ Only exit status 0, with the output retained, lets the run go on.
 
 The process is launched by the same bounded supervisor as other owned
 processes, with exclusive access to the checkout and a durable resource hold.
+A process the command leaves running in the background, in its process group, is
+ended when the program exits; the exit status alone then decides the outcome.
+
 A descendant that leaves the process group (for example with `setsid`) is not
 observed unless it keeps an output pipe open, and it is not ended when SlashIt
 dies.

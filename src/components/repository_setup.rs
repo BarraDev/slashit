@@ -393,10 +393,12 @@ fn LifecycleCommandsSettings(project_id: String) -> impl IntoView {
     let pre_commit = RwSignal::new(String::new());
     let pre_commit_timeout = RwSignal::new("600".to_string());
     let error = RwSignal::new(None::<String>);
-    // Saving stays off until the stored commands were read, so an unread
-    // form never replaces them.
+    // The fields and Save stay off until the stored commands were read and
+    // while a save is pending, so a late answer never replaces what was typed
+    // and an unread form never replaces what is stored.
     let loaded = RwSignal::new(false);
     let busy = RwSignal::new(false);
+    let locked = move || busy.get() || !loaded.get();
 
     let show = move |commands: LifecycleCommands| {
         for (command, text, timeout) in [
@@ -439,16 +441,18 @@ fn LifecycleCommandsSettings(project_id: String) -> impl IntoView {
         });
     };
 
-    let field = |label: &'static str, id: &'static str, text: RwSignal<String>, timeout: RwSignal<String>| view! {
+    let field = move |label: &'static str, id: &'static str, text: RwSignal<String>, timeout: RwSignal<String>| view! {
         <div class="space-y-1">
-            <label class="block text-sm text-white/80">{label}</label>
-            <textarea rows="3" data-testid=id
+            <label for=id class="block text-sm text-white/80">{format!("{label} command")}</label>
+            <textarea rows="3" id=id data-testid=id
                 class="w-full p-2 rounded-lg bg-black/30 border border-white/10 text-xs font-mono text-white/80"
+                disabled=locked
                 prop:value=move || text.get()
                 on:input=move |ev| text.set(event_target_value(&ev))></textarea>
-            <label class="text-xs text-white/50">"Timeout (seconds) "
+            <label class="text-xs text-white/50">{format!("{label} timeout (seconds) ")}
                 <input type="number" min="1" max="3600"
                     class="w-24 p-1 rounded bg-black/30 border border-white/10 text-white/80"
+                    disabled=locked
                     prop:value=move || timeout.get()
                     on:input=move |ev| timeout.set(event_target_value(&ev)) />
             </label>
@@ -464,7 +468,7 @@ fn LifecycleCommandsSettings(project_id: String) -> impl IntoView {
             {move || error.get().map(|e| view! { <p class="text-xs text-red-400">{e}</p> })}
             <button type="button" data-testid="lifecycle-save"
                 class="px-3 py-1.5 rounded-lg text-sm bg-white/10 text-white/80 hover:bg-white/20"
-                disabled=move || busy.get() || !loaded.get()
+                disabled=locked
                 on:click=save>"Save commands"</button>
         </div>
     }
