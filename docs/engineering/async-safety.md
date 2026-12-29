@@ -74,7 +74,9 @@ Verdict: APPROVE / REQUEST CHANGES / INCONCLUSIVE
 ```
 
 In SlashIt, the Task drawer's "Async-safety review record" attaches the record
-to the commit the Task branch is at. A new pull request for that commit carries
+to the commit the Task branch is at. If the branch moves while the text is being
+written, it asks for confirmation that the text was reviewed against the new
+commit. A new pull request for that commit carries
 it in its description. The description of an existing pull request is not
 changed. After publishing, SlashIt reads the pull request back and says so
 unless it is at the record's commit and carries the record; add it by hand only

@@ -24,6 +24,22 @@ fn is_earlier_record(draft: &str, record: Option<(&str, &str)>, tip: Option<&str
     })
 }
 
+/// The tip the draft was written for: the one shown when its text first
+/// appeared. An emptied box starts over.
+fn bind_draft(bound: Option<String>, draft: &str, tip: Option<&str>) -> Option<String> {
+    if draft.trim().is_empty() {
+        None
+    } else {
+        bound.or_else(|| tip.map(str::to_string))
+    }
+}
+
+/// Whether the branch left the commit the draft was written for, so that
+/// attaching it needs the person to say it was reviewed against the new one.
+fn has_moved(bound: Option<&str>, tip: Option<&str>) -> bool {
+    bound.zip(tip).is_some_and(|(bound, tip)| bound != tip)
+}
+
 /// Whether `draft` holds text that leaving the Task would lose.
 fn is_unattached(draft: &str, stored: Option<&str>) -> bool {
     let draft = draft.trim().replace("\r\n", "\n");
@@ -41,6 +57,7 @@ pub fn ReviewRecordPanel(
     let draft = RwSignal::new(String::new());
     // Set once the person types: the box is theirs then, also when emptied.
     let typed = RwSignal::new(false);
+    let draft_tip = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     // The attach result is kept apart from a failed read, so neither hides the other.
     let result = RwSignal::new(None::<String>);
@@ -66,6 +83,12 @@ pub fn ReviewRecordPanel(
                         && draft.try_with_untracked(|d| d.is_empty()) == Some(true);
                     if let Some(record) = answer.record.as_ref().filter(|_| seed) {
                         draft.try_set(record.text.clone());
+                    }
+                    // Text seeded here, or typed before any tip was read.
+                    if let Some(text) = draft.try_get_untracked() {
+                        draft_tip.try_update(|bound| {
+                            *bound = bind_draft(bound.take(), &text, answer.tip.as_deref());
+                        });
                     }
                     status.try_set(Some(answer));
                     read_error.try_set(None);
@@ -107,6 +130,12 @@ pub fn ReviewRecordPanel(
             draft.with(|d| is_earlier_record(d, record, s.and_then(|s| s.tip.as_deref())))
         })
     };
+
+    let moved_from = move || {
+        let now = tip();
+        draft_tip.with(|bound| bound.clone().filter(|b| has_moved(Some(b), now.as_deref())))
+    };
+    let confirm_tip = move |_| draft_tip.set(tip());
 
     // The commit sent is the one the button names.
     let attach = move |_| {
@@ -173,7 +202,10 @@ pub fn ReviewRecordPanel(
                     prop:value=move || draft.get()
                     on:input=move |ev| {
                         typed.set(true);
-                        draft.set(event_target_value(&ev));
+                        let text = event_target_value(&ev);
+                        let now = status.with_untracked(|s| s.as_ref().and_then(|s| s.tip.clone()));
+                        draft_tip.update(|bound| *bound = bind_draft(bound.take(), &text, now.as_deref()));
+                        draft.set(text);
                     }
                 ></textarea>
                 <Show when=unchanged>
@@ -181,11 +213,33 @@ pub fn ReviewRecordPanel(
                         "This is the earlier commit's record. Review the new commit and update it before attaching."
                     </p>
                 </Show>
+                // An unchanged earlier record is refused outright, above.
+                {move || moved_from().filter(|_| !unchanged()).map(|from| {
+                    let now = tip().unwrap_or_default();
+                    view! {
+                        <div data-testid="review-record-moved" class="space-y-1 text-xs text-amber-200/80">
+                            <p>
+                                {format!(
+                                    "The branch moved from {} to {} while this text was here. Review the new commit and update the record before attaching.",
+                                    short(&from),
+                                    short(&now),
+                                )}
+                            </p>
+                            <button
+                                data-testid="review-record-confirm-tip"
+                                class="px-3 py-1.5 rounded-lg bg-white/5 text-white/80 hover:bg-white/10"
+                                on:click=confirm_tip
+                            >
+                                {format!("I reviewed this text against {}", short(&now))}
+                            </button>
+                        </div>
+                    }
+                })}
                 <div class="flex flex-wrap gap-2">
                     <button
                         data-testid="review-record-attach"
                         class="px-3 py-1.5 rounded-lg text-sm bg-white/5 text-white/80 hover:bg-white/10 disabled:opacity-50"
-                        disabled=move || busy.get() || tip().is_none() || unchanged() || draft.with(|d| d.trim().is_empty())
+                        disabled=move || busy.get() || tip().is_none() || unchanged() || moved_from().is_some() || draft.with(|d| d.trim().is_empty())
                         on:click=attach
                     >
                         {move || match tip() {
@@ -212,7 +266,23 @@ pub fn ReviewRecordPanel(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_earlier_record, is_unattached};
+    use super::{bind_draft, has_moved, is_earlier_record, is_unattached};
+
+    #[test]
+    fn a_draft_stays_bound_to_the_tip_it_was_written_for() {
+        let bound = bind_draft(None, "Verdict: APPROVE", Some("a"));
+        // The branch moves and the draft is edited: still written for `a`.
+        let bound = bind_draft(bound, "Verdict: APPROVE.", Some("b"));
+        assert_eq!(bound.as_deref(), Some("a"));
+        assert!(has_moved(bound.as_deref(), Some("b")));
+        assert!(!has_moved(bound.as_deref(), Some("a")));
+        assert!(!has_moved(bound.as_deref(), None));
+        // An emptied box is a new draft.
+        assert_eq!(bind_draft(bound, " ", Some("b")), None);
+        // Text typed before any tip was read takes the first one read.
+        let early = bind_draft(None, "text", None);
+        assert_eq!(bind_draft(early, "text", Some("b")).as_deref(), Some("b"));
+    }
 
     #[test]
     fn typed_text_that_is_not_attached_is_unsaved() {

@@ -2032,7 +2032,7 @@ impl MockGh {
             .map(|(args, shell)| format!("  '{args}') {shell} ;;\n"))
             .collect();
         let script = format!(
-            "#!/bin/sh\nprintf 'PWD=%s\\n' \"$PWD\" >> {log:?}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\ncase \" $* \" in *' --body-file - '*) cat > {body:?} ;; esac\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n{extra}  'repo view --json defaultBranchRef') printf '%s' '{{\"defaultBranchRef\":{{\"name\":\"main\"}}}}' ;;\n  *'pr list'*) printf '[]' ;;\n  *'pr create'*) printf '%s' {pr_url:?} ;;\n  *'pr view'*) printf '%s' {state_json:?} ;;\n  *) printf '{{}}' ;;\nesac\n",
+            "#!/bin/sh\nprintf 'PWD=%s\\n' \"$PWD\" >> {log:?}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprev=; for a in \"$@\"; do if [ \"$prev\" = --body-file ]; then cat \"$a\" > {body:?}; fi; prev=$a; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n{extra}  'repo view --json defaultBranchRef') printf '%s' '{{\"defaultBranchRef\":{{\"name\":\"main\"}}}}' ;;\n  *'pr list'*) printf '[]' ;;\n  *'pr create'*) printf '%s' {pr_url:?} ;;\n  *'pr view'*) printf '%s' {state_json:?} ;;\n  *) printf '{{}}' ;;\nesac\n",
             log = log,
             body = tmp.path().join("gh.body"),
             pr_url = pr_url,
@@ -2061,9 +2061,9 @@ impl MockGh {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// What the last `--body-file -` call was given on stdin.
+    /// What the last `--body-file` named file held.
     fn read_body(&self) -> String {
-        std::fs::read_to_string(self._tmp.path().join("gh.body")).expect("a body on stdin")
+        std::fs::read_to_string(self._tmp.path().join("gh.body")).expect("a body file")
     }
 }
 

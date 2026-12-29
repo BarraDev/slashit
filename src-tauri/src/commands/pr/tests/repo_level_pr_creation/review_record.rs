@@ -252,7 +252,10 @@ async fn created_reading_back(
     create_pr_inner(&state, &id.to_string()).await.expect("create");
     let notices = omitted_notices(&sink);
     let log = mock.read_log();
-    assert!(log.contains("\n--body-file\n-\n"), "{log}");
+    // A file, removed once `gh` is done: not an argument and not a pipe.
+    let mut args = log.lines().skip_while(|line| *line != "--body-file").skip(1);
+    let body_file = args.next().expect("a body file");
+    assert!(body_file != "-" && !Path::new(body_file).exists(), "{log}");
     Created { tip, body: mock.read_body(), log, notices }
 }
 
@@ -320,7 +323,7 @@ async fn a_record_of_another_commit_is_left_out_not_offered_and_blocks_nothing()
 }
 
 /// Longer in bytes than one argument of `gh` can be, and within GitHub's
-/// limit in characters: it arrives whole on stdin.
+/// limit in characters: it arrives whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_multibyte_record_within_githubs_character_limit_is_sent_whole() {
     let text = "\u{1F512}".repeat(40_000);

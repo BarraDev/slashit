@@ -8400,11 +8400,7 @@ async fn create_pr_reserved(
         // Another commit's record, or one that cannot be read: `report` says so.
         Ok(Some(_)) | Err(_) => {}
     }
-    // The description goes on stdin: an argument has a size limit in bytes that
-    // is smaller than GitHub's limit in characters, above all on Windows.
-    let mut create_args = vec![
-        "pr", "create", "--title", &pr_title, "--body-file", "-", "--head", &branch,
-    ];
+    let mut create_args = vec!["pr", "create", "--title", &pr_title, "--head", &branch];
     if let Some(base) = base.base.as_deref() {
         create_args.extend(["--base", base]);
     }
@@ -8817,28 +8813,44 @@ enum GhCreateError {
     Failed(String),
 }
 
-/// Runs `gh pr create` with `args`, telling a process that could not be
+/// Writes `body` to a temporary file only this user can read, which is removed
+/// when the returned path is dropped.
+fn write_pr_body_file(body: &str) -> std::io::Result<tempfile::TempPath> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("slashit-pr-body-")
+        .suffix(".md")
+        .tempfile()?;
+    file.write_all(body.as_bytes())?;
+    Ok(file.into_temp_path())
+}
+
+/// Runs `gh pr create` with `args` and `body`, telling a process that could not be
 /// started from one that was started and failed. [`run_cmd`] cannot: its
 /// "Failed to run" covers the wait and the reading of the output too.
+///
+/// The body goes in a file: an argument has a size limit in bytes that is
+/// smaller than GitHub's limit in characters, above all on Windows. The file is
+/// complete before `gh` starts, so `gh` cannot send a cut-off description if
+/// SlashIt exits meanwhile, as it could when reading a pipe.
 async fn run_gh_pr_create(args: &[&str], body: &str, cwd: &str) -> Result<String, GhCreateError> {
-    let mut child = crate::host_process::tokio_command(program("gh"))
-        .args(args)
+    let body_file = write_pr_body_file(body).map_err(|e| {
+        GhCreateError::NotSpawned(format!("The pull request description could not be written: {e}"))
+    })?;
+    // `--body-file` follows the title, ahead of the branches.
+    let (before, after) = args.split_at(args.len().min(4));
+    let child = crate::host_process::tokio_command(program("gh"))
+        .args(before)
+        .arg("--body-file")
+        .arg(&*body_file)
+        .args(after)
         .current_dir(cwd)
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| GhCreateError::NotSpawned(format!("Failed to run gh: {e}")))?;
-    let stdin = child.stdin.take();
-    // Written while the output is drained, then closed so `gh` sees the end. A
-    // write fails only when `gh` stopped reading, and its exit says why.
-    let send = async {
-        if let Some(mut stdin) = stdin {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(body.as_bytes()).await;
-        }
-    };
-    let (_, output) = tokio::join!(send, child.wait_with_output());
+    let output = child.wait_with_output().await;
     let output = output.map_err(|e| {
         GhCreateError::Failed(format!("gh was started, but waiting for it failed: {e}"))
     })?;
