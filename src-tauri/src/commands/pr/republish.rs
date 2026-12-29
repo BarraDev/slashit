@@ -917,19 +917,39 @@ async fn advance_steps(
                 }
             }
             if let Err(failure) =
-                push_with_lease(&ctx.working_dir, branch, &pending.previous_tip).await
+                push_with_lease(&ctx.working_dir, branch, &pending.previous_tip).await?
             {
                 // A failed push may still have landed. Only origin holding
-                // exactly the restacked commit says that it did.
-                let head = pushed_branch_head(&ctx.working_dir, branch).await;
-                if matches!(&head, Ok(Some(head)) if *head == rewritten) {
-                    *landed = Some(rewritten.clone());
-                    return Err(format!(
-                        "The push of {branch} reported a failure ({failure}), but origin is at \
-                         {rewritten}. The restack's record is kept; run it again to finish."
-                    ));
-                }
-                return Err(failure);
+                // exactly the restacked commit says that it did, and only
+                // origin still at the approved tip says that it did not. Any
+                // other answer, or a failed read, says nothing either way.
+                return Err(match pushed_branch_head(&ctx.working_dir, branch).await {
+                    Ok(Some(head)) if head == rewritten => {
+                        *landed = Some(rewritten.clone());
+                        format!(
+                            "The push of {branch} reported a failure ({failure}), but origin is \
+                             at {rewritten}. The restack's record is kept; run it again to finish."
+                        )
+                    }
+                    Ok(Some(head)) if head == pending.previous_tip => format!(
+                        "SlashIt could not update origin's {branch} ({failure}). It is still at \
+                         {head}, the tip that was approved. Nothing on origin was changed."
+                    ),
+                    Ok(head) => format!(
+                        "The push of {branch} reported a failure ({failure}), and origin's \
+                         {branch} is at {}, which is neither the tip that was approved ({}) nor \
+                         the restacked commit, so it is not known whether {rewritten} reached \
+                         it. The restack's record is kept.",
+                        head.as_deref().unwrap_or("nothing (the branch is gone)"),
+                        pending.previous_tip
+                    ),
+                    Err(unread) => format!(
+                        "The push of {branch} reported a failure ({failure}), and origin could \
+                         not be read back ({unread}), so it is not known whether {rewritten} \
+                         reached it. The restack's record is kept; run it again once origin can \
+                         be read."
+                    ),
+                });
             }
         }
         other => {
@@ -1094,9 +1114,15 @@ async fn replay_failure(
 }
 
 /// `git push --force-with-lease=refs/heads/<branch>:<expected>`: the remote
-/// branch is replaced only while it is exactly `expected`. A refusal is
-/// reported as it is and never retried against a newly observed tip.
-async fn push_with_lease(working_dir: &str, branch: &str, expected: &str) -> Result<(), String> {
+/// branch is replaced only while it is exactly `expected`. A refusal is never
+/// retried against a newly observed tip. The outer error means no push was run;
+/// the inner one is what a push that ran reported, which does not say whether
+/// origin changed.
+async fn push_with_lease(
+    working_dir: &str,
+    branch: &str,
+    expected: &str,
+) -> Result<Result<(), String>, String> {
     let branch = checked_task_branch(branch)?;
     ensure_jj_not_disabled(working_dir)?;
     let mut git_args: Vec<String> = Vec::new();
@@ -1122,15 +1148,10 @@ async fn push_with_lease(working_dir: &str, branch: &str, expected: &str) -> Res
         refspec,
     ]);
     let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
-    run_cmd("git", &git_args, working_dir)
+    Ok(run_cmd("git", &git_args, working_dir)
         .await
         .map(|_| ())
-        .map_err(|e| {
-            format!(
-            "SlashIt did not overwrite origin's {branch}: it is no longer at {expected}, the tip \
-             that was approved, or could not be updated ({e}). Nothing on origin was changed."
-        )
-        })
+        .map_err(|e| redact_urls_in(&e)))
 }
 
 /// Make the pull request's base the default branch: read it, edit it only if it

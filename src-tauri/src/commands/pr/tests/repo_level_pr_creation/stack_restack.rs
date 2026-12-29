@@ -2898,7 +2898,9 @@ mod published {
 
         let err = p.restack().await.expect_err("lease");
         let other = moved.lock().unwrap().clone();
-        assert!(err.contains("did not overwrite origin"), "{err}");
+        assert!(err.contains("it is not known whether"), "{err}");
+        assert!(err.contains(&other), "{err}");
+        assert!(!err.contains("Nothing on origin"), "{err}");
         assert_eq!(p.remote_child().as_deref(), Some(other.as_str()));
         assert_eq!(
             p.republish_backup().as_deref(),
@@ -2942,6 +2944,7 @@ mod published {
         let pushed = p.remote_child().expect("the branch is on origin");
         assert_ne!(pushed, approved);
         assert!(error.contains(&pushed), "{error}");
+        assert!(!error.contains("Nothing on origin"), "{error}");
         assert!(p.task().await.pending_republish.is_some());
         let told = sink
             .recorded()
@@ -2954,6 +2957,88 @@ mod published {
         let outcome = p.restack().await.expect("the retry finishes it");
         assert_eq!(outcome.new_tip, pushed);
         assert!(p.task().await.pending_republish.is_none());
+    }
+
+    /// The push fails and origin cannot be read back, whether or not the
+    /// push had landed: the outcome is reported as unknown, the restack's
+    /// record and backup are kept, and a retry finishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_push_with_an_unreadable_origin_reports_an_unknown_outcome() {
+        let _guard = PATH_LOCK.lock().await;
+        for landed in [false, true] {
+            let p = published(Spec::new(Landing::Squash), "task-parent").await;
+            let remote = p.landed.repo.remote.clone();
+            let gone = p.landed.repo._tmp.path().join("unreachable.git");
+            let hook = remote.join("hooks").join("reference-transaction");
+            let _hooks = Hooks;
+            if landed {
+                // The ref has moved; take the remote away and end
+                // `receive-pack` before it can answer.
+                crate::test_helpers::write_executable(
+                    &hook,
+                    &format!(
+                        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nmv '{}' '{}'\n\
+                         kill -9 $PPID\n",
+                        remote.display(),
+                        gone.display()
+                    ),
+                );
+            } else {
+                let (remote, gone) = (remote.clone(), gone.clone());
+                *republish::BEFORE_PUSH.lock().unwrap() = Some(Box::new(move || {
+                    std::fs::rename(remote, gone).unwrap();
+                }));
+            }
+
+            let error = p.restack().await.expect_err("the push reported a failure");
+
+            let rewritten = local_tip(&p.landed);
+            assert!(
+                error.contains("it is not known whether"),
+                "{landed}: {error}"
+            );
+            assert!(error.contains(&rewritten), "{landed}: {error}");
+            assert!(!error.contains("Nothing on origin"), "{landed}: {error}");
+            let pending = p.task().await.pending_republish.expect("record kept");
+            assert_eq!(pending.rewritten_tip.as_deref(), Some(rewritten.as_str()));
+            assert_eq!(
+                p.republish_backup().as_deref(),
+                Some(p.landed.child_tip.as_str())
+            );
+            assert!(!p.retargeted(), "{landed}");
+
+            std::fs::rename(&gone, &remote).unwrap();
+            if landed {
+                std::fs::remove_file(&hook).unwrap();
+            }
+            let expected = if landed {
+                &rewritten
+            } else {
+                &p.landed.child_tip
+            };
+            assert_eq!(p.remote_child().as_ref(), Some(expected), "{landed}");
+            p.restack().await.expect("the retry finishes it");
+            assert_restacked(&p, "after origin is readable again").await;
+        }
+    }
+
+    /// The push is rejected and origin reads back at the approved tip: the
+    /// outcome is known, and the record is kept for a retry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_push_that_reads_back_unchanged_says_nothing_changed() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        let hook = p.landed.repo.remote.join("hooks").join("pre-receive");
+        crate::test_helpers::write_executable(&hook, "#!/bin/sh\nexit 1\n");
+
+        let error = p.restack().await.expect_err("rejected");
+
+        assert!(error.contains("Nothing on origin was changed"), "{error}");
+        assert_eq!(p.remote_child().as_ref(), Some(&p.landed.child_tip));
+        assert!(p.task().await.pending_republish.is_some());
+        std::fs::remove_file(&hook).unwrap();
+        p.restack().await.expect("the retry finishes it");
+        assert_restacked(&p, "after the rejection is lifted").await;
     }
 
     /// A pull request that appears after the push, before a retry
@@ -3223,7 +3308,8 @@ mod published {
         let err = p.restack().await.expect_err("lease");
         let other = moved.lock().unwrap().clone();
         assert!(!other.is_empty(), "the hook ran");
-        assert!(err.contains("did not overwrite origin"), "{err}");
+        assert!(err.contains("it is not known whether"), "{err}");
+        assert!(!err.contains("Nothing on origin"), "{err}");
         assert_eq!(
             p.remote_child().as_deref(),
             Some(other.as_str()),
