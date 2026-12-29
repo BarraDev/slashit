@@ -101,6 +101,10 @@ pub struct EvolvedAcknowledgment {
     /// informs the person and authorizes nothing.
     #[serde(default)]
     pub assessment_version: String,
+    /// A content hash of the approved-path evidence shown
+    /// ([`DeliveryProof::approved_paths`]).
+    #[serde(default)]
+    pub approved_paths_version: String,
 }
 
 /// How the integrated tree was shown to hold the merged head's content. It says

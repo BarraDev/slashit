@@ -450,6 +450,7 @@ pub struct EvolvedAcknowledgment {
     #[serde(default)]
     pub checkout_ref: Option<String>,
     pub assessment_version: String,
+    pub approved_paths_version: String,
 }
 
 /// The Git evidence that controls the gate.

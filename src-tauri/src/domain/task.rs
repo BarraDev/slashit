@@ -1505,11 +1505,19 @@ impl Task {
     /// request request whose outcome is unknown) has not delivered anything,
     /// so Done would claim it did. Merged deliveries finish through Rule D or
     /// reconciliation; a pull request closed unmerged is closed through
-    /// `close_task_without_delivery`. Other columns, and local completion
-    /// (which reaches Done from Human Review), are not judged here.
+    /// `close_task_without_delivery`.
+    ///
+    /// From Human Review only a held merge refuses: closing without merging, once
+    /// confirmed, and local completion are otherwise open there, but a held
+    /// merge did merge. Other columns are not judged here.
     pub fn done_move_refusal(&self) -> Option<String> {
-        if self.status != TaskStatus::PrCreated {
-            return None;
+        // A recorded merge does not prove verified delivery while the hold
+        // that says the merged evidence disagrees is still unresolved.
+        let held = self.merged_delivery_hold.is_some();
+        match self.status {
+            TaskStatus::PrCreated => {}
+            TaskStatus::HumanReview if held => {}
+            _ => return None,
         }
         let unsettled = self.pr_create_unconfirmed.is_some()
             || self
@@ -1517,9 +1525,6 @@ impl Task {
                 .as_ref()
                 .is_some_and(|p| p.needs_reconciliation());
         let unresolved_pr = self.authoritative_pr_url().is_some() && !self.pr_recorded_merged();
-        // A recorded merge does not prove verified delivery while the hold
-        // that says the merged evidence disagrees is still unresolved.
-        let held = self.merged_delivery_hold.is_some();
         (unsettled || unresolved_pr || held).then(|| {
             "This Task's delivery is not resolved: its authoritative pull request is not recorded as merged, or a \
              merged delivery is held unverified. Done would claim a delivery that did not happen. Wait for the merge, reconcile a \

@@ -404,11 +404,12 @@ states the product decisions both documents share.
     shows the reason. Its status, checkout, branch, approvals and publication
     record are kept, and nothing is cleaned up. A hold is not reconsidered
     automatically, because GitHub does not move a merged head. Moving the
-    Task to Done is refused while the merge is held. A person finishes it by
+    Task to Done from PR Created or Human Review is refused while the merge is
+    held, even as a confirmed close without merging. A person finishes it by
     reconciling the merged delivery, or by acknowledging a merge whose head moved
     on (below), and publishes again first when the publication is unsettled.
     Missing work goes to a follow-up Task. A merge that neither path can verify
-    leaves the Task in PR Created.
+    leaves the Task in its current status.
   This rule applies on the background poll, on Check now, and on the Kanban
   refresh and link paths that finish a Task on a merged answer.
 
@@ -461,14 +462,15 @@ layers are shown apart, and confirming is a human action in the app.
 - **A blocked acknowledgment** for reverted or unproven content names the paths
   and commits, a command to inspect them, and what can be done: a follow-up Task
   for missing work, or reconciling the merged delivery when the merge holds every
-  approved path unchanged. Otherwise the Task stays in PR Created, because a held
-  merge cannot be moved to Done.
+  approved path unchanged. Otherwise the Task keeps its current status, because
+  a held merge cannot be moved to Done.
 - **Local work.** Uncommitted or unmerged local work refuses whatever anyone
   says about its value.
 - **Confirmation.** It is bound to the pull request, the commits, the base
   branch and bases of the proof, the Task branch tip, the Task Checkout's commit
-  and `HEAD`, the Human Review arrival and the exact assessment shown. A change
-  to any of them needs a new preview. A warning blocks nothing.
+  and `HEAD`, the Human Review arrival, and the exact assessment and
+  approved-path evidence shown. A change to any of them needs a new preview. A
+  warning blocks nothing.
 - **The Checkout through removal.** The verified `HEAD` is held with Git's ref
   lock until the Checkout is removed, so Git cannot switch or commit there; a
   Checkout that changed first is refused and kept. A `git checkout` attempted

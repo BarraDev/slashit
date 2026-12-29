@@ -377,12 +377,24 @@ fn acknowledgment_of(
         checkout_head: checkout.map(|c| c.head.clone()),
         checkout_ref: checkout.map(|c| c.head_ref.clone()),
         assessment_version,
+        approved_paths_version: approved_paths_version(&proof.approved_paths),
     }
 }
 
+/// The version of the approved-path evidence shown. The commits do not fix it:
+/// a shallow repository that is deepened later lists more of their history.
+fn approved_paths_version(paths: &[rules::PathEvolution]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    // Debug quotes every string, so no two lists read the same.
+    hash.update(format!("{paths:?}"));
+    format!("sha256:{}", hex::encode(hash.finalize()))
+}
+
 const PREVIEW_AGAIN: &str =
-    "What you previewed is no longer what SlashIt sees: the identities, the base or the \
-     functional assessment no longer match. Preview it again before confirming. Nothing was changed.";
+    "What you previewed is no longer what SlashIt sees: the identities, the base, the \
+     evidence for approved paths or the functional assessment no longer match. Preview it again \
+     before confirming. Nothing was changed.";
 
 /// The most an assessment file may hold.
 const ASSESSMENT_LIMIT: u64 = 64 * 1024;
@@ -1062,8 +1074,10 @@ impl Composer {
         Ok(composer)
     }
 
-    /// Git in the scratch repository, its exit code, output and errors.
-    async fn git(&self, args: &[&str]) -> Result<(Option<i32>, String, String), String> {
+    /// Git in the scratch repository: its exit code, its output as the entries
+    /// of a NUL-separated listing (`-z`), and its errors. The output is not
+    /// trimmed, since a path may start or end with whitespace.
+    async fn git(&self, args: &[&str]) -> Result<(Option<i32>, Vec<String>, String), String> {
         let mut command = crate::host_process::tokio_command("git");
         for name in [
             "GIT_DIR",
@@ -1085,13 +1099,7 @@ impl Composer {
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
-            .args([
-                NO_REPLACE,
-                "-c",
-                "core.attributesFile=/dev/null",
-                "-c",
-                "core.quotePath=false",
-            ])
+            .args([NO_REPLACE, "-c", "core.attributesFile=/dev/null"])
             .args(args)
             .current_dir(self.dir.path())
             .stdin(std::process::Stdio::null())
@@ -1099,24 +1107,29 @@ impl Composer {
             .output()
             .await
             .map_err(|e| format!("Failed to run git: {e}"))?;
+        let listed = String::from_utf8_lossy(&output.stdout);
+        let mut entries: Vec<String> = listed.split('\0').map(str::to_string).collect();
+        if entries.last().is_some_and(String::is_empty) {
+            entries.pop();
+        }
         Ok((
             output.status.code(),
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            entries,
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
         ))
     }
 
     /// Compose `head` with `parent` in memory, from `merge_base` when given
     /// (Git 2.40) and from their own common base otherwise. Exit 1 is a
-    /// conflict.
+    /// conflict. The first entry is the composed tree.
     async fn compose(
         &self,
         merge_base: Option<&str>,
         parent: &str,
         head: &str,
-    ) -> Result<(Option<i32>, String, String), String> {
+    ) -> Result<(Option<i32>, Vec<String>, String), String> {
         let merge_base = merge_base.map(|base| format!("--merge-base={base}"));
-        let mut args = vec!["merge-tree", "--write-tree", "--name-only"];
+        let mut args = vec!["merge-tree", "--write-tree", "--name-only", "-z"];
         args.extend(merge_base.as_deref());
         args.extend([parent, head]);
         self.git(&args).await
@@ -1124,9 +1137,9 @@ impl Composer {
 
     /// The paths on which two trees differ, one of them possibly only here.
     async fn differing(&self, a: &str, b: &str) -> Result<Vec<String>, String> {
-        let args = ["diff-tree", "-r", "--name-only", "--no-renames", a, b];
+        let args = ["diff-tree", "-r", "-z", "--name-only", "--no-renames", a, b];
         match self.git(&args).await? {
-            (Some(0), out, _) => Ok(out.lines().map(str::to_string).collect()),
+            (Some(0), paths, _) => Ok(paths),
             (_, _, stderr) => Err(format!(
                 "Git could not compare the composed tree: {stderr}. Nothing was changed."
             )),
@@ -1135,12 +1148,12 @@ impl Composer {
 }
 
 /// The paths a conflicted `merge-tree --name-only` lists: after the tree, up
-/// to the blank line before its messages.
-fn conflicted_paths(out: &str) -> Vec<String> {
-    out.lines()
+/// to the empty entry before its messages.
+fn conflicted_paths(out: &[String]) -> Vec<String> {
+    out.iter()
         .skip(1)
-        .take_while(|line| !line.is_empty())
-        .map(str::to_string)
+        .take_while(|entry| !entry.is_empty())
+        .cloned()
         .collect()
 }
 
@@ -1387,13 +1400,16 @@ async fn base_took_back(
 ///
 /// Only actions that work on a held Task are offered: a plain move to Done is
 /// refused while the hold stands ([`Task::done_move_refusal`]), so the text says so.
+/// A path read lossily (it holds U+FFFD) may not be the file's name, so the
+/// command then names no path and shows the whole difference.
 fn blocked(plan: &rules::MergedReconciliation, finding: &str, paths: &[String]) -> String {
-    let quoted: Vec<String> = paths
+    let named = &paths[..paths.len().min(5)];
+    let quoted: Vec<String> = named
         .iter()
-        .take(5)
         .map(|p| crate::worktree::integration::shell_quote(p))
         .collect();
-    let scope = if quoted.is_empty() {
+    let unnameable = named.iter().any(|p| p.contains(char::REPLACEMENT_CHARACTER));
+    let scope = if quoted.is_empty() || unnameable {
         String::new()
     } else {
         format!(" -- {}", quoted.join(" "))
@@ -1407,8 +1423,8 @@ fn blocked(plan: &rules::MergedReconciliation, finding: &str, paths: &[String]) 
          If approved work is missing, open a follow-up Task that restores it from the approved \
          commit. If the merge holds every approved path unchanged, Reconcile merged delivery can \
          finish this Task. Otherwise this merge cannot be acknowledged, and while it is held the \
-         Task cannot be moved to Done either: it stays in PR Created, and its branch and its \
-         Checkout are kept.",
+         Task cannot be moved to Done either: it keeps its current status, its branch and its \
+         Checkout.",
         plan.base_commit, plan.merged_head
     )
 }
@@ -1617,7 +1633,8 @@ async fn follow_up_deleted(
             continue;
         }
         // With `-m`, a merge is compared with each of its parents.
-        let dropped = restack::git_text(
+        // Read as entries: a name may be only whitespace.
+        let dropped = restack::git_entries_bytes(
             repo,
             &[
                 NO_REPLACE,
@@ -1625,6 +1642,7 @@ async fn follow_up_deleted(
                 "diff-tree",
                 "-r",
                 "-m",
+                "-z",
                 "--no-commit-id",
                 "--no-renames",
                 "--diff-filter=D",
@@ -1695,7 +1713,10 @@ async fn refuse_full_reversions(
             &format!(
                 "The merge has {} exactly as the Task's base did, so none of the approved change \
                  there is in it. The approved work may have been reverted, or a file the Task \
-                 added may have been renamed or moved later; SlashIt cannot tell the two apart.",
+                 added may have been renamed or moved later; SlashIt cannot tell the two apart. An \
+                 `intentional_removals` entry does not clear this: it covers only a file the \
+                 approval added that ordinary follow-ups on the Task branch deleted (not an \
+                 integration merge), while other approved work remains.",
                 named(&refused)
             ),
             &refused,
@@ -1860,7 +1881,7 @@ async fn prove_delivery(
     let composer = Composer::new(repo).await?;
     let (code, out, stderr) = composer.compose(None, parent, head).await?;
     let composed = match code {
-        Some(0) => out.lines().next().unwrap_or_default().to_string(),
+        Some(0) => out.first().cloned().unwrap_or_default(),
         Some(1) => {
             let paths = conflicted_paths(&out);
             return Err(blocked(
@@ -1896,7 +1917,7 @@ async fn prove_delivery(
         let task_base = plan.base_commit.as_str();
         let (code, out, stderr) = composer.compose(Some(task_base), parent, head).await?;
         let doubtful = match code {
-            Some(0) => match out.lines().next().unwrap_or_default() {
+            Some(0) => match out.first().map(String::as_str).unwrap_or_default() {
                 tree if tree == proof.integrated_tree => None,
                 tree => Some(composer.differing(tree, &proof.integrated_tree).await?),
             },

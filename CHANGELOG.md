@@ -35,6 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Acknowledging a merged pull request is no longer refused as a possible revert
   when the base branch only added more copies of a line that the approved change
   had removed, or merged an older side branch that never had that line.
+- A Task in Human Review whose merged pull request is held unverified can no
+  longer be closed as "without merging", which removed its checkout.
 
 ## [0.0.5]
 
