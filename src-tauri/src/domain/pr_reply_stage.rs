@@ -268,6 +268,7 @@ mod tests {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            question_answered: false,
         }
     }
 

@@ -1627,6 +1627,17 @@ fn carry_forward_reanalysis_lifecycle(
         let Some(fresh) = comments.iter().find(|c| c.id == Some(cid)) else {
             continue;
         };
+        // A person's answer to a question stands for the text it answered. It
+        // is not approved: the fresh analysis may propose another change.
+        if prev_item.question_answered
+            && prior
+                .comment_for(cid)
+                .is_some_and(|used| used.fingerprint() == fresh.fingerprint())
+        {
+            item.decision = prev_item.decision.clone();
+            item.question_answered = true;
+            item.approved = false;
+        }
         // A PR-level POST that may have landed stays held until the person
         // accepts it. It is kept whatever the edit did to the text: the edit
         // changes what a fix was made from, not whether the POST reached GitHub.
@@ -1897,10 +1908,11 @@ fn record_attestation(
 }
 
 /// The stored plan with only the sent copy's overrides, and its decisions on
-/// stored Question items, taken from it. The copy must be the stored analysis
+/// stored questions, answered or not, taken from it. The copy must be the stored analysis
 /// at the stored revision, and a delivered fix's override cannot change
-/// ([`refuse_stale_analysis`]). A changed override or decision clears that
-/// item's approval; only Apply and Discuss record one.
+/// ([`refuse_stale_analysis`]), nor can the answer it was made from. A changed
+/// override or decision clears that item's approval; only Apply and Discuss
+/// record one.
 fn with_saved_instructions(
     stored: &PrReviewPlan,
     sent: &PrReviewPlan,
@@ -1914,8 +1926,20 @@ fn with_saved_instructions(
         }
     }
     stamp_human_edit_revision(stored, &mut saved);
-    for (item, sent_item) in saved.items.iter_mut().zip(&sent.items) {
-        if item.decision == PrReviewDecision::Question && sent_item.decision != item.decision {
+    let delivered = delivery_view(stored);
+    for ((item, sent_item), recorded) in
+        saved.items.iter_mut().zip(&sent.items).zip(&delivered.items)
+    {
+        let question = item.decision == PrReviewDecision::Question;
+        if (question || item.question_answered) && sent_item.decision != item.decision {
+            if !question && fix_delivered(recorded) {
+                return Err(
+                    "A fix for this item was already made, so its answer can no longer be \
+                     changed. Nothing was changed."
+                        .to_string(),
+                );
+            }
+            item.question_answered = sent_item.decision != PrReviewDecision::Question;
             item.decision = sent_item.decision.clone();
             item.approved = false;
             // A copy that still shows the question must not put it back.
@@ -2265,6 +2289,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.last_agent_summary = None;
         item.last_error = None;
         item.reply_comment_id = None;
+        item.question_answered = false;
     }
     content
 }
@@ -2405,9 +2430,15 @@ fn fix_delivered(item: &PrReviewItem) -> bool {
     item.fix_done || item.fix_commit.is_some() || item.fix_effect.is_some()
 }
 
-/// Records, on a copy that passed [`refuse_stale_analysis`], that it changes
-/// the stored overrides: the next copy must carry the new revision.
+/// Records on a copy that passed [`refuse_stale_analysis`] what a person
+/// changed in it: which decisions answer a question, and, for changed
+/// overrides, the revision the next copy must carry.
 fn stamp_human_edit_revision(stored: &PrReviewPlan, sent: &mut PrReviewPlan) {
+    for (stored_item, sent_item) in stored.items.iter().zip(&mut sent.items) {
+        sent_item.question_answered = (stored_item.question_answered
+            || stored_item.decision == PrReviewDecision::Question)
+            && sent_item.decision != PrReviewDecision::Question;
+    }
     let changed = stored
         .items
         .iter()
@@ -6260,6 +6291,7 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            question_answered: false,
             fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
@@ -14549,6 +14581,7 @@ mod tests {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            question_answered: false,
             fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
@@ -14638,6 +14671,7 @@ mod tests {
             reply_uncertain: false,
             pr_reply_text: Some("addressed the original wording".to_string()),
             reply_comment_id: Some(555),
+            question_answered: false,
             fix_test_evidence: None,
             ..fresh_item(cid)
         }
@@ -14915,6 +14949,58 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_answer_can_change_until_its_fix_is_made() {
+        let mut question = fresh_item(1);
+        question.decision = PrReviewDecision::Question;
+        let stored = prior_plan(vec![question], vec![comment_text(1, "a", None)], None, vec![]);
+        let answer = |plan: &PrReviewPlan, decision: PrReviewDecision| {
+            let mut sent = plan.clone();
+            sent.items[0].decision = decision;
+            // The frontend does not carry the record.
+            sent.items[0].question_answered = false;
+            with_saved_instructions(plan, &sent)
+        };
+
+        let mut saved = answer(&stored, PrReviewDecision::Fix).unwrap();
+        for next in [
+            PrReviewDecision::Skip,
+            PrReviewDecision::Fix,
+            PrReviewDecision::Question,
+            PrReviewDecision::Skip,
+        ] {
+            saved = answer(&saved, next.clone()).unwrap();
+            assert_eq!(saved.items[0].decision, next);
+            assert_eq!(
+                saved.items[0].question_answered,
+                next != PrReviewDecision::Question
+            );
+        }
+
+        let mut made = answer(&stored, PrReviewDecision::Fix).unwrap();
+        made.items[0].fix_done = true;
+        let err = answer(&made, PrReviewDecision::Skip).unwrap_err();
+        assert!(err.contains("already made"), "{err}");
+    }
+
+    #[test]
+    fn reanalysis_keeps_an_answer_only_while_the_comment_is_unchanged() {
+        let text = comment_text(42, "a", None);
+        let mut answered = fresh_item(42);
+        answered.decision = PrReviewDecision::Skip;
+        answered.question_answered = true;
+        let prior = prior_plan(vec![answered], vec![text.clone()], None, vec![]);
+
+        for (comment, kept) in [(text, true), (comment_text(42, "b", None), false)] {
+            let mut fresh = fresh_item(42);
+            fresh.decision = PrReviewDecision::Question;
+            let mut items = vec![fresh];
+            carry_forward_reanalysis_lifecycle(&mut items, &prior, &[comment]);
+            assert_eq!(items[0].question_answered, kept);
+            assert_eq!(items[0].decision == PrReviewDecision::Skip, kept);
+        }
+    }
+
+    #[test]
     fn a_stale_copy_cannot_save_or_clear_an_override() {
         let base = prior_plan(
             vec![fresh_item(42)],
@@ -14981,6 +15067,7 @@ mod tests {
         let prev_item = PrReviewItem {
             pr_reply_text: Some("Thanks, fixed in the latest commit.".to_string()),
             reply_comment_id: Some(9999),
+            question_answered: false,
             fix_test_evidence: None,
             last_agent_summary: Some("agent report".to_string()),
             ..fixed_and_replied(42)
@@ -15147,6 +15234,7 @@ mod tests {
         let prev_item = PrReviewItem {
             pr_reply_text: Some("stale text".to_string()),
             reply_comment_id: Some(1),
+            question_answered: false,
             fix_test_evidence: None,
             ..fixed_and_replied(7)
         };
@@ -16614,6 +16702,7 @@ mod review_plan_provenance {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            question_answered: false,
             fix_test_evidence: None,
         }
     }

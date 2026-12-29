@@ -2275,6 +2275,12 @@ pub struct PrReviewItem {
     /// can PATCH the existing comment instead of duplicating it.
     #[serde(default)]
     pub reply_comment_id: Option<u64>,
+    /// True while `decision` is a person's answer to a question the analysis
+    /// asked. Such an answer can be saved again until its fix is made, and
+    /// re-analysis keeps it while the comment is unchanged. Only the backend
+    /// sets it, from the stored plan; a sent copy's value is ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub question_answered: bool,
 }
 
 /// The checkout's tree before and after one fix agent ran.

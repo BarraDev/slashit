@@ -1320,6 +1320,7 @@ mod orchestration {
                 last_error: None,
                 pr_reply_text: None,
                 reply_comment_id: None,
+                question_answered: false,
                 fix_test_evidence: None,
             };
             let plan = PrReviewPlan {

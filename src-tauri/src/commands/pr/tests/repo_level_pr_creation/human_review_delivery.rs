@@ -527,6 +527,13 @@ mod agent_delivery {
         // The branch is deleted: nothing can authorize the request.
         git(&fx.repo.checkout, &["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
         assert!(listed(&fx).await.is_empty());
+        let drawer = crate::commands::agent_requests::requests(&fx.state, fx.task_id)
+            .await
+            .expect("requests");
+        assert_eq!(
+            drawer[0].state,
+            crate::domain::agent_request::RequestState::Invalidated
+        );
         fx.move_branch(&fx.commit);
         assert_eq!(listed(&fx).await, [(fx.task_id, id)]);
         fx.amend(|t| t.status = TaskStatus::Backlog).await;

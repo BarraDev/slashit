@@ -87,14 +87,9 @@ fn find(task: &Task, request_id: Uuid) -> Result<&AgentRequest, String> {
         .ok_or_else(|| "This task has no such request.".to_string())
 }
 
-/// The branch tip for a read, which must not change the repository. `None` when
-/// it cannot be read in time.
-async fn shown_tip(state: &crate::AppState, task_id: Uuid) -> Option<String> {
-    read_tip(state, task_id).await.ok()?
-}
-
-/// [`shown_tip`], keeping a branch that does not exist (`Ok(None)`) apart from
-/// one that could not be read (`Err`).
+/// The branch tip for a read, which must not change the repository. A branch
+/// that does not exist (`Ok(None)`) is kept apart from one that could not be
+/// read in time (`Err`).
 async fn read_tip(state: &crate::AppState, task_id: Uuid) -> Result<Option<String>, String> {
     tokio::time::timeout(COVERAGE_READ_BOUND, task_branch_tip_read_only(state, task_id))
         .await
@@ -509,7 +504,9 @@ fn check_usable(request: &AgentRequest, task: &Task) -> Result<(), String> {
     Err(why.to_string())
 }
 
-/// The requests filed for a task, oldest first. Reads only.
+/// The requests filed for a task, oldest first. Reads only. A request that is
+/// still open when its branch no longer exists is reported as invalidated, as
+/// it cannot be authorized or used.
 pub(crate) async fn requests(
     state: &crate::AppState,
     task_id: Uuid,
@@ -518,8 +515,20 @@ pub(crate) async fn requests(
     if task.agent_requests.is_empty() {
         return Ok(Vec::new());
     }
-    let tip = shown_tip(state, task_id).await;
-    Ok(task.agent_requests.iter().map(|r| view(&task, r, tip.as_deref())).collect())
+    let read = read_tip(state, task_id).await;
+    let gone = matches!(read, Ok(None));
+    let tip = read.ok().flatten();
+    Ok(task
+        .agent_requests
+        .iter()
+        .map(|r| {
+            let mut shown = view(&task, r, tip.as_deref());
+            if gone && shown.state.is_open() {
+                shown.state = RequestState::Invalidated;
+            }
+            shown
+        })
+        .collect())
 }
 
 /// Serialized bytes one review answer carries for retained feedback: the
