@@ -774,6 +774,7 @@ pub struct ReviewRecordStatus {
     pub tip: Option<String>,
     pub tip_error: Option<String>,
     pub record: Option<ReviewRecord>,
+    pub section: Option<String>,
 }
 
 pub async fn get_task_review_record(task_id: String) -> Result<ReviewRecordStatus, String> {

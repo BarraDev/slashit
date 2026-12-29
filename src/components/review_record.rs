@@ -7,6 +7,7 @@ use leptos::task::spawn_local;
 use uuid::Uuid;
 
 use crate::models::Task;
+use crate::services::clipboard_service::write_text;
 use crate::services::pr_service::{
     attach_task_review_record, get_task_review_record, ReviewRecordStatus,
 };
@@ -120,6 +121,8 @@ pub fn ReviewRecordPanel(
                     status.try_update(|s| {
                         if let Some(s) = s {
                             s.record = Some(record);
+                            // The old record's, until the read below answers.
+                            s.section = None;
                         }
                     });
                 }
@@ -131,12 +134,23 @@ pub fn ReviewRecordPanel(
             load();
         });
     };
+    let section = move || status.with(|s| s.as_ref().and_then(|s| s.section.clone()));
+    let copy = move |_| {
+        let (Some(text), Some(commit)) = (section(), recorded()) else { return };
+        spawn_local(async move {
+            let outcome = match write_text(&text).await {
+                Ok(()) => format!("Copied the section for {}.", short(&commit)),
+                Err(e) => format!("The section was not copied: {e}."),
+            };
+            result.try_set(Some(outcome));
+        });
+    };
     view! {
         <details data-testid="review-record" class="rounded-lg border border-white/10 bg-white/[0.03] p-3">
             <summary class="text-xs font-semibold uppercase tracking-wide text-white/50">"Async-safety review record"</summary>
             <div class="space-y-2 pt-2">
                 <p class="text-xs text-white/50">
-                    "Paste the record in the format of docs/engineering/async-safety.md. A new pull request for that commit carries it. The description of an existing pull request is not changed, so add it there by hand. Attaching it approves nothing."
+                    "Paste the record in the format of docs/engineering/async-safety.md. A new pull request for that commit carries it. The description of an existing pull request is not changed, so copy the section and add it there by hand. Attaching it approves nothing."
                 </p>
                 <p data-testid="review-record-state" class="text-xs text-white/70">
                     {move || match (recorded(), tip()) {
@@ -179,6 +193,15 @@ pub fn ReviewRecordPanel(
                             None => "No commit to attach to".to_string(),
                         }}
                     </button>
+                    <Show when=move || section().is_some()>
+                        <button
+                            data-testid="review-record-copy"
+                            class="px-3 py-1.5 rounded-lg text-sm bg-white/5 text-white/80 hover:bg-white/10"
+                            on:click=copy
+                        >
+                            {move || format!("Copy section for {}", short(&recorded().unwrap_or_default()))}
+                        </button>
+                    </Show>
                 </div>
                 {move || result.get().map(|m| view! { <p data-testid="review-record-result" role="status" class="text-xs text-white/70">{m}</p> })}
                 {move || read_error.get().map(|m| view! { <p role="alert" class="text-xs text-amber-200/80">{m}</p> })}

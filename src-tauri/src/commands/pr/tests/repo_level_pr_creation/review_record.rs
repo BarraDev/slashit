@@ -149,7 +149,8 @@ async fn an_earlier_commits_record_is_not_relabelled_and_private_locations_are_r
     assert!(refusal.contains("earlier commit"), "{refusal}");
     let private = complete().replacen("stated", "see slashit-private/notes", 1);
     let refusal = attach(private).await.expect_err("private location");
-    assert!(refusal.contains("private location"), "{refusal}");
+    assert!(refusal.contains("private location, \"slashit-private\""), "{refusal}");
+    assert!(refusal.starts_with("Line 1 "), "{refusal}");
     assert_eq!(attached(&app, id).map(|r| r.commit), Some(earlier));
 }
 
@@ -474,6 +475,39 @@ async fn an_existing_pull_request_is_not_edited_and_the_missing_record_is_report
         panic!("one notice: {notices:?}");
     };
     assert!(notice.contains(URL) && notice.contains(&tip), "{notice}");
+}
+
+/// What the panel copies, pasted below an existing description with the line
+/// endings GitHub's editor saves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pasted_section_reads_back_as_confirmed() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let (app, id, _tmp) = seeded(&repo).await;
+    let state = app.state::<crate::AppState>();
+    store(&state, id, &record_for(&tip));
+    let section = get_task_review_record(app.state(), id.to_string())
+        .await
+        .expect("status")
+        .section
+        .expect("a section to copy");
+    let body = format!("Written by hand.\n\n{section}\n").replace('\n', "\r\n");
+    let views = tempfile::tempdir().expect("tempdir");
+    let view = views.path().join("view.json");
+    std::fs::write(&view, view_answer(&tip, &body)).unwrap();
+    let mock = mock_with_existing_pr(vec![(
+        format!("pr view {URL} --json headRefOid,body"),
+        format!("cat '{}'", view.display()),
+    )]);
+    let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+    state.set_event_sink(sink.clone());
+
+    create_pr_inner(&state, &id.to_string()).await.expect("link");
+
+    assert!(mock.read_log().contains("headRefOid,body"), "read back");
+    let notices = omitted_notices(&sink);
+    assert!(notices.is_empty(), "{notices:?}");
 }
 
 /// `gh` listing [`URL`] as the branch's open pull request, with `answers`.

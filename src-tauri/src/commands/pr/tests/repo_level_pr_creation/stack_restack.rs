@@ -2899,7 +2899,6 @@ mod published {
         let err = p.restack().await.expect_err("lease");
         let other = moved.lock().unwrap().clone();
         assert!(err.contains("did not overwrite origin"), "{err}");
-        assert!(err.contains(&other), "what origin was read to hold: {err}");
         assert_eq!(p.remote_child().as_deref(), Some(other.as_str()));
         assert_eq!(
             p.republish_backup().as_deref(),
@@ -2909,10 +2908,10 @@ mod published {
     }
 
     /// The remote applies the push and its connection then drops, so the push
-    /// fails although it landed. Origin holding exactly the restacked commit
-    /// is what says so.
+    /// fails although it landed. The restack stays pending, and the record of
+    /// the replaced commit is reported all the same.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_push_that_landed_and_reported_a_failure_is_read_back_and_finished() {
+    async fn a_push_that_landed_and_reported_a_failure_still_reports_the_record() {
         let _guard = PATH_LOCK.lock().await;
         let p = published(Spec::new(Landing::Squash), "task-parent").await;
         // Run by `receive-pack` once the ref has moved; its parent is that
@@ -2927,11 +2926,33 @@ mod published {
             ),
         );
 
-        let outcome = p.restack().await.expect("the landed push is finished");
+        let approved = p.landed.child_tip.clone();
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: approved.clone(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        p.state.storage.save_review_record(p.task_id, &record).unwrap();
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        p.state.set_event_sink(sink.clone());
+
+        let error = p.restack().await.expect_err("the push reported a failure");
 
         assert!(ran.exists(), "the push went through the hook");
-        assert_eq!(p.remote_child().as_deref(), Some(outcome.new_tip.as_str()));
-        assert_eq!(p.pr_base(), "main");
+        let pushed = p.remote_child().expect("the branch is on origin");
+        assert_ne!(pushed, approved);
+        assert!(error.contains(&pushed), "{error}");
+        assert!(p.task().await.pending_republish.is_some());
+        let told = sink
+            .recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .count();
+        assert_eq!(told, 1);
+
+        std::fs::remove_file(&hook).unwrap();
+        let outcome = p.restack().await.expect("the retry finishes it");
+        assert_eq!(outcome.new_tip, pushed);
         assert!(p.task().await.pending_republish.is_none());
     }
 

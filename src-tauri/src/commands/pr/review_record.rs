@@ -20,10 +20,14 @@ const BODY_LIMIT: usize = 65_536;
 /// Told to the person when a record is not confirmed in a pull request.
 const OMITTED_EVENT: &str = "pr-review-record-omitted";
 
-/// Whether the record's text names a private location of the repository it
-/// would be published from.
-fn names_private_location(record: &ReviewRecord, repo_dir: &str, task: &Task) -> bool {
-    description::private_markers(repo_dir, task).iter().any(|m| record.text.contains(m.as_str()))
+/// The first line of the record that names a private location of the repository
+/// it would be published from, counted from 1, and the text that matched.
+fn private_location(record: &ReviewRecord, repo_dir: &str, task: &Task) -> Option<(usize, String)> {
+    let markers = description::private_markers(repo_dir, task);
+    record.text.lines().enumerate().find_map(|(index, line)| {
+        let found = markers.iter().filter(|m| line.contains(m.as_str()));
+        found.max_by_key(|m| m.len()).map(|m| (index + 1, m.clone()))
+    })
 }
 
 /// The new pull request's description with the record, or why it is left out.
@@ -34,7 +38,7 @@ pub(super) fn add_to_new_body(
     repo_dir: &str,
     task: &Task,
 ) -> Result<String, String> {
-    if names_private_location(record, repo_dir, task) {
+    if private_location(record, repo_dir, task).is_some() {
         return Err("it names a private location".to_string());
     }
     let updated = record.append_to(body);
@@ -133,10 +137,10 @@ async fn unconfirmed(
     }
     let task = state.task.tasks.read().await.get(&task_id).cloned();
     let advice = match task {
-        Some(task) if names_private_location(record, repo_dir, &task) => {
+        Some(task) if private_location(record, repo_dir, &task).is_some() => {
             "The record names a private location, so do not add it as it is."
         }
-        _ => "Add it by hand.",
+        _ => "Add it by hand: the Task's review record panel copies the section to paste.",
     };
     Some(format!(
         "its description does not carry the async-safety review record for its head {commit}. \
@@ -171,6 +175,9 @@ pub struct ReviewRecordStatus {
     /// Why the tip could not be read, which is not the same as having none.
     pub tip_error: Option<String>,
     pub record: Option<ReviewRecord>,
+    /// The record as a pull request description has to carry it, for adding by
+    /// hand.
+    pub section: Option<String>,
 }
 
 /// The Task's record and the branch tip it would have to be for. Reads only.
@@ -192,7 +199,8 @@ async fn status(state: &crate::AppState, task_id: Uuid) -> Result<ReviewRecordSt
         Ok(tip) => (tip, None),
         Err(e) => (None, Some(e)),
     };
-    Ok(ReviewRecordStatus { tip, tip_error, record })
+    let section = record.as_ref().map(ReviewRecord::section);
+    Ok(ReviewRecordStatus { tip, tip_error, record, section })
 }
 
 /// Store the record for `commit`, which must be what the Task's branch is at.
@@ -229,10 +237,11 @@ async fn attach(
         text,
         attached_at: chrono::Utc::now(),
     };
-    if names_private_location(&record, &dir, &task) {
-        return Err("The review record names a private location, and it is published. Remove it \
-                    and attach again."
-            .to_string());
+    if let Some((line, matched)) = private_location(&record, &dir, &task) {
+        return Err(format!(
+            "Line {line} of the review record names a private location, \"{matched}\", and the \
+             record is published. Remove it and attach again."
+        ));
     }
     let tip = branch_tip_read_bounded(&dir, &branch, COVERAGE_READ_BOUND).await?;
     if tip.as_deref() != Some(commit) {

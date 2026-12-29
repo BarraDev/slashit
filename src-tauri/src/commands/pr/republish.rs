@@ -921,20 +921,15 @@ async fn advance_steps(
             {
                 // A failed push may still have landed. Only origin holding
                 // exactly the restacked commit says that it did.
-                match pushed_branch_head(&ctx.working_dir, branch).await {
-                    Ok(Some(head)) if head == rewritten => eprintln!(
-                        "[pr] the push of {branch} reported a failure, but origin is at \
-                         {rewritten}: {failure}"
-                    ),
-                    read => {
-                        return Err(push_failure(
-                            branch,
-                            &pending.previous_tip,
-                            &failure,
-                            read,
-                        ))
-                    }
+                let head = pushed_branch_head(&ctx.working_dir, branch).await;
+                if matches!(&head, Ok(Some(head)) if *head == rewritten) {
+                    *landed = Some(rewritten.clone());
+                    return Err(format!(
+                        "The push of {branch} reported a failure ({failure}), but origin is at \
+                         {rewritten}. The restack's record is kept; run it again to finish."
+                    ));
                 }
+                return Err(failure);
             }
         }
         other => {
@@ -1100,7 +1095,7 @@ async fn replay_failure(
 
 /// `git push --force-with-lease=refs/heads/<branch>:<expected>`: the remote
 /// branch is replaced only while it is exactly `expected`. A refusal is
-/// returned as it is and never retried against a newly observed tip.
+/// reported as it is and never retried against a newly observed tip.
 async fn push_with_lease(working_dir: &str, branch: &str, expected: &str) -> Result<(), String> {
     let branch = checked_task_branch(branch)?;
     ensure_jj_not_disabled(working_dir)?;
@@ -1130,30 +1125,12 @@ async fn push_with_lease(working_dir: &str, branch: &str, expected: &str) -> Res
     run_cmd("git", &git_args, working_dir)
         .await
         .map(|_| ())
-}
-
-/// What to say about a failed push, from what origin was then read to hold.
-fn push_failure(
-    branch: &str,
-    expected: &str,
-    failure: &str,
-    read: Result<Option<String>, String>,
-) -> String {
-    match read {
-        Ok(Some(head)) if head == expected => format!(
-            "SlashIt did not overwrite origin's {branch}: it could not be updated ({failure}). \
-             It is still at {expected}."
-        ),
-        Ok(head) => format!(
-            "SlashIt did not overwrite origin's {branch}: the push failed ({failure}), and it is \
-             now at {}, not at the restacked commit.",
-            head.as_deref().unwrap_or("nothing (the branch is gone)")
-        ),
-        Err(e) => format!(
-            "The push of {branch} failed ({failure}), and origin could not be read back ({e}), so \
-             it is not known whether it landed. The restack's record is kept; run it again."
-        ),
-    }
+        .map_err(|e| {
+            format!(
+            "SlashIt did not overwrite origin's {branch}: it is no longer at {expected}, the tip \
+             that was approved, or could not be updated ({e}). Nothing on origin was changed."
+        )
+        })
 }
 
 /// Make the pull request's base the default branch: read it, edit it only if it
