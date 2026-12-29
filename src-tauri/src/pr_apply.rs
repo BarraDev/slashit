@@ -140,6 +140,13 @@ impl PrApplyOperations {
                 op.total = event.total;
                 Some(PrApplyItemState::Running)
             }
+            // Already fixed and replied to: nothing ran for it.
+            "item_skipped" => {
+                if let Some(id) = event.comment_id {
+                    op.items.remove(&id);
+                }
+                None
+            }
             "item_succeeded" => Some(PrApplyItemState::Succeeded),
             "item_failed" => Some(PrApplyItemState::Failed(
                 event.message.clone().unwrap_or_else(|| "failed".to_string()),
@@ -264,6 +271,18 @@ mod tests {
         let attempt = operations.get(task).expect("running").attempt_id;
         assert_ne!(attempt, done.attempt_id);
         drop(next);
+    }
+
+    #[test]
+    fn a_skipped_item_is_not_left_shown_as_running() {
+        let operations = PrApplyOperations::default();
+        let task = Uuid::new_v4();
+        let run = operations.begin(task, false, &plan()).expect("begin");
+        run.record()(&event("item_started", 7));
+        run.record()(&event("item_skipped", 7));
+        let shown = operations.get(task).expect("running");
+        assert_eq!(shown.outcome, None);
+        assert!(!shown.items.contains_key(&7));
     }
 
     #[test]

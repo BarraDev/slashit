@@ -1877,6 +1877,10 @@ fn PrReviewModal(
                 }
                 Err(e) => {
                     let msg = format!("Apply did not succeed: {}", e);
+                    // There is no new result to show in place of the last one.
+                    if dialog.shows(opening) {
+                        last_apply.set(previous_apply);
+                    }
                     dialog.report_failure(opening, msg.clone());
                     toast::error(msg);
                 }
