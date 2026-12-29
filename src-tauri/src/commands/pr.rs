@@ -4368,6 +4368,27 @@ async fn linked_pr_head(
     Ok(LinkedPrHead { destination, tip })
 }
 
+/// The recovered commits `plan` holds that a push of `commit` would publish. One whose
+/// place cannot be told counts as published by it.
+async fn carried_recovered_commits(
+    working_dir: &str,
+    plan: &PrReviewPlan,
+    commit: &str,
+) -> Result<Vec<String>, String> {
+    let git_dir = git_read_dir(working_dir).await?;
+    let dir = std::path::Path::new(&git_dir);
+    let mut carried = Vec::new();
+    for held in plan.held_recovered_commits() {
+        // A commit this repository does not have is in no history it can push.
+        let elsewhere = matches!(crate::worktree::restack::has_commit(dir, &held).await, Ok(false))
+            || matches!(is_real_ancestor(working_dir, &held, commit).await, Ok(false));
+        if !elsewhere {
+            carried.push(held);
+        }
+    }
+    Ok(carried)
+}
+
 /// Whether pushing exactly `commit` would publish a recovered fix commit
 /// ([`PrReviewPlan::recovered_commits`]), whether or not an item still names it, that
 /// no person published. `Err` says why the push is held.
@@ -4384,17 +4405,7 @@ async fn check_recovered_ancestors(
     commit: &str,
     stop: Stop<'_>,
 ) -> Result<Option<LinkedPrHead>, String> {
-    let git_dir = git_read_dir(working_dir).await?;
-    let dir = std::path::Path::new(&git_dir);
-    let mut carried = Vec::new();
-    for held in plan.held_recovered_commits() {
-        // A commit this repository does not have is in no history it can push.
-        let elsewhere = matches!(crate::worktree::restack::has_commit(dir, &held).await, Ok(false))
-            || matches!(is_real_ancestor(working_dir, &held, commit).await, Ok(false));
-        if !elsewhere {
-            carried.push(held);
-        }
-    }
+    let carried = carried_recovered_commits(working_dir, plan, commit).await?;
     if carried.is_empty() {
         return Ok(None);
     }
@@ -4453,16 +4464,27 @@ fn owed_a_push(plan: &PrReviewPlan) -> Vec<usize> {
         .collect()
 }
 
-/// Whether Auto-push would refuse to publish what `plan` owes, because the change of a
-/// fix is not found in the commit it would push ([`refuse_unproven_fixes`]). Applying
-/// again changes nothing about that; a new fix commit may.
-async fn auto_push_is_held(working_dir: &str, plan: &PrReviewPlan) -> bool {
+/// Whether Auto-push would refuse to publish the committed fixes `plan` owes, for a
+/// reason that applying again does not change. These are the refusals of Apply's own push:
+/// the Task awaits its Human Review decision (`awaits_review`), the fix commits are not on
+/// one line of history, the push would carry a recovered commit, or the change of a fix is
+/// not found in the commit ([`refuse_unproven_fixes`]).
+///
+/// `plan` no longer holds the recovered commits that the linked pull request's head was
+/// just seen to have ([`PrReviewPlan::release_recovered_commits`]), so any it still holds
+/// is one [`check_recovered_ancestors`] refuses.
+async fn auto_push_is_held(working_dir: &str, plan: &PrReviewPlan, awaits_review: bool) -> bool {
     let mut owed = owed_a_push(plan);
     owed.retain(|&idx| plan.items[idx].fix_uncommitted);
-    match owed_push_commit(working_dir, plan, &owed).await {
-        Ok(commit) => refuse_unproven_fixes(working_dir, plan, &owed, &commit).await.is_err(),
-        Err(_) => false,
+    if owed.is_empty() {
+        return false;
     }
+    if awaits_review {
+        return true;
+    }
+    let Ok(commit) = owed_push_commit(working_dir, plan, &owed).await else { return true };
+    !matches!(carried_recovered_commits(working_dir, plan, &commit).await, Ok(c) if c.is_empty())
+        || refuse_unproven_fixes(working_dir, plan, &owed, &commit).await.is_err()
 }
 
 /// Refuses unless the change of every fix in `owed` is found in `commit`, the commit an
@@ -5137,8 +5159,8 @@ pub struct ReconciledPrReview {
     pub refusal: Option<String>,
     /// Which fix commits the Task's publication record is also about.
     pub publication_history: Option<PublicationHistory>,
-    /// Auto-push would push none of the committed fixes of this plan, because one of them
-    /// is not found in the commit it would push. Only Publish to PR delivers them.
+    /// Auto-push would push none of the committed fixes of this plan, and applying again
+    /// does not change that ([`auto_push_is_held`]).
     pub auto_push_held: bool,
 }
 
@@ -5278,7 +5300,15 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         Some(record) => Some(publication_history(&working_dir, &settled, &record.commit).await),
         None => None,
     };
-    let auto_push_held = auto_push_is_held(&working_dir, &settled).await;
+    // The review decision may have been made while the remote was read.
+    let awaits_review = state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_uuid)
+        .is_some_and(|now| now.unapproved_human_review_delivery_refusal().is_some());
+    let auto_push_held = auto_push_is_held(&working_dir, &settled, awaits_review).await;
     // A plan whose last write failed is in memory alone, so it is written again even
     // when this read changes nothing: success here says the plan is on disk.
     let to_record = settled != stored || state.storage.review_plan_save_owed(task_uuid);

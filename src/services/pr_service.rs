@@ -419,8 +419,9 @@ pub struct ReconciledPrReview {
     /// Which fix commits the Task's publication record is also about.
     #[serde(default)]
     pub publication_history: Option<crate::models::task::PublicationHistory>,
-    /// Auto-push would push none of the committed fixes: one of them is not found in
-    /// the commit it would push. Only Publish to PR delivers them.
+    /// Auto-push would push none of the committed fixes, and applying again does not
+    /// change that: the Task awaits its Human Review decision, or the commit it would
+    /// push is one only a person may publish.
     #[serde(default)]
     pub auto_push_held: bool,
 }

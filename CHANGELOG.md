@@ -35,7 +35,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   as delivered. Content that cannot be compared as text counts only when it is
   exactly what the fix left. Auto-push pushes nothing while the change of a fix it
   would publish cannot be found for certain in the commit; review that commit and
-  use Publish to PR. Apply is not offered again for a push that would be refused.
+  use Publish to PR.
+- Apply is not offered again only to push committed fixes when Auto-push would
+  refuse that push: a change is not found in the commit, a fix commit whose
+  record was lost is under it, the fix commits are not on one line of history, or
+  the Task is in Human Review and not approved.
 - In a Jujutsu repository that is not colocated with Git, whether a fix is on the
   pull request is read from the Git repository behind it, never from another Git
   repository around it. When that repository cannot be found, nothing is claimed.

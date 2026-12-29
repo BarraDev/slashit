@@ -12986,10 +12986,113 @@ async fn auto_push_never_publishes_the_ancestors_of_a_recovered_fix_commit() {
     assert!(plan.items[1].fix_commit.is_some() && !plan.items[1].fix_commit_recovered, "{plan:?}");
     assert!(!newer.pushed, "{newer:?}");
     assert_eq!(repo.remote_has_branch("task-branch"), None, "nor does a newer fix carry it along");
+    // The dialog is told, so that it does not offer the newer fix for a push again.
+    assert!(auto_push_held_for(&state, &task, &plan).await);
+    let mut newer_only = plan.clone();
+    newer_only.items[0].approved = false;
+    assert!(auto_push_held_for(&state, &task, &newer_only).await, "whatever is approved");
 
     git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    assert!(!auto_push_held_for(&state, &task, &plan).await, "a person published it");
     let (after, _) = apply_on_board(&state, &task, with_item(plan, 3), &worktree, no_jj, true).await;
     assert!(after.pushed, "{after:?}");
+}
+
+/// What the dialog is told about Auto-push once `plan` is the stored one.
+async fn auto_push_held_for(state: &crate::AppState, task: &Task, plan: &PrReviewPlan) -> bool {
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone())
+        .await
+        .unwrap();
+    let read = reconcile_pr_review_fixes_inner(state, task.id).await.unwrap().unwrap();
+    assert!(read.plan.items.iter().all(|i| i.fix_commit.is_some()), "{read:?}");
+    read.auto_push_held
+}
+
+/// A committed fix of a Task that awaits its Human Review decision is not pushed by
+/// Apply, so the dialog is told that. Without that wait, and once approved, a push is owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_that_waits_for_human_review_is_reported_as_held() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    assert!(!auto_push_held_for(&state, &task, &plan).await, "the push is owed");
+
+    let waiting = {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&task.id).unwrap();
+        task.status = TaskStatus::HumanReview;
+        task.human_review.record_arrival();
+        task.clone()
+    };
+    assert!(auto_push_held_for(&state, &waiting, &plan).await);
+    let (result, plan) =
+        apply_on_board(&state, &waiting, plan, &worktree, no_jj.clone(), true).await;
+    assert!(!result.pushed && result.agent_summary.contains("have not been approved"), "{result:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), None);
+
+    let approved = {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&task.id).unwrap();
+        task.human_review.entries.push(crate::domain::task::HumanReviewEntry {
+            sequence: 1,
+            arrival: 1,
+            decision: crate::domain::task::HumanReviewDecision::Approved,
+            feedback: None,
+            decided_at: chrono::Utc::now(),
+            approved_tip: Some(git(&worktree, &["rev-parse", "task-branch"])),
+            tip_reconfirmed: false,
+        });
+        assert!(task.human_review.is_approved());
+        task.clone()
+    };
+    assert!(!auto_push_held_for(&state, &approved, &plan).await);
+    let (result, plan) = apply_on_board(&state, &approved, plan, &worktree, no_jj, true).await;
+    assert!(result.pushed, "{result:?}");
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().human_review.entries.clear();
+    assert!(!auto_push_held_for(&state, &approved, &plan).await, "nothing is left to push");
+}
+
+/// Two fix commits that a merge joined are both on the branch, and neither holds the
+/// other. Apply refuses to push them, so the dialog is told that.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix_commits_off_one_line_of_history_are_reported_as_held() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    assert!(!auto_push_held_for(&state, &task, &plan).await, "one commit is one line");
+
+    let base = git(&worktree, &["rev-parse", "HEAD~1"]);
+    git(&worktree, &["checkout", "-q", "-b", "side", &base]);
+    std::fs::write(worktree.join("side.txt"), "side\n").unwrap();
+    git(&worktree, &["add", "side.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "side"]);
+    let side = git(&worktree, &["rev-parse", "HEAD"]);
+    git(&worktree, &["checkout", "-q", "task-branch"]);
+    git(&worktree, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    let mut plan = with_item(plan, 2);
+    let item = &mut plan.items[1];
+    item.fix_done = true;
+    item.fix_uncommitted = true;
+    item.fix_effect = Some(crate::domain::task::FixEffect {
+        before_tree: git(&worktree, &["rev-parse", &format!("{base}^{{tree}}")]),
+        after_tree: git(&worktree, &["rev-parse", &format!("{side}^{{tree}}")]),
+    });
+    item.fix_commit = Some(side);
+
+    assert!(auto_push_held_for(&state, &task, &plan).await);
+    let (result, _) = apply_on_board(&state, &task, plan, &worktree, no_jj, true).await;
+    assert!(!result.pushed, "{result:?}");
+    assert!(result.push_error.is_some_and(|e| e.contains("not on one line of history")));
 }
 
 /// The comment of a recovered, unpublished fix is edited and analyzed again by the
