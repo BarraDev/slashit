@@ -635,6 +635,7 @@ pub fn Kanban(
         auto_push_ready: pr_review_auto_push_ready,
         selected_replies: pr_review_selected_replies,
         applying: pr_review_applying,
+        reattaching: RwSignal::new(false),
         generation: RwSignal::new(0_u64),
         stage_refresh: RwSignal::new(0_u64),
     };
@@ -1285,6 +1286,9 @@ struct PrReviewDialog {
     /// Whether the shown Task has an Apply or Sync in flight. The operation
     /// itself belongs to the backend; closing the dialog does not end it.
     applying: RwSignal<bool>,
+    /// Set until the opening has read the backend's Apply, which may replace
+    /// the plan, so no edit is made that it would discard.
+    reattaching: RwSignal<bool>,
     /// Advanced by every `open`. An asynchronous operation records the opening
     /// it started from, and may change the dialog only while that one is shown.
     generation: RwSignal<u64>,
@@ -1448,6 +1452,7 @@ impl PrReviewDialog {
         self.selected_replies.set(Vec::new());
         // Another Task's Apply must not lock this one.
         self.applying.set(false);
+        self.reattaching.set(true);
         self.task.set(Some(task.clone()));
         self.error.set(None);
         self.last_apply.set(task.pr_review_plan.as_ref().and_then(|p| p.last_apply.clone()));
@@ -1569,6 +1574,10 @@ fn follow_pr_apply(
             if !dialog.shows(opening) || !dialog.show.try_get_untracked().unwrap_or(false) {
                 return;
             }
+            // Cleared in the same step that applies the answer below.
+            if read.is_ok() {
+                dialog.reattaching.set(false);
+            }
             if let Ok(op) = &read {
                 if lost_watched_attempt(watched, op.as_ref().map(|op| op.attempt_id)) {
                     watched = None;
@@ -1620,6 +1629,7 @@ fn follow_pr_apply(
                 Err(_) => {
                     failed_reads += 1;
                     if failed_reads >= APPLY_READ_ATTEMPTS {
+                        dialog.reattaching.set(false);
                         return;
                     }
                 }
@@ -1697,7 +1707,12 @@ fn PrReviewModal(
     // True whenever any async PR-review operation is in flight. Used to lock
     // the modal so the user can't mutate state mid-run. Memoized so per-item
     // children can subscribe without re-computing on every signal tick.
-    let busy_memo = Memo::new(move |_| loading.get() || applying.get() || discussing.get());
+    // Reply Sync has no backend operation to reattach to, so the dialog stays
+    // open until it ends.
+    let syncing = RwSignal::new(false);
+    let busy_memo = Memo::new(move |_| {
+        loading.get() || applying.get() || discussing.get() || dialog.reattaching.get()
+    });
     let busy = move || busy_memo.get();
 
     // The review list's shape and row keys. Each changes only when the list
@@ -2031,6 +2046,7 @@ fn PrReviewModal(
         // short, gh-only catch-up but conceptually the same exclusive operation.
         error.set(None);
         applying.set(true);
+        syncing.set(true);
         let task_id = task_value.id.to_string();
         spawn_local(async move {
             match sync_pr_review_replies(task_id.clone(), approved).await {
@@ -2091,6 +2107,7 @@ fn PrReviewModal(
                     toast::error(msg);
                 }
             }
+            let _ = syncing.try_set(false);
             if dialog.shows(opening) {
                 applying.set(false);
             }
@@ -2102,7 +2119,7 @@ fn PrReviewModal(
             <div
                 class="fixed inset-0 z-[70] bg-black/60 flex items-center justify-center p-4"
                 on:click=move |_| {
-                    if !loading.get() && !discussing.get() {
+                    if !loading.get() && !discussing.get() && !syncing.get() {
                         show.set(false);
                     }
                 }
@@ -2140,7 +2157,7 @@ fn PrReviewModal(
                         <button
                             class="p-2 rounded-md hover:bg-white/10 text-white/60 transition-colors flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                             on:click=move |_| show.set(false)
-                            disabled=move || loading.get() || discussing.get()
+                            disabled=move || loading.get() || discussing.get() || syncing.get()
                             aria-label="Close"
                         >
                             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -2500,7 +2517,7 @@ fn PrReviewModal(
                             <button
                                 class="px-3 py-1.5 rounded-lg text-xs text-white/70 hover:bg-white/10 transition-colors disabled:opacity-40"
                                 on:click=on_discuss
-                                disabled=move || loading.get() || applying.get() || discussing.get() || pending_discussion_count() == 0
+                                disabled=move || busy() || pending_discussion_count() == 0
                                 title="Send Question items that have a note back to the agent for a new answer. Changes no code and posts nothing to GitHub."
                             >
                                 {move || if discussing.get() {
@@ -2540,7 +2557,7 @@ fn PrReviewModal(
                             <button
                                 class="px-3 py-1.5 rounded-lg text-xs text-white/70 hover:bg-white/10 transition-colors disabled:opacity-40"
                                 on:click=move |_| trigger_analyze(true)
-                                disabled=move || loading.get() || applying.get() || discussing.get()
+                                disabled=move || busy()
                                 title="Run the triage agent again, ignoring the cached plan"
                             >
                                 "Re-analyze"
@@ -2548,7 +2565,7 @@ fn PrReviewModal(
                             <button
                                 class="px-3 py-1.5 rounded-lg text-xs text-white/60 hover:bg-white/10 transition-colors disabled:opacity-40"
                                 on:click=move |_| show.set(false)
-                                disabled=move || discussing.get()
+                                disabled=move || discussing.get() || syncing.get()
                                 data-testid="pr-review-close"
                             >
                                 "Close"
@@ -2565,9 +2582,7 @@ fn PrReviewModal(
                                 }
                                 on:click=on_apply
                                 disabled=move || {
-                                    loading.get()
-                                        || applying.get()
-                                        || discussing.get()
+                                    busy()
                                         || !dialog.auto_push_ready.get()
                                         || approved_fix_count() == 0
                                         || nothing_to_apply()
@@ -4581,6 +4596,7 @@ mod tests {
             auto_push_ready: RwSignal::new(false),
             selected_replies: RwSignal::new(Vec::new()),
             applying: RwSignal::new(false),
+            reattaching: RwSignal::new(false),
             generation: RwSignal::new(0),
             stage_refresh: RwSignal::new(0),
         })

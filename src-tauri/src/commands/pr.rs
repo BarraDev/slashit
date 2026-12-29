@@ -2141,17 +2141,35 @@ async fn run_pr_apply(
     } else {
         PrHelperPurpose::Editing
     };
-    let (_lease, cancel_rx) = begin_pr_helper(state, task_uuid, purpose).await?;
-    if let Some(executor) = state.executor.get() {
-        executor.protect_pr_apply(task_uuid);
-    }
+    let (_lease, cancel_rx) = begin_pr_owner(state, task_uuid, purpose, true).await?;
+    // Registered before the remote is read, so a dialog reopened during that
+    // wait follows this Apply.
+    let run = state
+        .pr_applies
+        .begin(task_uuid, options.dry_run, &plan)?;
     let mut sent = plan.clone();
     sent.backfill_lifecycle_from_last_apply();
-    if !options.dry_run
-        && !sent.apply_owes_work(options.auto_push)
-        && !(options.auto_push && remote_owes_a_push(state, task_uuid, &sent).await?)
-    {
-        record_approvals(state, task_uuid, plan).await?;
+    let owes_work = if options.dry_run || sent.apply_owes_work(options.auto_push) {
+        Ok(true)
+    } else if options.auto_push {
+        remote_owes_a_push(state, task_uuid, &sent).await
+    } else {
+        Ok(false)
+    };
+    let owes_work = match owes_work {
+        Ok(owes_work) => owes_work,
+        Err(error) => return Err(finish_failed_apply(run, *cancel_rx.borrow(), error)),
+    };
+    if !owes_work {
+        match record_approvals(state, task_uuid, plan).await {
+            Ok(saved) => run.finish(
+                crate::pr_apply::PrApplyOutcome::Completed,
+                None,
+                None,
+                Some(saved),
+            ),
+            Err(error) => return Err(finish_failed_apply(run, *cancel_rx.borrow(), error)),
+        }
         return Ok(PrApplyResponse {
             result: PrReviewApplyResult {
                 applied_at: chrono::Utc::now(),
@@ -2174,9 +2192,6 @@ async fn run_pr_apply(
         });
     }
 
-    let run = state
-        .pr_applies
-        .begin(task_uuid, options.dry_run, &plan)?;
     let record = run.record();
     let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
         record(&ev);
@@ -2199,16 +2214,18 @@ async fn run_pr_apply(
                 outcome_error: error,
             })
         }
-        Err(error) => {
-            let ended = apply_outcome(cancelled, None);
-            run.finish(ended, Some(error.clone()), None, None);
-            Err(match ended {
-                crate::pr_apply::PrApplyOutcome::Cancelled => {
-                    format!("Apply was cancelled: {error}")
-                }
-                _ => error,
-            })
-        }
+        Err(error) => Err(finish_failed_apply(run, cancelled, error)),
+    }
+}
+
+/// Records an Apply that failed without a result, and returns what its caller
+/// is told.
+fn finish_failed_apply(run: crate::pr_apply::PrApplyRun, cancelled: bool, error: String) -> String {
+    let ended = apply_outcome(cancelled, None);
+    run.finish(ended, Some(error.clone()), None, None);
+    match ended {
+        crate::pr_apply::PrApplyOutcome::Cancelled => format!("Apply was cancelled: {error}"),
+        _ => error,
     }
 }
 
@@ -2262,12 +2279,13 @@ fn apply_outcome_detail(
 /// push to make, so an approval can be recorded (and its reply later posted)
 /// without doing any work again. Refused when the sent plan approves nothing
 /// the stored plan does not. The checkout and the pull request head are not
-/// read, since neither is changed. The caller holds the Task's lease.
+/// read, since neither is changed. The caller holds the Task's lease. Returns
+/// the plan as saved.
 async fn record_approvals(
     state: &crate::AppState,
     task_uuid: Uuid,
     mut plan: PrReviewPlan,
-) -> Result<(), String> {
+) -> Result<PrReviewPlan, String> {
     let task = state.task.tasks.read().await.get(&task_uuid).cloned();
     let task = task.ok_or("Task not found")?;
     let approved = |i: &crate::domain::task::PrReviewItem| {
@@ -2288,7 +2306,18 @@ async fn record_approvals(
     stamp_human_edit_revision(stored, &mut plan);
     plan.backfill_lifecycle_from_last_apply();
     plan.last_apply = stored.last_apply.clone();
-    save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, plan).await
+    // Nothing happened outside this process, so memory keeps the previous plan
+    // when the file does, and asking again saves the approvals.
+    write_review_state(
+        &state.task.tasks,
+        &state.storage,
+        task_uuid,
+        plan.clone(),
+        None,
+        UnsavedPlan::Discard,
+    )
+    .await?;
+    Ok(plan)
 }
 
 /// Whether reading the pull request's branch shows a committed fix owed a push
@@ -5603,6 +5632,26 @@ async fn save_review_state_on_task(
     plan: PrReviewPlan,
     records: Option<Vec<PrReplyRecord>>,
 ) -> Result<(), String> {
+    write_review_state(tasks, storage, task_id, plan, records, UnsavedPlan::Keep).await
+}
+
+/// What memory holds after a write that left the file unchanged.
+#[derive(PartialEq, Eq)]
+enum UnsavedPlan {
+    /// The new plan: it may record work already done outside this process.
+    Keep,
+    /// The previous plan, so that asking again writes it.
+    Discard,
+}
+
+async fn write_review_state(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    plan: PrReviewPlan,
+    records: Option<Vec<PrReplyRecord>>,
+    unsaved: UnsavedPlan,
+) -> Result<(), String> {
     let mut tasks_w = tasks.write().await;
 
     let Some(task) = tasks_w.get(&task_id) else {
@@ -5631,9 +5680,15 @@ async fn save_review_state_on_task(
         })
         .collect();
 
-    let saved = storage
-        .save_project_tasks(project_id, &staged)
-        .map_err(|e| format!("Failed to save the PR review plan for task {task_id}: {e}"));
+    let saved = storage.save_project_tasks(project_id, &staged);
+    let published = saved
+        .as_ref()
+        .map_or_else(crate::config::storage::board_write_published, |_| true);
+    let saved =
+        saved.map_err(|e| format!("Failed to save the PR review plan for task {task_id}: {e}"));
+    if !published && unsaved == UnsavedPlan::Discard {
+        return saved;
+    }
 
     // Committed to memory even when the write failed, which is the opposite of
     // what terminalization does, and deliberately so. There, memory has to
@@ -7230,12 +7285,25 @@ async fn begin_pr_helper(
     task_id: Uuid,
     purpose: crate::queue::PrHelperPurpose,
 ) -> Result<(Option<PrHelperHold>, tokio::sync::watch::Receiver<bool>), String> {
+    begin_pr_owner(state, task_id, purpose, false).await
+}
+
+/// [`begin_pr_helper`], admitted as an Apply when `apply` is set.
+async fn begin_pr_owner(
+    state: &crate::AppState,
+    task_id: Uuid,
+    purpose: crate::queue::PrHelperPurpose,
+    apply: bool,
+) -> Result<(Option<PrHelperHold>, tokio::sync::watch::Receiver<bool>), String> {
     refuse_while_republish_pending(state, task_id).await?;
     match state.executor.get() {
         Some(executor) => {
-            let lease = executor
-                .try_begin_pr_helper(task_id, purpose)
-                .await
+            let admitted = if apply {
+                executor.try_begin_pr_apply(task_id, purpose).await
+            } else {
+                executor.try_begin_pr_helper(task_id, purpose).await
+            };
+            let lease = admitted
                 .map_err(|refusal| refusal.to_string())?;
             let cancel_rx = lease.cancel_receiver();
             Ok((Some(PrHelperHold::executor(lease)), cancel_rx))

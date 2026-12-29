@@ -383,10 +383,9 @@ async fn a_pr_operation_refuses_to_end_an_apply_and_a_stop_still_cancels_it() {
     let executor = attach_test_executor(&state);
     let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
     let lease = executor
-        .try_begin_pr_helper(task_id, crate::queue::PrHelperPurpose::Editing)
+        .try_begin_pr_apply(task_id, crate::queue::PrHelperPurpose::Editing)
         .await
         .expect("admitted");
-    executor.protect_pr_apply(task_id);
     let mut cancelled = lease.cancel_receiver();
 
     let refusal = match reserve_task_for_pr_side_effect(&state, task_id).await {
@@ -445,7 +444,8 @@ async fn a_duplicate_or_redundant_apply_is_refused() {
 
     let refusal = apply(plan.clone()).await.expect_err("nothing is owed");
     assert_eq!(refusal, NOTHING_TO_APPLY);
-    assert!(state.pr_applies.get(task_id).is_none());
+    let op = state.pr_applies.get(task_id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Failed));
     assert!(!executor.pr_helper_owns(task_id), "the lease was released");
 
     let _running = state
@@ -457,7 +457,7 @@ async fn a_duplicate_or_redundant_apply_is_refused() {
 }
 
 /// With nothing to make, commit or push, Apply records a new approval and
-/// nothing else: no agent run, no operation and the same `last_apply`.
+/// nothing else: no agent run and the same `last_apply`.
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_records_a_new_approval_without_running_anything() {
     let (state, _tmp) = build_test_state().await;
@@ -502,13 +502,75 @@ async fn apply_records_a_new_approval_without_running_anything() {
         .expect("the approval is recorded");
 
     assert!(answer.approvals_only);
-    assert!(state.pr_applies.get(task_id).is_none());
+    let op = state.pr_applies.get(task_id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Completed));
+    assert!(op.result.is_none());
     let saved = state.task.tasks.read().await[&task_id]
         .pr_review_plan
         .clone()
         .expect("kept");
     assert!(saved.items[0].approved);
     assert_eq!(saved.last_apply, stored.last_apply);
+}
+
+/// An approval whose save never reached the file is not held in memory, so
+/// asking again saves it instead of refusing it as already recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_that_was_not_saved_can_be_recorded_again() {
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let url = "https://github.com/testorg/testrepo/pull/1";
+    let mut item = fix_item(1);
+    item.approved = false;
+    item.fix_done = true;
+    item.fix_commit = Some("c0ffee1".to_string());
+    item.fix_effect = Some(crate::domain::task::FixEffect {
+        before_tree: "a".to_string(),
+        after_tree: "b".to_string(),
+    });
+    let stored: PrReviewPlan = serde_json::from_value(serde_json::json!({
+        "generated_at": "2026-01-01T00:00:00Z",
+        "pr_url": url,
+        "review_decision": null,
+        "comments": [{
+            "id": 1, "kind": "inline", "author": "r",
+            "author_association": "CONTRIBUTOR", "body": "please", "url": url
+        }],
+        "items": [item],
+        "raw_plan": ""
+    }))
+    .unwrap();
+    {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&task_id).unwrap();
+        task.pr_url = Some(url.to_string());
+        task.pr_review_plan = Some(stored.clone());
+    }
+    let mut sent = stored.clone();
+    sent.items[0].approved = true;
+    let record = || {
+        let options = AddressPrReviewOptions {
+            auto_push: false,
+            dry_run: false,
+        };
+        run_pr_apply(&state, task_id, sent.clone(), options, no_progress())
+    };
+
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    record().await.expect_err("the board cannot be written");
+    drop(fault);
+    assert_eq!(
+        state.task.tasks.read().await[&task_id].pr_review_plan,
+        Some(stored.clone())
+    );
+
+    assert!(record().await.expect("recorded now").approvals_only);
+    let task = state.task.tasks.read().await[&task_id].clone();
+    assert!(stored_plan_after_restart(&state, &task).await.items[0].approved);
 }
 
 /// An Apply that fails without a result is recorded as failed, with why, and

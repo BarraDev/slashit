@@ -2062,7 +2062,7 @@ impl Drop for PrHelperLease {
         // overtaken by this `Stopped`.
         let mut handles = self.handles.lock().unwrap();
         handles.remove(&self.task_id);
-        if self.kind == PrOwnerKind::Helper {
+        if self.kind.runs_agent() {
             self.events.agent_event(AgentEvent::RunState {
                 task_id: self.task_id.to_string(),
                 status: AgentStatus::Stopped,
@@ -8976,6 +8976,28 @@ impl TaskExecutor {
         task_id: Uuid,
         purpose: PrHelperPurpose,
     ) -> Result<PrHelperLease, PrHelperRefusal> {
+        self.try_begin_pr_owner(task_id, purpose, PrOwnerKind::Helper)
+            .await
+    }
+
+    /// [`Self::try_begin_pr_helper`] for a PR Comment Review Apply, which
+    /// other pull request operations refuse to end from the moment it is
+    /// admitted.
+    pub async fn try_begin_pr_apply(
+        self: &Arc<Self>,
+        task_id: Uuid,
+        purpose: PrHelperPurpose,
+    ) -> Result<PrHelperLease, PrHelperRefusal> {
+        self.try_begin_pr_owner(task_id, purpose, PrOwnerKind::Apply)
+            .await
+    }
+
+    async fn try_begin_pr_owner(
+        self: &Arc<Self>,
+        task_id: Uuid,
+        purpose: PrHelperPurpose,
+        kind: PrOwnerKind,
+    ) -> Result<PrHelperLease, PrHelperRefusal> {
         let _process_admission = self
             .process_admission
             .enter()
@@ -9049,7 +9071,7 @@ impl TaskExecutor {
             return Err(PrHelperRefusal::NoCapacity);
         };
 
-        Ok(self.register_pr_owner(task_id, PrOwnerKind::Helper, Some(permit)))
+        Ok(self.register_pr_owner(task_id, kind, Some(permit)))
     }
 
     /// Reserve `task_id` for a PR side-effect flow: a branch-tip rewrite, a
@@ -9132,14 +9154,6 @@ impl TaskExecutor {
             .contains_key(&task_id)
     }
 
-    /// Marks the PR helper that owns `task_id` as an Apply, which other pull
-    /// request operations refuse to end. Called by the holder of its lease.
-    pub fn protect_pr_apply(&self, task_id: Uuid) {
-        if let Some(owner) = self.pr_helper_handles.lock().unwrap().get_mut(&task_id) {
-            owner.kind = PrOwnerKind::Apply;
-        }
-    }
-
     /// Insert a PR owner into `pr_helper_handles` and hand back the lease
     /// that retires it. Only called with the task's lifecycle lease held and
     /// the map known to have no entry for the task.
@@ -9160,7 +9174,7 @@ impl TaskExecutor {
                 kind,
             },
         );
-        if kind == PrOwnerKind::Helper {
+        if kind.runs_agent() {
             self.events.agent_event(AgentEvent::RunState {
                 task_id: task_id.to_string(),
                 status: AgentStatus::Running,
@@ -36306,10 +36320,9 @@ VERDICT: APPROVED"
             let (executor, _temps) = test_executor();
             let task_id = Uuid::new_v4();
             let apply = executor
-                .try_begin_pr_helper(task_id, PrHelperPurpose::Editing)
+                .try_begin_pr_apply(task_id, PrHelperPurpose::Editing)
                 .await
-                .expect("helper admission");
-            executor.protect_pr_apply(task_id);
+                .expect("apply admission");
 
             assert_eq!(
                 executor.live_runs().await,
