@@ -443,8 +443,11 @@ layers are shown apart, and confirming is a human action in the app.
   too, although the trees are identical. A path the merge has exactly as the
   Task's base did refuses whichever side put it back. The one exception is shown
   with a warning instead: an ordinary follow-up on the Task branch deleted a file
-  the approval had added (or renamed it, which looks the same), and other approved
-  changes remain.
+  the approval had added (or renamed it, which looks the same), other approved
+  changes remain, and the assessment records that exact path as an intentional
+  removal. Git shows a deletion but not whether it was meant, so without that
+  disposition the refusal lists each path, the commit that deleted it and the
+  assessment file. The disposition excuses no other kind of reversal.
 - **What changed approved paths.** The preview lists each approved path the merge
   does not hold as approved: how many of the lines the approval added are there,
   how many it removed are present again, whether a file mode the approval set is
@@ -478,7 +481,7 @@ layers are shown apart, and confirming is a human action in the app.
 - **Functional assessment, which informs.** A coordinator or reviewer writes
   `delivery-assessments/<task-id>.json` in SlashIt's data directory (the
   preview shows the full path when there is none). Without it, the result is
-  "not verified".
+  "not verified". It gates only through `intentional_removals`, described below.
 
 ```json
 {
@@ -494,6 +497,13 @@ layers are shown apart, and confirming is a human action in the app.
       "explanation": "how the merged version meets it better",
       "evidence": ["where to check it; an AI summary is auxiliary evidence"]
     }
+  ],
+  "intentional_removals": [
+    {
+      "paths": ["scratch/run.log"],
+      "explanation": "why the approved file was meant to go",
+      "evidence": ["the commit that removed it"]
+    }
   ]
 }
 ```
@@ -501,7 +511,9 @@ layers are shown apart, and confirming is a human action in the app.
 `classification` is `delivered`, `delivered_by_other_means`, `better`,
 `discardable`, `residual`, `better_outside_merge` or `not_verified`. An item
 needs a requirement and evidence, and `better` and `discardable` need an
-explanation too. A worked example for a real merge is
+explanation too. `intentional_removals` is optional; each entry needs an
+explanation and evidence, and its paths are matched exactly, never as patterns or
+directories. A worked example for a real merge is
 [delivery-assessment-pr421.json](../examples/delivery-assessment-pr421.json). `residual` and `better_outside_merge` warn against silent
 acknowledgment. Acknowledging closes no issue and creates no follow-up Task.
 

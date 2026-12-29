@@ -903,6 +903,12 @@ pub fn origin_label(origin: &str) -> &'static str {
 /// What the merge still holds of an approved path, and whether part of the
 /// approved change is missing from it.
 pub fn path_evolution_text(path: &PathEvolution) -> (String, bool) {
+    if let Some(why) = &path.intentional_removal {
+        return (
+            format!("The approved change added this file and a later follow-up deleted it. The reviewer's assessment says that was intentional: {why}"),
+            true,
+        );
+    }
     if path.back_to_task_base {
         return (
             "The merge has this path exactly as it was before the Task (absent, if the Task added it): none of the approved change to it is there.".to_string(),
@@ -937,7 +943,8 @@ pub fn recommendation_text(recommendation: &str) -> &'static str {
 }
 
 /// The two layers a person reads before acknowledging: the Git proof that
-/// controls the gate, and the reviewer's assessment that only informs.
+/// controls the gate, and the reviewer's assessment, which informs and is asked
+/// only whether a deleted approved file was meant to go.
 #[component]
 fn AcknowledgmentPreview(
     preview: EvolvedAcknowledgmentPreview,
@@ -1010,7 +1017,7 @@ fn AcknowledgmentPreview(
                 </ul>
             </div>
             <div data-testid="task-drawer-ack-assessment" class="space-y-1 border-t border-white/10 pt-2">
-                <h4 class="font-semibold text-white/90">"2. Functional assessment (informs you; never changes the proof)"</h4>
+                <h4 class="font-semibold text-white/90">"2. Functional assessment (informs you; the proof uses it only for approved files deleted later)"</h4>
                 <p
                     data-testid="task-drawer-ack-recommendation"
                     role=warns.then_some("alert")
@@ -1140,6 +1147,7 @@ mod tests {
             removed_lines: 1,
             removed_lines_present: again,
             changes: vec![],
+            intentional_removal: None,
         };
         assert!(!path_evolution_text(&path(false, 3, 3, 0)).1);
         assert!(path_evolution_text(&path(false, 3, 2, 0)).1);
@@ -1148,6 +1156,9 @@ mod tests {
         let (text, missing) = path_evolution_text(&mode);
         assert!(missing && text.contains("file mode 100755 is gone"));
         assert!(path_evolution_text(&path(true, 3, 0, 1)).0.contains("none of the approved change"));
+        let meant = PathEvolution { intentional_removal: Some("a stray log".to_string()), ..path(true, 3, 0, 0) };
+        let (text, missing) = path_evolution_text(&meant);
+        assert!(missing && text.ends_with("intentional: a stray log"));
         assert!(origin_label("something_new").contains("cannot tell"));
     }
 

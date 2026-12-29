@@ -269,11 +269,9 @@ async fn preview_with(
     observation: &PrObservation,
 ) -> Result<EvolvedAcknowledgmentPreview, String> {
     let pre = preflight(state, task_id, pr_url, observation, true).await?;
-    let proof = pre
+    let (proof, review) = pre
         .proof
         .ok_or("No Git proof was made, so nothing can be acknowledged. Nothing was changed.")?;
-    let path = assessment_file(state, task_id);
-    let (assessment_version, assessment) = read_assessment(&path, &pre.plan).await;
     Ok(EvolvedAcknowledgmentPreview {
         acknowledgment: acknowledgment_of(
             &pre.plan,
@@ -281,12 +279,12 @@ async fn preview_with(
             &proof,
             pre.tip,
             pre.checkout.as_ref(),
-            assessment_version,
+            review.version,
         ),
         differing_paths: pre.differences,
         proof,
-        assessment,
-        assessment_path: path.display().to_string(),
+        assessment: review.assessment,
+        assessment_path: review.path.display().to_string(),
     })
 }
 
@@ -389,9 +387,17 @@ const PREVIEW_AGAIN: &str =
 /// The most an assessment file may hold.
 const ASSESSMENT_LIMIT: u64 = 64 * 1024;
 
+/// One reading of the assessment. The gate, the preview and the record all use
+/// the same one, so what let an acknowledgment pass is what its version names.
+struct Review {
+    path: std::path::PathBuf,
+    version: String,
+    assessment: rules::FunctionalAssessment,
+}
+
 /// The supplied assessment, judged against `plan`, and the version of what
-/// was read. Anything that cannot be read is "not verified", never an error:
-/// the assessment does not gate.
+/// was read. Anything that cannot be read is "not verified", never an error: it
+/// then supports no intentional removal, and nothing else in it gates.
 async fn read_assessment(
     path: &Path,
     plan: &rules::MergedReconciliation,
@@ -942,8 +948,8 @@ struct Preflight {
     tip: Option<String>,
     /// Read before the verification, which judges this commit.
     checkout: Option<CheckoutIdentity>,
-    /// Made for a Human acknowledgment only.
-    proof: Option<rules::DeliveryProof>,
+    /// Made for a Human acknowledgment only, with the assessment it was made with.
+    proof: Option<(rules::DeliveryProof, Review)>,
 }
 
 /// Network and slow git checks, outside the lease. `evolved` selects the
@@ -981,10 +987,17 @@ async fn preflight(
             ensure_commit(repo_path, published, "published commit").await?;
         }
         ensure_commit(repo_path, &plan.merged_head, "merged head").await?;
+        let path = assessment_file(state, task_id);
+        let (version, assessment) = read_assessment(&path, &plan).await;
+        let review = Review {
+            path,
+            version,
+            assessment,
+        };
         let (differences, tip, proof) =
-            verify_evolved(repo_path, &pre_task, &plan, checkout.as_ref()).await?;
+            verify_evolved(repo_path, &pre_task, &plan, checkout.as_ref(), &review).await?;
         let paths = u32::try_from(differences.len()).unwrap_or(u32::MAX);
-        let proof = Some(proof);
+        let proof = Some((proof, review));
         return Ok(Preflight {
             pre_task,
             repo,
@@ -1562,15 +1575,19 @@ async fn path_evolution(
             removed_lines_present: size(own_lines(&b, &a).filter(|l| count_of(&m, l) > 0).count()),
             path: String::from_utf8_lossy(&path).into_owned(),
             changes,
+            intentional_removal: None,
         });
     }
     Ok(evolved)
 }
 
-/// Whether an ordinary follow-up on the Task's branch deleted `path`, a file
-/// the approval added, and no merge on the Task's side dropped it.
-async fn follow_up_deleted(repo: &Path, path: &rules::PathEvolution) -> Result<bool, String> {
-    let mut deleted = false;
+/// The latest ordinary follow-up on the Task's branch that deleted `path`, a file
+/// the approval added, unless a merge on the Task's side dropped it too.
+async fn follow_up_deleted(
+    repo: &Path,
+    path: &rules::PathEvolution,
+) -> Result<Option<String>, String> {
+    let mut deleted = None;
     for change in &path.changes {
         if change.origin == rules::ChangeOrigin::BaseBranch {
             continue;
@@ -1598,9 +1615,9 @@ async fn follow_up_deleted(repo: &Path, path: &rules::PathEvolution) -> Result<b
             continue;
         }
         if change.origin != rules::ChangeOrigin::TaskBranch {
-            return Ok(false);
+            return Ok(None);
         }
-        deleted = true;
+        deleted.get_or_insert_with(|| change.commit.clone());
     }
     Ok(deleted)
 }
@@ -1609,14 +1626,18 @@ async fn follow_up_deleted(repo: &Path, path: &rules::PathEvolution) -> Result<b
 /// whichever side put it back: nothing of the approved change to it is there.
 ///
 /// One case is shown with a warning instead: a follow-up on the Task's branch
-/// deleted a file the approval had added (a stray log, say) while other
-/// approved changes remain. That commit is the Task's own explicit deletion.
+/// deleted a file the approval had added (a stray log, say), other approved
+/// changes remain, and the assessment records that exact path as removed on
+/// purpose. Git shows the deletion, never whether it was meant, so without that
+/// disposition it refuses too.
 async fn refuse_full_reversions(
     repo: &Path,
     plan: &rules::MergedReconciliation,
-    evolved: &[rules::PathEvolution],
+    evolved: &mut [rules::PathEvolution],
+    review: &Review,
 ) -> Result<(), String> {
-    let back: Vec<&rules::PathEvolution> = evolved.iter().filter(|p| p.back_to_task_base).collect();
+    let back: Vec<&mut rules::PathEvolution> =
+        evolved.iter_mut().filter(|p| p.back_to_task_base).collect();
     if back.is_empty() {
         return Ok(());
     }
@@ -1624,25 +1645,85 @@ async fn refuse_full_reversions(
     let nothing_left = back.len() == approved.len();
     let merged = tree_entries(repo, &plan.merge_commit).await?;
     let mut refused = Vec::new();
+    let mut undisposed = Vec::new();
     for path in back {
         let absent = !merged.contains_key(path.path.as_bytes());
-        if nothing_left || !absent || !follow_up_deleted(repo, path).await? {
+        let deleted_by = if nothing_left || !absent {
+            None
+        } else {
+            follow_up_deleted(repo, path).await?
+        };
+        let Some(commit) = deleted_by else {
             refused.push(path.path.clone());
+            continue;
+        };
+        path.intentional_removal = review
+            .assessment
+            .intentional_removal(&path.path)
+            .map(str::to_string);
+        if path.intentional_removal.is_none() {
+            undisposed.push((path.path.clone(), commit));
         }
     }
-    if refused.is_empty() {
-        return Ok(());
+    if !refused.is_empty() {
+        return Err(blocked(
+            plan,
+            &format!(
+                "The merge has {} exactly as the Task's base did, so none of the approved change \
+                 there is in it. The approved work may have been reverted, or a file the Task \
+                 added may have been renamed or moved later; SlashIt cannot tell the two apart.",
+                named(&refused)
+            ),
+            &refused,
+        ));
     }
-    Err(blocked(
-        plan,
-        &format!(
-            "The merge has {} exactly as the Task's base did, so none of the approved change \
-             there is in it. The approved work may have been reverted, or a file the Task added \
-             may have been renamed or moved later; SlashIt cannot tell the two apart.",
-            named(&refused)
-        ),
-        &refused,
-    ))
+    if !undisposed.is_empty() {
+        return Err(undisposed_removals(plan, &undisposed, review));
+    }
+    Ok(())
+}
+
+/// Why approved files that follow-ups deleted block an acknowledgment, and the
+/// two ways out. Each `(path, commit)` is listed, because a disposition must
+/// name every path exactly.
+fn undisposed_removals(
+    plan: &rules::MergedReconciliation,
+    removals: &[(String, String)],
+    review: &Review,
+) -> String {
+    const SHOWN: usize = 100;
+    let mut listed: Vec<String> = removals
+        .iter()
+        .take(SHOWN)
+        .map(|(path, commit)| format!("- {path} (deleted by {commit})"))
+        .collect();
+    if removals.len() > SHOWN {
+        listed.push(format!("- and {} more", removals.len() - SHOWN));
+    }
+    let found = match review.assessment.unavailable.as_deref() {
+        Some(why) => format!(" {why}"),
+        None => String::new(),
+    };
+    format!(
+        "The approved change added {} file(s) that follow-ups on the Task branch deleted before \
+         the merge, and no reviewed disposition says that was intentional.{found} Nothing was \
+         changed.\n{}\n\
+         Compared: Task base {}, approved commit {}, merged head {}, merge commit {}, Human \
+         Review arrival {}.\n\
+         What you can do: inspect a deletion with `git show <commit>`. If the work is missing, open \
+         a follow-up Task that restores it from the approved commit. If a deletion was \
+         intentional, a reviewer records its exact path under `intentional_removals`, with an \
+         explanation and evidence, in the assessment {}; then preview again. Until then the Task, \
+         its branch and its Checkout are kept.",
+        removals.len(),
+        listed.join("\n"),
+        plan.base_commit,
+        plan.approved_commit,
+        plan.merged_head,
+        plan.merge_commit,
+        plan.review_arrival,
+        review.path.display(),
+    )
 }
 
 /// Whether `common_base` already contains any commit the Task added up to
@@ -1674,6 +1755,7 @@ async fn holds_task_commits(
 async fn prove_delivery(
     repo: &Path,
     plan: &rules::MergedReconciliation,
+    review: &Review,
 ) -> Result<rules::DeliveryProof, String> {
     let (head, merge) = (plan.merged_head.as_str(), plan.merge_commit.as_str());
     let tree_of = |commit: &str| {
@@ -1721,7 +1803,7 @@ async fn prove_delivery(
     refuse_base_reverts(repo, plan, &integrated_on).await?;
     if proof.merged_head_tree == proof.integrated_tree {
         proof.approved_paths = path_evolution(repo, plan, &integrated_on).await?;
-        refuse_full_reversions(repo, plan, &proof.approved_paths).await?;
+        refuse_full_reversions(repo, plan, &mut proof.approved_paths, review).await?;
         return Ok(proof);
     }
     let differ = format!(
@@ -1832,7 +1914,7 @@ async fn prove_delivery(
     proof.mode = rules::ProofMode::ComposedContent;
     proof.composed_tree = Some(composed);
     proof.approved_paths = path_evolution(repo, plan, &integrated_on).await?;
-    refuse_full_reversions(repo, plan, &proof.approved_paths).await?;
+    refuse_full_reversions(repo, plan, &mut proof.approved_paths, review).await?;
     Ok(proof)
 }
 
@@ -1846,6 +1928,7 @@ async fn verify_evolved(
     task: &Task,
     plan: &rules::MergedReconciliation,
     checkout: Option<&CheckoutIdentity>,
+    review: &Review,
 ) -> Result<(Vec<String>, Option<String>, rules::DeliveryProof), String> {
     if task.cleanup_in_flight {
         return Err(
@@ -1882,7 +1965,7 @@ async fn verify_evolved(
             plan.merged_head, plan.approved_commit
         ));
     }
-    let proof = prove_delivery(repo, plan).await?;
+    let proof = prove_delivery(repo, plan, review).await?;
     let differences = diff_names(repo, &plan.approved_commit, &plan.merged_head).await?;
     let tip = branch_tip(repo, task).await?;
     if let Some(tip) = tip.as_deref() {
@@ -1949,20 +2032,19 @@ pub(crate) async fn reconcile_merged_with(
     // What was shown, kept for the record when a person confirms.
     let mut shown = None;
     if let Some(ack) = acknowledgment {
-        let proof = proof.ok_or(PREVIEW_AGAIN)?;
-        let (version, assessment) = read_assessment(&assessment_path, &pre_plan).await;
+        let (proof, review) = proof.ok_or(PREVIEW_AGAIN)?;
         let observed = acknowledgment_of(
             &pre_plan,
             &base,
             &proof,
             pre_tip.clone(),
             pre_checkout.as_ref(),
-            version,
+            review.version,
         );
         if *ack != observed {
             return Err(PREVIEW_AGAIN.to_string());
         }
-        shown = Some((proof.approved_paths, assessment));
+        shown = Some((proof.approved_paths, review.assessment));
     }
     #[cfg(test)]
     test_pause(task_id, PausePoint::AfterVerify).await;

@@ -17,16 +17,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   parent, without conflicts, reproduces the merged tree exactly, and the base
   did not take back approved work. The preview shows that content proof apart from a reviewer's functional assessment, read from
   `delivery-assessments/<task-id>.json` in SlashIt's data directory. The
-  assessment warns about work left out and never changes the proof.
+  assessment warns about work left out; apart from the intentional removals
+  below, it never changes the proof.
   Confirmation is refused if the Task Checkout changed, and what was shown is
   recorded in `delivery-acknowledgments/<task-id>.json` there.
   The preview also lists each approved path that later commits changed, what
   the merge keeps of it, and whether each commit was a base advance, an
   integration merge or a follow-up. A merge that has an approved path exactly as
-  it was before the Task cannot be acknowledged, unless a follow-up on the Task
-  branch deleted a file the Task had added and other approved work remains; the
-  preview then warns. A merge that stays blocked names
-  the commits, the paths and what can be done.
+  it was before the Task cannot be acknowledged. The one exception is a file the
+  Task had added and a follow-up on the Task branch deleted, while other approved
+  work remains: it is shown with a warning, and only when the assessment lists
+  that exact path under `intentional_removals` with an explanation and evidence.
+  A merge that stays blocked names the commits, the paths and what can be done.
 
 ### Fixed
 

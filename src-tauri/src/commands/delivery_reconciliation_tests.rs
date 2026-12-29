@@ -2626,6 +2626,15 @@ async fn swapping_between_unavailable_assessments_needs_a_new_preview() {
     assert_eq!(done.status, TaskStatus::Done);
 }
 
+/// No assessment was supplied.
+fn unreviewed() -> Review {
+    Review {
+        path: PathBuf::from("assessment.json"),
+        version: "none".to_string(),
+        assessment: rules::FunctionalAssessment::not_verified("none"),
+    }
+}
+
 /// PR #421 itself, from this repository's own objects: the base advanced
 /// before the squash and the head had merged it twice. Reads only; no Task is
 /// touched. Needs the history holding these commits.
@@ -2646,17 +2655,27 @@ async fn pr_421_is_content_equivalent_and_nothing_approved_was_taken_back() {
         review_arrival: 11,
     };
     let task = create_test_task_full("pr421", Uuid::new_v4(), TaskStatus::PrCreated, 0);
-    let (differences, _, proof) = verify_evolved(repo, &task, &plan, None).await.expect("proven");
+    // The approval held scratch run logs that a follow-up removed.
+    let refused = verify_evolved(repo, &task, &plan, None, &unreviewed())
+        .await
+        .expect_err("the removals need a disposition");
+    assert!(refused.contains("- scratch/test2.log (deleted by 3aff6dac"), "{refused}");
+    let example = include_str!("../../../docs/examples/delivery-assessment-pr421.json");
+    let review = Review {
+        assessment: rules::assess(serde_json::from_str(example).unwrap(), &plan),
+        ..unreviewed()
+    };
+    let (differences, _, proof) =
+        verify_evolved(repo, &task, &plan, None, &review).await.expect("proven");
     println!("{proof:#?}\n{} differing paths", differences.len());
     assert_eq!(proof.mode, rules::ProofMode::ComposedContent);
     assert_eq!(proof.composed_tree.as_ref(), Some(&proof.integrated_tree));
 
-    let example = include_str!("../../../docs/examples/delivery-assessment-pr421.json");
-    let assessment = rules::assess(serde_json::from_str(example).unwrap(), &plan);
     assert_eq!(
-        assessment.recommendation,
+        review.assessment.recommendation,
         rules::Recommendation::NothingReportedLeftOut,
-        "{assessment:#?}"
+        "{:#?}",
+        review.assessment
     );
 }
 
@@ -2681,7 +2700,8 @@ async fn pr_422_base_advancement_is_shown_and_not_refused_as_a_revert() {
         review_arrival: 5,
     };
     let task = create_test_task_full("pr422", Uuid::new_v4(), TaskStatus::PrCreated, 0);
-    let (_, _, proof) = verify_evolved(repo, &task, &plan, None).await.expect("proven");
+    let (_, _, proof) =
+        verify_evolved(repo, &task, &plan, None, &unreviewed()).await.expect("proven");
     println!("{:#?}", proof.approved_paths);
     assert_eq!(proof.mode, rules::ProofMode::IdenticalTree);
     let path = proof
@@ -2787,6 +2807,7 @@ async fn a_base_that_only_repeats_a_line_the_approval_removed_is_advancement() {
                     origin: rules::ChangeOrigin::BaseBranch,
                 },
             ],
+            intentional_removal: None,
         }]
     );
     assert_eq!(
@@ -2859,6 +2880,7 @@ async fn a_follow_up_that_supersedes_an_approved_path_is_shown_with_what_is_miss
                 commit: f.head.clone(),
                 origin: rules::ChangeOrigin::TaskBranch,
             }],
+            intentional_removal: None,
         }]
     );
 }
@@ -2916,13 +2938,132 @@ async fn an_approved_path_the_task_side_put_back_is_blocked() {
     }
 }
 
+/// Approve an added file `path`, delete it in a follow-up and squash that.
+async fn added_then_deleted(path: &str) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    let file = f.worktree.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, "approved\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "add a file").await;
+    let head = commit_tree(&f, &tree_with(&f, &f.head, path, None), &[&f.head]);
+    deliver_head(&mut f, head).await;
+    f
+}
+
+/// An assessment that reports nothing left out, with `removals`.
+fn dispose(f: &Fixture, removals: serde_json::Value) -> serde_json::Value {
+    let mut body = supply(
+        f,
+        serde_json::json!([{"requirement": "R1", "classification": "delivered",
+            "evidence": ["b.txt at the merge"]}]),
+    );
+    // `approve_checkout` approves in a second arrival.
+    body["review_arrival"] = 2.into();
+    body["intentional_removals"] = removals;
+    body
+}
+
+/// As PR #421: scratch output was approved by accident and removed later.
 #[tokio::test]
-async fn an_added_file_a_follow_up_deleted_is_shown_while_other_work_remains() {
-    let f = put_back(&["a.txt"], false).await;
-    let shown = preview(&f).await.expect("the Task's own explicit deletion");
-    let path = &shown.proof.approved_paths[0];
-    assert_eq!((path.path.as_str(), path.back_to_task_base), ("a.txt", true));
-    assert_eq!(path.changes[0].origin, rules::ChangeOrigin::TaskBranch);
+async fn a_deleted_scratch_file_with_a_reviewed_disposition_is_shown_and_acknowledged() {
+    let path = "scratch/run.log";
+    let f = added_then_deleted(path).await;
+    // The deletion alone does not say it was meant.
+    assert_preview_refused(&f, "no reviewed disposition").await;
+    let why = "Run output, never part of the change.";
+    let body = dispose(
+        &f,
+        serde_json::json!([{"paths": [path], "explanation": why, "evidence": ["the follow-up"]}]),
+    );
+    write_assessment(&f, &body.to_string());
+
+    let shown = preview(&f).await.expect("a reviewed, intentional removal");
+    let evolved = &shown.proof.approved_paths[0];
+    assert_eq!((evolved.path.as_str(), evolved.back_to_task_base), (path, true));
+    assert_eq!(evolved.changes[0].origin, rules::ChangeOrigin::TaskBranch);
+    assert_eq!(evolved.intentional_removal.as_deref(), Some(why));
+    assert_ne!(f.task().await.status, TaskStatus::Done, "a preview decides nothing");
+
+    // Withdrawing the disposition after the preview blocks the confirmation.
+    write_assessment(&f, &dispose(&f, serde_json::json!([])).to_string());
+    let before = untouched(&f).await;
+    let observed = f.merged();
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &observed, Some(&shown.acknowledgment))
+        .await
+        .expect_err("withdrawn");
+    assert!(err.contains("no reviewed disposition"), "{err}");
+    assert_eq!(untouched(&f).await, before);
+
+    write_assessment(&f, &body.to_string());
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &observed, Some(&shown.acknowledgment))
+        .await
+        .expect("acknowledged");
+    assert_eq!(done.status, TaskStatus::Done);
+    let record = std::fs::read(acknowledgment_record(&f.state, f.task_id)).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["approved_paths"][0]["intentional_removal"], why);
+}
+
+/// The pair of the scratch case: the same history, but nobody reviewed the loss
+/// of this exact path.
+#[tokio::test]
+async fn a_deleted_source_file_without_its_own_disposition_is_refused() {
+    let path = "src/feature.rs";
+    let f = added_then_deleted(path).await;
+    let named = format!("- {path} (deleted by {})", f.head);
+    assert_preview_refused(&f, &named).await;
+    assert_preview_refused(&f, "No functional assessment was supplied.").await;
+    assert_preview_refused(&f, &assessment_file(&f.state, f.task_id).display().to_string()).await;
+
+    let removal = |paths: &[&str], why: &str, evidence: &[&str]| {
+        dispose(
+            &f,
+            serde_json::json!([{"paths": paths, "explanation": why, "evidence": evidence}]),
+        )
+    };
+    let mut stale = removal(&[path], "meant", &["note"]);
+    stale["merged_head"] = f.approved.clone().into();
+    let mut discardable = dispose(&f, serde_json::json!([]));
+    discardable["items"] = serde_json::json!([{"requirement": path,
+        "classification": "discardable", "explanation": "not needed", "evidence": ["note"]}]);
+    for body in [
+        // A general assessment, even one that calls the file discardable.
+        dispose(&f, serde_json::json!([])),
+        discardable,
+        // Another path, its directory, or a pattern is not this path.
+        removal(&["scratch/run.log"], "meant", &["note"]),
+        removal(&["src", "src/", "src/*", "./src/feature.rs"], "meant", &["note"]),
+        // Without a reason or a source, or about another merge.
+        removal(&[path], " ", &["note"]),
+        removal(&[path], "meant", &[" "]),
+    ] {
+        write_assessment(&f, &body.to_string());
+        assert_preview_refused(&f, &named).await;
+        // The assessment itself was usable: the disposition is what is missing.
+        assert_preview_refused(&f, "says that was intentional. Nothing was changed.").await;
+    }
+    write_assessment(&f, &stale.to_string());
+    assert_preview_refused(&f, "examined other commits").await;
+
+    // The same assessment, naming exactly this path, is what lifts it.
+    write_assessment(&f, &removal(&[path], "meant", &["note"]).to_string());
+    preview(&f).await.expect("reviewed");
+}
+
+#[tokio::test]
+async fn a_disposition_does_not_excuse_other_reversals() {
+    for (undone, by_merge) in [
+        (&["README.md"][..], false),
+        (&["a.txt"][..], true),
+        (&["README.md", "a.txt", "b.txt"][..], false),
+    ] {
+        let f = put_back(undone, by_merge).await;
+        let removals =
+            serde_json::json!([{"paths": undone, "explanation": "meant", "evidence": ["note"]}]);
+        write_assessment(&f, &dispose(&f, removals).to_string());
+        assert_preview_refused(&f, "exactly as the Task's base did").await;
+    }
 }
 
 #[tokio::test]

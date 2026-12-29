@@ -487,6 +487,9 @@ pub struct PathEvolution {
     pub removed_lines: u32,
     pub removed_lines_present: u32,
     pub changes: Vec<LaterChange>,
+    /// Why the reviewer says a follow-up deleted this added file on purpose.
+    #[serde(default)]
+    pub intentional_removal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -500,7 +503,8 @@ pub struct AssessedItem {
     pub effective: String,
 }
 
-/// The reviewer's functional assessment. It informs; it never gates.
+/// The reviewer's functional assessment. It informs; the backend lets it gate
+/// only the deletion of a file the approval added.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct FunctionalAssessment {
     /// `nothing_reported_left_out`, `do_not_close_silently` or `not_verified`.

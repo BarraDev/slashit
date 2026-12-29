@@ -132,7 +132,8 @@ pub struct DeliveryProof {
     pub composed_tree: Option<String>,
     /// The approved paths the merge does not hold exactly as approved. It
     /// informs the person; a path wholly back to the Task's base refuses
-    /// instead, unless the Task branch deleted a file the approval added.
+    /// instead, unless the Task branch deleted a file the approval added and a
+    /// reviewer recorded that exact path as an [`IntentionalRemoval`].
     pub approved_paths: Vec<PathEvolution>,
 }
 
@@ -174,6 +175,9 @@ pub struct PathEvolution {
     pub removed_lines_present: u32,
     /// Newest first. Empty when the path's history could not be searched.
     pub changes: Vec<LaterChange>,
+    /// Why the reviewer says a follow-up meant to delete this added file. Only
+    /// set when that disposition is what let the proof pass.
+    pub intentional_removal: Option<String>,
 }
 
 /// What a reviewer says became of one requirement or difference.
@@ -210,6 +214,16 @@ pub struct AssessmentItem {
     pub evidence: Vec<String>,
 }
 
+/// Files the approval added that a reviewer says a follow-up deleted on
+/// purpose. Each path is matched exactly, never as a pattern or a directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentionalRemoval {
+    pub paths: Vec<String>,
+    pub explanation: String,
+    pub evidence: Vec<String>,
+}
+
 /// The assessment a coordinator or reviewer supplies, bound to what they
 /// examined.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -221,6 +235,8 @@ pub struct SuppliedAssessment {
     pub review_arrival: u32,
     pub author: String,
     pub items: Vec<AssessmentItem>,
+    #[serde(default)]
+    pub intentional_removals: Vec<IntentionalRemoval>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -241,7 +257,8 @@ pub struct AssessedItem {
     pub effective: Classification,
 }
 
-/// The second layer: informs the person, never the gate.
+/// The second layer: it informs the person. The gate asks it one thing only,
+/// whether an approved file that a follow-up deleted was meant to go.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FunctionalAssessment {
     pub recommendation: Recommendation,
@@ -249,9 +266,19 @@ pub struct FunctionalAssessment {
     pub unavailable: Option<String>,
     pub author: Option<String>,
     pub items: Vec<AssessedItem>,
+    /// Only those with an explanation and a source.
+    pub intentional_removals: Vec<IntentionalRemoval>,
 }
 
 impl FunctionalAssessment {
+    /// Why the reviewer says exactly `path` was deleted on purpose.
+    pub fn intentional_removal(&self, path: &str) -> Option<&str> {
+        self.intentional_removals
+            .iter()
+            .find(|r| r.paths.iter().any(|p| p == path))
+            .map(|r| r.explanation.trim())
+    }
+
     /// The warning a person was shown, for the Task's record. It blocks
     /// nothing.
     pub fn reservation(&self) -> Option<String> {
@@ -277,6 +304,7 @@ impl FunctionalAssessment {
             unavailable: Some(why.into()),
             author: None,
             items: Vec::new(),
+            intentional_removals: Vec::new(),
         }
     }
 }
@@ -337,11 +365,17 @@ pub fn assess(
     } else {
         Recommendation::NothingReportedLeftOut
     };
+    let intentional_removals = supplied
+        .intentional_removals
+        .into_iter()
+        .filter(|r| !blank(&r.explanation) && r.evidence.iter().any(|e| !blank(e)))
+        .collect();
     FunctionalAssessment {
         recommendation,
         unavailable: None,
         author: Some(author),
         items,
+        intentional_removals,
     }
 }
 
@@ -1010,6 +1044,7 @@ mod tests {
             review_arrival: plan.review_arrival,
             author: "reviewer".into(),
             items,
+            intentional_removals: Vec::new(),
         };
 
         let unsourced = assess(
