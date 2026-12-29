@@ -30,9 +30,9 @@ Only exit status 0, with the output retained, lets the run go on.
 
 | Outcome | Task |
 |---|---|
-| Nonzero exit, timeout, could not start, too much output, unknown exit status | `Error`, nothing committed, checkout kept. Retry the Task: the Worker runs again on the same checkout and the commands run again. |
-| End of the process tree not confirmed, or a process outlived the command, including past its timeout | Worker recovery, as for any run whose processes may still be writing. A resource hold on the checkout may remain; resolve it in Settings. |
-| Stop or shutdown | The command's tree is ended and awaited; nothing is committed. |
+| Nonzero exit, timeout, program could not be started, too much output, unknown exit status | `Error`, nothing committed, checkout kept. Retry the Task: the Worker runs again on the same checkout and the commands run again. |
+| End of the process tree not confirmed, a process outlived the command (including past its timeout), or the command was refused because an earlier process on the checkout is not confirmed ended | Worker recovery, as for any run whose processes may still be writing. A resource hold on the checkout may remain; resolve it in Settings. |
+| Stop or shutdown | The command's tree is ended and awaited; nothing is committed. The run stays unfinished, so the Task goes to Worker recovery (at once on Stop, at the next startup after a shutdown) and an ordinary retry is not offered. |
 | SlashIt is killed or crashes during a command | The command's process group is ended. The outcome is unknown: startup moves the Task to Worker recovery and keeps the checkout's resource hold. Nothing runs again on its own. |
 
 The process is launched by the same bounded supervisor as other owned

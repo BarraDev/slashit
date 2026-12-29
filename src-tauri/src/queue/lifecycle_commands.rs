@@ -20,7 +20,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::acp::v1::process::{
-    run_bounded_exclusive_for_task, BoundedError, BoundedStop, Capture,
+    is_admission_refusal, run_bounded_exclusive_for_task, BoundedError, BoundedStop, Capture,
 };
 use crate::domain::project::{LifecycleCommand, LifecyclePoint};
 use crate::process_tree::ProcessAuthority;
@@ -106,7 +106,10 @@ pub(crate) async fn run(
         Ok(done) if done.status.success() => (Verdict::Passed, "passed".to_string()),
         Ok(done) => (blocked(true), format!("failed ({})", done.status)),
         Err(BoundedError::Cancelled) => (Verdict::Cancelled, "was cancelled".to_string()),
-        Err(BoundedError::NotStarted(error)) => (blocked(true), format!("could not be started: {error}")),
+        Err(BoundedError::NotStarted(error)) => (
+            blocked(!is_admission_refusal(&error)),
+            format!("could not be started: {error}"),
+        ),
         Err(BoundedError::TimedOutWithOutput { output_open: false, .. }) => {
             (blocked(true), format!("timed out after {}s and was ended", command.timeout_secs))
         }
@@ -388,6 +391,17 @@ mod tests {
         .expect("a stop ends a command that holds neither pipe");
         assert_eq!(report.verdict, Verdict::Cancelled, "{}", report.summary);
         assert!(!fx.dir.path().join("survived").exists());
+    }
+
+    #[tokio::test]
+    async fn a_refused_admission_is_not_a_confirmed_end() {
+        let fx = Fx::new();
+        let (_stop, cancelled) = running();
+        let checkout = fx.dir.path().to_str().unwrap();
+        let _other = crate::acp::v1::process::reserve_resource(checkout).await.unwrap();
+        let report = fx.run("touch here", 1, cancelled).await;
+        assert_eq!(report.verdict, Verdict::Blocked { termination_confirmed: false }, "{}", report.summary);
+        assert!(!fx.dir.path().join("here").exists());
     }
 
     #[tokio::test]

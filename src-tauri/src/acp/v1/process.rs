@@ -394,6 +394,22 @@ pub(crate) enum BoundedError {
     RecoveryRequired { hold_id: Uuid, reason: String },
 }
 
+/// The inner error of a [`BoundedError::NotStarted`] whose admission was
+/// refused: an earlier process on the resource may still be writing it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct AdmissionRefused(String);
+
+fn admission_refused(kind: std::io::ErrorKind, message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(kind, AdmissionRefused(message.into()))
+}
+
+/// Whether a `NotStarted` error means the resource is not known to be free,
+/// rather than only that the program could not be created.
+pub(crate) fn is_admission_refusal(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<AdmissionRefused>())
+}
+
 /// Why a bounded process is being asked to stop by its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoundedStop {
@@ -662,13 +678,13 @@ async fn run_bounded_core(
             biased;
             stop = &mut stop => return Err(match stop {
                 BoundedStop::Cancelled => BoundedError::Cancelled,
-                BoundedStop::TimedOut => BoundedError::NotStarted(std::io::Error::new(
+                BoundedStop::TimedOut => BoundedError::NotStarted(admission_refused(
                     std::io::ErrorKind::TimedOut,
                     "the operation timed out waiting for earlier process ownership to clear",
                 )),
             }),
             _ = tokio::time::sleep_until(deadline) => return Err(BoundedError::NotStarted(
-                std::io::Error::new(
+                admission_refused(
                     std::io::ErrorKind::TimedOut,
                     format!("timed out waiting for earlier process ownership on {resource} to clear"),
                 ),
@@ -677,9 +693,10 @@ async fn run_bounded_core(
         };
         match outcome {
             Ok(admission) => admission,
-            Err(()) => return Err(BoundedError::NotStarted(std::io::Error::other(format!(
-                "an earlier process on {resource} is not confirmed ended; this run is refused until it is",
-            )))),
+            Err(()) => return Err(BoundedError::NotStarted(admission_refused(
+                std::io::ErrorKind::Other,
+                format!("an earlier process on {resource} is not confirmed ended; this run is refused until it is"),
+            ))),
         }
     } else {
         registry.admit(None).unwrap_or_else(|()| unreachable!("resource-free admission cannot be refused"))

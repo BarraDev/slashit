@@ -8262,7 +8262,12 @@ impl TaskExecutor {
                             // owns them, so a stop cancels and awaits them.
                             let log_dir = storage.paths().lifecycle_logs_dir(task_id);
                             for (point, command) in lifecycle_commands.in_order() {
-                                record_output(&logs, execution_id, LogLevel::Info, format!("Running the {} command", point.label())).await;
+                                // Kept in the run's output and sent to a live view.
+                                let log = |level: LogLevel, message: String| {
+                                    events.agent_event(AgentEvent::Log { task_id: task_id.to_string(), level: level.clone(), message: message.clone() });
+                                    record_output(&logs, execution_id, level, message)
+                                };
+                                log(LogLevel::Info, format!("Running the {} command", point.label())).await;
                                 let report = super::lifecycle_commands::run(
                                     super::lifecycle_commands::Invocation {
                                         point,
@@ -8278,7 +8283,7 @@ impl TaskExecutor {
                                 .await;
                                 let passed = report.verdict == Verdict::Passed;
                                 let level = if passed { LogLevel::Info } else { LogLevel::Error };
-                                record_output(&logs, execution_id, level, format!("{}{}", report.summary, report.output)).await;
+                                log(level, format!("{}{}", report.summary, report.output)).await;
                                 match report.verdict {
                                     Verdict::Passed => {}
                                     Verdict::Cancelled => {
@@ -33138,14 +33143,24 @@ VERDICT: APPROVED"
         }
 
         fn assert_retry_passes_after(failure: &str) {
+            assert_passes_in_own_process(
+                "lifecycle_retry_launcher",
+                "SLASHIT_HOOK_RETRY_FAILURE",
+                failure,
+            );
+        }
+
+        /// Runs the `launcher` test of this module in a process of its own,
+        /// with `variable` set.
+        fn assert_passes_in_own_process(launcher: &str, variable: &str, value: &str) {
             // A file, not a pipe: a full pipe would stall a child that is
             // only polled.
             let mut log = tempfile::tempfile().expect("output file");
             let mut app = AppProcess(
                 std::process::Command::new(std::env::current_exe().expect("test binary"))
                     .args(["--exact", "--nocapture"])
-                    .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_retry_launcher")
-                    .env("SLASHIT_HOOK_RETRY_FAILURE", failure)
+                    .arg(format!("queue::executor::tests::unrecorded_acquisition::{launcher}"))
+                    .env(variable, value)
                     .stdout(log.try_clone().expect("stdout"))
                     .stderr(log.try_clone().expect("stderr"))
                     .spawn()
@@ -33173,6 +33188,46 @@ VERDICT: APPROVED"
         #[test]
         fn a_task_retries_after_a_timed_out_lifecycle_command() {
             assert_retry_passes_after("timeout");
+        }
+
+        /// A command whose end is not established sends the Task to Worker
+        /// recovery, not to an ordinary retry.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_unconfirmed_lifecycle_command_sends_the_task_to_recovery() {
+            let (w, _agent) = lifecycle_world(
+                "setsid sh -c 'echo $$ > escaped; exec sleep 30' & sleep 30",
+                "touch pre-ran",
+            )
+            .await;
+            w.executor
+                .projects
+                .write()
+                .await
+                .get_mut(&w.project_id)
+                .unwrap()
+                .lifecycle_commands
+                .post_run
+                .as_mut()
+                .unwrap()
+                .timeout_secs = 1;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            let checkout = checkout_of(&task);
+            let pid: libc::pid_t = std::fs::read_to_string(checkout.join("escaped"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Safety: ends only the process this test's own command started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert_eq!(task.status, TaskStatus::Error);
+            assert!(matches!(
+                task.worker_handoff.as_ref().map(|h| &h.stage),
+                Some(crate::domain::task::WorkerHandoffStage::RecoveryRequired { .. })
+            ));
+            assert!(task.worker_recovery_refusal().is_some());
+            assert!(!checkout.join("pre-ran").exists());
         }
 
         /// The app half of the abrupt-death test below, run in its own process
@@ -34793,6 +34848,66 @@ VERDICT: APPROVED"
                     "the run is in the checkout that was inspected"
                 );
                 w.end_run().await;
+            }
+
+            /// The app half of the test below, run in its own process because
+            /// resource recovery is configured once per process. In an
+            /// ordinary test run it returns at once.
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn opencode_new_attempt_lifecycle_launcher() {
+                use crate::domain::project::{LifecycleCommand, LifecycleCommands};
+                if std::env::var_os("SLASHIT_HOOK_NEW_ATTEMPT").is_none() {
+                    return;
+                }
+                let (w, _agent) = opencode_task_running("ok").await;
+                let command = |script: &str| {
+                    Some(LifecycleCommand {
+                        program: "sh".into(),
+                        args: vec!["-c".into(), script.into()],
+                        timeout_secs: 60,
+                    })
+                };
+                w.executor
+                    .projects
+                    .write()
+                    .await
+                    .get_mut(&w.project_id)
+                    .unwrap()
+                    .lifecycle_commands = LifecycleCommands {
+                    post_run: command("echo post >> order.txt"),
+                    pre_commit: command("echo pre >> order.txt"),
+                };
+                let recovery = w.executor.resource_recovery.clone();
+                assert!(crate::acp::v1::process::RunRegistry::configure_resource_recovery(recovery.clone()).is_ok());
+                let (_, acquired) = w
+                    .executor
+                    .acquire_task_worktree(w.task_id, w.repo.to_str().unwrap())
+                    .await;
+                let info = acquired.expect("checkout").info;
+                let decision_id = authorize_new_attempt(&w, &info.path, &info.branch).await;
+
+                assert_eq!(
+                    w.executor.start_new_attempt(w.task_id, decision_id).await,
+                    Ok(())
+                );
+                let task = settled(&w).await;
+                assert_eq!(task.status, TaskStatus::AiReview, "{:?}", task.error_message);
+                assert_eq!(
+                    git_in(std::path::Path::new(&info.path), &["show", "HEAD:order.txt"]).trim(),
+                    "post\npre"
+                );
+                assert!(recovery.unresolved().is_empty(), "{:?}", recovery.unresolved());
+            }
+
+            #[cfg(target_os = "linux")]
+            #[test]
+            fn an_opencode_new_attempt_runs_its_lifecycle_commands() {
+                assert_passes_in_own_process(
+                    "new_attempt_identity::opencode_new_attempt_lifecycle_launcher",
+                    "SLASHIT_HOOK_NEW_ATTEMPT",
+                    "1",
+                );
             }
 
             /// Retargeting the alias after the person inspected the checkout
