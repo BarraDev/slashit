@@ -74,6 +74,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to this version and use Publish to PR to release it. Amending or
   rebasing the commit away does not release it. See "Downgrading to
   0.0.5" in the installation guide.
+- When the reconciled review could not be saved, opening the review again tries to save
+  it again. Before, it reported success and a restart brought the older record back.
+- "Make unconfirmed fixes again" also makes a fix again that was reverted on the pull
+  request after the review was opened. Before, that took a second Apply. A fix found there meanwhile is not made again.
 - When making a fix again fails, its instruction can be corrected before the
   next try.
 - A remote that stops answering no longer keeps a Task busy while SlashIt reads the

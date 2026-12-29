@@ -3120,11 +3120,19 @@ pub async fn address_pr_review_inner(
     // the same request: nothing else can settle it. A dry run only previews these: its plan keeps saying they are made.
     // Each keeps its record until its own agent is launched: a cancelled Apply, a
     // stop or a refused launch leaves the others the completed fixes they are.
-    let remade: Vec<usize> = approved_indices
-        .iter()
-        .copied()
-        .filter(|&idx| options.remake_unproven && updated_plan.items[idx].fix_may_be_remade())
-        .collect();
+    // What the pull request holds is read first, into a copy: a fix taken back there
+    // since the review was opened is made again by this Apply, not only by the next.
+    let remade: Vec<usize> = if options.remake_unproven {
+        let mut observed = updated_plan.clone();
+        read_pull_request_fixes(&working_dir, &task, &mut observed, None, Some(&cancel_rx)).await;
+        approved_indices
+            .iter()
+            .copied()
+            .filter(|&idx| observed.items[idx].fix_may_be_remade())
+            .collect()
+    } else {
+        Vec::new()
+    };
     // A commit whose record was lost is found again, not made again. An open
     // scope record says the checkout is unsettled, so nothing is read from it.
     if !options.dry_run && task.review_fix_residue.is_none() {
@@ -5271,9 +5279,12 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         None => None,
     };
     let auto_push_held = auto_push_is_held(&working_dir, &settled).await;
+    // A plan whose last write failed is in memory alone, so it is written again even
+    // when this read changes nothing: success here says the plan is on disk.
+    let to_record = settled != stored || state.storage.review_plan_save_owed(task_uuid);
     // With nothing to record no lease is needed, but the plan read before the
     // remote may be stale by now, and the caller shows what is returned here.
-    let _lease = if settled == stored {
+    let _lease = if !to_record {
         None
     } else {
         let lease = crate::commands::project::lease_active_task(state, task_uuid).await?;
@@ -5293,7 +5304,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
                 .to_string(),
         );
     }
-    if settled != stored {
+    if to_record {
         save_review_state_releasing(
             &state.task.tasks,
             &state.storage,
@@ -6222,6 +6233,7 @@ async fn save_review_state_releasing(
     let saved = storage
         .save_project_tasks(project_id, &staged)
         .map_err(|e| format!("Failed to save the PR review plan for task {task_id}: {e}"));
+    storage.note_review_plan_save(task_id, saved.is_err());
 
     // Committed to memory even when the write failed, which is the opposite of
     // what terminalization does, and deliberately so. There, memory has to

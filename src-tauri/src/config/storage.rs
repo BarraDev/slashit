@@ -401,6 +401,9 @@ pub struct Storage {
     /// Serializes the read-check-write of a composer draft, so two saves cannot
     /// interleave and let the older text win.
     draft_tx: Arc<Mutex<()>>,
+    /// Tasks whose review plan is held in memory after a write of it failed, so the
+    /// board on disk may hold an older one. See [`Self::review_plan_save_owed`].
+    unsaved_review_plans: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 /// One durable Task cleanup retry record: the Project whose board file
@@ -996,7 +999,25 @@ impl Storage {
             config_unconfirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             held_back: Arc::new(Mutex::new(HashSet::new())),
             draft_tx: Arc::new(Mutex::new(())),
+            unsaved_review_plans: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Records whether the last write of a Task's review plan failed. The caller keeps
+    /// the plan in memory either way.
+    pub fn note_review_plan_save(&self, task_id: Uuid, failed: bool) {
+        let mut unsaved = self.unsaved_review_plans.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failed {
+            unsaved.insert(task_id);
+        } else {
+            unsaved.remove(&task_id);
+        }
+    }
+
+    /// Whether the review plan in memory still has to be written: the last write of it
+    /// failed. A plan equal to that one is then not a saved plan.
+    pub fn review_plan_save_owed(&self, task_id: Uuid) -> bool {
+        self.unsaved_review_plans.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&task_id)
     }
 
     /// The resolved application directories. The single source of truth for
