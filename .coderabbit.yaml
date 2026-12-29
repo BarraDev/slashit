@@ -6,6 +6,10 @@ reviews:
   profile: assertive
 
   request_changes_workflow: false
+  # CodeRabbit never approves a pull request here. Stated explicitly so an
+  # inherited dashboard setting cannot turn it on.
+  auto_approvals:
+    enabled: false
 
   high_level_summary: false
   changed_files_summary: false
@@ -31,6 +35,9 @@ reviews:
       - ".*"
 
   finishing_touches:
+    # Off by default; pinned so an inherited dashboard setting cannot enable it.
+    simplify:
+      enabled: false
     docstrings:
       enabled: false
     unit_tests:
@@ -68,6 +75,14 @@ reviews:
           unpersisted state to shared memory after reporting failure, or can let
           a stale read-modify-write overwrite a newer authoritative state.
           Require concrete evidence in changed code and ignore read-only paths.
+          Exception: shared memory may keep the record of an effect that already
+          happened outside the process, such as a posted reply or a created
+          commit, after the write fails, only when the write error is reported,
+          nothing later treats the record as saved, and a restart cannot repeat
+          the effect because a record persisted before the effect holds it, or
+          the external system is checked before acting again. The exception does
+          not apply, and the check fails, when a retry skips the write because
+          memory already holds the value.
 
       - name: Recoverable resource lifecycle
         mode: warning
@@ -87,3 +102,9 @@ reviews:
           implementation, or when the changed build path creates an evident
           cross-platform compile failure. Do not require feature parity when
           platform-specific behavior is intentionally and correctly gated.
+
+# Verify is billed by usage outside a trial, so automatic runs are off:
+# https://docs.coderabbit.ai/verify/access-and-billing.md
+verify:
+  auto_verify:
+    enabled: false
