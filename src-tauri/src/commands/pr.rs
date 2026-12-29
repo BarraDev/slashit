@@ -12489,7 +12489,8 @@ async fn push_commit_gated(
 }
 
 /// The commit local branch `branch` names, by exact ref, or `None` when there
-/// is no such branch. In a jj repository the bookmark is exported first, so
+/// is no such branch. A ref that exists but cannot be read is an error, not an
+/// absent branch. In a jj repository the bookmark is exported first, so
 /// this is the branch a push would see.
 async fn git_branch_tip(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
@@ -12500,11 +12501,26 @@ async fn git_branch_tip(working_dir: &str, branch: &str) -> Result<Option<String
     let name = format!("refs/heads/{branch}");
     args.extend(["for-each-ref", "--format=%(refname) %(objectname)", &name].map(String::from));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let listed = run_query("git", &args, working_dir).await?;
-    Ok(listed.lines().find_map(|line| {
+    let output = crate::host_process::tokio_command(program("git"))
+        .args(&args)
+        .current_dir(working_dir)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    let warnings = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!("git failed: {warnings}"));
+    }
+    let tip = String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
         let (refname, oid) = line.split_once(' ')?;
         (refname == name).then(|| oid.to_string())
-    }))
+    });
+    // Git skips a broken ref with a warning that names it, and still succeeds.
+    if tip.is_none() && warnings.contains(&name) {
+        return Err(format!("git could not read {name}: {}", warnings.trim()));
+    }
+    Ok(tip)
 }
 
 /// Make local `branch` track `origin/<branch>`, which a push by object ID

@@ -517,6 +517,13 @@ mod agent_delivery {
         fx.move_branch(&fx.commit);
         assert_eq!(listed(&fx).await, [(fx.task_id, id)], "a read records nothing");
 
+        // A branch that cannot be read is not a deleted one.
+        let loose = fx.repo.checkout.join(".git/refs/heads").join(BRANCH);
+        std::fs::write(&loose, "not-an-object\n").expect("break the ref");
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)]);
+        // Git will not update a broken ref, so the file is written back.
+        std::fs::write(&loose, format!("{}\n", fx.commit)).expect("restore the ref");
+
         // The branch is deleted: nothing can authorize the request.
         git(&fx.repo.checkout, &["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
         assert!(listed(&fx).await.is_empty());

@@ -19,6 +19,7 @@ use crate::components::board_prefs::{
 use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
 use crate::components::pending_requests::{reveal, AnswerQuestion, PendingRequests};
+use crate::services::agent_request_service::list_pending_review_questions;
 use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
@@ -708,29 +709,38 @@ pub fn Kanban(
 
     // Answering a question opens PR review on the Task as the backend holds it
     // now: the board's copy may predate the plan, and opening a Task without
-    // one analyzes it again.
+    // one analyzes it again. Whether it still waits is the backend's answer.
     provide_context(AnswerQuestion(Callback::new({
         let project_id = project_id.clone();
         move |(task_id, comment_id): (Uuid, u64)| {
             let project_id = project_id.clone();
+            let generation = pr_review_dialog.generation.get_untracked();
             spawn_local(async move {
-                let tasks = match crate::services::list_tasks(project_id).await {
-                    Ok(tasks) => tasks,
+                let read = async {
+                    let questions = list_pending_review_questions().await?;
+                    let tasks = crate::services::list_tasks(project_id).await?;
+                    Ok::<_, String>((questions, tasks))
+                }
+                .await;
+                // A late answer never replaces what the person moved on to.
+                if drawer_task.try_get_untracked() != Some(Some(task_id))
+                    || pr_review_dialog.generation.try_get_untracked() != Some(generation)
+                {
+                    return;
+                }
+                let (questions, tasks) = match read {
+                    Ok(read) => read,
                     Err(e) => {
                         toast::error(format!("Failed to open PR review: {}", e));
                         return;
                     }
                 };
-                let waiting = tasks.into_iter().find(|t| {
-                    t.id == task_id
-                        && t.pr_review_plan.as_ref().is_some_and(|p| {
-                            p.items.iter().any(|i| {
-                                i.comment_id == Some(comment_id)
-                                    && matches!(i.decision, PrReviewDecisionKind::Question)
-                            })
-                        })
-                });
-                let Some(task) = waiting else {
+                let waiting = questions
+                    .iter()
+                    .any(|q| q.task_id == task_id && q.comment_id == comment_id);
+                let Some(task) = tasks.into_iter().find(|t| waiting && t.id == task_id) else {
+                    // The drawer says the question is no longer waiting.
+                    focused_question.set(Some(comment_id));
                     pending_requests.refresh();
                     return;
                 };

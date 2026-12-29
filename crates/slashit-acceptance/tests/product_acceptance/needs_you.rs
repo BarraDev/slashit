@@ -775,7 +775,9 @@ async fn answer_agent_requests(
 
 // --- Journey G: the exact request expires, and a question is followed --------
 
-const REQUEST_LIFE: Duration = Duration::from_secs(45);
+/// Outlasts the restart between filing the request and seeing it pending: the
+/// harness allows a session 150 seconds to start.
+const REQUEST_LIFE: Duration = Duration::from_secs(180);
 const QUESTION_CHIP: &str = "[data-testid=\"task-question-chip\"][data-question-id=\"7001\"]";
 const SEEDED_PR: &str = "https://github.com/octo/widgets/pull/12";
 
@@ -821,7 +823,7 @@ async fn expiry_and_question_journey(context: &TestContext) -> Result<()> {
     shorten_request_and_seed_question(&root, &executed.id, &expires)?;
 
     let session = context.start_session("expiry").await?;
-    let outcome = follow_both_chips(session.driver(), &executed, &request).await;
+    let outcome = follow_both_chips(session.driver(), &executed, &request, &expires).await;
     context.close_session_with(session, "expiry", outcome).await
 }
 
@@ -865,7 +867,12 @@ fn shorten_request_and_seed_question(root: &Path, task_id: &str, expires: &Value
     Ok(())
 }
 
-async fn follow_both_chips(driver: &WebDriver, executed: &ExecutedTask, request: &str) -> Result<()> {
+async fn follow_both_chips(
+    driver: &WebDriver,
+    executed: &ExecutedTask,
+    request: &str,
+    expires: &Value,
+) -> Result<()> {
     show_on_board(driver, &executed.project_id, HUMAN_REVIEW_COLUMN, &executed.title).await?;
     let chip = format!("{REQUEST_CHIP}[data-request-id=\"{request}\"]");
     let card = format!("[data-card-task-id=\"{}\"]", executed.id);
@@ -880,7 +887,11 @@ async fn follow_both_chips(driver: &WebDriver, executed: &ExecutedTask, request:
     click(driver, &chip, "the request chip").await?;
     await_present(driver, &format!("[data-agent-request-id=\"{request}\"].ring-2"), true).await?;
     await_present(driver, STALE_NOTICE, false).await?;
-    tokio::time::sleep(REQUEST_LIFE).await;
+    let left = page(driver, "return Math.max(0, Date.parse(arguments[0]) - Date.now());", vec![expires.clone()])
+        .await?
+        .as_u64()
+        .context("the window gave no remaining time")?;
+    tokio::time::sleep(Duration::from_millis(left)).await;
     await_page(
         driver,
         "the notice that the opened request expired",

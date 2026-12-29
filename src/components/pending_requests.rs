@@ -237,13 +237,23 @@ pub fn RequestChips(task_id: Uuid) -> impl IntoView {
                 key=|q| q.comment_id
                 children=move |question| {
                     let id = question.comment_id;
+                    // A re-discussed question keeps its chip and changes its words.
+                    let title = move || {
+                        let summary = pending
+                            .questions_of(task_id)
+                            .into_iter()
+                            .find(|q| q.comment_id == id)
+                            .map(|q| q.summary)
+                            .unwrap_or_default();
+                        format!("Agent question: {summary} \u{2014} open it")
+                    };
                     view! {
                         <button
                             type="button"
                             data-testid="task-question-chip"
                             data-question-id=id.to_string()
                             class=CHIP
-                            title=format!("Agent question: {} \u{2014} open it", question.summary)
+                            title=title
                             on:click=move |e: web_sys::MouseEvent| {
                                 e.stop_propagation();
                                 pending.focused_question.set(Some(id));
