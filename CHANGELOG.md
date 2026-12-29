@@ -36,7 +36,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   when the base branch only added more copies of a line that the approved change
   had removed, or merged an older side branch that never had that line.
 - A Task in Human Review whose merged pull request is held unverified can no
-  longer be closed as "without merging", which removed its checkout.
+  longer be closed as "without merging", which removed its checkout. Its drawer
+  now offers "Reconcile merged delivery" and the acknowledgment preview there too.
+- A held merge of a pull request the Task is no longer delivered through does not
+  block finishing the Task from its current pull request.
 
 ## [0.0.5]
 

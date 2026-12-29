@@ -2328,7 +2328,9 @@ async fn a_new_arrival_while_confirmation_waits_is_refused() {
 
 /// Commit `tree` on `parents` without moving any ref.
 fn commit_tree(f: &Fixture, tree: &str, parents: &[&str]) -> String {
-    let mut args = vec!["commit-tree", tree, "-m", "history"];
+    // Named after its content, so that only a copy shares a subject.
+    let subject = format!("history {tree}");
+    let mut args = vec!["commit-tree", tree, "-m", &subject];
     for parent in parents {
         args.extend(["-p", parent]);
     }
@@ -2990,6 +2992,71 @@ async fn a_follow_up_that_supersedes_an_approved_path_is_shown_with_what_is_miss
             intentional_removal: None,
         }]
     );
+}
+
+/// GitHub's rebase merge of the head: each Task commit is copied onto `onto`,
+/// the advanced base. Returns the copies, newest first.
+async fn rebase_merge(f: &mut Fixture, onto: &str) -> Vec<String> {
+    let base = f.task().await.base_commit.unwrap();
+    let dir = f._tmp.path().join("rebase");
+    let at = dir.to_str().unwrap();
+    git(&f.repo, &["worktree", "add", "-q", "--detach", at, &f.head]);
+    git(&dir, &["rebase", "-q", "--onto", onto, &base]);
+    let copies = git(&dir, &["rev-list", &format!("{onto}..HEAD")]);
+    git(&f.repo, &["worktree", "remove", "--force", at]);
+    let copies: Vec<String> = copies.lines().map(str::to_string).collect();
+    f.merge = copies[0].clone();
+    git(&f.repo, &["update-ref", "refs/heads/main", &f.merge]);
+    hold_head(f).await;
+    let mut tasks = f.state.task.tasks.write().await;
+    let task = tasks.get_mut(&f.task_id).unwrap();
+    task.merged_delivery_hold.as_mut().unwrap().merge_commit = f.merge.clone();
+    drop(tasks);
+    copies
+}
+
+#[tokio::test]
+async fn a_rebase_merge_does_not_show_the_tasks_own_commits_as_base_advances() {
+    let mut f = fixture(Followup::SamePath).await;
+    let rewrite = f.head.clone();
+    f.head = commit_tree(&f, &tree_with(&f, &rewrite, "c.txt", Some("c\n")), &[&rewrite]);
+    // The base changes the approved path itself, and puts it back.
+    let base = f.task().await.base_commit.unwrap();
+    let own = commit_tree(&f, &tree_with(&f, &base, "a.txt", Some("base\n")), &[&base]);
+    let own_undone = commit_tree(&f, &tree_with(&f, &own, "a.txt", None), &[&own]);
+    let copies = rebase_merge(&mut f, &own_undone).await;
+    assert_eq!(copies.len(), 3, "the approval, the rewrite and the follow-up");
+
+    let shown = preview(&f).await.expect("the Task branch's own follow-up");
+    let path = &shown.proof.approved_paths[0];
+    assert_eq!(path.path, "a.txt");
+    let origin_of = |commit: &str| path.changes.iter().find(|c| c.commit == commit).map(|c| c.origin);
+    assert_eq!(origin_of(&rewrite), Some(rules::ChangeOrigin::TaskBranch));
+    assert_eq!(origin_of(&copies[1]), Some(rules::ChangeOrigin::TaskCommitCopy));
+    assert_eq!(origin_of(&copies[2]), Some(rules::ChangeOrigin::TaskCommitCopy));
+    assert_eq!(origin_of(&own), Some(rules::ChangeOrigin::BaseBranch));
+    assert_eq!(origin_of(&own_undone), Some(rules::ChangeOrigin::BaseBranch));
+}
+
+/// The copy of a follow-up that deleted an approved file must not turn a
+/// reviewed removal into a refusal.
+#[tokio::test]
+async fn a_reviewed_removal_is_still_shown_after_a_rebase_merge() {
+    let path = "scratch/run.log";
+    let mut f = added_then_deleted(path).await;
+    f.head = commit_tree(&f, &tree_with(&f, &f.head, "d.txt", Some("d\n")), &[&f.head]);
+    let base = f.task().await.base_commit.unwrap();
+    let advanced = commit_tree(&f, &tree_with(&f, &base, "main-only.txt", Some("m\n")), &[&base]);
+    rebase_merge(&mut f, &advanced).await;
+    let body = dispose(
+        &f,
+        serde_json::json!([{"paths": [path], "explanation": "Run output.", "evidence": ["the follow-up"]}]),
+    );
+    write_assessment(&f, &body.to_string());
+    let shown = preview(&f).await.expect("a reviewed, intentional removal");
+    let changes = &shown.proof.approved_paths[0].changes;
+    assert!(changes.iter().any(|c| c.origin == rules::ChangeOrigin::TaskCommitCopy), "{changes:?}");
+    assert!(changes.iter().all(|c| c.origin != rules::ChangeOrigin::BaseBranch), "{changes:?}");
 }
 
 /// Make `head` the merged head and squash it unchanged onto the Task's base.

@@ -1539,6 +1539,45 @@ async fn refuse_base_reverts(
     Ok(())
 }
 
+/// The commits only the base side holds that are copies of a Task commit. A
+/// rebase merge and a cherry-pick keep the author, the author date and the
+/// subject. A patch comparison would miss a copy whose context the base changed.
+async fn task_commit_copies(
+    repo: &Path,
+    plan: &rules::MergedReconciliation,
+    integrated_on: &str,
+) -> Result<HashSet<String>, String> {
+    let listed = |of: String, without: Vec<String>| async move {
+        let mut args = vec![
+            NO_REPLACE,
+            "rev-list",
+            "--no-merges",
+            "--no-commit-header",
+            "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%s",
+            &of,
+        ];
+        args.extend(without.iter().map(String::as_str));
+        restack::git_text(repo, &args).await
+    };
+    let not = |commit: &str| format!("^{commit}");
+    let ours = listed(
+        plan.merged_head.clone(),
+        vec![not(integrated_on), not(&plan.base_commit)],
+    )
+    .await?;
+    let theirs = listed(integrated_on.to_string(), vec![not(&plan.merged_head)]).await?;
+    let ours: HashSet<&str> = ours
+        .lines()
+        .filter_map(|l| l.split_once('\u{1f}').map(|(_, origin)| origin))
+        .collect();
+    Ok(theirs
+        .lines()
+        .filter_map(|l| l.split_once('\u{1f}'))
+        .filter(|(_, origin)| ours.contains(origin))
+        .map(|(commit, _)| commit.to_string())
+        .collect())
+}
+
 /// What became, by the merge commit, of each path the approval changed that
 /// the merge does not hold as approved, and which commits changed it since.
 /// Evidence for the person: it says what is there, never why.
@@ -1557,6 +1596,7 @@ async fn path_evolution(
     let before = tree_entries(repo, &plan.base_commit).await?;
     let after = tree_entries(repo, approved).await?;
     let merged = tree_entries(repo, merge).await?;
+    let copies = task_commit_copies(repo, plan, integrated_on).await?;
     let without = format!("^{approved}");
     let mut evolved = Vec::with_capacity(changed.len());
     for path in changed {
@@ -1587,6 +1627,8 @@ async fn path_evolution(
                 let Some(commit) = ids.next() else { continue };
                 let origin = if plan.merged_head == plan.merge_commit {
                     rules::ChangeOrigin::Undetermined
+                } else if copies.contains(commit) {
+                    rules::ChangeOrigin::TaskCommitCopy
                 } else if is_ancestor(repo, commit, integrated_on).await? {
                     rules::ChangeOrigin::BaseBranch
                 } else if ids.count() > 1 {
@@ -1629,7 +1671,11 @@ async fn follow_up_deleted(
 ) -> Result<Option<String>, String> {
     let mut deleted = None;
     for change in &path.changes {
-        if change.origin == rules::ChangeOrigin::BaseBranch {
+        // A copy on the base side repeats a Task commit that is judged itself.
+        if matches!(
+            change.origin,
+            rules::ChangeOrigin::BaseBranch | rules::ChangeOrigin::TaskCommitCopy
+        ) {
             continue;
         }
         // With `-m`, a merge is compared with each of its parents.

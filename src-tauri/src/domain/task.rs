@@ -1513,8 +1513,16 @@ impl Task {
     /// completion stay open for a Task that is not held.
     pub fn done_move_refusal(&self) -> Option<String> {
         // A recorded merge does not prove verified delivery while the hold
-        // that says the merged evidence disagrees is still unresolved.
-        let held = self.merged_delivery_hold.is_some();
+        // that says the merged evidence disagrees is still unresolved. A hold
+        // for another linked pull request does not hold one that has not merged.
+        // It refuses beside a recorded merge, because the one record may have
+        // replaced the authoritative pull request's own hold.
+        let held = self.merged_delivery_hold.as_ref().is_some_and(|hold| {
+            self.pr_recorded_merged()
+                || self
+                    .authoritative_pr_url()
+                    .is_some_and(|url| crate::pr_status::same_pr_url(&hold.pr_url, url))
+        });
         match self.status {
             TaskStatus::Done => return None,
             // The pull request merged, so neither waiting for the merge nor
@@ -4676,6 +4684,7 @@ mod tests {
         ] {
             let mut task = crate::test_helpers::create_test_task_full("held", Uuid::new_v4(), status.clone(), 0);
             assert_eq!(task.done_move_refusal(), None, "{status:?}: not held");
+            task.pr_url = Some("https://github.com/o/r/pull/9".into());
             task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
                 pr_url: "https://github.com/o/r/pull/9".into(),
                 head_oid: "2".repeat(40),
@@ -4696,6 +4705,38 @@ mod tests {
                 assert!(!refusal.contains("Wait for the merge"), "{status:?}: {refusal}");
                 assert!(!refusal.contains("without delivery"), "{status:?}: {refusal}");
             }
+        }
+    }
+
+    #[test]
+    fn a_hold_for_another_pull_request_refuses_done_only_beside_a_recorded_merge() {
+        let held_elsewhere = |status, state: &str| {
+            let mut task = crate::test_helpers::create_test_task_full("relinked", Uuid::new_v4(), status, 0);
+            let url = "https://github.com/o/r/pull/10".to_string();
+            task.pr_url = Some(url.clone());
+            task.external_refs.push(ExternalRef::GithubPr {
+                url,
+                number: 10,
+                repo: "o/r".into(),
+                state: Some(state.into()),
+                merge_commit: None,
+            });
+            task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            task
+        };
+        // The current pull request is open: it did not merge, and nothing says so.
+        assert_eq!(held_elsewhere(TaskStatus::HumanReview, "OPEN").done_move_refusal(), None);
+        let open = held_elsewhere(TaskStatus::PrCreated, "OPEN").done_move_refusal().expect("not delivered");
+        assert!(open.contains("Wait for the merge"), "{open}");
+        // It merged too, and its own hold may have been replaced by this one.
+        for status in [TaskStatus::HumanReview, TaskStatus::PrCreated, TaskStatus::Backlog] {
+            let merged = held_elsewhere(status, "MERGED").done_move_refusal().expect("unverified");
+            assert!(merged.contains("Reconcile merged delivery"), "{merged}");
         }
     }
 }

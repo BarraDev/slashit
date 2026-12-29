@@ -147,6 +147,9 @@ pub struct DeliveryProof {
 pub enum ChangeOrigin {
     /// The base branch advanced.
     BaseBranch,
+    /// A base branch commit with the author, author date and subject of a Task
+    /// commit: what a rebase merge or a cherry-pick makes of one.
+    TaskCommitCopy,
     /// A merge on the Task's side whose file differs from at least one parent's.
     /// It may only carry a change the other parent made.
     Integration,
@@ -549,11 +552,14 @@ fn plan_merged(
                 .to_string(),
         );
     };
-    if let Some(hold) = task.merged_delivery_hold.as_ref() {
-        if !crate::pr_status::same_pr_url(&hold.pr_url, pr_url)
-            || hold.head_oid != head
-            || hold.merge_commit != merge_commit
-        {
+    // A hold for another linked pull request says nothing about this one, as in
+    // `merged_delivery_for_pr`; every check below still applies.
+    if let Some(hold) = task
+        .merged_delivery_hold
+        .as_ref()
+        .filter(|hold| crate::pr_status::same_pr_url(&hold.pr_url, pr_url))
+    {
+        if hold.head_oid != head || hold.merge_commit != merge_commit {
             return Err(format!(
                 "The recorded Rule D hold names merged head {} and merge commit {} of {}, but \
                  GitHub now reports head {head} and merge commit {merge_commit} of {pr_url}. The \
@@ -938,6 +944,10 @@ mod tests {
         });
         let err = merged_reconciliation(&t, PR, &merged()).unwrap_err();
         assert!(err.contains("evidence disagrees"), "{err}");
+
+        // Another pull request's hold is not evidence about this one.
+        t.merged_delivery_hold.as_mut().unwrap().pr_url = "https://github.com/o/r/pull/1".into();
+        assert!(merged_reconciliation(&t, PR, &merged()).is_ok());
     }
 
     #[test]

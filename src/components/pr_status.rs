@@ -558,14 +558,28 @@ pub fn open_prs(task: &Task) -> Vec<PrKey> {
         .collect()
 }
 
-/// The first GitHub pull request linked to `task`, with its recorded state.
+/// The GitHub pull request `task` is delivered through, with its recorded
+/// state: the only one the backend acts on. Linking gives its reference the
+/// exact URL the Task records; without a match, the first reference.
 fn linked_pr(task: &Task) -> Option<(String, PrKey, Option<String>)> {
-    task.external_refs.iter().find_map(|r| match r {
+    let linked = || task.external_refs.iter().filter_map(|r| match r {
         ExternalRef::GithubPr { url, number, repo, state } => {
             Some((url.clone(), PrKey::new(repo.clone(), *number), state.clone()))
         }
         _ => None,
-    })
+    });
+    let authoritative = task.authoritative_pr_url();
+    linked()
+        .find(|(url, ..)| authoritative == Some(url.as_str()))
+        .or_else(|| linked().next())
+}
+
+/// Whether the drawer offers to reconcile or acknowledge a merged delivery: in
+/// the columns the backend accepts (`shared_refusal`). A Task held in Human
+/// Review has no other way to finish. The hold is not in the frontend's Task,
+/// so the backend checks it, and the approval, when asked.
+fn offers_merged_delivery(state: PrState, status: &TaskStatus) -> bool {
+    state == PrState::Merged && matches!(status, TaskStatus::PrCreated | TaskStatus::HumanReview)
 }
 
 /// The drawer's Pull request section, shown when the task has one.
@@ -645,17 +659,9 @@ pub fn PullRequestSection(
                     })
             });
             let terminal = move || matches!(state.get(), PrState::Merged | PrState::Closed);
-            let held_pr_url = url.clone();
+            let has_url = !url.is_empty();
             let can_reconcile_merged = move || {
-                state.get() == PrState::Merged
-                    && task.with(|t| {
-                        t.as_ref().is_some_and(|t| {
-                            // The frontend Task projection does not expose the
-                            // durable Rule D hold. The backend rechecks its
-                            // exact PR identity and hold before changing state.
-                            t.status == TaskStatus::PrCreated && !held_pr_url.is_empty()
-                        })
-                    })
+                has_url && task.with(|t| t.as_ref().is_some_and(|t| offers_merged_delivery(state.get(), &t.status)))
             };
             let closed_unmerged = move || {
                 state.get() == PrState::Closed
@@ -894,6 +900,7 @@ pub fn classification_label(classification: &str) -> &'static str {
 pub fn origin_label(origin: &str) -> &'static str {
     match origin {
         "base_branch" => "Base branch advanced",
+        "task_commit_copy" => "Copy of a Task commit on the base branch (rebase merge or cherry-pick)",
         "integration" => "Integration merge on the Task's side",
         "task_branch" => "Follow-up on the Task branch",
         _ => "Task branch or base branch (Git cannot tell)",
@@ -1160,6 +1167,58 @@ mod tests {
         let (text, missing) = path_evolution_text(&meant);
         assert!(missing && text.ends_with("intentional: a stray log"));
         assert!(origin_label("something_new").contains("cannot tell"));
+    }
+
+    #[test]
+    fn the_drawer_shows_the_pull_request_the_task_is_delivered_through() {
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "project_id": "22222222-2222-2222-2222-222222222222",
+            "title": "t", "description": null, "status": "human_review", "model": "m",
+            "planning_mode": false, "dependencies": [], "workspace_id": null, "jj_change_id": null,
+            "category": "feature", "priority": "medium", "complexity": "moderate",
+            "impact": "medium", "security_severity": "none", "phase": "idle",
+            "phase_progress": 0, "overall_progress": 0, "subtasks": [], "sequence_number": 1,
+            "github_issue_url": null, "gitlab_issue_url": null, "linear_ticket_id": null,
+            "pr_url": null, "qa_signoff": null, "human_review": { "arrivals": 1, "entries": [] },
+            "stuck_since": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let link = |number: u32| ExternalRef::GithubPr {
+            url: format!("https://github.com/o/r/pull/{number}"),
+            number,
+            repo: "o/r".to_string(),
+            state: None,
+        };
+        let shown = |task: &Task| linked_pr(task).map(|(_, key, _)| key.number);
+        assert_eq!(shown(&task), None);
+        task.external_refs = vec![link(1), link(2)];
+        assert_eq!(shown(&task), Some(1), "a Task that records no URL");
+        task.pr_url = Some("https://github.com/o/r/pull/2".to_string());
+        assert_eq!(shown(&task), Some(2), "relinked to another pull request");
+        task.pr_url = Some("https://github.com/o/r/pull/3".to_string());
+        assert_eq!(shown(&task), Some(1), "no reference matches");
+    }
+
+    #[test]
+    fn merged_delivery_actions_are_offered_where_the_backend_accepts_them() {
+        for status in [TaskStatus::PrCreated, TaskStatus::HumanReview] {
+            assert!(offers_merged_delivery(PrState::Merged, &status), "{status:?}");
+            for state in [PrState::Open, PrState::Closed, PrState::Unknown] {
+                assert!(!offers_merged_delivery(state, &status), "{state:?} in {status:?}");
+            }
+        }
+        for status in [
+            TaskStatus::Backlog,
+            TaskStatus::Queue,
+            TaskStatus::InProgress,
+            TaskStatus::AiReview,
+            TaskStatus::Done,
+            TaskStatus::Error,
+        ] {
+            assert!(!offers_merged_delivery(PrState::Merged, &status), "{status:?}");
+        }
     }
 
     #[test]

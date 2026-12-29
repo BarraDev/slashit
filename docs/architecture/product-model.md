@@ -407,9 +407,13 @@ states the product decisions both documents share.
     Task to Done from any other column is refused while the merge is held, even
     as a confirmed close without merging. A Task that left PR Created and Human
     Review is first moved back to Human Review and approved again, because
-    leaving review withdrew its approval. A person finishes it by
-    reconciling the merged delivery, or by acknowledging a merge whose head moved
-    on (below), and publishes again first when the publication is unsettled.
+    leaving review withdrew its approval. A hold names one pull request: when the
+    Task is now delivered through another, it refuses Done only if that one is
+    recorded as merged too, and it does not block reconciling it. A person
+    finishes a held Task by reconciling the merged delivery, or by acknowledging a
+    merge whose head moved on (below), and publishes again first when the
+    publication is unsettled. The Task drawer offers both in PR Created and Human
+    Review.
     Missing work goes to a follow-up Task. A merge that neither path can verify
     leaves the Task in its current status.
   This rule applies on the background poll, on Check now, and on the Kanban
@@ -462,7 +466,9 @@ layers are shown apart, and confirming is a human action in the app.
   does not hold as approved: how many of the lines the approval added are there,
   how many it removed are present again, whether a file mode the approval set is
   gone, and each commit that changed it or merged a change to it since, as a base
-  advance, an integration merge, or a follow-up on the Task branch. This informs
+  advance, an integration merge, or a follow-up on the Task branch. After a
+  rebase merge or a cherry-pick, a base commit with a Task commit's author, author
+  date and subject is shown as a copy of it, not as a base advance. This informs
   the person and does not gate: a follow-up or an integration merge on the Task's
   side that dropped part of the approved change to a path is shown, not refused.
   The confirmation record keeps this list.
