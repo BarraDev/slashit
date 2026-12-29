@@ -1383,7 +1383,10 @@ async fn base_took_back(
 }
 
 /// Why an acknowledgment stays blocked and what a person can do about it.
-/// `finding` names the commits; `paths` are where approved work is in doubt.
+/// `finding` names the commits; `paths` are where the merge is in doubt.
+///
+/// Only actions that work on a held Task are offered: a plain move to Done is
+/// refused while the hold stands ([`Task::done_move_refusal`]), so the text says so.
 fn blocked(plan: &rules::MergedReconciliation, finding: &str, paths: &[String]) -> String {
     let quoted: Vec<String> = paths
         .iter()
@@ -1402,11 +1405,27 @@ fn blocked(plan: &rules::MergedReconciliation, finding: &str, paths: &[String]) 
          {merge}.\n\
          What you can do: inspect it with `git --literal-pathspecs diff {approved} {merge}{scope}`. \
          If approved work is missing, open a follow-up Task that restores it from the approved \
-         commit. This merge cannot be acknowledged; if you accept it as it is, moving the Task to \
-         Done yourself records that decision without this proof. Until then the Task, its branch \
-         and its Checkout are kept.",
+         commit. If the merge holds every approved path unchanged, Reconcile merged delivery can \
+         finish this Task. Otherwise this merge cannot be acknowledged, and while it is held the \
+         Task cannot be moved to Done either: it stays in PR Created, and its branch and its \
+         Checkout are kept.",
         plan.base_commit, plan.merged_head
     )
+}
+
+/// The paths on which the merged head and the merge commit differ, those the
+/// approval changed first: an advanced base can differ on many others.
+async fn undelivered_paths(
+    repo: &Path,
+    plan: &rules::MergedReconciliation,
+) -> Result<Vec<String>, String> {
+    let approved: HashSet<String> = diff_names(repo, &plan.base_commit, &plan.approved_commit)
+        .await?
+        .into_iter()
+        .collect();
+    let mut paths = diff_names(repo, &plan.merged_head, &plan.merge_commit).await?;
+    paths.sort_by_key(|path| !approved.contains(path));
+    Ok(paths)
 }
 
 /// Refuse when a commit of the base branch that reached the head after the
@@ -1435,10 +1454,15 @@ async fn refuse_base_reverts(
         .map(String::from_utf8)
         .collect::<Result<Vec<String>, _>>()
         .map_err(|e| {
-            format!(
-                "The approved path {} is not valid UTF-8, so SlashIt cannot search the history \
-                 for a revert of it. Nothing was changed.",
-                String::from_utf8_lossy(e.as_bytes())
+            // No path for the command: the shown name is not the file's.
+            blocked(
+                plan,
+                &format!(
+                    "The approved path {} changed after the approval and is not valid UTF-8, so \
+                     SlashIt cannot search the history for a revert of it.",
+                    String::from_utf8_lossy(e.as_bytes())
+                ),
+                &[],
             )
         })?;
     if paths.is_empty() {
@@ -1811,14 +1835,26 @@ async fn prove_delivery(
         proof.merged_head_tree, proof.integrated_tree
     );
     let Some(parent) = proof.real_parent.as_deref() else {
-        return Err(format!(
-            "{differ}, and the merge commit is not a one-parent squash. Nothing was changed."
+        let paths = undelivered_paths(repo, plan).await?;
+        return Err(blocked(
+            plan,
+            &format!(
+                "{differ}, and the merge commit is not a one-parent squash. They differ in {}.",
+                named(&paths)
+            ),
+            &paths,
         ));
     };
     let Some(base) = proof.common_base.as_deref() else {
-        return Err(format!(
-            "{differ}, and the merged head and the squash's parent {parent} have no single \
-             common base. Nothing was changed."
+        let paths = undelivered_paths(repo, plan).await?;
+        return Err(blocked(
+            plan,
+            &format!(
+                "{differ}, and the merged head and the squash's parent {parent} have no single \
+                 common base. They differ in {}.",
+                named(&paths)
+            ),
+            &paths,
         ));
     };
     let composer = Composer::new(repo).await?;

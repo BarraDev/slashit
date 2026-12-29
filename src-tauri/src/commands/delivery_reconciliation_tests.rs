@@ -2108,6 +2108,58 @@ async fn a_merge_commit_that_is_not_a_one_parent_squash_is_refused() {
     let head = f.head.clone();
     resquash(&mut f, &tree, &[&parent, &head]).await;
     assert_preview_refused(&f, "not a one-parent squash").await;
+    assert_blocked_with_a_way_forward(&f, "shared.txt").await;
+}
+
+/// The refusal names where the trees differ, the commits and the next step.
+async fn assert_blocked_with_a_way_forward(f: &Fixture, first_path: &str) {
+    assert_preview_refused(f, &format!("They differ in {first_path}")).await;
+    let command = format!("diff {} {} -- {first_path}", f.approved, f.merge);
+    assert_preview_refused(f, &command).await;
+    assert_preview_refused(f, "follow-up Task").await;
+}
+
+/// What a blocked acknowledgment says about a held Task is what happens.
+#[tokio::test]
+async fn the_actions_a_blocked_acknowledgment_names_work_on_a_held_task() {
+    let mut f = fixture(Followup::OtherPath).await;
+    // An ordinary merge commit on a base that advanced elsewhere, on a path
+    // that sorts before the approved ones.
+    let base = f.task().await.base_commit.unwrap();
+    let advanced = commit_tree(&f, &tree_with(&f, &base, "0.txt", Some("m\n")), &[&base]);
+    let tree = tree_with(&f, &f.head, "0.txt", Some("m\n"));
+    let head = f.head.clone();
+    resquash(&mut f, &tree, &[&advanced, &head]).await;
+    assert!(f.task().await.merged_delivery_hold.is_some());
+    assert_blocked_with_a_way_forward(&f, "0.txt").await;
+
+    // It says Done is refused, and it is.
+    assert_preview_refused(&f, "cannot be moved to Done").await;
+    let before = untouched(&f).await;
+    crate::commands::task::set_task_status(&f.state, f.task_id, TaskStatus::Done, Some(true))
+        .await
+        .expect_err("a held merge is not moved to Done");
+    assert_eq!(untouched(&f).await, before);
+
+    // It names Reconcile for a merge that holds the approved paths unchanged.
+    assert_preview_refused(&f, "Reconcile merged delivery can finish this Task").await;
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("the advertised action finishes the held Task");
+    assert_eq!(done.status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn a_blocked_acknowledgment_names_the_approved_paths_first() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    let advanced = commit_tree(&f, &tree_with(&f, &base, "0.txt", Some("m\n")), &[&base]);
+    // The merge lacks the approved `a.txt` and has the base's own `0.txt`.
+    let lost = commit_tree(&f, &tree_with(&f, &f.head, "a.txt", None), &[&f.head]);
+    let tree = tree_with(&f, &lost, "0.txt", Some("m\n"));
+    let head = f.head.clone();
+    resquash(&mut f, &tree, &[&advanced, &head]).await;
+    assert_blocked_with_a_way_forward(&f, "a.txt").await;
 }
 
 #[tokio::test]
@@ -2290,6 +2342,7 @@ async fn a_squash_parent_with_no_common_base_is_refused() {
     let squash = tree_of(&f, &f.merge);
     resquash(&mut f, &squash, &[&parent]).await;
     assert_preview_refused(&f, "no single common base").await;
+    assert_preview_refused(&f, "follow-up Task").await;
 }
 
 #[tokio::test]
@@ -2304,6 +2357,7 @@ async fn a_squash_parent_with_two_common_bases_is_refused() {
     let squash = tree_with(&f, &parent, "extra.txt", Some("e\n"));
     resquash(&mut f, &squash, &[&parent]).await;
     assert_preview_refused(&f, "no single common base").await;
+    assert_blocked_with_a_way_forward(&f, "extra.txt").await;
 }
 
 #[tokio::test]
@@ -3237,6 +3291,10 @@ async fn a_reverted_file_whose_name_is_not_utf8_is_refused() {
     squash_head_onto(&mut f, &reverted).await;
     assert_eq!(tree_of(&f, &f.head), tree_of(&f, &f.merge));
     assert_preview_refused(&f, "not valid UTF-8").await;
+    // The shown name is not the file's, so the command names no path.
+    let command = format!("diff {} {}`", f.approved, f.merge);
+    assert_preview_refused(&f, &command).await;
+    assert_preview_refused(&f, "follow-up Task").await;
 }
 
 /// A clean commit outside the merged head that another branch names, so that

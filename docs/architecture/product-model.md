@@ -403,10 +403,12 @@ states the product decisions both documents share.
     publication record): the merge and its commit are recorded and the Task
     shows the reason. Its status, checkout, branch, approvals and publication
     record are kept, and nothing is cleaned up. A hold is not reconsidered
-    automatically, because GitHub does not move a merged head. A person resolves
-    it by moving the Task to Done (an explicit, recorded decision), by opening
-    a follow-up Task for the missing work, or, for an unsettled publication, by
-    publishing again.
+    automatically, because GitHub does not move a merged head. Moving the
+    Task to Done is refused while the merge is held. A person finishes it by
+    reconciling the merged delivery, or by acknowledging a merge whose head moved
+    on (below), and publishes again first when the publication is unsettled.
+    Missing work goes to a follow-up Task. A merge that neither path can verify
+    leaves the Task in PR Created.
   This rule applies on the background poll, on Check now, and on the Kanban
   refresh and link paths that finish a Task on a merged answer.
 
@@ -457,8 +459,10 @@ layers are shown apart, and confirming is a human action in the app.
   side that dropped part of the approved change to a path is shown, not refused.
   The confirmation record keeps this list.
 - **A blocked acknowledgment** for reverted or unproven content names the paths
-  and commits, a command to inspect them, and the ways out: a follow-up Task for
-  missing work, or moving the Task to Done as the person's own decision.
+  and commits, a command to inspect them, and what can be done: a follow-up Task
+  for missing work, or reconciling the merged delivery when the merge holds every
+  approved path unchanged. Otherwise the Task stays in PR Created, because a held
+  merge cannot be moved to Done.
 - **Local work.** Uncommitted or unmerged local work refuses whatever anyone
   says about its value.
 - **Confirmation.** It is bound to the pull request, the commits, the base
