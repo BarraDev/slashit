@@ -52,7 +52,7 @@ use crate::commands::gui_admission::GuiMutation;
 use crate::commands::pr::{
     commit_is_ancestor_read_only, delivered_against_remote, delivery_candidates, git_read_dir,
     own_pr_url_for_branch, pr_url_for_task,
-    origin_push_destination, push_reviewed_commit_to_url_gated, refresh_push_branch,
+    origin_push_destination, push_reviewed_commit_to_url_gated, read_push_branch, refresh_push_branch,
     refuse_if_pr_operation_cancelled,
     reserve_task_for_explicit_publication, resolve_repository_dir, run_cmd, task_branch_tip,
 };
@@ -97,7 +97,7 @@ pub struct PublicationInspection {
     pub since_approval: Option<RevisionComparison>,
     /// Whether that approval is the Task's current one.
     pub approval_is_current: bool,
-    /// Against the pull request branch's head on `origin` as read now.
+    /// Against the pull request branch's head at `origin`'s push destination as read now.
     pub since_remote: Option<RevisionComparison>,
     /// Why `since_remote` is absent: the remote branch is missing or unreadable.
     pub remote_unavailable: Option<String>,
@@ -113,8 +113,8 @@ pub(in crate::commands::pr) struct ApprovedPublicationObservation<'a> {
 }
 
 /// Read what publishing the task's branch would deliver. It pushes nothing and
-/// records nothing; it does ask `origin` for the branch, which updates that
-/// remote-tracking ref.
+/// records nothing. It reads the branch at `origin`'s push destination, where
+/// publishing would write, and moves no local ref.
 #[tauri::command]
 pub async fn inspect_task_publication(
     _gui: GuiMutation,
@@ -147,7 +147,8 @@ async fn inspect(state: &crate::AppState, task_id: Uuid) -> Result<PublicationIn
         .clone()
         .ok_or("This task has no branch recorded, so there is nothing to publish.")?;
     let pr_url = pr_url_for_task(&task)?;
-    let repo = git_read_dir(&resolve_repository_dir(state, task_id).await?).await?;
+    let working_dir = resolve_repository_dir(state, task_id).await?;
+    let repo = git_read_dir(&working_dir).await?;
     let commit = task_branch_tip(state, task_id)
         .await?
         .ok_or("The task's branch does not exist, so there is nothing to publish.")?;
@@ -163,7 +164,7 @@ async fn inspect(state: &crate::AppState, task_id: Uuid) -> Result<PublicationIn
     };
     let approval_is_current = approved.is_some() && task.human_review.approved_tip() == approved;
 
-    let remote = RemoteBranch::refresh(&repo, Some(branch.as_str())).await;
+    let remote = read_push_branch(&working_dir, Some(branch.as_str()), None).await;
     let (since_remote, remote_unavailable) = match remote_head_of(&remote) {
         Ok(Some(head)) => (Some(compare(&repo, &head, &commit).await), None),
         Ok(None) => (None, Some("The pull request's branch is missing on the remote.".to_string())),
@@ -487,7 +488,7 @@ pub(in crate::commands::pr) async fn record_approved_publication(
         branch,
         commit,
         pr_url,
-        Some(remote),
+        remote,
         Some(destination),
     )
     .await
@@ -518,7 +519,7 @@ pub(in crate::commands::pr) async fn record_approved_publication_on_observed_rem
         branch,
         commit,
         pr_url,
-        Some(remote),
+        remote,
         Some(push_destination.to_string()),
     )
     .await
@@ -530,7 +531,7 @@ async fn record_approved_publication_inner(
     branch: &str,
     commit: &str,
     pr_url: &str,
-    mut observed_remote: Option<RemoteBranch>,
+    remote: RemoteBranch,
     push_destination: Option<String>,
 ) -> Result<(), String> {
     let existing = state
@@ -565,18 +566,11 @@ async fn record_approved_publication_inner(
     let mut delivered = Vec::new();
     if settles_matching {
         // Settling an unsettled record is a claim that the remote holds the commit.
-        // A caller that observed the exact push URL supplies that read here;
-        // other publication paths refresh their configured origin.
+        // The caller supplies its read of the exact push URL.
         // The read precedes the compare-and-set write below. The settled record does not
         // store that read; a remote move between the two is a residual limit (module docs).
         let working_dir = resolve_repository_dir(state, task_id).await?;
-        if observed_remote.is_none() {
-            observed_remote = Some(RemoteBranch::refresh(&git_read_dir(&working_dir).await?, Some(branch)).await);
-        }
-        let remote = observed_remote
-            .as_ref()
-            .expect("the publication settlement has a remote observation");
-        let head = remote_head_of(remote)?;
+        let head = remote_head_of(&remote)?;
         if commit_on_remote(&working_dir, commit, &head).await != Some(true) {
             return Err(format!(
                 "The publication of {} to {} is not confirmed by the remote branch, so it was not \
@@ -585,7 +579,7 @@ async fn record_approved_publication_inner(
                 pr_url,
             ));
         }
-        delivered = delivered_review_fixes(state, task_id, &working_dir, remote).await;
+        delivered = delivered_review_fixes(state, task_id, &working_dir, &remote).await;
     }
     let now = chrono::Utc::now();
     let record = match existing.as_ref() {
@@ -1110,6 +1104,7 @@ mod orchestration {
     //! The publish command against a real bare remote. GitHub's answer is the
     //! only stand-in ([`super::test_seam`]); every Git effect is real.
 
+    use super::read_push_branch;
     use super::{
         inspect, record_approved_publication, remote_head_of, test_seam, write_publication_settling, DeliveredFix,
     };
@@ -1138,7 +1133,7 @@ mod orchestration {
         pr_url: &str,
     ) -> Result<PrPublication, String> {
         let dir = state.repository.repositories.read().await.values().next().unwrap().local_path.clone();
-        let remote = delivery::RemoteBranch::refresh(&dir, Some(BRANCH)).await;
+        let remote = read_push_branch(&dir, Some(BRANCH), None).await;
         let head = remote_head_of(&remote).ok().flatten().unwrap_or_else(|| "0".repeat(40));
         super::publish(state, task_id, branch, commit, pr_url, &head).await
     }
@@ -2680,6 +2675,25 @@ mod orchestration {
         assert!(seen.approval_is_current);
         assert!(seen.since_remote.is_none());
         assert!(seen.remote_unavailable.is_some());
+    }
+
+    /// The inspected head is what the push is compared with, so it comes from the push URL.
+    #[tokio::test]
+    async fn inspection_compares_with_the_push_destination_not_the_fetch_url() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        fx.commit("two");
+        let tmp = tempfile::tempdir().unwrap();
+        let fetch_url = git(&fx.checkout, &["remote", "get-url", "origin"]);
+        let push_url = tmp.path().join("push.git");
+        git(tmp.path(), &["clone", "-q", "--bare", &fetch_url, push_url.to_str().unwrap()]);
+        git(&fx.checkout, &["push", "-q", push_url.to_str().unwrap(), &format!("{c1}:refs/heads/{BRANCH}")]);
+        git(&fx.checkout, &["config", "remote.origin.pushurl", push_url.to_str().unwrap()]);
+
+        let seen = inspect(&fx.state, fx.task_id).await.unwrap();
+
+        assert_eq!(seen.since_remote.expect("the remote head is compared").from, c1);
+        assert_eq!(fx.remote_head().as_deref(), Some(fx.base.as_str()), "the fetch URL has another head");
     }
 
     #[tokio::test]

@@ -51,8 +51,8 @@ fn deadline() -> Duration {
 }
 
 /// Run the read-only query `git <args>` in `dir` and return its trimmed stdout.
-/// Never for a push: one that is stopped may have reached the remote. A `fetch` passes
-/// `--no-write-fetch-head` unless its caller owns the Task.
+/// Never for a push: one that is stopped may have reached the remote. A `fetch` always
+/// passes `--no-write-fetch-head`.
 pub(crate) async fn query(
     git: OsString,
     dir: &str,

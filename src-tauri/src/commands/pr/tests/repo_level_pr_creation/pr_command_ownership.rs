@@ -13597,23 +13597,23 @@ async fn a_branch_that_moves_during_auto_push_does_not_release_a_recovered_commi
         }
         let published = repo.remote_has_branch("task-branch").unwrap();
 
-        // Reading `origin` after the second fix was committed moves the branch away
+        // Reading the push destination after the second fix was committed moves the branch away
         // once, and the next read of the pull request moves it back.
         let git_dir = repo.checkout.join(".git");
         let (moved, back) = (tmp.path().join("moved"), tmp.path().join("back"));
-        let upload_pack = tmp.path().join("upload-pack");
+        let shim = tmp.path().join("git");
         write_executable(
-            &upload_pack,
+            &shim,
             &format!(
                 "#!/bin/sh\n\
-                 if [ ! -f {moved:?} ] && git --git-dir={git_dir:?} cat-file -e refs/heads/task-branch:review-fix-2.txt 2>/dev/null; then\n\
+                 case \" $* \" in *' ls-remote '*) reads=1 ;; *) reads= ;; esac\n\
+                 if [ -n \"$reads\" ] && [ ! -f {moved:?} ] && git --git-dir={git_dir:?} cat-file -e refs/heads/task-branch:review-fix-2.txt 2>/dev/null; then\n\
                    git --git-dir={git_dir:?} rev-parse refs/heads/task-branch > {moved:?}\n\
                    git --git-dir={git_dir:?} update-ref refs/heads/task-branch {base}\n\
                  fi\n\
-                 exec git upload-pack \"$@\"\n"
+                 exec git \"$@\"\n"
             ),
         );
-        git(&worktree, &["config", "remote.origin.uploadpack", upload_pack.to_str().unwrap()]);
         let head = match linked {
             LinkedHead::Elsewhere => base.clone(),
             _ => "$(git --git-dir=REMOTE rev-parse refs/heads/task-branch)"
@@ -13645,8 +13645,11 @@ esac
         let mut next = with_item(plan, 2);
         next.analyzed_head_oid =
             Some(if linked == LinkedHead::Elsewhere { base.clone() } else { published.clone() });
-        let (result, mut after) =
-            apply_on_board(&state, &task, next, &worktree, no_jj.clone(), true).await;
+        let (result, mut after) = test_programs::scope(
+            [("git", shim)],
+            apply_on_board(&state, &task, next, &worktree, no_jj.clone(), true),
+        )
+        .await;
         assert!(after.items[0].fix_commit_recovered, "{linked:?}: {after:?}");
         let newer = after.items[1].fix_commit.clone().expect("the second fix is committed");
         assert_eq!(std::fs::read_to_string(&moved).unwrap().trim(), newer, "{linked:?}: it moved");
@@ -13742,7 +13745,9 @@ impl StallingDestination {
             &format!(
                 "#!/bin/sh\n\
                  echo \"$1\" >> {services:?}\n\
-                 if [ -f {stalled:?} ]; then\n\
+                 left=$(cat {stalled:?} 2>/dev/null)\n\
+                 [ \"${{left:-0}}\" -gt 0 ] && echo $((left - 1)) > {stalled:?}\n\
+                 if [ \"$left\" = 0 ]; then\n\
                    sleep 300 &\n\
                    echo \"$$ $!\" > {pids:?}.new && mv {pids:?}.new {pids:?}\n\
                    wait\n\
@@ -13757,7 +13762,9 @@ impl StallingDestination {
             &format!(
                 "#!/bin/sh\n\
                  case \"$*\" in *'remote get-url --push --all origin'*)\n\
-                   if [ -f {stalled_url:?} ]; then\n\
+                   left=$(cat {stalled_url:?} 2>/dev/null)\n\
+                   [ \"${{left:-0}}\" -gt 0 ] && echo $((left - 1)) > {stalled_url:?}\n\
+                   if [ \"$left\" = 0 ]; then\n\
                      sleep 300 &\n\
                      echo \"$$ $!\" > {pids:?}.new && mv {pids:?}.new {pids:?}\n\
                      wait\n\
@@ -13773,12 +13780,17 @@ impl StallingDestination {
     }
 
     fn stall(&self, read: StalledRead) {
+        self.stall_after(read, 0);
+    }
+
+    /// Answers `answered` more connections, then stalls.
+    fn stall_after(&self, read: StalledRead, answered: usize) {
         let _ = std::fs::remove_file(&self.pids);
         let marker = match read {
             StalledRead::Url => &self.stalled_url,
             StalledRead::Remote => &self.stalled,
         };
-        std::fs::write(marker, "").unwrap();
+        std::fs::write(marker, answered.to_string()).unwrap();
     }
 
     fn answer(&self) {
@@ -13836,14 +13848,19 @@ async fn a_stalled_push_destination_releases_the_task_and_pushes_nothing() {
 
     // `moved`: the Task is moved during the query, under the real deadline.
     // `published`: a person already published the commit.
-    for (read, moved, published) in [
-        (StalledRead::Url, false, false),
-        (StalledRead::Url, true, false),
-        (StalledRead::Remote, false, false),
-        (StalledRead::Remote, true, false),
-        (StalledRead::Remote, false, true),
+    // `answered`: how much of the destination answers first. With 0 the Apply's first
+    // read stalls. The other counts are its two reads of the branch (each names the
+    // destination once, and lists and fetches from it), so the linked head's read stalls.
+    for (read, answered, moved, published) in [
+        (StalledRead::Url, 0, false, false),
+        (StalledRead::Url, 0, true, false),
+        (StalledRead::Url, 2, true, false),
+        (StalledRead::Remote, 0, false, false),
+        (StalledRead::Remote, 0, true, false),
+        (StalledRead::Remote, 4, true, false),
+        (StalledRead::Remote, 0, false, true),
     ] {
-        let case = format!("{read:?}, moved: {moved}, published: {published}");
+        let case = format!("{read:?} after {answered}, moved: {moved}, published: {published}");
         let mut plan = plan.clone();
         if published {
             let remote = repo.remote.to_str().unwrap();
@@ -13854,7 +13871,7 @@ async fn a_stalled_push_destination_releases_the_task_and_pushes_nothing() {
         } else {
             plan.analyzed_head_oid = Some(base.clone());
         }
-        destination.stall(read);
+        destination.stall_after(read, answered);
         let lease = executor
             .try_begin_pr_helper(task.id, crate::queue::PrHelperPurpose::Editing)
             .await
@@ -13898,7 +13915,12 @@ async fn a_stalled_push_destination_releases_the_task_and_pushes_nothing() {
         assert!(!executor.pr_helper_owns(task.id), "{case}");
         wait_until(|| !pids.iter().any(|&pid| pid_is_alive(pid))).await;
         assert!(!result.pushed && result.push_branch.is_none(), "{case}: {result:?}");
-        assert!(result.agent_summary.contains("Publish to PR"), "{case}: {result:?}");
+        if moved && answered == 0 {
+            let error = result.push_error.as_deref().unwrap_or_default();
+            assert!(error.contains("are committed") && error.contains("Publish to PR"), "{case}: {result:?}");
+        } else {
+            assert!(result.agent_summary.contains("Publish to PR"), "{case}: {result:?}");
+        }
         assert_eq!(destination.pushes(), 0, "{case}");
         assert_eq!(after.held_recovered_commits(), [recovered.clone()], "{case}");
         let head = if published { &recovered } else { &base };
@@ -13975,6 +13997,145 @@ async fn a_commit_the_branch_lost_is_never_left_to_the_previous_release() {
     assert!(released.plan.held_recovered_commits().is_empty(), "{released:?}");
     assert!(previous_refusal().is_none());
     assert_eq!(std::fs::read_to_string(&fetch_head).unwrap(), "of the agent\n");
+}
+
+/// `origin` fetches from one repository and pushes to another. Whether a fix is
+/// delivered is read where the push goes, also while another process moves the refs
+/// that every checkout of the repository shares: each fetch here is followed by a
+/// write of the opposite answer to the remote-tracking ref and to `FETCH_HEAD`.
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_is_read_at_the_push_destination_not_the_fetch_url_or_a_shared_ref() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let base = git(&worktree, &["rev-parse", "task-branch"]);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj, false).await;
+    let fix = plan.items[0].fix_commit.clone().expect("the fix is committed");
+    // A commit on top that is in neither the checkout nor its branch: it has to be fetched.
+    let later = {
+        let clone = tmp.path().join("clone");
+        git(tmp.path(), &["clone", "-q", "-b", "task-branch", worktree.to_str().unwrap(), clone.to_str().unwrap()]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        git(&clone, &["push", "-q", repo.remote.to_str().unwrap(), "HEAD:refs/heads/later"]);
+        git(&clone, &["rev-parse", "HEAD"])
+    };
+    let push_remote = tmp.path().join("push.git");
+    git(tmp.path(), &["clone", "-q", "--bare", repo.remote.to_str().unwrap(), push_remote.to_str().unwrap()]);
+    git(&worktree, &["push", "-q", repo.remote.to_str().unwrap(), "task-branch"]);
+    git(&worktree, &["config", "remote.origin.pushurl", push_remote.to_str().unwrap()]);
+    let dir = worktree.to_str().unwrap();
+    let fetch_head = worktree.join(git(&worktree, &["rev-parse", "--git-path", "FETCH_HEAD"]));
+
+    // `at_push` is where the push destination has the branch, `at_fetch` where the fetch
+    // URL and the shared refs say it is.
+    for (at_push, at_fetch, delivered) in
+        [(Some(&later), &base, true), (Some(&base), &fix, false), (None, &fix, false)]
+    {
+        let case = format!("push {at_push:?}, fetch {at_fetch}");
+        match at_push {
+            Some(oid) => git(&push_remote, &["update-ref", "refs/heads/task-branch", oid]),
+            None => git(&push_remote, &["update-ref", "-d", "refs/heads/task-branch"]),
+        };
+        git(&repo.remote, &["update-ref", "refs/heads/task-branch", at_fetch]);
+        git(&worktree, &["update-ref", "refs/remotes/origin/task-branch", at_fetch]);
+        std::fs::write(&fetch_head, "of the agent\n").unwrap();
+        let (shim, raced) = (tmp.path().join("racing-git"), tmp.path().join("raced"));
+        let _ = std::fs::remove_file(&raced);
+        write_executable(
+            &shim,
+            &format!(
+                "#!/bin/sh\n\
+                 git \"$@\"; status=$?\n\
+                 case \" $* \" in *' fetch '*)\n\
+                   git update-ref refs/remotes/origin/task-branch {at_fetch}\n\
+                   printf '%s\\t\\tother\\n' {at_fetch} > {fetch_head:?}\n\
+                   touch {raced:?} ;;\n\
+                 esac\n\
+                 exit $status\n"
+            ),
+        );
+
+        let mut read = plan.clone();
+        let (settled, missing) = test_programs::scope([("git", shim)], async {
+            (
+                settle_delivery(dir, &task, &mut read, None, None).await,
+                not_on_remote(dir, Some("task-branch"), &plan, vec![0], None).await,
+            )
+        })
+        .await;
+        assert_eq!(raced.exists(), at_push.is_some(), "{case}: the other writer ran");
+        assert_eq!(settled.remote_tip.as_ref(), at_push, "{case}");
+        assert_eq!(settled.indices.contains(&0), delivered, "{case}");
+        assert_eq!(read.items[0].fix_uncommitted, !delivered, "{case}");
+        assert_eq!(missing.is_empty(), delivered, "{case}");
+        assert_eq!(read.items[0].fix_commit.as_ref(), Some(&fix), "{case}: attribution is kept");
+
+        // Without another writer, the read itself leaves both alone.
+        std::fs::write(&fetch_head, "of the agent\n").unwrap();
+        settle_delivery(dir, &task, &mut plan.clone(), None, None).await;
+        assert_eq!(std::fs::read_to_string(&fetch_head).unwrap(), "of the agent\n", "{case}");
+        assert_eq!(&git(&worktree, &["rev-parse", "refs/remotes/origin/task-branch"]), at_fetch, "{case}");
+    }
+
+    // The push destination holding the fix is still no proof for a pull request whose head,
+    // as GitHub names it, is another commit: here the one the fetch URL has.
+    git(&push_remote, &["update-ref", "refs/heads/task-branch", &later]);
+    git(&repo.remote, &["update-ref", "refs/heads/task-branch", &base]);
+    let mut read = plan.clone();
+    let elsewhere = read_pull_request_fixes(dir, &task, &mut read, None, None).await;
+    assert!(elsewhere.verified.is_empty() && elsewhere.refusal.is_some());
+    assert_eq!(read.items[0].fix_uncommitted, plan.items[0].fix_uncommitted);
+    std::fs::write(
+        claude.gh.with_file_name("pr_head.json"),
+        format!("{{\"headRefOid\":\"{later}\",\"state\":\"OPEN\"}}"),
+    )
+    .unwrap();
+    let own = read_pull_request_fixes(dir, &task, &mut read, None, None).await;
+    assert!(own.verified.contains(&0) && own.refusal.is_none(), "{:?}", own.refusal);
+    assert!(!read.items[0].fix_uncommitted);
+
+    // More than one push destination has no single answer, so nothing is proven.
+    git(&push_remote, &["update-ref", "refs/heads/task-branch", &fix]);
+    git(&worktree, &["config", "--add", "remote.origin.pushurl", repo.remote.to_str().unwrap()]);
+    let settled = settle_delivery(dir, &task, &mut plan.clone(), None, None).await;
+    assert!(settled.indices.is_empty() && settled.unavailable.is_some());
+}
+
+/// The branch is replaced between being listed and being fetched, so the listed commit
+/// never arrives. The read proves nothing, rather than answering for what did arrive.
+#[tokio::test]
+async fn a_push_branch_replaced_while_it_is_read_proves_nothing() {
+    let repo = RepoFixture::new();
+    let main = git(&repo.checkout, &["rev-parse", "main"]);
+    let tmp = tempfile::tempdir().unwrap();
+    let clone = tmp.path().join("clone");
+    git(tmp.path(), &["clone", "-q", repo.remote.to_str().unwrap(), clone.to_str().unwrap()]);
+    git(&clone, &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+    let listed = git(&clone, &["rev-parse", "HEAD"]);
+    git(&clone, &["push", "-q", "origin", "HEAD:refs/heads/task-branch"]);
+    let shim = tmp.path().join("git");
+    write_executable(
+        &shim,
+        &format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *' fetch '*) git --git-dir={:?} update-ref refs/heads/task-branch {main} ;; esac\n\
+             exec git \"$@\"\n",
+            repo.remote
+        ),
+    );
+    let dir = repo.checkout.to_str().unwrap();
+
+    let read = test_programs::scope([("git", shim)], read_push_branch(dir, Some("task-branch"), None)).await;
+    assert!(read.unavailable().is_some_and(|why| why.contains("moved")));
+    assert!(read.tip().is_none() && !read.is_absent());
+    assert!(!read.contains(&main).await && !read.contains(&listed).await);
+
+    let read = read_push_branch(dir, Some("task-branch"), None).await;
+    assert_eq!(read.tip(), Some(main.as_str()), "read again, it answers");
 }
 
 /// The dialog's read owns neither the Task nor its checkout. While its query of the

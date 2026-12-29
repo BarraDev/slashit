@@ -145,15 +145,14 @@ pub(crate) mod test_programs {
     }
 
     /// Runs `future` with each `(name, path)` in `overrides` started in place
-    /// of the program `name`. Only this task sees the overrides.
+    /// of the program `name`. Only this task sees the overrides. A scope inside
+    /// another keeps the outer one's.
     pub(crate) async fn scope<F: std::future::Future>(
         overrides: impl IntoIterator<Item = (&'static str, PathBuf)>,
         future: F,
     ) -> F::Output {
-        let map = overrides
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let mut map = OVERRIDES.try_with(Clone::clone).unwrap_or_default();
+        map.extend(overrides.into_iter().map(|(k, v)| (k.to_string(), v)));
         OVERRIDES.scope(map, future).await
     }
 }
@@ -3602,7 +3601,7 @@ pub async fn address_pr_review_inner(
     // Neither is one whose commit was amended or rebased away: no push of the branch
     // can deliver it, and an answered fix keeps that commit. The replies note counts only the
     // posted replies of these.
-    // What `origin` holds now decides what is still owed a push: a commit a
+    // What the push destination holds now decides what is still owed a push: a commit a
     // force-push dropped is owed again, and one it already holds is not.
     if !options.dry_run && !cancelled {
         read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None, Some(&cancel_rx)).await;
@@ -3655,6 +3654,12 @@ pub async fn address_pr_review_inner(
             message: Some(error.clone()),
         });
         push_error = Some(error);
+    } else if cancelled && !options.dry_run && anything_owed && uncommitted.is_empty() {
+        push_error = Some(format!(
+            "the task was changed while this apply ran, so its review fixes, which are committed, \
+             were not pushed; publish the commit with Publish to PR, or apply again with \
+             Auto-push branch on.{unpushed_replies_note}"
+        ));
     } else if cancelled && !options.dry_run && anything_owed {
         push_error = Some(format!(
             "the task was changed while these fixes were being applied, so they were not \
@@ -4113,7 +4118,7 @@ pub async fn address_pr_review_inner(
     //
     // Apply publishes no reply. A fix is delivered, and so may be described to
     // the reviewer, only when the commit that carries it is contained in the
-    // pull request's branch on `origin` as `origin` reports it now. That is
+    // pull request's branch as `origin`'s push destination reports it now. That is
     // decided by [`settle_delivery`], the rule Sync replies uses too (#96),
     // and it is evaluated only to report a push problem: the reply itself is
     // proposed in the plan and posted later, only after the person approves
@@ -4424,7 +4429,7 @@ async fn check_recovered_ancestors(
     Ok(Some(head))
 }
 
-/// The fixes of `owed` whose commit `origin`'s branch does not hold now. A fix can
+/// The fixes of `owed` whose commit the push destination's branch does not hold now. A fix can
 /// be on the remote and still not be proven there, and pushing its commit again
 /// would be refused once the remote has moved past it. A remote that cannot be
 /// read leaves every fix owed, so the push itself reports why.
@@ -4435,9 +4440,7 @@ async fn not_on_remote(
     owed: Vec<usize>,
     stop: Stop<'_>,
 ) -> Vec<usize> {
-    let Ok(git_dir) = git_read_dir(working_dir).await else { return owed };
-    let remote =
-        crate::worktree::delivery::RemoteBranch::refresh_until(&git_dir, branch, stop).await;
+    let remote = read_push_branch(working_dir, branch, stop).await;
     let mut missing = Vec::new();
     for idx in owed {
         match plan.items[idx].fix_commit.as_deref() {
@@ -4555,10 +4558,10 @@ fn unpushed_replies_note(replies: usize) -> String {
 /// The approved fixes of a plan whose delivery has been settled against the
 /// pull request's remote branch.
 struct SettledDelivery {
-    /// The plan indices of the fixes whose commit `origin` holds now: the only
+    /// The plan indices of the fixes whose commit the remote holds now: the only
     /// ones a reply may call fixed.
     indices: std::collections::HashSet<usize>,
-    /// The fixes whose commit `origin` holds without their change being found there.
+    /// The fixes whose commit the remote holds without their change being found there.
     unproven: std::collections::HashSet<usize>,
     /// See [`RemoteFixes::off_branch`].
     off_branch: std::collections::HashSet<usize>,
@@ -4603,9 +4606,9 @@ async fn history_lacks(working_dir: &str, tip: &str, commit: &str) -> bool {
 /// disagree (#96).
 ///
 /// A fix is delivered when it is done, a commit is recorded as carrying it
-/// (`fix_commit`), that exact commit is contained in `origin`'s branch for
-/// the pull request, and the item's recorded effect (`fix_effect`) is still
-/// provably in that branch's tip. The branch is refreshed here, once, by the
+/// (`fix_commit`), that exact commit is contained in the pull request's branch
+/// at `origin`'s push destination, and the item's recorded effect (`fix_effect`) is still
+/// provably in that branch's tip. The branch is read here, once, by the
 /// user's own command. A commit with another ID but the same changes is not
 /// that commit, and a later commit that reverted or overwrote the change
 /// leaves the old commit an ancestor without leaving the fix there. Nothing
@@ -4658,7 +4661,7 @@ async fn settle_delivery(
         settled.unavailable = Some(STOPPED.to_string());
         return settled;
     }
-    // Containment in `origin/<branch>` speaks for the pull request only if
+    // Containment in the push destination's branch speaks for the pull request only if
     // the recorded pull request is still this repository's pull request whose
     // head is that branch. Do not trust stale or imported task metadata: a
     // different PR may name a different head while the task branch still
@@ -4675,15 +4678,7 @@ async fn settle_delivery(
         settled.unavailable = Some(why);
         return settled;
     }
-    let git_dir = match git_read_dir(working_dir).await {
-        Ok(dir) => dir,
-        Err(why) => {
-            settled.unavailable = Some(why);
-            return settled;
-        }
-    };
-    let remote =
-        crate::worktree::delivery::RemoteBranch::refresh_until(&git_dir, Some(branch), stop).await;
+    let remote = read_push_branch(working_dir, Some(branch), stop).await;
     settled.unavailable = remote.unavailable().map(str::to_string);
     settled.remote_tip = remote.tip().map(str::to_string);
     let found = delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
@@ -5092,7 +5087,7 @@ pub async fn sync_pr_review_replies(
     let _lease = crate::commands::project::lease_active_task(&state, task_uuid).await?;
     refuse_sync_while_pr_helper_runs(&state, task_uuid)?;
     // The checkout when the task still has one; the repository otherwise,
-    // which holds the same remote-tracking refs and is only asked where the
+    // which has the same push destination and is only asked where the
     // pull request's branch is, never to run work.
     let working_dir = sync_working_dir(&state, task_uuid).await?;
     let task = {
@@ -8353,7 +8348,7 @@ async fn query_remote(
 
 /// Compare the remote branch `branch` with `approved`, reading the same remote
 /// a push would write (`origin`'s push URL). When the remote tip is not known
-/// locally, it is fetched into `FETCH_HEAD`, which never moves a branch.
+/// locally, that object is fetched. No local ref, nor `FETCH_HEAD`, is written or read.
 ///
 /// The remote queries are bounded, and end early once `stop` is set.
 async fn remote_branch_relation_at(
@@ -8381,12 +8376,12 @@ async fn remote_branch_relation_at(
     query_remote(
         working_dir,
         &prefix,
-        &["fetch", "--no-tags", "--quiet", url, &refspec],
+        &["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", url, &refspec],
         stop,
     )
     .await?;
-    let fetched = query_remote(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"], stop).await?;
-    if fetched != remote_tip {
+    let git_dir = git_read_dir(working_dir).await?;
+    if !crate::worktree::restack::has_commit(std::path::Path::new(&git_dir), &remote_tip).await? {
         return Err(
             "The branch on GitHub moved while SlashIt was checking it, so nothing was pushed. \
              Try again."
@@ -8430,7 +8425,27 @@ pub(super) async fn origin_push_destination(
     Ok((url, identity))
 }
 
-/// Reads where `branch` is at the push destination `url` and fetches that commit.
+/// Reads where the Task's `branch` is at the one URL a push to `origin` goes to: what
+/// decides whether a fix is delivered. `origin`'s fetch URL can be another repository.
+/// Any failure is a [`RemoteBranch`](crate::worktree::delivery::RemoteBranch) that proves
+/// nothing, never an older or another remote's answer.
+pub(crate) async fn read_push_branch(
+    working_dir: &str,
+    branch: Option<&str>,
+    stop: Stop<'_>,
+) -> crate::worktree::delivery::RemoteBranch {
+    let read = async {
+        let branch = branch.ok_or("this task records no branch")?;
+        let (url, _) = origin_push_destination(working_dir, stop).await?;
+        refresh_push_branch(working_dir, branch, &url, stop).await
+    };
+    read.await.unwrap_or_else(|why: String| {
+        crate::worktree::delivery::RemoteBranch::unread(working_dir, why)
+    })
+}
+
+/// Reads where `branch` is at the push destination `url` and fetches that commit. The
+/// answer is the object ID the destination listed; no local ref is written or read.
 /// The queries are bounded, and end early once `stop` is set.
 pub(super) async fn refresh_push_branch(
     working_dir: &str,

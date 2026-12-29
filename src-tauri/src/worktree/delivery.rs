@@ -6,17 +6,15 @@
 //! - [`checkout_snapshot`]: what exactly is in the checkout right now, as a
 //!   tree object. Two snapshots differ exactly when something changed in
 //!   between, which is how an apply knows that one fix agent edited a file.
-//! - [`RemoteBranch`]: where the pull request's branch is on `origin` after a
-//!   refresh, and whether a given commit is contained in it.
+//! - [`RemoteBranch`]: which commit the pull request's branch was at when its
+//!   push destination was read, and whether a given commit is contained in it.
 //!
 //! Neither one decides whether a review reply may be posted; that rule lives
-//! with the PR review commands. Nothing here is called from rendering code:
-//! [`RemoteBranch::refresh`] reaches the network, so only a user-started
-//! command that already talks to the forge may call it.
+//! with the PR review commands, which also read the push destination
+//! (`commands::pr::read_push_branch`). Nothing here reaches the network.
 
 use std::path::Path;
 
-use super::remote_read::{self, Stop};
 use super::restack;
 
 /// The tree of everything in the checkout at `working_dir`: tracked changes,
@@ -492,29 +490,11 @@ fn shifted_markers(made: &[String], since: &[Edit]) -> Option<Vec<String>> {
         .collect()
 }
 
-/// Whether `origin` has exactly this branch now. An empty successful answer is a
-/// definite absence; a query that failed, timed out or was stopped is an error.
-async fn origin_has_branch(dir: &str, branch: &str, stop: Stop<'_>) -> Result<bool, String> {
-    let refname = format!("refs/heads/{branch}");
-    let listed = remote_read::query("git".into(), dir, &["ls-remote", "--heads", "origin", &refname], stop)
-        .await
-        .map_err(|e| format!("git ls-remote failed: {e}"))?;
-    Ok(listed.lines().any(|line| line.ends_with(&format!("\t{refname}"))))
-}
-
-/// [`restack::fetch_remote_branch`], bounded and stoppable.
-async fn fetch_tracking(dir: &str, branch: &str, stop: Stop<'_>) -> Result<String, String> {
-    let tracking = format!("refs/remotes/origin/{branch}");
-    let refspec = format!("+refs/heads/{branch}:{tracking}");
-    remote_read::query("git".into(), dir, &["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", "origin", &refspec], stop)
-        .await
-        .map_err(|e| format!("Could not fetch {branch} from origin: {e}"))?;
-    restack::exact_ref(Path::new(dir), &tracking)
-        .await?
-        .ok_or_else(|| format!("{tracking} does not exist after fetching {branch} from origin"))
-}
-
-/// Where `origin` held a pull request's branch when it was last refreshed.
+/// Where the push destination held a pull request's branch when it was read.
+///
+/// The tip is the object ID the destination itself reported, never the value of a
+/// local ref: a remote-tracking ref or `FETCH_HEAD` is shared with every other
+/// checkout and agent of the repository, and names what the fetch URL holds.
 pub struct RemoteBranch {
     dir: std::path::PathBuf,
     tip: Result<String, String>,
@@ -522,41 +502,8 @@ pub struct RemoteBranch {
 }
 
 impl RemoteBranch {
-    /// Ask `origin` for `branch` now and record where it is. A branch that
-    /// cannot be fetched (no network, no such branch, a refused name) leaves
-    /// nothing proven: [`RemoteBranch::contains`] is then `false` for every
-    /// commit, and [`RemoteBranch::unavailable`] says why. There is no
-    /// fallback to a remote-tracking ref from an earlier run, which a
-    /// force-push may have made stale.
-    ///
-    /// Each query is bounded (see [`super::remote_read`]).
-    pub async fn refresh(working_dir: &str, branch: Option<&str>) -> Self {
-        Self::refresh_until(working_dir, branch, None).await
-    }
-
-    /// [`RemoteBranch::refresh`], ended early once `stop` is set. Nothing is proven then.
-    pub(crate) async fn refresh_until(
-        working_dir: &str,
-        branch: Option<&str>,
-        stop: Stop<'_>,
-    ) -> Self {
-        let dir = std::path::PathBuf::from(working_dir);
-        let (tip, absent) = match branch {
-            None => (Err("this task records no branch".to_string()), false),
-            Some(branch) => match super::checked_task_branch(branch) {
-                Ok(branch) => match origin_has_branch(working_dir, branch, stop).await {
-                    Ok(false) => (Err(format!("origin has no branch {branch}")), true),
-                    Ok(true) => (fetch_tracking(working_dir, branch, stop).await, false),
-                    Err(e) => (Err(e), false),
-                },
-                Err(e) => (Err(e.to_string()), false),
-            },
-        };
-        Self { dir, tip, absent }
-    }
-
-    /// Hold a branch head already read from a specific remote, such as the
-    /// push URL when it differs from `origin`'s fetch URL.
+    /// Hold a branch head already read from the push destination. `None` is a
+    /// definite absence.
     pub(crate) fn from_observed_tip(working_dir: &str, tip: Option<String>) -> Self {
         let absent = tip.is_none();
         Self {
@@ -566,17 +513,23 @@ impl RemoteBranch {
         }
     }
 
+    /// A read that did not finish. Nothing is proven: [`RemoteBranch::contains`] is
+    /// `false` for every commit, and [`RemoteBranch::unavailable`] says why.
+    pub(crate) fn unread(working_dir: &str, why: String) -> Self {
+        Self { dir: std::path::PathBuf::from(working_dir), tip: Err(why), absent: false }
+    }
+
     /// The directory whose Git repository the branch was read into.
     pub(crate) fn dir(&self) -> &str {
         self.dir.to_str().unwrap_or_default()
     }
 
-    /// The commit the branch was at when refreshed, if it could be.
+    /// The commit the branch was at when read, if it could be.
     pub fn tip(&self) -> Option<&str> {
         self.tip.as_deref().ok()
     }
 
-    /// Why the branch could not be refreshed, if it could not.
+    /// Why the branch could not be read, if it could not.
     pub fn unavailable(&self) -> Option<&str> {
         self.tip.as_ref().err().map(String::as_str)
     }
@@ -600,6 +553,10 @@ impl RemoteBranch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::pr::read_push_branch;
+    // Held by a test that reads the push destination: that read also asks `jj`, and a
+    // fixture's `jj` on `PATH` would answer for it.
+    use crate::test_helpers::PATH_LOCK;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -650,6 +607,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_remote_branch_contains_a_commit_it_was_pushed_but_not_one_it_never_saw() {
+        let _path = PATH_LOCK.lock().await;
         let (_tmp, work) = checkout_with_origin();
         let dir = work.to_str().unwrap();
         let pushed = git(&work, &["rev-parse", "HEAD"]);
@@ -658,7 +616,7 @@ mod tests {
         git(&work, &["commit", "-q", "-m", "fix"]);
         let local_only = git(&work, &["rev-parse", "HEAD"]);
 
-        let remote = RemoteBranch::refresh(dir, Some("task")).await;
+        let remote = read_push_branch(dir, Some("task"), None).await;
         assert_eq!(remote.unavailable(), None);
         assert!(remote.contains(&pushed).await);
         assert!(!remote.contains(&local_only).await, "committed locally is not delivered");
@@ -666,11 +624,12 @@ mod tests {
         assert!(!remote.contains("not-an-object-id").await);
 
         git(&work, &["push", "-q", "origin", "task"]);
-        assert!(RemoteBranch::refresh(dir, Some("task")).await.contains(&local_only).await);
+        assert!(read_push_branch(dir, Some("task"), None).await.contains(&local_only).await);
     }
 
     #[tokio::test]
     async fn an_identical_change_under_another_commit_id_is_not_contained() {
+        let _path = PATH_LOCK.lock().await;
         let (_tmp, work) = checkout_with_origin();
         let dir = work.to_str().unwrap();
         let base = git(&work, &["rev-parse", "HEAD"]);
@@ -681,13 +640,14 @@ mod tests {
         let twin = git(&work, &["commit-tree", &format!("{fix}^{{tree}}"), "-p", &base, "-m", "twin"]);
         git(&work, &["push", "-q", "origin", &format!("{twin}:refs/heads/task")]);
 
-        let remote = RemoteBranch::refresh(dir, Some("task")).await;
+        let remote = read_push_branch(dir, Some("task"), None).await;
         assert!(remote.contains(&twin).await);
         assert!(!remote.contains(&fix).await, "the same tree and parent under another ID is another commit");
     }
 
     #[tokio::test]
     async fn a_force_push_that_drops_a_commit_is_seen_at_the_next_refresh() {
+        let _path = PATH_LOCK.lock().await;
         let (_tmp, work) = checkout_with_origin();
         let dir = work.to_str().unwrap();
         let base = git(&work, &["rev-parse", "HEAD"]);
@@ -696,27 +656,28 @@ mod tests {
         git(&work, &["commit", "-q", "-m", "fix"]);
         let fix = git(&work, &["rev-parse", "HEAD"]);
         git(&work, &["push", "-q", "origin", "task"]);
-        assert!(RemoteBranch::refresh(dir, Some("task")).await.contains(&fix).await);
+        assert!(read_push_branch(dir, Some("task"), None).await.contains(&fix).await);
 
         // Someone else rewrites the branch on the server.
         let origin = git(&work, &["remote", "get-url", "origin"]);
         git(&work, &["--git-dir", &origin, "update-ref", "refs/heads/task", &base]);
         // The tracking ref still says the fix is there until it is refreshed.
         assert_eq!(git(&work, &["rev-parse", "origin/task"]), fix);
-        assert!(!RemoteBranch::refresh(dir, Some("task")).await.contains(&fix).await);
+        assert!(!read_push_branch(dir, Some("task"), None).await.contains(&fix).await);
     }
 
     #[tokio::test]
     async fn a_remote_that_cannot_be_asked_proves_nothing_even_with_a_cached_tracking_ref() {
+        let _path = PATH_LOCK.lock().await;
         let (_tmp, work) = checkout_with_origin();
         let dir = work.to_str().unwrap();
         let pushed = git(&work, &["rev-parse", "HEAD"]);
         git(&work, &["remote", "set-url", "origin", "/nonexistent/remote.git"]);
 
-        let remote = RemoteBranch::refresh(dir, Some("task")).await;
+        let remote = read_push_branch(dir, Some("task"), None).await;
         assert!(remote.unavailable().is_some());
         assert!(!remote.contains(&pushed).await);
-        assert!(RemoteBranch::refresh(dir, None).await.unavailable().is_some(), "no branch, no proof");
+        assert!(read_push_branch(dir, None, None).await.unavailable().is_some(), "no branch, no proof");
     }
 
     /// Snapshot trees before and after `change` runs in `work`, then put the
