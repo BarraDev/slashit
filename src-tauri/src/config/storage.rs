@@ -2138,6 +2138,31 @@ impl Storage {
         })
     }
 
+    /// [`Self::delete_task_files`], then the review records of the Tasks those
+    /// files held, once their removal is confirmed. The Tasks are read from the
+    /// files because memory need not hold all of them. An unreadable file names
+    /// none, so its Tasks' records stay. Returns whether the removal was
+    /// confirmed.
+    pub fn delete_task_files_and_review_records(&self, board_files: &[PathBuf]) -> Result<bool> {
+        let held: Vec<Uuid> = board_files
+            .iter()
+            .filter_map(|file| match Self::inspect_tasks_file(file) {
+                TasksFileState::Board(tasks) => Some(tasks),
+                TasksFileState::Absent | TasksFileState::Unreadable(_) => None,
+            })
+            .flatten()
+            .map(|task| task.id)
+            .collect();
+        self.delete_task_files(board_files)?;
+        let confirmed = self.task_files_removal_confirmed(board_files);
+        if confirmed {
+            for task_id in held {
+                self.delete_review_record(task_id);
+            }
+        }
+        Ok(confirmed)
+    }
+
     /// The files that may hold this project's board: its routed `tasks.toml`
     /// and the legacy one. Both are candidates, whichever exists.
     ///

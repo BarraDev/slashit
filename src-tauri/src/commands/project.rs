@@ -983,15 +983,17 @@ async fn delete_project_committed(
                      cleanup record could not be written; nothing was deleted: {e}"
                 ))?;
         }
-        if let Err(error) = storage.delete_task_files(&owed_files) {
-            return Err(format!(
-                "The Project's Task records could not be removed, and their cleanup remains \
-                 pending; the next start finishes it: {error}"
-            ));
-        }
+        let confirmed = storage
+            .delete_task_files_and_review_records(&owed_files)
+            .map_err(|error| {
+                format!(
+                    "The Project's Task records could not be removed, and their cleanup remains \
+                     pending; the next start finishes it: {error}"
+                )
+            })?;
         // A board whose unlink is not confirmed can come back with its Tasks,
-        // so their review records stay.
-        if storage.task_files_removal_confirmed(&owed_files) {
+        // so their review records stay. A Task only memory holds is cleared here.
+        if confirmed {
             for task in tasks_w.values().filter(|task| task.project_id == id) {
                 storage.delete_review_record(task.id);
             }
@@ -1995,8 +1997,11 @@ pub(crate) mod tests {
             attached_at: chrono::Utc::now(),
         };
         storage.save_review_record(done.id, &record).unwrap();
+        storage.save_review_record(backlog.id, &record).unwrap();
         let record_file = storage.paths().review_record_file(done.id);
-        let tasks = board(vec![done, backlog]);
+        let disk_only_record = storage.paths().review_record_file(backlog.id);
+        // The second Task is on disk and not in memory.
+        let tasks = board(vec![done]);
         let projects = RwLock::new(HashMap::from([(id, project)]));
 
         // Nothing on the board owes the user anything, so deletion proceeds:
@@ -2010,6 +2015,7 @@ pub(crate) mod tests {
 
         assert!(!projects.read().await.contains_key(&id));
         assert!(!record_file.exists());
+        assert!(!disk_only_record.exists());
         assert!(!pointer.exists());
         assert!(!document.exists());
         assert!(!storage
