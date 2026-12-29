@@ -183,8 +183,10 @@ async fn an_owned_task_takes_no_record() {
 /// What one pull request creation submitted and reported.
 struct Created {
     tip: String,
-    /// The value `gh pr create` was given for `--body`.
+    /// What `gh pr create` was given as its description.
     body: String,
+    /// The log of every argument `gh` was given.
+    log: String,
     notices: Vec<String>,
 }
 
@@ -249,10 +251,8 @@ async fn created_reading_back(
     create_pr_inner(&state, &id.to_string()).await.expect("create");
     let notices = omitted_notices(&sink);
     let log = mock.read_log();
-    let (_, rest) = log.split_once("\npr\ncreate\n").expect("pr create");
-    let (_, rest) = rest.split_once("\n--body\n").expect("--body");
-    let (body, _) = rest.split_once("\n--head\n").expect("--head");
-    Created { tip, body: body.to_string(), notices }
+    assert!(log.contains("\n--body-file\n-\n"), "{log}");
+    Created { tip, body: mock.read_body(), log, notices }
 }
 
 /// The body a new pull request is given for a record of `tip`.
@@ -318,13 +318,24 @@ async fn a_record_of_another_commit_is_left_out_not_offered_and_blocks_nothing()
     assert!(notice.contains("Do not add it"), "{notice}");
 }
 
-/// Within GitHub's character limit, but more than one argument of `gh` can
-/// hold: 40,000 characters of four bytes each.
+/// Longer in bytes than one argument of `gh` can be, and within GitHub's
+/// limit in characters: it arrives whole on stdin.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_multibyte_record_too_large_to_send_is_left_out_and_blocks_nothing() {
+async fn a_multibyte_record_within_githubs_character_limit_is_sent_whole() {
+    let text = "\u{1F512}".repeat(40_000);
+    let stored = text.clone();
+    let result = created_with(move |state, id, tip| {
+        store(state, id, &ReviewRecord { text: stored, ..record_for(tip) });
+    })
+    .await;
+    assert!(result.body.len() > 131_072 && result.body.contains(&text));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_over_githubs_character_limit_is_left_out_and_blocks_nothing() {
     let result = created_reading_back(
         |state, id, tip| {
-            let text = "\u{1F512}".repeat(40_000);
+            let text = "\u{e9}".repeat(65_536);
             store(state, id, &ReviewRecord { text, ..record_for(tip) });
         },
         |tip| Some(view_answer(tip, "Adds the feature.")),
@@ -335,6 +346,21 @@ async fn a_multibyte_record_too_large_to_send_is_left_out_and_blocks_nothing() {
         panic!("one notice: {:?}", result.notices);
     };
     assert!(notice.contains("too large"), "{notice}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_and_description_with_quotes_and_non_ascii_text_arrive_unchanged() {
+    const TITLE: &str = r#"Corrige "aspas", 'simples' e $HOME `x` \ — ação 🔒"#;
+    const BODY: &str = "Diz \"olá\" e 'tchau' com %PATH% ^& \\ — ação 🔒.";
+    let result = created_with(|state, id, _| {
+        let mut tasks = state.task.tasks.try_write().expect("no one else");
+        let task = tasks.get_mut(&id).unwrap();
+        task.title = TITLE.to_string();
+        task.pr_description = Some(BODY.to_string());
+    })
+    .await;
+    assert!(result.log.contains(&format!("\n--title\n{TITLE}\n")), "{}", result.log);
+    assert_eq!(result.body, BODY);
 }
 
 /// The record is checked again against the repository it is published from,

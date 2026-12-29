@@ -1542,7 +1542,8 @@ async fn a_leftover_review_record_is_set_aside_and_not_attached_to_the_imported_
         .await
         .expect("import");
 
-    assert!(target.storage.load_review_record(task_id).unwrap().is_none());
+    let restarted = crate::config::Storage::with_paths(target.storage.paths().clone());
+    assert!(restarted.load_review_record(task_id).unwrap().is_none());
     assert!(report
         .normalization
         .iter()
@@ -1552,5 +1553,43 @@ async fn a_leftover_review_record_is_set_aside_and_not_attached_to_the_imported_
         panic!("one file: {kept:?}");
     };
     assert_eq!(kept.extension().unwrap(), "orphaned");
+    assert!(fs::read_to_string(kept).unwrap().contains("left behind"));
+}
+
+#[tokio::test]
+async fn an_import_is_refused_until_setting_a_leftover_record_aside_is_confirmed() {
+    let (source_tmp, source) = test_ctx().await;
+    seed(&source, None, &fixture_tasks()).await;
+    let bytes = exported_bytes(&source, &source_tmp).await;
+    let task_id = bundle::decode(&bytes).unwrap().payload.tasks[0].id;
+    let (_target_tmp, target) = test_ctx().await;
+    let record = crate::domain::review_record::ReviewRecord {
+        commit: "a".repeat(40),
+        text: "left behind".to_string(),
+        attached_at: chrono::Utc::now(),
+    };
+    target.storage.save_review_record(task_id, &record).unwrap();
+    let records = target.storage.paths().review_record_file(task_id).parent().unwrap().to_path_buf();
+
+    // The second attempt finds the record already renamed, still unconfirmed.
+    for kind in [ErrorKind::Unsupported, ErrorKind::Other] {
+        let _fault = fault::fail_at_file(Stage::SyncDirectory, kind, "review-records");
+        apply::apply(live(&target), &bytes, &checksum_of(&bytes))
+            .await
+            .expect_err("unconfirmed set-aside");
+        assert!(target.tasks.read().await.is_empty(), "{kind:?}");
+        assert!(target.projects.read().await.is_empty(), "{kind:?}");
+    }
+
+    apply::apply(live(&target), &bytes, &checksum_of(&bytes))
+        .await
+        .expect("import once it can be confirmed");
+
+    let restarted = crate::config::Storage::with_paths(target.storage.paths().clone());
+    assert!(restarted.load_review_record(task_id).unwrap().is_none());
+    let kept: Vec<_> = fs::read_dir(records).unwrap().map(|e| e.unwrap().path()).collect();
+    let [kept] = kept.as_slice() else {
+        panic!("one file: {kept:?}");
+    };
     assert!(fs::read_to_string(kept).unwrap().contains("left behind"));
 }

@@ -8400,13 +8400,15 @@ async fn create_pr_reserved(
         // Another commit's record, or one that cannot be read: `report` says so.
         Ok(Some(_)) | Err(_) => {}
     }
+    // The description goes on stdin: an argument has a size limit in bytes that
+    // is smaller than GitHub's limit in characters, above all on Windows.
     let mut create_args = vec![
-        "pr", "create", "--title", &pr_title, "--body", &pr_body, "--head", &branch,
+        "pr", "create", "--title", &pr_title, "--body-file", "-", "--head", &branch,
     ];
     if let Some(base) = base.base.as_deref() {
         create_args.extend(["--base", base]);
     }
-    let pr_url = match run_gh_pr_create(&create_args, &working_dir).await {
+    let pr_url = match run_gh_pr_create(&create_args, &pr_body, &working_dir).await {
         Ok(answer) => confirm_created_pr(&working_dir, &attempt, answer).await?,
         Err(error) => {
             reconcile_failed_pr_create(state, task_uuid, &working_dir, &attempt, error).await?
@@ -8818,16 +8820,26 @@ enum GhCreateError {
 /// Runs `gh pr create` with `args`, telling a process that could not be
 /// started from one that was started and failed. [`run_cmd`] cannot: its
 /// "Failed to run" covers the wait and the reading of the output too.
-async fn run_gh_pr_create(args: &[&str], cwd: &str) -> Result<String, GhCreateError> {
-    let child = crate::host_process::tokio_command(program("gh"))
+async fn run_gh_pr_create(args: &[&str], body: &str, cwd: &str) -> Result<String, GhCreateError> {
+    let mut child = crate::host_process::tokio_command(program("gh"))
         .args(args)
         .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| GhCreateError::NotSpawned(format!("Failed to run gh: {e}")))?;
-    let output = child.wait_with_output().await.map_err(|e| {
+    let stdin = child.stdin.take();
+    // Written while the output is drained, then closed so `gh` sees the end. A
+    // write fails only when `gh` stopped reading, and its exit says why.
+    let send = async {
+        if let Some(mut stdin) = stdin {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(body.as_bytes()).await;
+        }
+    };
+    let (_, output) = tokio::join!(send, child.wait_with_output());
+    let output = output.map_err(|e| {
         GhCreateError::Failed(format!("gh was started, but waiting for it failed: {e}"))
     })?;
     if !output.status.success() {

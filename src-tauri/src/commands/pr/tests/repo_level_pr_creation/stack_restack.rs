@@ -2899,12 +2899,40 @@ mod published {
         let err = p.restack().await.expect_err("lease");
         let other = moved.lock().unwrap().clone();
         assert!(err.contains("did not overwrite origin"), "{err}");
+        assert!(err.contains(&other), "what origin was read to hold: {err}");
         assert_eq!(p.remote_child().as_deref(), Some(other.as_str()));
         assert_eq!(
             p.republish_backup().as_deref(),
             Some(p.landed.child_tip.as_str())
         );
         assert!(p.task().await.pending_republish.is_some());
+    }
+
+    /// The remote applies the push and its connection then drops, so the push
+    /// fails although it landed. Origin holding exactly the restacked commit
+    /// is what says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_that_landed_and_reported_a_failure_is_read_back_and_finished() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        // Run by `receive-pack` once the ref has moved; its parent is that
+        // `receive-pack`, which this ends before it can answer the push.
+        let hook = p.landed.repo.remote.join("hooks").join("reference-transaction");
+        let ran = p.landed.repo._tmp.path().join("hook-ran");
+        crate::test_helpers::write_executable(
+            &hook,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\ntouch '{}'\nkill -9 $PPID\n",
+                ran.display()
+            ),
+        );
+
+        let outcome = p.restack().await.expect("the landed push is finished");
+
+        assert!(ran.exists(), "the push went through the hook");
+        assert_eq!(p.remote_child().as_deref(), Some(outcome.new_tip.as_str()));
+        assert_eq!(p.pr_base(), "main");
+        assert!(p.task().await.pending_republish.is_none());
     }
 
     /// A pull request that appears after the push, before a retry

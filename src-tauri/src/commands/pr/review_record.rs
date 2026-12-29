@@ -13,11 +13,9 @@
 use super::*;
 use crate::domain::review_record::{validate, ReviewRecord};
 
-/// The largest description this attaches a record to, in bytes. GitHub's limit
-/// is 65,536 characters, and the description is one argument of `gh`, which a
-/// larger one cannot start: Linux refuses an argument over 131,072 bytes, and
-/// Windows a command line over 32,767 UTF-16 units.
-const BODY_LIMIT: usize = if cfg!(windows) { 30_000 } else { 65_536 };
+/// The largest description this attaches a record to: GitHub's limit, in
+/// characters.
+const BODY_LIMIT: usize = 65_536;
 
 /// Told to the person when a record is not confirmed in a pull request.
 const OMITTED_EVENT: &str = "pr-review-record-omitted";
@@ -39,12 +37,8 @@ pub(super) fn add_to_new_body(
     if names_private_location(record, repo_dir, task) {
         return Err("it names a private location".to_string());
     }
-    // An argument holding NUL cannot be passed to `gh` at all.
-    if record.text.contains('\0') {
-        return Err("it holds a NUL character".to_string());
-    }
     let updated = record.append_to(body);
-    if updated.len() > BODY_LIMIT {
+    if updated.chars().count() > BODY_LIMIT {
         return Err("the description with it is too large to send".to_string());
     }
     Ok(updated)

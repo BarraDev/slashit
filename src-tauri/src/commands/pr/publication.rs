@@ -1469,6 +1469,7 @@ mod orchestration {
     /// Publish `c1` with a record stored for `record_of`, `gh` answering the
     /// read-back with a description that carries no record. Returns the result
     /// and the review-record notices.
+    #[cfg(unix)]
     async fn publish_with_record(
         fx: &Fx,
         c1: &str,
@@ -1503,6 +1504,7 @@ mod orchestration {
         (result, told)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn publishing_reports_that_the_review_record_is_not_in_the_pull_request() {
         let fx = fixture().await;
@@ -1517,6 +1519,7 @@ mod orchestration {
         assert!(notice.contains(PR) && notice.contains("Add it by hand"), "{notice}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn publishing_a_newer_commit_does_not_offer_the_earlier_record() {
         let fx = fixture().await;
@@ -1531,6 +1534,7 @@ mod orchestration {
         assert!(notice.contains("Do not add it") && notice.contains(&c1), "{notice}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_push_whose_outcome_is_not_recorded_still_reports_the_missing_record() {
         let fx = fixture().await;

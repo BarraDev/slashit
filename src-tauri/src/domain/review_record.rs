@@ -23,8 +23,8 @@ pub const FIELDS: [&str; 8] = [
 
 const VERDICTS: [&str; 3] = ["APPROVE", "REQUEST CHANGES", "INCONCLUSIVE"];
 
-/// In bytes, to leave room for the description in the body a pull request can
-/// be opened with.
+/// In characters, as GitHub counts its limit, to leave room for the description
+/// in the pull request body.
 const TEXT_LIMIT: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,8 +39,8 @@ pub struct ReviewRecord {
 /// The trimmed text, or why it is not the record the standard asks for.
 pub fn validate(text: &str) -> Result<String, String> {
     let text = text.trim().replace("\r\n", "\n");
-    if text.len() > TEXT_LIMIT {
-        return Err(format!("The review record is larger than {TEXT_LIMIT} bytes."));
+    if text.chars().count() > TEXT_LIMIT {
+        return Err(format!("The review record is longer than {TEXT_LIMIT} characters."));
     }
     if text.contains('\0') {
         return Err("The review record holds a NUL character.".to_string());
@@ -144,11 +144,17 @@ mod tests {
             good.replacen("Contract and invariants:\nstated", "Contract and invariants:", 1),
             complete("LGTM"),
             complete("APPROVE").replacen("stated", "a\0b", 1),
-            // Few characters, many bytes.
-            complete("APPROVE").replacen("stated", &"\u{1F512}".repeat(TEXT_LIMIT / 4), 1),
+            complete("APPROVE").replacen("stated", &"a".repeat(TEXT_LIMIT), 1),
         ] {
             assert!(validate(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_limit_counts_characters_not_bytes() {
+        let text = complete("APPROVE").replacen("stated", &"\u{1F512}".repeat(TEXT_LIMIT / 2), 1);
+        assert!(text.len() > TEXT_LIMIT);
+        validate(&text).expect("within the limit in characters");
     }
 
     #[test]

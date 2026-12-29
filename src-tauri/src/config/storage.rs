@@ -413,6 +413,24 @@ pub struct ImportRecord {
     pub problem: Option<String>,
 }
 
+/// Whether a record of `task_id` was set aside in `dir` before.
+fn has_set_aside_record(dir: &std::path::Path, task_id: Uuid) -> Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("Failed to list {dir:?}")),
+    };
+    let prefix = format!("{task_id}.");
+    for entry in entries {
+        let name = entry.with_context(|| format!("Failed to list {dir:?}"))?.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".orphaned") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Storage {
     /// Load a Project's primary Conversation, if one has been created.
     pub fn load_primary_conversation(&self, project_id: Uuid) -> Result<Option<Conversation>> {
@@ -533,20 +551,37 @@ impl Storage {
 
     /// Keep a record left behind for `task_id` from being read as the record of
     /// a new Task with that id: rename it, without deleting or replacing
-    /// anything. Returns whether there was one.
+    /// anything. Returns whether this call moved one.
+    ///
+    /// Fails unless the rename is confirmed to survive a power loss, which
+    /// could otherwise give the record back to the new Task. That also covers a
+    /// record an earlier attempt moved without confirming it.
     pub fn set_aside_review_record(&self, task_id: Uuid) -> Result<bool> {
         let path = self.paths.review_record_file(task_id);
         let aside = self.paths.orphaned_review_record_file(task_id, Uuid::new_v4());
-        match fs::rename(&path, &aside) {
+        let moved = match fs::rename(&path, &aside) {
             Ok(()) => {
                 eprintln!("Warning: a review record left by an earlier Task was set aside as {aside:?}");
-                Ok(true)
+                true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => {
-                Err(error).with_context(|| format!("Failed to set aside review record {path:?}"))
+                return Err(error)
+                    .with_context(|| format!("Failed to set aside review record {path:?}"))
             }
+        };
+        let dir = path.parent().context("The review record has no directory")?;
+        if !moved && !has_set_aside_record(dir, task_id)? {
+            return Ok(false);
         }
+        let synced = slashit_durable_fs::sync_directory(dir)
+            .with_context(|| format!("Failed to synchronize {dir:?} after setting a review record aside"))?;
+        anyhow::ensure!(
+            synced == slashit_durable_fs::DirectorySync::Synced,
+            "A leftover review record was set aside in {dir:?}, but that cannot be confirmed to \
+             survive a power loss"
+        );
+        Ok(moved)
     }
 
     /// Best effort: a record left behind belongs to no Task and is never read.
