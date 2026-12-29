@@ -3608,19 +3608,6 @@ pub async fn address_pr_review_inner(
         .filter(|(_, i)| owes_a_commit(i))
         .map(|(idx, _)| idx)
         .collect();
-    let owed_a_push = |plan: &PrReviewPlan| -> Vec<usize> {
-        plan.items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| {
-                approved_fix(i)
-                    && i.fix_commit.is_some()
-                    && !i.fix_unproven_on_pr
-                    && !i.fix_commit_off_branch
-            })
-            .map(|(idx, _)| idx)
-            .collect()
-    };
     let unpushed_replies_note = unpushed_replies_note(
         owed_a_commit
             .iter()
@@ -4442,6 +4429,34 @@ async fn not_on_remote(
     missing
 }
 
+/// The approved fixes whose commit a push of the branch could still deliver, whether or
+/// not the remote already has it.
+fn owed_a_push(plan: &PrReviewPlan) -> Vec<usize> {
+    plan.items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            approved_fix(i)
+                && i.fix_commit.is_some()
+                && !i.fix_unproven_on_pr
+                && !i.fix_commit_off_branch
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Whether Auto-push would refuse to publish what `plan` owes, because the change of a
+/// fix is not found in the commit it would push ([`refuse_unproven_fixes`]). Applying
+/// again changes nothing about that; a new fix commit may.
+async fn auto_push_is_held(working_dir: &str, plan: &PrReviewPlan) -> bool {
+    let mut owed = owed_a_push(plan);
+    owed.retain(|&idx| plan.items[idx].fix_uncommitted);
+    match owed_push_commit(working_dir, plan, &owed).await {
+        Ok(commit) => refuse_unproven_fixes(working_dir, plan, &owed, &commit).await.is_err(),
+        Err(_) => false,
+    }
+}
+
 /// Refuses unless the change of every fix in `owed` is found in `commit`, the commit an
 /// Auto-push would publish. A commit can be recorded for a fix whose change could not
 /// be placed in it, such as in a file that another fix replaced with binary content.
@@ -5114,6 +5129,9 @@ pub struct ReconciledPrReview {
     pub refusal: Option<String>,
     /// Which fix commits the Task's publication record is also about.
     pub publication_history: Option<PublicationHistory>,
+    /// Auto-push would push none of the committed fixes of this plan, because one of them
+    /// is not found in the commit it would push. Only Publish to PR delivers them.
+    pub auto_push_held: bool,
 }
 
 /// The fix commits that are in the history of a publication's commit: publishing
@@ -5252,6 +5270,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         Some(record) => Some(publication_history(&working_dir, &settled, &record.commit).await),
         None => None,
     };
+    let auto_push_held = auto_push_is_held(&working_dir, &settled).await;
     // With nothing to record no lease is needed, but the plan read before the
     // remote may be stale by now, and the caller shows what is returned here.
     let _lease = if settled == stored {
@@ -5291,6 +5310,7 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         verified,
         refusal: read.refusal,
         publication_history,
+        auto_push_held,
     }))
 }
 
@@ -8403,13 +8423,14 @@ pub(super) async fn refresh_push_branch(
     query_remote(
         working_dir,
         &prefix,
-        &["fetch", "--no-tags", "--quiet", url, &refname],
+        &["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", url, &refname],
         stop,
     )
     .await
     .map_err(|error| redact_urls_in(&error))?;
-    let fetched = query_remote(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"], stop).await?;
-    if fetched != head {
+    // The review dialog reads this while an agent may be using `FETCH_HEAD`, so the commit
+    // itself is asked for. It is missing when the branch was replaced since it was listed.
+    if !crate::worktree::restack::has_commit(std::path::Path::new(&git_dir), &head).await? {
         return Err("The push destination branch moved while SlashIt was checking it. Nothing was pushed; try again.".into());
     }
     Ok(crate::worktree::delivery::RemoteBranch::from_observed_tip(
@@ -11337,9 +11358,9 @@ async fn list_existing_prs(
             "url,headRefName,isCrossRepository",
         ])
         .current_dir(working_dir);
-    let resource = working_dir.to_string();
-    crate::acp::v1::process::run_bounded_shared_on(
-        &resource,
+    // It asks GitHub and changes nothing here, so it does not claim the checkout: the
+    // review dialog asks this without owning the Task (see `worktree::remote_read`).
+    crate::acp::v1::process::run_bounded(
         &mut command,
         deadline,
         PR_LOOKUP_MAX_OUTPUT,

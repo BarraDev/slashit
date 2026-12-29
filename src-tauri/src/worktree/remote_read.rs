@@ -7,11 +7,16 @@
 //! query has a deadline and can be stopped, and either ends the whole process tree
 //! (Git starts `ssh` or a remote helper of its own) before this returns. A query
 //! that ended that way answered nothing: it is an error, never an absent branch.
+//!
+//! A query does not claim the Task Checkout it runs in. It touches neither the working
+//! tree nor the index, and the review dialog asks without owning the Task: a claim
+//! would refuse an editing agent started meanwhile, and make the query wait for one
+//! that runs. So a query must not write `FETCH_HEAD` either, which that agent may use.
 
 use std::ffi::OsString;
 use std::time::Duration;
 
-use crate::acp::v1::process::{run_bounded_shared_on, BoundedError};
+use crate::acp::v1::process::{run_bounded, BoundedError};
 
 /// How long one query of a remote may take.
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -46,7 +51,8 @@ fn deadline() -> Duration {
 }
 
 /// Run the read-only query `git <args>` in `dir` and return its trimmed stdout.
-/// Never for a push: one that is stopped may have reached the remote.
+/// Never for a push: one that is stopped may have reached the remote. A `fetch` passes
+/// `--no-write-fetch-head` unless its caller owns the Task.
 pub(crate) async fn query(
     git: OsString,
     dir: &str,
@@ -70,7 +76,7 @@ pub(crate) async fn query(
         std::future::pending().await
     };
     let limit = deadline();
-    let run = run_bounded_shared_on(dir, &mut command, limit, MAX_OUTPUT, stopped)
+    let run = run_bounded(&mut command, limit, MAX_OUTPUT, stopped)
         .await
         .map_err(|error| match error {
             BoundedError::Cancelled => STOPPED.to_string(),

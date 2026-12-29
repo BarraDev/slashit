@@ -638,6 +638,7 @@ pub fn Kanban(
         delivery_read: RwSignal::new(0_u64),
         delivery_check: RwSignal::new(DeliveryCheck::Reading),
         publication_history: RwSignal::new(None),
+        auto_push_held: RwSignal::new(false),
     };
     let on_analyze_pr_comments = Callback::new({
         let project_id = project_id.clone();
@@ -1289,6 +1290,9 @@ struct PrReviewDialog {
     /// Which fix commits are under the commit of the publication record last read. It names
     /// that commit, so it never speaks for another record.
     publication_history: RwSignal<Option<PublicationHistory>>,
+    /// The latest finished read found that Auto-push would refuse the committed fixes, so
+    /// applying again cannot push them. Kept while a new read runs.
+    auto_push_held: RwSignal<bool>,
 }
 
 /// Whether the stored delivery records were confirmed on the pull request now.
@@ -1351,6 +1355,11 @@ impl PrReviewDialog {
     /// selections or errors. The Task's board record is updated separately.
     fn shows(self, opening: ReviewOpening) -> bool {
         self.opening() == Some(opening)
+    }
+
+    /// Whether an Apply now would push the fixes that are already committed.
+    fn pushes_committed_fixes(self) -> bool {
+        self.auto_push.get() && !self.auto_push_held.get()
     }
 
     fn can_apply(self) -> bool {
@@ -1423,16 +1432,19 @@ impl PrReviewDialog {
         }
         let mut check = delivery_check_of(answer);
         let mut adopted = false;
+        let mut held = false;
         if let Ok(Some(answer)) = answer {
             adopted = self.adopt_reconciled(opening, answer.plan.clone());
             if adopted {
                 self.publication_history.set(answer.publication_history.clone());
+                held = answer.auto_push_held;
             } else {
                 check = DeliveryCheck::Failed(
                     "The review shown here is not the stored one that was checked. Close it and open it again.".to_string(),
                 );
             }
         }
+        self.auto_push_held.set(held);
         self.settle_delivery_read(read, check).then_some(adopted)
     }
 
@@ -1513,6 +1525,7 @@ impl PrReviewDialog {
         // open.
         self.auto_push.set(defaults.auto_push);
         self.auto_push_ready.set(false);
+        self.auto_push_held.set(false);
         // Reply selections follow the same rule: a Task A selection must not
         // leave Task B's Post button enabled.
         self.selected_replies.set(Vec::new());
@@ -1589,7 +1602,7 @@ fn PrReviewModal(
     // Approved fixes Apply still has something to do for. A completed fix is not
     // among them.
     let pending_fix_count = move || {
-        let (push, dry, remake) = (auto_push.get(), dry_run.get(), remake_unproven.get());
+        let (push, dry, remake) = (dialog.pushes_committed_fixes(), dry_run.get(), remake_unproven.get());
         plan.with(|p| p.as_ref().map_or(0, |p| {
             p.items.iter().filter(|i| i.needs_apply(push, dry, remake)).count()
         }))
@@ -2374,7 +2387,7 @@ fn PrReviewModal(
                                             <For
                                                 each=move || visible_item_keys.get()
                                                 key=|key| key.clone()
-                                                children=move |key| render_review_item(key, task_id.clone(), plan, key_positions, busy_memo, item_status, auto_push, publication, dialog)
+                                                children=move |key| render_review_item(key, task_id.clone(), plan, key_positions, busy_memo, item_status, publication, dialog)
                                             />
                                         </div>
                                     }.into_any()
@@ -2883,7 +2896,6 @@ struct ReviewRow {
     dialog: PrReviewDialog,
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
-    auto_push: RwSignal<bool>,
     /// The Task's publication record as the board holds it.
     publication: Memo<Option<PrPublication>>,
     command: RwSignal<String>,
@@ -3001,7 +3013,6 @@ fn render_review_item(
     key_positions: Memo<std::collections::HashMap<String, usize>>,
     busy: Memo<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
-    auto_push: RwSignal<bool>,
     publication: Memo<Option<PrPublication>>,
     dialog: PrReviewDialog,
 ) -> impl IntoView {
@@ -3024,7 +3035,6 @@ fn render_review_item(
         dialog,
         busy,
         item_status,
-        auto_push,
         publication,
         command: RwSignal::new(String::new()),
         attest_error: RwSignal::new(None::<String>),
@@ -3064,7 +3074,7 @@ fn review_item_read_only(item: PrReviewItem, row: ReviewRow) -> AnyView {
 }
 
 fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
-    let ReviewRow { key, plan, busy, item_status, auto_push, publication, dialog, .. } = row;
+    let ReviewRow { key, plan, busy, item_status, publication, dialog, .. } = row;
     let comment_id = item.comment_id;
     let related = plan.get_untracked()
         .and_then(|p| comment_id.and_then(|id| p.comments.into_iter().find(|c| c.id == Some(id))));
@@ -3238,7 +3248,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                                             let (label, colors, hint) = fix_badge(
                                                 state,
                                                 fix_item.fix_commit.as_deref(),
-                                                auto_push.get() && !fix_item.fix_commit_recovered,
+                                                dialog.pushes_committed_fixes() && !fix_item.fix_commit_recovered,
                                                 confirmed,
                                             );
                                             view! {
@@ -4723,6 +4733,7 @@ mod tests {
             delivery_read: RwSignal::new(0),
             delivery_check: RwSignal::new(DeliveryCheck::Reading),
             publication_history: RwSignal::new(None),
+            auto_push_held: RwSignal::new(false),
         })
     }
 
@@ -5339,6 +5350,7 @@ mod tests {
             verified: Vec::new(),
             refusal: None,
             publication_history: None,
+            auto_push_held: false,
         };
         assert_eq!(super::delivery_check_of(&Ok(Some(read.clone()))), DeliveryCheck::Confirmed(Vec::new()));
         read.refusal = Some("no network".to_string());
@@ -5474,6 +5486,7 @@ mod tests {
             verified: vec![VerifiedFix { comment_id: Some(7), commit: commit.clone() }],
             refusal: None,
             publication_history: None,
+            auto_push_held: false,
         };
         answer.plan.items[0].fix_done = true;
         answer.plan.items[0].fix_commit = Some(commit.clone());
@@ -5494,6 +5507,40 @@ mod tests {
         dialog.open(task_with_cached_plan(1), Default::default());
         assert_eq!(dialog.delivery_check.get_untracked(), DeliveryCheck::Reading);
         assert_eq!(dialog.finish_delivery_read(opening, read, &Err("late".to_string())), None);
+    }
+
+    /// Auto-push would refuse the committed fix, so Apply has nothing to do for it and
+    /// Publish to PR is what is offered. The control: without that, a push is still owed.
+    #[test]
+    fn a_fix_auto_push_would_refuse_is_offered_only_for_publication() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        dialog.open(task_with_cached_plan(1), crate::models::PrReviewDefaults { auto_push: true });
+        let opening = dialog.opening().expect("shown");
+        let mut item = review_item(7, "fix", true);
+        item.fix_done = true;
+        item.fix_uncommitted = true;
+        item.fix_commit = Some("a".repeat(40));
+        item.fix_effect = Some(effect("tree-a"));
+        let mut answer = ReconciledPrReview {
+            plan: dialog.plan.get_untracked().expect("plan"),
+            reply_stages: Vec::new(),
+            verified: Vec::new(),
+            refusal: None,
+            publication_history: None,
+            auto_push_held: false,
+        };
+        for held in [false, true] {
+            answer.auto_push_held = held;
+            let read = dialog.begin_delivery_read();
+            assert_eq!(dialog.finish_delivery_read(opening, read, &Ok(Some(answer.clone()))), Some(true));
+            assert_eq!(item.needs_apply(dialog.pushes_committed_fixes(), false, false), !held);
+            assert!(super::publication_owed(&item, None, &dialog.delivery_check.get_untracked(), false));
+        }
+        dialog.begin_delivery_read();
+        assert!(!dialog.pushes_committed_fixes(), "it is not offered again while a new read runs");
+        dialog.open(task_with_cached_plan(1), crate::models::PrReviewDefaults { auto_push: true });
+        assert!(dialog.pushes_committed_fixes(), "another opening starts without it");
     }
 
     #[test]

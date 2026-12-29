@@ -509,7 +509,8 @@ impl PrReviewItem {
 
     /// Whether Apply has something to do for this item: make the fix, commit it,
     /// or (with `auto_push`) push its commit, unless that commit was recovered, which
-    /// only Publish to PR pushes. A completed fix is not pending work;
+    /// only Publish to PR pushes. `auto_push` is whether Auto-push is on and would push:
+    /// the caller passes `false` while it is held back. A completed fix is not pending work;
     /// one whose commit is unknown, unproven or off the branch is made again only when
     /// `remake` asks for it. A dry run
     /// previews only the fixes an Apply would make.

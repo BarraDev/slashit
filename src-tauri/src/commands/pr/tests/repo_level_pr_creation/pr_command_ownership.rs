@@ -7427,12 +7427,18 @@ async fn a_fix_replaced_by_binary_content_is_not_auto_pushed_or_delivered() {
         assert_eq!(result.pushed, proven, "{result:?}");
         assert_eq!(repo.remote_has_branch("task-branch"), proven.then(|| commit.clone()));
         assert_eq!(plan.items[0].fix_uncommitted, !proven, "{plan:?}");
+        // The dialog is told, so that it does not offer an Apply that pushes nothing.
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone()).await.unwrap();
+        let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        assert_eq!(read.auto_push_held, !proven, "{read:?}");
         if proven {
             continue;
         }
         assert!(result.agent_summary.contains("Auto-push pushed nothing"), "{result:?}");
 
         git(&worktree, &["push", "-q", "origin", "task-branch"]);
+        let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+        assert!(!read.auto_push_held, "nothing is left to push: {read:?}");
         let dir = worktree.to_str().unwrap();
         let settled = settle_delivery(dir, &task, &mut plan, None, None).await;
         assert_eq!(settled.remote_tip, Some(commit));
@@ -13783,9 +13789,72 @@ async fn a_commit_the_branch_lost_is_never_left_to_the_previous_release() {
     destination.answer();
 
     git(&worktree, &["push", "-q", repo.remote.to_str().unwrap(), "task-branch"]);
+    // An agent may be between its own fetch and its use of `FETCH_HEAD`.
+    let fetch_head = worktree.join(git(&worktree, &["rev-parse", "--git-path", "FETCH_HEAD"]));
+    std::fs::write(&fetch_head, "of the agent\n").unwrap();
     let released = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
     assert!(released.plan.held_recovered_commits().is_empty(), "{released:?}");
     assert!(previous_refusal().is_none());
+    assert_eq!(std::fs::read_to_string(&fetch_head).unwrap(), "of the agent\n");
+}
+
+/// The dialog's read owns neither the Task nor its checkout. While its query of the
+/// remote is stalled, an Apply still starts its editing agent and commits the fix. While
+/// an editing agent holds the checkout, the read is answered instead of waiting for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialog_read_and_an_editing_agent_do_not_block_each_other() {
+    use crate::worktree::remote_read::TEST_DEADLINE;
+    use std::time::Duration;
+
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    save_review_plan_on_task(&state.task.tasks, &state.storage, task.id, plan.clone()).await.unwrap();
+    let destination = StallingDestination::install(&repo);
+    let transport = git(&repo.checkout, &["config", "remote.origin.pushurl"]);
+    git(&repo.checkout, &["config", "remote.origin.url", &transport]);
+
+    destination.stall(StalledRead::Remote);
+    let read = TEST_DEADLINE
+        .scope(Duration::from_secs(120), reconcile_pr_review_fixes_inner(&state, task.id));
+    let apply = async {
+        wait_until(|| destination.stalled_pids().is_some()).await;
+        let stalled = destination.stalled_pids().unwrap();
+        // Only the read above stalls; the Apply's own reads are answered.
+        destination.answer();
+        let applied =
+            apply_on_board(&state, &task, with_item(plan.clone(), 2), &worktree, no_jj, false).await;
+        assert!(stalled.iter().all(|&pid| pid_is_alive(pid)), "the read is still stalled");
+        applied
+    };
+    tokio::select! {
+        read = read => panic!("the stalled read ended first: {read:?}"),
+        (result, after) = apply => {
+            assert_eq!((claude.runs(), result.failed_ids.as_slice()), (2, &[][..]), "{result:?}");
+            assert!(after.items[1].fix_commit.is_some(), "{after:?}");
+        }
+    }
+
+    let editing = crate::acp::v1::process::reserve_task_resource(
+        task.id,
+        worktree.to_str().unwrap(),
+        crate::acp::v1::process::ResourceAccess::Exclusive,
+    )
+    .await
+    .expect("nothing else holds the checkout");
+    let read = TEST_DEADLINE
+        .scope(Duration::from_secs(10), reconcile_pr_review_fixes_inner(&state, task.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.refusal.is_none(), "{read:?}");
+    drop(editing);
 }
 
 /// Whether an approved commit was rewritten is asked of the commits themselves.

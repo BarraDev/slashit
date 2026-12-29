@@ -506,7 +506,7 @@ async fn origin_has_branch(dir: &str, branch: &str, stop: Stop<'_>) -> Result<bo
 async fn fetch_tracking(dir: &str, branch: &str, stop: Stop<'_>) -> Result<String, String> {
     let tracking = format!("refs/remotes/origin/{branch}");
     let refspec = format!("+refs/heads/{branch}:{tracking}");
-    remote_read::query("git".into(), dir, &["fetch", "--no-tags", "--quiet", "origin", &refspec], stop)
+    remote_read::query("git".into(), dir, &["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", "origin", &refspec], stop)
         .await
         .map_err(|e| format!("Could not fetch {branch} from origin: {e}"))?;
     restack::exact_ref(Path::new(dir), &tracking)
