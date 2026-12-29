@@ -135,6 +135,10 @@ pub enum Survival {
 /// ([`own_change_is_gone`]). Otherwise, as when another fix edits its context, it
 /// is [`Survival::Unknown`]: not claimed, and not forgotten either.
 ///
+/// Content that Git does not diff as text has no lines to compare. Such a path, on
+/// either side, is proven only by the exact blob: the one the agent left is there, the
+/// one it started from is gone, and any other content is [`Survival::Unknown`].
+///
 /// Git runs with the C locale, with the user's diff, rename and whitespace
 /// settings turned off, and reads the objects themselves, not what a replace ref
 /// shows in their place. A path that is not valid UTF-8, or trees that are gone,
@@ -185,13 +189,13 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
     let Ok(text) = String::from_utf8(raw.stdout) else { return Survival::Absent };
     // ":<old mode> <new mode> <old blob> <new blob> <status>\0<path>\0" ...
     let mut parts = text.split('\0').filter(|p| !p.is_empty());
-    let mut changes: Vec<(String, String, String, String)> = Vec::new(); // status, mode, blob, path
+    let mut changes: Vec<(String, String, String, String, String)> = Vec::new(); // status, mode, blob, path, blob before
     while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
         let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
         if fields.len() != 5 {
             return Survival::Unknown;
         }
-        changes.push((fields[4].to_string(), fields[1].to_string(), fields[3].to_string(), path.to_string()));
+        changes.push((fields[4].to_string(), fields[1].to_string(), fields[3].to_string(), path.to_string(), fields[2].to_string()));
     }
     if changes.is_empty() {
         return Survival::Absent;
@@ -210,8 +214,9 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
         in_commit.insert(path, (mode, blob));
     }
 
-    let mut needs_patch: Vec<&str> = Vec::new();
-    for (status, mode, blob, path) in &changes {
+    // Each with whether the commit holds exactly what the agent started from.
+    let mut needs_patch: Vec<(&str, bool)> = Vec::new();
+    for (status, mode, blob, path, blob_before) in &changes {
         match (status.as_str(), in_commit.get(path.as_str())) {
             ("D", None) => {}
             ("D", Some(_)) => return Survival::Absent,
@@ -220,8 +225,9 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
                 if commit_mode != mode {
                     return Survival::Absent;
                 }
-                if commit_blob != blob {
-                    needs_patch.push(path);
+                // A change of mode alone is there with its mode, whatever the content became.
+                if commit_blob != blob && blob_before != blob {
+                    needs_patch.push((path, commit_blob == blob_before));
                 }
             }
         }
@@ -240,7 +246,7 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
             async move { git(args, None).await.filter(|o| o.status.success()) }
         };
         let mut unplaced = false;
-        for path in needs_patch {
+        for (path, put_back) in needs_patch {
             // Each path starts from the commit.
             if !succeeded(&git(strings(&["read-tree", commit]), Some(index.clone())).await) {
                 return Survival::Unknown;
@@ -253,7 +259,12 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
             let since = path_diff("-U0", after.into(), commit.into(), path.into()).await;
             let (Some(own), Some(since)) = (own, since) else { return Survival::Unknown };
             let (Some(own), Some(since)) = (edits_of(&own.stdout), edits_of(&since.stdout)) else {
-                return Survival::Unknown;
+                // No lines to compare, and the commit's content is not the agent's.
+                if put_back {
+                    return Survival::Absent;
+                }
+                unplaced = true;
+                continue;
             };
             if diff.stdout.is_empty() || tokio::fs::write(&patch_file, &diff.stdout).await.is_err() {
                 return Survival::Unknown;
@@ -350,7 +361,9 @@ struct Edit {
     added: Vec<String>,
 }
 
-/// The hunks of `patch`, a diff of one path without context.
+/// The hunks of `patch`, a diff of one path without context. `None` when it has none:
+/// a binary patch, or a change of mode alone. The contents still differ, so that must
+/// never be read as "no edits".
 fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
     let mut edits: Vec<Edit> = Vec::new();
     for line in String::from_utf8_lossy(patch).lines() {
@@ -368,7 +381,7 @@ fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
             }
         }
     }
-    Some(edits)
+    (!edits.is_empty()).then_some(edits)
 }
 
 /// Whether `put` holds a block of `taken`, so that the block may have been carried
@@ -414,26 +427,23 @@ fn puts_back(own: &[Edit], since: &[Edit]) -> bool {
 /// adding it again there, or put back exactly what it only deleted, at that place
 /// or, with `fits_forward` (the agent's patch applies to the commit), anywhere.
 ///
-/// Edits next to those lines, or between two of them, do not count. A change
-/// without lines, to a binary file, has no other sign than that it no longer
-/// fits, so it is gone.
+/// Edits next to those lines, or between two of them, do not count.
 fn own_change_is_gone(own: &[Edit], since: &[Edit], fits_forward: bool) -> bool {
-    own.is_empty()
-        || own.iter().any(|o| {
-            let (start, len) = o.added_at;
-            since.iter().any(|e| {
-                let (at, removed) = e.removed_at;
-                if len > 0 {
-                    let overlaps = removed > 0 && at < start + len && start < at + removed;
-                    let kept = e.removed.is_empty() || e.added.windows(e.removed.len()).any(|w| w == e.removed);
-                    overlaps && !kept
-                } else {
-                    // A range of no lines names the line it follows.
-                    let here = at <= start + 1 && start <= at + removed;
-                    !o.removed.is_empty() && e.added == o.removed && (here || fits_forward)
-                }
-            })
+    own.iter().any(|o| {
+        let (start, len) = o.added_at;
+        since.iter().any(|e| {
+            let (at, removed) = e.removed_at;
+            if len > 0 {
+                let overlaps = removed > 0 && at < start + len && start < at + removed;
+                let kept = e.removed.is_empty() || e.added.windows(e.removed.len()).any(|w| w == e.removed);
+                overlaps && !kept
+            } else {
+                // A range of no lines names the line it follows.
+                let here = at <= start + 1 && start <= at + removed;
+                !o.removed.is_empty() && e.added == o.removed && (here || fits_forward)
+            }
         })
+    })
 }
 
 /// Where the hunks `made` (in the agent's tree) are after the edits `since`,
@@ -554,6 +564,11 @@ impl RemoteBranch {
             tip: tip.ok_or_else(|| "the observed remote branch is absent".to_string()),
             absent,
         }
+    }
+
+    /// The directory whose Git repository the branch was read into.
+    pub(crate) fn dir(&self) -> &str {
+        self.dir.to_str().unwrap_or_default()
     }
 
     /// The commit the branch was at when refreshed, if it could be.
@@ -988,6 +1003,11 @@ mod tests {
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-q", "-m", "mode"]);
         assert!(survives(&work, &effect, &git(&work, &["rev-parse", "HEAD"])).await);
+
+        // Another fix edits the file's content.
+        std::fs::write(work.join("a.txt"), "other\n").unwrap();
+        git(&work, &["commit", "-qam", "content"]);
+        assert!(survives(&work, &effect, &git(&work, &["rev-parse", "HEAD"])).await);
     }
 
     /// A content change that also changes the mode is credited only if both
@@ -1136,7 +1156,36 @@ mod tests {
         );
     }
 
-    /// A binary file has no hunks to compare, so only the reverse patch can
+    /// The file a fix added text to at its end is replaced by binary content. Git shows
+    /// no hunks for that, which must not read as "nothing changed since". The control:
+    /// the same fix, with text added after it, is still there.
+    #[tokio::test]
+    async fn a_binary_replacement_is_not_an_empty_diff() {
+        let base = numbered(1..=20);
+        let fixed = format!("{base}approved text\n");
+        assert_eq!(verdict_of(&base, &fixed, "\0\u{1}\0binary\0").await, Survival::Unknown, "fix at the end");
+        assert_eq!(verdict_of(&base, &fixed, &format!("{fixed}more\n")).await, Survival::Present, "control");
+        assert_eq!(verdict_of(&base, &fixed, &base).await, Survival::Absent, "put back");
+
+        let middle = base.replace("line 10\n", "approved text\n");
+        assert_eq!(verdict_of(&base, &middle, "\0\u{1}\0binary\0").await, Survival::Unknown, "fix in the middle");
+        // The text is still in the file, but Git no longer compares it as text.
+        assert_eq!(verdict_of(&base, &fixed, &format!("{fixed}\0")).await, Survival::Unknown, "text kept");
+    }
+
+    /// A binary fix is proven by its exact content, and gone only when the content it
+    /// started from is back.
+    #[tokio::test]
+    async fn a_binary_fix_is_proven_only_by_its_exact_content() {
+        let (base, fixed) = ("A\0A\0", "B\0B\0");
+        assert_eq!(verdict_of(base, fixed, fixed).await, Survival::Present);
+        assert_eq!(verdict_of(base, fixed, base).await, Survival::Absent);
+        assert_eq!(verdict_of(base, fixed, "C\0C\0").await, Survival::Unknown);
+        assert_eq!(verdict_of(base, fixed, "text\n").await, Survival::Unknown);
+        assert_eq!(verdict_of("text\n", fixed, "text\nmore\n").await, Survival::Unknown);
+    }
+
+    /// A binary file has no hunks to compare, so only its exact content can
     /// tell that the commit's bytes are neither the agent's nor the original.
     #[tokio::test]
     async fn a_binary_file_changed_again_is_not_present() {

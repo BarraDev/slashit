@@ -31,6 +31,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   shown as not delivered and was offered for Apply again. When it cannot be told
   whether a fix is still in place, it is not shown as delivered, but its commit
   and test evidence are kept.
+- A fix in a file that was later replaced with binary content is no longer shown
+  as delivered. Content that cannot be compared as text counts only when it is
+  exactly what the fix left. Auto-push pushes nothing while the change of a fix it
+  would publish cannot be found for certain in the commit; review that commit and
+  use Publish to PR.
+- In a Jujutsu repository that is not colocated with Git, whether a fix is on the
+  pull request is read from the Git repository behind it, never from another Git
+  repository around it. When that repository cannot be found, nothing is claimed.
 - A fix whose commit is on the pull request, but whose change was not found
   there, is shown as that. This happens when it was changed or reverted, or when
   an edit beside it makes its place unclear. It is no longer offered for Apply

@@ -7338,6 +7338,110 @@ async fn items_on_one_file_applied_out_of_plan_order_are_published() {
     );
 }
 
+/// Whether a review fix reached the pull request is read from the repository backing
+/// the jj workspace, not from the Git repository around it, whose `origin` has a
+/// `task-branch` too. Without that repository nothing is proven and no evidence is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn delivery_in_a_nested_jj_workspace_is_read_from_its_own_repository() {
+    let _guard = PATH_LOCK.lock().await;
+    let fx = jj_inside_unrelated_git();
+    let dir = fx.workspace.to_str().unwrap();
+    git(&fx.outer, &["push", "-q", "origin", "task-branch"]);
+    push_branch(dir, "task-branch").await.expect("the fix is published");
+    let store = fx.workspace.join(".jj/repo/store/git");
+    let tree = git(&store, &["rev-parse", &format!("{}^{{tree}}", fx.task_sha)]);
+    let empty = git(&store, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+
+    let (mut task, mut plan) = crate::test_helpers::create_test_pr_review_setup();
+    let pr_url = "https://github.com/testorg/testrepo/pull/405";
+    task.branch_name = Some("task-branch".to_string());
+    task.pr_url = Some(pr_url.to_string());
+    let item = &mut plan.items[0];
+    item.approved = true;
+    item.decision = PrReviewDecision::Fix;
+    item.fix_done = true;
+    item.fix_uncommitted = true;
+    item.fix_commit = Some(fx.task_sha.clone());
+    item.fix_effect = Some(crate::domain::task::FixEffect { before_tree: empty, after_tree: tree });
+    // Answers `pr list` with that pull request only where Git finds the workspace's remote.
+    let claude = EditingClaude::install(&fx.jj_remote, "");
+    let gh = std::fs::read_to_string(&claude.gh).unwrap();
+    write_executable(
+        &claude.gh,
+        &gh.replacen(
+            "#!/bin/sh\n",
+            &format!(
+                "#!/bin/sh\n[ \"$(git remote get-url origin)\" = {} ] || {{ echo '[]'; exit 0; }}\n",
+                crate::test_helpers::shell_single_quote(&fx.jj_remote)
+            ),
+            1,
+        ),
+    );
+
+    let mut read = plan.clone();
+    let settled = settle_delivery(dir, &task, &mut read, Some(0), None).await;
+    assert_eq!(settled.unavailable, None);
+    assert_eq!(settled.remote_tip.as_deref(), Some(fx.task_sha.as_str()), "its own origin");
+    assert!(settled.indices.contains(&0), "the fix is found there");
+    assert!(!read.items[0].fix_uncommitted);
+
+    let mut unread = plan.clone();
+    let no_jj = fx.outer.join("no-such-jj");
+    let settled = test_programs::scope(
+        [("jj", no_jj)],
+        settle_delivery(dir, &task, &mut unread, Some(0), None),
+    )
+    .await;
+    assert!(settled.unavailable.is_some_and(|why| why.contains("not colocated")));
+    assert!(settled.indices.is_empty() && settled.remote_tip.is_none());
+    assert_eq!(unread, plan, "nothing recorded changes");
+}
+
+/// The second fix replaces the file the first one added approved text to. With binary
+/// content the text is gone and Git shows no lines for that, so Auto-push publishes
+/// nothing, and the first fix is not delivered once a person publishes the commit.
+/// With text added after it, both fixes are found, pushed and delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fix_replaced_by_binary_content_is_not_auto_pushed_or_delivered() {
+    let _guard = PATH_LOCK.lock().await;
+    for (second_fix, proven) in [
+        ("printf 'a\\000b' > notes.txt", false),
+        ("printf 'second\\n' >> notes.txt", true),
+    ] {
+        let repo = RepoFixture::new();
+        let worktree = task_checkout_for_review(&repo, false);
+        std::fs::write(worktree.join("notes.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        git(&worktree, &["add", "-A"]);
+        git(&worktree, &["commit", "-q", "-m", "notes"]);
+        let edits = format!(
+            "case \"$n\" in 1) printf 'approved text\\n' >> notes.txt ;; *) {second_fix} ;; esac"
+        );
+        let _claude = EditingClaude::install_editing(&repo.remote, &edits, false);
+        let (state, tmp) = build_test_state().await;
+        let no_jj = tmp.path().join("no-such-jj");
+        let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+        let plan = with_second_item(plan, Some(2));
+
+        let (result, mut plan) = apply(&task, plan, &worktree, no_jj).await;
+        let commit = git(&worktree, &["rev-parse", "task-branch"]);
+        assert_eq!(result.pushed, proven, "{result:?}");
+        assert_eq!(repo.remote_has_branch("task-branch"), proven.then(|| commit.clone()));
+        assert_eq!(plan.items[0].fix_uncommitted, !proven, "{plan:?}");
+        if proven {
+            continue;
+        }
+        assert!(result.agent_summary.contains("Auto-push pushed nothing"), "{result:?}");
+
+        git(&worktree, &["push", "-q", "origin", "task-branch"]);
+        let dir = worktree.to_str().unwrap();
+        let settled = settle_delivery(dir, &task, &mut plan, None, None).await;
+        assert_eq!(settled.remote_tip, Some(commit));
+        assert_eq!(settled.indices, [1].into(), "only the fix whose exact content is there");
+        assert_eq!(settled.unproven, [0].into());
+        assert!(plan.items[0].fix_uncommitted && plan.items[0].fix_unproven_on_pr);
+    }
+}
+
 /// A failed fix whose partial edit is still in the checkout is
 /// approved again without cleanup. Its rerun would build on that
 /// edit, so the apply refuses before the agent runs and publishes
@@ -12301,25 +12405,27 @@ async fn two_items_appending_to_one_file_both_keep_their_commit() {
 }
 
 /// A later item edits the line beside an earlier item's change. The earlier one is
-/// not claimed as delivered, but it keeps its commit and its recorded change.
+/// not claimed or auto-pushed, but it keeps its commit and its recorded change.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_item_whose_neighbouring_line_was_edited_keeps_its_commit_unclaimed() {
     let _guard = PATH_LOCK.lock().await;
-    let (_, plan, tip) = two_fixes_then(
+    let (result, plan, tip) = two_fixes_then(
         "sed -i 's/^four$/FOUR/' notes.txt",
         "sed -i 's/^five$/FIVE/' notes.txt",
         |_| {},
     )
     .await;
+    assert!(!result.pushed && result.push_error.is_none(), "Auto-push leaves it to a person: {result:?}");
     let first = &plan.items[0];
     assert_eq!(first.fix_commit.as_deref(), Some(tip.as_str()), "{first:?}");
     assert!(first.fix_effect.is_some() && first.fix_uncommitted, "{first:?}");
-    assert!(!plan.items[1].fix_uncommitted, "{:?}", plan.items[1]);
+    let second = &plan.items[1];
+    assert_eq!(second.fix_commit.as_deref(), Some(tip.as_str()), "{second:?}");
 }
 
-/// Two fixes are published in one commit. The change of the first is ambiguous
-/// there, and the second is overwritten on the pull request later. Both are recorded
-/// as on the pull request without being confirmed, with their evidence. An
+/// Two fixes are in one commit. The change of the first is ambiguous there, so
+/// Auto-push leaves it to a person to publish, and the second is overwritten on the
+/// pull request later. Both are recorded as on the pull request without being confirmed, with their evidence. An
 /// Apply finds nothing to do for them, with Auto-push off or on, until a person
 /// asks for them to be made again.
 #[tokio::test(flavor = "multi_thread")]
@@ -12339,8 +12445,15 @@ async fn a_published_fix_that_is_ambiguous_or_gone_is_not_pending_work() {
     let (state, tmp) = build_test_state().await;
     let no_jj = tmp.path().join("no-such-jj");
     let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
-    let (_, plan) = apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj.clone(), true).await;
+    let before = repo.remote_has_branch("task-branch");
+    let (held, mut plan) =
+        apply_on_board(&state, &task, with_item(plan, 2), &worktree, no_jj.clone(), true).await;
     let commit = git(&worktree, &["rev-parse", "task-branch"]);
+    assert!(!held.pushed && held.push_error.is_none(), "{held:?}");
+    assert_eq!(repo.remote_has_branch("task-branch"), before, "Auto-push does not publish an ambiguous fix");
+    // A person publishes it.
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    settle_delivery(worktree.to_str().unwrap(), &task, &mut plan, None, None).await;
     assert_eq!(repo.remote_has_branch("task-branch").as_deref(), Some(commit.as_str()));
     assert!(plan.items[0].fix_unproven_on_pr && plan.items[0].fix_uncommitted, "{plan:?}");
     assert!(!plan.items[1].fix_unproven_on_pr && !plan.items[1].fix_uncommitted, "{plan:?}");

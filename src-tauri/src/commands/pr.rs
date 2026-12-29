@@ -4021,7 +4021,29 @@ pub async fn address_pr_review_inner(
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
         }
-        if let (Some(pinned), Ok(published)) = (pinned, recovery) {
+        // A push publishes what it carries as the approved fixes, so each must be found in it.
+        let proven = match (&pinned, &recovery) {
+            (Some(Ok(commit)), Ok(_)) => {
+                refuse_unproven_fixes(&working_dir, &updated_plan, &to_push, commit).await
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = &proven {
+            let note = format!(
+                "Auto-push pushed nothing: {why}. Review the commit and publish it with Publish \
+                 to PR.{unpushed_replies_note}"
+            );
+            progress(PrReviewProgress {
+                task_id: task_id_str.clone(),
+                kind: "push_held_for_unproven_fix".to_string(),
+                current: None,
+                total: None,
+                comment_id: None,
+                message: Some(note.clone()),
+            });
+            agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+        }
+        if let (Some(pinned), Ok(published), Ok(())) = (pinned, recovery, proven) {
             progress(PrReviewProgress {
                 task_id: task_id_str.clone(),
                 kind: "push_started".to_string(),
@@ -4202,6 +4224,8 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
     if !may_have_lost_commit(plan) {
         return false;
     }
+    let Ok(git_dir) = git_read_dir(working_dir).await else { return false };
+    let working_dir = git_dir.as_str();
     let reference = format!("refs/heads/{branch}");
     // The commits themselves, as they would be pushed: a replace ref or graft can show
     // another tree or parent in their place.
@@ -4365,7 +4389,8 @@ async fn check_recovered_ancestors(
     commit: &str,
     stop: Stop<'_>,
 ) -> Result<Option<LinkedPrHead>, String> {
-    let dir = std::path::Path::new(working_dir);
+    let git_dir = git_read_dir(working_dir).await?;
+    let dir = std::path::Path::new(&git_dir);
     let mut carried = Vec::new();
     for held in plan.held_recovered_commits() {
         // A commit this repository does not have is in no history it can push.
@@ -4404,8 +4429,9 @@ async fn not_on_remote(
     owed: Vec<usize>,
     stop: Stop<'_>,
 ) -> Vec<usize> {
+    let Ok(git_dir) = git_read_dir(working_dir).await else { return owed };
     let remote =
-        crate::worktree::delivery::RemoteBranch::refresh_until(working_dir, branch, stop).await;
+        crate::worktree::delivery::RemoteBranch::refresh_until(&git_dir, branch, stop).await;
     let mut missing = Vec::new();
     for idx in owed {
         match plan.items[idx].fix_commit.as_deref() {
@@ -4414,6 +4440,44 @@ async fn not_on_remote(
         }
     }
     missing
+}
+
+/// Refuses unless the change of every fix in `owed` is found in `commit`, the commit an
+/// Auto-push would publish. A commit can be recorded for a fix whose change could not
+/// be placed in it, such as in a file that another fix replaced with binary content.
+/// Only a person decides to publish that.
+async fn refuse_unproven_fixes(
+    working_dir: &str,
+    plan: &PrReviewPlan,
+    owed: &[usize],
+    commit: &str,
+) -> Result<(), String> {
+    use crate::worktree::delivery::{effect_survives_in, Survival};
+    let mut unproven = Vec::new();
+    for &idx in owed {
+        let item = &plan.items[idx];
+        let found = match &item.fix_effect {
+            Some(e) => {
+                effect_survives_in(working_dir, &e.before_tree, &e.after_tree, commit).await
+                    == Survival::Present
+            }
+            None => false,
+        };
+        if !found {
+            unproven.push(match item.comment_id {
+                Some(id) => format!("comment {id}"),
+                None => format!("\"{}\"", item.summary),
+            });
+        }
+    }
+    if unproven.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the change made for {} could not be found for certain in commit {}",
+        unproven.join(", "),
+        short_oid(commit)
+    ))
 }
 
 /// The closing instruction of a message saying review fixes were not committed
@@ -4469,10 +4533,8 @@ async fn commit_is_unreachable_locally(
     branch: Option<&str>,
     commit: &str,
 ) -> bool {
-    use crate::worktree::restack;
     let Some(branch) = branch else { return false };
-    let dir = std::path::Path::new(working_dir);
-    let Ok(Some(local_tip)) = restack::exact_ref(dir, &format!("refs/heads/{branch}")).await else {
+    let Ok(Some(local_tip)) = branch_tip_read_only(working_dir, branch).await else {
         return false;
     };
     history_lacks(working_dir, &local_tip, commit).await
@@ -4483,8 +4545,8 @@ async fn commit_is_unreachable_locally(
 /// replace ref or graft that hides the commit does not remove it from what a push sends.
 async fn history_lacks(working_dir: &str, tip: &str, commit: &str) -> bool {
     use crate::worktree::restack;
-    let dir = std::path::Path::new(working_dir);
-    match restack::has_commit(dir, commit).await {
+    let Ok(git_dir) = git_read_dir(working_dir).await else { return false };
+    match restack::has_commit(std::path::Path::new(&git_dir), commit).await {
         Ok(false) => true,
         Ok(true) => matches!(is_real_ancestor(working_dir, commit, tip).await, Ok(false)),
         Err(_) => false,
@@ -4568,8 +4630,15 @@ async fn settle_delivery(
         settled.unavailable = Some(why);
         return settled;
     }
+    let git_dir = match git_read_dir(working_dir).await {
+        Ok(dir) => dir,
+        Err(why) => {
+            settled.unavailable = Some(why);
+            return settled;
+        }
+    };
     let remote =
-        crate::worktree::delivery::RemoteBranch::refresh_until(working_dir, Some(branch), stop).await;
+        crate::worktree::delivery::RemoteBranch::refresh_until(&git_dir, Some(branch), stop).await;
     settled.unavailable = remote.unavailable().map(str::to_string);
     settled.remote_tip = remote.tip().map(str::to_string);
     let found = delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
@@ -4813,8 +4882,9 @@ async fn delivered_against_remote(
         use crate::worktree::delivery::Survival;
         let verdict = match (on_remote, remote.tip(), plan.items[idx].fix_effect.clone()) {
             (true, Some(tip), Some(e)) => {
+                // In the repository the tip was read into.
                 crate::worktree::delivery::effect_survives_in(
-                    working_dir,
+                    remote.dir(),
                     &e.before_tree,
                     &e.after_tree,
                     tip,
@@ -8307,6 +8377,7 @@ pub(super) async fn refresh_push_branch(
     stop: Stop<'_>,
 ) -> Result<crate::worktree::delivery::RemoteBranch, String> {
     let branch = checked_task_branch(branch)?;
+    let git_dir = git_read_dir(working_dir).await?;
     let prefix = jj_git_dir_arg(working_dir)
         .await?
         .into_iter()
@@ -8325,7 +8396,7 @@ pub(super) async fn refresh_push_branch(
         (name.trim() == refname).then(|| oid.to_string())
     }) else {
         return Ok(crate::worktree::delivery::RemoteBranch::from_observed_tip(
-            working_dir,
+            &git_dir,
             None,
         ));
     };
@@ -8342,7 +8413,7 @@ pub(super) async fn refresh_push_branch(
         return Err("The push destination branch moved while SlashIt was checking it. Nothing was pushed; try again.".into());
     }
     Ok(crate::worktree::delivery::RemoteBranch::from_observed_tip(
-        working_dir,
+        &git_dir,
         Some(head),
     ))
 }
@@ -11316,7 +11387,9 @@ async fn list_existing_prs(
 /// caller uses the result to bind delivery proof to the pull request recorded
 /// on the task, rather than to an unrelated local branch.
 async fn own_pr_url_for_branch(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
-    let output = list_existing_prs(working_dir, branch, PR_LOOKUP_DEADLINE).await?;
+    // gh names the repository from the remotes Git finds where it runs.
+    let git_dir = git_read_dir(working_dir).await?;
+    let output = list_existing_prs(&git_dir, branch, PR_LOOKUP_DEADLINE).await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr list failed: {}",
@@ -13507,6 +13580,26 @@ async fn jj_git_dir_arg(working_dir: &str) -> Result<Option<String>, String> {
         )));
     }
     Ok(None)
+}
+
+/// The directory to read Git objects from for `working_dir`: itself, or the Git
+/// directory backing a jj repository that `git` would not find there. Git run in such
+/// a workspace finds no repository, or an unrelated one around it, whose branches and
+/// remote say nothing about this Task. Refused when that directory cannot be named,
+/// also because experimental Jujutsu support is off.
+pub(super) async fn git_read_dir(working_dir: &str) -> Result<String, String> {
+    if is_jj_repo(working_dir).await && !git_repository_is_inside_jj_workspace(working_dir).await {
+        return jj_backing_git_dir(working_dir).await;
+    }
+    let root = std::path::Path::new(working_dir);
+    if root.join(".jj").is_dir() && !root.join(".git").exists() {
+        ensure_jj_not_disabled(working_dir)?;
+        return Err(format!(
+            "{working_dir} is a Jujutsu repository that is not colocated with Git, and its Git \
+             repository could not be found, so nothing was read"
+        ));
+    }
+    Ok(working_dir.to_string())
 }
 
 /// Whether `git`, run in `working_dir`, discovers a repository whose top

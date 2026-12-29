@@ -50,7 +50,8 @@ use uuid::Uuid;
 
 use crate::commands::gui_admission::GuiMutation;
 use crate::commands::pr::{
-    delivered_against_remote, delivery_candidates, own_pr_url_for_branch, pr_url_for_task,
+    commit_is_ancestor_read_only, delivered_against_remote, delivery_candidates, git_read_dir,
+    own_pr_url_for_branch, pr_url_for_task,
     origin_push_destination, push_reviewed_commit_to_url_gated, refresh_push_branch,
     refuse_if_pr_operation_cancelled,
     reserve_task_for_explicit_publication, resolve_repository_dir, run_cmd, task_branch_tip,
@@ -146,7 +147,7 @@ async fn inspect(state: &crate::AppState, task_id: Uuid) -> Result<PublicationIn
         .clone()
         .ok_or("This task has no branch recorded, so there is nothing to publish.")?;
     let pr_url = pr_url_for_task(&task)?;
-    let repo = resolve_repository_dir(state, task_id).await?;
+    let repo = git_read_dir(&resolve_repository_dir(state, task_id).await?).await?;
     let commit = task_branch_tip(state, task_id)
         .await?
         .ok_or("The task's branch does not exist, so there is nothing to publish.")?;
@@ -510,7 +511,7 @@ pub(in crate::commands::pr) async fn record_approved_publication_on_observed_rem
             short_commit(commit), pr_url
         ));
     }
-    let remote = RemoteBranch::from_observed_tip(&working_dir, remote_head);
+    let remote = RemoteBranch::from_observed_tip(&git_read_dir(&working_dir).await?, remote_head);
     record_approved_publication_inner(
         state,
         task_id,
@@ -570,7 +571,7 @@ async fn record_approved_publication_inner(
         // store that read; a remote move between the two is a residual limit (module docs).
         let working_dir = resolve_repository_dir(state, task_id).await?;
         if observed_remote.is_none() {
-            observed_remote = Some(RemoteBranch::refresh(&working_dir, Some(branch)).await);
+            observed_remote = Some(RemoteBranch::refresh(&git_read_dir(&working_dir).await?, Some(branch)).await);
         }
         let remote = observed_remote
             .as_ref()
@@ -792,11 +793,10 @@ async fn refuse_while_running(state: &crate::AppState, task_id: Uuid) -> Result<
 /// Whether `commit` is on the remote: the remote head itself, or reachable from
 /// it. `None` when Git could not say.
 async fn commit_on_remote(working_dir: &str, commit: &str, head: &Option<String>) -> Option<bool> {
-    let dir = std::path::Path::new(working_dir);
     match head {
         None => Some(false),
         Some(h) if h == commit => Some(true),
-        Some(h) => restack::is_real_ancestor(dir, commit, h).await.ok(),
+        Some(h) => commit_is_ancestor_read_only(working_dir, commit, h).await.ok(),
     }
 }
 
@@ -938,7 +938,7 @@ async fn publish(
     let remote = refresh_push_branch(&working_dir, &branch, &push_url, stop.as_ref()).await?;
     let remote_head = remote_head_of(&remote)?;
     let remote_head_is_ancestor = match &remote_head {
-        Some(head) => matches!(restack::is_real_ancestor(std::path::Path::new(&working_dir), head, commit).await, Ok(true)),
+        Some(head) => matches!(commit_is_ancestor_read_only(&working_dir, head, commit).await, Ok(true)),
         None => false,
     };
     let observed = StartObservation {
