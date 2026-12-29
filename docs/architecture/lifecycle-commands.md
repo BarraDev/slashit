@@ -17,7 +17,8 @@ fixes.
 
 Set in the Project's repository settings. Each command is a program, its
 arguments (executed directly, without a shell) and a timeout from 1 to 3600
-seconds (default 600). Only the desktop app can set them: the CLI, the Project
+seconds (default 600). The program and arguments cannot contain line breaks.
+Only the desktop app can set them: the CLI, the Project
 Coordinator and a portable import cannot, because the commands run code on this
 computer. A run uses the commands configured when it started.
 
@@ -30,8 +31,8 @@ Only exit status 0, with the output retained, lets the run go on.
 
 | Outcome | Task |
 |---|---|
-| Nonzero exit, timeout, program could not be started, too much output, unknown exit status | `Error`, nothing committed, checkout kept. Retry the Task: the Worker runs again on the same checkout and the commands run again. |
-| End of the process tree not confirmed, a process outlived the command (including past its timeout), or the command was refused because an earlier process on the checkout is not confirmed ended | Worker recovery, as for any run whose processes may still be writing. A resource hold on the checkout may remain; resolve it in Settings. |
+| Nonzero exit, timeout, program could not be started, too much output, unknown exit status | `Error`, nothing committed, checkout kept. For an ordinary run, retry the Task: the Worker runs again on the same checkout and the commands run again. A run authorized as a new attempt goes back to Worker recovery instead: an ordinary retry is not offered, and another new attempt needs explicit authorization again. |
+| End of the process tree not confirmed, a process outlived the command (including past its timeout or the output limit), or the command was refused because an earlier process on the checkout is not confirmed ended | Worker recovery, as for any run whose processes may still be writing. A resource hold on the checkout may remain; resolve it in Settings. |
 | Stop or shutdown | The command's tree is ended and awaited; nothing is committed. The run stays unfinished, so the Task goes to Worker recovery (at once on Stop, at the next startup after a shutdown) and an ordinary retry is not offered. |
 | SlashIt is killed or crashes during a command | The command's process group is ended. The outcome is unknown: startup moves the Task to Worker recovery and keeps the checkout's resource hold. Nothing runs again on its own. |
 

@@ -395,12 +395,17 @@ fn LifecycleCommandsSettings(project_id: String) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     // The fields and Save stay off until the stored commands were read and
     // while a save is pending, so a late answer never replaces what was typed
-    // and an unread form never replaces what is stored.
+    // and an unread form never replaces what is stored. They stay off for
+    // stored commands the form cannot hold unchanged.
     let loaded = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let locked = move || busy.get() || !loaded.get();
 
     let show = move |commands: LifecycleCommands| {
+        if let Some(why) = commands.form_refusal() {
+            loaded.set(false);
+            return error.set(Some(why));
+        }
         for (command, text, timeout) in [
             (commands.post_run, post_run, post_run_timeout),
             (commands.pre_commit, pre_commit, pre_commit_timeout),

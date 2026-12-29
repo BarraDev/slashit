@@ -270,12 +270,19 @@ mod tests {
     async fn a_timeout_blocks_and_ends_the_whole_tree() {
         let fx = Fx::new();
         let (_stop, cancelled) = running();
-        let report = fx.run("(sleep 3; touch survived) & echo started; wait", 1, cancelled).await;
+        let child = fx.dir.path().join("child");
+        let (report, pid) = tokio::join!(
+            fx.run("echo started; sleep 30 & echo $! > child; wait", 5, cancelled),
+            async {
+                let pid = written_pid(&child).await;
+                assert!(alive(pid), "control: the background child runs until the timeout");
+                pid
+            }
+        );
         assert_eq!(report.verdict, Verdict::Blocked { termination_confirmed: true }, "{}", report.summary);
         assert!(report.summary.contains("timed out"), "{}", report.summary);
         assert!(fx.retained().contains("started"));
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        assert!(!fx.dir.path().join("survived").exists(), "a descendant outlived the timeout");
+        assert!(ends(pid).await, "the background child outlived the timeout");
     }
 
     #[tokio::test]
@@ -284,6 +291,22 @@ mod tests {
         let fx = Fx::new();
         let (_stop, cancelled) = running();
         let report = fx.run("setsid sh -c 'echo $$ > escaped; exec sleep 30' & sleep 30", 1, cancelled).await;
+        let pid = std::fs::read_to_string(fx.dir.path().join("escaped")).unwrap();
+        // Safety: ends only the process this test's own script started.
+        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+        assert_eq!(report.verdict, Verdict::Blocked { termination_confirmed: false }, "{}", report.summary);
+    }
+
+    /// The hold this leaves is asserted with the supervisor, in
+    /// `acp::v1::process`.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn an_over_limit_command_with_an_escaped_writer_needs_recovery() {
+        let fx = Fx::new();
+        let (_stop, cancelled) = running();
+        let script = "setsid sh -c 'echo $$ > escaped; exec sleep 30' & \
+            while [ ! -s escaped ]; do sleep 0.01; done; head -c 9000000 /dev/zero";
+        let report = fx.run(script, 30, cancelled).await;
         let pid = std::fs::read_to_string(fx.dir.path().join("escaped")).unwrap();
         // Safety: ends only the process this test's own script started.
         unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };

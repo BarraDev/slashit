@@ -8191,7 +8191,7 @@ impl TaskExecutor {
             // stopped. A listener that reacts by reading the task back then
             // sees where it settled, not a run that still looks live.
             let mut ending: Option<AgentEvent> = None;
-            let mut stopped_in_commands = false;
+            let mut stopped_before_commit = false;
             let stopped = tokio::select! {
                 biased;
 
@@ -8287,7 +8287,7 @@ impl TaskExecutor {
                                 match report.verdict {
                                     Verdict::Passed => {}
                                     Verdict::Cancelled => {
-                                        stopped_in_commands = true;
+                                        stopped_before_commit = true;
                                         break 'finished;
                                     }
                                     Verdict::Blocked { termination_confirmed } => {
@@ -8314,7 +8314,7 @@ impl TaskExecutor {
                             // A stop that arrived as the last command finished
                             // still wins over the commit.
                             if !lifecycle_commands.is_empty() && *cancelled.borrow() {
-                                stopped_in_commands = true;
+                                stopped_before_commit = true;
                                 break 'finished;
                             }
 
@@ -8322,9 +8322,13 @@ impl TaskExecutor {
                             // not finished its task: it fails the same way a
                             // failed run does, and is not reviewed.
                             let commit_sha = match
-                                Self::commit_changes(&tasks, task_id, &working_dir_for_commit, &events).await
+                                Self::commit_changes(&tasks, task_id, &working_dir_for_commit, &events, &cancelled).await
                             {
-                                Ok(commit) => commit,
+                                Ok(Some(commit)) => commit,
+                                Ok(None) => {
+                                    stopped_before_commit = true;
+                                    break 'finished;
+                                }
                                 Err(message) => {
                                     record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
                                     let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
@@ -8438,7 +8442,7 @@ impl TaskExecutor {
                 _ = cancelled.changed() => true,
             };
 
-            if stopped || stopped_in_commands {
+            if stopped || stopped_before_commit {
                 let message = "Stopped — ending the agent".to_string();
                 record_output(&logs, execution_id, LogLevel::Info, message.clone()).await;
                 events.agent_event(AgentEvent::Log {
@@ -11499,12 +11503,16 @@ impl TaskExecutor {
     /// to commit: the recorded head is the tip as it stands, which is what
     /// the handoff records and every exact-tip proof after the run checks.
     /// The error says why committing failed; the caller fails the run with it.
+    ///
+    /// `Ok(None)` means the run was stopped before Git started, so nothing was
+    /// staged or committed. A stop that arrives later does not interrupt Git.
     async fn commit_changes(
         tasks: &Tasks,
         task_id: Uuid,
         working_dir: &str,
         events: &SharedEventSink,
-    ) -> Result<String, String> {
+        cancelled: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<String>, String> {
         // Read here, under the run's lifecycle lease, so the record is current
         // at the moment the checkout is staged.
         let (title, branch) = {
@@ -11518,6 +11526,11 @@ impl TaskExecutor {
         // the commit, so an attempt cannot record itself between check and commit.
         let committed = {
             let _gate = crate::review_fix_residue::admit_ordinary_commit(tasks, task_id).await?;
+            // Checked after the last wait before Git: a stop may have arrived
+            // while this waited for the tasks lock or the gate.
+            if *cancelled.borrow() {
+                return Ok(None);
+            }
             match &branch {
                 Some(branch) => {
                     crate::worktree::commit_checkout(working_dir, branch, &format!("task: {title}"))
@@ -11562,7 +11575,7 @@ impl TaskExecutor {
                 ))
             }
         };
-        Ok(commit)
+        Ok(Some(commit))
     }
 
     async fn update_task_phase_static(
@@ -22428,9 +22441,11 @@ mod tests {
             task_id,
             &start.working_dir,
             &executor.events,
+            &never_stopped(),
         )
         .await
-        .expect("commit worker output");
+        .expect("commit worker output")
+        .expect("the run was not stopped");
         TaskExecutor::record_committed_handoff(
             &executor.tasks,
             &executor.storage,
@@ -22577,9 +22592,11 @@ mod tests {
             task_id,
             &start.working_dir,
             &executor.events,
+            &never_stopped(),
         )
         .await
-        .expect("commit worker output");
+        .expect("commit worker output")
+        .expect("the run was not stopped");
         TaskExecutor::record_committed_handoff(
             &executor.tasks,
             &executor.storage,
@@ -22673,9 +22690,11 @@ mod tests {
             task_id,
             &start.working_dir,
             &executor.events,
+            &never_stopped(),
         )
         .await
-        .expect("commit worker output");
+        .expect("commit worker output")
+        .expect("the run was not stopped");
         TaskExecutor::record_committed_handoff(
             &executor.tasks,
             &executor.storage,
@@ -25208,9 +25227,16 @@ mod tests {
 
         // The real production commit step -- this is what made the old
         // `git diff HEAD` fallback empty.
-        TaskExecutor::commit_changes(&tasks, task_id, path.to_str().unwrap(), &events)
-            .await
-            .expect("committed");
+        TaskExecutor::commit_changes(
+            &tasks,
+            task_id,
+            path.to_str().unwrap(),
+            &events,
+            &never_stopped(),
+        )
+        .await
+        .expect("committed")
+        .expect("the run was not stopped");
 
         let status_after = std::process::Command::new("git")
             .args(["status", "--porcelain"])
@@ -25262,7 +25288,7 @@ mod tests {
         });
         let events = crate::events::null_sink();
 
-        let error = TaskExecutor::commit_changes(&tasks, task_id, &path, &events)
+        let error = TaskExecutor::commit_changes(&tasks, task_id, &path, &events, &never_stopped())
             .await
             .expect_err("a commit is refused while the fix is unresolved");
         assert!(error.contains("unresolved"), "{error}");
@@ -25286,6 +25312,47 @@ mod tests {
             String::from_utf8_lossy(&status.stdout).contains("left_uncommitted.txt"),
             "the uncommitted edit is untouched"
         );
+    }
+
+    /// A Stop that arrives while the commit waits for the record gate wins:
+    /// Git never starts, and the edits stay uncommitted as they were.
+    #[tokio::test]
+    async fn a_stop_while_the_commit_waits_for_the_record_gate_commits_nothing() {
+        let (dir, task_id, tasks, _) = commit_changes_fixture(false, true);
+        let path = dir.path().to_str().unwrap().to_string();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let head = git(&["rev-parse", "HEAD"]);
+        let events = crate::events::null_sink();
+        let (stop, cancelled) = tokio::sync::watch::channel(false);
+
+        let gate = crate::review_fix_residue::record_gate(task_id).await;
+        let mut commit = std::pin::pin!(TaskExecutor::commit_changes(
+            &tasks, task_id, &path, &events, &cancelled
+        ));
+        // Nothing else holds the tasks lock, so this poll reaches the gate.
+        assert!(
+            futures::poll!(commit.as_mut()).is_pending(),
+            "the commit waits for the gate"
+        );
+        stop.send(true).unwrap();
+        drop(gate);
+
+        assert_eq!(commit.await, Ok(None));
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["status", "--porcelain"]), "?? left_uncommitted.txt");
+    }
+
+    /// A stop signal that never fires.
+    fn never_stopped() -> tokio::sync::watch::Receiver<bool> {
+        tokio::sync::watch::channel(false).1
     }
 
     /// The identity is repository-local, so committing works where none is
@@ -25361,9 +25428,11 @@ mod tests {
             task_id,
             dir.path().to_str().unwrap(),
             &crate::events::null_sink(),
+            &never_stopped(),
         )
         .await
-        .expect("the run is not failed for having nothing to commit");
+        .expect("the run is not failed for having nothing to commit")
+        .expect("the run was not stopped");
 
         assert_eq!(Some(tip_before.clone()), agent_commit);
         assert_eq!(
@@ -25405,9 +25474,11 @@ mod tests {
             task_id,
             dir.path().to_str().unwrap(),
             &crate::events::null_sink(),
+            &never_stopped(),
         )
         .await
-        .expect("the run does not fail when nothing was changed");
+        .expect("the run does not fail when nothing was changed")
+        .expect("the run was not stopped");
 
         assert!(agent_commit.is_none());
         assert_eq!(
@@ -25448,9 +25519,11 @@ mod tests {
             task_id,
             dir.path().to_str().unwrap(),
             &crate::events::null_sink(),
+            &never_stopped(),
         )
         .await
-        .expect("committed");
+        .expect("committed")
+        .expect("the run was not stopped");
 
         assert_ne!(recorded, tip_before);
         assert_eq!(git(&["rev-parse", "HEAD"]), recorded);
@@ -28058,9 +28131,11 @@ VERDICT: APPROVED"
                         task_id,
                         checkout.path(),
                         &crate::events::null_sink(),
+                        &tokio::sync::watch::channel(false).1,
                     )
                     .await
-                    .expect("committed");
+                    .expect("committed")
+                    .expect("the run was not stopped");
 
                     assert_eq!(
                         run_ok("git", &checkout.checkout, &["status", "--porcelain"]),

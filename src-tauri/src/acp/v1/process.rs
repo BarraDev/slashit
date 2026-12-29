@@ -367,7 +367,8 @@ pub(crate) enum BoundedError {
     /// A process was created, and its tree was confirmed ended before the run
     /// began. The process may have executed, so this never means "not started".
     Ended(String),
-    /// Stdout passed the limit. Its tree was ended.
+    /// Stdout passed the limit. Its tree was ended. A writer outside the tree
+    /// that keeps a stream open is [`Self::OutputDrainTimedOut`] instead.
     OutputTooLarge(u64),
     /// A stream could not be read. Its tree was ended.
     Read(String),
@@ -464,8 +465,6 @@ pub(crate) struct BoundedRun {
     pub stderr: Vec<u8>,
 }
 
-/// Reads `reader` to its end, refusing more than `limit` bytes. The read stops
-/// at `limit + 1`, so an endless stream is refused without growing the buffer.
 /// Runs `command` to completion within `timeout`, collecting at most `max_output`
 /// bytes of stdout and keeping the head of stderr. The arguments, environment and working directory are the
 /// caller's; stdio is set here, because the shared launch captures all three.
@@ -2246,11 +2245,14 @@ async fn collect_run(
     let stderr_capture = captured_stderr.clone();
     let collect_stdout = captured_stdout.clone();
     let collect_stderr = captured_stderr.clone();
-    // Both streams are polled together, but an over-cap stdout is returned at
-    // once. Waiting for stderr to close first would delay the overflow until
-    // the deadline when a descendant keeps stderr open.
+    // Both streams are polled together to their ends. An over-cap stdout is
+    // signalled at once: waiting for the streams to close first would delay the
+    // overflow until the deadline when a descendant keeps one open. The rest is
+    // read and discarded, so that end of file still shows no writer is left.
+    let overflow = Arc::new(Notify::new());
+    let overflow_signal = overflow.clone();
     let streams = Box::pin(async move {
-        let stdout = read_bounded_recording(stdout, max_output, stdout_capture);
+        let stdout = read_bounded_recording(stdout, max_output, stdout_capture, &overflow_signal);
         let stderr = read_head_recording(stderr, max_output, stderr_capture);
         tokio::pin!(stdout, stderr);
         let (mut out, mut err) = (None, None);
@@ -2260,7 +2262,8 @@ async fn collect_run(
                 head = &mut stderr, if err.is_none() => err = Some(head?),
             }
         }
-        Ok::<_, BoundedError>((out.unwrap_or_default(), err.unwrap_or_default()))
+        let out = out.flatten().ok_or(BoundedError::OutputTooLarge(max_output))?;
+        Ok::<_, BoundedError>((out, err.unwrap_or_default()))
     });
     let mut output = OutputDrainOwner::new(streams, admission, ticket.clone());
     let was_output_completed = output_completed.clone();
@@ -2269,18 +2272,24 @@ async fn collect_run(
         let mut exit = authority.exit_receiver();
         let report = finished_report(&mut exit);
         tokio::pin!(report);
+        #[derive(PartialEq, Eq)]
+        enum EndCause {
+            Stop(BoundedStop),
+            Overflow,
+        }
         enum Selection {
             Streams(CapturedStreams),
             Report(Result<ExitReport, watch::error::RecvError>),
-            Stopped(BoundedStop),
+            Ended(EndCause),
         }
         let selected = tokio::select! {
             streams = output.stream() => Selection::Streams(streams),
             report = &mut report => Selection::Report(report),
-            reason = &mut stop => Selection::Stopped(reason),
-            // The deadline ends the run the way a stop does: end the tree,
-            // then drain, so only a writer outside the tree leaves a hold.
-            _ = tokio::time::sleep_until(deadline) => Selection::Stopped(BoundedStop::TimedOut),
+            reason = &mut stop => Selection::Ended(EndCause::Stop(reason)),
+            // The deadline and an overflow end the run the way a stop does: end
+            // the tree, then drain, so only a writer outside the tree leaves a hold.
+            _ = tokio::time::sleep_until(deadline) => Selection::Ended(EndCause::Stop(BoundedStop::TimedOut)),
+            _ = overflow.notified() => Selection::Ended(EndCause::Overflow),
         };
         let (stdout, stderr, report) = match selected {
             Selection::Streams(streams) => {
@@ -2388,11 +2397,12 @@ async fn collect_run(
                 };
                 (stdout, stderr, report)
             }
-            Selection::Stopped(reason) => {
+            Selection::Ended(cause) => {
                 if let Err(end_failure) = owner.end(CONFIRM_WAIT).await {
-                    // The deadline has had its one bounded attempt to end the
-                    // tree; a stop gets a second one from the caller.
-                    if reason == BoundedStop::TimedOut {
+                    // The deadline and an overflow have had their one bounded
+                    // attempt to end the tree; a stop gets a second one from
+                    // the caller.
+                    if cause != EndCause::Stop(BoundedStop::Cancelled) {
                         owner.deadline_end_failed.store(true, Ordering::SeqCst);
                     }
                     return Err(BoundedError::UnconfirmedWithOutput {
@@ -2436,13 +2446,18 @@ async fn collect_run(
                         output_open = true;
                     }
                 }
-                return Err(match reason {
-                    BoundedStop::Cancelled => BoundedError::Cancelled,
-                    BoundedStop::TimedOut => BoundedError::TimedOutWithOutput {
+                return Err(match cause {
+                    EndCause::Stop(BoundedStop::Cancelled) => BoundedError::Cancelled,
+                    EndCause::Stop(BoundedStop::TimedOut) => BoundedError::TimedOutWithOutput {
                         stdout: snapshot(&collect_stdout),
                         stderr: snapshot(&collect_stderr),
                         output_open,
                     },
+                    EndCause::Overflow if output_open => BoundedError::OutputDrainTimedOut {
+                        stdout: snapshot(&collect_stdout),
+                        stderr: snapshot(&collect_stderr),
+                    },
+                    EndCause::Overflow => BoundedError::OutputTooLarge(max_output),
                 });
             }
         };
@@ -2473,17 +2488,22 @@ fn snapshot(output: &Arc<StdMutex<Vec<u8>>>) -> Vec<u8> {
     output.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// Reads `reader` to its end. `None` means it held more than `limit` bytes:
+/// `overflow` is notified as soon as that is known, and the rest is discarded,
+/// so an endless stream does not grow the buffer.
 async fn read_bounded_recording(
-    reader: impl AsyncRead + Unpin,
+    mut reader: impl AsyncRead + Unpin,
     limit: u64,
     output: Arc<StdMutex<Vec<u8>>>,
-) -> Result<Vec<u8>, BoundedError> {
-    let mut reader = reader.take(limit + 1);
+    overflow: &Notify,
+) -> Result<Option<Vec<u8>>, BoundedError> {
     let mut bytes = Vec::new();
+    let mut overflowed = false;
     let mut chunk = [0u8; 8192];
     loop {
         let count = reader.read(&mut chunk).await.map_err(|error| BoundedError::Read(error.to_string()))?;
         if count == 0 { break; }
+        if overflowed { continue; }
         bytes.extend_from_slice(&chunk[..count]);
         {
             let mut captured = output.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2491,10 +2511,11 @@ async fn read_bounded_recording(
             captured.extend_from_slice(&chunk[..count.min(remaining)]);
         }
         if bytes.len() as u64 > limit {
-            return Err(BoundedError::OutputTooLarge(limit));
+            overflowed = true;
+            overflow.notify_one();
         }
     }
-    Ok(bytes)
+    Ok((!overflowed).then_some(bytes))
 }
 
 #[cfg(test)]
@@ -2520,7 +2541,7 @@ mod output_collection_tests {
     #[tokio::test]
     async fn output_read_failure_is_reported_without_becoming_eof() {
         let captured = Arc::new(StdMutex::new(Vec::new()));
-        let result = read_bounded_recording(FailedReader, 1024, captured).await;
+        let result = read_bounded_recording(FailedReader, 1024, captured, &Notify::new()).await;
         assert!(
             matches!(result, Err(BoundedError::Read(message)) if message.contains("injected output read failure"))
         );
@@ -3859,6 +3880,66 @@ exec sleep 30"#,
             .parse()
             .expect("escaped writer pid");
         assert!(pid > 0);
+    }
+
+    /// Runs `script` with a 1024-byte stdout limit on a checkout with durable
+    /// holds, and returns its error and the hold left unresolved.
+    #[cfg(target_os = "linux")]
+    async fn overflowing_run(
+        dir: &std::path::Path,
+        script: &str,
+    ) -> (BoundedError, Option<crate::resource_recovery::ResourceHoldRecord>) {
+        let (recovery, _storage) = recovery_fixture(dir);
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let started = tokio::time::Instant::now();
+        let error = run_bounded_with(
+            &mut command,
+            Duration::from_secs(20),
+            1024,
+            std::future::pending(),
+            Some(dir.join("checkout").to_str().unwrap()),
+            &registry,
+            start_tree,
+        )
+        .await
+        .expect_err("stdout exceeds its cap");
+        assert!(started.elapsed() < Duration::from_secs(15), "overflow waited for the deadline");
+        (error, recovery.unresolved().pop())
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn overflow_with_an_escaped_writer_keeps_its_hold() {
+        // The writer keeps both pipes, only stderr, or keeps writing to stdout.
+        for writer in ["exec sleep 30", "exec sleep 30 >/dev/null", "exec cat /dev/zero"] {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("escaped.pid");
+            let _kill_escaped_writer = KillPidFile(pid_file.clone());
+            let pid = pid_file.display();
+            let script = format!(
+                "setsid sh -c 'echo $$ > {pid}; {writer}' & while [ ! -s {pid} ]; do sleep 0.01; done; head -c 4096 /dev/zero; exec sleep 30"
+            );
+            let (error, hold) = overflowing_run(dir.path(), &script).await;
+            assert!(matches!(error, BoundedError::OutputDrainTimedOut { .. }), "{writer}: {error:?}");
+            let hold = hold.expect("the escaped writer keeps the resource held");
+            assert!(hold.termination_confirmed, "only the managed group is confirmed");
+            assert_eq!(hold.reason, crate::resource_recovery::ResourceHoldReason::OutputDrainTimedOut);
+            assert_eq!(hold.output, crate::resource_recovery::ResourceOutputState::TimedOut);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn an_ordinary_overflow_resolves_its_hold() {
+        for script in ["head -c 4096 /dev/zero", "sleep 30 & cat /dev/zero"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (error, hold) = overflowing_run(dir.path(), script).await;
+            assert!(matches!(error, BoundedError::OutputTooLarge(1024)), "{script}: {error:?}");
+            assert!(hold.is_none(), "{script}: {hold:?}");
+        }
     }
 
     #[tokio::test]

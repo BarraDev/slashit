@@ -127,6 +127,11 @@ impl LifecycleCommand {
         if std::iter::once(&self.program).chain(&self.args).any(|a| a.contains('\0')) {
             return Err("the command contains a NUL character".to_string());
         }
+        // The settings form holds one argument per line, so it would split
+        // such an argument on its next save.
+        if std::iter::once(&self.program).chain(&self.args).any(|a| a.contains(['\n', '\r'])) {
+            return Err("the program or an argument contains a line break".to_string());
+        }
         if !(1..=Self::MAX_TIMEOUT_SECS).contains(&self.timeout_secs) {
             return Err(format!(
                 "the timeout must be between 1 and {} seconds",
@@ -492,5 +497,20 @@ mod lifecycle_command_tests {
         assert!(set(command(0)).validate().is_err());
         assert!(set(command(LifecycleCommand::MAX_TIMEOUT_SECS + 1)).validate().is_err());
         assert!(set(LifecycleCommand { program: "  ".into(), ..command(1) }).validate().is_err());
+    }
+
+    #[test]
+    fn a_line_break_in_the_program_or_an_argument_is_refused() {
+        for text in ["a\nb", "a\rb", "a\n"] {
+            for bad in [
+                LifecycleCommand { program: text.into(), ..command(1) },
+                LifecycleCommand { args: vec!["-c".into(), text.into()], ..command(1) },
+            ] {
+                let post_run = LifecycleCommands { post_run: Some(bad.clone()), pre_commit: None };
+                let pre_commit = LifecycleCommands { post_run: None, pre_commit: Some(bad) };
+                assert!(post_run.validate().unwrap_err().contains("line break"));
+                assert!(pre_commit.validate().unwrap_err().contains("line break"));
+            }
+        }
     }
 }
