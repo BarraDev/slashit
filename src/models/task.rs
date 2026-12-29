@@ -780,6 +780,12 @@ pub struct PrReviewApplyResult {
     /// this is not a `last_apply` to show. Never persisted.
     #[serde(default, skip_serializing)]
     pub approvals_only: bool,
+    /// How the Apply that answered this ended. `None` for a stored result,
+    /// and for an answer that does not say. Never persisted.
+    #[serde(default, skip_serializing)]
+    pub outcome: Option<crate::services::pr_service::PrApplyOutcome>,
+    #[serde(default, skip_serializing)]
+    pub outcome_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

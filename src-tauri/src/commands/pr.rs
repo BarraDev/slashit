@@ -2103,6 +2103,10 @@ pub struct PrApplyResponse {
     /// Only new approvals were saved: no agent ran and nothing was committed
     /// or pushed. The stored `last_apply` is left as it was.
     pub approvals_only: bool,
+    /// How this run ended. `None` when only approvals were saved.
+    pub outcome: Option<crate::pr_apply::PrApplyOutcome>,
+    /// Why this run did not complete cleanly.
+    pub outcome_error: Option<String>,
 }
 
 /// The latest Apply of the Task in this process, running or finished, so a
@@ -2165,6 +2169,8 @@ async fn run_pr_apply(
                 auto_reply: Some(false),
             },
             approvals_only: true,
+            outcome: None,
+            outcome_error: None,
         });
     }
 
@@ -2185,16 +2191,23 @@ async fn run_pr_apply(
             let ended = apply_outcome(cancelled, Some(&result));
             let error = apply_outcome_detail(ended, &result);
             let saved = (!dry_run).then_some(saved);
-            run.finish(ended, error, Some(result.clone()), saved);
+            run.finish(ended, error.clone(), Some(result.clone()), saved);
             Ok(PrApplyResponse {
                 result,
                 approvals_only: false,
+                outcome: Some(ended),
+                outcome_error: error,
             })
         }
         Err(error) => {
             let ended = apply_outcome(cancelled, None);
             run.finish(ended, Some(error.clone()), None, None);
-            Err(error)
+            Err(match ended {
+                crate::pr_apply::PrApplyOutcome::Cancelled => {
+                    format!("Apply was cancelled: {error}")
+                }
+                _ => error,
+            })
         }
     }
 }

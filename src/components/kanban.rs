@@ -1399,7 +1399,7 @@ impl PrReviewDialog {
         if !self.shows(opening) || (!watched && self.supersedes(&op)) {
             return;
         }
-        let failure = apply_failure_message(&op);
+        let failure = apply_failure_message(op.outcome, op.error.as_deref());
         let shown_at = self
             .last_apply
             .with_untracked(|a| a.as_ref().map(|a| a.applied_at));
@@ -1410,7 +1410,8 @@ impl PrReviewDialog {
         if let Some(plan) = op.plan.filter(|_| watched || newer) {
             self.adopt_plan(opening, plan);
         }
-        if let Some(result) = op.result.filter(|r| watched || newer || r.dry_run) {
+        if let Some(mut result) = op.result.filter(|r| watched || newer || r.dry_run) {
+            result.outcome = op.outcome;
             self.last_apply.set(Some(result));
         }
         if let Some(message) = failure {
@@ -1478,17 +1479,49 @@ impl PrReviewDialog {
     }
 }
 
-/// The error to show for an Apply that did not complete cleanly.
-fn apply_failure_message(op: &PrApplyOperation) -> Option<String> {
-    let ended = match op.outcome? {
-        PrApplyOutcome::Cancelled => "Apply was cancelled",
-        PrApplyOutcome::Failed => "Failed to apply PR fixes",
-        PrApplyOutcome::Partial => "Apply only partly completed",
-        PrApplyOutcome::Unknown => "Apply outcome is unknown",
-        PrApplyOutcome::Completed => return None,
+/// The error to show for an Apply that ended with `outcome`. Only
+/// [`PrApplyOutcome::Completed`] is a success; no outcome at all is not one.
+fn apply_failure_message(outcome: Option<PrApplyOutcome>, why: Option<&str>) -> Option<String> {
+    let ended = match outcome {
+        Some(PrApplyOutcome::Completed) => return None,
+        Some(PrApplyOutcome::Cancelled) => "Apply was cancelled",
+        Some(PrApplyOutcome::Failed) => "Failed to apply PR fixes",
+        Some(PrApplyOutcome::Partial) => "Apply only partly completed",
+        Some(PrApplyOutcome::Unknown) => "Apply outcome is unknown",
+        None => return Some(APPLY_OUTCOME_UNVERIFIED.to_string()),
     };
-    let why = op.error.as_deref().unwrap_or_default();
-    Some(format!("{ended}: {why}"))
+    Some(format!("{ended}: {}", why.unwrap_or_default()))
+}
+
+const APPLY_OUTCOME_UNVERIFIED: &str = "Apply outcome is unverified. Check the Task Checkout and \
+                                        the pull request before applying again.";
+
+/// What to announce for the answer to an Apply: a success message, or the
+/// error when this run did not complete.
+fn apply_announcement(result: &PrReviewApplyResult) -> Result<String, String> {
+    let mut msg = if result.approvals_only {
+        String::from("Approvals recorded. Nothing was run or pushed. ")
+    } else {
+        if let Some(failure) =
+            apply_failure_message(result.outcome, result.outcome_error.as_deref())
+        {
+            return Err(failure);
+        }
+        String::from(if result.dry_run { "Dry-run complete. " } else { "Applied. " })
+    };
+    if result.pushed { msg.push_str("Pushed. "); }
+    if result.replies_posted > 0 {
+        msg.push_str(&format!("Posted {} replies. ", result.replies_posted));
+    }
+    if !result.reply_errors.is_empty() {
+        msg.push_str(&format!("{} reply errors.", result.reply_errors.len()));
+    }
+    Ok(msg)
+}
+
+/// Whether the attempt being followed is no longer the one reported.
+fn lost_watched_attempt(watched: Option<Uuid>, reported: Option<Uuid>) -> bool {
+    watched.is_some_and(|watched| reported != Some(watched))
 }
 
 /// Whether a real Apply may have something to do, so the button stays usable.
@@ -1505,7 +1538,7 @@ fn apply_may_owe_work(plan: &PrReviewPlan, auto_push: bool) -> bool {
 }
 
 /// Shown when the backend stops reporting an Apply it reported as running.
-const APPLY_OUTCOME_LOST: &str = "Apply outcome is unknown: SlashIt no longer reports it. Check \
+const APPLY_OUTCOME_LOST: &str = "Apply outcome is unverified: SlashIt no longer reports it. Check \
                                   the Task Checkout and the pull request before applying again.";
 
 /// Whether `plan` approves a fix that is not among the `recorded` approvals.
@@ -1528,17 +1561,30 @@ fn follow_pr_apply(
     overall: RwSignal<Option<(usize, usize)>>,
 ) {
     spawn_local(async move {
-        let mut was_running = false;
+        // The attempt seen running, the only one whose end this may announce.
+        let mut watched: Option<Uuid> = None;
         let mut failed_reads = 0;
         loop {
             let read = get_pr_apply_operation(opening.task_id.to_string()).await;
             if !dialog.shows(opening) || !dialog.show.try_get_untracked().unwrap_or(false) {
                 return;
             }
+            if let Ok(op) = &read {
+                if lost_watched_attempt(watched, op.as_ref().map(|op| op.attempt_id)) {
+                    watched = None;
+                    overall.set(None);
+                    dialog.applying.set(false);
+                    dialog.report_failure(opening, APPLY_OUTCOME_LOST.to_string());
+                    // A later attempt that is still running is followed.
+                    if !op.as_ref().is_some_and(|op| op.outcome.is_none()) {
+                        return;
+                    }
+                }
+            }
             match read {
                 Ok(Some(op)) => {
                     failed_reads = 0;
-                    if !was_running && op.outcome.is_some() && dialog.supersedes(&op) {
+                    if watched.is_none() && op.outcome.is_some() && dialog.supersedes(&op) {
                         return;
                     }
                     item_status.set(
@@ -1555,29 +1601,22 @@ fn follow_pr_apply(
                             .collect(),
                     );
                     if op.outcome.is_none() {
-                        was_running = true;
+                        watched = Some(op.attempt_id);
                         dry_run.set(op.dry_run);
                         overall.set(op.current.zip(op.total));
                         dialog.applying.set(true);
                     } else {
                         overall.set(None);
-                        if was_running {
+                        if watched.is_some() {
                             dialog.applying.set(false);
                         }
-                        dialog.adopt_finished_apply(opening, was_running, op);
+                        dialog.adopt_finished_apply(opening, watched.is_some(), op);
                         return;
                     }
                 }
-                Ok(None) => {
-                    if was_running {
-                        overall.set(None);
-                        dialog.applying.set(false);
-                        dialog.report_failure(opening, APPLY_OUTCOME_LOST.to_string());
-                    }
-                    return;
-                }
+                Ok(None) => return,
                 // A failed read says nothing about the Apply.
-                Err(_) if was_running => {}
+                Err(_) if watched.is_some() => {}
                 Err(_) => {
                     failed_reads += 1;
                     if failed_reads >= APPLY_READ_ATTEMPTS {
@@ -1804,42 +1843,17 @@ fn PrReviewModal(
         spawn_local(async move {
             match address_pr_review(task_id.clone(), current_plan, opts).await {
                 Ok(result) => {
-                    // A stopped Apply still returns what it did, so how it
-                    // ended is read from the operation. Recording approvals
-                    // is no operation: an earlier one says nothing about it.
-                    let approvals_only = result.approvals_only;
-                    let failure = if approvals_only {
-                        None
-                    } else {
-                        get_pr_apply_operation(task_id.clone())
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|op| apply_failure_message(&op))
-                    };
-                    let pushed = result.pushed;
-                    let replies = result.replies_posted;
-                    let errs = result.reply_errors.len();
+                    let announcement = apply_announcement(&result);
                     let was_dry_run = result.dry_run;
                     if dialog.shows(opening) {
-                        last_apply.set(if approvals_only { previous_apply } else { Some(result) });
+                        last_apply.set(if result.approvals_only { previous_apply } else { Some(result) });
                     }
-                    let mut msg = if approvals_only {
-                        String::from("Approvals recorded. Nothing was run or pushed. ")
-                    } else if was_dry_run {
-                        String::from("Dry-run complete. ")
-                    } else {
-                        String::from("Applied. ")
-                    };
-                    if pushed { msg.push_str("Pushed. "); }
-                    if replies > 0 { msg.push_str(&format!("Posted {} replies. ", replies)); }
-                    if errs > 0 { msg.push_str(&format!("{} reply errors.", errs)); }
-                    match failure {
-                        Some(failure) => {
+                    match announcement {
+                        Ok(msg) => toast::success(msg),
+                        Err(failure) => {
                             dialog.report_failure(opening, failure.clone());
                             toast::error(failure);
                         }
-                        None => toast::success(msg),
                     }
                     // Refresh task PR state so the card moves if reviewer reacts.
                     // Also propagate the updated PR-review plan back into the modal so
@@ -1862,7 +1876,7 @@ fn PrReviewModal(
                     });
                 }
                 Err(e) => {
-                    let msg = format!("Failed to apply PR fixes: {}", e);
+                    let msg = format!("Apply did not succeed: {}", e);
                     dialog.report_failure(opening, msg.clone());
                     toast::error(msg);
                 }
@@ -2184,7 +2198,9 @@ fn PrReviewModal(
                             }}
 
                             {move || last_apply.get().map(|res| {
-                                let any_failure = !res.fix_errors.is_empty()
+                                // A stopped or partial Apply is not shown as a success.
+                                let any_failure = res.outcome.is_some_and(|o| o != PrApplyOutcome::Completed)
+                                    || !res.fix_errors.is_empty()
                                     || !res.reply_errors.is_empty()
                                     || res.push_error.is_some();
                                 let summary_class = if res.dry_run {
@@ -4583,6 +4599,7 @@ mod tests {
         let mut saved = plan.clone();
         saved.raw_plan = "saved by the Apply".to_string();
         serde_json::from_value(serde_json::json!({
+            "attempt_id": "00000000-0000-0000-0000-000000000001",
             "dry_run": false,
             "pr_url": plan.pr_url,
             "generated_at": plan.generated_at,
@@ -4643,6 +4660,47 @@ mod tests {
             assert!(dialog.last_apply.get_untracked().is_none());
             assert!(dialog.error.get_untracked().is_none());
         }
+    }
+
+    fn answer(outcome: Option<&str>) -> crate::models::task::PrReviewApplyResult {
+        serde_json::from_value(serde_json::json!({
+            "applied_at": "2026-01-02T00:00:00Z",
+            "agent_summary": "",
+            "fixed_ids": [1],
+            "skipped_ids": [],
+            "outcome": outcome,
+            "outcome_error": "why"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_completed_apply_is_announced_as_applied() {
+        assert_eq!(super::apply_announcement(&answer(Some("completed"))), Ok("Applied. ".to_string()));
+        for (outcome, said) in [
+            ("cancelled", "Apply was cancelled: why"),
+            ("partial", "Apply only partly completed: why"),
+            ("failed", "Failed to apply PR fixes: why"),
+            ("unknown", "Apply outcome is unknown: why"),
+        ] {
+            assert_eq!(super::apply_announcement(&answer(Some(outcome))), Err(said.to_string()));
+        }
+        assert_eq!(
+            super::apply_announcement(&answer(None)),
+            Err(super::APPLY_OUTCOME_UNVERIFIED.to_string())
+        );
+        let mut approvals = answer(None);
+        approvals.approvals_only = true;
+        assert!(super::apply_announcement(&approvals).is_ok());
+    }
+
+    #[test]
+    fn only_the_followed_attempt_may_report_its_end() {
+        let (mine, later) = (super::Uuid::from_u128(1), super::Uuid::from_u128(2));
+        assert!(!super::lost_watched_attempt(None, Some(later)));
+        assert!(!super::lost_watched_attempt(Some(mine), Some(mine)));
+        assert!(super::lost_watched_attempt(Some(mine), Some(later)));
+        assert!(super::lost_watched_attempt(Some(mine), None));
     }
 
     #[test]

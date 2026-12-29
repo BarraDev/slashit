@@ -261,6 +261,7 @@ pub enum PrApplyItemState {
 /// The backend's latest Apply of a task. `outcome` is `None` while it runs.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct PrApplyOperation {
+    pub attempt_id: uuid::Uuid,
     pub dry_run: bool,
     /// The pull request and analysis of the plan it was started from.
     pub pr_url: String,

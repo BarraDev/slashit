@@ -50,6 +50,8 @@ pub enum PrApplyItemState {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PrApplyOperation {
+    /// Tells this run apart from an earlier or later one of the same Task.
+    pub attempt_id: Uuid,
     pub dry_run: bool,
     /// The pull request and analysis of the plan it was started from.
     pub pr_url: String,
@@ -107,6 +109,7 @@ impl PrApplyOperations {
         operations.insert(
             task_id,
             PrApplyOperation {
+                attempt_id: Uuid::new_v4(),
                 dry_run,
                 pr_url: plan.pr_url.clone(),
                 generated_at: plan.generated_at,
@@ -257,7 +260,10 @@ mod tests {
         let done = operations.get(task).expect("the outcome stays readable");
         assert_eq!(done.outcome, Some(PrApplyOutcome::Cancelled));
         assert!(done.items.is_empty(), "no item is left shown as running");
-        assert!(operations.begin(task, false, &plan()).is_ok());
+        let next = operations.begin(task, false, &plan()).expect("next");
+        let attempt = operations.get(task).expect("running").attempt_id;
+        assert_ne!(attempt, done.attempt_id);
+        drop(next);
     }
 
     #[test]
