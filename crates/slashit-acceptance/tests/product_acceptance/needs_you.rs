@@ -873,7 +873,7 @@ async fn follow_the_question(
         vec![],
     )
     .await?;
-    if pending != Value::from(0) {
+    if pending != 0 {
         bail!("an expired request is still listed as pending: {pending}");
     }
     await_present(driver, &chip, false).await?;
