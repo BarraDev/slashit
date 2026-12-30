@@ -2655,6 +2655,61 @@ mod lifecycle_ownership {
         }
     }
 
+    /// Unlinking a held pull request verifies nothing, so Done stays refused.
+    #[tokio::test]
+    async fn unlinking_a_held_pull_request_does_not_open_done() {
+        let (_tmp, state) = test_state().await;
+        let url = "https://github.com/BarraDev/slashit/pull/9".to_string();
+        let from_pr = seed(&state, TaskStatus::PrCreated).await;
+        let from_review = seed(&state, TaskStatus::HumanReview).await;
+        for id in [from_pr, from_review] {
+            let mut tasks = state.task.tasks.write().await;
+            let t = tasks.get_mut(&id).unwrap();
+            t.pr_url = Some(url.clone());
+            t.external_refs = vec![ExternalRef::GithubPr {
+                url: url.clone(),
+                number: 9,
+                repo: "BarraDev/slashit".into(),
+                state: Some("MERGED".into()),
+                merge_commit: None,
+            }];
+            t.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: url.clone(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+        }
+        let app = tauri::test::mock_app();
+        app.manage(state);
+
+        for (id, status) in [(from_pr, TaskStatus::PrCreated), (from_review, TaskStatus::HumanReview)] {
+            let state = app.state::<crate::AppState>();
+            let unlinked = remove_external_ref_serialized(
+                &state.task.tasks,
+                &state.storage,
+                &state.task_lifecycle_locks,
+                id,
+                0,
+            )
+            .await
+            .expect("unlinked")
+            .expect("exists");
+            assert_eq!(unlinked.authoritative_pr_url(), None);
+
+            // Confirming a close without merging does not get past the hold.
+            let refused = update_task_status(GuiMutation::untracked(), app.state(), id.to_string(), TaskStatus::Done, Some(true))
+                .await
+                .expect_err("not verified delivery");
+            assert!(refused.contains(&format!("link {url} again first")), "{refused}");
+            let refused = reorder_task(GuiMutation::untracked(), app.state(), id.to_string(), Some(TaskStatus::Done), 0, Some(true), None)
+                .await
+                .expect_err("not verified delivery");
+            assert!(refused.contains(&format!("link {url} again first")), "{refused}");
+            assert_eq!(state.task.tasks.read().await[&id].status, status);
+        }
+    }
+
     /// The Task as the board file holds it.
     fn persisted_task(state: &crate::AppState, project_id: Uuid, task_id: Uuid) -> Task {
         state

@@ -7,8 +7,9 @@
 //! refreshes: opening the board, the drawer's Refresh and the card's.
 
 use super::human_review::{
-    approve_and_open_the_pull_request, await_task, click, install_fakes, open_reviewed_drawer,
-    push_from_another_clone, read_task,
+    approve_and_open_the_pull_request, await_approval, await_task, click, install_fakes,
+    open_reviewed_drawer, open_reviewed_drawer_to_approve, push_from_another_clone, read_task,
+    HR_APPROVE, HR_APPROVED,
 };
 use super::task_runs::git_out;
 use super::*;
@@ -304,6 +305,112 @@ async fn held_merge_journey(context: &TestContext) -> Result<()> {
     context
         .close_session_with(session, "held-merge-reconciliation", outcome)
         .await
+}
+
+/// A merge can be held while its Task is in Human Review, where Done is
+/// refused. The drawer offers both ways to finish it there, and reconciling
+/// from it works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_merge_in_human_review_is_finished_from_its_drawer() {
+    let context = TestContext::new("held_merge_in_human_review").expect("harness setup");
+    let outcome = held_in_review_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn held_in_review_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let (agent, gh) = install_fakes(context, &root)?;
+    context.set_child_env(fake_agent::WRITE_FILE_VAR, "approved-work.txt");
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    repository.point_origin_at_github()?;
+
+    let session = context.start_session("held-merge-in-human-review").await?;
+    let outcome = finish_from_human_review(session.driver(), &agent, &gh, &repository, &root).await;
+    context
+        .close_session_with(session, "held-merge-in-human-review", outcome)
+        .await
+}
+
+async fn finish_from_human_review(
+    driver: &WebDriver,
+    agent: &FakeAgent,
+    gh: &FakeGh,
+    repository: &GitFixture,
+    root: &Path,
+) -> Result<()> {
+    let update = approved_then_externally_updated(driver, agent, gh, repository, root).await?;
+    let answer = |state: &str, merge_commit: Value| {
+        pr_view(update.number, &update.branch, &update.head, state, merge_commit)
+    };
+    gh.script_pr_view_of(update.number, &answer("OPEN", Value::Null))?;
+    super::await_toast(driver, "success", "Pull request created").await?;
+
+    // The review is reopened while the pull request is open, and approved again.
+    ui::invoke(
+        driver,
+        "update_task_status",
+        json!({ "taskId": update.executed.id, "status": "human_review" }),
+    )
+    .await?;
+    open_reviewed_drawer_to_approve(driver, &update.executed).await?;
+    await_approval(driver, HR_APPROVE, "the approve action").await?;
+    click(driver, HR_APPROVE, "Approve").await?;
+    ui::visible(driver, HR_APPROVED)
+        .await
+        .context("the drawer does not say Approved")?;
+    if !driver.find_all(By::Css(DRAWER_RECONCILE_MERGED)).await?.is_empty() {
+        bail!("an open pull request offers a merged-delivery action");
+    }
+
+    let merge_commit = squash_onto_base(repository, &update.branch, &update.head)?;
+    gh.script_pr_view_of(update.number, &answer("MERGED", json!({ "oid": merge_commit })))?;
+    close_drawer(driver).await?;
+    open_reviewed_drawer(driver, &update.executed).await?;
+    click(driver, DRAWER_PR_REFRESH, "the pull request's Refresh").await?;
+    await_task(
+        driver,
+        &update.executed,
+        "the merge to be held in Human Review",
+        |task| status_of(task) == Some("human_review") && !task["merged_delivery_hold"].is_null(),
+    )
+    .await?;
+
+    let refused = ui::invoke(
+        driver,
+        "update_task_status",
+        json!({ "taskId": update.executed.id, "status": "done", "closeWithoutMerge": true }),
+    )
+    .await
+    .err()
+    .context("a held Task was moved to Done")?;
+    if !format!("{refused:#}").contains("Reconcile merged delivery") {
+        bail!("the refusal does not name the drawer's action: {refused:#}");
+    }
+    ui::visible(driver, ACK_PREVIEW)
+        .await
+        .context("Human Review does not offer the acknowledgment preview")?;
+    click(driver, DRAWER_RECONCILE_MERGED, "Reconcile merged delivery").await?;
+    await_text(
+        driver,
+        "div[role=dialog]",
+        |text| text.contains("exact approval") && text.contains("Checkout"),
+        "the exact-evidence confirmation dialog",
+    )
+    .await?;
+    click(
+        driver,
+        "div[role=dialog] button:nth-of-type(2)",
+        "the explicit reconciliation confirmation",
+    )
+    .await?;
+    await_task(
+        driver,
+        &update.executed,
+        "Done after verified merged delivery",
+        |task| status_of(task) == Some("done"),
+    )
+    .await?;
+    Ok(())
 }
 
 /// A merged PR whose merge commit does not carry the approved change is

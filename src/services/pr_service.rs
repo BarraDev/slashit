@@ -484,6 +484,7 @@ pub struct EvolvedAcknowledgment {
     #[serde(default)]
     pub checkout_ref: Option<String>,
     pub assessment_version: String,
+    pub approved_paths_version: String,
 }
 
 /// The Git evidence that controls the gate.
@@ -496,6 +497,34 @@ pub struct DeliveryProof {
     pub common_base: Option<String>,
     pub real_parent: Option<String>,
     pub composed_tree: Option<String>,
+    #[serde(default)]
+    pub approved_paths: Vec<PathEvolution>,
+}
+
+/// A commit that changed an approved path after the approval.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LaterChange {
+    pub commit: String,
+    /// `base_branch`, `integration`, `task_branch` or `undetermined`.
+    pub origin: String,
+}
+
+/// What the merge holds of an approved path that later commits changed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PathEvolution {
+    pub path: String,
+    pub back_to_task_base: bool,
+    /// The approved file mode, when the merge has another.
+    #[serde(default)]
+    pub lost_mode: Option<String>,
+    pub added_lines: u32,
+    pub added_lines_present: u32,
+    pub removed_lines: u32,
+    pub removed_lines_present: u32,
+    pub changes: Vec<LaterChange>,
+    /// Why the reviewer says a follow-up deleted this added file on purpose.
+    #[serde(default)]
+    pub intentional_removal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -509,7 +538,16 @@ pub struct AssessedItem {
     pub effective: String,
 }
 
-/// The reviewer's functional assessment. It informs; it never gates.
+/// The reviewer's statement that deleting approved files was intentional.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct IntentionalRemoval {
+    pub paths: Vec<String>,
+    pub explanation: String,
+    pub evidence: Vec<String>,
+}
+
+/// The reviewer's functional assessment. It informs; the backend lets it gate
+/// only the deletion of a file the approval added.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct FunctionalAssessment {
     /// `nothing_reported_left_out`, `do_not_close_silently` or `not_verified`.
@@ -517,6 +555,8 @@ pub struct FunctionalAssessment {
     pub unavailable: Option<String>,
     pub author: Option<String>,
     pub items: Vec<AssessedItem>,
+    #[serde(default)]
+    pub intentional_removals: Vec<IntentionalRemoval>,
 }
 
 /// What the backend verified about an evolved merge, shown before the person

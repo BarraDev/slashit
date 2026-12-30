@@ -1066,7 +1066,7 @@ available now and, if not, when to try again. Checking does not use a review.
 | `@coderabbitai rate limit` (also `rate-limit`, `limits`, `quota`) | No | Check capacity before requesting a review. |
 | `@coderabbitai reviews remaining?` | No | Plain question; reports the same status. |
 | `@coderabbitai pause` (also `ignore`) | No | Stop automatic reviews on a PR that is not ready for feedback. |
-| `@coderabbitai resume` | Starts an incremental review of the commits pushed while paused. Counts as one event (inferred from the rate-limit table; the command page does not state the count). | Restart automatic reviews. Usually unnecessary with `auto_incremental_review: false`. |
+| `@coderabbitai resume` | Starts an incremental review of the commits pushed while paused. Counts as one event (inferred from the rate-limit table; the command page does not state the count). | Restart automatic reviews after a manual pause. |
 | `@coderabbitai ignore` in the PR description | No | Stops automatic reviews. A manual `review` still works. |
 
 A blocked or rate-limited request does not consume a review. A check named
@@ -1083,19 +1083,24 @@ is not a review. Neither is a "skipping" status.
    `drafts: false`. The SlashIt application cannot create draft PRs yet.
 3. **Ready for review.** Run `gh pr ready <n> -R BarraDev/slashit`. The
    rate-limit table counts marking a draft ready as one review event.
-4. **Pushes are silent.** With `auto_incremental_review: false`, a push does not
-   start a review. Keep the branch stable while findings are investigated.
+4. **Pushes start reviews.** With `auto_incremental_review: true`, each push to a
+   ready PR starts an incremental review of the new commits. Keep the branch
+   stable while findings are investigated, and push only when the work is ready
+   for review.
 5. **Investigate before changing code.** For each finding: Claim → Reproduce →
    Assess impact → Decide → Fix if justified → Verify → Document. Reproduce it
    against the exact commit and record the result in the reply.
-6. **Batch, then review once.** Put related corrections in one child change
-   (section 5, Review corrections). Check capacity with `rate limit`, then post
-   one `@coderabbitai review`. Post `full review` only when justified.
+6. **Batch, then push once.** Put related corrections in one child change
+   (section 5, Review corrections). Check capacity with
+   `@coderabbitai rate limit` before pushing: the push requests the review. Post
+   `@coderabbitai review` only if no automatic review ran for the head, and
+   `full review` only when justified.
 7. **Verify the review.** Compare the review's `commit_id` with the PR head, as
    section 16 describes. A review of an older commit says nothing about the
-   head, which stays NOT REVIEWED (section 14). Do not request a review after
-   each fix or documentation-only change; request one under step 6 or when the
-   owner asks.
+   head, which stays NOT REVIEWED (section 14). Every push to a ready PR can
+   start a review, including a single fix or a documentation-only change, so
+   batch those under step 6 instead of pushing each one. Do not also request a
+   review manually unless step 6 calls for it or the owner asks.
 8. **Merge is the owner's decision** (section 14). The review verdict does not
    replace hosted CI or the owner's approval.
 
@@ -1104,10 +1109,10 @@ is not a review. Neither is a "skipping" status.
 `reviews.auto_review` in `.coderabbit.yaml`:
 
 - `drafts: false` (the default, now explicit): draft PRs are skipped.
-- `auto_incremental_review: false`: pushes do not start reviews. The first review
-  on opening remains automatic, according to the documentation.
-- `auto_pause_after_reviewed_commits: 2` (default `5`; `0` never pauses): a
-  second line of defense if incremental reviews are enabled again.
+- `auto_incremental_review: true`: each push to a ready PR starts an incremental
+  review of the new commits.
+- `auto_pause_after_reviewed_commits: 0` (default `5`): automatic reviews never
+  pause on their own, so incremental reviews do not silently stop.
 - `base_branches: [".*"]` (unchanged): stacked PRs target other PR branches
   (section 13), so restricting the base branches would leave stacks unreviewed.
 - `inheritance: true` (unchanged). The repository file is the base layer. The
@@ -1123,10 +1128,10 @@ disable CI or all automatic reviews to save capacity.
 - Verified: the file is valid YAML and validates against CodeRabbit's published
   schema with zero errors. The schema defaults match the documentation. No CI
   workflow references CodeRabbit.
-- Not verified by a live run: that the first review still starts on opening
-  with `auto_incremental_review: false`; that a draft marked ready is reviewed;
-  and whether dashboard settings override the file. Verify these on the next
-  real PR by reading the check runs. Do not spend review events only to test
+- Not verified by a live run: that pushes start incremental reviews with
+  `auto_incremental_review: true`; that a draft marked ready is reviewed; and
+  whether dashboard settings override the file. Verify these on the next real
+  PR by reading the check runs. Do not spend review events only to test
   settings.
 
 ### Known gap

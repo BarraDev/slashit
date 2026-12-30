@@ -372,8 +372,12 @@ A held Task's evidence does not change later, because GitHub never moves a
 merged head. So a hold is never reconsidered automatically. The Human resolves
 it in one of these ways:
 
-- Move the Task to Done. This is an explicit decision, recorded as a Moved
-  entry, and the old and new approvals stay in history.
+- Reconcile the merged delivery, or acknowledge a merge whose head moved on
+  after the approval. Both need Git evidence and keep every approval in history
+  (see [product-model.md](product-model.md)). A move to Done from any other
+  column, confirmed or not, is refused while the merge is held. A Task that left
+  PR Created and Human Review is first moved back to Human Review and approved
+  again, because both paths need that column and a current approval.
 - Open a follow-up Task for the work the merge lacks, and keep or finish this
   one.
 - For an unsettled `pr_publication`, use Publish again to reconcile it first.
@@ -420,9 +424,10 @@ record write, and before `terminalize_leased`:
 
 These paths complete a Task automatically on a merged answer, even though
 they reach `terminalize_leased` with `Origin::User`. Explicit Human
-completion (a person moving the Task to Done, including to resolve a hold)
-stays a separate operation under its own existing authorization contract,
-and D does not gate it.
+completion stays a separate operation under its own authorization contract:
+reconciling or acknowledging a held merge has its own evidence, and a move to
+Done from any other column is refused while a hold stands, even as a confirmed
+close without merging.
 
 Deterministic regression tests for these paths use a fake `gh` answer, as
 the existing command tests do, and assert status, Task Checkout presence,

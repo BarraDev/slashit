@@ -403,10 +403,21 @@ states the product decisions both documents share.
     publication record): the merge and its commit are recorded and the Task
     shows the reason. Its status, checkout, branch, approvals and publication
     record are kept, and nothing is cleaned up. A hold is not reconsidered
-    automatically, because GitHub does not move a merged head. A person resolves
-    it by moving the Task to Done (an explicit, recorded decision), by opening
-    a follow-up Task for the missing work, or, for an unsettled publication, by
-    publishing again.
+    automatically, because GitHub does not move a merged head. Moving the
+    Task to Done from any other column is refused while the merge is held, even
+    as a confirmed close without merging. A Task that left PR Created and Human
+    Review is first moved back to Human Review and approved again, because
+    leaving review withdrew its approval. A hold names one pull request: when the
+    Task is now delivered through another, it refuses Done only if that one is
+    recorded as merged too, and it does not block reconciling it. Unlinking the
+    pull request does not resolve the hold: Done stays refused until the pull
+    request is linked again and its delivery is resolved. A person
+    finishes a held Task by reconciling the merged delivery, or by acknowledging a
+    merge whose head moved on (below), and publishes again first when the
+    publication is unsettled. The Task drawer offers both in PR Created and Human
+    Review.
+    Missing work goes to a follow-up Task. A merge that neither path can verify
+    leaves the Task in its current status.
   This rule applies on the background poll, on Check now, and on the Kanban
   refresh and link paths that finish a Task on a merged answer.
 
@@ -431,19 +442,52 @@ layers are shown apart, and confirming is a human action in the app.
   in the merge commit or in any base commit that reached the head after approval
   (by a merge or a fast-forward), a line the approval added or removed exactly
   once, a file mode the approval set (judged apart from the content, which may
-  have evolved), or a whole file. An approved path that is not valid UTF-8, and
+  have evolved), or a whole file. Only what the base held can be taken back: a
+  base that still had a line the approval removed, and adds more copies of it,
+  has advanced and does not refuse. Neither does a side branch that forked before
+  the line or file existed. An approved path that is not valid UTF-8, and
   that the head changed after approval, refuses because its history cannot be
   searched. Repeated lines are not evidence, so a revert made only
   of repeated lines is not detected. When the base branch was fast-forwarded to
   the merged head, the Task branch's own follow-ups cannot be told from base
   commits, so a follow-up before the head that rewrote approved work refuses
-  too, although the trees are identical.
+  too, although the trees are identical. A path the merge has exactly as the
+  Task's base did refuses whichever side put it back. The one exception is shown
+  with a warning instead: an ordinary follow-up on the Task branch deleted a file
+  the approval had added (or renamed it, which looks the same), other approved
+  changes remain, and the assessment records that exact path as an intentional
+  removal. Git shows a deletion but not whether it was meant, so without that
+  disposition the refusal lists each path, the commit that deleted it and the
+  assessment file. The disposition excuses no other kind of reversal. Another
+  approved change remains only when the merge has a path exactly as approved (an
+  approved deletion included), a line the approval added, a removal the approval
+  made in a file where it added no lines and only removed them, while the file
+  still has other approved lines, or a mode that was the whole approved change. A
+  path that only differs from the Task's base, such as one replaced with
+  unrelated text, does not count.
+- **What changed approved paths.** The preview lists each approved path the merge
+  does not hold as approved: how many of the lines the approval added are there,
+  how many it removed are present again, whether a file mode the approval set is
+  gone, and each commit that changed it or merged a change to it since, as a base
+  advance, an integration merge, or a follow-up on the Task branch. After a
+  rebase merge or a cherry-pick, a base commit with a Task commit's author, author
+  date and subject is shown as a likely copy of it, not as a base advance. The
+  match is an inference: independent commits can share all three. This informs
+  the person and does not gate: a follow-up or an integration merge on the Task's
+  side that dropped part of the approved change to a path is shown, not refused.
+  The confirmation record keeps this list.
+- **A blocked acknowledgment** for reverted or unproven content names the paths
+  and commits, a command to inspect them, and what can be done: a follow-up Task
+  for missing work, or reconciling the merged delivery when the merge holds every
+  approved path unchanged. Otherwise the Task keeps its current status, because
+  a held merge cannot be moved to Done.
 - **Local work.** Uncommitted or unmerged local work refuses whatever anyone
   says about its value.
 - **Confirmation.** It is bound to the pull request, the commits, the base
   branch and bases of the proof, the Task branch tip, the Task Checkout's commit
-  and `HEAD`, the Human Review arrival and the exact assessment shown. A change
-  to any of them needs a new preview. A warning blocks nothing.
+  and `HEAD`, the Human Review arrival, and the exact assessment and
+  approved-path evidence shown. A change to any of them needs a new preview. A
+  warning blocks nothing.
 - **The Checkout through removal.** The verified `HEAD` is held with Git's ref
   lock until the Checkout is removed, so Git cannot switch or commit there; a
   Checkout that changed first is refused and kept. A `git checkout` attempted
@@ -460,7 +504,7 @@ layers are shown apart, and confirming is a human action in the app.
 - **Functional assessment, which informs.** A coordinator or reviewer writes
   `delivery-assessments/<task-id>.json` in SlashIt's data directory (the
   preview shows the full path when there is none). Without it, the result is
-  "not verified".
+  "not verified". It gates only through `intentional_removals`, described below.
 
 ```json
 {
@@ -476,6 +520,13 @@ layers are shown apart, and confirming is a human action in the app.
       "explanation": "how the merged version meets it better",
       "evidence": ["where to check it; an AI summary is auxiliary evidence"]
     }
+  ],
+  "intentional_removals": [
+    {
+      "paths": ["scratch/run.log"],
+      "explanation": "why the approved file was meant to go",
+      "evidence": ["the commit that removed it"]
+    }
   ]
 }
 ```
@@ -483,7 +534,9 @@ layers are shown apart, and confirming is a human action in the app.
 `classification` is `delivered`, `delivered_by_other_means`, `better`,
 `discardable`, `residual`, `better_outside_merge` or `not_verified`. An item
 needs a requirement and evidence, and `better` and `discardable` need an
-explanation too. A worked example for a real merge is
+explanation too. `intentional_removals` is optional; each entry needs an
+explanation and evidence, and its paths are matched exactly, never as patterns or
+directories. A worked example for a real merge is
 [delivery-assessment-pr421.json](../examples/delivery-assessment-pr421.json). `residual` and `better_outside_merge` warn against silent
 acknowledgment. Acknowledging closes no issue and creates no follow-up Task.
 

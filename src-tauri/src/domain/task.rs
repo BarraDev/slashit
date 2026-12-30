@@ -1505,11 +1505,56 @@ impl Task {
     /// request request whose outcome is unknown) has not delivered anything,
     /// so Done would claim it did. Merged deliveries finish through Rule D or
     /// reconciliation; a pull request closed unmerged is closed through
-    /// `close_task_without_delivery`. Other columns, and local completion
-    /// (which reaches Done from Human Review), are not judged here.
+    /// `close_task_without_delivery`.
+    ///
+    /// A held merge refuses from every column but Done: it did merge, and moving
+    /// the Task elsewhere first resolves nothing. Outside PR Created nothing
+    /// else is judged here: closing without merging, once confirmed, and local
+    /// completion stay open for a Task that is not held.
     pub fn done_move_refusal(&self) -> Option<String> {
-        if self.status != TaskStatus::PrCreated {
-            return None;
+        // A recorded merge does not prove verified delivery while the hold
+        // that says the merged evidence disagrees is still unresolved. A hold
+        // for another linked pull request does not hold one that has not merged.
+        // It refuses beside a recorded merge, because the one record may have
+        // replaced the authoritative pull request's own hold. Unlinking the pull
+        // request verifies nothing, so the hold also stands when none is linked.
+        let linked = self.authoritative_pr_url();
+        let held = self.merged_delivery_hold.as_ref().is_some_and(|hold| {
+            self.pr_recorded_merged()
+                || linked.is_none_or(|url| crate::pr_status::same_pr_url(&hold.pr_url, url))
+        });
+        // Reconciliation and acknowledgment both act on the linked pull request.
+        let relink = match &self.merged_delivery_hold {
+            Some(hold) if linked.is_none() => {
+                format!("No pull request is linked now, so link {} again first. ", hold.pr_url)
+            }
+            _ => String::new(),
+        };
+        match self.status {
+            TaskStatus::Done => return None,
+            // The pull request merged, so neither waiting for the merge nor
+            // closing without delivery can finish a held Task.
+            TaskStatus::PrCreated | TaskStatus::HumanReview if held => {
+                return Some(format!(
+                    "This Task's delivery is not resolved: its pull request merged, but the merged \
+                     delivery is held unverified. {relink}Use Reconcile merged delivery, or preview its \
+                     acknowledgment if the merged head moved on after the approval. Both need a \
+                     current approval, which is given in Human Review: if the Task has none, \
+                     review and approve it there first. Nothing was changed."
+                ))
+            }
+            TaskStatus::PrCreated => {}
+            // Reconciliation and acknowledgment need Human Review (or PR
+            // Created) and a current approval, which leaving review withdrew.
+            _ if held => {
+                return Some(format!(
+                    "This Task's delivery is not resolved: its pull request merged, but the merged \
+                     delivery is held unverified. {relink}Move the Task back to Human Review and approve \
+                     it, then use Reconcile merged delivery or preview its acknowledgment. Nothing \
+                     was changed."
+                ))
+            }
+            _ => return None,
         }
         let unsettled = self.pr_create_unconfirmed.is_some()
             || self
@@ -1517,10 +1562,7 @@ impl Task {
                 .as_ref()
                 .is_some_and(|p| p.needs_reconciliation());
         let unresolved_pr = self.authoritative_pr_url().is_some() && !self.pr_recorded_merged();
-        // A recorded merge does not prove verified delivery while the hold
-        // that says the merged evidence disagrees is still unresolved.
-        let held = self.merged_delivery_hold.is_some();
-        (unsettled || unresolved_pr || held).then(|| {
+        (unsettled || unresolved_pr).then(|| {
             "This Task's delivery is not resolved: its authoritative pull request is not recorded as merged, or a \
              merged delivery is held unverified. Done would claim a delivery that did not happen. Wait for the merge, reconcile a \
              merged delivery, or close the Task without delivery with a reason. Nothing was \
@@ -4723,5 +4765,92 @@ mod tests {
             !written.contains("local_integration"),
             "an absent record is not written"
         );
+    }
+
+    #[test]
+    fn a_held_merge_refuses_done_from_every_other_column() {
+        for status in [
+            TaskStatus::Backlog,
+            TaskStatus::Queue,
+            TaskStatus::InProgress,
+            TaskStatus::AiReview,
+            TaskStatus::HumanReview,
+            TaskStatus::PrCreated,
+            TaskStatus::Error,
+            TaskStatus::Done,
+        ] {
+            let mut task = crate::test_helpers::create_test_task_full("held", Uuid::new_v4(), status.clone(), 0);
+            assert_eq!(task.done_move_refusal(), None, "{status:?}: not held");
+            task.pr_url = Some("https://github.com/o/r/pull/9".into());
+            task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            let refusal = task.done_move_refusal();
+            assert_eq!(refusal.is_some(), status != TaskStatus::Done, "{status:?}");
+            let in_review = matches!(status, TaskStatus::PrCreated | TaskStatus::HumanReview);
+            if let Some(refusal) = refusal {
+                assert!(refusal.contains("Reconcile merged delivery"), "{status:?}: {refusal}");
+                assert!(refusal.contains("acknowledgment"), "{status:?}: {refusal}");
+                assert_eq!(refusal.contains("back to Human Review and approve"), !in_review, "{status:?}: {refusal}");
+                // Approval happens only in Human Review, never in PR Created.
+                assert!(refusal.contains("Human Review"), "{status:?}: {refusal}");
+                assert_eq!(refusal.contains("approval, which is given in Human Review"), in_review, "{status:?}: {refusal}");
+                // Neither can finish a pull request that already merged.
+                assert!(!refusal.contains("Wait for the merge"), "{status:?}: {refusal}");
+                assert!(!refusal.contains("without delivery"), "{status:?}: {refusal}");
+                assert!(!refusal.contains("No pull request is linked"), "{status:?}: {refusal}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hold_refuses_done_when_no_pull_request_is_linked() {
+        for status in [TaskStatus::PrCreated, TaskStatus::HumanReview, TaskStatus::Backlog] {
+            let mut task = crate::test_helpers::create_test_task_full("unlinked", Uuid::new_v4(), status.clone(), 0);
+            task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            let refusal = task.done_move_refusal().expect("unverified");
+            assert!(refusal.contains("link https://github.com/o/r/pull/9 again first"), "{status:?}: {refusal}");
+            assert!(refusal.contains("Reconcile merged delivery"), "{status:?}: {refusal}");
+        }
+    }
+
+    #[test]
+    fn a_hold_for_another_pull_request_refuses_done_only_beside_a_recorded_merge() {
+        let held_elsewhere = |status, state: &str| {
+            let mut task = crate::test_helpers::create_test_task_full("relinked", Uuid::new_v4(), status, 0);
+            let url = "https://github.com/o/r/pull/10".to_string();
+            task.pr_url = Some(url.clone());
+            task.external_refs.push(ExternalRef::GithubPr {
+                url,
+                number: 10,
+                repo: "o/r".into(),
+                state: Some(state.into()),
+                merge_commit: None,
+            });
+            task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            task
+        };
+        // The current pull request is open: it did not merge, and nothing says so.
+        assert_eq!(held_elsewhere(TaskStatus::HumanReview, "OPEN").done_move_refusal(), None);
+        let open = held_elsewhere(TaskStatus::PrCreated, "OPEN").done_move_refusal().expect("not delivered");
+        assert!(open.contains("Wait for the merge"), "{open}");
+        // It merged too, and its own hold may have been replaced by this one.
+        for status in [TaskStatus::HumanReview, TaskStatus::PrCreated, TaskStatus::Backlog] {
+            let merged = held_elsewhere(status, "MERGED").done_move_refusal().expect("unverified");
+            assert!(merged.contains("Reconcile merged delivery"), "{merged}");
+        }
     }
 }

@@ -34,5 +34,48 @@
         "tests an_ambiguous_pr_level_post_is_held_after_restart_from_the_record and a_cancelled_threaded_adoption_stays_uncertain_and_retries_once in src-tauri/src/commands/pr.rs at a6a920b2"
       ]
     }
+  ],
+  "intentional_removals": [
+    {
+      "paths": [
+        "scratch/run5-a_commit_failure_defers.log",
+        "scratch/run5-a_later_commit_that_keeps_the_effect_keeps_the_proof.log",
+        "scratch/run5-a_posted_pr_level_reply_whose_outcome_is_not_saved_is_held_after_restart.log",
+        "scratch/run5-a_posted_pr_level_reply_whose_outcome_was_not_saved_is_held_after_restart.log",
+        "scratch/run5-a_pr_level_approval_must_match_the_full_posted_text.log",
+        "scratch/run5-a_pr_level_record_whose_rollback_also_fails_holds_nothing.log",
+        "scratch/run5-a_pr_level_reply_whose_record_fails_is_neither_posted_nor_held.log",
+        "scratch/run5-a_pushed_fix_records_its_commit_and_its_reply_waits_for_sync.log",
+        "scratch/run5-fix1-a_commit_failure_defers_the_new_items_reply.log",
+        "scratch/run5-fix1-a_later_commit_that_keeps_the_effect_keeps_the_proof.log",
+        "scratch/run5-fix1-a_posted_pr_level_reply_whose_outcome_is_not_saved_is_held_after_restart.log",
+        "scratch/run5-fix1-a_posted_pr_level_reply_whose_outcome_was_not_saved_is_held_after_restart.log",
+        "scratch/run5-fix1-a_pr_level_approval_must_match_the_full_posted_text.log",
+        "scratch/run5-fix1-a_pr_level_record_whose_rollback_also_fails_holds_nothing.log",
+        "scratch/run5-fix1-a_pr_level_reply_whose_record_fails_is_neither_posted_nor_held.log",
+        "scratch/run5-fix1-a_pushed_fix_records_its_commit_and_its_reply_waits_for_sync.log",
+        "scratch/run5-fix1-module.log",
+        "scratch/run5-fix2-full-slashit-ui.log",
+        "scratch/run5-fix2-module.log",
+        "scratch/run5-fix3-full-slashit-ui.log",
+        "scratch/run5-fix3-schema.log",
+        "scratch/run5-fix4-schema.log",
+        "scratch/run5-retained-at-start.diff",
+        "scratch/stageA-backend-attestation.exit",
+        "scratch/stageA-backend-attestation.stderr",
+        "scratch/stageA-backend-attestation.stdout",
+        "scratch/stageA-frontend-kanban.exit",
+        "scratch/stageA-frontend-kanban.stderr",
+        "scratch/stageA-frontend-kanban.stdout",
+        "scratch/stageA-frontend-models.exit",
+        "scratch/stageA-frontend-models.stderr",
+        "scratch/stageA-frontend-models.stdout",
+        "scratch/test2.log",
+        "scratch/test3.log",
+        "scratch/test4.log"
+      ],
+      "explanation": "Output of local test runs that was committed by accident; no part of the change reads it.",
+      "evidence": ["commit 3aff6dac, Remove scratch run logs from the tree"]
+    }
   ]
 }

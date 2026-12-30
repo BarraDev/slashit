@@ -20,7 +20,7 @@ use crate::models::{
     ChecksState, ExternalRef, Mergeability, PrKey, PrState, PrStatus, PrStatusEntry, ReviewDecision,
     Task, TaskStatus,
 };
-use crate::services::pr_service::EvolvedAcknowledgmentPreview;
+use crate::services::pr_service::{EvolvedAcknowledgmentPreview, PathEvolution};
 use crate::services::{list_pr_statuses, refresh_pr_status};
 
 /// How old a reading may be before it is shown as stale: two background poll
@@ -558,14 +558,28 @@ pub fn open_prs(task: &Task) -> Vec<PrKey> {
         .collect()
 }
 
-/// The first GitHub pull request linked to `task`, with its recorded state.
+/// The GitHub pull request `task` is delivered through, with its recorded
+/// state: the only one the backend acts on. Linking gives its reference the
+/// exact URL the Task records; without a match, the first reference.
 fn linked_pr(task: &Task) -> Option<(String, PrKey, Option<String>)> {
-    task.external_refs.iter().find_map(|r| match r {
+    let linked = || task.external_refs.iter().filter_map(|r| match r {
         ExternalRef::GithubPr { url, number, repo, state } => {
             Some((url.clone(), PrKey::new(repo.clone(), *number), state.clone()))
         }
         _ => None,
-    })
+    });
+    let authoritative = task.authoritative_pr_url();
+    linked()
+        .find(|(url, ..)| authoritative == Some(url.as_str()))
+        .or_else(|| linked().next())
+}
+
+/// Whether the drawer offers to reconcile or acknowledge a merged delivery: in
+/// the columns the backend accepts (`shared_refusal`). A Task held in Human
+/// Review has no other way to finish. The hold is not in the frontend's Task,
+/// so the backend checks it, and the approval, when asked.
+fn offers_merged_delivery(state: PrState, status: &TaskStatus) -> bool {
+    state == PrState::Merged && matches!(status, TaskStatus::PrCreated | TaskStatus::HumanReview)
 }
 
 /// The drawer's Pull request section, shown when the task has one.
@@ -645,17 +659,9 @@ pub fn PullRequestSection(
                     })
             });
             let terminal = move || matches!(state.get(), PrState::Merged | PrState::Closed);
-            let held_pr_url = url.clone();
+            let has_url = !url.is_empty();
             let can_reconcile_merged = move || {
-                state.get() == PrState::Merged
-                    && task.with(|t| {
-                        t.as_ref().is_some_and(|t| {
-                            // The frontend Task projection does not expose the
-                            // durable Rule D hold. The backend rechecks its
-                            // exact PR identity and hold before changing state.
-                            t.status == TaskStatus::PrCreated && !held_pr_url.is_empty()
-                        })
-                    })
+                has_url && task.with(|t| t.as_ref().is_some_and(|t| offers_merged_delivery(state.get(), &t.status)))
             };
             let closed_unmerged = move || {
                 state.get() == PrState::Closed
@@ -733,7 +739,7 @@ pub fn PullRequestSection(
                             refresh_tasks.try_run(());
                             toast::success("Merged delivery verified and Task reconciled.".to_string());
                         }
-                        Err(error) => toast::error(format!("Could not reconcile the merged delivery: {error}")),
+                        Err(error) => toast::error(format!("Could not reconcile the merged delivery: {error} If the work changed after your approval, use \"Review merged changes since approval\" to see the evidence and decide.")),
                     }
                     reconciling.set(false);
                 });
@@ -843,7 +849,7 @@ pub fn PullRequestSection(
                                 {move || if ack_busy.get() { "Checking…" } else { "Review merged changes since approval…" }}
                             </button>
                             {move || ack_error.get().map(|e| view! {
-                                <p data-testid="task-drawer-ack-error" role="alert" class="text-xs text-red-300 break-words">{e}</p>
+                                <p data-testid="task-drawer-ack-error" role="alert" class="text-xs text-red-300 break-words whitespace-pre-line">{e}</p>
                             })}
                             {move || ack_preview.get().map(|p| view! {
                                 <AcknowledgmentPreview preview=p busy=ack_busy on_confirm=on_confirm_ack />
@@ -890,6 +896,50 @@ pub fn classification_label(classification: &str) -> &'static str {
     }
 }
 
+/// Where a later change to an approved path came from, in words.
+pub fn origin_label(origin: &str) -> &'static str {
+    match origin {
+        "base_branch" => "Base branch advanced",
+        "task_commit_copy" => "Likely copy of a Task commit on the base branch (same author, author date and subject)",
+        "integration" => "Integration merge on the Task's side",
+        "task_branch" => "Follow-up on the Task branch",
+        _ => "Task branch or base branch (Git cannot tell)",
+    }
+}
+
+/// What the merge still holds of an approved path, and whether part of the
+/// approved change is missing from it.
+pub fn path_evolution_text(path: &PathEvolution) -> (String, bool) {
+    if let Some(why) = &path.intentional_removal {
+        return (
+            format!("The approved change added this file and a later follow-up deleted it. The reviewer's assessment says that was intentional: {why}"),
+            true,
+        );
+    }
+    if path.back_to_task_base {
+        return (
+            "The merge has this path exactly as it was before the Task (absent, if the Task added it): none of the approved change to it is there.".to_string(),
+            true,
+        );
+    }
+    let (mut text, mut missing) = if path.added_lines == 0 && path.removed_lines == 0 {
+        ("Changed after approval; no distinct line shows what remains of the approved change.".to_string(), true)
+    } else {
+        (
+            format!(
+                "{} of {} distinct lines the approval added are in the merge; {} of {} it removed are present again.",
+                path.added_lines_present, path.added_lines, path.removed_lines_present, path.removed_lines
+            ),
+            path.added_lines_present < path.added_lines || path.removed_lines_present > 0,
+        )
+    };
+    if let Some(mode) = &path.lost_mode {
+        text.push_str(&format!(" The approved file mode {mode} is gone."));
+        missing = true;
+    }
+    (text, missing)
+}
+
 /// What the assessment amounts to, in words. Anything unknown is not verified.
 pub fn recommendation_text(recommendation: &str) -> &'static str {
     match recommendation {
@@ -900,7 +950,8 @@ pub fn recommendation_text(recommendation: &str) -> &'static str {
 }
 
 /// The two layers a person reads before acknowledging: the Git proof that
-/// controls the gate, and the reviewer's assessment that only informs.
+/// controls the gate, and the reviewer's assessment, which informs and is asked
+/// only whether a deleted approved file was meant to go.
 #[component]
 fn AcknowledgmentPreview(
     preview: EvolvedAcknowledgmentPreview,
@@ -942,13 +993,38 @@ fn AcknowledgmentPreview(
                     Some(tree) => format!("Composition result: tree {tree}, equal to the integrated tree"),
                     None => "Composition result: not needed".to_string(),
                 }}</p>
+                {(!proof.approved_paths.is_empty()).then(|| view! {
+                    <div data-testid="task-drawer-ack-approved-paths" class="space-y-1">
+                        <p>{format!("{} approved path(s) changed after your approval. No revert by the base branch was detected (one made only of repeated lines would not be); check that later changes keep what you approved:", proof.approved_paths.len())}</p>
+                        <ul class="list-disc pl-4 space-y-1">
+                            {proof.approved_paths.into_iter().map(|p| {
+                                let (text, missing) = path_evolution_text(&p);
+                                view! {
+                                    <li>
+                                        <p class="text-white/90">{p.path}</p>
+                                        <p class=if missing { "text-amber-300" } else { "" }>{text}</p>
+                                        {p.changes.is_empty().then(|| view! { <p>"The commits that changed it could not be listed."</p> })}
+                                        {(!p.changes.is_empty()).then(|| view! {
+                                            <details>
+                                                <summary class="cursor-pointer">{format!("Commits that changed it or merged a change to it since: {}", p.changes.len())}</summary>
+                                                {p.changes.into_iter().map(|c| view! {
+                                                    <p class="text-white/50">{format!("{}: {}", origin_label(&c.origin), c.commit)}</p>
+                                                }).collect_view()}
+                                            </details>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    </div>
+                })}
                 <p>{format!("{} path(s) differ between the approved commit and the merged head:", differing_paths.len())}</p>
                 <ul data-testid="task-drawer-ack-differences" class="list-disc pl-4">
                     {differing_paths.into_iter().map(|d| view! { <li>{d}</li> }).collect_view()}
                 </ul>
             </div>
             <div data-testid="task-drawer-ack-assessment" class="space-y-1 border-t border-white/10 pt-2">
-                <h4 class="font-semibold text-white/90">"2. Functional assessment (informs you; never changes the proof)"</h4>
+                <h4 class="font-semibold text-white/90">"2. Functional assessment (informs you; the proof uses it only for approved files deleted later)"</h4>
                 <p
                     data-testid="task-drawer-ack-recommendation"
                     role=warns.then_some("alert")
@@ -977,6 +1053,20 @@ fn AcknowledgmentPreview(
                         }
                     }).collect_view()}
                 </ul>
+                {(!assessment.intentional_removals.is_empty()).then(|| view! {
+                    <div data-testid="task-drawer-ack-intentional-removals" class="space-y-1">
+                        <p>"Approved files the reviewer says were deleted on purpose:"</p>
+                        <ul class="space-y-1">
+                            {assessment.intentional_removals.into_iter().map(|removal| view! {
+                                <li>
+                                    {removal.paths.into_iter().map(|p| view! { <p class="text-white/90">{p}</p> }).collect_view()}
+                                    <p>{removal.explanation}</p>
+                                    {removal.evidence.into_iter().map(|e| view! { <p class="text-white/50">{format!("Source: {e}")}</p> }).collect_view()}
+                                </li>
+                            }).collect_view()}
+                        </ul>
+                    </div>
+                })}
             </div>
             <p>"No unique work on the Task's branch is discarded. Done here means acknowledged, not automatically verified."</p>
             <button
@@ -1065,6 +1155,84 @@ mod tests {
             .get(&PrKey { repo: "o/r".to_string(), number })
             .and_then(|s| s.entry.status.as_ref())
             .map(|s| s.checks)
+    }
+
+    #[test]
+    fn a_changed_approved_path_says_what_is_missing() {
+        let path = |back, added, present, again| PathEvolution {
+            path: "a.rs".to_string(),
+            back_to_task_base: back,
+            lost_mode: None,
+            added_lines: added,
+            added_lines_present: present,
+            removed_lines: 1,
+            removed_lines_present: again,
+            changes: vec![],
+            intentional_removal: None,
+        };
+        assert!(!path_evolution_text(&path(false, 3, 3, 0)).1);
+        assert!(path_evolution_text(&path(false, 3, 2, 0)).1);
+        assert!(path_evolution_text(&path(false, 3, 3, 1)).1);
+        let mode = PathEvolution { lost_mode: Some("100755".to_string()), ..path(false, 3, 3, 0) };
+        let (text, missing) = path_evolution_text(&mode);
+        assert!(missing && text.contains("file mode 100755 is gone"));
+        assert!(path_evolution_text(&path(true, 3, 0, 1)).0.contains("none of the approved change"));
+        let meant = PathEvolution { intentional_removal: Some("a stray log".to_string()), ..path(true, 3, 0, 0) };
+        let (text, missing) = path_evolution_text(&meant);
+        assert!(missing && text.ends_with("intentional: a stray log"));
+        assert!(origin_label("something_new").contains("cannot tell"));
+    }
+
+    #[test]
+    fn the_drawer_shows_the_pull_request_the_task_is_delivered_through() {
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "project_id": "22222222-2222-2222-2222-222222222222",
+            "title": "t", "description": null, "status": "human_review", "model": "m",
+            "planning_mode": false, "dependencies": [], "workspace_id": null, "jj_change_id": null,
+            "category": "feature", "priority": "medium", "complexity": "moderate",
+            "impact": "medium", "security_severity": "none", "phase": "idle",
+            "phase_progress": 0, "overall_progress": 0, "subtasks": [], "sequence_number": 1,
+            "github_issue_url": null, "gitlab_issue_url": null, "linear_ticket_id": null,
+            "pr_url": null, "qa_signoff": null, "human_review": { "arrivals": 1, "entries": [] },
+            "stuck_since": null,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let link = |number: u32| ExternalRef::GithubPr {
+            url: format!("https://github.com/o/r/pull/{number}"),
+            number,
+            repo: "o/r".to_string(),
+            state: None,
+        };
+        let shown = |task: &Task| linked_pr(task).map(|(_, key, _)| key.number);
+        assert_eq!(shown(&task), None);
+        task.external_refs = vec![link(1), link(2)];
+        assert_eq!(shown(&task), Some(1), "a Task that records no URL");
+        task.pr_url = Some("https://github.com/o/r/pull/2".to_string());
+        assert_eq!(shown(&task), Some(2), "relinked to another pull request");
+        task.pr_url = Some("https://github.com/o/r/pull/3".to_string());
+        assert_eq!(shown(&task), Some(1), "no reference matches");
+    }
+
+    #[test]
+    fn merged_delivery_actions_are_offered_where_the_backend_accepts_them() {
+        for status in [TaskStatus::PrCreated, TaskStatus::HumanReview] {
+            assert!(offers_merged_delivery(PrState::Merged, &status), "{status:?}");
+            for state in [PrState::Open, PrState::Closed, PrState::Unknown] {
+                assert!(!offers_merged_delivery(state, &status), "{state:?} in {status:?}");
+            }
+        }
+        for status in [
+            TaskStatus::Backlog,
+            TaskStatus::Queue,
+            TaskStatus::InProgress,
+            TaskStatus::AiReview,
+            TaskStatus::Done,
+            TaskStatus::Error,
+        ] {
+            assert!(!offers_merged_delivery(PrState::Merged, &status), "{status:?}");
+        }
     }
 
     #[test]
