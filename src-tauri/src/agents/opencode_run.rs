@@ -728,9 +728,19 @@ impl OpenCodeRunner {
                         "{turn}; the OpenCode process could not be confirmed ended: {e}"
                     )),
                 };
-                if let Some(reader) = self.reader.lock().await.take() {
-                    let _ = reader.await;
-                }
+                let read_failed = match self.reader.lock().await.take() {
+                    Some(reader) => reader.await.is_err(),
+                    None => false,
+                };
+                // Settles the durable hold of an authorized new attempt, only
+                // on a confirmed end. Left open, it refuses whatever next
+                // writes this checkout, such as a lifecycle command.
+                let settled = if self.termination_confirmed() {
+                    self._resource_registration.output_finished(read_failed)
+                } else {
+                    Ok(())
+                };
+                let result = result.and(settled);
                 // The terminal event follows the reader, so its text holds every
                 // update of the turn, and no update follows it.
                 match &result {

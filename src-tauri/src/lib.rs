@@ -502,6 +502,8 @@ pub fn run() {
             set_project_base,
             set_project_base_source,
             set_project_base_sync,
+            get_project_lifecycle_commands,
+            set_project_lifecycle_commands,
             detect_remote_default_branch,
             preview_vcs_initialization,
             initialize_project_vcs,

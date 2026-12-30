@@ -1282,6 +1282,7 @@ mod tests {
                 state_location: config::paths::StateLocation::External,
                 base: None,
                 base_sync: Default::default(),
+                lifecycle_commands: Default::default(),
                 agent_type: domain::AgentType::ClaudeCode,
                 agent_config: domain::AgentConfig {
                     agent_type: domain::AgentType::ClaudeCode,
@@ -1404,6 +1405,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -1546,6 +1548,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -1971,6 +1974,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2109,6 +2113,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2222,6 +2227,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2356,6 +2362,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2631,6 +2638,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -2760,6 +2768,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,
@@ -3270,6 +3279,7 @@ mod tests {
             state_location: config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: domain::AgentType::ClaudeCode,
             agent_config: domain::AgentConfig {
                 agent_type: domain::AgentType::ClaudeCode,

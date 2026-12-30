@@ -502,6 +502,8 @@ fn materialize(payload: Payload) -> Result<Materialized, BundleError> {
         state_location: StateLocation::External,
         base: p.base,
         base_sync: p.base_sync,
+        // A bundle never gives this computer commands to run.
+        lifecycle_commands: Default::default(),
         agent_type: p.agent_type,
         agent_config,
         created_at: p.created_at,

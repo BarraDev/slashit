@@ -100,6 +100,101 @@ impl BaseSync {
     }
 }
 
+/// One command a Project runs in a Task Checkout: a program and its
+/// arguments, executed directly. No shell reads them; a command that needs one
+/// names it (`sh`, `-c`, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleCommand {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// How long it may run before its process tree is ended.
+    #[serde(default = "LifecycleCommand::default_timeout_secs")]
+    pub timeout_secs: u32,
+}
+
+impl LifecycleCommand {
+    pub const MAX_TIMEOUT_SECS: u32 = 3600;
+
+    fn default_timeout_secs() -> u32 {
+        600
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.program.trim().is_empty() {
+            return Err("the program is empty".to_string());
+        }
+        if std::iter::once(&self.program).chain(&self.args).any(|a| a.contains('\0')) {
+            return Err("the command contains a NUL character".to_string());
+        }
+        // The settings form holds one argument per line, so it would split
+        // such an argument on its next save.
+        if std::iter::once(&self.program).chain(&self.args).any(|a| a.contains(['\n', '\r'])) {
+            return Err("the program or an argument contains a line break".to_string());
+        }
+        if !(1..=Self::MAX_TIMEOUT_SECS).contains(&self.timeout_secs) {
+            return Err(format!(
+                "the timeout must be between 1 and {} seconds",
+                Self::MAX_TIMEOUT_SECS
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Where in Worker delivery a lifecycle command runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecyclePoint {
+    /// After a Worker run ended successfully.
+    PostRun,
+    /// After `PostRun`, immediately before SlashIt commits the run's changes.
+    PreCommit,
+}
+
+impl LifecyclePoint {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PostRun => "post-run",
+            Self::PreCommit => "pre-commit",
+        }
+    }
+}
+
+/// A Project's lifecycle commands. Only a person sets them, from the desktop
+/// app: they run code on this computer. A portable export does not carry them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleCommands {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_run: Option<LifecycleCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_commit: Option<LifecycleCommand>,
+}
+
+impl LifecycleCommands {
+    pub fn is_empty(&self) -> bool {
+        self.post_run.is_none() && self.pre_commit.is_none()
+    }
+
+    /// The configured commands in the order they run.
+    pub fn in_order(&self) -> impl Iterator<Item = (LifecyclePoint, &LifecycleCommand)> {
+        [
+            (LifecyclePoint::PostRun, self.post_run.as_ref()),
+            (LifecyclePoint::PreCommit, self.pre_commit.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(point, command)| command.map(|command| (point, command)))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (point, command) in self.in_order() {
+            command
+                .validate()
+                .map_err(|why| format!("The {} command is not valid: {why}", point.label()))?;
+        }
+        Ok(())
+    }
+}
+
 /// A Project's defaults for the PR Comment Review options. Auto-push is off
 /// unless a person turns it on; a review can still override it per operation.
 /// Records stored before this existed load with it off.
@@ -147,6 +242,10 @@ pub struct Project {
     /// the field still reads the file.
     #[serde(default, skip_serializing_if = "BaseSync::is_local")]
     pub base_sync: BaseSync,
+    /// Commands run in a Task Checkout around Worker delivery. Empty for every
+    /// project stored before they existed.
+    #[serde(default, skip_serializing_if = "LifecycleCommands::is_empty")]
+    pub lifecycle_commands: LifecycleCommands,
     pub agent_type: AgentType,
     pub agent_config: AgentConfig,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -357,5 +456,61 @@ env = {}
         assert_eq!(project(Some("opus"), None).coordinator_effective_model(), "opus");
         assert_eq!(project(None, Some("opus")).coordinator_effective_model(), "opus");
         assert_eq!(project(None, None).coordinator_effective_model(), "sonnet");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_command_tests {
+    use super::*;
+
+    fn command(timeout_secs: u32) -> LifecycleCommand {
+        LifecycleCommand { program: "make".into(), args: vec!["check".into()], timeout_secs }
+    }
+
+    /// The configuration file is TOML, which is strict about where a nested
+    /// table may sit among a record's other fields.
+    #[test]
+    fn a_project_with_commands_survives_the_configuration_format() {
+        let commands = LifecycleCommands { post_run: Some(command(5)), pre_commit: Some(command(9)) };
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "name": "p", "repository_id": null,
+            "lifecycle_commands": commands,
+            "agent_type": "claude_code",
+            "agent_config": {
+                "agent_type": "claude_code", "command": "claude", "args": [], "env": {},
+                "model": "m", "api_key": null,
+            },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+
+        let written = toml::to_string_pretty(&project).expect("serialize");
+        let read: Project = toml::from_str(&written).expect("parse");
+        assert_eq!(read.lifecycle_commands, commands, "{written}");
+        assert_eq!(read.agent_config.model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn only_bounded_commands_with_a_program_are_accepted() {
+        let set = |c| LifecycleCommands { post_run: Some(c), pre_commit: None };
+        assert!(set(command(1)).validate().is_ok());
+        assert!(set(command(0)).validate().is_err());
+        assert!(set(command(LifecycleCommand::MAX_TIMEOUT_SECS + 1)).validate().is_err());
+        assert!(set(LifecycleCommand { program: "  ".into(), ..command(1) }).validate().is_err());
+    }
+
+    #[test]
+    fn a_line_break_in_the_program_or_an_argument_is_refused() {
+        for text in ["a\nb", "a\rb", "a\n"] {
+            for bad in [
+                LifecycleCommand { program: text.into(), ..command(1) },
+                LifecycleCommand { args: vec!["-c".into(), text.into()], ..command(1) },
+            ] {
+                let post_run = LifecycleCommands { post_run: Some(bad.clone()), pre_commit: None };
+                let pre_commit = LifecycleCommands { post_run: None, pre_commit: Some(bad) };
+                assert!(post_run.validate().unwrap_err().contains("line break"));
+                assert!(pre_commit.validate().unwrap_err().contains("line break"));
+            }
+        }
     }
 }

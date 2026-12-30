@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::lifecycle_commands::Verdict;
 use super::retained_trees::{self, Attempt, RetainedTrees};
 use crate::agents::coding_run::{CodingRunEvent, CodingRunner};
 use crate::agents::opencode_run::OpenCodeRunConfig;
@@ -1892,6 +1893,27 @@ fn retain_unconfirmed_tree(
 /// The longest a Stop waits for a check that holds an attempt. A check is bounded
 /// by its own waits, so this only bounds the lifecycle lease held meanwhile.
 const SETTLE_LOCK_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Test seam: a run of a task registered here waits, after its last lifecycle
+/// command and before its commit, until it is told to stop.
+#[cfg(test)]
+static HELD_BEFORE_COMMIT: std::sync::Mutex<Vec<(Uuid, tokio::sync::oneshot::Sender<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn hold_before_commit(task_id: Uuid, mut cancelled: tokio::sync::watch::Receiver<bool>) {
+    let held = {
+        let mut registered = HELD_BEFORE_COMMIT.lock().unwrap_or_else(|p| p.into_inner());
+        registered
+            .iter()
+            .position(|(id, _)| *id == task_id)
+            .map(|index| registered.swap_remove(index))
+    };
+    if let Some((_, entered)) = held {
+        let _ = entered.send(());
+        let _ = cancelled.wait_for(|stop| *stop).await;
+    }
+}
 
 /// Test seam: a Stop for a task registered here pauses after it has listed the
 /// task's attempts and before it locks any of them.
@@ -7844,6 +7866,22 @@ impl TaskExecutor {
         let claude_slot = process_registrations.clone();
         let opencode_trees = task_trees.clone();
         let claude_trees = task_trees;
+        // Read once, before the run starts: a later change applies to the next run.
+        let lifecycle_commands = {
+            let project_id = self.tasks.read().await.get(&task_id).map(|t| t.project_id);
+            match project_id {
+                Some(id) => self
+                    .projects
+                    .read()
+                    .await
+                    .get(&id)
+                    .map(|p| p.lifecycle_commands.clone())
+                    .unwrap_or_default(),
+                None => Default::default(),
+            }
+        };
+        let command_trees = self.unconfirmed_trees.clone();
+        let command_slot = process_registrations.clone();
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         // Named before the future exists so the registered run can already be
         // asked its status; the future records the execution under this id.
@@ -8153,6 +8191,7 @@ impl TaskExecutor {
             // stopped. A listener that reacts by reading the task back then
             // sees where it settled, not a run that still looks live.
             let mut ending: Option<AgentEvent> = None;
+            let mut stopped_before_commit = false;
             let stopped = tokio::select! {
                 biased;
 
@@ -8219,13 +8258,77 @@ impl TaskExecutor {
                                     break 'finished;
                                 }
                             }
+                            // The Project's commands gate the commit. This future
+                            // owns them, so a stop cancels and awaits them.
+                            let log_dir = storage.paths().lifecycle_logs_dir(task_id);
+                            for (point, command) in lifecycle_commands.in_order() {
+                                // Kept in the run's output and sent to a live view.
+                                let log = |level: LogLevel, message: String| {
+                                    events.agent_event(AgentEvent::Log { task_id: task_id.to_string(), level: level.clone(), message: message.clone() });
+                                    record_output(&logs, execution_id, level, message)
+                                };
+                                log(LogLevel::Info, format!("Running the {} command", point.label())).await;
+                                let report = super::lifecycle_commands::run(
+                                    super::lifecycle_commands::Invocation {
+                                        point,
+                                        command,
+                                        task_id,
+                                        run,
+                                        checkout: &working_dir_for_commit,
+                                        log_dir: &log_dir,
+                                    },
+                                    cancelled.clone(),
+                                    |authority| register_task_process(&command_trees, task_id, &command_slot, authority),
+                                )
+                                .await;
+                                let passed = report.verdict == Verdict::Passed;
+                                let level = if passed { LogLevel::Info } else { LogLevel::Error };
+                                log(level, format!("{}{}", report.summary, report.output)).await;
+                                match report.verdict {
+                                    Verdict::Passed => {}
+                                    Verdict::Cancelled => {
+                                        stopped_before_commit = true;
+                                        break 'finished;
+                                    }
+                                    Verdict::Blocked { termination_confirmed } => {
+                                        let mut message = format!(
+                                            "{} SlashIt committed nothing and did not send the task to AI review; the Task Checkout was left as it is.",
+                                            report.summary
+                                        );
+                                        if !termination_confirmed {
+                                            message.push_str(" A process may still be running there: if Settings lists a resource hold for this checkout, resolve it before running the task again.");
+                                        }
+                                        // Last, so a cut message keeps the guidance.
+                                        message.push_str(&report.output);
+                                        let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
+                                        // Confirmed ended and nothing committed, so an
+                                        // ordinary retry is safe; otherwise recovery.
+                                        Self::set_task_error_static_with_provider_exit(&tasks, &storage, &events, task_id, &message, Some(ended), termination_confirmed).await;
+                                        ending = Some(AgentEvent::Error { task_id: task_id.to_string(), message });
+                                        break 'finished;
+                                    }
+                                }
+                            }
+                            #[cfg(test)]
+                            hold_before_commit(task_id, cancelled.clone()).await;
+                            // A stop that arrived as the last command finished
+                            // still wins over the commit.
+                            if !lifecycle_commands.is_empty() && *cancelled.borrow() {
+                                stopped_before_commit = true;
+                                break 'finished;
+                            }
+
                             // A run whose work could not be committed has
                             // not finished its task: it fails the same way a
                             // failed run does, and is not reviewed.
                             let commit_sha = match
-                                Self::commit_changes(&tasks, task_id, &working_dir_for_commit, &events).await
+                                Self::commit_changes(&tasks, task_id, &working_dir_for_commit, &events, &cancelled).await
                             {
-                                Ok(commit) => commit,
+                                Ok(Some(commit)) => commit,
+                                Ok(None) => {
+                                    stopped_before_commit = true;
+                                    break 'finished;
+                                }
                                 Err(message) => {
                                     record_output(&logs, execution_id, LogLevel::Error, message.clone()).await;
                                     let ended = RunEnd { run, tools: take_run_tools(&run_tools, task_id), timeline_reason: None };
@@ -8339,7 +8442,7 @@ impl TaskExecutor {
                 _ = cancelled.changed() => true,
             };
 
-            if stopped {
+            if stopped || stopped_before_commit {
                 let message = "Stopped — ending the agent".to_string();
                 record_output(&logs, execution_id, LogLevel::Info, message.clone()).await;
                 events.agent_event(AgentEvent::Log {
@@ -11400,12 +11503,16 @@ impl TaskExecutor {
     /// to commit: the recorded head is the tip as it stands, which is what
     /// the handoff records and every exact-tip proof after the run checks.
     /// The error says why committing failed; the caller fails the run with it.
+    ///
+    /// `Ok(None)` means the run was stopped before Git started, so nothing was
+    /// staged or committed. A stop that arrives later does not interrupt Git.
     async fn commit_changes(
         tasks: &Tasks,
         task_id: Uuid,
         working_dir: &str,
         events: &SharedEventSink,
-    ) -> Result<String, String> {
+        cancelled: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<String>, String> {
         // Read here, under the run's lifecycle lease, so the record is current
         // at the moment the checkout is staged.
         let (title, branch) = {
@@ -11419,6 +11526,11 @@ impl TaskExecutor {
         // the commit, so an attempt cannot record itself between check and commit.
         let committed = {
             let _gate = crate::review_fix_residue::admit_ordinary_commit(tasks, task_id).await?;
+            // Checked after the last wait before Git: a stop may have arrived
+            // while this waited for the tasks lock or the gate.
+            if *cancelled.borrow() {
+                return Ok(None);
+            }
             match &branch {
                 Some(branch) => {
                     crate::worktree::commit_checkout(working_dir, branch, &format!("task: {title}"))
@@ -11463,7 +11575,7 @@ impl TaskExecutor {
                 ))
             }
         };
-        Ok(commit)
+        Ok(Some(commit))
     }
 
     async fn update_task_phase_static(
@@ -11719,11 +11831,11 @@ impl TaskExecutor {
     }
 
     /// Record a terminal provider failure separately from an interruption or
-    /// a failed Git/evidence boundary. Only `runner.wait()`'s terminal error
-    /// and a launch refused before any process was spawned use
-    /// `provider_ended_without_commit`: the provider is either confirmed ended
-    /// or was never spawned,
-    /// and the Git commit operation was not entered.
+    /// a failed Git/evidence boundary. `provider_ended_without_commit` is used
+    /// only for `runner.wait()`'s terminal error, a launch refused before any
+    /// process was spawned, and a lifecycle command that blocked the commit
+    /// with its tree confirmed ended. In each, no process of the run is left
+    /// running and SlashIt's Git commit was not entered.
     async fn set_task_error_static_with_provider_exit(
         tasks: &Tasks,
         storage: &crate::config::Storage,
@@ -12738,6 +12850,7 @@ mod tests {
             state_location: crate::config::paths::StateLocation::External,
             base: None,
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: AgentType::ClaudeCode,
             agent_config: AgentConfig {
                 agent_type: AgentType::ClaudeCode,
@@ -22328,9 +22441,11 @@ mod tests {
             task_id,
             &start.working_dir,
             &executor.events,
+            &never_stopped(),
         )
         .await
-        .expect("commit worker output");
+        .expect("commit worker output")
+        .expect("the run was not stopped");
         TaskExecutor::record_committed_handoff(
             &executor.tasks,
             &executor.storage,
@@ -22477,9 +22592,11 @@ mod tests {
             task_id,
             &start.working_dir,
             &executor.events,
+            &never_stopped(),
         )
         .await
-        .expect("commit worker output");
+        .expect("commit worker output")
+        .expect("the run was not stopped");
         TaskExecutor::record_committed_handoff(
             &executor.tasks,
             &executor.storage,
@@ -22573,9 +22690,11 @@ mod tests {
             task_id,
             &start.working_dir,
             &executor.events,
+            &never_stopped(),
         )
         .await
-        .expect("commit worker output");
+        .expect("commit worker output")
+        .expect("the run was not stopped");
         TaskExecutor::record_committed_handoff(
             &executor.tasks,
             &executor.storage,
@@ -25108,9 +25227,16 @@ mod tests {
 
         // The real production commit step -- this is what made the old
         // `git diff HEAD` fallback empty.
-        TaskExecutor::commit_changes(&tasks, task_id, path.to_str().unwrap(), &events)
-            .await
-            .expect("committed");
+        TaskExecutor::commit_changes(
+            &tasks,
+            task_id,
+            path.to_str().unwrap(),
+            &events,
+            &never_stopped(),
+        )
+        .await
+        .expect("committed")
+        .expect("the run was not stopped");
 
         let status_after = std::process::Command::new("git")
             .args(["status", "--porcelain"])
@@ -25162,7 +25288,7 @@ mod tests {
         });
         let events = crate::events::null_sink();
 
-        let error = TaskExecutor::commit_changes(&tasks, task_id, &path, &events)
+        let error = TaskExecutor::commit_changes(&tasks, task_id, &path, &events, &never_stopped())
             .await
             .expect_err("a commit is refused while the fix is unresolved");
         assert!(error.contains("unresolved"), "{error}");
@@ -25186,6 +25312,47 @@ mod tests {
             String::from_utf8_lossy(&status.stdout).contains("left_uncommitted.txt"),
             "the uncommitted edit is untouched"
         );
+    }
+
+    /// A Stop that arrives while the commit waits for the record gate wins:
+    /// Git never starts, and the edits stay uncommitted as they were.
+    #[tokio::test]
+    async fn a_stop_while_the_commit_waits_for_the_record_gate_commits_nothing() {
+        let (dir, task_id, tasks, _) = commit_changes_fixture(false, true);
+        let path = dir.path().to_str().unwrap().to_string();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let head = git(&["rev-parse", "HEAD"]);
+        let events = crate::events::null_sink();
+        let (stop, cancelled) = tokio::sync::watch::channel(false);
+
+        let gate = crate::review_fix_residue::record_gate(task_id).await;
+        let mut commit = std::pin::pin!(TaskExecutor::commit_changes(
+            &tasks, task_id, &path, &events, &cancelled
+        ));
+        // Nothing else holds the tasks lock, so this poll reaches the gate.
+        assert!(
+            futures::poll!(commit.as_mut()).is_pending(),
+            "the commit waits for the gate"
+        );
+        stop.send(true).unwrap();
+        drop(gate);
+
+        assert_eq!(commit.await, Ok(None));
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["status", "--porcelain"]), "?? left_uncommitted.txt");
+    }
+
+    /// A stop signal that never fires.
+    fn never_stopped() -> tokio::sync::watch::Receiver<bool> {
+        tokio::sync::watch::channel(false).1
     }
 
     /// The identity is repository-local, so committing works where none is
@@ -25261,9 +25428,11 @@ mod tests {
             task_id,
             dir.path().to_str().unwrap(),
             &crate::events::null_sink(),
+            &never_stopped(),
         )
         .await
-        .expect("the run is not failed for having nothing to commit");
+        .expect("the run is not failed for having nothing to commit")
+        .expect("the run was not stopped");
 
         assert_eq!(Some(tip_before.clone()), agent_commit);
         assert_eq!(
@@ -25305,9 +25474,11 @@ mod tests {
             task_id,
             dir.path().to_str().unwrap(),
             &crate::events::null_sink(),
+            &never_stopped(),
         )
         .await
-        .expect("the run does not fail when nothing was changed");
+        .expect("the run does not fail when nothing was changed")
+        .expect("the run was not stopped");
 
         assert!(agent_commit.is_none());
         assert_eq!(
@@ -25348,9 +25519,11 @@ mod tests {
             task_id,
             dir.path().to_str().unwrap(),
             &crate::events::null_sink(),
+            &never_stopped(),
         )
         .await
-        .expect("committed");
+        .expect("committed")
+        .expect("the run was not stopped");
 
         assert_ne!(recorded, tip_before);
         assert_eq!(git(&["rev-parse", "HEAD"]), recorded);
@@ -27958,9 +28131,11 @@ VERDICT: APPROVED"
                         task_id,
                         checkout.path(),
                         &crate::events::null_sink(),
+                        &tokio::sync::watch::channel(false).1,
                     )
                     .await
-                    .expect("committed");
+                    .expect("committed")
+                    .expect("the run was not stopped");
 
                     assert_eq!(
                         run_ok("git", &checkout.checkout, &["status", "--porcelain"]),
@@ -32782,6 +32957,495 @@ VERDICT: APPROVED"
             assert_eq!(on_disk.error_message, task.error_message);
         }
 
+        /// A world whose Project runs `post_run` and `pre_commit`, and a
+        /// stand-in Worker that leaves one file of work.
+        async fn lifecycle_world(
+            post_run: &str,
+            pre_commit: &str,
+        ) -> (World, crate::test_helpers::FakeProgram) {
+            use crate::domain::project::{LifecycleCommand, LifecycleCommands};
+            let w = world(Class::Created).await;
+            git_in(&w.repo, &["config", "user.email", "t@example.com"]);
+            git_in(&w.repo, &["config", "user.name", "T"]);
+            let command = |script: &str| {
+                Some(LifecycleCommand {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), script.into()],
+                    timeout_secs: 60,
+                })
+            };
+            w.executor
+                .projects
+                .write()
+                .await
+                .get_mut(&w.project_id)
+                .unwrap()
+                .lifecycle_commands = LifecycleCommands {
+                post_run: command(post_run),
+                pre_commit: command(pre_commit),
+            };
+            let agent = crate::test_helpers::FakeProgram::install(
+                "claude",
+                "cat >/dev/null; printf 'worker\\n' >> order.txt; \
+                 printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-worker\",\"permissionMode\":\"auto\"}'; \
+                 printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}'",
+            )
+            .await;
+            (w, agent)
+        }
+
+        fn checkout_of(task: &Task) -> std::path::PathBuf {
+            task.worktree_path.clone().expect("the Task has a checkout").into()
+        }
+
+        async fn wait_for_file(w: &World, name: &str) -> std::path::PathBuf {
+            for _ in 0..400 {
+                if let Some(path) = w.in_memory().await.worktree_path {
+                    let file = std::path::Path::new(&path).join(name);
+                    if file.exists() {
+                        return file;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("{name} never appeared in the Task Checkout");
+        }
+
+        #[tokio::test]
+        async fn lifecycle_commands_run_in_order_before_the_commit() {
+            let (w, _agent) =
+                lifecycle_world("echo post >> order.txt", "echo pre >> order.txt").await;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::AiReview, "{:?}", task.error_message);
+            let checkout = checkout_of(&task);
+            assert_eq!(
+                git_in(&checkout, &["show", "HEAD:order.txt"]).trim(),
+                "worker\npost\npre"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failing_lifecycle_command_commits_nothing_and_stops_the_later_one() {
+            let (w, _agent) =
+                lifecycle_world("echo why-it-failed >&2; exit 7", "touch pre-ran").await;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::Error);
+            let error = task.error_message.clone().unwrap_or_default();
+            assert!(
+                error.contains("post-run")
+                    && error.contains("exit status: 7")
+                    && error.contains("why-it-failed"),
+                "{error}"
+            );
+            let checkout = checkout_of(&task);
+            assert!(!checkout.join("pre-ran").exists());
+            assert!(checkout.join("order.txt").exists(), "the work is preserved");
+            assert!(git_in(&checkout, &["status", "--porcelain"]).contains("order.txt"));
+            // Confirmed ended and uncommitted: an ordinary retry is allowed.
+            assert_eq!(task.worker_recovery_refusal(), None);
+            assert_eq!(w.on_disk().status, TaskStatus::Error);
+        }
+
+        #[tokio::test]
+        async fn a_failing_pre_commit_command_commits_nothing() {
+            let (w, _agent) = lifecycle_world("true", "exit 1").await;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::Error);
+            assert!(git_in(&checkout_of(&task), &["status", "--porcelain"]).contains("order.txt"));
+        }
+
+        /// Stop and shutdown both end the running command and commit nothing.
+        /// While it runs, the file holds only the run's start, which a restart
+        /// reads as an unfinished run, never as success.
+        #[tokio::test]
+        async fn stop_and_shutdown_end_a_running_lifecycle_command() {
+            for shutdown in [false, true] {
+                let (w, _agent) = lifecycle_world(
+                    "sleep 30 & echo $! > child; touch running; wait",
+                    "touch pre-ran",
+                )
+                .await;
+                assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+                let running = wait_for_file(&w, "running").await;
+                let checkout = running.parent().unwrap().to_path_buf();
+                let during = w.on_disk();
+                assert_eq!(during.status, TaskStatus::InProgress);
+                assert!(matches!(
+                    during.worker_handoff.as_ref().map(|h| &h.stage),
+                    Some(crate::domain::task::WorkerHandoffStage::Started {})
+                ));
+                let head = git_in(&checkout, &["rev-parse", "HEAD"]);
+                let child: libc::pid_t = std::fs::read_to_string(checkout.join("child"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                // Safety: signal 0 delivers nothing; it only asks whether it exists.
+                let child_exists = || unsafe { libc::kill(child, 0) } == 0;
+                assert!(child_exists(), "control: the background child runs until then");
+
+                if shutdown {
+                    w.executor.quiesce_for_shutdown().await.expect("shutdown");
+                } else {
+                    w.executor.stop_task(w.task_id).await.expect("stop");
+                }
+
+                assert!(!w.executor.is_task_running(w.task_id).await);
+                // Its parent is gone, so it is reaped shortly after it is ended.
+                for _ in 0..200 {
+                    if !child_exists() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                assert!(!child_exists(), "the background child outlived the run");
+                assert!(!checkout.join("pre-ran").exists());
+                assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), head);
+                assert_ne!(w.on_disk().status, TaskStatus::AiReview);
+            }
+        }
+
+        /// A Stop that lands after the last command passed, and before the
+        /// commit, still commits nothing.
+        #[tokio::test]
+        async fn stop_between_the_last_lifecycle_command_and_the_commit_commits_nothing() {
+            let (w, _agent) =
+                lifecycle_world("echo post >> order.txt", "echo pre >> order.txt").await;
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            HELD_BEFORE_COMMIT.lock().unwrap().push((w.task_id, entered_tx));
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+                .await
+                .expect("the last command finished")
+                .unwrap();
+            let checkout = checkout_of(&w.in_memory().await);
+            let head = git_in(&checkout, &["rev-parse", "HEAD"]);
+
+            w.executor.stop_task(w.task_id).await.expect("stop");
+
+            assert_eq!(git_in(&checkout, &["rev-parse", "HEAD"]), head);
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("order.txt")).unwrap(),
+                "worker\npost\npre\n"
+            );
+            assert!(git_in(&checkout, &["status", "--porcelain"]).contains("order.txt"));
+            let task = w.on_disk();
+            assert_eq!(task.status, TaskStatus::Backlog, "{:?}", task.error_message);
+            assert!(!kinds(&task)
+                .iter()
+                .any(|kind| matches!(kind, ActivityKind::RunCompleted { .. })));
+        }
+
+        /// The app half of the retry tests below, run in its own process
+        /// because resource recovery is configured once per process. In an
+        /// ordinary test run it returns at once.
+        #[tokio::test]
+        async fn lifecycle_retry_launcher() {
+            let Ok(failure) = std::env::var("SLASHIT_HOOK_RETRY_FAILURE") else {
+                return;
+            };
+            let (fail, expected, timeout_secs) = match failure.as_str() {
+                "nonzero" => ("exit 1", "exit status: 1", 60),
+                // `sleep` holds both pipes when the deadline passes.
+                "timeout" => ("sleep 30", "timed out", 1),
+                other => panic!("unknown failure {other}"),
+            };
+            // Fails the first time only.
+            let (w, _agent) = lifecycle_world(
+                "true",
+                &format!("[ -e .tried ] || {{ : > .tried; {fail}; }}"),
+            )
+            .await;
+            w.executor
+                .projects
+                .write()
+                .await
+                .get_mut(&w.project_id)
+                .unwrap()
+                .lifecycle_commands
+                .pre_commit
+                .as_mut()
+                .unwrap()
+                .timeout_secs = timeout_secs;
+            let recovery = w.executor.resource_recovery.clone();
+            assert!(crate::acp::v1::process::RunRegistry::configure_resource_recovery(recovery.clone()).is_ok());
+
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::Error);
+            let error = task.error_message.clone().unwrap_or_default();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(task.worker_recovery_refusal(), None, "{error}");
+            assert!(recovery.unresolved().is_empty(), "{:?}", recovery.unresolved());
+
+            for _ in 0..200 {
+                if !w.executor.is_task_running(w.task_id).await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            // What moving the Task back to In Progress writes.
+            let task_id = w.task_id;
+            crate::lifecycle::commit_task(&w.executor.tasks, &w.executor.storage, task_id, &|staged: &mut HashMap<Uuid, Task>| {
+                let task = staged.get_mut(&task_id).unwrap();
+                task.status = TaskStatus::InProgress;
+                task.record_move(&TaskStatus::Error);
+                task.reset_execution_state();
+            })
+            .await
+            .expect("retry the Task");
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            assert_eq!(task.status, TaskStatus::AiReview, "{:?}", task.error_message);
+            assert_eq!(
+                git_in(&checkout_of(&task), &["show", "HEAD:order.txt"]).trim(),
+                "worker\nworker"
+            );
+        }
+
+        /// A test's own app process, killed and reaped however the test ends.
+        struct AppProcess(std::process::Child);
+
+        impl Drop for AppProcess {
+            fn drop(&mut self) {
+                // Both are no-ops for a child already reaped.
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn assert_retry_passes_after(failure: &str) {
+            assert_passes_in_own_process(
+                "lifecycle_retry_launcher",
+                "SLASHIT_HOOK_RETRY_FAILURE",
+                failure,
+            );
+        }
+
+        /// Runs the `launcher` test of this module in a process of its own,
+        /// with `variable` set.
+        fn assert_passes_in_own_process(launcher: &str, variable: &str, value: &str) {
+            // A file, not a pipe: a full pipe would stall a child that is
+            // only polled.
+            let mut log = tempfile::tempfile().expect("output file");
+            let mut app = AppProcess(
+                std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args(["--exact", "--nocapture"])
+                    .arg(format!("queue::executor::tests::unrecorded_acquisition::{launcher}"))
+                    .env(variable, value)
+                    .stdout(log.try_clone().expect("stdout"))
+                    .stderr(log.try_clone().expect("stderr"))
+                    .spawn()
+                    .expect("start the app process"),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let status = loop {
+                if let Some(status) = app.0.try_wait().expect("poll the app process") {
+                    break status;
+                }
+                assert!(std::time::Instant::now() < deadline, "the app process did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
+            let mut output = String::new();
+            std::io::Seek::rewind(&mut log).expect("rewind");
+            std::io::Read::read_to_string(&mut log, &mut output).expect("read the output");
+            assert!(status.success() && output.contains("1 passed"), "{output}");
+        }
+
+        #[test]
+        fn a_task_retries_after_a_failed_lifecycle_command() {
+            assert_retry_passes_after("nonzero");
+        }
+
+        #[test]
+        fn a_task_retries_after_a_timed_out_lifecycle_command() {
+            assert_retry_passes_after("timeout");
+        }
+
+        /// A command whose end is not established sends the Task to Worker
+        /// recovery, not to an ordinary retry.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn an_unconfirmed_lifecycle_command_sends_the_task_to_recovery() {
+            let (w, _agent) = lifecycle_world(
+                "setsid sh -c 'echo $$ > escaped; exec sleep 30' & sleep 30",
+                "touch pre-ran",
+            )
+            .await;
+            w.executor
+                .projects
+                .write()
+                .await
+                .get_mut(&w.project_id)
+                .unwrap()
+                .lifecycle_commands
+                .post_run
+                .as_mut()
+                .unwrap()
+                .timeout_secs = 1;
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let task = settled(&w).await;
+            let checkout = checkout_of(&task);
+            let pid: libc::pid_t = std::fs::read_to_string(checkout.join("escaped"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Safety: ends only the process this test's own command started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            assert_eq!(task.status, TaskStatus::Error);
+            assert!(matches!(
+                task.worker_handoff.as_ref().map(|h| &h.stage),
+                Some(crate::domain::task::WorkerHandoffStage::RecoveryRequired { .. })
+            ));
+            assert!(task.worker_recovery_refusal().is_some());
+            assert!(!checkout.join("pre-ran").exists());
+        }
+
+        /// The app half of the abrupt-death test below, run in its own process
+        /// so it can be killed. In an ordinary test run it returns at once.
+        #[tokio::test]
+        async fn lifecycle_crash_launcher() {
+            let Ok(ready) = std::env::var("SLASHIT_HOOK_CRASH_READY") else {
+                return;
+            };
+            // The command leads its group, so `$$` is the group to look for.
+            let (w, _agent) = lifecycle_world(
+                "echo run >> runs; sleep 60 & echo $! > child; echo $$ > pgid; wait",
+                "touch pre-ran",
+            )
+            .await;
+            // What the desktop app keeps on disk, so a restart can read it.
+            let by_id = |id: &Uuid| id.to_string();
+            w.executor
+                .storage
+                .save_config(&crate::config::storage::AppConfig {
+                    projects: w.executor.projects.read().await.iter()
+                        .map(|(id, p)| (by_id(id), p.clone()))
+                        .collect(),
+                    repositories: w.executor.repositories.read().await.iter()
+                        .map(|(id, r)| (by_id(id), r.clone()))
+                        .collect(),
+                    ..Default::default()
+                })
+                .expect("save the configuration");
+            let recovery = Arc::new(
+                crate::resource_recovery::ResourceRecovery::open(w.executor.storage.clone())
+                    .expect("recovery records"),
+            );
+            assert!(crate::acp::v1::process::RunRegistry::configure_resource_recovery(recovery).is_ok());
+            assert_eq!(w.executor.spawn_task_execution(w.task_id, None).await, Ok(true));
+            let pgid = wait_for_file(&w, "pgid").await;
+            let checkout = pgid.parent().unwrap().to_path_buf();
+            let mut group = String::new();
+            while !group.ends_with('\n') {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                group = std::fs::read_to_string(&pgid).unwrap();
+            }
+            let report = serde_json::json!({
+                "root": w.temps[0].path(),
+                "task_id": w.task_id,
+                "checkout": checkout,
+                "head": git_in(&checkout, &["rev-parse", "HEAD"]),
+                "pgid": group.trim().parse::<i32>().unwrap(),
+                "child": std::fs::read_to_string(checkout.join("child")).unwrap().trim(),
+            });
+            let partial = format!("{ready}.partial");
+            std::fs::write(&partial, report.to_string()).unwrap();
+            std::fs::rename(partial, ready).unwrap();
+            // Far past the parent's SIGKILL, and bounded if the parent is gone.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+
+        /// SIGKILL, so SlashIt runs no cleanup of its own: the command's whole
+        /// group still ends, and the restart keeps the outcome unknown instead
+        /// of committing, reviewing or running anything again.
+        #[tokio::test]
+        async fn an_abrupt_app_death_during_a_lifecycle_command_leaves_no_orphan_or_rerun() {
+            // Everything the killed process creates goes under here.
+            let scratch = tempfile::TempDir::new().unwrap();
+            let ready = scratch.path().join("ready.json");
+            let mut app = AppProcess(
+                std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args(["--exact", "--nocapture"])
+                    .arg("queue::executor::tests::unrecorded_acquisition::lifecycle_crash_launcher")
+                    .env("SLASHIT_HOOK_CRASH_READY", &ready)
+                    .env("TMPDIR", scratch.path())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .expect("start the app process"),
+            );
+            for _ in 0..1200 {
+                if ready.exists() || app.0.try_wait().unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let report = std::fs::read_to_string(&ready);
+            let report: serde_json::Value =
+                serde_json::from_str(&report.expect("the command never started")).unwrap();
+            let pgid = report["pgid"].as_i64().unwrap() as libc::pid_t;
+            let child: libc::pid_t = report["child"].as_str().unwrap().parse().unwrap();
+            assert!(pgid > 1 && child > 1);
+            // Safety: signal 0 delivers nothing; it only asks whether it exists.
+            let group_exists = || unsafe { libc::killpg(pgid, 0) } == 0;
+            let child_exists = || unsafe { libc::kill(child, 0) } == 0;
+            assert!(group_exists() && child_exists(), "control: the tree runs until the app dies");
+            // `Child::kill` is SIGKILL on Unix.
+            app.0.kill().unwrap();
+            app.0.wait().unwrap();
+
+            for _ in 0..200 {
+                if !group_exists() && !child_exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(!group_exists() && !child_exists(), "the command outlived the app");
+
+            let root = std::path::PathBuf::from(report["root"].as_str().unwrap());
+            let checkout = std::path::PathBuf::from(report["checkout"].as_str().unwrap());
+            let task_id: Uuid = report["task_id"].as_str().unwrap().parse().unwrap();
+            let paths = Arc::new(crate::config::paths::AppPaths::with_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("cache"),
+                root.join("runtime"),
+            ));
+            // Twice: a second restart must not turn the unknown into a retry.
+            for _ in 0..2 {
+                let (state, _) = crate::app_core::build_state_with_paths(paths.clone())
+                    .await
+                    .expect("restart");
+                let task = state.task.tasks.read().await[&task_id].clone();
+                assert_eq!(task.status, TaskStatus::Error);
+                assert!(task.worker_recovery_refusal().is_some(), "{:?}", task.error_message);
+                assert!(matches!(
+                    task.worker_handoff.as_ref().map(|h| &h.stage),
+                    Some(crate::domain::task::WorkerHandoffStage::RecoveryRequired {
+                        observed_commit: None,
+                        ..
+                    })
+                ));
+                assert!(state
+                    .resource_recovery
+                    .blocks_resource(
+                        checkout.to_str().unwrap(),
+                        crate::resource_recovery::ResourceHoldAccess::Exclusive,
+                    )
+                    .unwrap());
+            }
+            assert_eq!(std::fs::read_to_string(checkout.join("runs")).unwrap(), "run\n");
+            assert!(!checkout.join("pre-ran").exists());
+            assert_eq!(
+                git_in(&checkout, &["rev-parse", "HEAD"]),
+                report["head"].as_str().unwrap()
+            );
+        }
+
         /// Wait for the run to leave In Progress, and return the task.
         async fn settled(w: &World) -> Task {
             for _ in 0..200 {
@@ -34259,6 +34923,66 @@ VERDICT: APPROVED"
                     "the run is in the checkout that was inspected"
                 );
                 w.end_run().await;
+            }
+
+            /// The app half of the test below, run in its own process because
+            /// resource recovery is configured once per process. In an
+            /// ordinary test run it returns at once.
+            #[cfg(target_os = "linux")]
+            #[tokio::test]
+            async fn opencode_new_attempt_lifecycle_launcher() {
+                use crate::domain::project::{LifecycleCommand, LifecycleCommands};
+                if std::env::var_os("SLASHIT_HOOK_NEW_ATTEMPT").is_none() {
+                    return;
+                }
+                let (w, _agent) = opencode_task_running("ok").await;
+                let command = |script: &str| {
+                    Some(LifecycleCommand {
+                        program: "sh".into(),
+                        args: vec!["-c".into(), script.into()],
+                        timeout_secs: 60,
+                    })
+                };
+                w.executor
+                    .projects
+                    .write()
+                    .await
+                    .get_mut(&w.project_id)
+                    .unwrap()
+                    .lifecycle_commands = LifecycleCommands {
+                    post_run: command("echo post >> order.txt"),
+                    pre_commit: command("echo pre >> order.txt"),
+                };
+                let recovery = w.executor.resource_recovery.clone();
+                assert!(crate::acp::v1::process::RunRegistry::configure_resource_recovery(recovery.clone()).is_ok());
+                let (_, acquired) = w
+                    .executor
+                    .acquire_task_worktree(w.task_id, w.repo.to_str().unwrap())
+                    .await;
+                let info = acquired.expect("checkout").info;
+                let decision_id = authorize_new_attempt(&w, &info.path, &info.branch).await;
+
+                assert_eq!(
+                    w.executor.start_new_attempt(w.task_id, decision_id).await,
+                    Ok(())
+                );
+                let task = settled(&w).await;
+                assert_eq!(task.status, TaskStatus::AiReview, "{:?}", task.error_message);
+                assert_eq!(
+                    git_in(std::path::Path::new(&info.path), &["show", "HEAD:order.txt"]).trim(),
+                    "post\npre"
+                );
+                assert!(recovery.unresolved().is_empty(), "{:?}", recovery.unresolved());
+            }
+
+            #[cfg(target_os = "linux")]
+            #[test]
+            fn an_opencode_new_attempt_runs_its_lifecycle_commands() {
+                assert_passes_in_own_process(
+                    "new_attempt_identity::opencode_new_attempt_lifecycle_launcher",
+                    "SLASHIT_HOOK_NEW_ATTEMPT",
+                    "1",
+                );
             }
 
             /// Retargeting the alias after the person inspected the checkout

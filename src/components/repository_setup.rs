@@ -9,11 +9,12 @@
 use crate::components::toast;
 use crate::models::repository_setup::{
     sync_refusal_message, BaseSource, BaseSync, Head, InitPreview, Readiness, RemoteState, Vcs,
-    VcsInitKind,
+    LifecycleCommand, LifecycleCommands, VcsInitKind,
 };
 use crate::services::repository_setup_service::{
     detect_remote_default_branch, get_project_readiness, initialize_project_vcs,
     preview_vcs_initialization, set_project_base, set_project_base_source, set_project_base_sync,
+    get_project_lifecycle_commands, set_project_lifecycle_commands,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -375,6 +376,105 @@ pub fn RepositorySetup(project_id: String) -> impl IntoView {
                     </div>
                 }
             })}
+            {(!pid.get_value().is_empty()).then(|| view! {
+                <LifecycleCommandsSettings project_id=pid.get_value() />
+            })}
+        </div>
+    }
+}
+
+/// The commands run in a Task Checkout after a Worker run and before its
+/// commit. Saved only by the button; nothing runs from this panel.
+#[component]
+fn LifecycleCommandsSettings(project_id: String) -> impl IntoView {
+    let pid = StoredValue::new(project_id);
+    let post_run = RwSignal::new(String::new());
+    let post_run_timeout = RwSignal::new("600".to_string());
+    let pre_commit = RwSignal::new(String::new());
+    let pre_commit_timeout = RwSignal::new("600".to_string());
+    let error = RwSignal::new(None::<String>);
+    // The fields and Save stay off until the stored commands were read and
+    // while a save is pending, so a late answer never replaces what was typed
+    // and an unread form never replaces what is stored. They stay off for
+    // stored commands the form cannot hold unchanged.
+    let loaded = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let locked = move || busy.get() || !loaded.get();
+
+    let show = move |commands: LifecycleCommands| {
+        if let Some(why) = commands.form_refusal() {
+            loaded.set(false);
+            return error.set(Some(why));
+        }
+        for (command, text, timeout) in [
+            (commands.post_run, post_run, post_run_timeout),
+            (commands.pre_commit, pre_commit, pre_commit_timeout),
+        ] {
+            text.set(command.as_ref().map(LifecycleCommand::as_lines).unwrap_or_default());
+            timeout.set(command.map_or(600, |c| c.timeout_secs).to_string());
+        }
+        loaded.set(true);
+    };
+    spawn_local(async move {
+        match get_project_lifecycle_commands(pid.get_value()).await {
+            Ok(commands) => show(commands),
+            Err(e) => error.set(Some(e)),
+        }
+    });
+
+    let save = move |_| {
+        let commands = LifecycleCommand::from_form(&post_run.get_untracked(), &post_run_timeout.get_untracked())
+            .and_then(|post_run| {
+                LifecycleCommand::from_form(&pre_commit.get_untracked(), &pre_commit_timeout.get_untracked())
+                    .map(|pre_commit| LifecycleCommands { post_run, pre_commit })
+            });
+        let commands = match commands {
+            Ok(commands) => commands,
+            Err(e) => return error.set(Some(e)),
+        };
+        busy.set(true);
+        spawn_local(async move {
+            match set_project_lifecycle_commands(pid.get_value(), commands).await {
+                Ok(saved) => {
+                    error.set(None);
+                    show(saved);
+                    toast::success("Lifecycle commands saved. They apply to runs started from now on.".to_string());
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            busy.set(false);
+        });
+    };
+
+    let field = move |label: &'static str, id: &'static str, text: RwSignal<String>, timeout: RwSignal<String>| view! {
+        <div class="space-y-1">
+            <label for=id class="block text-sm text-white/80">{format!("{label} command")}</label>
+            <textarea rows="3" id=id data-testid=id
+                class="w-full p-2 rounded-lg bg-black/30 border border-white/10 text-xs font-mono text-white/80"
+                disabled=locked
+                prop:value=move || text.get()
+                on:input=move |ev| text.set(event_target_value(&ev))></textarea>
+            <label class="text-xs text-white/50">{format!("{label} timeout (seconds) ")}
+                <input type="number" min="1" max="3600"
+                    class="w-24 p-1 rounded bg-black/30 border border-white/10 text-white/80"
+                    disabled=locked
+                    prop:value=move || timeout.get()
+                    on:input=move |ev| timeout.set(event_target_value(&ev)) />
+            </label>
+        </div>
+    };
+
+    view! {
+        <div class="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3" data-testid="repository-lifecycle-commands">
+            <p class="font-medium text-white/90">"Lifecycle commands"</p>
+            <p class="text-xs text-white/40">"Run in the task checkout after a successful Worker run, before its changes are committed. Write the program on the first line and one argument per line; no shell is used. A failure or timeout commits nothing. They run on this computer with your permissions, usually on code the Worker just changed."</p>
+            {field("Post-run", "lifecycle-post-run", post_run, post_run_timeout)}
+            {field("Pre-commit", "lifecycle-pre-commit", pre_commit, pre_commit_timeout)}
+            {move || error.get().map(|e| view! { <p class="text-xs text-red-400">{e}</p> })}
+            <button type="button" data-testid="lifecycle-save"
+                class="px-3 py-1.5 rounded-lg text-sm bg-white/10 text-white/80 hover:bg-white/20"
+                disabled=locked
+                on:click=save>"Save commands"</button>
         </div>
     }
 }

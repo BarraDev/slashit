@@ -578,6 +578,7 @@ async fn repo_and_project(
             state_location: crate::config::paths::StateLocation::External,
             base: Some(base.clone()),
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: crate::domain::AgentType::ClaudeCode,
             agent_config: crate::domain::AgentConfig {
                 agent_type: crate::domain::AgentType::ClaudeCode,
@@ -1849,6 +1850,7 @@ async fn a_stale_approval_in_a_jj_repository_is_reported_against_the_bookmark() 
                 branch: "task-branch".to_string(),
             }),
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: crate::domain::AgentType::ClaudeCode,
             agent_config: crate::domain::AgentConfig {
                 agent_type: crate::domain::AgentType::ClaudeCode,

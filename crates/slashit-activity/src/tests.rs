@@ -1021,3 +1021,39 @@ fn a_closed_without_delivery_decision_never_reads_as_a_delivery() {
     assert!(!detail.contains("ghp_0123456789"), "the reason is sanitized: {detail}");
     assert!(!detail.contains('\n'), "{detail}");
 }
+
+#[test]
+fn a_secret_argument_is_masked_whole_whatever_quotes_it_holds() {
+    for secret in ["first\" second", "first' second", "\"first\" second", "'first' second", "a:first=\"b\" second"] {
+        for flag in ["--password", "--token", "Bearer", "Basic", "Authorization:"] {
+            assert_eq!(redact_args(["x", flag, secret, "end"]), format!("x {flag} *** end"), "{secret}");
+        }
+        for flag in ["--password=", "API_KEY=", "--raw-field=password=", "Cookie:"] {
+            assert_eq!(redact_args(["x", &format!("{flag}{secret}"), "end"]), format!("x {flag}*** end"), "{secret}");
+        }
+        for header in ["Authorization: ", "--header=X-Api-Key: ", "Bearer "] {
+            assert_eq!(
+                redact_args(["-H", &format!("{header}{secret}"), "end"]),
+                format!("-H \"{header}***\" end"),
+                "{secret}"
+            );
+        }
+        let user = format!("alice:{secret}");
+        assert_eq!(redact_args(["-u", &user, "end"]), "-u *** end");
+        assert_eq!(redact_args(["--user", &user, "end"]), "--user *** end");
+        assert_eq!(redact_args([&format!("-u{user}"), "end"]), "-u*** end");
+        assert_eq!(redact_args([&format!("--user={user}"), "end"]), "--user=*** end");
+    }
+    assert_eq!(redact_args(["--header", "Authorization:", "Bearer", "a\" b", "end"]), "--header Authorization: *** *** end");
+}
+
+#[test]
+fn other_arguments_are_masked_as_text() {
+    assert_eq!(
+        redact_args(["sh", "-c", "A=1 curl --token abc https://u:p@x.com/?k=v && echo 'done", "", "end"]),
+        "sh -c \"A=1 curl --token *** https://***@x.com/ && echo 'done\" \"\" end"
+    );
+    for args in [&["cargo", "test", "--author=me", "a:b"][..], &["python", "-u", "check.py"], &["x", "https://a.com/p"]] {
+        assert_eq!(redact_args(args.iter().copied()), args.join(" "));
+    }
+}

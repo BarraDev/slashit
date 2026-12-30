@@ -367,7 +367,8 @@ pub(crate) enum BoundedError {
     /// A process was created, and its tree was confirmed ended before the run
     /// began. The process may have executed, so this never means "not started".
     Ended(String),
-    /// Stdout passed the limit. Its tree was ended.
+    /// Stdout passed the limit. Its tree was ended. A writer outside the tree
+    /// that keeps a stream open is [`Self::OutputDrainTimedOut`] instead.
     OutputTooLarge(u64),
     /// A stream could not be read. Its tree was ended.
     Read(String),
@@ -375,8 +376,10 @@ pub(crate) enum BoundedError {
     /// unavailable, so its operation result cannot be treated as success.
     ExitStatusUnavailable { reason: String, stdout: Vec<u8>, stderr: Vec<u8> },
     /// The deadline passed while streams were open. The bounded output read so
-    /// far is retained for callers that can use partial diagnostics.
-    TimedOutWithOutput { stdout: Vec<u8>, stderr: Vec<u8> },
+    /// far is retained for callers that can use partial diagnostics. The tree is
+    /// ended and the streams then drained; `output_open` means a writer outside
+    /// the tree kept one open past that drain, so the resource stays held.
+    TimedOutWithOutput { stdout: Vec<u8>, stderr: Vec<u8>, output_open: bool },
     /// The owned process tree ended, but an escaped descendant kept a captured
     /// output pipe open past the bounded drain period.
     OutputDrainTimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
@@ -390,6 +393,22 @@ pub(crate) enum BoundedError {
     /// A durable resource hold remains because its state transition could not
     /// be confirmed. The hold id is the Human recovery handle.
     RecoveryRequired { hold_id: Uuid, reason: String },
+}
+
+/// The inner error of a [`BoundedError::NotStarted`] whose admission was
+/// refused: an earlier process on the resource may still be writing it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct AdmissionRefused(String);
+
+fn admission_refused(kind: std::io::ErrorKind, message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(kind, AdmissionRefused(message.into()))
+}
+
+/// Whether a `NotStarted` error means the resource is not known to be free,
+/// rather than only that the program could not be created.
+pub(crate) fn is_admission_refusal(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<AdmissionRefused>())
 }
 
 /// Why a bounded process is being asked to stop by its caller.
@@ -423,6 +442,21 @@ impl From<ResourceAccess> for crate::resource_recovery::ResourceHoldAccess {
 
 const OUTPUT_DRAIN_BOUND: Duration = Duration::from_secs(2);
 
+/// What a run has written so far, kept by the caller so it can be read after
+/// any outcome, including those whose error carries no output.
+#[derive(Clone, Default)]
+pub(crate) struct Capture {
+    stdout: Arc<StdMutex<Vec<u8>>>,
+    stderr: Arc<StdMutex<Vec<u8>>>,
+}
+
+impl Capture {
+    /// Stdout and stderr, each bounded by the run's output limit.
+    pub(crate) fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
+        (snapshot(&self.stdout), snapshot(&self.stderr))
+    }
+}
+
 /// A finished run: its exit status and both of its output streams.
 #[derive(Debug)]
 pub(crate) struct BoundedRun {
@@ -431,8 +465,6 @@ pub(crate) struct BoundedRun {
     pub stderr: Vec<u8>,
 }
 
-/// Reads `reader` to its end, refusing more than `limit` bytes. The read stops
-/// at `limit + 1`, so an endless stream is refused without growing the buffer.
 /// Runs `command` to completion within `timeout`, collecting at most `max_output`
 /// bytes of stdout and keeping the head of stderr. The arguments, environment and working directory are the
 /// caller's; stdio is set here, because the shared launch captures all three.
@@ -476,6 +508,7 @@ pub(crate) async fn run_bounded_shared_on_for_task(
         command,
         timeout,
         max_output,
+        Capture::default(),
         async move { cancelled.await; BoundedStop::Cancelled },
         Some(resource),
         ResourceAccess::Shared,
@@ -514,6 +547,7 @@ pub(crate) async fn run_bounded_on_registered_stoppable_shared_for_task_with_reg
         command,
         timeout,
         max_output,
+        Capture::default(),
         stop,
         Some(resource),
         ResourceAccess::Shared,
@@ -545,6 +579,35 @@ async fn run_bounded_on_access_registered(
     ).await
 }
 
+/// Runs a bounded process that may write `resource`, a Task's checkout.
+/// `capture` receives its output as it is read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_bounded_exclusive_for_task(
+    resource: &str,
+    task_id: Uuid,
+    command: &mut Command,
+    timeout: Duration,
+    max_output: u64,
+    capture: Capture,
+    stop: impl std::future::Future<Output = BoundedStop>,
+    register: impl FnOnce(ProcessAuthority),
+) -> Result<BoundedRun, BoundedError> {
+    run_bounded_core(
+        command,
+        timeout,
+        max_output,
+        capture,
+        stop,
+        Some(resource),
+        ResourceAccess::Exclusive,
+        Some(task_id),
+        &RETAINED,
+        start_tree,
+        register,
+    )
+    .await
+}
+
 /// This boundary passes distinct launch, admission, and owner-registration inputs.
 #[allow(clippy::too_many_arguments)]
 async fn run_bounded_on_access_registered_stoppable(
@@ -561,6 +624,7 @@ async fn run_bounded_on_access_registered_stoppable(
         command,
         timeout,
         max_output,
+        Capture::default(),
         stop,
         Some(resource),
         access,
@@ -585,7 +649,7 @@ pub(crate) async fn run_bounded_with(
     registry: &RunRegistry,
     launch: impl FnOnce(&mut Command) -> Result<(Leader, Arc<dyn Kernel>), StartError>,
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_core(command, timeout, max_output, async move { cancelled.await; BoundedStop::Cancelled }, resource, ResourceAccess::Exclusive, None, registry, launch, |_| {}).await
+    run_bounded_core(command, timeout, max_output, Capture::default(), async move { cancelled.await; BoundedStop::Cancelled }, resource, ResourceAccess::Exclusive, None, registry, launch, |_| {}).await
 }
 
 // This boundary carries the process launch, resource registry, and owner registration.
@@ -594,6 +658,7 @@ async fn run_bounded_core(
     command: &mut Command,
     timeout: Duration,
     max_output: u64,
+    capture: Capture,
     stop: impl std::future::Future<Output = BoundedStop>,
     resource: Option<&str>,
     access: ResourceAccess,
@@ -612,13 +677,13 @@ async fn run_bounded_core(
             biased;
             stop = &mut stop => return Err(match stop {
                 BoundedStop::Cancelled => BoundedError::Cancelled,
-                BoundedStop::TimedOut => BoundedError::NotStarted(std::io::Error::new(
+                BoundedStop::TimedOut => BoundedError::NotStarted(admission_refused(
                     std::io::ErrorKind::TimedOut,
                     "the operation timed out waiting for earlier process ownership to clear",
                 )),
             }),
             _ = tokio::time::sleep_until(deadline) => return Err(BoundedError::NotStarted(
-                std::io::Error::new(
+                admission_refused(
                     std::io::ErrorKind::TimedOut,
                     format!("timed out waiting for earlier process ownership on {resource} to clear"),
                 ),
@@ -627,9 +692,10 @@ async fn run_bounded_core(
         };
         match outcome {
             Ok(admission) => admission,
-            Err(()) => return Err(BoundedError::NotStarted(std::io::Error::other(format!(
-                "an earlier process on {resource} is not confirmed ended; this run is refused until it is",
-            )))),
+            Err(()) => return Err(BoundedError::NotStarted(admission_refused(
+                std::io::ErrorKind::Other,
+                format!("an earlier process on {resource} is not confirmed ended; this run is refused until it is"),
+            ))),
         }
     } else {
         registry.admit(None).unwrap_or_else(|()| unreachable!("resource-free admission cannot be refused"))
@@ -671,6 +737,7 @@ async fn run_bounded_core(
             let owner = RunOwner {
                 authority: Some(authority),
                 _registration: registration,
+                deadline_end_failed: AtomicBool::new(false),
             };
             let outcome = match owner.end(CONFIRM_WAIT).await {
                 Ok(()) => BoundedError::Ended(message),
@@ -695,6 +762,7 @@ async fn run_bounded_core(
     let owner = RunOwner {
         authority: Some(authority),
         _registration: registration,
+        deadline_end_failed: AtomicBool::new(false),
     };
     // Closing stdin tells the run nothing more is coming.
     drop(stdin);
@@ -706,6 +774,7 @@ async fn run_bounded_core(
         stderr,
         &owner,
         max_output,
+        capture,
         deadline,
         stop,
         admission,
@@ -717,7 +786,11 @@ async fn run_bounded_core(
     let outcome = match finished {
         Ok(run) => Ok(run),
         Err(error) => {
-            let ended = end_run(&owner, error).await;
+            let ended = if owner.deadline_end_failed.load(Ordering::SeqCst) {
+                error
+            } else {
+                end_run(&owner, error).await
+            };
             if let Some(ticket) = ticket.as_ref() {
                 let output_write_unconfirmed = output_completed.load(Ordering::SeqCst)
                     && !output_recorded.load(Ordering::SeqCst);
@@ -756,6 +829,7 @@ async fn run_bounded_core(
 struct RunOwner {
     authority: Option<ProcessAuthority>,
     _registration: Option<ResourceRegistration>,
+    deadline_end_failed: AtomicBool,
 }
 
 impl RunOwner {
@@ -868,7 +942,6 @@ impl Drop for Admission {
 }
 
 type CapturedStreams = Result<(Vec<u8>, Vec<u8>), BoundedError>;
-type Deadline<T> = Result<T, tokio::time::error::Elapsed>;
 
 /// Owns bounded stream collection and its in-process admission guard.
 struct OutputDrainOwner {
@@ -1785,6 +1858,7 @@ mod registry_tests {
         });
         let active = RunOwner {
             authority: Some(authority.clone()),
+            deadline_end_failed: AtomicBool::new(false),
             _registration: Some(registry.register(Some("checkout".to_owned()), authority)),
         };
         let bound = Duration::from_millis(10);
@@ -2157,6 +2231,7 @@ async fn collect_run(
     stderr: ChildStderr,
     owner: &RunOwner,
     max_output: u64,
+    capture: Capture,
     deadline: tokio::time::Instant,
     stop: impl std::future::Future<Output = BoundedStop>,
     admission: Admission,
@@ -2165,17 +2240,19 @@ async fn collect_run(
     output_recorded: Arc<AtomicBool>,
 ) -> Result<BoundedRun, BoundedError> {
     let authority = owner.authority();
-    let captured_stdout = Arc::new(StdMutex::new(Vec::new()));
-    let captured_stderr = Arc::new(StdMutex::new(Vec::new()));
+    let Capture { stdout: captured_stdout, stderr: captured_stderr } = capture;
     let stdout_capture = captured_stdout.clone();
     let stderr_capture = captured_stderr.clone();
     let collect_stdout = captured_stdout.clone();
     let collect_stderr = captured_stderr.clone();
-    // Both streams are polled together, but an over-cap stdout is returned at
-    // once. Waiting for stderr to close first would delay the overflow until
-    // the deadline when a descendant keeps stderr open.
+    // Both streams are polled together to their ends. An over-cap stdout is
+    // signalled at once: waiting for the streams to close first would delay the
+    // overflow until the deadline when a descendant keeps one open. The rest is
+    // read and discarded, so that end of file still shows no writer is left.
+    let overflow = Arc::new(Notify::new());
+    let overflow_signal = overflow.clone();
     let streams = Box::pin(async move {
-        let stdout = read_bounded_recording(stdout, max_output, stdout_capture);
+        let stdout = read_bounded_recording(stdout, max_output, stdout_capture, &overflow_signal);
         let stderr = read_head_recording(stderr, max_output, stderr_capture);
         tokio::pin!(stdout, stderr);
         let (mut out, mut err) = (None, None);
@@ -2185,7 +2262,8 @@ async fn collect_run(
                 head = &mut stderr, if err.is_none() => err = Some(head?),
             }
         }
-        Ok::<_, BoundedError>((out.unwrap_or_default(), err.unwrap_or_default()))
+        let out = out.flatten().ok_or(BoundedError::OutputTooLarge(max_output))?;
+        Ok::<_, BoundedError>((out, err.unwrap_or_default()))
     });
     let mut output = OutputDrainOwner::new(streams, admission, ticket.clone());
     let was_output_completed = output_completed.clone();
@@ -2194,20 +2272,29 @@ async fn collect_run(
         let mut exit = authority.exit_receiver();
         let report = finished_report(&mut exit);
         tokio::pin!(report);
+        #[derive(PartialEq, Eq)]
+        enum EndCause {
+            Stop(BoundedStop),
+            Overflow,
+        }
         enum Selection {
-            Streams(Deadline<CapturedStreams>),
-            Report(Deadline<Result<ExitReport, watch::error::RecvError>>),
-            Stopped(BoundedStop),
+            Streams(CapturedStreams),
+            Report(Result<ExitReport, watch::error::RecvError>),
+            Ended(EndCause),
         }
         let selected = tokio::select! {
-            streams = tokio::time::timeout_at(deadline, output.stream()) => Selection::Streams(streams),
-            report = tokio::time::timeout_at(deadline, &mut report) => Selection::Report(report),
-            reason = &mut stop => Selection::Stopped(reason),
+            streams = output.stream() => Selection::Streams(streams),
+            report = &mut report => Selection::Report(report),
+            reason = &mut stop => Selection::Ended(EndCause::Stop(reason)),
+            // The deadline and an overflow end the run the way a stop does: end
+            // the tree, then drain, so only a writer outside the tree leaves a hold.
+            _ = tokio::time::sleep_until(deadline) => Selection::Ended(EndCause::Stop(BoundedStop::TimedOut)),
+            _ = overflow.notified() => Selection::Ended(EndCause::Overflow),
         };
         let (stdout, stderr, report) = match selected {
             Selection::Streams(streams) => {
                 let (stdout, stderr) = match streams {
-                    Ok(Ok(streams)) => {
+                    Ok(streams) => {
                         output.streams_completed();
                         was_output_completed.store(true, Ordering::SeqCst);
                         if let Some(ticket) = ticket.as_ref() {
@@ -2219,7 +2306,7 @@ async fn collect_run(
                         }
                         streams
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         output.streams_abandoned();
                         if let Some(ticket) = ticket.as_ref() {
                             ticket.output_read_failed().map_err(|failure| BoundedError::RecoveryRequired {
@@ -2229,15 +2316,20 @@ async fn collect_run(
                         }
                         return Err(error);
                     }
-                    Err(_) => return Err(BoundedError::TimedOutWithOutput {
-                        stdout: snapshot(&collect_stdout),
-                        stderr: snapshot(&collect_stderr),
-                    }),
                 };
-                let report = match tokio::time::timeout_at(deadline, &mut report).await {
-                    Ok(Ok(report)) => report,
-                    Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
-                    Err(_) => return Err(BoundedError::TimedOutWithOutput { stdout, stderr }),
+                // The process can outlive both streams, so a stop and the
+                // deadline still apply. The caller ends the tree on any error.
+                let report = tokio::select! {
+                    report = &mut report => report.map_err(|_| {
+                        BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())
+                    })?,
+                    reason = &mut stop => return Err(match reason {
+                        BoundedStop::Cancelled => BoundedError::Cancelled,
+                        BoundedStop::TimedOut => BoundedError::TimedOutWithOutput { stdout, stderr, output_open: false },
+                    }),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return Err(BoundedError::TimedOutWithOutput { stdout, stderr, output_open: false });
+                    }
                 };
                 if matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))) {
                     if let Some(ticket) = ticket.as_ref() {
@@ -2251,12 +2343,8 @@ async fn collect_run(
             }
             Selection::Report(report) => {
                 let report = match report {
-                    Ok(Ok(report)) => report,
-                    Ok(Err(_)) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
-                    Err(_) => return Err(BoundedError::TimedOutWithOutput {
-                        stdout: snapshot(&collect_stdout),
-                        stderr: snapshot(&collect_stderr),
-                    }),
+                    Ok(report) => report,
+                    Err(_) => return Err(BoundedError::Unconfirmed("the process supervisor stopped without reporting".into())),
                 };
                 if !matches!(report, Some(Ok(Exit { group: TreeEnd::Confirmed, .. }))) {
                     let reason = match &report {
@@ -2309,10 +2397,16 @@ async fn collect_run(
                 };
                 (stdout, stderr, report)
             }
-            Selection::Stopped(reason) => {
-                if let Err(reason) = owner.end(CONFIRM_WAIT).await {
+            Selection::Ended(cause) => {
+                if let Err(end_failure) = owner.end(CONFIRM_WAIT).await {
+                    // The deadline and an overflow have had their one bounded
+                    // attempt to end the tree; a stop gets a second one from
+                    // the caller.
+                    if cause != EndCause::Stop(BoundedStop::Cancelled) {
+                        owner.deadline_end_failed.store(true, Ordering::SeqCst);
+                    }
                     return Err(BoundedError::UnconfirmedWithOutput {
-                        reason,
+                        reason: end_failure,
                         stdout: snapshot(&collect_stdout),
                         stderr: snapshot(&collect_stderr),
                     });
@@ -2323,6 +2417,7 @@ async fn collect_run(
                         reason: error.to_string(),
                     })?;
                 }
+                let mut output_open = false;
                 match tokio::time::timeout(OUTPUT_DRAIN_BOUND, output.stream()).await {
                     Ok(Ok(_)) => {
                         output.streams_completed();
@@ -2346,14 +2441,23 @@ async fn collect_run(
                         }
                         output.complete();
                     }
-                    Err(_) => output.drain_timed_out()?,
+                    Err(_) => {
+                        output.drain_timed_out()?;
+                        output_open = true;
+                    }
                 }
-                return Err(match reason {
-                    BoundedStop::Cancelled => BoundedError::Cancelled,
-                    BoundedStop::TimedOut => BoundedError::TimedOutWithOutput {
+                return Err(match cause {
+                    EndCause::Stop(BoundedStop::Cancelled) => BoundedError::Cancelled,
+                    EndCause::Stop(BoundedStop::TimedOut) => BoundedError::TimedOutWithOutput {
+                        stdout: snapshot(&collect_stdout),
+                        stderr: snapshot(&collect_stderr),
+                        output_open,
+                    },
+                    EndCause::Overflow if output_open => BoundedError::OutputDrainTimedOut {
                         stdout: snapshot(&collect_stdout),
                         stderr: snapshot(&collect_stderr),
                     },
+                    EndCause::Overflow => BoundedError::OutputTooLarge(max_output),
                 });
             }
         };
@@ -2384,17 +2488,22 @@ fn snapshot(output: &Arc<StdMutex<Vec<u8>>>) -> Vec<u8> {
     output.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// Reads `reader` to its end. `None` means it held more than `limit` bytes:
+/// `overflow` is notified as soon as that is known, and the rest is discarded,
+/// so an endless stream does not grow the buffer.
 async fn read_bounded_recording(
-    reader: impl AsyncRead + Unpin,
+    mut reader: impl AsyncRead + Unpin,
     limit: u64,
     output: Arc<StdMutex<Vec<u8>>>,
-) -> Result<Vec<u8>, BoundedError> {
-    let mut reader = reader.take(limit + 1);
+    overflow: &Notify,
+) -> Result<Option<Vec<u8>>, BoundedError> {
     let mut bytes = Vec::new();
+    let mut overflowed = false;
     let mut chunk = [0u8; 8192];
     loop {
         let count = reader.read(&mut chunk).await.map_err(|error| BoundedError::Read(error.to_string()))?;
         if count == 0 { break; }
+        if overflowed { continue; }
         bytes.extend_from_slice(&chunk[..count]);
         {
             let mut captured = output.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2402,10 +2511,11 @@ async fn read_bounded_recording(
             captured.extend_from_slice(&chunk[..count.min(remaining)]);
         }
         if bytes.len() as u64 > limit {
-            return Err(BoundedError::OutputTooLarge(limit));
+            overflowed = true;
+            overflow.notify_one();
         }
     }
-    Ok(bytes)
+    Ok((!overflowed).then_some(bytes))
 }
 
 #[cfg(test)]
@@ -2431,7 +2541,7 @@ mod output_collection_tests {
     #[tokio::test]
     async fn output_read_failure_is_reported_without_becoming_eof() {
         let captured = Arc::new(StdMutex::new(Vec::new()));
-        let result = read_bounded_recording(FailedReader, 1024, captured).await;
+        let result = read_bounded_recording(FailedReader, 1024, captured, &Notify::new()).await;
         assert!(
             matches!(result, Err(BoundedError::Read(message)) if message.contains("injected output read failure"))
         );
@@ -2468,7 +2578,7 @@ async fn end_run(owner: &RunOwner, failure: BoundedError) -> BoundedError {
     match owner.end(CONFIRM_WAIT).await {
         Ok(()) => failure,
         Err(reason) => match failure {
-            BoundedError::TimedOutWithOutput { stdout, stderr }
+            BoundedError::TimedOutWithOutput { stdout, stderr, .. }
             | BoundedError::OutputDrainTimedOut { stdout, stderr }
             | BoundedError::UnconfirmedWithOutput { stdout, stderr, .. } => {
                 BoundedError::UnconfirmedWithOutput { reason, stdout, stderr }
@@ -3772,6 +3882,66 @@ exec sleep 30"#,
         assert!(pid > 0);
     }
 
+    /// Runs `script` with a 1024-byte stdout limit on a checkout with durable
+    /// holds, and returns its error and the hold left unresolved.
+    #[cfg(target_os = "linux")]
+    async fn overflowing_run(
+        dir: &std::path::Path,
+        script: &str,
+    ) -> (BoundedError, Option<crate::resource_recovery::ResourceHoldRecord>) {
+        let (recovery, _storage) = recovery_fixture(dir);
+        let registry = RunRegistry::new();
+        registry.configure_recovery(recovery.clone()).unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let started = tokio::time::Instant::now();
+        let error = run_bounded_with(
+            &mut command,
+            Duration::from_secs(20),
+            1024,
+            std::future::pending(),
+            Some(dir.join("checkout").to_str().unwrap()),
+            &registry,
+            start_tree,
+        )
+        .await
+        .expect_err("stdout exceeds its cap");
+        assert!(started.elapsed() < Duration::from_secs(15), "overflow waited for the deadline");
+        (error, recovery.unresolved().pop())
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn overflow_with_an_escaped_writer_keeps_its_hold() {
+        // The writer keeps both pipes, only stderr, or keeps writing to stdout.
+        for writer in ["exec sleep 30", "exec sleep 30 >/dev/null", "exec cat /dev/zero"] {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("escaped.pid");
+            let _kill_escaped_writer = KillPidFile(pid_file.clone());
+            let pid = pid_file.display();
+            let script = format!(
+                "setsid sh -c 'echo $$ > {pid}; {writer}' & while [ ! -s {pid} ]; do sleep 0.01; done; head -c 4096 /dev/zero; exec sleep 30"
+            );
+            let (error, hold) = overflowing_run(dir.path(), &script).await;
+            assert!(matches!(error, BoundedError::OutputDrainTimedOut { .. }), "{writer}: {error:?}");
+            let hold = hold.expect("the escaped writer keeps the resource held");
+            assert!(hold.termination_confirmed, "only the managed group is confirmed");
+            assert_eq!(hold.reason, crate::resource_recovery::ResourceHoldReason::OutputDrainTimedOut);
+            assert_eq!(hold.output, crate::resource_recovery::ResourceOutputState::TimedOut);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn an_ordinary_overflow_resolves_its_hold() {
+        for script in ["head -c 4096 /dev/zero", "sleep 30 & cat /dev/zero"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (error, hold) = overflowing_run(dir.path(), script).await;
+            assert!(matches!(error, BoundedError::OutputTooLarge(1024)), "{script}: {error:?}");
+            assert!(hold.is_none(), "{script}: {hold:?}");
+        }
+    }
+
     #[tokio::test]
     async fn cancellation_ends_managed_work_and_does_not_leave_an_escaped_execution_hold() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -3828,6 +3998,7 @@ exec sleep 30"#,
         let owner = RunOwner {
             authority: Some(authority),
             _registration: None,
+            deadline_end_failed: AtomicBool::new(false),
         };
         let registry = RunRegistry::new();
         let admission = registry.admit(None).unwrap();
@@ -3837,6 +4008,7 @@ exec sleep 30"#,
             stderr,
             &owner,
             1024,
+            Capture::default(),
             tokio::time::Instant::now() + Duration::from_secs(5),
             std::future::pending(),
             admission,

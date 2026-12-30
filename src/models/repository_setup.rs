@@ -231,6 +231,77 @@ pub fn sync_refusal_message(refusal: &str, read_back: Result<&Readiness, &str>) 
     }
 }
 
+/// Mirrors `domain::project::LifecycleCommand`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct LifecycleCommand {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub timeout_secs: u32,
+}
+
+impl LifecycleCommand {
+    /// The command typed one argument per line, the program first. Blank
+    /// text is no command. Nothing is split on spaces, trimmed or read by a
+    /// shell. One final newline ends the last line and adds no argument.
+    pub fn from_form(lines: &str, timeout_secs: &str) -> Result<Option<Self>, String> {
+        if lines.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut words = lines.strip_suffix('\n').unwrap_or(lines).split('\n').map(str::to_string);
+        let program = words.next().unwrap_or_default();
+        let timeout_secs = timeout_secs
+            .trim()
+            .parse()
+            .map_err(|_| "The timeout must be a whole number of seconds.".to_string())?;
+        Ok(Some(Self { program, args: words.collect(), timeout_secs }))
+    }
+
+    pub fn as_lines(&self) -> String {
+        let mut lines = std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // An empty last argument needs its own line ended to be read back.
+        if self.args.last().is_some_and(String::is_empty) {
+            lines.push('\n');
+        }
+        lines
+    }
+
+    /// Whether the form can hold this command: a line break inside the
+    /// program or an argument would be read back as another argument.
+    fn fits_form(&self) -> bool {
+        !std::iter::once(&self.program).chain(&self.args).any(|a| a.contains(['\n', '\r']))
+    }
+}
+
+/// Mirrors `domain::project::LifecycleCommands`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct LifecycleCommands {
+    #[serde(default)]
+    pub post_run: Option<LifecycleCommand>,
+    #[serde(default)]
+    pub pre_commit: Option<LifecycleCommand>,
+}
+
+impl LifecycleCommands {
+    /// Why the form must not edit these stored commands, if it must not:
+    /// saving them from it would change a command nobody edited.
+    pub fn form_refusal(&self) -> Option<String> {
+        [("post-run", &self.post_run), ("pre-commit", &self.pre_commit)]
+            .into_iter()
+            .find(|(_, command)| command.as_ref().is_some_and(|c| !c.fits_form()))
+            .map(|(label, _)| {
+                format!(
+                    "The stored {label} command has a line break inside its program or an argument, \
+                     which this form cannot show without changing the command. Editing is off; \
+                     correct the command where it is stored, in SlashIt's configuration."
+                )
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +387,50 @@ mod tests {
             initialization_for(Some(&shown), "/work/a", true, VcsInitKind::Jujutsu),
             Ok(None)
         );
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_command_tests {
+    use super::{LifecycleCommand, LifecycleCommands};
+
+    #[test]
+    fn each_line_is_one_argument_and_blank_text_is_no_command() {
+        let command = LifecycleCommand::from_form("sh\n-c\ncargo test --all\n", "60")
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.args, ["-c", "cargo test --all"]);
+        assert_eq!(command.as_lines(), "sh\n-c\ncargo test --all");
+        assert_eq!(LifecycleCommand::from_form("  \n", "x"), Ok(None));
+        assert!(LifecycleCommand::from_form("make", "soon").is_err());
+    }
+
+    #[test]
+    fn spaces_and_empty_arguments_survive_the_form() {
+        for args in [vec!["a  "], vec!["a\t", ""], vec!["", ""], vec![" "], vec![""]] {
+            let command = LifecycleCommand {
+                program: "printf".into(),
+                args: args.into_iter().map(String::from).collect(),
+                timeout_secs: 5,
+            };
+            let read = LifecycleCommand::from_form(&command.as_lines(), "5");
+            assert_eq!(read, Ok(Some(command)));
+        }
+    }
+
+    #[test]
+    fn a_stored_command_with_a_line_break_is_not_editable() {
+        let command = |program: &str, arg: &str| {
+            Some(LifecycleCommand { program: program.into(), args: vec![arg.into()], timeout_secs: 5 })
+        };
+        for bad in [command("sh", "a\nb"), command("sh", "a\rb"), command("s\nh", "a")] {
+            let post_run = LifecycleCommands { post_run: bad.clone(), pre_commit: command("make", "check") };
+            assert!(post_run.form_refusal().unwrap().contains("post-run"));
+            let pre_commit = LifecycleCommands { post_run: None, pre_commit: bad };
+            assert!(pre_commit.form_refusal().unwrap().contains("pre-commit"));
+        }
+        let fine = LifecycleCommands { post_run: command("make", "check all"), pre_commit: command("make", "") };
+        assert_eq!(fine.form_refusal(), None);
+        assert_eq!(LifecycleCommands::default().form_refusal(), None);
     }
 }

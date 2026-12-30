@@ -118,6 +118,94 @@ pub fn redact(text: &str) -> String {
     text.split_whitespace().map(|word| redact_word(word, &mut pending)).collect::<Vec<_>>().join(" ")
 }
 
+/// A command line for display, with each argument's secrets masked as
+/// [`redact`] would, except that an argument's own boundaries, not the quotes
+/// or spaces inside it, decide where a secret ends:
+///
+/// - the whole argument after a secret flag or an authorization scheme, and
+///   after `-u`/`--user` when it is `user:password`;
+/// - the whole value of a `--password=x`, `Authorization: Bearer x` or
+///   `-ualice:x` argument.
+///
+/// Any other argument, such as a shell script, is masked as text. An argument
+/// that is empty or has spaces is shown in double quotes.
+pub fn redact_args<'a>(args: impl IntoIterator<Item = &'a str>) -> String {
+    let mut pending = Pending::Nothing;
+    args.into_iter()
+        .map(|arg| {
+            let shown = redact_arg(arg, &mut pending);
+            if shown.is_empty() || shown.contains(char::is_whitespace) {
+                format!("\"{shown}\"")
+            } else {
+                shown
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One argument of [`redact_args`], or the value of a `--flag=value` one,
+/// given what the arguments before it left pending.
+fn redact_arg(arg: &str, pending: &mut Pending) -> String {
+    let arg = arg.trim();
+    let bare = arg.trim_matches(['"', '\'']);
+    match std::mem::replace(pending, Pending::Nothing) {
+        Pending::NextWord => {
+            if is_scheme(bare) {
+                *pending = Pending::NextWord;
+            }
+            return MASK.to_string();
+        }
+        Pending::UserPassword if arg.contains(':') => return MASK.to_string(),
+        _ => {}
+    }
+
+    if is_scheme(bare) {
+        *pending = Pending::NextWord;
+        return arg.to_string();
+    }
+    if matches!(bare, "-u" | "--user") {
+        *pending = Pending::UserPassword;
+        return arg.to_string();
+    }
+    if bare.starts_with("-u") && bare.contains(':') {
+        return format!("-u{MASK}");
+    }
+    if let Some((scheme, _)) = arg.split_once(char::is_whitespace) {
+        if scheme.trim_start_matches(['"', '\'']).eq_ignore_ascii_case("bearer") {
+            return format!("{scheme} {MASK}");
+        }
+    }
+    // Whichever separator comes first ends the name: `--password=a:b` is an
+    // assignment and `Cookie:a=b` a header.
+    if let Some((name, value)) = arg.split_once([':', '=']) {
+        let separator = &arg[name.len()..arg.len() - value.len()];
+        if !name.contains(char::is_whitespace) && !(separator == ":" && value.starts_with("//")) && names_secret(name) {
+            let value_bare = value.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+            if value_bare.is_empty() || is_scheme(value_bare) {
+                *pending = Pending::NextWord;
+            }
+            if value.is_empty() {
+                return arg.to_string();
+            }
+            let space = if value.starts_with(char::is_whitespace) { " " } else { "" };
+            return format!("{name}{separator}{space}{MASK}");
+        }
+    }
+    if let Some((name, value)) = arg.split_once('=') {
+        if !name.contains(char::is_whitespace) && !name.contains("://") {
+            let secret = names_secret(name) || name == "--user" && value.contains(':');
+            let value = if secret { MASK.to_string() } else { redact_arg(value, pending) };
+            return format!("{name}={value}");
+        }
+    }
+    if bare.starts_with('-') && !bare.contains(char::is_whitespace) && names_secret(bare) {
+        *pending = Pending::NextWord;
+        return arg.to_string();
+    }
+    redact(arg)
+}
+
 /// One word of [`redact`], given what the words before it left pending.
 fn redact_word(word: &str, pending: &mut Pending) -> String {
     let bare = word.trim_matches(|c| c == '"' || c == '\'');

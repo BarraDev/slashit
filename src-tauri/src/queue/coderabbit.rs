@@ -292,7 +292,7 @@ async fn supervise(
             ));
             partial
         }
-        Err(BoundedError::TimedOutWithOutput { stdout, stderr }) => {
+        Err(BoundedError::TimedOutWithOutput { stdout, stderr, .. }) => {
             let reason = format!("the CodeRabbit CLI did not finish within {} seconds", timeout.as_secs());
             let mut partial = parse_output(
                 &String::from_utf8_lossy(&stdout),

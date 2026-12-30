@@ -186,6 +186,7 @@ async fn fixture_with(main_moved: bool) -> Fixture {
                 branch: "main".into(),
             }),
             base_sync: Default::default(),
+            lifecycle_commands: Default::default(),
             agent_type: crate::domain::AgentType::ClaudeCode,
             agent_config: crate::domain::AgentConfig {
                 agent_type: crate::domain::AgentType::ClaudeCode,

@@ -369,6 +369,11 @@ impl AppPaths {
         self.data_dir.join("logs")
     }
 
+    /// Retained output of a Task's Project lifecycle commands.
+    pub fn lifecycle_logs_dir(&self, task_id: Uuid) -> PathBuf {
+        self.data_dir.join("lifecycle-logs").join(task_id.to_string())
+    }
+
     pub fn pr_helper_logs_dir(&self) -> PathBuf {
         self.data_dir.join("pr-helper-logs")
     }
