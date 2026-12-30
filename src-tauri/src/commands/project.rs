@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::commands::gui_admission::GuiMutation;
 use crate::domain::{Project, ProjectScope, AgentType, AgentConfig, Task};
+use crate::config::storage::TaskFilesRemoval;
 use crate::config::{Storage, WorkspaceRegistry};
 use uuid::Uuid;
 use std::collections::HashMap;
@@ -741,7 +742,9 @@ async fn lock_project_conversation_for_deletion(
 /// remove the Tasks from the shared board, and only then the Conversation and
 /// its record. A failure after the Project removal committed is reported as
 /// exactly that — "deleted, cleanup pending" — never as success, and the next
-/// start finishes the cleanup from the record. The record for a Project the
+/// start finishes the cleanup from the record. That includes a board removal
+/// whose directory sync failed; one the filesystem cannot synchronize counts
+/// as complete (see [`TaskFilesRemoval`]). The record for a Project the
 /// config had already lost (a retried deletion) is written before its Task
 /// files are deleted, so a failed attempt against orphans still says what the
 /// next start must finish.
@@ -953,6 +956,7 @@ async fn delete_project_committed(
     // leg owes: the config no longer answers for a routed Project's board
     // file, so an earlier attempt's capture -- the routed file the recompute
     // will never name -- is merged in rather than overwritten.
+    let mut removal_unconfirmed = None;
     if removed || had_tasks {
         let owed_files = if removed {
             board_files.clone()
@@ -983,7 +987,7 @@ async fn delete_project_committed(
                      cleanup record could not be written; nothing was deleted: {e}"
                 ))?;
         }
-        let confirmed = storage
+        let removal = storage
             .delete_task_files_and_review_records(&owed_files)
             .map_err(|error| {
                 format!(
@@ -993,20 +997,32 @@ async fn delete_project_committed(
             })?;
         // A board whose unlink is not confirmed can come back with its Tasks,
         // so their review records stay. A Task only memory holds is cleared here.
-        if confirmed {
+        if matches!(removal, TaskFilesRemoval::Confirmed) {
             for task in tasks_w.values().filter(|task| task.project_id == id) {
                 storage.delete_review_record(task.id);
             }
         }
         tasks_w.retain(|_, task| task.project_id != id);
-        storage
-            .clear_project_tasks_deletion_pending(id)
-            .map_err(|e| {
-                format!(
-                "The Project's Task records are gone from disk and the board, but its pending Task \
-                 cleanup record remains: {e}"
-            )
-            })?;
+        match removal {
+            TaskFilesRemoval::Confirmed | TaskFilesRemoval::Unsupported => storage
+                .clear_project_tasks_deletion_pending(id)
+                .map_err(|e| {
+                    format!(
+                        "The Project's Task records are gone from disk and the board, but its \
+                         pending Task cleanup record remains: {e}"
+                    )
+                })?,
+            // The files are gone but may come back after a power loss, so the
+            // record stays. The Conversation cleanup below does not depend on
+            // it and still runs before this is reported.
+            TaskFilesRemoval::SyncFailed(error) => {
+                removal_unconfirmed = Some(format!(
+                    "The Project was deleted, but the removal of its Task board is not confirmed \
+                     durable, so its Task cleanup remains pending; the next start retries it: \
+                     {error}"
+                ));
+            }
+        }
     }
 
     if removed {
@@ -1017,23 +1033,35 @@ async fn delete_project_committed(
         // record -- present exactly while an attempt is unfinished -- covers
         // that leg, and this call would only re-derive the same guarded
         // removal the first attempt already proved.
-        storage.delete_project_conversation(id).map_err(|e| {
-            format!("Project was deleted, but Conversation cleanup is pending: {e}")
-        })?;
-        storage
-            .clear_project_conversation_deletion_pending(id)
-            .map_err(|e| {
-                format!(
-                    "Project was deleted and Conversation cleanup completed, but its pending \
-                 cleanup record remains: {e}"
-                )
-            })?;
+        let conversation_cleanup = storage
+            .delete_project_conversation(id)
+            .map_err(|e| format!("Project was deleted, but Conversation cleanup is pending: {e}"))
+            .and_then(|_| {
+                storage
+                    .clear_project_conversation_deletion_pending(id)
+                    .map_err(|e| {
+                        format!(
+                            "Project was deleted and Conversation cleanup completed, but its \
+                             pending cleanup record remains: {e}"
+                        )
+                    })
+            });
+        if let Err(message) = conversation_cleanup {
+            return Err(match removal_unconfirmed {
+                Some(unconfirmed) => format!("{unconfirmed}. {message}"),
+                None => message,
+            });
+        }
     }
 
     drop(tasks_w);
+    if let Some(message) = removal_unconfirmed {
+        return Err(message);
+    }
     // `true` means something durable left: the Project, or its Task records
     // (whose Project can already be absent from an earlier committed
-    // attempt). A later retry of exactly this Project therefore answers
+    // attempt), and that removal is confirmed durable or the filesystem cannot
+    // confirm it. A failed confirmation is the error above. A later retry of exactly this Project therefore answers
     // `false` -- that is the retry having nothing left to do, not a claim
     // that the first answer was wrong.
     Ok(removed || had_tasks)
@@ -2052,6 +2080,7 @@ pub(crate) mod tests {
             storage.save_config(&AppConfig::default()).unwrap();
             let project = make_test_project(Uuid::new_v4());
             let id = project.id;
+            let conversation = storage.create_primary_conversation(id).unwrap();
             let task = board_task(id);
             let tasks_file = board_tasks_file(id, &storage);
             storage.save_project_tasks(id, std::slice::from_ref(&task)).unwrap();
@@ -2067,13 +2096,22 @@ pub(crate) mod tests {
             let projects = RwLock::new(HashMap::from([(id, project)]));
 
             let _fault = fault::fail_at_file(Stage::SyncDirectory, kind, "tasks");
-            assert!(
-                delete_project_committed(&projects, &tasks, &storage, None, None, id)
-                    .await
-                    .unwrap()
-            );
+            let result = delete_project_committed(&projects, &tasks, &storage, None, None, id).await;
+            let pending = storage.paths().pending_project_tasks_deletion_file(id).exists();
+            if kind == std::io::ErrorKind::Unsupported {
+                assert_eq!(result, Ok(true));
+                assert!(!pending, "no later try could confirm more");
+            } else {
+                let message = result.expect_err("an unconfirmed removal is not a completed one");
+                assert!(message.contains("not confirmed durable"), "{message}");
+                assert!(pending, "the next start must retry the removal");
+            }
 
             assert!(!tasks_file.exists());
+            assert!(!projects.read().await.contains_key(&id));
+            assert!(tasks.read().await.is_empty(), "{kind:?}");
+            assert!(!storage.paths().conversation_file(conversation.id).exists(), "{kind:?}");
+            assert!(!storage.paths().pending_project_conversation_deletion_file(id).exists());
 
             // A power loss undoes the unlink, and the next start reads the board.
             std::fs::write(&tasks_file, board_bytes).unwrap();

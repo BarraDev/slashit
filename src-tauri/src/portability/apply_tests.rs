@@ -1581,9 +1581,16 @@ async fn an_import_is_refused_until_setting_a_leftover_record_aside_is_confirmed
         assert!(target.projects.read().await.is_empty(), "{kind:?}");
     }
 
-    apply::apply(live(&target), &bytes, &checksum_of(&bytes))
+    let report = apply::apply(live(&target), &bytes, &checksum_of(&bytes))
         .await
         .expect("import once it can be confirmed");
+    // This attempt moved nothing, but the user has not been told yet.
+    let notices = report
+        .normalization
+        .iter()
+        .filter(|n| n.task_id == task_id && n.reason == "leftover_review_record_set_aside")
+        .count();
+    assert_eq!(notices, 1);
 
     let restarted = crate::config::Storage::with_paths(target.storage.paths().clone());
     assert!(restarted.load_review_record(task_id).unwrap().is_none());

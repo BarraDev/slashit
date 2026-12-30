@@ -3058,6 +3058,84 @@ mod published {
         assert_eq!(p.task().await.pending_republish, None);
     }
 
+    /// Store a review record for the approved tip and record what is told.
+    fn attach_record(p: &Pub) -> std::sync::Arc<crate::events::RecordingEventSink> {
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: p.landed.child_tip.clone(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        p.state.storage.save_review_record(p.task_id, &record).unwrap();
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        p.state.set_event_sink(sink.clone());
+        sink
+    }
+
+    /// The review record notices told so far.
+    fn record_notices(sink: &crate::events::RecordingEventSink) -> Vec<String> {
+        sink.recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .filter_map(|(_, message)| message.as_str().map(str::to_string))
+            .collect()
+    }
+
+    fn assert_one_unlinked_notice(p: &Pub, notices: &[String]) {
+        let [notice] = notices else {
+            panic!("one notice: {notices:?}");
+        };
+        assert!(
+            notice.contains(&format!("#{CHILD_NUMBER}"))
+                && notice.contains(&p.landed.child_tip)
+                && notice.contains(&local_tip(&p.landed)),
+            "{notice}"
+        );
+    }
+
+    /// The branch has an open pull request the Task has no saved link to: the
+    /// record of the replaced commit is reported for it all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restack_reports_the_review_record_for_an_unlinked_pull_request() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        p.state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&p.task_id)
+            .unwrap()
+            .pr_url = None;
+        let sink = attach_record(&p);
+
+        p.restack().await.expect("restack");
+
+        assert_one_unlinked_notice(&p, &record_notices(&sink));
+    }
+
+    /// Nothing is reported while the branch has no pull request. One found
+    /// while retargeting is reported for, even when the retarget then fails.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_retarget_still_reports_the_record_for_the_pull_request_it_found() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = pushed_without_pr(Spec::new(Landing::Squash)).await;
+        let sink = attach_record(&p);
+        {
+            let _hooks = crash_after(Stage::Pushed);
+            p.restack().await.expect_err("crash");
+        }
+        assert_eq!(record_notices(&sink), Vec::<String>::new());
+        p.open_a_pull_request();
+        // The mocked `gh pr edit` cannot write its base over a directory.
+        std::fs::remove_file(&p.base_file).unwrap();
+        std::fs::create_dir(&p.base_file).unwrap();
+
+        let error = p.restack().await.expect_err("the retarget fails");
+
+        assert!(error.contains("could not be retargeted"), "{error}");
+        assert_one_unlinked_notice(&p, &record_notices(&sink));
+    }
+
     /// A pull request opened after the approval was never part of
     /// it: nothing is pushed under it.
     #[tokio::test(flavor = "multi_thread")]

@@ -807,7 +807,8 @@ fn settled_from_unknown_of(record: &PrPublication) -> Option<String> {
     }
 }
 
-/// A commit [`publish_request`] found on its pull request's branch.
+/// A commit [`publish_request`] pushed to its pull request's branch, or found
+/// there.
 struct Landed {
     repo_dir: String,
     pr_url: String,
@@ -816,8 +817,8 @@ struct Landed {
 
 /// [`publish_request`], then tell the person when the published commit's pull
 /// request is not confirmed to carry the Task's review record. That is owed
-/// whenever the commit reached the branch, including when recording the outcome
-/// then failed.
+/// whenever the commit reached the branch, including when reading the remote
+/// back or recording the outcome then failed.
 async fn publish(
     state: &crate::AppState,
     task_id: Uuid,
@@ -1098,6 +1099,11 @@ async fn publish_request(
         write_publication(state, task_id, Some(&pending), &record).await.map_err(record_write_failure)?;
         return Ok(record);
     }
+    // A push that reported success put the commit on the branch, even when the
+    // read-back below fails and leaves the record pending.
+    if push.is_ok() {
+        *landed = Some(on_branch(&working_dir));
+    }
     let remote_read = refresh_push_branch(&working_dir, &branch, &push_url).await?;
     let remote_after = remote_head_of(&remote_read);
     let settled = classify_outcome(commit, remote_head.as_deref(), &remote_after, &push);
@@ -1109,6 +1115,7 @@ async fn publish_request(
         Vec::new()
     };
 
+    // A push that reported failure may still have landed.
     if settled == (PublicationState::Published {}) {
         *landed = Some(on_branch(&working_dir));
     }
@@ -1555,6 +1562,30 @@ mod orchestration {
         let error = result.expect_err("the outcome could not be recorded");
         assert!(error.contains("The push succeeded"), "{error}");
         assert_eq!(told.len(), 1, "{told:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_push_whose_remote_read_back_fails_still_reports_the_missing_record() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        // The hook runs in the bare repository once the branch has moved.
+        // Without its HEAD, the remote can no longer be read.
+        crate::test_helpers::write_executable(
+            &fx.remote.join("hooks").join("post-receive"),
+            "#!/bin/sh\nmv HEAD HEAD.hidden\n",
+        );
+
+        let (result, told) = publish_with_record(&fx, &c1, &c1).await;
+
+        result.expect_err("the remote could not be read back");
+        assert_eq!(fx.record().await.unwrap().state, PublicationState::Pending {});
+        std::fs::rename(fx.remote.join("HEAD.hidden"), fx.remote.join("HEAD")).unwrap();
+        assert_eq!(fx.remote_head().as_deref(), Some(c1.as_str()), "the push itself landed");
+        let [notice] = told.as_slice() else {
+            panic!("one notice: {told:?}");
+        };
+        assert!(notice.contains(PR) && notice.contains("Add it by hand"), "{notice}");
     }
 
     #[tokio::test]

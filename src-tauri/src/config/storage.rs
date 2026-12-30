@@ -46,6 +46,21 @@ impl std::fmt::Display for UnreadableTasksFile {
 
 impl std::error::Error for UnreadableTasksFile {}
 
+/// What is known about the durability of removed Task board files.
+#[derive(Debug)]
+#[must_use = "a removal whose sync failed still owes its cleanup"]
+pub enum TaskFilesRemoval {
+    /// Every directory was synchronized: the boards cannot come back.
+    Confirmed,
+    /// A filesystem cannot synchronize a directory. The removal is accepted as
+    /// complete, although a power loss could restore the board: no later try
+    /// can confirm more, so a kept cleanup record would stay on every start.
+    /// Review records are kept, because a restored board names their Tasks.
+    Unsupported,
+    /// Synchronizing a directory failed. The cleanup is still owed.
+    SyncFailed(std::io::Error),
+}
+
 /// A Task board the last load could not read, as the application reports it.
 ///
 /// It comes from the same inspection that decides whether a save may replace
@@ -413,6 +428,17 @@ pub struct ImportRecord {
     pub problem: Option<String>,
 }
 
+/// What [`Storage::set_aside_review_record`] found for a Task id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewRecordSetAside {
+    /// This call moved a record.
+    Moved,
+    /// No record to move, but an earlier call set one aside and it is still kept.
+    PreviouslySetAside,
+    /// No record, current or set aside.
+    Absent,
+}
+
 /// Whether a record of `task_id` was set aside in `dir` before.
 fn has_set_aside_record(dir: &std::path::Path, task_id: Uuid) -> Result<bool> {
     let entries = match fs::read_dir(dir) {
@@ -551,12 +577,12 @@ impl Storage {
 
     /// Keep a record left behind for `task_id` from being read as the record of
     /// a new Task with that id: rename it, without deleting or replacing
-    /// anything. Returns whether this call moved one.
+    /// anything.
     ///
     /// Fails unless the rename is confirmed to survive a power loss, which
     /// could otherwise give the record back to the new Task. That also covers a
     /// record an earlier attempt moved without confirming it.
-    pub fn set_aside_review_record(&self, task_id: Uuid) -> Result<bool> {
+    pub fn set_aside_review_record(&self, task_id: Uuid) -> Result<ReviewRecordSetAside> {
         let path = self.paths.review_record_file(task_id);
         let aside = self.paths.orphaned_review_record_file(task_id, Uuid::new_v4());
         let moved = match fs::rename(&path, &aside) {
@@ -571,9 +597,13 @@ impl Storage {
             }
         };
         let dir = path.parent().context("The review record has no directory")?;
-        if !moved && !has_set_aside_record(dir, task_id)? {
-            return Ok(false);
-        }
+        let outcome = if moved {
+            ReviewRecordSetAside::Moved
+        } else if has_set_aside_record(dir, task_id)? {
+            ReviewRecordSetAside::PreviouslySetAside
+        } else {
+            return Ok(ReviewRecordSetAside::Absent);
+        };
         let synced = slashit_durable_fs::sync_directory(dir)
             .with_context(|| format!("Failed to synchronize {dir:?} after setting a review record aside"))?;
         anyhow::ensure!(
@@ -581,7 +611,7 @@ impl Storage {
             "A leftover review record was set aside in {dir:?}, but that cannot be confirmed to \
              survive a power loss"
         );
-        Ok(moved)
+        Ok(outcome)
     }
 
     /// Best effort: a record left behind belongs to no Task and is never read.
@@ -2120,30 +2150,53 @@ impl Storage {
     }
 
     /// Whether the removal of `board_files` is confirmed to survive a power
-    /// loss, so that data which only matters while a board names its Task may
-    /// be removed too. A directory that cannot be synchronized confirms
-    /// nothing. A missing legacy directory never held a board.
-    pub fn task_files_removal_confirmed(&self, board_files: &[PathBuf]) -> bool {
-        board_files.iter().all(|file| {
+    /// loss. Every directory is tried, and any failure outranks a directory
+    /// that cannot be synchronized. A missing legacy directory never held a
+    /// board; any other missing directory is a failure, because the board may
+    /// come back with it. [`TaskFilesRemoval::Unsupported`] is accepted as a
+    /// completed removal, although a power loss could restore the board.
+    pub fn task_files_removal_confirmed(&self, board_files: &[PathBuf]) -> TaskFilesRemoval {
+        let mut unsupported = false;
+        let mut failed = None;
+        for file in board_files {
             let Some(dir) = file.parent() else {
-                return false;
+                failed.get_or_insert_with(|| {
+                    std::io::Error::other(format!("{} has no containing directory", file.display()))
+                });
+                continue;
             };
             match slashit_durable_fs::sync_directory(dir) {
-                Ok(sync) => sync == slashit_durable_fs::DirectorySync::Synced,
+                Ok(slashit_durable_fs::DirectorySync::Synced) => {}
+                Ok(slashit_durable_fs::DirectorySync::Unsupported) => unsupported = true,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && dir == self.paths.legacy_tasks_dir() => {}
                 Err(error) => {
-                    error.kind() == std::io::ErrorKind::NotFound
-                        && dir == self.paths.legacy_tasks_dir()
+                    failed.get_or_insert_with(|| {
+                        std::io::Error::new(
+                            error.kind(),
+                            format!("failed to synchronize {}: {error}", dir.display()),
+                        )
+                    });
                 }
             }
-        })
+        }
+        match failed {
+            Some(error) => TaskFilesRemoval::SyncFailed(error),
+            None if unsupported => TaskFilesRemoval::Unsupported,
+            None => TaskFilesRemoval::Confirmed,
+        }
     }
 
     /// [`Self::delete_task_files`], then the review records of the Tasks those
     /// files held, once their removal is confirmed. The Tasks are read from the
     /// files because memory need not hold all of them. An unreadable file names
-    /// none, so its Tasks' records stay. Returns whether the removal was
-    /// confirmed.
-    pub fn delete_task_files_and_review_records(&self, board_files: &[PathBuf]) -> Result<bool> {
+    /// none, so its Tasks' records stay. The caller keeps the pending cleanup
+    /// record on [`TaskFilesRemoval::SyncFailed`] only.
+    pub fn delete_task_files_and_review_records(
+        &self,
+        board_files: &[PathBuf],
+    ) -> Result<TaskFilesRemoval> {
         let held: Vec<Uuid> = board_files
             .iter()
             .filter_map(|file| match Self::inspect_tasks_file(file) {
@@ -2154,13 +2207,13 @@ impl Storage {
             .map(|task| task.id)
             .collect();
         self.delete_task_files(board_files)?;
-        let confirmed = self.task_files_removal_confirmed(board_files);
-        if confirmed {
+        let removal = self.task_files_removal_confirmed(board_files);
+        if matches!(removal, TaskFilesRemoval::Confirmed) {
             for task_id in held {
                 self.delete_review_record(task_id);
             }
         }
-        Ok(confirmed)
+        Ok(removal)
     }
 
     /// The files that may hold this project's board: its routed `tasks.toml`
@@ -2952,6 +3005,44 @@ mod tests {
         fs::write(&path, b"tasks = [ not toml").unwrap();
         assert!(storage.save_project_tasks(project_id, &in_memory).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"tasks = [ not toml");
+    }
+
+    #[test]
+    fn a_failed_board_directory_sync_outranks_one_that_is_unsupported() {
+        use slashit_durable_fs::{fault, Stage};
+        let (storage, temp) = create_test_storage();
+        let file_in = |name: &str| {
+            let dir = temp.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir.join(TASKS_FILE)
+        };
+        let files = [file_in("a"), file_in("b")];
+        assert!(matches!(storage.task_files_removal_confirmed(&files), TaskFilesRemoval::Confirmed));
+
+        use std::io::ErrorKind::{Other, Unsupported};
+        for order in [[Unsupported, Other], [Other, Unsupported]] {
+            let _fault = fault::fail_in_order(&order.map(|kind| (Stage::SyncDirectory, kind, 0)));
+            assert!(
+                matches!(storage.task_files_removal_confirmed(&files), TaskFilesRemoval::SyncFailed(_)),
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_missing_legacy_board_directory_confirms_the_removal() {
+        let (storage, temp) = create_test_storage();
+        let legacy = storage.legacy_tasks_path(Uuid::new_v4());
+        assert!(!legacy.parent().unwrap().exists());
+        assert!(matches!(
+            storage.task_files_removal_confirmed(std::slice::from_ref(&legacy)),
+            TaskFilesRemoval::Confirmed
+        ));
+        let routed = temp.path().join("missing").join(TASKS_FILE);
+        assert!(matches!(
+            storage.task_files_removal_confirmed(&[routed, legacy]),
+            TaskFilesRemoval::SyncFailed(_)
+        ));
     }
 
     #[test]

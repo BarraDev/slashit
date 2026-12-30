@@ -51,7 +51,8 @@ Changed, and reported in `normalization`:
 - An async-safety review record still on this computer under an imported Task id
   is not in the bundle. It is renamed to `<id>.<random>.orphaned` beside the
   records, never attached to the imported Task and never deleted. Reported as
-  `leftover_review_record_set_aside`, by apply only.
+  `leftover_review_record_set_aside`, by apply only. The file is kept, so a retry
+  or a later import of the same Task id reports it again.
 
 Kept as records, not verified: QA sign-off, review decisions and the timeline.
 They show what the exporting instance recorded. They confer no authority,

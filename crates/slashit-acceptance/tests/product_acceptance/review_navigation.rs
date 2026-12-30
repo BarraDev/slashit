@@ -4,6 +4,8 @@
 //! The drawer's previous and next controls walk the Human Review column in
 //! board order. A move that would discard an unsent GitHub issue address is
 //! refused: the address stays in its field and the open Task does not change.
+//! Closing the drawer or editing the Task is refused the same way, until the
+//! person discards the address explicitly.
 //! Moving decides nothing: no Task is approved, moved or published by it.
 //! Across each move the drawer keeps its order: Output, then Changes, then
 //! Activity.
@@ -17,6 +19,9 @@ const STEP_PREVIOUS: &str = "[data-testid=\"task-drawer-review-previous\"]";
 const STEP_NEXT: &str = "[data-testid=\"task-drawer-review-next\"]";
 const STEP_POSITION: &str = "[data-testid=\"task-drawer-review-position\"]";
 const STEP_BLOCKED: &str = "[data-testid=\"task-drawer-review-unsaved\"]";
+const LEAVE_BLOCKED: &str = "[data-testid=\"task-drawer-leave-unsaved\"]";
+const DISCARD: &str = "[data-testid=\"task-drawer-discard\"]";
+const CLOSE: &str = "[data-testid=\"task-drawer-close\"]";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drawer_steps_through_human_review_and_refuses_to_drop_an_unsent_issue_address() {
@@ -146,6 +151,77 @@ async fn step_through_the_column(driver: &WebDriver, repository: &GitFixture) ->
             bail!("stepping recorded {entries} review decision(s) on {id}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drawer_with_an_unsent_issue_address_closes_or_edits_only_after_an_explicit_discard() {
+    let context = TestContext::new("drawer_unsent_text").expect("harness setup");
+    let outcome = leaving_journey(&context).await;
+    context.finish(outcome);
+}
+
+async fn leaving_journey(context: &TestContext) -> Result<()> {
+    let root = context.state().path().to_path_buf();
+    let repository = GitFixture::create(&root.join("fixture-repo"))?;
+    let session = context.start_session("drawer-unsent-text").await?;
+    let outcome = leave_with_unsent_text(session.driver(), &repository).await;
+    context
+        .close_session_with(session, "drawer-unsent-text", outcome)
+        .await
+}
+
+async fn leave_with_unsent_text(driver: &WebDriver, repository: &GitFixture) -> Result<()> {
+    ui::assert_frontend_is_real(driver).await?;
+    let Prerequisites { project_id, task_id, title } =
+        create_prerequisites(driver, repository, "Unsent text", "Never runs.").await?;
+    open_board(driver, &project_id).await?;
+
+    // Each way out starts from a fresh drawer, so an alert left by an earlier
+    // one cannot stand in for it.
+    for way in ["Escape", "the overlay", "the close button", "Edit"] {
+        open_drawer(driver, &task_id, &title).await?;
+        type_address(driver, ISSUE_URL).await?;
+        match way {
+            "Escape" => ui::visible(driver, INPUT).await?.send_keys(Key::Escape).await?,
+            "the overlay" => {
+                let pressed = page(
+                    driver,
+                    "const backdrop = document.querySelector('[data-testid=\"task-drawer-overlay\"]').firstElementChild; \
+                     if (backdrop.matches('[data-testid=\"task-drawer\"]')) { return false; } \
+                     backdrop.click(); return true;",
+                    vec![],
+                )
+                .await?;
+                if pressed != Value::Bool(true) {
+                    bail!("the drawer has no overlay to press");
+                }
+            }
+            "the close button" => click(driver, CLOSE, way).await?,
+            _ => click(driver, DRAWER_EDIT, way).await?,
+        }
+        ui::visible(driver, LEAVE_BLOCKED)
+            .await
+            .with_context(|| format!("{way} was not refused while an issue address was unsent"))?;
+        expect_open(driver, &task_id, &title).await?;
+        let typed = ui::visible(driver, INPUT).await?.prop("value").await?;
+        if typed.as_deref() != Some(ISSUE_URL) {
+            bail!("the unsent issue address changed to {typed:?} after {way} was refused");
+        }
+
+        click(driver, DISCARD, "the discard action").await?;
+        let started = Instant::now();
+        while count(driver, TASK_DRAWER).await? != 0 {
+            if started.elapsed() > RENDER_DEADLINE {
+                bail!("discarding after {way} did not leave the drawer");
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+    // The last way out was Edit, so its discard opened the Task editor.
+    ui::visible(driver, "#task-ai-model")
+        .await
+        .context("discarding after Edit did not open the Task editor")?;
     Ok(())
 }
 

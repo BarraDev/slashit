@@ -155,6 +155,31 @@ async fn an_earlier_commits_record_is_not_relabelled_and_private_locations_are_r
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_private_repository_path_containing_a_newline_is_refused() {
+    let mut repo = RepoFixture::new();
+    let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");
+    let renamed = repo.checkout.with_file_name("private\ncheckout");
+    std::fs::rename(&repo.checkout, &renamed).expect("rename checkout");
+    repo.checkout = renamed;
+    let (app, id, _tmp) = seeded(&repo).await;
+
+    let path = repo.checkout.to_str().unwrap();
+    let text = complete().replacen("stated", &format!("stated\nsee {path} for more"), 1);
+    let refusal = attach_task_review_record(
+        GuiMutation::untracked(),
+        app.state(),
+        id.to_string(),
+        tip,
+        text,
+    )
+    .await
+    .expect_err("private location");
+    assert!(refusal.starts_with("Line 2 "), "{refusal}");
+    assert!(refusal.contains(&format!("private location, \"{path}\"")), "{refusal}");
+    assert!(attached(&app, id).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_owned_task_takes_no_record() {
     let repo = RepoFixture::new();
     let tip = repo.seed_task_branch_and_dirty_unrelated_checkout("task-branch");

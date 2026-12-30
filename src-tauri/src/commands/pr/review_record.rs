@@ -20,14 +20,15 @@ const BODY_LIMIT: usize = 65_536;
 /// Told to the person when a record is not confirmed in a pull request.
 const OMITTED_EVENT: &str = "pr-review-record-omitted";
 
-/// The first line of the record that names a private location of the repository
-/// it would be published from, counted from 1, and the text that matched.
+/// The first private location the record names, of the repository it would be
+/// published from: the line it starts on, counted from 1, and the text that
+/// matched.
 fn private_location(record: &ReviewRecord, repo_dir: &str, task: &Task) -> Option<(usize, String)> {
     let markers = description::private_markers(repo_dir, task);
-    record.text.lines().enumerate().find_map(|(index, line)| {
-        let found = markers.iter().filter(|m| line.contains(m.as_str()));
-        found.max_by_key(|m| m.len()).map(|m| (index + 1, m.clone()))
-    })
+    // Searched as a whole, since a path may itself contain a newline.
+    let found = markers.iter().filter_map(|m| record.text.find(m.as_str()).map(|at| (at, m)));
+    let (at, marker) = found.min_by_key(|(at, m)| (*at, std::cmp::Reverse(m.len())))?;
+    Some((record.text[..at].matches('\n').count() + 1, marker.clone()))
 }
 
 /// The new pull request's description with the record, or why it is left out.
@@ -66,6 +67,9 @@ async fn read_published(repo_dir: &str, pr_url: &str) -> Result<PublishedBody, S
 /// Tell the person when the pull request is not confirmed to carry the Task's
 /// record at the record's commit. Silent when the Task has no record, or when
 /// the pull request is read back at that commit with the record's section.
+///
+/// `pr_url` may also be `#<number>`, for a pull request of `repo_dir`'s
+/// repository that the Task has no saved link to.
 ///
 /// `published` is the commit this request put on the branch, when it did, and
 /// `left_out` is why a new pull request was not sent the record.

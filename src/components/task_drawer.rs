@@ -78,7 +78,7 @@ fn review_neighbour(tasks: &[Task], current: Uuid, step: ReviewStep) -> Option<U
     }
 }
 
-/// Whether the drawer holds unsent text that a step to another Task would
+/// Whether the drawer holds unsent text that leaving this Task would
 /// discard: the Request Changes draft, an unattached review record or the
 /// GitHub issue address being typed.
 fn drawer_holds_unsaved_text(review_draft: bool, record_draft: bool, issue_address: &str) -> bool {
@@ -91,6 +91,20 @@ fn review_step(tasks: &[Task], current: Uuid, step: ReviewStep, unsaved: bool) -
         Some(_) if unsaved => StepOutcome::Unsaved,
         Some(id) => StepOutcome::Open(id),
     }
+}
+
+/// A way out of the drawer that would discard the text it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    Close,
+    Edit,
+}
+
+/// Whether the drawer may be left now. While it holds unsent text the request
+/// is kept in `held` instead, for the person to discard the text or stay.
+fn may_leave(held: &mut Option<Leave>, leave: Leave, unsaved: bool) -> bool {
+    *held = unsaved.then_some(leave);
+    !unsaved
 }
 
 /// Previous and next Human Review Tasks, reached without closing the drawer.
@@ -554,11 +568,9 @@ pub fn TaskDrawer(
         }
     };
 
-    let close = move |_| on_close.run(());
-
-    // Unsent text a step to another Task would discard: the Human Review
-    // draft, the review record and the GitHub issue address being typed. A
-    // step is blocked while any holds text.
+    // Unsent text that leaving this Task would discard: the Human Review
+    // draft, the review record (also while it is being attached) and the
+    // GitHub issue address being typed. Every way out is held while any is.
     let review_unsaved = RwSignal::new(false);
     let record_unsaved = RwSignal::new(false);
     let issue_address = RwSignal::new(String::new());
@@ -576,6 +588,32 @@ pub fn TaskDrawer(
         }
     });
 
+    let leave_now = move |leave: Leave| match leave {
+        Leave::Close => on_close.run(()),
+        Leave::Edit => {
+            if let Some(t) = task.get_untracked() {
+                on_edit.run(t);
+            }
+        }
+    };
+    let held_leave = RwSignal::new(None::<Leave>);
+    let request_leave = move |leave: Leave| {
+        let unsaved = unsaved.get_untracked();
+        if held_leave.try_update(|held| may_leave(held, leave, unsaved)).unwrap_or(false) {
+            leave_now(leave);
+        }
+    };
+    let request_close = Callback::new(move |()| request_leave(Leave::Close));
+    // A held request ends once nothing is unsaved, or once the Task can no
+    // longer be edited, so it cannot come back with a later draft.
+    Effect::new(move |_| {
+        let editable = actions.get().edit;
+        let unsaved = unsaved.get();
+        if held_leave.get().is_some_and(|leave| !unsaved || (leave == Leave::Edit && !editable)) {
+            held_leave.set(None);
+        }
+    });
+
     // Focus the drawer when it opens, so Escape closes it without a click.
     let drawer_ref = NodeRef::<leptos::html::Aside>::new();
     Effect::new(move |_| {
@@ -585,13 +623,13 @@ pub fn TaskDrawer(
     });
     let on_keydown = move |e: leptos::ev::KeyboardEvent| {
         if e.key() == "Escape" {
-            on_close.run(());
+            request_close.run(());
         }
     };
 
     view! {
         <div class="fixed inset-0 z-40 flex justify-end" data-testid="task-drawer-overlay">
-            <div class="absolute inset-0 bg-black/40" on:click=close></div>
+            <div class="absolute inset-0 bg-black/40" on:click=move |_| request_close.run(())></div>
             <aside
                 node_ref=drawer_ref
                 data-testid="task-drawer"
@@ -611,9 +649,27 @@ pub fn TaskDrawer(
                         <div class="p-6 text-sm text-white/50">"This task no longer exists."</div>
                     }.into_any(),
                     Some(t) => view! {
-                        <DrawerHeader task=t.clone() badge=badge on_close=on_close />
+                        <DrawerHeader task=t.clone() badge=badge on_close=request_close />
                     }.into_any(),
                 }}
+
+                {move || held_leave.get().map(|leave| view! {
+                    <div data-testid="task-drawer-leave-unsaved" role="alert" class="mx-5 mt-3 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] p-3 space-y-2 text-xs text-amber-200">
+                        <p>
+                            "Text here is not sent yet (a Request Changes draft, a review record or a GitHub issue address), or a review record is still being attached. Nothing was discarded. Discarding does not stop an attach already under way."
+                        </p>
+                        <button
+                            data-testid="task-drawer-discard"
+                            class="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-300 hover:bg-red-500/25"
+                            on:click=move |_| leave_now(leave)
+                        >
+                            {match leave {
+                                Leave::Close => "Discard and close",
+                                Leave::Edit => "Discard and edit",
+                            }}
+                        </button>
+                    </div>
+                })}
 
                 <ReviewStepper task_id=task_id tasks=tasks on_open=on_open unsaved=unsaved />
 
@@ -711,11 +767,7 @@ pub fn TaskDrawer(
                             <button
                                 data-testid="task-drawer-edit"
                                 class="px-3 py-1.5 rounded-lg text-sm bg-white/5 text-white/70 hover:bg-white/10"
-                                on:click=move |_| {
-                                    if let Some(t) = task.get_untracked() {
-                                        on_edit.run(t);
-                                    }
-                                }
+                                on:click=move |_| request_leave(Leave::Edit)
                             >
                                 "Edit"
                             </button>
@@ -1323,6 +1375,21 @@ mod tests {
         assert!(drawer_holds_unsaved_text(true, false, ""));
         assert!(drawer_holds_unsaved_text(false, false, "o/r"));
         assert!(drawer_holds_unsaved_text(false, true, ""));
+    }
+
+    #[test]
+    fn leaving_with_unsent_text_is_held_until_nothing_is_unsaved() {
+        for leave in [Leave::Close, Leave::Edit] {
+            let mut held = None;
+            assert!(!may_leave(&mut held, leave, true));
+            assert_eq!(held, Some(leave));
+            assert!(may_leave(&mut held, leave, false));
+            assert_eq!(held, None);
+        }
+        // The latest request is the one the discard action carries out.
+        let mut held = Some(Leave::Edit);
+        assert!(!may_leave(&mut held, Leave::Close, true));
+        assert_eq!(held, Some(Leave::Close));
     }
 
     /// A Human Review Task whose run record says `run_mode`, configured as

@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 use crate::commands::project::{get_default_agent_config, try_persist_projects};
 use crate::config::paths::StateLocation;
-use crate::config::{adopt_published, ImportRecord, Storage};
+use crate::config::{adopt_published, ImportRecord, ReviewRecordSetAside, Storage};
 use crate::domain::{
     AgentConfig, HumanReviewRecord, NewTask, Project, ProjectScope, Repository, Task, TaskStatus,
 };
@@ -167,11 +167,16 @@ pub async fn apply(
     // in the bundle, so the imported Task must not show it.
     for task in &tasks {
         match live.storage.set_aside_review_record(task.id) {
-            Ok(false) => {}
-            Ok(true) => normalization.push(Normalization {
-                task_id: task.id,
-                reason: "leftover_review_record_set_aside",
-            }),
+            Ok(ReviewRecordSetAside::Absent) => {}
+            // An earlier attempt may have moved the record and then failed, so
+            // its notice was never shown. The file is kept, so a later import of
+            // the same Task id reports it again.
+            Ok(ReviewRecordSetAside::Moved | ReviewRecordSetAside::PreviouslySetAside) => {
+                normalization.push(Normalization {
+                    task_id: task.id,
+                    reason: "leftover_review_record_set_aside",
+                })
+            }
             Err(e) => return Err(ApplyError::Failed(format!("{e:#}, so nothing was imported"))),
         }
     }

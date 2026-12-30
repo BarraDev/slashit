@@ -717,6 +717,15 @@ async fn approved_tip_note(repo: &Path, backup: &str, previous_tip: &str) -> Str
     }
 }
 
+/// What [`advance_steps`] established, kept also when a later step fails.
+struct Progress {
+    /// The restacked commit, once origin is known to hold it.
+    landed: Option<String>,
+    /// The branch's pull request: the one the restack was approved for, or an
+    /// open one found while retargeting.
+    pr_number: Option<u64>,
+}
+
 /// [`advance_steps`], then tell the person when the restacked commit's pull
 /// request is not confirmed to carry the Task's review record. That is owed
 /// whenever origin holds the commit, including when a later step then failed.
@@ -727,34 +736,39 @@ async fn advance(
     pending: PendingRepublish,
     reservation: &Option<crate::queue::PrHelperLease>,
 ) -> Result<RepublishOutcome, String> {
-    let mut landed = None;
-    let outcome = advance_steps(state, task_uuid, ctx, pending, reservation, &mut landed).await;
-    if let Some(commit) = landed {
-        let pr_url = state
+    let mut progress = Progress {
+        landed: None,
+        pr_number: pending.pr_number,
+    };
+    let outcome = advance_steps(state, task_uuid, ctx, pending, reservation, &mut progress).await;
+    if let Some(commit) = progress.landed {
+        let linked = state
             .task
             .tasks
             .read()
             .await
             .get(&task_uuid)
             .and_then(|task| pr_url_for_task(task).ok());
-        if let Some(pr_url) = pr_url {
+        // A Task with no saved link can still have a pull request, known only
+        // by its number, which `gh` takes as `#<number>`.
+        let pr = linked.or_else(|| progress.pr_number.map(|number| format!("#{number}")));
+        if let Some(pr) = pr {
             let dir = &ctx.working_dir;
-            review_record::report(state, task_uuid, dir, &pr_url, Some(&commit), None).await;
+            review_record::report(state, task_uuid, dir, &pr, Some(&commit), None).await;
         }
     }
     outcome
 }
 
 /// Carry a pending restack as far as it can go from what is actually in the
-/// repository, and finish it. `landed` is set to the restacked commit once
-/// origin is known to hold it.
+/// repository, and finish it, noting in `progress` what is known on the way.
 async fn advance_steps(
     state: &crate::AppState,
     task_uuid: Uuid,
     ctx: &Context,
     mut pending: PendingRepublish,
     reservation: &Option<crate::queue::PrHelperLease>,
-    landed: &mut Option<String>,
+    progress: &mut Progress,
 ) -> Result<RepublishOutcome, String> {
     // Before any rewrite, backup ref or push, for an initial and a resumed
     // restack alike. Discard does not come through here and stays available.
@@ -925,7 +939,7 @@ async fn advance_steps(
                 // other answer, or a failed read, says nothing either way.
                 return Err(match pushed_branch_head(&ctx.working_dir, branch).await {
                     Ok(Some(head)) if head == rewritten => {
-                        *landed = Some(rewritten.clone());
+                        progress.landed = Some(rewritten.clone());
                         format!(
                             "The push of {branch} reported a failure ({failure}), but origin is \
                              at {rewritten}. The restack's record is kept; run it again to finish."
@@ -964,7 +978,7 @@ async fn advance_steps(
             ));
         }
     }
-    *landed = Some(rewritten.clone());
+    progress.landed = Some(rewritten.clone());
     #[cfg(test)]
     crash_after(Stage::Pushed)?;
 
@@ -980,6 +994,7 @@ async fn advance_steps(
                 .filter(|_| found.state.as_deref() == Some("OPEN"))
         }
     };
+    progress.pr_number = number;
     if let Some(number) = number {
         converge_pr_base(&ctx.working_dir, number, branch, &pending.default_branch).await?;
     }
