@@ -1285,7 +1285,17 @@ pub async fn analyze_pr_comments(
     if let (Some(stored), Some(branch), None) =
         (stored_plan.as_mut(), task.branch_name.as_deref(), residue)
     {
-        adopt_committed_fixes(&working_dir, branch, stored).await;
+        let searched = match adopt_committed_fixes(&working_dir, branch, stored).await {
+            Ok(_) => settle_lost_fixes(&working_dir, stored).await,
+            Err(e) => Err(e),
+        };
+        searched.map_err(|e| {
+            format!(
+                "Re-analysis refused: fixes already made may be in a commit that was not \
+                 recorded, and the task branch could not be searched for it ({e}). Nothing was \
+                 changed. Re-analyze to try again."
+            )
+        })?;
     }
     // Held whichever pull request the stored plan was for: the branch is the same.
     let recovered_commits =
@@ -3121,7 +3131,7 @@ pub async fn address_pr_review_inner(
     // stop or a refused launch leaves the others the completed fixes they are.
     // What the pull request holds is read first, into a copy: a fix taken back there
     // since the review was opened is made again by this Apply, not only by the next.
-    let remade: Vec<usize> = if options.remake_unproven {
+    let mut remade: Vec<usize> = if options.remake_unproven {
         let mut observed = updated_plan.clone();
         read_pull_request_fixes(&working_dir, &task, &mut observed, None, Some(&cancel_rx)).await;
         approved_indices
@@ -3134,9 +3144,57 @@ pub async fn address_pr_review_inner(
     };
     // A commit whose record was lost is found again, not made again. An open
     // scope record says the checkout is unsettled, so nothing is read from it.
-    if !options.dry_run && task.review_fix_residue.is_none() {
+    let record_open = task.review_fix_residue.is_some()
+        || ledger
+            .tasks
+            .read()
+            .await
+            .get(&task.id)
+            .is_some_and(|t| t.review_fix_residue.is_some());
+    // What the summary says of fixes that no longer wait for a commit.
+    let mut settled_note: Option<String> = None;
+    if !options.dry_run && !record_open {
         if let Some(branch) = task.branch_name.as_deref() {
-            adopt_committed_fixes(&working_dir, branch, &mut updated_plan).await;
+            let searched = match adopt_committed_fixes(&working_dir, branch, &mut updated_plan).await {
+                Ok(_) => {
+                    let held_adopted = updated_plan.held_recovered_commits().len();
+                    settle_lost_fixes(&working_dir, &mut updated_plan)
+                        .await
+                        .map(|settled| (settled, held_adopted))
+                }
+                Err(e) => Err(e),
+            };
+            match searched {
+                Ok((settled, held_adopted)) if !settled.is_empty() => {
+                    let mut note = "the changes made by some review fixes are no longer \
+                                    in the task checkout as uncommitted edits, and no commit could \
+                                    be shown to be theirs, so they get no reply."
+                        .to_string();
+                    if updated_plan.held_recovered_commits().len() > held_adopted {
+                        note.push_str(
+                            " The task branch may hold them in a commit SlashIt did not make, so \
+                             Auto-push does not publish it. Review it and use Publish to PR.",
+                        );
+                    }
+                    if options.remake_unproven {
+                        remade.extend(settled.into_iter().filter(|idx| {
+                            approved_indices.contains(idx) && updated_plan.items[*idx].fix_may_be_remade()
+                        }));
+                    } else {
+                        note.push_str(
+                            " Applying again does not make them again unless \"Make unconfirmed \
+                             fixes again\" is ticked.",
+                        );
+                    }
+                    settled_note = Some(note);
+                }
+                Ok(_) => {}
+                // Nothing is given up on an answer that did not arrive.
+                Err(e) => eprintln!(
+                    "[pr-review] lost fix commits of task {} were not searched for: {e}",
+                    task.id
+                ),
+            }
         }
     }
 
@@ -3576,6 +3634,17 @@ pub async fn address_pr_review_inner(
     }
 
     let mut agent_summary = per_item_summaries.join("\n\n---\n\n");
+    if let Some(note) = settled_note {
+        progress(PrReviewProgress {
+            task_id: task_id_str.clone(),
+            kind: "nothing_to_commit".to_string(),
+            current: None,
+            total: None,
+            comment_id: None,
+            message: Some(note.clone()),
+        });
+        agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+    }
 
     let mut pushed = false;
     let mut push_branch_name: Option<String> = None;
@@ -3834,7 +3903,16 @@ pub async fn address_pr_review_inner(
                     // item's fix only if that item's own effect (what its
                     // agent changed) is still in it. Edits discarded or
                     // overwritten since leave the item unproven, and a
-                    // fix that left no effect to check never is.
+                    // fix that left no effect to check never is. An effect the
+                    // parent already holds was not brought by this commit: it is in
+                    // an earlier one SlashIt did not make for it, which is held.
+                    let parent = run_cmd(
+                        "git",
+                        &["--no-replace-objects", "rev-parse", &format!("{commit}^")],
+                        &working_dir,
+                    )
+                    .await
+                    .ok();
                     for &idx in uncommitted {
                         let item = &mut updated_plan.items[idx];
                         use crate::worktree::delivery::{effect_survives_in, Survival};
@@ -3850,6 +3928,27 @@ pub async fn address_pr_review_inner(
                             }
                             None => Survival::Absent,
                         };
+                        let inherited = match (&item.fix_effect, &parent) {
+                            (Some(e), Some(parent)) if verdict != Survival::Absent => {
+                                effect_survives_in(
+                                    &working_dir,
+                                    &e.before_tree,
+                                    &e.after_tree,
+                                    parent,
+                                )
+                                .await
+                                    == Survival::Present
+                            }
+                            _ => false,
+                        };
+                        if let (true, Some(parent)) = (inherited, &parent) {
+                            item.fix_effect = None;
+                            item.fix_test_evidence = None;
+                            if !updated_plan.recovered_commits.contains(parent) {
+                                updated_plan.recovered_commits.push(parent.clone());
+                            }
+                            continue;
+                        }
                         match verdict {
                             // Present, or it cannot be told (Git could not be
                             // asked, or another fix's edits make the position
@@ -4200,12 +4299,14 @@ const ADOPTION_DEPTH: &str = "50";
 /// Whether the plan holds a made fix with a recorded effect and no commit: its
 /// commit may have been made and its record lost.
 fn may_have_lost_commit(plan: &PrReviewPlan) -> bool {
-    plan.items.iter().any(|i| {
-        matches!(i.decision, PrReviewDecision::Fix)
-            && i.fix_done
-            && i.fix_commit.is_none()
-            && i.fix_effect.is_some()
-    })
+    plan.items.iter().any(lost_its_commit)
+}
+
+fn lost_its_commit(i: &PrReviewItem) -> bool {
+    matches!(i.decision, PrReviewDecision::Fix)
+        && i.fix_done
+        && i.fix_commit.is_none()
+        && i.fix_effect.is_some()
 }
 
 /// Names the commit of each fix whose edits were committed but whose commit was
@@ -4219,17 +4320,23 @@ fn may_have_lost_commit(plan: &PrReviewPlan) -> bool {
 /// later commit that merely still contains an earlier fix does not have that fix
 /// in its chain, so nothing is attributed by guess. The caller rules out an unresolved scope record. The item is marked
 /// `fix_commit_recovered`, so Auto-push does not publish what lies under it.
-async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrReviewPlan) -> bool {
+///
+/// `Err` when Git could not be asked: whether such a commit exists is then not known.
+async fn adopt_committed_fixes(
+    working_dir: &str,
+    branch: &str,
+    plan: &mut PrReviewPlan,
+) -> Result<bool, String> {
     use crate::worktree::delivery::{effect_survives_in, Survival};
     if !may_have_lost_commit(plan) {
-        return false;
+        return Ok(false);
     }
-    let Ok(git_dir) = git_read_dir(working_dir).await else { return false };
+    let git_dir = git_read_dir(working_dir).await?;
     let working_dir = git_dir.as_str();
     let reference = format!("refs/heads/{branch}");
     // The commits themselves, as they would be pushed: a replace ref or graft can show
     // another tree or parent in their place.
-    let Ok(listed) = crate::host_process::tokio_command(program("git"))
+    let listed = crate::host_process::tokio_command(program("git"))
         .args(["--no-replace-objects", "log", "--first-parent", "-n", ADOPTION_DEPTH])
         .args(["--format=%H %T", &reference, "--"])
         .env("GIT_GRAFT_FILE", crate::worktree::restack::NO_GRAFTS)
@@ -4237,16 +4344,17 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
         .kill_on_drop(true)
         .output()
         .await
-    else {
-        return false;
-    };
+        .map_err(|e| format!("the commits of the task branch could not be listed: {e}"))?;
     if !listed.status.success() {
-        return false;
+        return Err(format!(
+            "the commits of the task branch could not be listed: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
     }
     let listed = String::from_utf8_lossy(&listed.stdout);
     let history: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.trim().split_once(' ')).collect();
     let Some(&(tip, _)) = history.first() else {
-        return false;
+        return Err("the task branch has no commits".to_string());
     };
     let mut adopted = false;
     // Newest first, each commit beside its first parent.
@@ -4286,7 +4394,52 @@ async fn adopt_committed_fixes(working_dir: &str, branch: &str, plan: &mut PrRev
         }
         plan.recovered_commits = plan.held_recovered_commits();
     }
-    adopted
+    Ok(adopted)
+}
+
+/// Ends the wait of made fixes for a commit that will not come: no commit was found to be
+/// theirs ([`adopt_committed_fixes`] ran and answered), and a clean checkout holds none
+/// of their edits. The edits were removed, or a person committed them with others.
+/// Such a fix becomes unproven, and is made again only on request. Returns its items.
+///
+/// A change that may be in the branch is in a commit SlashIt did not make for it. The
+/// tip is then held like a recovered commit, so only a person publishes that history.
+///
+/// The caller rules out an unresolved scope record. While the checkout has edits, no fix
+/// is given up, as they may be its own.
+async fn settle_lost_fixes(
+    working_dir: &str,
+    plan: &mut PrReviewPlan,
+) -> Result<Vec<usize>, String> {
+    use crate::worktree::delivery::{checkout_snapshot, effect_survives_in, Survival};
+    if !may_have_lost_commit(plan) {
+        return Ok(Vec::new());
+    }
+    let git = ["--no-replace-objects", "rev-parse"];
+    let tip = run_cmd("git", &[git[0], git[1], "HEAD"], working_dir).await?;
+    let tree = run_cmd("git", &[git[0], git[1], "HEAD^{tree}"], working_dir).await?;
+    let clean = checkout_snapshot(working_dir).await? == tree;
+    let mut settled = Vec::new();
+    for idx in 0..plan.items.len() {
+        let item = &plan.items[idx];
+        if !lost_its_commit(item) {
+            continue;
+        }
+        let Some(effect) = &item.fix_effect else { continue };
+        let in_tip =
+            effect_survives_in(working_dir, &effect.before_tree, &effect.after_tree, &tip).await;
+        let may_be_in_tip =
+            in_tip == Survival::Present || (clean && in_tip == Survival::Unknown);
+        if may_be_in_tip && !plan.recovered_commits.contains(&tip) {
+            plan.recovered_commits.push(tip.clone());
+        }
+        if clean {
+            plan.items[idx].fix_effect = None;
+            plan.items[idx].fix_test_evidence = None;
+            settled.push(idx);
+        }
+    }
+    Ok(settled)
 }
 
 /// The effects that lead, each starting from the tree the previous one left,
@@ -5202,9 +5355,11 @@ async fn publication_history(working_dir: &str, plan: &PrReviewPlan, commit: &st
 /// marked as that ([`PrReviewItem::fix_unproven_on_pr`]), one whose commit was amended or
 /// rebased away is marked as that ([`PrReviewItem::fix_commit_off_branch`]), and only Apply or Sync
 /// decides that its proof is of no use.
+///
+/// It takes no [`GuiMutation`]: that would make a shutdown wait for its reads of the
+/// remote. The process admission is taken for the write alone.
 #[tauri::command]
 pub async fn reconcile_pr_review_fixes(
-    _gui: GuiMutation,
     state: tauri::State<'_, crate::AppState>,
     task_id: String,
 ) -> Result<Option<ReconciledPrReview>, String> {
@@ -5239,7 +5394,9 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
     plan.backfill_lifecycle_from_last_apply();
     if task.review_fix_residue.is_none() {
         if let Some(branch) = task.branch_name.as_deref() {
-            adopt_committed_fixes(&working_dir, branch, &mut plan).await;
+            if let Err(e) = adopt_committed_fixes(&working_dir, branch, &mut plan).await {
+                eprintln!("[pr-review] lost fix commits of task {task_uuid} were not searched for: {e}");
+            }
         }
     }
     let mut observed = plan.clone();
@@ -5318,6 +5475,11 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
     // A plan whose last write failed is in memory alone, so it is written again even
     // when this read changes nothing: success here says the plan is on disk.
     let to_record = settled != stored || state.storage.review_plan_save_owed(task_uuid);
+    // Held until the write is done, so a shutdown waits for it and none starts after.
+    let _admission = match state.executor.get() {
+        Some(executor) if to_record => Some(executor.admit_external_start()?),
+        _ => None,
+    };
     // With nothing to record no lease is needed, but the plan read before the
     // remote may be stale by now, and the caller shows what is returned here.
     let _lease = if !to_record {

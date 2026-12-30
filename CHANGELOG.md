@@ -98,6 +98,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a restart. Before, an earlier Apply could show it as completed.
 - The recovery panel no longer calls successful PR comment fixes that only wait
   for their commit unresolved.
+- A fix whose uncommitted edits were removed, or committed by hand with other edits,
+  no longer blocks Apply after the unresolved record is resolved. It is shown as
+  unconfirmed and can be made again. A commit that only inherited such a fix is not
+  recorded for it, and Auto-push does not publish the history that may hold it.
+- Analyzing again is refused when the task branch cannot be searched for a fix commit
+  whose record was lost. Before, the commit could be forgotten.
+- Closing SlashIt does not wait for PR Comment Review to read a slow remote.
+
+### Known issues
+
+- PR Comment Review does not record a finding's severity. Comments in threads that
+  GitHub reports as resolved or outdated are left out of the analysis, and that status
+  is not saved with a finding.
 
 ## [0.0.5]
 
