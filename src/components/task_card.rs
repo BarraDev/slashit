@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use leptos::prelude::*;
 use crate::components::attention::{AttentionChip, DeliveringChip};
+use crate::components::pending_requests::RequestChips;
 use crate::components::task_live::{project_run, RunBadge};
 use crate::models::{AgentStatus, AttentionReason, Task, TaskStatus, TaskCategory, TaskPriority, TaskPhase, QaStatus, ExternalRef, HumanReviewDecision};
 
@@ -249,6 +250,11 @@ pub fn TaskCard(
                 })
             }}
 
+            // What an agent is asking a person, each opening its request.
+            <div class="flex flex-wrap items-center gap-1.5 mb-2 empty:hidden">
+                <RequestChips task_id=task_id />
+            </div>
+
             // Badges row: Category + Priority (smaller, more subtle)
             <div class="flex items-center gap-1.5 mb-2.5">
                 <CategoryBadge category=task.category.clone() />
@@ -480,6 +486,9 @@ fn CompactTaskCardContent(
             <PriorityBadge priority=task.priority.clone() />
             {move || attention.get().map(|reason| view! { <AttentionChip reason=reason /> })}
             {move || badge.get().map(|badge| view! { <RunBadgeLabel badge=badge phase=phase.clone() pulse=run_pulses(Some(badge)) /> })}
+        </span>
+        <span class="flex flex-wrap items-center gap-1.5 empty:hidden">
+            <RequestChips task_id=task.id />
         </span>
     }
 }
@@ -753,6 +762,29 @@ mod compact_card_tests {
             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_rendered_card_shows_its_own_pending_request_in_both_densities() {
+        use crate::components::pending_requests::{tests::request, PendingRequests};
+        use leptos::tachys::view::RenderHtml;
+        for compact in [false, true] {
+            let owner = leptos::reactive::owner::Owner::new();
+            owner.with(|| {
+                let pending = PendingRequests::new(RwSignal::new(None), Callback::new(|_| {}));
+                provide_context(pending);
+                let card = || view! { <TaskCard task=task("Asked", "human_review", "high") compact=compact /> }.to_html();
+                let chip = format!("data-request-id=\"{}\"", uuid::Uuid::from_u128(5));
+
+                pending.replace(vec![request(7, 5, "open_pr", "pending"), request(8, 6, "approve", "pending")]);
+                let html = card();
+                assert!(html.contains(&chip), "{html}");
+                assert_eq!(html.matches("task-request-chip").count(), 1, "{html}");
+
+                pending.replace(Vec::new());
+                assert!(!card().contains("task-request-chip"));
+            });
+        }
     }
 
     #[test]

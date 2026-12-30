@@ -18,6 +18,8 @@ use crate::components::board_prefs::{
 };
 use crate::components::done_window::{self, DoneWindowFooter};
 use crate::components::task_list::TaskList;
+use crate::components::pending_requests::{reveal, AnswerQuestion, PendingRequests};
+use crate::services::agent_request_service::list_pending_review_questions;
 use crate::components::task_sort::{compare_tasks, TaskSort};
 use crate::components::task_search::{self, TaskSearch, TaskSearchToggle};
 use crate::components::attention::{attention_order, next_after, reveal_card, BoardAttention, Deliveries};
@@ -370,6 +372,25 @@ pub fn Kanban(
 
     // The task whose drawer is open, if any.
     let drawer_task = RwSignal::new(None::<Uuid>);
+    // Agent requests and questions waiting for a person. A chip opens the
+    // drawer on one.
+    let focused_request = RwSignal::new(None::<Uuid>);
+    let pending_requests = PendingRequests::new(
+        focused_request,
+        Callback::new(move |task| drawer_task.set(Some(task))),
+    );
+    let focused_question = pending_requests.focused_question;
+    provide_context(pending_requests);
+    pending_requests.poll();
+    // Leaving the drawer's Task, however it happens, forgets the request.
+    Effect::new(move |previous: Option<Option<Uuid>>| {
+        let open = drawer_task.get();
+        if previous.is_some_and(|before| before.is_some() && before != open) {
+            focused_request.set(None);
+            focused_question.set(None);
+        }
+        open
+    });
 
     // Board or List, Detailed or Compact cards: kept across reloads.
     let board_prefs = BoardPrefs::load();
@@ -686,6 +707,54 @@ pub fn Kanban(
         }
     });
 
+    // Answering a question opens PR review on the Task as the backend holds it
+    // now: the board's copy may predate the plan, and opening a Task without
+    // one analyzes it again. Whether it still waits is the backend's answer.
+    provide_context(AnswerQuestion(Callback::new({
+        let project_id = project_id.clone();
+        move |(task_id, comment_id): (Uuid, u64)| {
+            let project_id = project_id.clone();
+            let generation = pr_review_dialog.generation.get_untracked();
+            spawn_local(async move {
+                let read = async {
+                    let questions = list_pending_review_questions().await?;
+                    let tasks = crate::services::list_tasks(project_id).await?;
+                    Ok::<_, String>((questions, tasks))
+                }
+                .await;
+                // A late answer never replaces what the person moved on to.
+                if drawer_task.try_get_untracked() != Some(Some(task_id))
+                    || pr_review_dialog.generation.try_get_untracked() != Some(generation)
+                {
+                    return;
+                }
+                let (questions, tasks) = match read {
+                    Ok(read) => read,
+                    Err(e) => {
+                        toast::error(format!("Failed to open PR review: {}", e));
+                        return;
+                    }
+                };
+                let waiting = questions
+                    .iter()
+                    .any(|q| q.task_id == task_id && q.comment_id == comment_id);
+                let Some(task) = tasks.into_iter().find(|t| waiting && t.id == task_id) else {
+                    // The drawer says the question is no longer waiting.
+                    focused_question.set(Some(comment_id));
+                    pending_requests.refresh();
+                    return;
+                };
+                drawer_task.try_set(None);
+                on_analyze_pr_comments.try_run(task);
+                request_animation_frame(move || {
+                    reveal(format!(
+                        "[data-testid=\"pr-review-item\"][data-comment-id=\"{comment_id}\"]"
+                    ))
+                });
+            });
+        }
+    })));
+
     let on_private_email_pr_error = Callback::new({
         move |task: Task| {
             request_pr_push_recovery(
@@ -715,7 +784,12 @@ pub fn Kanban(
     let deliveries = Deliveries::get();
     let needs_you = Memo::new(move |_| {
         tasks_signal.with(|tasks| {
-            attention_order(tasks, column_rank, |id| deliveries.is_some_and(|d| d.in_flight(id)))
+            attention_order(
+                tasks,
+                column_rank,
+                |id| deliveries.is_some_and(|d| d.in_flight(id)),
+                |id| pending_requests.has(id),
+            )
         })
     });
     // The rail shows this project's count from here, so the two always agree.
@@ -1465,6 +1539,8 @@ fn PrReviewModal(
     // whose related comment hasn't been updated since the last apply.
     let item_visible = move |it: &PrReviewItem, p: &PrReviewPlan| -> bool {
         if !show_only_new.get() { return true; }
+        // An unanswered question stays in sight, so its chip can lead to it.
+        if matches!(it.decision, PrReviewDecisionKind::Question) { return true; }
         let Some(la) = last_apply.get() else { return true; };
         let Some(cid) = it.comment_id else { return true; };
         let Some(comment) = p.comments.iter().find(|c| c.id == Some(cid)) else { return true; };
@@ -1696,9 +1772,10 @@ fn PrReviewModal(
         });
     };
 
-    // Saves only the instructions, with no agent run and no PR-head check, so
+    // Saves only the instructions and question answers, with no agent run and no PR-head check, so
     // the Human can clear an override that blocks re-analysis. The drafts
     // stay; the plan takes the saved revision.
+    let pending_requests = use_context::<PendingRequests>();
     let on_save_instructions = move |_| {
         let Some(task_value) = task.get() else { return; };
         let Some(opening) = dialog.opening() else { return; };
@@ -1718,6 +1795,10 @@ fn PrReviewModal(
                             t.pr_review_plan = Some(saved);
                         }
                     });
+                    // An answered question leaves the board at once.
+                    if let Some(pending) = pending_requests {
+                        pending.refresh();
+                    }
                     toast::success("Instructions saved".to_string());
                 }
                 Err(e) => {
@@ -2285,7 +2366,7 @@ fn PrReviewModal(
                                 data-testid="pr-review-save-instructions"
                                 on:click=on_save_instructions
                                 disabled=move || busy() || plan.with(|p| p.is_none())
-                                title="Save your fix instructions without running any agent"
+                                title="Save your fix instructions and your Fix or Skip answers to questions, without running any agent"
                             >
                                 "Save instructions"
                             </button>
@@ -2780,7 +2861,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
     let test_evidence = render_test_evidence(&item, row, true);
 
     view! {
-        <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string())>
+        <div class=format!("rounded-lg border {} p-3 space-y-2", decision_class) data-testid="pr-review-item" data-comment-id=comment_id.map(|id| id.to_string()) tabindex="-1">
             <div class="flex items-start gap-3">
                 <input
                     type="checkbox"
@@ -2977,7 +3058,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                         placeholder="Tell the agent what to do (e.g. 'go ahead and fix it', or 'no, the issue is X — re-evaluate')."
                     ></textarea>
                     <p class="mt-1 text-[10px] text-amber-300/70">
-                        "Notes on Question items are sent by the \"Re-discuss N questions\" button below — not by Apply or Dry-run."
+                        "Notes on Question items are sent by the \"Re-discuss N questions\" button below — not by Apply or Dry-run. To answer without the agent, choose Fix or Skip, then Save instructions."
                     </p>
                 </label>
             })}

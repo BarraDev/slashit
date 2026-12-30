@@ -35,6 +35,9 @@ libc = "0.2"
 tempfile = "3"
 # The helper assertions read the task-store TOML the same way the product writes it.
 toml = "0.8"
+# Files an agent request the way the `slashit` CLI does, over the control
+# channel: no desktop command can file one.
+slashit-ipc = { path = "../slashit-ipc" }
 # Only to crop an element screenshot: WebKitWebDriver pads one by the
 # element's offset (see tests/readme_screenshots.rs).
 image = { version = "0.25", default-features = false, features = ["png"] }

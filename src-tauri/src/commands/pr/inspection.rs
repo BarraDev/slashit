@@ -17,8 +17,64 @@ use slashit_ipc::pr_comment_review::{
     PrCommentReviewPlan, PrCommentReviewPublication,
 };
 
-use crate::domain::task::{PrCommentKind, PrReviewDecision, PrReviewPlan};
+use crate::domain::task::{
+    ExternalRef, PrCommentKind, PrReviewDecision, PrReviewPlan, TaskStatus,
+};
 use crate::domain::Task;
+
+/// A question the PR review agent left for a person: an item of the stored plan
+/// it could not decide. Re-discussing it with a note, or deciding it otherwise,
+/// is the answer.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PendingReviewQuestion {
+    pub task_id: uuid::Uuid,
+    pub comment_id: u64,
+    pub summary: String,
+    pub question: String,
+}
+
+/// The questions of `task` that are waiting for a person. None once the Task is
+/// Done, or the plan's pull request is no longer the one the Task links, or
+/// that pull request is recorded merged or closed. An item without a comment of
+/// its own cannot be answered, so it is not listed.
+pub(crate) fn pending_questions(task: &Task) -> Vec<PendingReviewQuestion> {
+    let (Some(plan), Some(pr_url)) = (&task.pr_review_plan, task.authoritative_pr_url()) else {
+        return Vec::new();
+    };
+    let ended = task.external_refs.iter().any(|r| {
+        matches!(
+            r,
+            ExternalRef::GithubPr { url, state: Some(state), .. }
+                if (state.eq_ignore_ascii_case("MERGED") || state.eq_ignore_ascii_case("CLOSED"))
+                    && crate::pr_status::same_pr_url(url, pr_url)
+        )
+    });
+    if task.status == TaskStatus::Done || ended || !super::same_pull_request(&plan.pr_url, pr_url) {
+        return Vec::new();
+    }
+    plan.items
+        .iter()
+        .filter(|item| item.decision == PrReviewDecision::Question)
+        .filter_map(|item| {
+            let comment_id = item.comment_id?;
+            let unique = plan.items.iter().filter(|i| i.comment_id == Some(comment_id)).count() == 1;
+            unique.then(|| PendingReviewQuestion {
+                task_id: task.id,
+                comment_id,
+                summary: item.summary.clone(),
+                question: item.reasoning.clone(),
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn list_pending_review_questions(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<Vec<PendingReviewQuestion>, String> {
+    let tasks = state.task.tasks.read().await;
+    Ok(tasks.values().flat_map(pending_questions).collect())
+}
 
 /// Compare the head the stored plan was analyzed at with the head of the
 /// Task's pull request on GitHub now. GitHub is read only when there is a
@@ -208,6 +264,51 @@ mod tests {
     use super::*;
     use crate::domain::task::{FixEffect, PrReviewComment};
     use crate::test_helpers::create_test_pr_review_setup;
+
+    #[test]
+    fn a_question_is_pending_until_it_is_answered_or_its_pull_request_ends() {
+        let (mut task, plan) = create_test_pr_review_setup();
+        task.pr_url = Some(plan.pr_url.clone());
+        task.status = TaskStatus::PrCreated;
+        let mut plan = plan;
+        plan.items[0].decision = PrReviewDecision::Question;
+        plan.items[0].comment_id = Some(7);
+        for item in plan.items.iter_mut().skip(1) {
+            item.decision = PrReviewDecision::Skip;
+        }
+        let asked = |task: &Task| {
+            pending_questions(task).iter().map(|q| q.comment_id).collect::<Vec<_>>()
+        };
+        task.pr_review_plan = Some(plan.clone());
+        assert_eq!(asked(&task), [7]);
+
+        // Answered, rejected, or re-analyzed away.
+        for decision in [PrReviewDecision::Fix, PrReviewDecision::Skip] {
+            task.pr_review_plan.as_mut().unwrap().items[0].decision = decision;
+            assert!(asked(&task).is_empty());
+        }
+        task.pr_review_plan = Some(plan.clone());
+        task.pr_review_plan.as_mut().unwrap().items[0].comment_id = None;
+        assert!(asked(&task).is_empty(), "nothing can answer it");
+        task.pr_review_plan = Some(plan.clone());
+
+        // Cancelled: the Task finished, or links another pull request.
+        task.status = TaskStatus::Done;
+        assert!(asked(&task).is_empty());
+        task.status = TaskStatus::PrCreated;
+        task.pr_url = Some("https://github.com/o/other/pull/9".to_string());
+        assert!(asked(&task).is_empty());
+
+        // Expired: GitHub ended the pull request.
+        task.pr_url = Some(plan.pr_url.clone());
+        for state in ["CLOSED", "MERGED"] {
+            task.external_refs = vec![serde_json::from_value(serde_json::json!({
+                "ref_type": "github_pr", "url": plan.pr_url, "number": 1, "repo": "o/r", "state": state,
+            }))
+            .unwrap()];
+            assert!(asked(&task).is_empty(), "{state}");
+        }
+    }
 
     fn view_of(task: &Task) -> PrCommentReview {
         let unread = PrCommentReviewHeadCheck {

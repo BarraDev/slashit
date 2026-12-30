@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use uuid::Uuid;
 
+use crate::components::pending_requests::{reveal, stale_notice, PendingRequests};
 use crate::models::Task;
 use crate::services::agent_request_service::{
     decide_agent_request, list_agent_requests, AgentRequestView, RequestState, RequestedOperation,
@@ -59,6 +60,12 @@ pub fn AgentRequestsPanel(
     // The person's edits of proposed feedback, by request.
     let edits = RwSignal::new(std::collections::HashMap::<Uuid, String>::new());
 
+    // Whether `requests` holds an answer yet: a request cannot be called stale
+    // before the backend has been asked.
+    let loaded = RwSignal::new(false);
+    let board = use_context::<PendingRequests>();
+    let focused = move || board.and_then(|b| b.focused.get());
+
     let refresh = move || {
         spawn_local(async move {
             // A failed read keeps the last list: deciding is checked again by
@@ -66,6 +73,9 @@ pub fn AgentRequestsPanel(
             if let Ok(list) = list_agent_requests(task_id.to_string()).await {
                 if requests.try_get_untracked().is_some_and(|old| old != list) {
                     requests.try_set(list);
+                }
+                if loaded.try_get_untracked() == Some(false) {
+                    loaded.try_set(true);
                 }
             }
         });
@@ -93,6 +103,15 @@ pub fn AgentRequestsPanel(
             busy.set(false);
             return;
         }
+        // The person has now acted on it, so what becomes of it is not news:
+        // without this, their own answer reads as a stale request. Cleared
+        // before the call, since a poll may see the decision before the reply
+        // arrives. A decision that fails says why in the error line.
+        if let Some(board) = board {
+            if board.focused.get_untracked() == Some(request.id) {
+                board.focused.set(None);
+            }
+        }
         spawn_local(async move {
             let answer = decide_agent_request(
                 task_id.to_string(),
@@ -110,6 +129,10 @@ pub fn AgentRequestsPanel(
                 }
             }
             refresh();
+            // The card and row drop the request without waiting for a poll.
+            if let Some(board) = board {
+                board.refresh();
+            }
         });
     };
 
@@ -122,14 +145,40 @@ pub fn AgentRequestsPanel(
             .collect::<Vec<_>>()
     };
 
+    // Why the request this drawer was opened for is not waiting any more.
+    let stale = Memo::new(move |_| {
+        let id = focused()?;
+        if !loaded.get() {
+            return None;
+        }
+        stale_notice(requests.with(|all| all.iter().find(|r| r.id == id).map(|r| r.state)))
+    });
+    // Bring the request this drawer was opened for into view, once.
+    let revealed = StoredValue::new(None::<Uuid>);
+    Effect::new(move |_| {
+        let Some(id) = focused() else {
+            revealed.set_value(None);
+            return;
+        };
+        if revealed.get_value() == Some(id) || !requests.with(|all| all.iter().any(|r| r.id == id)) {
+            return;
+        }
+        revealed.set_value(Some(id));
+        request_animation_frame(move || reveal(format!("[data-agent-request-id=\"{id}\"]")));
+    });
+
     view! {
-        <Show when=move || !open().is_empty() || error.with(Option::is_some)>
+        <Show when=move || !open().is_empty() || error.with(Option::is_some) || stale.get().is_some()>
             <section data-testid="task-drawer-agent-requests" class="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] p-3 space-y-3">
                 <h3 class="text-xs font-semibold uppercase tracking-wide text-amber-300">"Agent requests"</h3>
+                {move || stale.get().map(|notice| view! {
+                    <p role="status" data-testid="agent-request-stale" class="text-sm text-white/70">{notice}</p>
+                })}
                 <For
                     each=open
                     key=|r| (r.id, r.state)
                     children=move |request| {
+                        let id = request.id;
                         let operation = request.operation;
                         let commit = request.commit.clone();
                         let pending = request.state == RequestState::Pending;
@@ -139,7 +188,16 @@ pub fn AgentRequestsPanel(
                         });
                         let (yes, no) = (request.clone(), request.clone());
                         view! {
-                            <div data-testid="agent-request" class="space-y-1">
+                            <div
+                                data-testid="agent-request"
+                                data-agent-request-id=id.to_string()
+                                tabindex="-1"
+                                class=move || if focused() == Some(id) {
+                                    "space-y-1 rounded-md outline-none ring-2 ring-teal-300 ring-offset-4 ring-offset-[#12121a]"
+                                } else {
+                                    "space-y-1"
+                                }
+                            >
                                 <p class="text-sm text-white/80 break-words">
                                     {format!(
                                         "An agent calling itself \u{201c}{}\u{201d} asks to {} for \u{201c}{}\u{201d}.",
@@ -150,7 +208,6 @@ pub fn AgentRequestsPanel(
                                 </p>
                                 <p class="text-xs text-white/50">"Commit " <code data-testid="agent-request-commit" class="break-all">{commit}</code></p>
                                 {(operation == RequestedOperation::RequestChanges).then(|| {
-                                    let id = request.id;
                                     let proposed = request.feedback.clone().unwrap_or_default();
                                     let initial = proposed.clone();
                                     view! {

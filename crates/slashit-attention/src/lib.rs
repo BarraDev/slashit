@@ -37,6 +37,11 @@ pub enum AttentionReason {
     /// opened one. It may exist without the task recording it, so only a
     /// person can settle it, and nothing retries until they do.
     PrCreateUnconfirmed,
+    /// An external agent's request is waiting for a person's decision. No
+    /// task record alone says so (it can expire, and its branch can move),
+    /// so [`Facts::needs_you`] never answers it: a surface adds it, from the
+    /// backend's pending requests, for a task with no other reason.
+    AgentRequest,
 }
 
 impl AttentionReason {
@@ -49,6 +54,7 @@ impl AttentionReason {
             Self::PrNotCreated => "PR not created",
             Self::IntegrationUnfinished => "Integration unfinished",
             Self::PrCreateUnconfirmed => "PR creation outcome unknown",
+            Self::AgentRequest => "Agent request",
         }
     }
 
@@ -61,6 +67,7 @@ impl AttentionReason {
             Self::PrNotCreated => "pr_not_created",
             Self::IntegrationUnfinished => "integration_unfinished",
             Self::PrCreateUnconfirmed => "pr_create_unconfirmed",
+            Self::AgentRequest => "agent_request",
         }
     }
 }

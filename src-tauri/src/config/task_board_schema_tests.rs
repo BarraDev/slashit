@@ -413,6 +413,7 @@ fn full_task(project_id: Uuid) -> Task {
             last_error: Some("error".into()),
             pr_reply_text: Some("reply".into()),
             reply_comment_id: Some(2),
+            question_answered: false,
             fix_test_evidence: Some(crate::domain::pr_reply_stage::FixTestEvidence {
                 comment_id: 1,
                 source: crate::domain::pr_reply_stage::TestEvidenceSource::Executed,

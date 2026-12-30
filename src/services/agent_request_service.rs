@@ -49,6 +49,7 @@ pub enum RequestState {
 /// The parts of the backend `AgentRequestView` the drawer shows.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AgentRequestView {
+    pub task_id: Uuid,
     pub id: Uuid,
     pub task_title: String,
     pub state: RequestState,
@@ -66,6 +67,25 @@ pub struct AgentRequestView {
 #[derive(Deserialize)]
 struct DecisionOutcome {
     task: Task,
+}
+
+/// A question the PR review agent left for a person.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReviewQuestion {
+    pub task_id: Uuid,
+    pub comment_id: u64,
+    pub summary: String,
+    pub question: String,
+}
+
+/// Every PR review question on any task that is waiting for a person.
+pub async fn list_pending_review_questions() -> Result<Vec<ReviewQuestion>, String> {
+    invoke("list_pending_review_questions", serde_json::json!({})).await
+}
+
+/// Every request on any task that is waiting for a person.
+pub async fn list_pending_agent_requests() -> Result<Vec<AgentRequestView>, String> {
+    invoke("list_pending_agent_requests", serde_json::json!({})).await
 }
 
 pub async fn list_agent_requests(task_id: String) -> Result<Vec<AgentRequestView>, String> {

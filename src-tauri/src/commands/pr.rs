@@ -30,7 +30,7 @@ mod republish;
 pub use republish::{RepublishOutcome, RepublishStatus};
 
 mod inspection;
-pub(crate) use inspection::{check_head, pr_comment_review};
+pub use inspection::*;
 
 mod publication;
 pub use publication::*;
@@ -1260,7 +1260,10 @@ pub async fn analyze_pr_comments(
     // The records outlive the plan: a plan for another pull request is replaced
     // below, and its PR-level reply facts are kept under that pull request.
     let records = pr_reply_records_for(task_records, stored_plan.as_ref());
-    let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
+    let mut prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
+    if let Some(prior) = prior_plan.as_mut() {
+        crate::review_answers::mark(&state.paths, task_uuid, prior)?;
+    }
     let (mut items, raw_output) = triage_pr_comments(
         &task,
         &pr_url,
@@ -1627,6 +1630,17 @@ fn carry_forward_reanalysis_lifecycle(
         let Some(fresh) = comments.iter().find(|c| c.id == Some(cid)) else {
             continue;
         };
+        // A person's answer to a question stands for the text it answered. It
+        // is not approved: the fresh analysis may propose another change.
+        if prev_item.question_answered
+            && prior
+                .comment_for(cid)
+                .is_some_and(|used| used.fingerprint() == fresh.fingerprint())
+        {
+            item.decision = prev_item.decision.clone();
+            item.question_answered = true;
+            item.approved = false;
+        }
         // A PR-level POST that may have landed stays held until the person
         // accepts it. It is kept whatever the edit did to the text: the edit
         // changes what a fix was made from, not whether the POST reached GitHub.
@@ -1717,7 +1731,9 @@ pub async fn discuss_pr_review_questions(
     // analysis, a Sync or an Apply would overwrite what that run recorded, so
     // it is refused before the agent runs.
     let mut plan = plan;
-    if let Some(stored) = task.pr_review_plan.as_ref() {
+    let mut task = task;
+    if let Some(stored) = task.pr_review_plan.as_mut() {
+        crate::review_answers::mark(&state.paths, task_uuid, stored)?;
         refuse_stale_copy_for_discuss(stored, &plan)?;
         stamp_human_edit_revision(stored, &mut plan);
     }
@@ -1729,12 +1745,13 @@ pub async fn discuss_pr_review_questions(
         state.resource_recovery.clone(),
     )
     .await?;
+    crate::review_answers::record(&state.paths, task_uuid, &merged)?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, merged.clone()).await?;
     Ok(merged)
 }
 
-/// Saves the Human's fix-instruction overrides, and nothing else, without
-/// running an agent or reading the PR. It does not check the PR head or the
+/// Saves the Human's fix-instruction overrides and answers to Question items,
+/// and nothing else, without running an agent or reading the PR. It does not check the PR head or the
 /// checkout: nothing is executed, and Apply checks both before any fix runs.
 /// This is how a Human clears an override that blocks re-analysis.
 #[tauri::command]
@@ -1754,11 +1771,12 @@ pub async fn save_pr_review_instructions(
     };
     crate::commands::project::refuse_if_project_removed(&state.project.projects, task.project_id)
         .await?;
-    let stored = task
+    let mut stored = task
         .pr_review_plan
-        .as_ref()
         .ok_or("This Task has no stored review plan. Nothing was changed.")?;
-    let saved = with_saved_instructions(stored, &plan)?;
+    crate::review_answers::mark(&state.paths, task_uuid, &mut stored)?;
+    let saved = with_saved_instructions(&stored, &plan)?;
+    crate::review_answers::record(&state.paths, task_uuid, &saved)?;
     save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, saved.clone()).await?;
     Ok(saved)
 }
@@ -1896,10 +1914,12 @@ fn record_attestation(
     Ok(())
 }
 
-/// The stored plan with only the sent copy's overrides taken from it. The
-/// copy must be the stored analysis at the stored revision, and a delivered
-/// fix's override cannot change ([`refuse_stale_analysis`]). A changed
-/// override clears that item's approval, which was given for the old one.
+/// The stored plan with only the sent copy's overrides, and its decisions on
+/// stored questions, answered or not, taken from it. The copy must be the stored analysis
+/// at the stored revision, and a delivered fix's override cannot change
+/// ([`refuse_stale_analysis`]), nor can the answer it was made from. A changed
+/// override or decision clears that item's approval; only Apply and Discuss
+/// record one.
 fn with_saved_instructions(
     stored: &PrReviewPlan,
     sent: &PrReviewPlan,
@@ -1913,6 +1933,26 @@ fn with_saved_instructions(
         }
     }
     stamp_human_edit_revision(stored, &mut saved);
+    let delivered = delivery_view(stored);
+    for ((item, sent_item), recorded) in
+        saved.items.iter_mut().zip(&sent.items).zip(&delivered.items)
+    {
+        let question = item.decision == PrReviewDecision::Question;
+        if (question || item.question_answered) && sent_item.decision != item.decision {
+            if !question && fix_delivered(recorded) {
+                return Err(
+                    "A fix for this item was already made, so its answer can no longer be \
+                     changed. Nothing was changed."
+                        .to_string(),
+                );
+            }
+            item.question_answered = sent_item.decision != PrReviewDecision::Question;
+            item.decision = sent_item.decision.clone();
+            item.approved = false;
+            // A copy that still shows the question must not put it back.
+            saved.human_edit_revision = stored.human_edit_revision + 1;
+        }
+    }
     Ok(saved)
 }
 
@@ -2097,10 +2137,13 @@ pub async fn address_pr_review(
     };
     let (_lease, cancel_rx) = begin_pr_helper(&state, task_uuid, purpose).await?;
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
-    let task = {
+    let mut task = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
     };
+    if let Some(stored) = task.pr_review_plan.as_mut() {
+        crate::review_answers::mark(&state.paths, task_uuid, stored)?;
+    }
 
     // Refuse before anything is edited, pushed or replied to. The stored plan
     // is what the Task was analyzed under, so the plan sent by the webview
@@ -2147,8 +2190,9 @@ pub async fn address_pr_review(
     // A dry run is a preview. Saving its plan would persist the approvals the
     // browser sent, which only a real Apply or Discuss may record.
     if !dry_run {
-        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, updated_plan)
+        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, updated_plan.clone())
             .await?;
+        crate::review_answers::record(&state.paths, task_uuid, &updated_plan)?;
     }
     Ok(result)
 }
@@ -2256,6 +2300,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.last_agent_summary = None;
         item.last_error = None;
         item.reply_comment_id = None;
+        item.question_answered = false;
     }
     content
 }
@@ -2364,8 +2409,8 @@ fn refuse_stale_analysis(stored: &PrReviewPlan, sent: &PrReviewPlan) -> Result<(
 fn refuse_stale_human_edits(stored: &PrReviewPlan, sent: &PrReviewPlan) -> Result<(), String> {
     if sent.human_edit_revision != stored.human_edit_revision {
         return Err(
-            "Another save changed this review's fix instructions after this copy was loaded. \
-             Reload the review, then try again. Nothing was changed."
+            "Another save changed this review's fix instructions or answers after this copy was \
+             loaded. Reload the review, then try again. Nothing was changed."
                 .to_string(),
         );
     }
@@ -2396,9 +2441,15 @@ fn fix_delivered(item: &PrReviewItem) -> bool {
     item.fix_done || item.fix_commit.is_some() || item.fix_effect.is_some()
 }
 
-/// Records, on a copy that passed [`refuse_stale_analysis`], that it changes
-/// the stored overrides: the next copy must carry the new revision.
+/// Records on a copy that passed [`refuse_stale_analysis`] what a person
+/// changed in it: which decisions answer a question, and, for changed
+/// overrides, the revision the next copy must carry.
 fn stamp_human_edit_revision(stored: &PrReviewPlan, sent: &mut PrReviewPlan) {
+    for (stored_item, sent_item) in stored.items.iter().zip(&mut sent.items) {
+        sent_item.question_answered = (stored_item.question_answered
+            || stored_item.decision == PrReviewDecision::Question)
+            && sent_item.decision != PrReviewDecision::Question;
+    }
     let changed = stored
         .items
         .iter()
@@ -6251,6 +6302,7 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            question_answered: false,
             fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
@@ -12480,7 +12532,8 @@ async fn push_commit_gated(
 }
 
 /// The commit local branch `branch` names, by exact ref, or `None` when there
-/// is no such branch. In a jj repository the bookmark is exported first, so
+/// is no such branch. A ref that exists but cannot be read is an error, not an
+/// absent branch. In a jj repository the bookmark is exported first, so
 /// this is the branch a push would see.
 async fn git_branch_tip(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
     let branch = checked_task_branch(branch)?;
@@ -12491,11 +12544,26 @@ async fn git_branch_tip(working_dir: &str, branch: &str) -> Result<Option<String
     let name = format!("refs/heads/{branch}");
     args.extend(["for-each-ref", "--format=%(refname) %(objectname)", &name].map(String::from));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let listed = run_query("git", &args, working_dir).await?;
-    Ok(listed.lines().find_map(|line| {
+    let output = crate::host_process::tokio_command(program("git"))
+        .args(&args)
+        .current_dir(working_dir)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    let warnings = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!("git failed: {warnings}"));
+    }
+    let tip = String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
         let (refname, oid) = line.split_once(' ')?;
         (refname == name).then(|| oid.to_string())
-    }))
+    });
+    // Git skips a broken ref with a warning that names it, and still succeeds.
+    if tip.is_none() && warnings.contains(&name) {
+        return Err(format!("git could not read {name}: {}", warnings.trim()));
+    }
+    Ok(tip)
 }
 
 /// Make local `branch` track `origin/<branch>`, which a push by object ID
@@ -14524,6 +14592,7 @@ mod tests {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            question_answered: false,
             fix_test_evidence: None,
             fix_commit: None,
             fix_effect: None,
@@ -14613,6 +14682,7 @@ mod tests {
             reply_uncertain: false,
             pr_reply_text: Some("addressed the original wording".to_string()),
             reply_comment_id: Some(555),
+            question_answered: false,
             fix_test_evidence: None,
             ..fresh_item(cid)
         }
@@ -14831,7 +14901,7 @@ mod tests {
         assert!(refuse_unassociable_overrides(&[], &cleared, &[]).is_ok());
     }
 
-    /// Only the overrides are saved: drafts, delivery records and the original
+    /// Of an already decided item only the override is saved: drafts, delivery records and the original
     /// proposal come from the stored plan, and a changed override clears its
     /// item's approval while an unchanged item keeps its own.
     #[test]
@@ -14863,6 +14933,82 @@ mod tests {
                 .items[1]
                 .fix_done
         );
+    }
+
+    #[test]
+    fn saving_keeps_the_answer_to_a_question_and_no_other_decision() {
+        let mut question = fresh_item(1);
+        question.decision = PrReviewDecision::Question;
+        let stored = prior_plan(
+            vec![question, fresh_item(2)],
+            vec![comment_text(1, "a", None), comment_text(2, "b", None)],
+            None,
+            vec![],
+        );
+        for answer in [PrReviewDecision::Skip, PrReviewDecision::Fix] {
+            let mut sent = stored.clone();
+            sent.items[0].decision = answer.clone();
+            sent.items[0].approved = true;
+            sent.items[1].decision = PrReviewDecision::Skip;
+            let saved = with_saved_instructions(&stored, &sent).unwrap();
+            assert_eq!(saved.items[0].decision, answer);
+            assert!(!saved.items[0].approved);
+            assert_eq!(saved.items[1].decision, PrReviewDecision::Fix);
+            let err = with_saved_instructions(&saved, &stored).unwrap_err();
+            assert!(err.contains("Reload the review"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_saved_answer_can_change_until_its_fix_is_made() {
+        let mut question = fresh_item(1);
+        question.decision = PrReviewDecision::Question;
+        let stored = prior_plan(vec![question], vec![comment_text(1, "a", None)], None, vec![]);
+        let answer = |plan: &PrReviewPlan, decision: PrReviewDecision| {
+            let mut sent = plan.clone();
+            sent.items[0].decision = decision;
+            // The frontend does not carry the record.
+            sent.items[0].question_answered = false;
+            with_saved_instructions(plan, &sent)
+        };
+
+        let mut saved = answer(&stored, PrReviewDecision::Fix).unwrap();
+        for next in [
+            PrReviewDecision::Skip,
+            PrReviewDecision::Fix,
+            PrReviewDecision::Question,
+            PrReviewDecision::Skip,
+        ] {
+            saved = answer(&saved, next.clone()).unwrap();
+            assert_eq!(saved.items[0].decision, next);
+            assert_eq!(
+                saved.items[0].question_answered,
+                next != PrReviewDecision::Question
+            );
+        }
+
+        let mut made = answer(&stored, PrReviewDecision::Fix).unwrap();
+        made.items[0].fix_done = true;
+        let err = answer(&made, PrReviewDecision::Skip).unwrap_err();
+        assert!(err.contains("already made"), "{err}");
+    }
+
+    #[test]
+    fn reanalysis_keeps_an_answer_only_while_the_comment_is_unchanged() {
+        let text = comment_text(42, "a", None);
+        let mut answered = fresh_item(42);
+        answered.decision = PrReviewDecision::Skip;
+        answered.question_answered = true;
+        let prior = prior_plan(vec![answered], vec![text.clone()], None, vec![]);
+
+        for (comment, kept) in [(text, true), (comment_text(42, "b", None), false)] {
+            let mut fresh = fresh_item(42);
+            fresh.decision = PrReviewDecision::Question;
+            let mut items = vec![fresh];
+            carry_forward_reanalysis_lifecycle(&mut items, &prior, &[comment]);
+            assert_eq!(items[0].question_answered, kept);
+            assert_eq!(items[0].decision == PrReviewDecision::Skip, kept);
+        }
     }
 
     #[test]
@@ -14932,6 +15078,7 @@ mod tests {
         let prev_item = PrReviewItem {
             pr_reply_text: Some("Thanks, fixed in the latest commit.".to_string()),
             reply_comment_id: Some(9999),
+            question_answered: false,
             fix_test_evidence: None,
             last_agent_summary: Some("agent report".to_string()),
             ..fixed_and_replied(42)
@@ -15098,6 +15245,7 @@ mod tests {
         let prev_item = PrReviewItem {
             pr_reply_text: Some("stale text".to_string()),
             reply_comment_id: Some(1),
+            question_answered: false,
             fix_test_evidence: None,
             ..fixed_and_replied(7)
         };
@@ -16565,6 +16713,7 @@ mod review_plan_provenance {
             last_error: None,
             pr_reply_text: None,
             reply_comment_id: None,
+            question_answered: false,
             fix_test_evidence: None,
         }
     }

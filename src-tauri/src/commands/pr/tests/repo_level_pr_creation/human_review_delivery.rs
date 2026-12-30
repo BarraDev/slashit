@@ -472,6 +472,74 @@ mod agent_delivery {
         fx.nothing_was_published();
     }
 
+    /// What the board is told waits for a person, through each way a
+    /// request stops waiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_request_still_waiting_for_a_person_is_listed_as_pending() {
+        async fn listed(fx: &Fx) -> Vec<(Uuid, Uuid)> {
+            crate::commands::agent_requests::pending_requests(&fx.state)
+                .await
+                .into_iter()
+                .map(|r| (r.task_id, r.request.id))
+                .collect()
+        }
+        let fx = fixture().await;
+        assert!(listed(&fx).await.is_empty());
+
+        // Answered.
+        fx.approve_in_panel().await;
+        let id = fx.asked("open_pr").await;
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)]);
+        fx.person(id, true).await.expect("authorized");
+        assert!(listed(&fx).await.is_empty(), "the agent's turn, not a person's");
+
+        // Expired.
+        fx.amend(|t| {
+            t.agent_requests.clear();
+        })
+        .await;
+        fx.asked("open_pr").await;
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        fx.amend(move |t| t.agent_requests[0].expires_at = past).await;
+        assert!(listed(&fx).await.is_empty());
+
+        // Refused.
+        fx.amend(|t| t.agent_requests.clear()).await;
+        let id = fx.asked("open_pr").await;
+        fx.person(id, false).await.expect("refused");
+        assert!(listed(&fx).await.is_empty());
+
+        // Cancelled: the branch leaves the commit, then the task leaves review.
+        fx.amend(|t| t.agent_requests.clear()).await;
+        let id = fx.asked("open_pr").await;
+        fx.commit_on_branch();
+        assert!(listed(&fx).await.is_empty());
+        fx.move_branch(&fx.commit);
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)], "a read records nothing");
+
+        // A branch that cannot be read is not a deleted one.
+        let loose = fx.repo.checkout.join(".git/refs/heads").join(BRANCH);
+        std::fs::write(&loose, "not-an-object\n").expect("break the ref");
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)]);
+        // Git will not update a broken ref, so the file is written back.
+        std::fs::write(&loose, format!("{}\n", fx.commit)).expect("restore the ref");
+
+        // The branch is deleted: nothing can authorize the request.
+        git(&fx.repo.checkout, &["update-ref", "-d", &format!("refs/heads/{BRANCH}")]);
+        assert!(listed(&fx).await.is_empty());
+        let drawer = crate::commands::agent_requests::requests(&fx.state, fx.task_id)
+            .await
+            .expect("requests");
+        assert_eq!(
+            drawer[0].state,
+            crate::domain::agent_request::RequestState::Invalidated
+        );
+        fx.move_branch(&fx.commit);
+        assert_eq!(listed(&fx).await, [(fx.task_id, id)]);
+        fx.amend(|t| t.status = TaskStatus::Backlog).await;
+        assert!(listed(&fx).await.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_branch_that_moves_after_authorization_invalidates_it_for_good() {
         let fx = fixture().await;
@@ -1235,6 +1303,65 @@ async fn saving_instructions_on_a_moved_head_makes_no_github_call() {
     assert!(err.contains("Reload the review"), "{err}");
     assert_eq!(stored_plan().await, saved, "a refused save changes nothing");
     assert_eq!(mock.read_log(), "", "no GitHub call was made");
+}
+
+/// Earlier builds refuse a board with a field they do not declare, so an
+/// answer adds none. That it was answered survives a restart beside the board.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_question_leaves_the_board_readable_by_earlier_builds() {
+    use crate::domain::task::PrReviewDecision;
+    use tauri::Manager;
+
+    let _guard = PATH_LOCK.lock().await;
+    let (state, _tmp) = build_test_state().await;
+    let task_id = seed_task(&state, "/tmp", Some("task-answer"), TaskStatus::HumanReview).await;
+    let (_, mut plan) = crate::test_helpers::create_test_pr_review_setup();
+    plan.items[0].decision = PrReviewDecision::Question;
+    let project_id = {
+        let mut tasks = state.task.tasks.write().await;
+        let task = tasks.get_mut(&task_id).unwrap();
+        task.pr_review_plan = Some(plan.clone());
+        task.project_id
+    };
+    let app = tauri::test::mock_app();
+    app.manage(state);
+    let state = app.state::<crate::AppState>();
+    let save = |sent: PrReviewPlan| {
+        save_pr_review_instructions(
+            GuiMutation::untracked(),
+            app.state(),
+            task_id.to_string(),
+            sent,
+        )
+    };
+    // What a restart holds: only what the board file says.
+    let reload = || async {
+        let loaded = state.storage.load_project_tasks(project_id).expect("the board loads");
+        let task = loaded.into_iter().find(|t| t.id == task_id).unwrap();
+        let plan = task.pr_review_plan.clone().unwrap();
+        state.task.tasks.write().await.insert(task_id, task);
+        plan
+    };
+
+    let mut sent = plan.clone();
+    sent.items[0].decision = PrReviewDecision::Skip;
+    let saved = save(sent).await.expect("the answer is saved");
+    assert!(saved.items[0].question_answered);
+    let board = toml::to_string(&reload().await).unwrap();
+    assert!(!board.contains("question_answered"), "{board}");
+
+    let mut changed = reload().await;
+    changed.items[0].decision = PrReviewDecision::Fix;
+    let saved = save(changed).await.expect("the answer can still be changed");
+    assert_eq!(saved.items[0].decision, PrReviewDecision::Fix);
+    assert!(saved.items[0].question_answered);
+
+    // A decision something else wrote is not the answer that was recorded.
+    let mut other = reload().await;
+    other.items[0].decision = PrReviewDecision::Skip;
+    crate::review_answers::mark(&state.paths, task_id, &mut other).unwrap();
+    assert!(!other.items[0].question_answered);
 }
 
 /// Address needs the Editing helper lease, which a removed Project's Task

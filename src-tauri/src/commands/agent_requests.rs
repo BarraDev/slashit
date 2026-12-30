@@ -87,13 +87,13 @@ fn find(task: &Task, request_id: Uuid) -> Result<&AgentRequest, String> {
         .ok_or_else(|| "This task has no such request.".to_string())
 }
 
-/// The branch tip for a read, which must not change the repository. `None` when
-/// it cannot be read in time.
-async fn shown_tip(state: &crate::AppState, task_id: Uuid) -> Option<String> {
+/// The branch tip for a read, which must not change the repository. A branch
+/// that does not exist (`Ok(None)`) is kept apart from one that could not be
+/// read in time (`Err`).
+async fn read_tip(state: &crate::AppState, task_id: Uuid) -> Result<Option<String>, String> {
     tokio::time::timeout(COVERAGE_READ_BOUND, task_branch_tip_read_only(state, task_id))
         .await
-        .ok()?
-        .ok()?
+        .map_err(|_| "Reading the branch took too long.".to_string())?
 }
 
 /// One durable change of one request, with its precondition checked in the same
@@ -504,7 +504,9 @@ fn check_usable(request: &AgentRequest, task: &Task) -> Result<(), String> {
     Err(why.to_string())
 }
 
-/// The requests filed for a task, oldest first. Reads only.
+/// The requests filed for a task, oldest first. Reads only. A request that is
+/// still open when its branch no longer exists is reported as invalidated, as
+/// it cannot be authorized or used.
 pub(crate) async fn requests(
     state: &crate::AppState,
     task_id: Uuid,
@@ -513,8 +515,20 @@ pub(crate) async fn requests(
     if task.agent_requests.is_empty() {
         return Ok(Vec::new());
     }
-    let tip = shown_tip(state, task_id).await;
-    Ok(task.agent_requests.iter().map(|r| view(&task, r, tip.as_deref())).collect())
+    let read = read_tip(state, task_id).await;
+    let gone = matches!(read, Ok(None));
+    let tip = read.ok().flatten();
+    Ok(task
+        .agent_requests
+        .iter()
+        .map(|r| {
+            let mut shown = view(&task, r, tip.as_deref());
+            if gone && shown.state.is_open() {
+                shown.state = RequestState::Invalidated;
+            }
+            shown
+        })
+        .collect())
 }
 
 /// Serialized bytes one review answer carries for retained feedback: the
@@ -640,6 +654,55 @@ pub(crate) async fn delivery_state(
         "completed_locally": task.completed_locally(),
         "requests": requests,
     }))
+}
+
+/// Every request, on any task, that is waiting for a person right now.
+///
+/// Answered, refused, expired and invalidated requests are left out, and so is
+/// an authorization that waits only for the agent to use it, as is every request
+/// of a task whose branch no longer exists, since none of those can be
+/// authorized. A branch that cannot be read keeps its requests listed. The
+/// branch is read only for tasks whose record says a request is still pending,
+/// and those reads run together, so one slow repository costs one read bound.
+pub(crate) async fn pending_requests(state: &crate::AppState) -> Vec<AgentRequestView> {
+    let now = Utc::now();
+    let waiting: Vec<Task> = state
+        .task
+        .tasks
+        .read()
+        .await
+        .values()
+        .filter(|task| {
+            task.agent_requests
+                .iter()
+                .any(|r| r.state(task, None, now) == RequestState::Pending)
+        })
+        .cloned()
+        .collect();
+    let tips = futures::future::join_all(waiting.iter().map(|task| read_tip(state, task.id))).await;
+    let mut pending = Vec::new();
+    for (task, tip) in waiting.iter().zip(tips) {
+        let tip = match tip {
+            Ok(Some(tip)) => Some(tip),
+            Ok(None) => continue,
+            Err(_) => None,
+        };
+        pending.extend(
+            task.agent_requests
+                .iter()
+                .map(|request| view(task, request, tip.as_deref()))
+                .filter(|view| view.state == RequestState::Pending),
+        );
+    }
+    pending.sort_by_key(|v| (v.request.requested_at, v.request.id));
+    pending
+}
+
+#[tauri::command]
+pub async fn list_pending_agent_requests(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<Vec<AgentRequestView>, String> {
+    Ok(pending_requests(&state).await)
 }
 
 #[tauri::command]

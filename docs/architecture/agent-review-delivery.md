@@ -122,7 +122,21 @@ can do.
 
 ## Limitations
 
-- A pending request is shown only in its Task's drawer. It raises no
-  notification and does not add the Task to the attention list.
+- A pending request is shown on its Task's Board card and List row, counts in
+  "Needs you", and is decided only in the Task's drawer. It raises no
+  notification. The board and the project rail read it on a timer, so a change
+  can take a few seconds to appear. A request whose branch no longer exists is
+  left off the cards, rows and count, and the drawer reports it as invalidated.
+- Besides these three requests, the board surfaces the unanswered Question
+  items of a Task's stored PR review plan, the only clarification questions
+  SlashIt records. A question stops being listed once it is decided and that
+  decision is saved, the Task is Done, or its pull request is merged, closed or no longer the linked one.
+  A saved answer can be changed until its fix is made. Re-analysis keeps it,
+  unapproved, while the comment is unchanged; an edited comment is analyzed
+  afresh and can be asked about again. That a decision answered a question is
+  kept in the machine's data directory (`pr-question-answers/`), not on the
+  board, so earlier builds can still read the board. Without that file the
+  decision stays saved, but it can no longer be changed and re-analysis may
+  replace it.
 - A request to approve covers a first decision on the changes. Approving again
   after a branch moved stays in the Human Review panel.

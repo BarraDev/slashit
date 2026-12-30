@@ -6,8 +6,7 @@
 //! say "this project needs you" -- the project rail, today -- without
 //! loading whole boards to find out.
 
-use crate::commands::gui_admission::GuiMutation;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use uuid::Uuid;
@@ -34,10 +33,14 @@ pub struct TaskAttention {
 pub fn summarize(
     tasks: &HashMap<Uuid, Task>,
     delivery_in_flight: impl Fn(Uuid) -> bool,
+    request_pending: impl Fn(Uuid) -> bool,
 ) -> Vec<ProjectAttention> {
     let mut by_project: BTreeMap<Uuid, Vec<(i32, Uuid, AttentionReason)>> = BTreeMap::new();
     for task in tasks.values() {
-        if let Some(reason) = task.needs_you(delivery_in_flight(task.id)) {
+        let reason = task
+            .needs_you(delivery_in_flight(task.id))
+            .or_else(|| request_pending(task.id).then_some(AttentionReason::AgentRequest));
+        if let Some(reason) = reason {
             by_project.entry(task.project_id).or_default().push((task.position, task.id, reason));
         }
     }
@@ -58,12 +61,24 @@ pub fn summarize(
 
 #[tauri::command]
 pub async fn get_attention_summary(
-    _gui: GuiMutation,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<Vec<ProjectAttention>, String> {
+    // Read first: it takes the task lock itself.
+    let mut requested: HashSet<Uuid> = crate::commands::agent_requests::pending_requests(&state)
+        .await
+        .into_iter()
+        .map(|r| r.task_id)
+        .collect();
     let tasks = state.task.tasks.read().await;
     let deliveries = &state.task.deliveries;
-    let mut summary = summarize(&tasks, |id| deliveries.contains(id));
+    // A PR review question waits for a person as an agent request does.
+    requested.extend(
+        tasks
+            .values()
+            .filter(|task| !crate::commands::pr::pending_questions(task).is_empty())
+            .map(|task| task.id),
+    );
+    let mut summary = summarize(&tasks, |id| deliveries.contains(id), |id| requested.contains(&id));
     let projects = state.project.projects.read().await;
     summary.retain(|p| projects.get(&p.project_id).is_some_and(|project| !project.is_removed()));
     Ok(summary)
@@ -103,7 +118,7 @@ mod tests {
             .collect();
 
         assert_eq!(
-            summarize(&all, |_| false),
+            summarize(&all, |_| false, |_| false),
             vec![
                 ProjectAttention {
                     project_id: a,
@@ -138,7 +153,7 @@ mod tests {
         let mut with_it = all.clone();
         with_it.insert(unfinished.id, unfinished.clone());
         assert_eq!(
-            summarize(&with_it, |_| false).last(),
+            summarize(&with_it, |_| false, |_| false).last(),
             Some(&ProjectAttention {
                 project_id: quiet,
                 tasks: vec![TaskAttention { task_id: unfinished.id, reason: AttentionReason::IntegrationUnfinished }],
@@ -147,7 +162,14 @@ mod tests {
 
         // While its pull request is being opened again, the task in `b`
         // waits on SlashIt, and `b` drops out.
-        let summary = summarize(&all, |id| id == pr_failed.id);
+        let summary = summarize(&all, |id| id == pr_failed.id, |_| false);
         assert_eq!(summary.iter().map(|p| p.project_id).collect::<Vec<_>>(), vec![a]);
+
+        // A pending agent request lists an approved task that nothing else
+        // asks about, and never replaces another reason.
+        let summary = summarize(&all, |_| false, |id| id == approved.id || id == failed.id);
+        let reasons: Vec<_> = summary.iter().flat_map(|p| &p.tasks).map(|t| (t.task_id, t.reason)).collect();
+        assert!(reasons.contains(&(approved.id, AttentionReason::AgentRequest)));
+        assert!(reasons.contains(&(failed.id, AttentionReason::Failed)));
     }
 }

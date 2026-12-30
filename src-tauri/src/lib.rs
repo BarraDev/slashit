@@ -9,6 +9,7 @@ pub mod config;
 mod session;
 mod queue;
 pub mod review_fix_residue;
+mod review_answers;
 pub mod review_fix_apply;
 mod pty;
 mod host_process;
@@ -586,6 +587,8 @@ pub fn run() {
             preview_merged_acknowledgment,
             approve_task_again,
             list_agent_requests,
+            list_pending_agent_requests,
+            list_pending_review_questions,
             decide_agent_request,
             get_approval_status,
             get_worker_recovery_evidence,

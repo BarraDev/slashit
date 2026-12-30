@@ -103,7 +103,12 @@ async fn leave_the_request_unanswered(
     await_approval(driver, HR_APPROVE, "Approve & Create PR").await?;
     click(driver, HR_APPROVE, "Approve & Create PR").await?;
 
-    let task = await_task(driver, &executed, "an unanswered request", |t| unconfirmed(t).is_some()).await?;
+    // The request is recorded before `gh` runs, so wait for the delivery to
+    // report its failure before counting what `gh` was asked.
+    let task = await_task(driver, &executed, "an unanswered request", |t| {
+        unconfirmed(t).is_some() && t.pointer("/human_review/pr_error").is_some_and(|e| !e.is_null())
+    })
+    .await?;
     if gh.create_attempts()? != 1 {
         bail!("gh pr create ran {} times", gh.create_attempts()?);
     }
