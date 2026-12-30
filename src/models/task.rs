@@ -390,6 +390,10 @@ pub struct PrReviewPlan {
     pub pr_url: String,
     pub review_decision: Option<String>,
     pub comments: Vec<PrReviewComment>,
+    /// Mirrors the backend field: severity and review status of every finding,
+    /// also those in resolved or outdated threads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<PrReviewFinding>,
     pub items: Vec<PrReviewItem>,
     pub raw_plan: String,
     #[serde(default)]
@@ -851,6 +855,42 @@ impl PrReviewComment {
             self.author_association.as_deref(),
             Some("OWNER" | "MEMBER" | "COLLABORATOR")
         )
+    }
+}
+
+/// Mirrors the backend type of the same name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrReviewFinding {
+    pub comment_id: Option<u64>,
+    pub kind: PrCommentKind,
+    pub author: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub outdated: bool,
+}
+
+impl PrReviewFinding {
+    /// Its severity and review status, as one line. Only an inline comment has
+    /// a thread that can be resolved or outdated.
+    pub fn label(&self) -> String {
+        let status = match (self.kind == PrCommentKind::Inline, self.resolved, self.outdated) {
+            (false, ..) => "PR-level",
+            (true, true, true) => "resolved, outdated",
+            (true, true, false) => "resolved",
+            (true, false, true) => "outdated",
+            (true, false, false) => "current",
+        };
+        let severity = self.severity.as_deref().unwrap_or("not stated");
+        format!("Severity: {severity} · Status: {status}")
     }
 }
 
@@ -1472,6 +1512,26 @@ mod tests {
 
     /// Two Fix items, comments 1 and 2, fixed and answered by an apply at
     /// `applied_at` whose lifecycle flags are not set yet.
+    #[test]
+    fn a_finding_shows_its_severity_and_thread_status() {
+        let mut finding = PrReviewFinding {
+            comment_id: Some(1),
+            kind: PrCommentKind::Inline,
+            author: "rev".into(),
+            path: None,
+            line: None,
+            url: None,
+            severity: Some("Major".into()),
+            resolved: true,
+            outdated: true,
+        };
+        assert_eq!(finding.label(), "Severity: Major · Status: resolved, outdated");
+        (finding.severity, finding.resolved, finding.outdated) = (None, false, false);
+        assert_eq!(finding.label(), "Severity: not stated · Status: current");
+        finding.kind = PrCommentKind::Review;
+        assert_eq!(finding.label(), "Severity: not stated · Status: PR-level");
+    }
+
     fn plan_applied_at(applied_at: &str, updated: [Option<&str>; 2]) -> PrReviewPlan {
         let comment = |id: u64, updated_at: Option<&str>| {
             serde_json::json!({

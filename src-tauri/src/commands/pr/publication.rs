@@ -1338,6 +1338,7 @@ mod orchestration {
                 pr_url: PR.to_string(),
                 review_decision: None,
                 comments: Vec::new(),
+                findings: Vec::new(),
                 items: vec![item],
                 raw_plan: String::new(),
                 last_apply: None,

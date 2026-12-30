@@ -2312,6 +2312,7 @@ async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
         pr_url: "https://github.com/testorg/testrepo/pull/405".to_string(),
         review_decision: None,
         comments: Vec::new(),
+        findings: Vec::new(),
         items: Vec::new(),
         raw_plan: String::new(),
         last_apply: None,

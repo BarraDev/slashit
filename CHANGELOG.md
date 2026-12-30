@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   work remains: it is shown with a warning, and only when the assessment lists
   that exact path under `intentional_removals` with an explanation and evidence.
   A merge that stays blocked names the commits, the paths and what can be done.
+- PR Comment Review records each finding's severity and whether its thread is
+  current, resolved or outdated. Resolved and outdated findings are listed with
+  their link and are still not analyzed or taken as corrected.
 - PR Comment Review shows the Publish to PR confirmation, with its diffs, while
   a fix's commit is not verified on the pull request. Applying, publishing and
   posting replies stay three separate actions.
@@ -125,9 +128,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Known issues
 
-- PR Comment Review does not record a finding's severity. Comments in threads that
-  GitHub reports as resolved or outdated are left out of the analysis, and that status
-  is not saved with a finding.
+- A finding's severity is recorded only when the reviewer states it in a form
+  SlashIt recognizes at the top of the comment; otherwise it is shown as not stated.
 
 ## [0.0.5]
 

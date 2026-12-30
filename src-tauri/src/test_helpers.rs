@@ -1160,6 +1160,7 @@ pub fn create_test_pr_review_setup() -> (Task, crate::domain::task::PrReviewPlan
         pr_url: task.pr_url.clone().unwrap(),
         review_decision: None,
         comments,
+        findings: Vec::new(),
         items,
         raw_plan: String::new(),
         last_apply: None,

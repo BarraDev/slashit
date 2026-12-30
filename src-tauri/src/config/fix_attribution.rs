@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! How a Task board stores the review-fix facts the previous release does not know.
 //!
-//! [`PrReviewPlan::recovered_commits`], [`PrReviewItem::fix_commit_recovered`], [`PrReviewItem::fix_unproven_on_pr`] and
+//! [`PrReviewPlan::findings`], [`PrReviewPlan::recovered_commits`], [`PrReviewItem::fix_commit_recovered`], [`PrReviewItem::fix_unproven_on_pr`] and
 //! [`PrReviewItem::fix_commit_off_branch`] are not declared by the previous release,
 //! whose types refuse an unknown key, so one of them written under its own name
 //! would make that release refuse the whole board. Dropping them instead would
@@ -24,6 +24,7 @@
 //! publication, can release the hold. The previous release publishes nothing of
 //! such a Task; `docs/installation.md` describes that and how to go back fully.
 //!
+//! [`PrReviewPlan::findings`]: crate::domain::task::PrReviewPlan::findings
 //! [`PrReviewPlan::recovered_commits`]: crate::domain::task::PrReviewPlan::recovered_commits
 //! [`PrReviewItem::fix_commit_recovered`]: crate::domain::task::PrReviewItem::fix_commit_recovered
 //! [`PrReviewItem::fix_unproven_on_pr`]: crate::domain::task::PrReviewItem::fix_unproven_on_pr
@@ -33,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::pr_reply_history::{PrReplyRecord, PrReplyState};
-use crate::domain::task::{PrReviewItem, ReviewFixResidue, Task};
+use crate::domain::task::{PrReviewFinding, PrReviewItem, ReviewFixResidue, Task};
 
 /// The `host` of a carrier record. Reply records name github.com only.
 const CARRIER_HOST: &str = "slashit.invalid/fix-attribution/v1";
@@ -61,6 +62,10 @@ struct Carried {
     /// The Task's own unresolved record, when the protective one stands in its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     residue: Option<ReviewFixResidue>,
+    /// The findings, with the `generated_at` of the plan that read them: they
+    /// say nothing about an analysis the previous release made since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    findings: Option<(chrono::DateTime<chrono::Utc>, Vec<PrReviewFinding>)>,
 }
 
 /// A fix, named by its comment and commit: another build may have replaced the
@@ -94,6 +99,9 @@ pub(super) fn stored_form(task: &Task) -> Task {
         ..Carried::default()
     };
     plan.recovered_commits.clear();
+    if !plan.findings.is_empty() {
+        carried.findings = Some((plan.generated_at, std::mem::take(&mut plan.findings)));
+    }
     for item in &mut plan.items {
         if std::mem::take(&mut item.fix_commit_recovered) {
             carried.recovered.extend(FixRef::of(item));
@@ -168,6 +176,11 @@ pub(super) fn restore(task: &mut Task) -> Result<(), String> {
         let carried: Carried = serde_json::from_str(&carrier.repository).map_err(|e| {
             format!("the review fix attribution of task {} cannot be read: {e}", task.id)
         })?;
+        if let Some((_, findings)) =
+            carried.findings.filter(|(read_at, _)| *read_at == plan.generated_at)
+        {
+            plan.findings = findings;
+        }
         for commit in carried.recovered_commits {
             if !plan.recovered_commits.contains(&commit) {
                 plan.recovered_commits.push(commit);

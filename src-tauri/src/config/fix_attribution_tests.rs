@@ -230,6 +230,18 @@ fn a_fact_returns_only_to_the_fix_it_was_about() {
     }
 }
 
+/// The findings describe the analysis that read them, not one made since.
+#[test]
+fn findings_do_not_follow_an_analysis_the_previous_release_made() {
+    let (_dir, storage) = storage();
+    let task = held_task();
+    let mut previous = previous_release_reads(&saved(&storage, &task)).unwrap();
+    previous[0].pr_review_plan.as_mut().unwrap().generated_at += chrono::Duration::seconds(1);
+    let path = storage.tasks_board_files(task.project_id).remove(0);
+    std::fs::write(path, previous_release_writes(previous)).unwrap();
+    assert!(loaded(&storage, task.project_id).pr_review_plan.unwrap().findings.is_empty());
+}
+
 #[test]
 fn a_fact_that_holds_nothing_back_leaves_no_protective_record() {
     let (_dir, storage) = storage();
@@ -243,7 +255,9 @@ fn a_fact_that_holds_nothing_back_leaves_no_protective_record() {
     assert_eq!(json(&loaded(&storage, task.project_id)), json(&task));
 
     // Nothing to carry at all: the board is what the previous release writes itself.
-    task.pr_review_plan.as_mut().unwrap().items.iter_mut().for_each(|i| {
+    let plan = task.pr_review_plan.as_mut().unwrap();
+    plan.findings.clear();
+    plan.items.iter_mut().for_each(|i| {
         i.fix_unproven_on_pr = false;
         i.fix_commit_off_branch = false;
     });

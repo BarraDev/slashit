@@ -1910,6 +1910,12 @@ pub struct PrReviewPlan {
     pub pr_url: String,
     pub review_decision: Option<String>,
     pub comments: Vec<PrReviewComment>,
+    /// Severity and review status of every reviewer finding the last analysis
+    /// read, also the ones in resolved or outdated threads, which are not in
+    /// `comments` and are not triaged. The board never stores it under this
+    /// name; see `config/fix_attribution.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<PrReviewFinding>,
     pub items: Vec<PrReviewItem>,
     /// Raw model output, preserved for fallback display when JSON parsing fails.
     pub raw_plan: String,
@@ -2247,6 +2253,32 @@ impl PrReviewComment {
             Some("OWNER" | "MEMBER" | "COLLABORATOR")
         )
     }
+}
+
+/// One reviewer finding as GitHub showed it when it was read. `resolved` and
+/// `outdated` describe the thread of an inline comment and are not evidence that
+/// anything was corrected. A finding with neither is current.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrReviewFinding {
+    pub comment_id: Option<u64>,
+    pub kind: PrCommentKind,
+    pub author: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The severity the reviewer wrote in the comment, in its own word. `None`
+    /// when it states none: GitHub has no severity of its own, and none is
+    /// guessed.
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

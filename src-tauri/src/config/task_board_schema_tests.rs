@@ -365,6 +365,17 @@ pub(super) fn full_task(project_id: Uuid) -> Task {
         generated_at: at(6),
         pr_url: "https://github.com/o/r/pull/1".into(),
         review_decision: Some("APPROVED".into()),
+        findings: vec![crate::domain::task::PrReviewFinding {
+            comment_id: Some(2),
+            kind: PrCommentKind::Inline,
+            author: "reviewer".into(),
+            path: Some("a.rs".into()),
+            line: Some(4),
+            url: Some("https://github.com/o/r/pull/1#d".into()),
+            severity: Some("Major".into()),
+            resolved: true,
+            outdated: true,
+        }],
         comments: vec![
             PrReviewComment {
                 id: Some(1),

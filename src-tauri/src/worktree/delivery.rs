@@ -245,6 +245,11 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
         };
         let mut unplaced = false;
         for (path, put_back) in needs_patch {
+            // Exactly what the agent started from: its change is not there,
+            // however small the difference was.
+            if put_back {
+                return Survival::Absent;
+            }
             // Each path starts from the commit.
             if !succeeded(&git(strings(&["read-tree", commit]), Some(index.clone())).await) {
                 return Survival::Unknown;
@@ -258,9 +263,6 @@ pub async fn effect_survives_in(working_dir: &str, before: &str, after: &str, co
             let (Some(own), Some(since)) = (own, since) else { return Survival::Unknown };
             let (Some(own), Some(since)) = (edits_of(&own.stdout), edits_of(&since.stdout)) else {
                 // No lines to compare, and the commit's content is not the agent's.
-                if put_back {
-                    return Survival::Absent;
-                }
                 unplaced = true;
                 continue;
             };
@@ -350,8 +352,8 @@ fn marker_ranges(marker: &str) -> Option<((i64, i64), (i64, i64))> {
 }
 
 /// One hunk of a diff without context: where its removed and added lines are, and
-/// the text of both. Blank lines are left out of the text and the rest is trimmed,
-/// since it only serves to recognize a line put elsewhere.
+/// the text of both, as written: indentation can be the whole change. Blank lines
+/// are left out.
 struct Edit {
     removed_at: (i64, i64),
     added_at: (i64, i64),
@@ -370,11 +372,11 @@ fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
             edits.push(Edit { removed_at, added_at, removed: Vec::new(), added: Vec::new() });
         } else if let Some(edit) = edits.last_mut() {
             let (side, text) = match line.as_bytes().first() {
-                Some(b'-') => (&mut edit.removed, line[1..].trim()),
-                Some(b'+') => (&mut edit.added, line[1..].trim()),
+                Some(b'-') => (&mut edit.removed, &line[1..]),
+                Some(b'+') => (&mut edit.added, &line[1..]),
                 _ => continue,
             };
-            if !text.is_empty() {
+            if !text.trim().is_empty() {
                 side.push(text.to_string());
             }
         }
@@ -387,8 +389,11 @@ fn edits_of(patch: &[u8]) -> Option<Vec<Edit>> {
 /// consecutive lines that is more than half of the shorter one. One such line is
 /// enough, because the rest of what was moved past may have been rewritten. Only a
 /// few lines without words, such as a closing brace, say nothing: independent
-/// edits share them. Blank lines are not in either.
+/// edits share them. Blank lines are not in either. Lines are
+/// compared trimmed, since a block put elsewhere is often indented anew.
 fn carries_block(taken: &[String], put: &[String]) -> bool {
+    let trimmed = |lines: &[String]| lines.iter().map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    let (taken, put) = (&trimmed(taken), &trimmed(put));
     let shorter = taken.len().min(put.len());
     if shorter == 0 {
         return false;
@@ -1120,6 +1125,18 @@ mod tests {
     /// The file a fix added text to at its end is replaced by binary content. Git shows
     /// no hunks for that, which must not read as "nothing changed since". The control:
     /// the same fix, with text added after it, is still there.
+    /// Indentation can be the whole fix, as in Python or YAML.
+    #[tokio::test]
+    async fn a_reverted_indentation_fix_is_absent() {
+        let base = "if a:\n    one()\ntwo()\nthree()\nfour()\nfive()\nsix()\nlast()\n";
+        let fixed = base.replace("two()", "    two()");
+        assert_eq!(verdict_of(base, &fixed, base).await, Survival::Absent, "put back");
+        let beside = base.replace("last()", "other()");
+        assert_eq!(verdict_of(base, &fixed, &beside).await, Survival::Absent, "put back beside another edit");
+        let kept = fixed.replace("last()", "other()");
+        assert_eq!(verdict_of(base, &fixed, &kept).await, Survival::Present, "kept beside another edit");
+    }
+
     #[tokio::test]
     async fn a_binary_replacement_is_not_an_empty_diff() {
         let base = numbered(1..=20);

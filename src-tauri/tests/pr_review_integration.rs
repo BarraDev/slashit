@@ -686,6 +686,7 @@ fn create_test_discuss_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
         pr_url: task.pr_url.clone().unwrap(),
         review_decision: None,
         comments,
+        findings: Vec::new(),
         items,
         raw_plan: String::new(),
         last_apply: None,
@@ -975,6 +976,7 @@ fn create_test_two_fix_setup() -> (slashit_ui_lib::domain::Task, PrReviewPlan) {
         pr_url: task.pr_url.clone().unwrap(),
         review_decision: None,
         comments,
+        findings: Vec::new(),
         items,
         raw_plan: String::new(),
         last_apply: None,
@@ -1517,6 +1519,7 @@ fn backfill_lifecycle_from_last_apply_marks_fixed_items_and_skips_failed_replies
         pr_url: "x".to_string(),
         review_decision: None,
         comments: vec![],
+        findings: Vec::new(),
         items: plan.items.clone(),
         raw_plan: String::new(),
         last_apply: Some(PrReviewApplyResult {

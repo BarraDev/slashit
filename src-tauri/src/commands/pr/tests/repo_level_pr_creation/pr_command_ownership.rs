@@ -4147,6 +4147,7 @@ async fn address_pr_review_command_never_lands_a_fabricated_success_after_anothe
             created_at: None,
             updated_at: None,
         }],
+        findings: Vec::new(),
         items: vec![PrReviewItem {
             comment_id: Some(1),
             summary: "fix the thing".to_string(),
@@ -4741,6 +4742,7 @@ async fn a_cancelled_review_apply_does_not_commit_export_or_push_its_earlier_fix
         pr_url: pr_url.to_string(),
         review_decision: None,
         comments: Vec::new(),
+        findings: Vec::new(),
         items: vec![fix_item(1), fix_item(2)],
         raw_plan: String::new(),
         last_apply: None,
@@ -5077,6 +5079,7 @@ async fn task_with_one_fix(
             created_at: None,
             updated_at: None,
         }],
+        findings: Vec::new(),
         items: vec![fix_item(1)],
         raw_plan: String::new(),
         last_apply: None,

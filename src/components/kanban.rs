@@ -2296,13 +2296,23 @@ fn PrReviewModal(
                             // Raw comments collapsible
                             {move || plan.get().map(|p| {
                                 let count = p.comments.len();
+                                let closed: Vec<_> = p.findings.iter()
+                                    .filter(|f| f.resolved || f.outdated)
+                                    .cloned()
+                                    .collect();
+                                let closed_count = closed.len();
+                                let findings = p.findings.clone();
                                 view! {
                                     <div class="rounded-md border border-white/10">
                                         <button
                                             class="w-full text-left px-3 py-2 text-xs text-white/70 hover:bg-white/5 flex items-center justify-between"
                                             on:click=move |_| show_raw_comments.update(|v| *v = !*v)
                                         >
-                                            <span>{format!("PR comments ({})", count)}</span>
+                                            <span>{if closed_count == 0 {
+                                                format!("PR comments ({count})")
+                                            } else {
+                                                format!("PR comments ({count}), {closed_count} more in resolved or outdated threads")
+                                            }}</span>
                                             <span class="text-white/40">
                                                 {move || if show_raw_comments.get() { "Hide" } else { "Show" }}
                                             </span>
@@ -2317,6 +2327,9 @@ fn PrReviewModal(
                                                     };
                                                     let loc = comment_location(c);
                                                     let copy_text = comment_copy_text(c);
+                                                    let status = findings.iter()
+                                                        .find(|f| f.comment_id == c.id && f.kind == c.kind && f.url == c.url)
+                                                        .map(|f| f.label());
                                                     view! {
                                                         <div class="rounded bg-white/[0.03] p-2">
                                                             <div class="flex items-start justify-between gap-2">
@@ -2341,7 +2354,31 @@ fn PrReviewModal(
                                                                     "Copy"
                                                                 </button>
                                                             </div>
+                                                            {status.map(|s| view! {
+                                                                <div class="text-white/45 mt-1" data-testid="pr-review-finding-status">{s}</div>
+                                                            })}
                                                             <div class="text-white/80 whitespace-pre-wrap mt-1">{c.body.clone()}</div>
+                                                        </div>
+                                                    }
+                                                }).collect_view()}
+                                                {(!closed.is_empty()).then(|| view! {
+                                                    <div class="text-white/50">
+                                                        "Not analyzed. A resolved or outdated thread does not show that the finding was corrected."
+                                                    </div>
+                                                })}
+                                                {closed.iter().map(|f| {
+                                                    let loc = match (&f.path, f.line) {
+                                                        (Some(p), Some(l)) => format!("{p}:{l}"),
+                                                        (Some(p), None) => p.clone(),
+                                                        _ => "PR-level".to_string(),
+                                                    };
+                                                    view! {
+                                                        <div class="rounded bg-white/[0.03] p-2" data-testid="pr-review-closed-finding">
+                                                            <div class="text-white/50 font-mono">{format!("{} - {loc}", f.author)}</div>
+                                                            <div class="text-white/45 mt-1">{f.label()}</div>
+                                                            {f.url.clone().map(|u| view! {
+                                                                <div class="text-white/45 font-mono break-all">{u}</div>
+                                                            })}
                                                         </div>
                                                     }
                                                 }).collect_view()}
@@ -2358,10 +2395,11 @@ fn PrReviewModal(
                                 ReviewListShape::Absent => ().into_any(),
                                 ReviewListShape::NoComments => view! {
                                     <div class="rounded-md border border-white/10 bg-white/[0.03] p-4 text-sm text-white/60">
-                                        <div class="font-medium text-white/80 mb-1">"No reviewer comments yet"</div>
+                                        <div class="font-medium text-white/80 mb-1">"No reviewer comments to analyze"</div>
                                         <p>{move || plan.with(|p| p.as_ref().map(|p| format!(
-                                            "{} did not receive any review comments, conversation comments, or inline comments. Click Re-analyze once a reviewer leaves feedback.",
+                                            "{} has no review comment left to analyze{}. Click Re-analyze once a reviewer leaves feedback.",
                                             p.pr_url,
+                                            if p.findings.is_empty() { "" } else { ": every inline comment is in a resolved or outdated thread" },
                                         )).unwrap_or_default())}</p>
                                     </div>
                                 }.into_any(),

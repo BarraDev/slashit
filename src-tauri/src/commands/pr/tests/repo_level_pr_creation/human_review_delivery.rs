@@ -1130,6 +1130,7 @@ async fn discussing_a_removed_projects_review_questions_makes_no_github_call() {
         pr_url: "https://github.com/testorg/testrepo/pull/19".into(),
         review_decision: None,
         comments: Vec::new(),
+        findings: Vec::new(),
         items: Vec::new(),
         raw_plan: String::new(),
         last_apply: None,

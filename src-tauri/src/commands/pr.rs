@@ -16,7 +16,7 @@ use crate::domain::publication::{
     MergedDeliveryHold, PrObservationEffect, PublicationState, PushFailure,
 };
 use crate::domain::task::{
-    ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision,
+    ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision, PrReviewFinding,
     PrReviewItem, PrReviewPlan,
 };
 use crate::domain::{BranchOrigin, Task, TaskStatus};
@@ -1182,7 +1182,8 @@ pub async fn analyze_pr_comments(
         pr_log_label(&pr_url),
         task_uuid
     );
-    let (head_oid, pr_state, review_decision, comments) = fetch_pr_review_data(&pr_url).await?;
+    let (head_oid, pr_state, review_decision, comments, findings) =
+        fetch_pr_review_data(&pr_url).await?;
     eprintln!(
         "[pr-review] {} comments fetched (decision={:?})",
         comments.len(),
@@ -1201,6 +1202,7 @@ pub async fn analyze_pr_comments(
                 pr_url,
                 review_decision,
                 comments,
+                findings,
                 items: Vec::new(),
                 raw_plan: String::new(),
                 last_apply: None,
@@ -1224,11 +1226,32 @@ pub async fn analyze_pr_comments(
             refuse_unassociable_overrides(&[], prev, &comments)?;
         }
         let human_edit_revision = prior_plan.as_ref().map_or(0, |p| p.human_edit_revision);
+        // The stored plan keeps its records, with the status just read: a
+        // thread resolved since is why no comment is left.
+        if !findings.is_empty() && prior_plan.is_some() {
+            let (_lease, _cancel_rx) =
+                begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+            let stored = state.task.tasks.read().await.get(&task_uuid).and_then(|t| {
+                t.pr_review_plan.clone().filter(|p| same_pull_request(&p.pr_url, &pr_url))
+            });
+            if let Some(mut stored) = stored {
+                stored.findings = findings.clone();
+                save_review_state_on_task(
+                    &state.task.tasks,
+                    &state.storage,
+                    task_uuid,
+                    stored,
+                    None,
+                )
+                .await?;
+            }
+        }
         return Ok(PrReviewPlan {
             generated_at,
             pr_url,
             review_decision,
             comments,
+            findings,
             items: Vec::new(),
             raw_plan: String::new(),
             last_apply: prior_plan.as_ref().and_then(|p| p.last_apply.clone()),
@@ -1348,6 +1371,7 @@ pub async fn analyze_pr_comments(
         pr_url,
         review_decision,
         comments,
+        findings,
         items,
         raw_plan: raw_output,
         last_apply: prior_plan.and_then(|p| p.last_apply),
@@ -6468,11 +6492,15 @@ fn parse_gh_ts(v: Option<&serde_json::Value>) -> Option<chrono::DateTime<chrono:
 ///
 /// Fails closed. A review that cannot be read in full is an error, never an
 /// empty list: an empty list would make the plan look analyzed, and an Apply
-/// on it would act on a review nobody read. A resolved or outdated review
-/// thread is left out, because there is nothing left in it to fix.
+/// on it would act on a review nobody read. A comment in a resolved or outdated
+/// review thread is not returned for triage; it is returned only as a finding,
+/// with that status, beside the findings of every returned comment.
 async fn fetch_pr_review_data(
     pr_url: &str,
-) -> Result<(String, Option<String>, Option<String>, Vec<PrReviewComment>), String> {
+) -> Result<
+    (String, Option<String>, Option<String>, Vec<PrReviewComment>, Vec<PrReviewFinding>),
+    String,
+> {
     let (repo, number) = parse_pr_url(pr_url)?;
     let mut comments: Vec<PrReviewComment> = Vec::new();
 
@@ -6634,6 +6662,7 @@ async fn fetch_pr_review_data(
     )
     .await?;
     let non_actionable = fetch_non_actionable_review_comment_ids(&repo, &number).await?;
+    let mut closed: Vec<PrReviewFinding> = Vec::new();
     for c in inline {
         // A comment without a numeric id is still shown, and Apply refuses it.
         // Its thread cannot be matched to the resolved set, so it is not
@@ -6646,9 +6675,6 @@ async fn fetch_pr_review_data(
             .trim()
             .to_string();
         if body.is_empty() {
-            continue;
-        }
-        if id.is_some_and(|id| non_actionable.contains(&id)) {
             continue;
         }
         // A reply in a thread answers a finding already listed; when our own
@@ -6676,7 +6702,7 @@ async fn fetch_pr_review_data(
         let url = c.get("html_url").and_then(|v| v.as_str()).map(String::from);
         let created_at = parse_gh_ts(c.get("created_at"));
         let updated_at = parse_gh_ts(c.get("updated_at")).or(created_at);
-        comments.push(PrReviewComment {
+        let comment = PrReviewComment {
             id,
             kind: PrCommentKind::Inline,
             author,
@@ -6687,11 +6713,71 @@ async fn fetch_pr_review_data(
             url,
             created_at,
             updated_at,
-        });
+        };
+        match id.and_then(|id| non_actionable.get(&id)) {
+            None => comments.push(comment),
+            // A reply in a closed thread is not a finding of its own.
+            Some(&(resolved, outdated)) => {
+                if c.get("in_reply_to_id").is_none_or(|v| v.is_null()) {
+                    closed.push(review_finding(&comment, resolved, outdated));
+                }
+            }
+        }
     }
     withhold_unusable_comment_ids(&mut comments);
+    let findings = comments
+        .iter()
+        .map(|c| review_finding(c, false, false))
+        .chain(closed)
+        .collect();
 
-    Ok((head_oid, pr_state, review_decision, comments))
+    Ok((head_oid, pr_state, review_decision, comments, findings))
+}
+
+fn review_finding(c: &PrReviewComment, resolved: bool, outdated: bool) -> PrReviewFinding {
+    PrReviewFinding {
+        comment_id: c.id,
+        kind: c.kind.clone(),
+        author: c.author.clone(),
+        path: c.path.clone(),
+        line: c.line,
+        url: c.url.clone(),
+        severity: stated_severity(&c.body),
+        resolved,
+        outdated,
+    }
+}
+
+/// The severity a reviewer states at the top of a comment: a CodeRabbit label, a
+/// priority badge, or a leading `[high]`-style tag or `Severity:` line. Words in
+/// running text are not a statement of severity, so anything else is `None`.
+fn stated_severity(body: &str) -> Option<String> {
+    for line in body.lines().filter(|l| !l.trim().is_empty()).take(3) {
+        for (mark, word) in [("🔴", "Critical"), ("🟠", "Major"), ("🟡", "Minor"), ("🔵", "Trivial")] {
+            if line.contains(&format!("_{mark} {word}_")) {
+                return Some(word.to_string());
+            }
+        }
+        for priority in ["P0", "P1", "P2", "P3"] {
+            if line.contains(&format!("![{priority} Badge]")) {
+                return Some(priority.to_string());
+            }
+        }
+        let start = line
+            .trim_start_matches(|c: char| c.is_whitespace() || "#*->".contains(c))
+            .to_ascii_lowercase();
+        let tagged = start.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(tag, _)| tag);
+        let labelled = start
+            .strip_prefix("severity:")
+            .and_then(|r| r.split(|c: char| !c.is_alphabetic()).find(|w| !w.is_empty()));
+        for word in ["Critical", "Major", "High", "Medium", "Minor", "Low", "Trivial"] {
+            let is = |found: Option<&str>| found.is_some_and(|f| f.eq_ignore_ascii_case(word));
+            if is(tagged) || is(labelled) {
+                return Some(word.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Largest integer a JavaScript number holds exactly. The webview parses the
@@ -6797,11 +6883,11 @@ fn pr_head_oid_from_json(json: &str) -> Result<String, String> {
 const REVIEW_THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated comments(first: 100) { totalCount nodes { fullDatabaseId } } } } } } }";
 
 /// The ids of the inline review comments in threads GitHub reports as
-/// resolved or outdated.
+/// resolved or outdated, each with `(resolved, outdated)`.
 async fn fetch_non_actionable_review_comment_ids(
     repo: &str,
     number: &str,
-) -> Result<std::collections::HashSet<u64>, String> {
+) -> Result<std::collections::HashMap<u64, (bool, bool)>, String> {
     let (owner, name) = repo
         .split_once('/')
         .ok_or_else(|| format!("invalid repository name {repo}"))?;
@@ -6832,8 +6918,8 @@ async fn fetch_non_actionable_review_comment_ids(
 /// actionable.
 fn non_actionable_review_comment_ids(
     pages: &str,
-) -> Result<std::collections::HashSet<u64>, String> {
-    let mut ids = std::collections::HashSet::new();
+) -> Result<std::collections::HashMap<u64, (bool, bool)>, String> {
+    let mut ids = std::collections::HashMap::new();
     let mut pages_read = 0usize;
     for page in serde_json::Deserializer::from_str(pages).into_iter::<serde_json::Value>() {
         let page = page.map_err(|e| format!("review threads answer is not JSON: {e}"))?;
@@ -6879,7 +6965,7 @@ fn non_actionable_review_comment_ids(
                     .and_then(|v| v.as_str())
                     .and_then(|s| s.parse::<u64>().ok())
                     .ok_or("a review thread comment has no database id")?;
-                ids.insert(id);
+                ids.insert(id, (resolved, outdated));
             }
         }
     }
@@ -14069,6 +14155,7 @@ mod tests {
             pr_url: "https://github.com/org/repo/pull/1".to_string(),
             review_decision: None,
             comments: Vec::new(),
+            findings: Vec::new(),
             items: Vec::new(),
             raw_plan: marker.to_string(),
             last_apply: None,
@@ -15703,6 +15790,7 @@ mod tests {
             pr_url: String::new(),
             review_decision: None,
             comments,
+            findings: Vec::new(),
             items,
             raw_plan: String::new(),
             last_apply: applied_at.map(|t| real_apply_at(t, fixed_ids, Some(true))),
@@ -17121,6 +17209,7 @@ mod review_plan_provenance {
             pr_url: PR_URL.to_string(),
             review_decision: None,
             comments: Vec::new(),
+            findings: Vec::new(),
             items: Vec::new(),
             raw_plan: String::new(),
             last_apply: None,
@@ -17225,7 +17314,8 @@ mod review_plan_provenance {
             thread(false, true, &[4]),
         ]);
         let ids = non_actionable_review_comment_ids(&pages).unwrap();
-        assert_eq!(ids, [2, 3, 4].into_iter().collect());
+        let expected = [(2, (true, false)), (3, (true, false)), (4, (false, true))];
+        assert_eq!(ids, expected.into_iter().collect());
     }
 
     #[test]
@@ -17236,7 +17326,7 @@ mod review_plan_provenance {
             page(vec![thread(false, true, &[8])])
         );
         let ids = non_actionable_review_comment_ids(&pages).unwrap();
-        assert_eq!(ids, [7, 8].into_iter().collect());
+        assert_eq!(ids, [(7, (true, false)), (8, (false, true))].into_iter().collect());
     }
 
     #[test]
@@ -17491,7 +17581,7 @@ mod review_plan_provenance {
         let inline = format!("[{},{}]", inline_comment(11, "fix this"), own_thread_reply);
         let _gh = fake_gh_reads_with(&pr, "[]", "[]", &inline, &open_threads()).await;
 
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let inline_ids: Vec<Option<u64>> = comments
             .iter()
             .filter(|c| c.kind == PrCommentKind::Inline)
@@ -17502,6 +17592,21 @@ mod review_plan_provenance {
             comments.iter().all(|c| !c.body.starts_with("Re https://")),
             "{comments:?}"
         );
+    }
+
+    #[test]
+    fn severity_is_only_what_the_reviewer_states() {
+        for (body, expected) in [
+            ("_⚠️ Potential issue_ | _🟠 Major_\n\nText", Some("Major")),
+            ("**<sub>![P1 Badge](https://x)</sub> Title**", Some("P1")),
+            ("- [medium] src/a.rs:3 - text", Some("Medium")),
+            ("**Severity:** high", Some("High")),
+            ("Severity: high", Some("High")),
+            ("This is a critical path, minor nit.", None),
+            ("one\ntwo\nthree\n[high] too far down", None),
+        ] {
+            assert_eq!(stated_severity(body).as_deref(), expected, "{body}");
+        }
     }
 
     fn open_threads() -> String {
@@ -17528,7 +17633,7 @@ mod review_plan_provenance {
         )
         .await;
 
-        let (head, _state, decision, comments) =
+        let (head, _state, decision, comments, findings) =
             fetch_pr_review_data(PR_URL).await.expect("review is read");
         assert_eq!(head, ANALYZED);
         assert_eq!(decision, None);
@@ -17542,6 +17647,13 @@ mod review_plan_provenance {
             vec![Some(11)],
             "the resolved thread's comment is left out"
         );
+        let status: Vec<_> = findings
+            .iter()
+            .filter(|f| f.kind == PrCommentKind::Inline)
+            .map(|f| (f.comment_id, f.resolved, f.outdated))
+            .collect();
+        assert_eq!(status, vec![(Some(11), false, false), (Some(12), true, false)]);
+        assert_eq!(findings.len(), comments.len() + 1, "every comment has a finding");
         assert!(
             comments
                 .iter()
@@ -17722,6 +17834,7 @@ mod review_plan_provenance {
             pr_url: PR_URL.to_string(),
             review_decision: None,
             comments,
+            findings: Vec::new(),
             items,
             raw_plan: String::new(),
             last_apply: None,
@@ -17765,7 +17878,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let review = comments
             .iter()
             .find(|c| c.kind == PrCommentKind::Review)
@@ -17799,7 +17912,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let id_of =
             |kind: PrCommentKind| comments.iter().find(|c| c.kind == kind).and_then(|c| c.id);
         assert_eq!(id_of(PrCommentKind::Review), Some(101));
@@ -17817,7 +17930,7 @@ mod review_plan_provenance {
         }));
         let _gh =
             fake_gh_reads_with(&pr, r#"[{"node_id":"PRR_1"}]"#, "[]", "[]", &open_threads()).await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL)
             .await
             .expect("display still works");
         let review = comments
@@ -18088,7 +18201,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL)
             .await
             .expect("display still works");
         let inline: Vec<_> = comments
@@ -18113,7 +18226,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL)
             .await
             .expect("both pages are read");
         let ids: Vec<_> = comments
