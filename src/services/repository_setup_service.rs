@@ -4,6 +4,7 @@
 //! Uses the fallible `raw_invoke` binding: an initialization or a detection
 //! that fails must say why.
 
+use crate::models::build_integrations::BuildIntegration;
 use crate::models::repository_setup::{InitPreview, Readiness, VcsInitKind};
 use crate::models::Repository;
 use wasm_bindgen::prelude::*;
@@ -73,6 +74,23 @@ pub async fn detect_remote_default_branch(project_id: String) -> Result<Readines
     call(
         "detect_remote_default_branch",
         serde_json::json!({ "projectId": project_id }),
+    )
+    .await
+}
+
+pub async fn get_build_integrations(project_id: String) -> Result<Vec<BuildIntegration>, String> {
+    call("get_build_integrations", serde_json::json!({ "projectId": project_id })).await
+}
+
+/// Turn one build integration on or off. Edits the project's mise configuration.
+pub async fn set_build_integration(
+    project_id: String,
+    integration_id: String,
+    enabled: bool,
+) -> Result<Vec<BuildIntegration>, String> {
+    call(
+        "set_build_integration",
+        serde_json::json!({ "projectId": project_id, "integrationId": integration_id, "enabled": enabled }),
     )
     .await
 }

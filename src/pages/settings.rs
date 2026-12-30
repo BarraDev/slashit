@@ -275,6 +275,7 @@ pub fn Settings(
 
                                 SettingsTab::Repository => view! {
                                     <crate::components::RepositorySetup project_id=project_id.get() />
+                                    <crate::components::build_integrations::BuildIntegrations project_id=project_id.get() />
                                 }.into_any(),
 
                                 SettingsTab::Storage => view! {

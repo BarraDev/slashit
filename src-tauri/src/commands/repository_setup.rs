@@ -18,7 +18,7 @@ use crate::worktree::{project_base, remote_head};
 use uuid::Uuid;
 
 /// The project `project_id`, and its repository's local path.
-async fn project_and_path(
+pub(super) async fn project_and_path(
     state: &crate::AppState,
     project_id: Uuid,
 ) -> Result<(Project, String), String> {

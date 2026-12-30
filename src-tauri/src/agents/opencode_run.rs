@@ -165,6 +165,18 @@ pub fn opencode_spawn_env(
     env
 }
 
+/// [`opencode_spawn_env`] of a coding run in `cwd`, with plain Cargo routed
+/// through mbx when the project turned that on (see `build_integrations`).
+fn run_env(cwd: &std::path::Path, config_dir: &str, instructions: Option<&str>) -> Vec<(String, String)> {
+    let env = opencode_spawn_env(std::env::vars_os(), config_dir, instructions);
+    let Some(route) = crate::build_integrations::cargo_route(cwd) else {
+        return env;
+    };
+    let mut env = env.into_iter().map(|(name, value)| (name.into(), value.into())).collect();
+    route.apply(&mut env);
+    env.into_iter().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))).collect()
+}
+
 /// The major version in a `--version` report such as `opencode v2.2.6`.
 fn major_version(report: &str) -> Option<u64> {
     report.split_whitespace().find_map(|word| {
@@ -277,11 +289,7 @@ pub(crate) async fn check_task_version(
         .path()
         .to_str()
         .ok_or_else(|| "The OpenCode configuration directory path is not UTF-8".to_string())?;
-    let env = opencode_spawn_env(
-        std::env::vars_os(),
-        config_path,
-        instructions_path.as_deref(),
-    );
+    let env = run_env(cwd, config_path, instructions_path.as_deref());
     check_opencode_version(program, cwd, &env, Some(task_id)).await
 }
 
@@ -556,7 +564,7 @@ impl OpenCodeRunner {
             program: config.program.clone(),
             args: config.args.clone(),
             cwd: config.working_dir.clone(),
-            env: opencode_spawn_env(std::env::vars_os(), &config_path, instructions.as_deref()),
+            env: run_env(&config.working_dir, &config_path, instructions.as_deref()),
             clear_env: true,
             request_timeout: REQUEST_TIMEOUT,
             permission_timeout: PERMISSION_TIMEOUT,

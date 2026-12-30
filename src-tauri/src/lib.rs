@@ -12,6 +12,7 @@ pub mod review_fix_residue;
 pub mod review_fix_apply;
 mod pty;
 mod host_process;
+mod build_integrations;
 mod process_tree;
 mod worktree;
 mod main_window;
@@ -502,6 +503,8 @@ pub fn run() {
             set_project_base,
             set_project_base_source,
             set_project_base_sync,
+            get_build_integrations,
+            set_build_integration,
             detect_remote_default_branch,
             preview_vcs_initialization,
             initialize_project_vcs,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 pub mod repository;
 pub mod repository_setup;
+pub mod build_integrations;
 pub mod project;
 pub mod conversation;
 pub mod workspace;
@@ -46,6 +47,7 @@ pub mod resource_recovery;
 
 pub use repository::*;
 pub use repository_setup::*;
+pub use build_integrations::*;
 pub use project::*;
 pub use conversation::{
     act_on_project_conversation, get_conversation_draft, get_conversations_config,
