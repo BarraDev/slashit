@@ -263,9 +263,26 @@ Do not edit the board by hand to remove the block, for the same reason. This
 procedure has not been tested with a 0.0.5 binary.
 
 The block covers commits this version has already found again. If SlashIt was
-stopped while it was committing review fixes, open PR Comment Review for that Task
-in this version once before downgrading. Nothing here limits a `git push` you run
-yourself.
+stopped while it was committing review fixes, do this for that Task in this version
+before downgrading. Opening PR Comment Review alone is not enough: the commit is not
+looked for while the Task has an unresolved fix record.
+
+1. Keep Auto-push off for the Task.
+2. If the Task shows "Fixes made, not committed", do not press Resolve. Use Apply in
+   PR Comment Review, which commits the fixes without making them again.
+3. If the Task shows "Fix unresolved", check in its checkout whether the commit was
+   made. If the fixes are still uncommitted, Apply is refused: commit them yourself
+   on the Task branch, or remove them. When the checkout is clean and you have
+   checked its latest commits, press Resolve.
+4. Open PR Comment Review again after that, and wait for it to finish reading.
+5. Confirm that each committed fix names its commit, for example "Committed in
+   1a2b3c4, not verified on the PR", and that the message "The fixes could not be
+   checked on the pull request now" does not appear. A failed save is reported there.
+   If that message appears, close the review and open it again. While it stays, or a
+   fix shows "Fixed, commit unknown", do not downgrade: 0.0.5 may have nothing that
+   stops it from pushing the commit.
+
+Nothing here limits a `git push` you run yourself.
 
 ### Downgrading to 0.0.4
 

@@ -4375,6 +4375,11 @@ async fn linked_pr_head(
 
 /// The recovered commits `plan` holds that a push of `commit` would publish. One whose
 /// place cannot be told counts as published by it.
+///
+/// Git reads no parents past the boundary of a shallow repository, so there a commit
+/// that is not found in the history may still be in it. It counts as published too,
+/// also when it was in fact amended away: Auto-push then stays held until the commit is
+/// on the linked pull request or the history is made complete (`git fetch --unshallow`).
 async fn carried_recovered_commits(
     working_dir: &str,
     plan: &PrReviewPlan,
@@ -4382,11 +4387,16 @@ async fn carried_recovered_commits(
 ) -> Result<Vec<String>, String> {
     let git_dir = git_read_dir(working_dir).await?;
     let dir = std::path::Path::new(&git_dir);
+    let shallow_query = ["rev-parse", "--is-shallow-repository"];
     let mut carried = Vec::new();
     for held in plan.held_recovered_commits() {
         // A commit this repository does not have is in no history it can push.
         let elsewhere = matches!(crate::worktree::restack::has_commit(dir, &held).await, Ok(false))
-            || matches!(is_real_ancestor(working_dir, &held, commit).await, Ok(false));
+            || (matches!(is_real_ancestor(working_dir, &held, commit).await, Ok(false))
+                && matches!(
+                    crate::worktree::restack::git_text(dir, &shallow_query).await.as_deref(),
+                    Ok("false")
+                ));
         if !elsewhere {
             carried.push(held);
         }
@@ -4400,7 +4410,8 @@ async fn carried_recovered_commits(
 ///
 /// Only the history of `commit` counts, never where the local branch is: that is what
 /// a push of `commit` publishes. A recovered commit that is not in it (amended or
-/// rebased away) holds nothing back. One that is needs the linked pull request's head
+/// rebased away) holds nothing back, unless the repository is shallow and that cannot be
+/// told ([`carried_recovered_commits`]). One that is needs the linked pull request's head
 /// to hold it already. That head is returned, and the push must go to the same
 /// destination while it is still there.
 async fn check_recovered_ancestors(

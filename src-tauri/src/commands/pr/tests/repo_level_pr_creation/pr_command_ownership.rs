@@ -13386,6 +13386,62 @@ async fn a_recovered_commit_the_branch_lost_does_not_hold_auto_push() {
     assert!(!plan.items[1].fix_uncommitted, "{plan:?}");
 }
 
+/// In a shallow repository Git does not see past the boundary, so a recovered commit
+/// behind a merge parent there looks like it is in no history. The push would still
+/// publish it, so Auto-push stays held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shallow_boundary_does_not_hide_a_recovered_commit_from_a_push() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (_, mut plan) = apply_on_board(&state, &task, plan, &worktree, no_jj.clone(), false).await;
+    plan.items[0].fix_commit_recovered = true;
+    plan.items[0].approved = false;
+    let dir = worktree.to_str().unwrap();
+    let recovered = git(&worktree, &["rev-parse", "task-branch"]);
+
+    // The branch without the recovered commit, and then with it behind the second
+    // parent of a merge.
+    git(&worktree, &["commit", "-q", "--amend", "-m", "amended"]);
+    let amended = git(&worktree, &["rev-parse", "task-branch"]);
+    let tree = format!("{recovered}^{{tree}}");
+    let boundary = git(&worktree, &["commit-tree", &tree, "-p", &recovered, "-m", "above"]);
+    let merge =
+        git(&worktree, &["commit-tree", &tree, "-p", &amended, "-p", &boundary, "-m", "merge"]);
+    git(&worktree, &["reset", "-q", "--hard", &merge]);
+
+    let common = git(&worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let shallow = Path::new(&common).join("shallow");
+    std::fs::write(&shallow, format!("{boundary}\n")).unwrap();
+    assert_eq!(git(&worktree, &["rev-parse", "--is-shallow-repository"]), "true");
+    assert!(matches!(is_real_ancestor(dir, &recovered, &merge).await, Ok(false)), "it is hidden");
+
+    assert_eq!(carried_recovered_commits(dir, &plan, &merge).await.unwrap(), [recovered.clone()]);
+    assert!(check_recovered_ancestors(dir, &task, &plan, &merge, None).await.is_err());
+    let (held, after) =
+        apply_on_board(&state, &task, with_item(plan.clone(), 2), &worktree, no_jj, true).await;
+    assert!(after.items[1].fix_commit.is_some(), "the new fix is committed: {held:?}");
+    assert!(!held.pushed, "{held:?}");
+    assert!(
+        held.agent_summary.contains("found again after its record was lost"),
+        "held for the recovered commit: {held:?}"
+    );
+    assert_eq!(repo.remote_has_branch("task-branch"), None);
+
+    // One that was amended away stays held while the repository is shallow, and only then.
+    assert_eq!(carried_recovered_commits(dir, &plan, &amended).await.unwrap(), [recovered]);
+    // A commit the repository does not have is still in no history it can push.
+    let mut absent = plan.clone();
+    absent.items[0].fix_commit = Some("d".repeat(40));
+    assert!(carried_recovered_commits(dir, &absent, &merge).await.unwrap().is_empty());
+    std::fs::remove_file(&shallow).unwrap();
+    assert!(carried_recovered_commits(dir, &plan, &amended).await.unwrap().is_empty());
+}
+
 /// A delivered and answered fix keeps its commit after a rewrite of the branch was
 /// force-pushed. That commit is owed no push: applying again reports no push error,
 /// and a new fix is still pushed.

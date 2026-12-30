@@ -68,7 +68,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the exact commit that is pushed, so a branch that moves meanwhile does not
   change the answer.
   Only the real history counts: a local replace ref or graft neither hides such a
-  commit nor makes a fix look published.
+  commit nor makes a fix look published. In a shallow clone, where history can be
+  missing, such a commit holds Auto-push back even after it was amended away, until
+  it is on the pull request or the full history is fetched.
   This holds also after the comment was edited and analyzed again. While an
   unresolved fix record may stand for such a commit, analyzing again is refused
   until the record is resolved.
