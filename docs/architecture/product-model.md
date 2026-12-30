@@ -409,7 +409,9 @@ states the product decisions both documents share.
     Review is first moved back to Human Review and approved again, because
     leaving review withdrew its approval. A hold names one pull request: when the
     Task is now delivered through another, it refuses Done only if that one is
-    recorded as merged too, and it does not block reconciling it. A person
+    recorded as merged too, and it does not block reconciling it. Unlinking the
+    pull request does not resolve the hold: Done stays refused until the pull
+    request is linked again and its delivery is resolved. A person
     finishes a held Task by reconciling the merged delivery, or by acknowledging a
     merge whose head moved on (below), and publishes again first when the
     publication is unsettled. The Task drawer offers both in PR Created and Human
@@ -459,16 +461,18 @@ layers are shown apart, and confirming is a human action in the app.
   assessment file. The disposition excuses no other kind of reversal. Another
   approved change remains only when the merge has a path exactly as approved (an
   approved deletion included), a line the approval added, a removal the approval
-  made in a file that otherwise continues, or a mode that was the whole approved
-  change. A path that only differs from the Task's base, such as one replaced
-  with unrelated text, does not count.
+  made in a file where it added no lines and only removed them, while the file
+  still has other approved lines, or a mode that was the whole approved change. A
+  path that only differs from the Task's base, such as one replaced with
+  unrelated text, does not count.
 - **What changed approved paths.** The preview lists each approved path the merge
   does not hold as approved: how many of the lines the approval added are there,
   how many it removed are present again, whether a file mode the approval set is
   gone, and each commit that changed it or merged a change to it since, as a base
   advance, an integration merge, or a follow-up on the Task branch. After a
   rebase merge or a cherry-pick, a base commit with a Task commit's author, author
-  date and subject is shown as a copy of it, not as a base advance. This informs
+  date and subject is shown as a likely copy of it, not as a base advance. The
+  match is an inference: independent commits can share all three. This informs
   the person and does not gate: a follow-up or an integration merge on the Task's
   side that dropped part of the approved change to a path is shown, not refused.
   The confirmation record keeps this list.

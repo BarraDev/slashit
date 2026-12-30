@@ -1539,9 +1539,10 @@ async fn refuse_base_reverts(
     Ok(())
 }
 
-/// The commits only the base side holds that are copies of a Task commit. A
-/// rebase merge and a cherry-pick keep the author, the author date and the
-/// subject. A patch comparison would miss a copy whose context the base changed.
+/// The commits only the base side holds that are likely copies of a Task commit:
+/// same author, author date and subject, which a rebase merge and a cherry-pick
+/// keep. This is an inference, since independent commits can match too. A patch
+/// comparison would miss a copy whose context the base changed.
 async fn task_commit_copies(
     repo: &Path,
     plan: &rules::MergedReconciliation,

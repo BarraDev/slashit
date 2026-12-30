@@ -900,7 +900,7 @@ pub fn classification_label(classification: &str) -> &'static str {
 pub fn origin_label(origin: &str) -> &'static str {
     match origin {
         "base_branch" => "Base branch advanced",
-        "task_commit_copy" => "Copy of a Task commit on the base branch (rebase merge or cherry-pick)",
+        "task_commit_copy" => "Likely copy of a Task commit on the base branch (same author, author date and subject)",
         "integration" => "Integration merge on the Task's side",
         "task_branch" => "Follow-up on the Task branch",
         _ => "Task branch or base branch (Git cannot tell)",
@@ -1053,6 +1053,20 @@ fn AcknowledgmentPreview(
                         }
                     }).collect_view()}
                 </ul>
+                {(!assessment.intentional_removals.is_empty()).then(|| view! {
+                    <div data-testid="task-drawer-ack-intentional-removals" class="space-y-1">
+                        <p>"Approved files the reviewer says were deleted on purpose:"</p>
+                        <ul class="space-y-1">
+                            {assessment.intentional_removals.into_iter().map(|removal| view! {
+                                <li>
+                                    {removal.paths.into_iter().map(|p| view! { <p class="text-white/90">{p}</p> }).collect_view()}
+                                    <p>{removal.explanation}</p>
+                                    {removal.evidence.into_iter().map(|e| view! { <p class="text-white/50">{format!("Source: {e}")}</p> }).collect_view()}
+                                </li>
+                            }).collect_view()}
+                        </ul>
+                    </div>
+                })}
             </div>
             <p>"No unique work on the Task's branch is discarded. Done here means acknowledged, not automatically verified."</p>
             <button

@@ -504,6 +504,14 @@ pub struct AssessedItem {
     pub effective: String,
 }
 
+/// The reviewer's statement that deleting approved files was intentional.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct IntentionalRemoval {
+    pub paths: Vec<String>,
+    pub explanation: String,
+    pub evidence: Vec<String>,
+}
+
 /// The reviewer's functional assessment. It informs; the backend lets it gate
 /// only the deletion of a file the approval added.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -513,6 +521,8 @@ pub struct FunctionalAssessment {
     pub unavailable: Option<String>,
     pub author: Option<String>,
     pub items: Vec<AssessedItem>,
+    #[serde(default)]
+    pub intentional_removals: Vec<IntentionalRemoval>,
 }
 
 /// What the backend verified about an evolved merge, shown before the person
