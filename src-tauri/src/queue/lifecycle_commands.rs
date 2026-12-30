@@ -178,20 +178,9 @@ fn retain(path: &Path, outcome: &str, stdout: &[u8], stderr: &[u8]) -> Result<()
         .map_err(|e| e.to_string())
 }
 
-/// The command line with known secret forms masked. An argument with spaces is
-/// quoted, so that a secret value of several words is masked whole.
+/// The command line with known secret forms masked.
 fn redacted_argv(command: &LifecycleCommand) -> String {
-    let words: Vec<String> = std::iter::once(&command.program)
-        .chain(&command.args)
-        .map(|word| {
-            if word.is_empty() || word.contains(char::is_whitespace) {
-                format!("\"{word}\"")
-            } else {
-                word.clone()
-            }
-        })
-        .collect();
-    slashit_activity::redact(&words.join(" "))
+    slashit_activity::redact_args(std::iter::once(&command.program).chain(&command.args).map(String::as_str))
 }
 
 fn tail(bytes: &[u8]) -> String {
@@ -332,6 +321,16 @@ mod tests {
         let report = fx.run(script, 30, cancelled).await;
         assert!(!report.summary.contains("hunter2secret"), "{}", report.summary);
         assert!(!report.output.contains("uvwxyz0123 0"), "{}", report.output);
+    }
+
+    #[test]
+    fn a_secret_argument_with_embedded_quotes_is_masked_whole() {
+        let command = LifecycleCommand {
+            program: "deploy".into(),
+            args: vec!["--password".into(), "first\" second".into(), "--password=third' fourth".into()],
+            timeout_secs: 30,
+        };
+        assert_eq!(redacted_argv(&command), "deploy --password *** --password=***");
     }
 
     fn alive(pid: libc::pid_t) -> bool {

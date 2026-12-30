@@ -34,7 +34,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 mod sanitize;
-pub use sanitize::{redact, sanitize, MASK};
+pub use sanitize::{redact, redact_args, sanitize, MASK};
 
 /// The most entries one task keeps before its tool rows are dropped, oldest
 /// first. Milestones are never dropped, so a task with more than this many of
