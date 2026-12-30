@@ -33,6 +33,7 @@ pub(super) const POST: &str = "[data-testid=\"pr-review-post-replies\"]";
 const APPLY: &str = "[data-testid=\"pr-review-apply\"]";
 pub(super) const ERROR: &str = "[data-testid=\"pr-review-error\"]";
 pub(super) const CLOSE: &str = "[data-testid=\"pr-review-close\"]";
+const PUBLISH: &str = "[data-testid=\"pr-review-publish\"]";
 const UNRECORDED: &str = "[data-testid=\"pr-review-unrecorded\"]";
 const UNRECORDED_ITEM: &str = "[data-testid=\"pr-review-unrecorded-item\"]";
 
@@ -562,6 +563,52 @@ pub(super) async fn open_dialog(driver: &WebDriver, executed: &ExecutedTask) -> 
     Ok(())
 }
 
+/// Where the dialog and a footer button are, and whether a press at the button's
+/// center reaches it. It scrolls nothing.
+const FOOTER_REACH: &str = r#"
+const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+const modal = box(document.querySelector(arguments[0]));
+const button = document.querySelector(arguments[1]);
+const [left, top, right, bottom] = box(button);
+const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+return {
+  modal, button: [left, top, right, bottom], viewport: [innerWidth, innerHeight],
+  inside: left >= modal[0] && top >= modal[1] && right <= modal[2] && bottom <= modal[3],
+  hit: !!hit && button.contains(hit),
+};
+"#;
+
+/// With the publication and the unrecorded-approval panels both open, the
+/// footer's buttons stay whole inside the dialog and can be pressed. Ends at
+/// 1280x800, the size the caller then presses Apply at.
+async fn assert_footer_reachable(driver: &WebDriver) -> Result<()> {
+    for (width, height) in [(900, 600), (1280, 800)] {
+        driver
+            .set_window_rect(0, 0, width, height)
+            .await
+            .with_context(|| format!("could not size the window to {width}x{height}"))?;
+        for panel in [PUBLISH, UNRECORDED] {
+            await_count(driver, panel, 1).await?;
+        }
+        for button in [POST, CLOSE, APPLY] {
+            let started = Instant::now();
+            loop {
+                let reach = driver.execute(FOOTER_REACH, vec![json!(MODAL), json!(button)]).await?.json().clone();
+                // The page may not have been laid out at the new size yet.
+                let resized = reach["viewport"] == json!([width, height]);
+                if resized && reach["inside"] == true && reach["hit"] == true {
+                    break;
+                }
+                if started.elapsed() > ui::ELEMENT_TIMEOUT {
+                    bail!("at {width}x{height} the footer button {button} cannot be pressed: {reach}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Ticks the contributor's completed fix and presses Apply, which then has only
 /// that approval to record. Returns how many `gh` calls came before the press,
 /// and the refusal shown after it. `step` holds how far it got.
@@ -569,6 +616,7 @@ async fn record_approval_alone(driver: &WebDriver, gh: &FakeGh, step: &mut Step)
     click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of a completed fix").await?;
     *step = Step::AwaitLabel;
     await_text(driver, APPLY, |t| t.contains("Record approvals"), "the label for an approval alone").await?;
+    assert_footer_reachable(driver).await?;
     let before_apply = gh.invocations()?.len();
     *step = Step::Press;
     click(driver, APPLY, "Apply").await?;

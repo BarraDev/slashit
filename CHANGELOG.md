@@ -26,6 +26,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The buttons at the bottom of PR Comment Review stay inside the dialog and can
+  be pressed when several panels are open. The panels now scroll together above
+  the buttons. Before, they could push Apply out of the dialog, where a click
+  reached the board behind it.
 - Fixes that share one commit are each attributed to it, also when another fix
   in the same file moved their lines. Before, such a fix lost its commit, was
   shown as not delivered and was offered for Apply again. When it cannot be told

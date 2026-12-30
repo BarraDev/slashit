@@ -2114,7 +2114,7 @@ fn PrReviewModal(
                     data-testid="pr-review-modal"
                     on:click=move |e| e.stop_propagation()
                 >
-                    <div class="flex items-start justify-between px-5 py-4 border-b border-white/10 gap-4">
+                    <div class="flex shrink-0 items-start justify-between px-5 py-4 border-b border-white/10 gap-4">
                         <div class="min-w-0 flex-1">
                             <div class="flex items-center gap-2 flex-wrap">
                                 <h2 class="text-lg font-semibold text-white/90">"PR Comment Review"</h2>
@@ -2165,7 +2165,7 @@ fn PrReviewModal(
                         </div>
                     </Show>
 
-                    <div node_ref=content_ref class="px-5 py-3 overflow-y-auto flex-1 space-y-4">
+                    <div node_ref=content_ref class="px-5 py-3 overflow-y-auto flex-1 min-h-0 space-y-4">
                         <Show
                             when=move || !loading.get()
                             fallback=|| view! {
@@ -2396,100 +2396,104 @@ fn PrReviewModal(
                         </Show>
                     </div>
 
-                    <Show when=move || !owed_replies().is_empty()>
-                        <section class="px-5 py-3 border-t border-white/10 space-y-3 max-h-72 overflow-y-auto shrink-0" aria-label="Replies waiting for approval">
-                            <div class="text-xs text-white/70 space-y-1">
-                                <p class="font-semibold text-white/80">"Replies waiting for your approval"</p>
-                                <p>"A reply is posted on GitHub only if you select it and press Post. Approving a fix does not approve its reply."</p>
-                            </div>
-                            <For
-                                each=owed_replies
-                                key=|r| r.0
-                                children=move |(id, _, _, _): (u64, String, String, bool)| {
-                                    let current = move || owed_replies().into_iter().find(|r| r.0 == id);
-                                    view! {
-                                        <div class="rounded-lg border border-white/10 p-2 space-y-2" data-testid="pr-review-reply" data-comment-id=id.to_string()>
-                                            <label class="flex items-center gap-2 text-xs text-white/80 cursor-pointer">
-                                                <input
-                                                    type="checkbox"
-                                                    class="accent-yellow-500 disabled:cursor-not-allowed"
-                                                    data-testid="pr-review-reply-select"
-                                                    prop:checked=move || current().is_some_and(|r| approved_replies.with(|v| v.iter().any(|s| s.0 == id && s.1 == r.2)))
-                                                    on:change=move |ev| {
-                                                        let on = event_target_checked(&ev);
-                                                        let Some(row) = current() else { return; };
-                                                        approved_replies.update(|v| {
-                                                            v.retain(|s| s.0 != id);
-                                                            if on { v.push((id, row.2.clone(), row.3)); }
-                                                        });
-                                                    }
-                                                    disabled=move || busy()
-                                                />
-                                                {move || current().map(|r| format!("Comment {}: {}", id, r.1)).unwrap_or_default()}
-                                            </label>
-                                            <pre class="whitespace-pre-wrap break-words text-xs text-white/80 bg-black/30 rounded p-2 m-0" data-testid="pr-review-reply-text">
-                                                {move || current().map(|r| r.2).unwrap_or_default()}
-                                            </pre>
-                                            <Show when=move || current().is_some_and(|r| r.3)>
-                                                <p class="text-xs text-amber-200" data-testid="pr-review-reply-duplicate">
-                                                    "An earlier attempt may already have posted this PR-level reply. Selecting it accepts a possible duplicate."
-                                                </p>
-                                            </Show>
-                                        </div>
-                                    }
-                                }
-                            />
-                        </section>
-                    </Show>
-                    <Show when=move || !fixes_without_reply().is_empty()>
-                        <section class="px-5 py-3 border-t border-white/10 space-y-2" aria-label="Fixes without a public reply" data-testid="pr-review-no-reply">
-                            <p class="text-xs font-semibold text-white/80">"No public reply is prepared for these fixes"</p>
-                            <p class="text-xs text-white/70">"Their triage reasoning is internal and is not posted as a reply, so none of them can be selected."</p>
-                            <ul class="text-xs text-white/70 list-disc pl-5">
+                    // These panels share one bounded scroll area. Sized one by one, they
+                    // could together push the footer's buttons out of the dialog.
+                    <div class="max-h-[40vh] shrink-0 overflow-y-auto" data-testid="pr-review-panels">
+                        <Show when=move || !owed_replies().is_empty()>
+                            <section class="px-5 py-3 border-t border-white/10 space-y-3" aria-label="Replies waiting for approval">
+                                <div class="text-xs text-white/70 space-y-1">
+                                    <p class="font-semibold text-white/80">"Replies waiting for your approval"</p>
+                                    <p>"A reply is posted on GitHub only if you select it and press Post. Approving a fix does not approve its reply."</p>
+                                </div>
                                 <For
-                                    each=fixes_without_reply
-                                    key=|s| s.clone()
-                                    children=move |s: String| view! { <li data-testid="pr-review-no-reply-item">{s}</li> }
-                                />
-                            </ul>
-                        </section>
-                    </Show>
-                    <Show when=move || !refused_replies().is_empty()>
-                        <section class="px-5 py-3 border-t border-white/10 space-y-2 max-h-48 overflow-y-auto shrink-0" aria-label="Replies that cannot be posted yet" data-testid="pr-review-refused-replies">
-                            <p class="text-xs font-semibold text-white/80">"These replies cannot be posted yet"</p>
-                            <ul class="text-xs text-white/70 list-disc pl-5">
-                                <For
-                                    each=refused_replies
-                                    key=|r| (r.0, r.2)
-                                    children=move |(id, summary, reason): (u64, String, &'static str)| view! {
-                                        <li data-testid="pr-review-refused-reply" data-comment-id=id.to_string()>
-                                            {format!("Comment {id}: {summary}. ")}<span class="text-amber-200">{reason}</span>
-                                        </li>
+                                    each=owed_replies
+                                    key=|r| r.0
+                                    children=move |(id, _, _, _): (u64, String, String, bool)| {
+                                        let current = move || owed_replies().into_iter().find(|r| r.0 == id);
+                                        view! {
+                                            <div class="rounded-lg border border-white/10 p-2 space-y-2" data-testid="pr-review-reply" data-comment-id=id.to_string()>
+                                                <label class="flex items-center gap-2 text-xs text-white/80 cursor-pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        class="accent-yellow-500 disabled:cursor-not-allowed"
+                                                        data-testid="pr-review-reply-select"
+                                                        prop:checked=move || current().is_some_and(|r| approved_replies.with(|v| v.iter().any(|s| s.0 == id && s.1 == r.2)))
+                                                        on:change=move |ev| {
+                                                            let on = event_target_checked(&ev);
+                                                            let Some(row) = current() else { return; };
+                                                            approved_replies.update(|v| {
+                                                                v.retain(|s| s.0 != id);
+                                                                if on { v.push((id, row.2.clone(), row.3)); }
+                                                            });
+                                                        }
+                                                        disabled=move || busy()
+                                                    />
+                                                    {move || current().map(|r| format!("Comment {}: {}", id, r.1)).unwrap_or_default()}
+                                                </label>
+                                                <pre class="whitespace-pre-wrap break-words text-xs text-white/80 bg-black/30 rounded p-2 m-0" data-testid="pr-review-reply-text">
+                                                    {move || current().map(|r| r.2).unwrap_or_default()}
+                                                </pre>
+                                                <Show when=move || current().is_some_and(|r| r.3)>
+                                                    <p class="text-xs text-amber-200" data-testid="pr-review-reply-duplicate">
+                                                        "An earlier attempt may already have posted this PR-level reply. Selecting it accepts a possible duplicate."
+                                                    </p>
+                                                </Show>
+                                            </div>
+                                        }
                                     }
                                 />
-                            </ul>
-                        </section>
-                    </Show>
-                    {move || publish_target.get().map(|id| view! {
-                        <section class="px-5 pb-3 border-t border-white/10 max-h-[45vh] overflow-y-auto shrink-0" aria-label="Publish the fixes" data-testid="pr-review-publish">
-                            <PublishToPrPanel task_id=id task=live_task refresh_tasks=refresh_tasks />
-                        </section>
-                    })}
-                    <Show when=move || !replies_awaiting_record().is_empty()>
-                        <section class="px-5 py-3 border-t border-white/10 space-y-2" aria-label="Approved fixes not yet recorded" data-testid="pr-review-unrecorded">
-                            <p class="text-xs font-semibold text-amber-200">"Approved here, but not recorded yet"</p>
-                            <p class="text-xs text-white/70">"These replies cannot be selected until the stored review plan records your approval. Ticking Approve here does not record it. Apply records it, and for a fix already on the PR branch it does not make the fix again."</p>
-                            <ul class="text-xs text-white/70 list-disc pl-5">
-                                <For
-                                    each=replies_awaiting_record
-                                    key=|s| s.clone()
-                                    children=move |s: String| view! { <li data-testid="pr-review-unrecorded-item">{s}</li> }
-                                />
-                            </ul>
-                        </section>
-                    </Show>
+                            </section>
+                        </Show>
+                        <Show when=move || !fixes_without_reply().is_empty()>
+                            <section class="px-5 py-3 border-t border-white/10 space-y-2" aria-label="Fixes without a public reply" data-testid="pr-review-no-reply">
+                                <p class="text-xs font-semibold text-white/80">"No public reply is prepared for these fixes"</p>
+                                <p class="text-xs text-white/70">"Their triage reasoning is internal and is not posted as a reply, so none of them can be selected."</p>
+                                <ul class="text-xs text-white/70 list-disc pl-5">
+                                    <For
+                                        each=fixes_without_reply
+                                        key=|s| s.clone()
+                                        children=move |s: String| view! { <li data-testid="pr-review-no-reply-item">{s}</li> }
+                                    />
+                                </ul>
+                            </section>
+                        </Show>
+                        <Show when=move || !refused_replies().is_empty()>
+                            <section class="px-5 py-3 border-t border-white/10 space-y-2" aria-label="Replies that cannot be posted yet" data-testid="pr-review-refused-replies">
+                                <p class="text-xs font-semibold text-white/80">"These replies cannot be posted yet"</p>
+                                <ul class="text-xs text-white/70 list-disc pl-5">
+                                    <For
+                                        each=refused_replies
+                                        key=|r| (r.0, r.2)
+                                        children=move |(id, summary, reason): (u64, String, &'static str)| view! {
+                                            <li data-testid="pr-review-refused-reply" data-comment-id=id.to_string()>
+                                                {format!("Comment {id}: {summary}. ")}<span class="text-amber-200">{reason}</span>
+                                            </li>
+                                        }
+                                    />
+                                </ul>
+                            </section>
+                        </Show>
+                        {move || publish_target.get().map(|id| view! {
+                            <section class="px-5 pb-3 border-t border-white/10" aria-label="Publish the fixes" data-testid="pr-review-publish">
+                                <PublishToPrPanel task_id=id task=live_task refresh_tasks=refresh_tasks />
+                            </section>
+                        })}
+                        <Show when=move || !replies_awaiting_record().is_empty()>
+                            <section class="px-5 py-3 border-t border-white/10 space-y-2" aria-label="Approved fixes not yet recorded" data-testid="pr-review-unrecorded">
+                                <p class="text-xs font-semibold text-amber-200">"Approved here, but not recorded yet"</p>
+                                <p class="text-xs text-white/70">"These replies cannot be selected until the stored review plan records your approval. Ticking Approve here does not record it. Apply records it, and for a fix already on the PR branch it does not make the fix again."</p>
+                                <ul class="text-xs text-white/70 list-disc pl-5">
+                                    <For
+                                        each=replies_awaiting_record
+                                        key=|s| s.clone()
+                                        children=move |s: String| view! { <li data-testid="pr-review-unrecorded-item">{s}</li> }
+                                    />
+                                </ul>
+                            </section>
+                        </Show>
+                    </div>
                     <div class=move || format!(
-                        "flex items-center justify-between gap-3 px-5 py-3 border-t border-white/10 bg-white/[0.02] {}",
+                        "flex shrink-0 items-center justify-between gap-3 px-5 py-3 border-t border-white/10 bg-white/[0.02] {}",
                         if busy() { "opacity-60" } else { "" },
                     )>
                         <div class="flex items-center gap-4 text-xs text-white/70">
