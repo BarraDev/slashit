@@ -111,8 +111,8 @@ pub const OPENCODE_POLICY_CONTENT: &str = r#"{"permissions":[{"action":"*","reso
 /// without any prompt, and a project command's shell substitution running when
 /// the prompt named it. `config_dir` replaces the user's global configuration
 /// directory, so the user's global permissions, agent overrides and plugins are
-/// not read either. It must be owned by this run and hold at most the run's own
-/// Workspace instruction file.
+/// not read either. It must be owned by this run and hold no configuration but
+/// the run's own Workspace instruction file.
 pub fn policy_env(config_dir: &str, instructions: Option<&str>) -> Vec<(String, String)> {
     vec![
         ("OPENCODE_DISABLE_PROJECT_CONFIG".to_string(), "1".to_string()),
@@ -166,15 +166,20 @@ pub fn opencode_spawn_env(
 }
 
 /// [`opencode_spawn_env`] of a coding run in `cwd`, with plain Cargo routed
-/// through mbx when the project turned that on (see `build_integrations`).
-fn run_env(cwd: &std::path::Path, config_dir: &str, instructions: Option<&str>) -> Vec<(String, String)> {
+/// through mbx when the project turned that on (see `build_integrations`). The
+/// route then also keeps a start-up file for the run's shell in `config_dir`.
+fn run_env(cwd: &std::path::Path, config_dir: &str, instructions: Option<&str>) -> Result<Vec<(String, String)>, String> {
     let env = opencode_spawn_env(std::env::vars_os(), config_dir, instructions);
     let Some(route) = crate::build_integrations::cargo_route(cwd) else {
-        return env;
+        return Ok(env);
     };
     let mut env = env.into_iter().map(|(name, value)| (name.into(), value.into())).collect();
     route.apply(&mut env);
-    env.into_iter().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))).collect()
+    #[cfg(unix)]
+    route
+        .reassert_in_shell(&mut env, std::path::Path::new(config_dir))
+        .map_err(|e| format!("The run's Cargo route could not be prepared: {e}"))?;
+    Ok(env.into_iter().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?))).collect())
 }
 
 /// The major version in a `--version` report such as `opencode v2.2.6`.
@@ -289,7 +294,7 @@ pub(crate) async fn check_task_version(
         .path()
         .to_str()
         .ok_or_else(|| "The OpenCode configuration directory path is not UTF-8".to_string())?;
-    let env = run_env(cwd, config_path, instructions_path.as_deref());
+    let env = run_env(cwd, config_path, instructions_path.as_deref())?;
     check_opencode_version(program, cwd, &env, Some(task_id)).await
 }
 
@@ -564,7 +569,7 @@ impl OpenCodeRunner {
             program: config.program.clone(),
             args: config.args.clone(),
             cwd: config.working_dir.clone(),
-            env: run_env(&config.working_dir, &config_path, instructions.as_deref()),
+            env: run_env(&config.working_dir, &config_path, instructions.as_deref()).map_err(LaunchError::before_spawn)?,
             clear_env: true,
             request_timeout: REQUEST_TIMEOUT,
             permission_timeout: PERMISSION_TIMEOUT,

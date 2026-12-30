@@ -74,11 +74,11 @@ fn a_file_that_cannot_be_edited_is_refused() {
 fn the_option_is_written_where_the_rust_entry_is_and_off_creates_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    assert!(!write_option(dir, false, "stable").unwrap());
+    assert!(write_option(dir, false, "stable").unwrap().is_none());
     assert!(!dir.join("mise.toml").exists());
 
     write(&dir.join("mise.local.toml"), "[tools]\nnode = \"24\"\n");
-    assert!(write_option(dir, true, "stable").unwrap());
+    assert!(write_option(dir, true, "stable").unwrap().is_some());
     assert!(!std::fs::read_to_string(dir.join("mise.local.toml")).unwrap().contains("rust"));
     assert!(is_on(dir, dir), "a new entry goes to the shared mise.toml");
 
@@ -113,15 +113,63 @@ fn a_task_checkout_follows_the_main_checkout() {
 #[test]
 fn the_route_goes_first_once_and_the_child_gets_the_users_mbx_settings() {
     let route = CargoRoute { dir: "/data/mise/command-wrappers/bin".into() };
-    let parent = |name: &str| (name == "MBX_GC_MIN_FREE_SIZE").then(|| OsString::from("45GiB"));
+    let parent = |name: &str| {
+        ["MBX_GC_MIN_FREE_SIZE", "MBX_CACHE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "MBX_CARGO_SHIM_MODE", "SECRET"]
+            .contains(&name)
+            .then(|| OsString::from(format!("/user/{name}")))
+    };
+    let names = ["MBX_GC_MIN_FREE_SIZE", "MBX_CACHE_DIR", "MBX_CARGO_SHIM_MODE", "SECRET"].map(OsString::from);
     let old = std::env::join_paths(["/usr/bin", "/data/mise/command-wrappers/bin", "/bin"]).unwrap();
     let mut env = vec![(OsString::from("PATH"), old)];
-    route.apply_from(&mut env, &parent);
-    let env: HashMap<_, _> = env.into_iter().collect();
-    let path: Vec<_> = std::env::split_paths(&env[&OsString::from("PATH")]).collect();
+    route.apply_from(&mut env, names.into_iter(), &parent);
+    let env: HashMap<_, _> = env.into_iter().map(|(n, v)| (n.into_string().unwrap(), v)).collect();
+    let path: Vec<_> = std::env::split_paths(&env["PATH"]).collect();
     assert_eq!(path, ["/data/mise/command-wrappers/bin", "/usr/bin", "/bin"].map(PathBuf::from));
-    assert_eq!(env[&OsString::from("MBX_GC_MIN_FREE_SIZE")], "45GiB");
-    assert_eq!(env[&OsString::from("MISE_DATA_DIR")], "/data/mise");
+    for name in ["MBX_GC_MIN_FREE_SIZE", "MBX_CACHE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        assert_eq!(env[name], OsString::from(format!("/user/{name}")));
+    }
+    assert!(!env.contains_key("SECRET") && !env.contains_key("MBX_CARGO_SHIM_MODE"));
+    assert_eq!(env["MISE_DATA_DIR"], "/data/mise");
+}
+
+/// A shim in `home` whose `mbx-target` is a file that exists.
+#[cfg(unix)]
+fn install_shim(home: &Path) -> PathBuf {
+    let shim = home.join(".local/share/mbx/bin");
+    executable(&shim.join("cargo"), "#!/bin/sh\n");
+    write(&shim.join("mbx-target"), &format!("{}\n", shim.join("cargo").display()));
+    shim
+}
+
+#[test]
+fn dotted_local_and_fragment_files_are_read_and_written_in_mises_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let off = "[tools]\nrust = \"1\"\n";
+    // Lowest first: each one added takes over from those before it.
+    let ascending = [
+        ".config/mise/conf.d/a.toml",
+        ".config/mise/config.toml",
+        ".config/mise.toml",
+        ".mise/config.toml",
+        "mise/conf.d/a.toml",
+        "mise/conf.d/b.toml",
+        "mise/config.toml",
+        "mise.toml",
+        ".mise.toml",
+        ".config/mise/config.local.toml",
+        ".mise/config.local.toml",
+        "mise/config.local.toml",
+        "mise.local.toml",
+        ".mise.local.toml",
+    ];
+    for name in ascending {
+        write(&dir.join(name), off);
+        assert_eq!(configured_in(dir).unwrap().0, dir.join(name), "{name}");
+        write_option(dir, true, "stable").unwrap();
+        assert!(std::fs::read_to_string(dir.join(name)).unwrap().contains("mr_boxington = true"), "{name}");
+        write(&dir.join(name), off);
+    }
 }
 
 #[cfg(unix)]
@@ -143,35 +191,121 @@ fn the_shim_is_preferred_a_broken_one_is_skipped_and_the_wrapper_needs_the_check
     executable(&shim.join("cargo"), "#!/bin/sh\n");
     write(&shim.join("mbx-target"), "/gone/mbx\n");
     assert_eq!(route_from(&dir, &env).unwrap().dir, wrapper, "the shim's mbx was removed");
-    write(&shim.join("mbx-target"), &format!("{}\n", shim.join("cargo").display()));
+    // Where SlashIt looks for programs, but not on the child's PATH.
+    executable(&home.join(".local/bin/mbx"), "#!/bin/sh\n");
+    assert_eq!(route_from(&dir, &env).unwrap().dir, wrapper, "the shim cannot reach that mbx");
+    let on_path = |name: &str| match name {
+        "PATH" => Some(home.join(".local/bin").into_os_string()),
+        _ => env(name),
+    };
+    assert_eq!(route_from(&dir, &on_path).unwrap().dir, shim);
+    install_shim(&home);
     assert_eq!(route_from(&dir, &env).unwrap().dir, shim);
 }
 
+/// A HOME with a stub mise that declares mbx where the project's `mise.toml`
+/// mentions it, and whose `reshim` creates a wrapper when `HOME/wraps` exists.
 #[cfg(unix)]
-#[test]
-fn the_settings_say_what_is_missing_and_what_does_not_take_effect() {
+fn stub_tools(home: &Path) {
+    executable(
+        &home.join(".local/bin/mise"),
+        "#!/bin/sh\ncase \"$1\" in\n\
+         config) if /usr/bin/grep -q mr-boxington mise.toml 2>/dev/null; then echo '[{\"tools\":[\"rust\",\"mr-boxington\"]}]'; \
+         else echo '[{\"tools\":[\"rust\"]}]'; fi ;;\n\
+         reshim) if [ -e \"$HOME/wraps\" ]; then d=\"$HOME/.local/share/mise/command-wrappers/bin\"; \
+         /usr/bin/mkdir -p \"$d\"; printf '#!/bin/sh\\n' > \"$d/cargo\"; /usr/bin/chmod 755 \"$d/cargo\"; fi ;;\n\
+         *) echo '[]' ;;\nesac\n",
+    );
+    executable(&home.join(".local/bin/mbx"), "#!/bin/sh\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_settings_say_what_blocks_it_and_enabling_then_saves_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let (home, dir) = (tmp.path().join("home"), tmp.path().join("p"));
     std::fs::create_dir_all(&dir).unwrap();
-    let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
-    assert!(list_with(&dir, &env).is_empty(), "not a Rust project");
+    let env = |name: &str| match name {
+        "HOME" => Some(home.clone().into_os_string()),
+        "SHELL" => Some("/bin/bash".into()),
+        _ => None,
+    };
+    let status = || async { list_with(&dir, &env).await.pop().unwrap() };
+    let mise_toml = || std::fs::read_to_string(dir.join("mise.toml")).unwrap();
+    let refused = |why: &'static str| {
+        let (dir, env) = (&dir, &env);
+        async move {
+            let before = std::fs::read_to_string(dir.join("mise.toml")).ok();
+            let error = set_with(dir, MBX, true, env).await.expect_err(why);
+            assert!(error.contains(why), "{error}");
+            assert_eq!(std::fs::read_to_string(dir.join("mise.toml")).ok(), before, "nothing is saved");
+        }
+    };
+    assert!(list_with(&dir, &env).await.is_empty(), "not a Rust project");
 
     write(&dir.join("src-tauri/Cargo.toml"), "");
-    let off = list_with(&dir, &env).pop().unwrap();
-    assert!(!off.enabled);
-    assert!(off.missing[0].contains("mise") && off.missing[1].contains("mbx"), "{off:?}");
+    refused("mise is not installed").await;
+    refused("mbx (mr-boxington) is not installed").await;
 
-    executable(&home.join(".local/bin/mise"), "#!/bin/sh\n");
-    executable(&home.join(".local/bin/mbx"), "#!/bin/sh\n");
-    write(&dir.join("mise.toml"), "[tools]\nrust = { version = \"1\", mr_boxington = true }\n");
-    let unrouted = list_with(&dir, &env).pop().unwrap();
-    assert!(unrouted.enabled && unrouted.missing.is_empty());
-    assert!(unrouted.warnings[0].contains("mbx setup"), "{unrouted:?}");
+    stub_tools(&home);
+    refused("mise use mr-boxington").await;
 
-    executable(&home.join(".local/share/mbx/bin/cargo"), "#!/bin/sh\n");
-    assert!(list_with(&dir, &env).pop().unwrap().warnings.is_empty());
-    write(&dir.join(".cargo/config.toml"), "[build]\ntarget-dir = \"target\"\n");
-    assert!(list_with(&dir, &env).pop().unwrap().warnings[0].contains("target-dir"));
+    write(&dir.join("mise.toml"), "[tools]\nmr-boxington = \"latest\"\n");
+    // mbx is installed, but there is neither a shim nor a wrapper to run.
+    refused("no Cargo shim or mise Cargo wrapper").await;
+
+    write(&home.join("wraps"), "");
+    set_with(&dir, MBX, true, &env).await.unwrap();
+    assert!(mise_toml().contains("mr_boxington = true"));
+    let wrapped = status().await;
+    assert!(wrapped.enabled && wrapped.supported && wrapped.blockers.is_empty(), "{wrapped:?}");
+    assert!(wrapped.warnings[0].contains("mbx setup"), "{wrapped:?}");
+    set_with(&dir, MBX, false, &env).await.unwrap();
+
+    install_shim(&home);
+    assert!(status().await.warnings.is_empty());
+    write(&dir.join("src-tauri/.cargo/config.toml"), "[build]\ntarget-dir = \"../target\"\n");
+    refused("Build output stays in the checkout").await;
+    write(&dir.join("src-tauri/.cargo/config.toml"), "[build]\ntarget-dir = \"../../elsewhere\"\n");
+    let outside = status().await;
+    assert!(outside.blockers.is_empty() && outside.warnings[0].contains("not to mbx"), "{outside:?}");
+
+    let dash = |name: &str| match name {
+        "SHELL" => Some("/bin/dash".into()),
+        _ => env(name),
+    };
+    let unsupported = list_with(&dir, &dash).await.pop().unwrap();
+    assert!(!unsupported.supported && unsupported.blockers[0].contains("/bin/dash"), "{unsupported:?}");
+    assert!(set_with(&dir, MBX, true, &dash).await.is_err());
+}
+
+/// OpenCode runs each command with `$SHELL -c`, after its environment was set.
+#[cfg(unix)]
+#[test]
+fn the_shell_of_an_agent_command_keeps_the_route_first() {
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let route = CargoRoute { dir: tmp.path().join("shim") };
+    executable(&route.dir.join("cargo"), "#!/bin/sh\n");
+    // What the user's zsh would read for `zsh -c`, and put first.
+    write(&tmp.path().join(".zshenv"), "export PATH=/elsewhere:$PATH\n");
+    let mut env = vec![
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (OsString::from("SHELL"), OsString::from("/usr/bin/zsh")),
+        (OsString::from("HOME"), tmp.path().into()),
+    ];
+    route.reassert_in_shell(&mut env, tmp.path()).unwrap();
+    let shell = env.iter().find(|(name, _)| name == "SHELL").unwrap().1.clone();
+    let output = std::process::Command::new(shell)
+        .args(["-c", "command -v cargo"])
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), route.dir.join("cargo").to_str().unwrap());
 }
 
 /// Runs this same test again in a child process whose HOME is a fresh directory
@@ -209,6 +343,9 @@ fn a_run_and_a_terminal_in_a_task_checkout_resolve_cargo_to_the_shim_only_while_
         .env("XDG_RUNTIME_DIR", home.join("run"))
         .env("SHELL", "/bin/bash")
         .env("PATH", "/usr/bin:/bin")
+        .env("MBX_CACHE_DIR", home.join("store"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
         .output()
         .unwrap();
     assert!(
@@ -231,46 +368,70 @@ fn in_child(home: &Path) {
     write(&main.join("mise.toml"), "[tools]\nrust = { version = \"1\", mr_boxington = true }\n");
     assert_eq!(agent_cargo(home, &checkout), shim);
     assert_eq!(terminal_cargo(&checkout), shim);
+    let kept = std::fs::read_to_string(home.join("child-env")).unwrap();
+    let expected = [home.join("store"), home.join("config"), home.join(".local/share")].map(|p| p.display().to_string());
+    assert_eq!(kept.lines().collect::<Vec<_>>(), expected);
 
     write(&main.join("mise.toml"), "[tools]\nrust = { version = \"1\", mr_boxington = false }\n");
     assert_eq!(agent_cargo(home, &checkout), plain);
     assert_eq!(terminal_cargo(&checkout), plain);
 }
 
-/// The whole path with the real mbx: a run SlashIt starts in the Task Checkout
-/// `SLASHIT_TEST_MBX_CHECKOUT` builds with plain Cargo. The project has to have
-/// the integration on, and HOME the shim `mbx setup` installs. Run it by name
-/// with `--ignored --exact`.
+/// The whole path with the real mise and mbx: a run SlashIt starts in the
+/// checkout `SLASHIT_TEST_MBX_CHECKOUT` builds with plain Cargo, and turning the
+/// integration off gives new runs their Cargo back. The checkout has to have the
+/// integration on, and HOME the shim `mbx setup` installs. It edits that
+/// checkout's mise configuration. Run it by name with `--ignored --exact`.
 #[cfg(unix)]
 #[test]
-#[ignore] // Needs mbx, a Rust toolchain and a prepared checkout
-fn a_real_build_from_a_run_goes_to_the_mbx_store() {
+#[ignore] // Needs mise, mbx, a Rust toolchain and a prepared checkout
+fn a_real_build_from_a_run_goes_through_mbx() {
     let checkout = PathBuf::from(std::env::var_os("SLASHIT_TEST_MBX_CHECKOUT").expect("a prepared checkout"));
     let route = cargo_route(&checkout).expect("the integration is on and has a route");
-    let tmp = tempfile::tempdir().unwrap();
-    let answer = tmp.path().join("answer");
-    let stub = tmp.path().join("claude-stub");
-    executable(
-        &stub,
-        &format!(
-            "#!/bin/bash\ncat > /dev/null\n. \"$CLAUDE_ENV_FILE\"\n{{ command -v cargo; cargo build && cargo test && cargo clippy; \
-             echo \"exit=$?\"; \"$(head -1 '{}')\" doctor; }} > '{}' 2>&1\n\
-             echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s\"}}'\n",
-            route.dir.join("mbx-target").display(),
-            answer.display()
-        ),
-    );
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        crate::agents::runner::start_stub_in(&stub, &checkout).await.wait().await.expect("the stub succeeds");
-    });
-    let answer = std::fs::read_to_string(answer).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let run = |script: String| {
+        let tmp = tempfile::tempdir().unwrap();
+        let (answer, stub) = (tmp.path().join("answer"), tmp.path().join("claude-stub"));
+        executable(
+            &stub,
+            &format!(
+                "#!/bin/bash\ncat > /dev/null\n[ -n \"$CLAUDE_ENV_FILE\" ] && . \"$CLAUDE_ENV_FILE\"\n\
+                 {{ {script}; }} > '{}' 2>&1\n\
+                 echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s\"}}'\n",
+                answer.display()
+            ),
+        );
+        runtime.block_on(async {
+            crate::agents::runner::start_stub_in(&stub, &checkout).await.wait().await.expect("the stub succeeds");
+        });
+        std::fs::read_to_string(answer).unwrap()
+    };
+    let answer = run(format!(
+        "command -v cargo; cargo build && cargo test && cargo clippy; echo \"exit=$?\"; \"$(head -1 '{}')\" doctor",
+        route.dir.join("mbx-target").display()
+    ));
     println!("{answer}");
-    assert_eq!(answer.lines().next(), route.dir.join("cargo").to_str());
+    let routed = route.dir.join("cargo").display().to_string();
+    assert_eq!(answer.lines().next(), Some(routed.as_str()));
     assert!(answer.contains("exit=0"));
     assert!(answer.contains("Cargo shim is active and current"));
+    assert!(answer.contains("0 failures, 0 warnings"));
+    assert_eq!(terminal_cargo(&checkout), routed);
+
     let target = checkout.join("target");
-    assert!(!target.exists() || target.is_symlink(), "the build grew a target directory in the checkout");
-    assert_eq!(terminal_cargo(&checkout), route.dir.join("cargo").to_str().unwrap());
+    let status = runtime.block_on(list(&checkout)).pop().unwrap();
+    println!("target: symlink={} directory={}; blockers={:?}", target.is_symlink(), target.is_dir(), status.blockers);
+    if pinned_target(&checkout).is_some_and(|pin| pin.inside_checkout) {
+        // mbx leaves a pinned target where it is, and the settings say so.
+        assert!(target.is_dir() && !target.is_symlink());
+        assert!(status.blockers.iter().any(|b| b.starts_with("Build output stays in the checkout")));
+    } else {
+        assert!(!target.exists() || target.is_symlink(), "the build grew a target directory in the checkout");
+    }
+
+    runtime.block_on(set(&checkout, MBX, false)).unwrap();
+    assert_eq!(cargo_route(&checkout), None);
+    assert_ne!(run("command -v cargo".to_string()).trim(), routed);
 }
 
 /// What a Claude run's Bash resolves `cargo` to: after the user's startup files
@@ -281,7 +442,7 @@ fn agent_cargo(home: &Path, checkout: &Path) -> String {
     let stub = home.join("claude-stub");
     executable(
         &stub,
-        "#!/bin/bash\ncat > /dev/null\n. \"$HOME/.bash_profile\"\n[ -n \"$CLAUDE_ENV_FILE\" ] && . \"$CLAUDE_ENV_FILE\"\ncommand -v cargo > \"$HOME/answer\"\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s\"}'\n",
+        "#!/bin/bash\ncat > /dev/null\n. \"$HOME/.bash_profile\"\n[ -n \"$CLAUDE_ENV_FILE\" ] && . \"$CLAUDE_ENV_FILE\"\ncommand -v cargo > \"$HOME/answer\"\nprintf '%s\\n' \"$MBX_CACHE_DIR\" \"$XDG_CONFIG_HOME\" \"$XDG_DATA_HOME\" > \"$HOME/child-env\"\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s\"}'\n",
     );
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let runner = crate::agents::runner::start_stub_in(&stub, checkout).await;

@@ -52,19 +52,22 @@ pub fn BuildIntegrations(project_id: String) -> impl IntoView {
                     let id = item.id.clone();
                     let enabled = item.enabled;
                     let can_toggle = item.can_toggle();
+                    // On in the file, but not in effect here: neither checked nor clear.
+                    let inert = enabled && !item.supported;
                     view! {
                         <div class="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2" data-testid=format!("build-integration-{}", item.id)>
                             <label class="flex items-start gap-2 text-sm text-white/85">
                                 <input type="checkbox" class="mt-0.5" data-testid=format!("build-integration-{}-toggle", item.id)
-                                    prop:checked=enabled
+                                    prop:checked=enabled && !inert
+                                    prop:indeterminate=inert
                                     disabled=move || busy.get() || !can_toggle
                                     on:change=move |_| toggle(id.clone(), !enabled) />
                                 <span>
-                                    <span class="block font-medium">{item.name}</span>
+                                    <span class="block font-medium">{item.name}{(!item.supported).then_some(" (unsupported here)")}</span>
                                     <span class="block text-xs text-white/50">{item.description}</span>
                                 </span>
                             </label>
-                            {item.missing.into_iter().chain(item.warnings).map(|text| view! {
+                            {item.blockers.into_iter().chain(item.warnings).map(|text| view! {
                                 <p class="text-xs text-amber-400" data-testid="build-integration-notice">{text}</p>
                             }).collect::<Vec<_>>()}
                         </div>

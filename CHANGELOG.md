@@ -12,9 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   entry: mbx (mr-boxington), off by default. Turning it on records
   `mr_boxington = true` on the Rust tool in the project's mise configuration,
   and every agent run and terminal SlashIt starts for the project then runs
-  plain `cargo` through mbx. It needs mise and mbx installed, and `mbx setup`
-  run once to cover every task checkout; the setting says what is missing. A
-  project that sets `build.target-dir` still builds into that directory.
+  plain `cargo` through mbx. It needs mise and mbx installed, `mr-boxington`
+  declared in mise, and `mbx setup` run once to cover every task checkout. It
+  cannot be turned on where it would not take effect, and the setting says why:
+  for example when `build.target-dir` keeps build output in the checkout. It is
+  not supported on Windows.
 - On Linux, SlashIt now reports the loss of the window's WebKit renderer
   process: a native notice outside the window, and one event in
   `logs/renderer.jsonl` in SlashIt's data directory. It does not reload,

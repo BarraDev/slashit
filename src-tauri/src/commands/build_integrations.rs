@@ -15,7 +15,7 @@ pub async fn get_build_integrations(
 ) -> Result<Vec<BuildIntegration>, String> {
     let project_id = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
     let (_, path) = project_and_path(&state, project_id).await?;
-    Ok(build_integrations::list(Path::new(&path)))
+    Ok(build_integrations::list(Path::new(&path)).await)
 }
 
 /// Turn one integration on or off, on explicit request. It edits the project's
@@ -33,5 +33,5 @@ pub async fn set_build_integration(
     let _gate = state.task.project_gate.write(project_id).await;
     let (_, path) = project_and_path(&state, project_id).await?;
     build_integrations::set(Path::new(&path), &integration_id, enabled).await?;
-    Ok(build_integrations::list(Path::new(&path)))
+    Ok(build_integrations::list(Path::new(&path)).await)
 }

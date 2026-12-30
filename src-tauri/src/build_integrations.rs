@@ -18,8 +18,9 @@
 //! The option is read from the main checkout, not from the Task Checkout: a
 //! Task branch that predates the setting still gets the route.
 //!
-//! SlashIt never installs mise or mbx. A route that does not exist never stops
-//! a run; the project's settings say what is missing.
+//! SlashIt never installs mise or mbx. It refuses to turn the integration on
+//! when it could not take effect, and a route that later stops existing never
+//! stops a run: the project's settings say what is wrong. Windows has no route.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -33,16 +34,28 @@ pub const MBX: &str = "mbx";
 
 const OPTION: &str = "mr_boxington";
 
-/// mise's project configuration files, the most specific first.
+/// mise's project configuration files in one directory, highest precedence
+/// first, as `mise config ls` reports them. A name ending in `/` is a directory
+/// of fragments. Every local file outranks every shared one, and a dotted file
+/// outranks its plain twin.
 const MISE_FILES: &[&str] = &[
-    "mise.local.toml",
     ".mise.local.toml",
-    "mise.toml",
+    "mise.local.toml",
+    "mise/config.local.toml",
+    ".mise/config.local.toml",
+    ".config/mise.local.toml",
+    ".config/mise/mise.local.toml",
+    ".config/mise/config.local.toml",
     ".mise.toml",
+    "mise.toml",
     "mise/config.toml",
+    "mise/conf.d/",
     ".mise/config.toml",
+    ".mise/conf.d/",
     ".config/mise.toml",
+    ".config/mise/mise.toml",
     ".config/mise/config.toml",
+    ".config/mise/conf.d/",
 ];
 
 /// How mise configurations name the Rust tool.
@@ -51,15 +64,14 @@ const RUST_KEYS: &[&str] = &["rust", "core:rust"];
 /// Bound on one `mise` call.
 const MISE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// mbx and mise settings a provider child needs to use the same store, budgets
-/// and wrapper as the user's own shell. The provider environment is an allowlist
-/// that has none of them. Only passed while the route is active.
+/// What a provider child needs, besides every `MBX_*` variable, to use the same
+/// store, budgets and wrapper as the user's own shell. The provider environment
+/// is an allowlist that has none of them. Only passed while the route is active.
 const ROUTE_ENV: &[&str] = &[
-    "MBX_CACHE_DIR",
-    "MBX_TARGET_ROOT",
-    "MBX_GC_MAX_SIZE",
-    "MBX_GC_MAX_TOTAL_SIZE",
-    "MBX_GC_MIN_FREE_SIZE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
     "MISE_DATA_DIR",
     "MISE_CONFIG_DIR",
     "MISE_STATE_DIR",
@@ -73,14 +85,17 @@ pub struct BuildIntegration {
     pub name: String,
     pub description: String,
     pub enabled: bool,
-    /// What has to be installed before it can be turned on. Empty when it can.
-    pub missing: Vec<String>,
-    /// Why it does not, or not fully, take effect although it is on.
+    /// Whether this platform and the user's shell can be covered at all. When
+    /// not, `blockers` says why and it is never shown as in effect.
+    pub supported: bool,
+    /// What keeps it from being turned on, or from doing its job while it is on.
+    pub blockers: Vec<String>,
+    /// What limits it although it is on.
     pub warnings: Vec<String>,
 }
 
 /// Reads one environment variable. A parameter so the lookups are testable.
-type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+type Env<'a> = &'a (dyn Fn(&str) -> Option<OsString> + Sync);
 
 /// The environment of the user's daily shell. An isolated instance redirects
 /// `XDG_*_HOME` into its own state, where neither tool is installed.
@@ -155,12 +170,30 @@ fn entry_is_on(entry: &Item) -> bool {
     first.and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// The most specific mise configuration in `dir` with a Rust entry, and whether
-/// that entry turns the option on. A file that does not parse is skipped: mise
-/// itself reports it.
+/// The mise configuration files of `dir` that may exist, highest precedence
+/// first.
+fn mise_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for name in MISE_FILES {
+        if !name.ends_with('/') {
+            files.push(dir.join(name));
+            continue;
+        }
+        let mut fragments: Vec<PathBuf> = std::fs::read_dir(dir.join(name))
+            .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "toml")).collect())
+            .unwrap_or_default();
+        // Of two fragments, mise lets the later name win.
+        fragments.sort_by(|a, b| b.cmp(a));
+        files.extend(fragments);
+    }
+    files
+}
+
+/// The mise configuration in `dir` whose Rust entry mise loads, and whether that
+/// entry turns the option on. A file that does not parse is skipped: mise itself
+/// reports it.
 fn configured_in(dir: &Path) -> Option<(PathBuf, bool)> {
-    MISE_FILES.iter().find_map(|name| {
-        let path = dir.join(name);
+    mise_files(dir).into_iter().find_map(|path| {
         let doc: DocumentMut = std::fs::read_to_string(&path).ok()?.parse().ok()?;
         rust_entry(&doc).map(|entry| (path, entry_is_on(entry)))
     })
@@ -268,9 +301,9 @@ pub struct CargoRoute {
     pub dir: PathBuf,
 }
 
-fn cargo_in(dir: &Path) -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) { &["cargo.exe", "cargo.cmd"] } else { &["cargo"] };
-    names.iter().map(|name| dir.join(name)).find(|path| path.is_file())
+/// Whether a process with `path` as its PATH can execute `program`.
+fn runs_from(path: &std::ffi::OsStr, program: &str) -> bool {
+    which::which_in(program, Some(path), "/").is_ok()
 }
 
 /// Where `mbx setup` puts its Cargo shim.
@@ -285,14 +318,16 @@ fn shim_dirs(env: Env) -> Vec<PathBuf> {
     data.into_iter().flatten().map(|dir| dir.join("mbx").join("bin")).collect()
 }
 
-/// Whether the shim in `dir` can run. It execs the mbx its `mbx-target` file
-/// names, else the one on PATH, and fails every Cargo command when neither
-/// exists, which happens after mise prunes an old mbx.
+/// Whether a spawned child can run the shim in `dir`. The shim execs the mbx its
+/// `mbx-target` file names, else the `mbx` on its own PATH, and fails every Cargo
+/// command when neither exists, which happens after mise prunes an old mbx. The
+/// child's PATH is SlashIt's with `dir` first, so nothing else is searched.
 fn shim_works(dir: &Path, env: Env) -> bool {
     let target = std::fs::read_to_string(dir.join("mbx-target")).unwrap_or_default();
-    let target = target.lines().next().unwrap_or_default();
-    cargo_in(dir).is_some()
-        && ((!target.is_empty() && Path::new(target).is_file()) || find_program("mbx", env).is_some())
+    let target = Path::new(target.lines().next().unwrap_or_default());
+    let child_path = CargoRoute { dir: dir.to_path_buf() }.path(env("PATH").as_deref());
+    runs_from(dir.as_os_str(), "cargo")
+        && ((target.is_absolute() && which::which(target).is_ok()) || runs_from(&child_path, "mbx"))
 }
 
 /// mise's data directory.
@@ -309,12 +344,16 @@ fn usable_shim(env: Env) -> Option<PathBuf> {
 
 /// The mise wrapper directory, when it wraps Cargo.
 fn wrapper_dir(env: Env) -> Option<PathBuf> {
-    mise_data_dir(env).map(|d| d.join("command-wrappers").join("bin")).filter(|dir| cargo_in(dir).is_some())
+    mise_data_dir(env).map(|d| d.join("command-wrappers").join("bin")).filter(|dir| runs_from(dir.as_os_str(), "cargo"))
 }
 
 /// The route for a process started in `dir`, or `None` when the integration is
 /// off there or has no route.
 pub fn cargo_route(dir: &Path) -> Option<CargoRoute> {
+    // Terminals cannot be routed there, so nothing is: see `unsupported`.
+    if cfg!(windows) {
+        return None;
+    }
     let (settings, top) = settings_dir(dir);
     if !is_on(&settings, &top) {
         return None;
@@ -352,10 +391,11 @@ impl CargoRoute {
 
     /// Applies the route to a provider child's environment.
     pub fn apply(&self, env: &mut Vec<(OsString, OsString)>) {
-        self.apply_from(env, &daily_env);
+        self.apply_from(env, std::env::vars_os().map(|(name, _)| name), &daily_env);
     }
 
-    fn apply_from(&self, env: &mut Vec<(OsString, OsString)>, parent: Env) {
+    /// [`CargoRoute::apply`], with the parent's variable names and values given.
+    fn apply_from(&self, env: &mut Vec<(OsString, OsString)>, names: impl Iterator<Item = OsString>, parent: Env) {
         let is_path = |name: &OsString| {
             name.to_str().is_some_and(|n| if cfg!(windows) { n.eq_ignore_ascii_case("PATH") } else { n == "PATH" })
         };
@@ -363,18 +403,43 @@ impl CargoRoute {
             Some((_, value)) => *value = self.path(Some(value)),
             None => env.push(("PATH".into(), self.path(None))),
         }
-        for name in ROUTE_ENV {
-            if let Some(value) = parent(name) {
-                env.push((name.into(), value));
+        // Every mbx setting. The shim sets its own `MBX_CARGO_SHIM_*`.
+        let mbx = names.filter(|name| {
+            name.to_str().is_some_and(|n| n.starts_with("MBX_") && !n.starts_with("MBX_CARGO_SHIM_"))
+        });
+        for name in ROUTE_ENV.iter().map(OsString::from).chain(mbx) {
+            if let Some(value) = name.to_str().and_then(parent) {
+                env.retain(|(existing, _)| *existing != name);
+                env.push((name, value));
             }
         }
-        // The child does not get XDG_DATA_HOME, so mise must be told where the
-        // wrapper it is dispatched from lives.
+        // Without XDG_DATA_HOME or MISE_DATA_DIR, name the directory the wrapper
+        // was found in.
         if parent("MISE_DATA_DIR").is_none() && self.dir.ends_with("command-wrappers/bin") {
             if let Some(data) = self.dir.ancestors().nth(2) {
                 env.push(("MISE_DATA_DIR".into(), data.into()));
             }
         }
+    }
+
+    /// Keeps the route first in the commands an agent runs through `$SHELL -c`,
+    /// which is how OpenCode runs them. zsh reads `.zshenv` even then, and it
+    /// often prepends another `cargo`, so the shell is set to bash, which then
+    /// reads only the file `BASH_ENV` names. That file is written to `files`,
+    /// which must outlive the run.
+    #[cfg(unix)]
+    pub fn reassert_in_shell(&self, env: &mut Vec<(OsString, OsString)>, files: &Path) -> std::io::Result<()> {
+        let Some(script) = self.posix_reassert() else {
+            return Ok(());
+        };
+        let path = env.iter().find(|(name, _)| name == "PATH").map(|(_, value)| value.clone());
+        let bash = which::which_in("bash", path, "/").unwrap_or_else(|_| "/bin/bash".into());
+        let file = files.join("slashit-cargo-route.sh");
+        replace_file(&file, &script)?;
+        env.retain(|(name, _)| name != "SHELL" && name != "BASH_ENV");
+        env.push(("SHELL".into(), bash.into()));
+        env.push(("BASH_ENV".into(), file.into()));
+        Ok(())
     }
 
     /// A POSIX shell line that puts the route first again. Shell startup files
@@ -509,112 +574,234 @@ fn is_rust(dir: &Path) -> bool {
             .is_ok_and(|entries| entries.flatten().any(|e| e.path().join("Cargo.toml").is_file()))
 }
 
-/// Whether the project fixes Cargo's target directory. mbx leaves an explicit
-/// one where it is, so builds still grow there.
-fn explicit_target_dir(dir: &Path) -> bool {
-    [".cargo/config.toml", ".cargo/config"].iter().any(|name| {
-        std::fs::read_to_string(dir.join(name))
-            .ok()
-            .and_then(|text| text.parse::<DocumentMut>().ok())
-            .is_some_and(|doc| doc.get("build").and_then(|b| b.get("target-dir")).is_some())
+/// `path` with `.` and `..` resolved by name.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// A `build.target-dir` the project's Cargo configuration sets, at its root or
+/// one level down.
+struct PinnedTarget {
+    /// The configuration file, relative to the project.
+    file: String,
+    value: String,
+    inside_checkout: bool,
+}
+
+/// The pinned target directories of the project at `dir`, those inside it first.
+/// mbx leaves an explicit one where it is, so builds still grow there.
+fn pinned_target(dir: &Path) -> Option<PinnedTarget> {
+    let mut roots = vec![dir.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        roots.extend(entries.flatten().map(|e| e.path()).filter(|p| p.join("Cargo.toml").is_file()));
+    }
+    let mut pins: Vec<PinnedTarget> = roots
+        .iter()
+        .filter_map(|root| {
+            // Of the two names, Cargo reads `config` when both exist.
+            let file = [".cargo/config", ".cargo/config.toml"].iter().map(|n| root.join(n)).find(|p| p.is_file())?;
+            let doc: DocumentMut = std::fs::read_to_string(&file).ok()?.parse().ok()?;
+            let value = doc.get("build")?.get("target-dir")?.as_str()?.to_string();
+            Some(PinnedTarget {
+                inside_checkout: lexical(&root.join(&value)).starts_with(lexical(dir)),
+                file: file.strip_prefix(dir).unwrap_or(&file).display().to_string(),
+                value,
+            })
+        })
+        .collect();
+    pins.sort_by_key(|pin| !pin.inside_checkout);
+    pins.into_iter().next()
+}
+
+/// Why the integration cannot cover this platform or the shell terminals start.
+fn unsupported(env: Env) -> Option<String> {
+    if cfg!(windows) {
+        return Some(
+            "Not supported on Windows: SlashIt cannot route its terminals or agent runs through mbx there. A \
+             mr_boxington setting in the project's mise configuration is left as it is."
+                .to_string(),
+        );
+    }
+    // As the terminals pick it.
+    let shell = env("SHELL").map(PathBuf::from).unwrap_or_else(|| "/bin/sh".into());
+    let covered = matches!(shell.file_name().and_then(|n| n.to_str()), Some("bash" | "zsh" | "fish"));
+    (!covered).then(|| {
+        format!(
+            "Not supported with {}: SlashIt cannot keep its terminals on the mbx route. It can with bash, zsh or \
+             fish.",
+            shell.display()
+        )
     })
+}
+
+/// Whether mise has mbx declared in a configuration it loads for `dir`. mise
+/// refuses the option without that, and `mbx` on PATH does not count.
+async fn mise_declares_mbx(dir: &Path, env: Env<'_>) -> Result<bool, String> {
+    let out = run_mise(dir, env, &["config", "ls", "--json"]).await?;
+    let files: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+    let tools = files.as_array().into_iter().flatten().filter_map(|file| file.get("tools")?.as_array());
+    Ok(tools.flatten().any(|tool| tool == "mr-boxington"))
 }
 
 /// The integrations offered to the project at `path`. Empty when it is not a
 /// Rust project.
-pub fn list(path: &Path) -> Vec<BuildIntegration> {
-    list_with(path, &daily_env)
+pub async fn list(path: &Path) -> Vec<BuildIntegration> {
+    list_with(path, &daily_env).await
 }
 
-fn list_with(path: &Path, env: Env) -> Vec<BuildIntegration> {
+async fn list_with(path: &Path, env: Env<'_>) -> Vec<BuildIntegration> {
     if !is_rust(path) {
         return Vec::new();
     }
     let (settings, top) = settings_dir(path);
     let enabled = is_on(&settings, &top);
-    let mut missing = Vec::new();
+    let unsupported = unsupported(env);
+    let supported = unsupported.is_none();
+    let mut blockers: Vec<String> = unsupported.into_iter().collect();
     if find_program("mise", env).is_none() {
-        missing.push("mise is not installed, or SlashIt cannot find it. See https://mise.jdx.dev.".to_string());
+        blockers.push("mise is not installed, or SlashIt cannot find it. See https://mise.jdx.dev.".to_string());
+    } else {
+        match mise_declares_mbx(&settings, env).await {
+            Ok(true) => {}
+            Ok(false) => blockers.push(
+                "mise does not have mr-boxington declared for this project, so it cannot honor the mr_boxington \
+                 option. Declare it first, for example with `mise use mr-boxington`."
+                    .to_string(),
+            ),
+            Err(e) => blockers.push(format!("mise cannot read this project's configuration: {e}")),
+        }
     }
     if !mbx_installed(env) {
-        missing.push(
+        blockers.push(
             "mbx (mr-boxington) is not installed, or SlashIt cannot find it. Install it, then run `mbx setup`. \
              See https://mr-boxington.jdx.dev."
                 .to_string(),
         );
     }
     let mut warnings = Vec::new();
-    if enabled {
-        if usable_shim(env).is_none() {
-            warnings.push(if route_from(path, env).is_some() {
-                "mbx's Cargo shim is not installed, so mise's own Cargo wrapper is used. It works only in \
-                 checkouts whose mise configuration has this option: commit it so new tasks get it, or run \
-                 `mbx setup` to cover every checkout."
-                    .to_string()
-            } else {
-                "Plain Cargo is not routed through mbx yet: there is no working Cargo shim and no mise Cargo \
-                 wrapper. Run `mbx setup`."
-                    .to_string()
-            });
-        }
-        if explicit_target_dir(&settings) {
-            warnings.push(
-                "This project sets `build.target-dir` in .cargo/config.toml. mbx caches its builds but does not \
-                 move or prune a target directory chosen that way, so it still grows in each checkout."
-                    .to_string(),
-            );
-        }
+    match pinned_target(&settings) {
+        Some(PinnedTarget { file, value, inside_checkout: true }) => blockers.push(format!(
+            "Build output stays in the checkout: {file} sets build.target-dir to \"{value}\", and mbx does not move \
+             a target directory chosen that way. mbx would cache the compilations, but would not protect the disk. \
+             Remove that setting to use this."
+        )),
+        Some(PinnedTarget { file, value, .. }) => warnings.push(format!(
+            "{file} sets build.target-dir to \"{value}\". Build output goes there, not to mbx's managed store, \
+             and mbx does not prune it."
+        )),
+        None => {}
+    }
+    if enabled && usable_shim(env).is_none() {
+        warnings.push(if route_from(path, env).is_some() {
+            "mbx's Cargo shim is not installed, so mise's own Cargo wrapper is used. It works only in checkouts \
+             whose mise configuration has this option: commit it so new tasks get it, or run `mbx setup` to cover \
+             every checkout."
+                .to_string()
+        } else {
+            "Plain Cargo is not routed through mbx: there is no Cargo shim and no mise Cargo wrapper that runs. \
+             Run `mbx setup`."
+                .to_string()
+        });
     }
     vec![BuildIntegration {
         id: MBX.to_string(),
         name: "mbx (mr-boxington) build cache".to_string(),
-        description: "Runs plain cargo through mbx in this project's tasks, reviews and terminals, so builds \
-                      share one managed store instead of filling each checkout. Saved as mr_boxington on the \
-                      Rust tool in the project's mise configuration."
+        description: "Runs plain cargo through mbx in this project's tasks, reviews and terminals. Saved as \
+                      mr_boxington on the Rust tool in the project's mise configuration."
             .to_string(),
         enabled,
-        missing,
+        supported,
+        blockers,
         warnings,
     }]
 }
 
 /// Turns the integration `id` on or off for the project at `path`.
 pub async fn set(path: &Path, id: &str, on: bool) -> Result<(), String> {
+    set_with(path, id, on, &daily_env).await
+}
+
+async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), String> {
     if id != MBX {
         return Err(format!("Unknown build integration: {id}"));
     }
-    let status = list(path).pop().ok_or("This is not a Rust project, so mbx does not apply to it")?;
-    if on && !status.missing.is_empty() {
-        return Err(status.missing.join("\n"));
+    let status = list_with(path, env).await.pop().ok_or("This is not a Rust project, so mbx does not apply to it")?;
+    if on && !status.blockers.is_empty() {
+        return Err(status.blockers.join("\n"));
     }
     let (dir, _) = settings_dir(path);
     let version = match toolchain_channel(&dir) {
         Some(channel) => channel,
-        None => mise_rust_version(&dir).await.unwrap_or_else(|| "stable".to_string()),
+        None => mise_rust_version(&dir, env).await.unwrap_or_else(|| "stable".to_string()),
     };
-    if !write_option(&dir, on, &version)? {
+    let Some(previous) = write_option(&dir, on, &version)? else {
+        return Ok(());
+    };
+    // Only mise's wrapper needs this: mise adds or removes it on reshim.
+    if usable_shim(env).is_some() {
         return Ok(());
     }
-    // Only mise's wrapper needs this: mise adds or removes it on reshim. The
-    // setting is saved either way, and `list` reports a missing route.
-    if usable_shim(&daily_env).is_none() {
-        if let Err(e) = run_mise(&dir, &["reshim"]).await {
+    let reshim = run_mise(&dir, env, &["reshim"]).await;
+    if !on {
+        if let Err(e) = reshim {
             eprintln!("[build-integrations] mise reshim failed: {e}");
         }
+        return Ok(());
     }
-    Ok(())
+    let reason = match reshim {
+        Err(e) => format!("`mise reshim` failed: {e}"),
+        Ok(_) if route_from(path, env).is_some() => return Ok(()),
+        Ok(_) => "there is no Cargo shim or mise Cargo wrapper that a task could run".to_string(),
+    };
+    previous.restore()?;
+    if let Err(e) = run_mise(&dir, env, &["reshim"]).await {
+        eprintln!("[build-integrations] mise reshim failed: {e}");
+    }
+    Err(format!("The setting was not saved, because {reason}. Run `mbx setup`, then try again."))
 }
 
-/// Records the option in the project's mise configuration in `dir`. `false`
-/// when there was nothing to turn off.
-fn write_option(dir: &Path, on: bool, version: &str) -> Result<bool, String> {
+/// A mise configuration as it was before SlashIt edited it.
+struct Previous {
+    path: PathBuf,
+    /// `None` when the file did not exist.
+    text: Option<String>,
+}
+
+impl Previous {
+    fn restore(&self) -> Result<(), String> {
+        match &self.text {
+            Some(text) => {
+                slashit_durable_fs::write_atomic(&self.path, text.as_bytes(), slashit_durable_fs::Permissions::Preserve)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
+        }
+        .map_err(|e| format!("Could not restore {}: {e}", self.path.display()))
+    }
+}
+
+/// Records the option in the project's mise configuration in `dir`. `None` when
+/// there was nothing to turn off.
+fn write_option(dir: &Path, on: bool, version: &str) -> Result<Option<Previous>, String> {
     let path = match configured_in(dir) {
         Some((path, _)) => path,
-        None if !on => return Ok(false),
-        // The shared file, never the personal `*.local.toml`.
+        None if !on => return Ok(None),
+        // A shared file, never a personal `*.local.toml`.
         None => MISE_FILES
             .iter()
-            .filter(|name| !name.contains(".local."))
+            .filter(|name| !name.contains(".local.") && !name.ends_with('/'))
             .map(|name| dir.join(name))
             .find(|path| path.exists())
             .unwrap_or_else(|| dir.join("mise.toml")),
@@ -623,14 +810,14 @@ fn write_option(dir: &Path, on: bool, version: &str) -> Result<bool, String> {
     let path = path.canonicalize().unwrap_or(path);
     let describe = |e: String| format!("Could not update {}: {e}", path.display());
     let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(describe(e.to_string())),
     };
-    let updated = with_option(&text, on, version).map_err(describe)?;
+    let updated = with_option(text.as_deref().unwrap_or_default(), on, version).map_err(describe)?;
     slashit_durable_fs::write_atomic(&path, updated.as_bytes(), slashit_durable_fs::Permissions::Preserve)
-        .map(|_| true)
-        .map_err(|e| describe(e.to_string()))
+        .map_err(|e| describe(e.to_string()))?;
+    Ok(Some(Previous { path, text }))
 }
 
 /// The toolchain a rust-toolchain file pins.
@@ -647,19 +834,19 @@ fn toolchain_channel(dir: &Path) -> Option<String> {
 
 /// The Rust version mise already selects in `dir`, for example from the global
 /// configuration. A project entry replaces that one, so it is carried over.
-async fn mise_rust_version(dir: &Path) -> Option<String> {
-    let out = run_mise(dir, &["ls", "--current", "--json", "rust"]).await.ok()?;
+async fn mise_rust_version(dir: &Path, env: Env<'_>) -> Option<String> {
+    let out = run_mise(dir, env, &["ls", "--current", "--json", "rust"]).await.ok()?;
     let tools: serde_json::Value = serde_json::from_str(&out).ok()?;
     tools.get(0)?.get("requested_version")?.as_str().map(str::to_string)
 }
 
 /// Runs `mise` in `dir` as the user's own shell would, installing nothing.
-async fn run_mise(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let mise = find_program("mise", &daily_env).ok_or("mise is not installed")?;
+async fn run_mise(dir: &Path, env: Env<'_>, args: &[&str]) -> Result<String, String> {
+    let mise = find_program("mise", env).ok_or("mise is not installed")?;
     let mut command = crate::host_process::tokio_command(mise);
     command.args(args).current_dir(dir).env("MISE_AUTO_INSTALL", "0").stdin(std::process::Stdio::null()).kill_on_drop(true);
-    for name in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
-        match daily_env(name) {
+    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] {
+        match env(name) {
             Some(value) => command.env(name, value),
             None => command.env_remove(name),
         };
