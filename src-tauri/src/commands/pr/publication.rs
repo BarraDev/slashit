@@ -807,6 +807,18 @@ fn settled_from_unknown_of(record: &PrPublication) -> Option<String> {
     }
 }
 
+/// A commit [`publish_request`] pushed to its pull request's branch, or found
+/// there.
+struct Landed {
+    repo_dir: String,
+    pr_url: String,
+    commit: String,
+}
+
+/// [`publish_request`], then tell the person when the published commit's pull
+/// request is not confirmed to carry the Task's review record. That is owed
+/// whenever the commit reached the branch, including when reading the remote
+/// back or recording the outcome then failed.
 async fn publish(
     state: &crate::AppState,
     task_id: Uuid,
@@ -814,6 +826,32 @@ async fn publish(
     commit: &str,
     pr_url: &str,
     inspected_remote_head: &str,
+) -> Result<PrPublication, String> {
+    let mut landed = None;
+    let outcome = publish_request(
+        state,
+        task_id,
+        confirmed_branch,
+        commit,
+        pr_url,
+        inspected_remote_head,
+        &mut landed,
+    )
+    .await;
+    if let Some(Landed { repo_dir, pr_url, commit }) = landed {
+        super::review_record::report(state, task_id, &repo_dir, &pr_url, Some(&commit), None).await;
+    }
+    outcome
+}
+
+async fn publish_request(
+    state: &crate::AppState,
+    task_id: Uuid,
+    confirmed_branch: &str,
+    commit: &str,
+    pr_url: &str,
+    inspected_remote_head: &str,
+    landed: &mut Option<Landed>,
 ) -> Result<PrPublication, String> {
     if !is_full_object_id(commit) {
         return Err("The commit to publish must be a full object ID.".to_string());
@@ -862,7 +900,13 @@ async fn publish(
     let working_dir = resolve_repository_dir(state, task_id).await?;
     let existing = task.pr_publication.clone();
     let replay = replay(existing.as_ref(), commit, &branch, pr_url);
+    let on_branch = |dir: &str| Landed {
+        repo_dir: dir.to_string(),
+        pr_url: pr_url.to_string(),
+        commit: commit.to_string(),
+    };
     if replay == Replay::AlreadyPublished {
+        *landed = Some(on_branch(&working_dir));
         return Ok(existing.expect("replay names an existing record"));
     }
     let (push_url, push_destination) = origin_push_destination(&working_dir).await?;
@@ -903,6 +947,13 @@ async fn publish(
             } else {
                 Vec::new()
             };
+            if updated.state == (PublicationState::Published {})
+                && updated.commit == commit
+                && updated.branch == branch
+                && crate::pr_status::same_pr_url(&updated.pr_url, pr_url)
+            {
+                *landed = Some(on_branch(&working_dir));
+            }
             write_publication_settling(state, task_id, Some(&record), &updated, &delivered)
                 .await
                 .map_err(record_write_failure)?;
@@ -1048,6 +1099,11 @@ async fn publish(
         write_publication(state, task_id, Some(&pending), &record).await.map_err(record_write_failure)?;
         return Ok(record);
     }
+    // A push that reported success put the commit on the branch, even when the
+    // read-back below fails and leaves the record pending.
+    if push.is_ok() {
+        *landed = Some(on_branch(&working_dir));
+    }
     let remote_read = refresh_push_branch(&working_dir, &branch, &push_url).await?;
     let remote_after = remote_head_of(&remote_read);
     let settled = classify_outcome(commit, remote_head.as_deref(), &remote_after, &push);
@@ -1059,6 +1115,10 @@ async fn publish(
         Vec::new()
     };
 
+    // A push that reported failure may still have landed.
+    if settled == (PublicationState::Published {}) {
+        *landed = Some(on_branch(&working_dir));
+    }
     let outcome = if push.is_ok() { "succeeded" } else { "failed" };
     let finished = PrPublication { state: settled, updated_at: chrono::Utc::now(), ..record };
     write_publication_settling(state, task_id, Some(&pending), &finished, &delivered).await.map_err(|e| match e {
@@ -1411,6 +1471,121 @@ mod orchestration {
         );
         record.push_destination = Some(fx.remote.to_string_lossy().into_owned());
         record
+    }
+
+    /// Publish `c1` with a record stored for `record_of`, `gh` answering the
+    /// read-back with a description that carries no record. Returns the result
+    /// and the review-record notices.
+    #[cfg(unix)]
+    async fn publish_with_record(
+        fx: &Fx,
+        c1: &str,
+        record_of: &str,
+    ) -> (Result<PrPublication, String>, Vec<String>) {
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        fx.state.set_event_sink(sink.clone());
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: record_of.to_string(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        fx.state.storage.save_review_record(fx.task_id, &record).unwrap();
+        test_seam::fix_observation(true, BRANCH, true);
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        let answer = format!(r#"{{"headRefOid":"{c1}","body":""}}"#);
+        crate::test_helpers::write_executable(&gh, &format!("#!/bin/sh\nprintf '%s' '{answer}'\n"));
+
+        let result = crate::commands::pr::test_programs::scope(
+            [("gh", gh)],
+            publish(&fx.state, fx.task_id, BRANCH, c1, PR),
+        )
+        .await;
+
+        let told = sink
+            .recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .filter_map(|(_, message)| message.as_str().map(str::to_string))
+            .collect();
+        (result, told)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publishing_reports_that_the_review_record_is_not_in_the_pull_request() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+
+        let (result, told) = publish_with_record(&fx, &c1, &c1).await;
+
+        assert_eq!(result.unwrap().state, PublicationState::Published {});
+        let [notice] = told.as_slice() else {
+            panic!("one notice: {told:?}");
+        };
+        assert!(notice.contains(PR) && notice.contains("Add it by hand"), "{notice}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publishing_a_newer_commit_does_not_offer_the_earlier_record() {
+        let fx = fixture().await;
+        let earlier = fx.base.clone();
+        let c1 = fx.commit("one");
+
+        let (_, told) = publish_with_record(&fx, &c1, &earlier).await;
+
+        let [notice] = told.as_slice() else {
+            panic!("one notice: {told:?}");
+        };
+        assert!(notice.contains("Do not add it") && notice.contains(&c1), "{notice}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_push_whose_outcome_is_not_recorded_still_reports_the_missing_record() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        let dir = fx.config.join("tasks");
+        // At the second observation the pending record is durable, so only the
+        // write of the outcome fails.
+        test_seam::hook_observation_after(
+            1,
+            Box::new(move || {
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::write(&dir, b"not a directory").expect("place persistence blocker");
+            }),
+        );
+
+        let (result, told) = publish_with_record(&fx, &c1, &c1).await;
+
+        let error = result.expect_err("the outcome could not be recorded");
+        assert!(error.contains("The push succeeded"), "{error}");
+        assert_eq!(told.len(), 1, "{told:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_push_whose_remote_read_back_fails_still_reports_the_missing_record() {
+        let fx = fixture().await;
+        let c1 = fx.commit("one");
+        // The hook runs in the bare repository once the branch has moved.
+        // Without its HEAD, the remote can no longer be read.
+        crate::test_helpers::write_executable(
+            &fx.remote.join("hooks").join("post-receive"),
+            "#!/bin/sh\nmv HEAD HEAD.hidden\n",
+        );
+
+        let (result, told) = publish_with_record(&fx, &c1, &c1).await;
+
+        result.expect_err("the remote could not be read back");
+        assert_eq!(fx.record().await.unwrap().state, PublicationState::Pending {});
+        std::fs::rename(fx.remote.join("HEAD.hidden"), fx.remote.join("HEAD")).unwrap();
+        assert_eq!(fx.remote_head().as_deref(), Some(c1.as_str()), "the push itself landed");
+        let [notice] = told.as_slice() else {
+            panic!("one notice: {told:?}");
+        };
+        assert!(notice.contains(PR) && notice.contains("Add it by hand"), "{notice}");
     }
 
     #[tokio::test]

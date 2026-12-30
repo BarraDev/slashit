@@ -1741,13 +1741,14 @@ pub async fn delete(ctx: TerminalizeCtx<'_>, task_id: Uuid) -> Result<bool, Term
     }
 
     let list: Vec<Task> = staged.values().cloned().collect();
-    if let Err(e) = storage.save_project_tasks(project_id, &list) {
+    let saved = storage.save_project_tasks_committed(project_id, &list);
+    if let Err(e) = &saved {
         // The record stays, and it stays truthful: the terminalization above
         // already committed `worktree_path = None` and `cleanup_in_flight =
         // false`, so what survives says the cleanup succeeded, which it did.
         // Asking again is then an ordinary delete with nothing left to clean
         // up.
-        if !crate::config::board_write_published(&e) {
+        if !crate::config::board_write_published(e) {
             return Err(TerminalizeRefusal::NotRecorded(format!(
                 "the worktree for task {task_id} was cleaned up, but removing the task from the \
                  board failed, so the task is still there and can simply be deleted again: {e}"
@@ -1765,6 +1766,11 @@ pub async fn delete(ctx: TerminalizeCtx<'_>, task_id: Uuid) -> Result<bool, Term
     }
 
     tasks_w.remove(&task_id);
+    // Without a confirmed board the Task can come back after a crash, and its
+    // review record has to still be there when it does.
+    if saved.is_ok_and(|committed| committed.is_fully_durable()) {
+        storage.delete_review_record(task_id);
+    }
     Ok(true)
 }
 
@@ -4224,6 +4230,47 @@ mod tests {
                 .any(|t| t.id == id),
             "the deleted Task is not written back"
         );
+    }
+
+    /// A board the filesystem cannot confirm can come back after a crash with
+    /// the deleted Task, whose review record must then still be there.
+    #[tokio::test]
+    async fn a_delete_the_filesystem_cannot_confirm_keeps_the_review_record() {
+        use slashit_durable_fs::{fault, Stage};
+        for confirmed in [false, true] {
+            let world = world(false);
+            let (id, _) = seed(&world, TaskStatus::Backlog, None).await;
+            let record = crate::domain::review_record::ReviewRecord {
+                commit: "a".repeat(40),
+                text: "stored".to_string(),
+                attached_at: chrono::Utc::now(),
+            };
+            world.storage.save_review_record(id, &record).unwrap();
+
+            let board = world
+                .storage
+                .tasks_board_files(world.project_id)
+                .into_iter()
+                .find(|file| file.exists())
+                .expect("the seeded board");
+            let board_bytes = std::fs::read(&board).unwrap();
+
+            // The second board write is the removal.
+            let fault = (!confirmed).then(|| {
+                fault::fail_after(Stage::SyncDirectory, std::io::ErrorKind::Unsupported, 1)
+            });
+            assert!(delete(world.ctx(), id).await.expect("the delete succeeds"));
+            drop(fault);
+
+            // A power loss undoes an unconfirmed removal, and only that one.
+            if !confirmed {
+                std::fs::write(&board, board_bytes).unwrap();
+            }
+            let restarted = Storage::with_paths(world.storage_paths.clone());
+            let restored = restarted.load_project_tasks(world.project_id).unwrap();
+            assert_eq!(restored.iter().any(|t| t.id == id), !confirmed);
+            assert_eq!(restarted.load_review_record(id).unwrap().is_some(), !confirmed);
+        }
     }
 
     fn integration_record(

@@ -12,6 +12,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   process: a native notice outside the window, and one event in
   `logs/renderer.jsonl` in SlashIt's data directory. It does not reload,
   restart or stop anything.
+- The async-safety review record can be attached to the commit a Task branch is
+  at, and a new pull request for that commit carries it in its description. The
+  description of an existing pull request is not changed. SlashIt reads the pull
+  request back and says so unless it is at the record's commit and carries the
+  record. To add it to an existing pull request, copy its section from the
+  Task. Attaching is not an approval.
 - A merged pull request can also be acknowledged when the base advanced before
   a squash merge, if composing the merged head with the merge commit's only
   parent, without conflicts, reproduces the merged tree exactly, and the base

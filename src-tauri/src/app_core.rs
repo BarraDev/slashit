@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use crate::config::Storage;
 use crate::config::paths::AppPaths;
+use crate::config::storage::TaskFilesRemoval;
 use crate::domain::{self, Task};
 use crate::pty::PtyState;
 use crate::{AppState, commands, config, lifecycle, storage_accounting, worktree};
@@ -400,19 +401,26 @@ async fn build_state_from_paths(
                     } else {
                         let result = app_state
                             .storage
-                            .delete_task_files(&record.board_files)
-                            .and_then(|()| {
-                                app_state
-                                    .storage
-                                    .clear_project_tasks_deletion_pending(project_id)
+                            .delete_task_files_and_review_records(&record.board_files)
+                            .and_then(|removal| match removal {
+                                TaskFilesRemoval::Confirmed | TaskFilesRemoval::Unsupported => {
+                                    app_state
+                                        .storage
+                                        .clear_project_tasks_deletion_pending(project_id)
+                                }
+                                TaskFilesRemoval::SyncFailed(error) => {
+                                    Err(anyhow::Error::new(error).context(
+                                        "the Task board removal is not confirmed durable",
+                                    ))
+                                }
                             });
                         if let Err(error) = result {
                             eprintln!(
-                                "Warning: Project Task cleanup remains pending for {project_id}: {error}"
+                                "Warning: Project Task cleanup remains pending for {project_id}: {error:#}"
                             );
                             report
                                 .project_tasks_cleanup_failures
-                                .push(format!("{project_id}: {error}"));
+                                .push(format!("{project_id}: {error:#}"));
                         }
                     }
                 }
@@ -1191,14 +1199,25 @@ mod tests {
         let routed = tmp.path().join("state").join("routed").join("tasks.toml");
         std::fs::create_dir_all(routed.parent().unwrap()).unwrap();
         std::fs::write(&routed, "tasks = []").unwrap();
-        seed.mark_project_tasks_deletion_pending(
+        // The legacy board still names a Task with a review record.
+        let task = crate::test_helpers::create_test_task_full(
+            "Reviewed",
             project_id,
-            &[
-                routed.clone(),
-                seed.tasks_board_files(project_id).pop().unwrap(),
-            ],
-        )
-        .unwrap();
+            domain::TaskStatus::Done,
+            0,
+        );
+        seed.save_project_tasks(project_id, std::slice::from_ref(&task))
+            .unwrap();
+        let record = domain::review_record::ReviewRecord {
+            commit: "a".repeat(40),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        seed.save_review_record(task.id, &record).unwrap();
+        let legacy = seed.tasks_board_files(project_id).pop().unwrap();
+        assert!(legacy.exists());
+        seed.mark_project_tasks_deletion_pending(project_id, &[routed.clone(), legacy.clone()])
+            .unwrap();
 
         // A restart finishes what the committed deletion owed, by the recorded
         // paths, and clears the record even though the Project cannot be
@@ -1211,6 +1230,8 @@ mod tests {
             report.project_tasks_cleanup_failures
         );
         assert!(!routed.exists());
+        assert!(!legacy.exists());
+        assert!(!paths.review_record_file(task.id).exists());
         assert!(
             !state
                 .project
@@ -1224,7 +1245,7 @@ mod tests {
                 .pending_project_tasks_deletion_file(project_id)
                 .exists()
         );
-        // The legacy candidate that never existed was a no-op.
+        // Nothing is left to finish on the next start.
         let (second, report) = build_state_with_paths(paths.clone()).await.unwrap();
         assert!(report.project_tasks_cleanup_failures.is_empty());
         assert!(
@@ -1234,6 +1255,44 @@ mod tests {
                 .pending_project_tasks_deletion_file(project_id)
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_a_project_task_cleanup_record_until_the_board_removal_syncs() {
+        use slashit_durable_fs::{Stage, fault};
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let seed = Storage::with_paths((*paths).clone());
+        seed.save_config(&config::storage::AppConfig::default())
+            .unwrap();
+        let project_id = uuid::Uuid::new_v4();
+        let routed = tmp.path().join("state").join("routed").join("tasks.toml");
+        std::fs::create_dir_all(routed.parent().unwrap()).unwrap();
+        std::fs::write(&routed, "tasks = []").unwrap();
+        seed.mark_project_tasks_deletion_pending(project_id, std::slice::from_ref(&routed))
+            .unwrap();
+        let record = paths.pending_project_tasks_deletion_file(project_id);
+
+        let fault =
+            fault::fail_at_file(Stage::SyncDirectory, std::io::ErrorKind::Other, "routed");
+        let (_state, report) = build_state_with_paths(paths.clone()).await.unwrap();
+        drop(fault);
+        assert!(!routed.exists());
+        assert!(record.exists(), "an unconfirmed removal still owes its cleanup");
+        assert_eq!(report.project_tasks_cleanup_failures.len(), 1);
+        assert!(
+            report.project_tasks_cleanup_failures[0].contains("not confirmed durable"),
+            "{:?}",
+            report.project_tasks_cleanup_failures
+        );
+
+        let (_state, report) = build_state_with_paths(paths.clone()).await.unwrap();
+        assert!(
+            report.project_tasks_cleanup_failures.is_empty(),
+            "{:?}",
+            report.project_tasks_cleanup_failures
+        );
+        assert!(!record.exists());
     }
 
     #[tokio::test]

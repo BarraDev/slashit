@@ -153,7 +153,13 @@ pub fn import_detail(outcome: &ImportOutcome) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("; "),
         ),
-        ImportOutcome::Applied { .. } => None,
+        ImportOutcome::Applied { normalization, .. } => normalization
+            .iter()
+            .any(|change| change.reason == "leftover_review_record_set_aside")
+            .then(|| {
+                "An async-safety review record left on this computer by an earlier Task with the same identity was set aside, not attached to the imported Task. The file was kept."
+                    .to_string()
+            }),
     }
 }
 
@@ -335,6 +341,21 @@ mod tests {
 
     fn change(reason: &str) -> PreviewNormalization {
         PreviewNormalization { task_id: "t".into(), reason: reason.into() }
+    }
+
+    #[test]
+    fn a_set_aside_review_record_is_said_after_the_import() {
+        let applied = |normalization| ImportOutcome::Applied {
+            project_id: "p".into(),
+            project_name: "Alpha".into(),
+            tasks: 1,
+            normalization,
+            repository_remote: None,
+            durable: true,
+        };
+        assert_eq!(import_detail(&applied(vec![])), None);
+        let said = import_detail(&applied(vec![change("leftover_review_record_set_aside")]));
+        assert!(said.is_some_and(|s| s.contains("set aside")));
     }
 
     #[test]

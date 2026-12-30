@@ -717,14 +717,58 @@ async fn approved_tip_note(repo: &Path, backup: &str, previous_tip: &str) -> Str
     }
 }
 
-/// Carry a pending restack as far as it can go from what is actually in the
-/// repository, and finish it.
+/// What [`advance_steps`] established, kept also when a later step fails.
+struct Progress {
+    /// The restacked commit, once origin is known to hold it.
+    landed: Option<String>,
+    /// The branch's pull request: the one the restack was approved for, or an
+    /// open one found while retargeting.
+    pr_number: Option<u64>,
+}
+
+/// [`advance_steps`], then tell the person when the restacked commit's pull
+/// request is not confirmed to carry the Task's review record. That is owed
+/// whenever origin holds the commit, including when a later step then failed.
 async fn advance(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    ctx: &Context,
+    pending: PendingRepublish,
+    reservation: &Option<crate::queue::PrHelperLease>,
+) -> Result<RepublishOutcome, String> {
+    let mut progress = Progress {
+        landed: None,
+        pr_number: pending.pr_number,
+    };
+    let outcome = advance_steps(state, task_uuid, ctx, pending, reservation, &mut progress).await;
+    if let Some(commit) = progress.landed {
+        let linked = state
+            .task
+            .tasks
+            .read()
+            .await
+            .get(&task_uuid)
+            .and_then(|task| pr_url_for_task(task).ok());
+        // A Task with no saved link can still have a pull request, known only
+        // by its number, which `gh` takes as `#<number>`.
+        let pr = linked.or_else(|| progress.pr_number.map(|number| format!("#{number}")));
+        if let Some(pr) = pr {
+            let dir = &ctx.working_dir;
+            review_record::report(state, task_uuid, dir, &pr, Some(&commit), None).await;
+        }
+    }
+    outcome
+}
+
+/// Carry a pending restack as far as it can go from what is actually in the
+/// repository, and finish it, noting in `progress` what is known on the way.
+async fn advance_steps(
     state: &crate::AppState,
     task_uuid: Uuid,
     ctx: &Context,
     mut pending: PendingRepublish,
     reservation: &Option<crate::queue::PrHelperLease>,
+    progress: &mut Progress,
 ) -> Result<RepublishOutcome, String> {
     // Before any rewrite, backup ref or push, for an initial and a resumed
     // restack alike. Discard does not come through here and stays available.
@@ -886,7 +930,41 @@ async fn advance(
                     hook();
                 }
             }
-            push_with_lease(&ctx.working_dir, branch, &pending.previous_tip).await?;
+            if let Err(failure) =
+                push_with_lease(&ctx.working_dir, branch, &pending.previous_tip).await?
+            {
+                // A failed push may still have landed. Only origin holding
+                // exactly the restacked commit says that it did, and only
+                // origin still at the approved tip says that it did not. Any
+                // other answer, or a failed read, says nothing either way.
+                return Err(match pushed_branch_head(&ctx.working_dir, branch).await {
+                    Ok(Some(head)) if head == rewritten => {
+                        progress.landed = Some(rewritten.clone());
+                        format!(
+                            "The push of {branch} reported a failure ({failure}), but origin is \
+                             at {rewritten}. The restack's record is kept; run it again to finish."
+                        )
+                    }
+                    Ok(Some(head)) if head == pending.previous_tip => format!(
+                        "SlashIt could not update origin's {branch} ({failure}). It is still at \
+                         {head}, the tip that was approved. Nothing on origin was changed."
+                    ),
+                    Ok(head) => format!(
+                        "The push of {branch} reported a failure ({failure}), and origin's \
+                         {branch} is at {}, which is neither the tip that was approved ({}) nor \
+                         the restacked commit, so it is not known whether {rewritten} reached \
+                         it. The restack's record is kept.",
+                        head.as_deref().unwrap_or("nothing (the branch is gone)"),
+                        pending.previous_tip
+                    ),
+                    Err(unread) => format!(
+                        "The push of {branch} reported a failure ({failure}), and origin could \
+                         not be read back ({unread}), so it is not known whether {rewritten} \
+                         reached it. The restack's record is kept; run it again once origin can \
+                         be read."
+                    ),
+                });
+            }
         }
         other => {
             let approved = approved_tip_note(repo, &backup, &pending.previous_tip).await;
@@ -900,6 +978,7 @@ async fn advance(
             ));
         }
     }
+    progress.landed = Some(rewritten.clone());
     #[cfg(test)]
     crash_after(Stage::Pushed)?;
 
@@ -915,6 +994,7 @@ async fn advance(
                 .filter(|_| found.state.as_deref() == Some("OPEN"))
         }
     };
+    progress.pr_number = number;
     if let Some(number) = number {
         converge_pr_base(&ctx.working_dir, number, branch, &pending.default_branch).await?;
     }
@@ -1049,9 +1129,15 @@ async fn replay_failure(
 }
 
 /// `git push --force-with-lease=refs/heads/<branch>:<expected>`: the remote
-/// branch is replaced only while it is exactly `expected`. A refusal is
-/// reported as it is and never retried against a newly observed tip.
-async fn push_with_lease(working_dir: &str, branch: &str, expected: &str) -> Result<(), String> {
+/// branch is replaced only while it is exactly `expected`. A refusal is never
+/// retried against a newly observed tip. The outer error means no push was run;
+/// the inner one is what a push that ran reported, which does not say whether
+/// origin changed.
+async fn push_with_lease(
+    working_dir: &str,
+    branch: &str,
+    expected: &str,
+) -> Result<Result<(), String>, String> {
     let branch = checked_task_branch(branch)?;
     ensure_jj_not_disabled(working_dir)?;
     let mut git_args: Vec<String> = Vec::new();
@@ -1077,15 +1163,10 @@ async fn push_with_lease(working_dir: &str, branch: &str, expected: &str) -> Res
         refspec,
     ]);
     let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
-    run_cmd("git", &git_args, working_dir)
+    Ok(run_cmd("git", &git_args, working_dir)
         .await
         .map(|_| ())
-        .map_err(|e| {
-            format!(
-            "SlashIt did not overwrite origin's {branch}: it is no longer at {expected}, the tip \
-             that was approved, or could not be updated ({e}). Nothing on origin was changed."
-        )
-        })
+        .map_err(|e| redact_urls_in(&e)))
 }
 
 /// Make the pull request's base the default branch: read it, edit it only if it

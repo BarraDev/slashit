@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 pub mod repository;
+pub mod review_record;
 pub mod project;
 pub mod workspace;
 pub mod task;

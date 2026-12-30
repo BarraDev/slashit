@@ -41,6 +41,9 @@ pub use unconfirmed::*;
 mod description;
 pub use description::*;
 
+mod review_record;
+pub use review_record::*;
+
 mod url;
 use url::parse_pr_url;
 pub(crate) use url::parse_pr_url_to_ref;
@@ -7610,6 +7613,7 @@ async fn publish_approved_to_existing_pr(
     pr_url: &str,
     reservation: &Option<crate::queue::PrHelperLease>,
     exact: Option<&AuthorizedDelivery>,
+    landed: &mut bool,
 ) -> Result<(), String> {
     refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
     refuse_unless_still_approved(state, task_id).await?;
@@ -7622,9 +7626,13 @@ async fn publish_approved_to_existing_pr(
         }
         // An interrupted request may name an earlier commit or branch. Read
         // that exact push ref before deciding whether it reached the remote.
-        let (_, pending_remote) =
+        let (pending_relation, pending_remote) =
             remote_branch_relation_at(working_dir, &pending_branch, &pending_commit, &push_url)
                 .await?;
+        // Noted before the settlement is recorded, which can fail.
+        *landed = pending_branch == branch
+            && pending_commit == tip
+            && matches!(pending_relation, RemoteBranchRelation::At | RemoteBranchRelation::Contains);
         if publication::reconcile_approved_publication(
             state,
             task_id,
@@ -7651,6 +7659,7 @@ async fn publish_approved_to_existing_pr(
         // Already on the remote (an earlier attempt pushed it): the outcome is
         // still recorded, so the link that follows finds the evidence it needs.
         RemoteBranchRelation::At | RemoteBranchRelation::Contains => {
+            *landed = true;
             // The pull request carries the delivery from here on, so a failed
             // evidence write is reported with its URL, not as an unpublished attempt.
             if let Some(authorized) = exact {
@@ -7749,6 +7758,7 @@ async fn publish_approved_to_existing_pr(
         if let Ok((RemoteBranchRelation::At | RemoteBranchRelation::Contains, remote_after)) =
             &read_back
         {
+            *landed = true;
             if let Some(authorized) = exact {
                 authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
             }
@@ -7786,6 +7796,7 @@ async fn publish_approved_to_existing_pr(
     // The push landed at `tip`: record the outcome before the caller links the
     // pull request. A failed record holds the link, and the retry finds the
     // remote At `tip` and records it then.
+    *landed = true;
     if let Some(authorized) = exact {
         authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
     }
@@ -8113,7 +8124,8 @@ async fn create_pr_reserved(
         // without force, so an approved fix held locally reaches the pull
         // request instead of being linked without it.
         if let (true, Some(tip)) = (approved_delivery, publish_tip.as_deref()) {
-            publish_approved_to_existing_pr(
+            let mut landed = false;
+            let published = publish_approved_to_existing_pr(
                 state,
                 task_uuid,
                 &working_dir,
@@ -8122,8 +8134,25 @@ async fn create_pr_reserved(
                 &existing_pr_url,
                 &reservation,
                 exact,
+                &mut landed,
             )
-            .await?;
+            .await;
+            if let Err(error) = published {
+                // The commit can be on the pull request even so, for example
+                // when recording the outcome is what failed.
+                if landed {
+                    review_record::report(
+                        state,
+                        task_uuid,
+                        &working_dir,
+                        &existing_pr_url,
+                        Some(tip),
+                        None,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
         }
         if let Some(authorized) = exact {
             authorized.reached(PublicationReach::PullRequest(existing_pr_url.clone()));
@@ -8136,9 +8165,13 @@ async fn create_pr_reserved(
         // entirely: what SlashIt holds does not match what happened, so the URL
         // travels back inside the error and asking again rediscovers this same
         // PR rather than opening a second one.
-        if let Err(failure) =
-            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await
-        {
+        let linked =
+            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await;
+        // Only after the link: the read-back waits on GitHub.
+        let published = publish_tip.as_deref().filter(|_| approved_delivery);
+        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, published, None)
+            .await;
+        if let Err(failure) = linked {
             if let Some(message) = pr_link_error(&failure, &existing_pr_url) {
                 return Err(message);
             }
@@ -8283,9 +8316,12 @@ async fn create_pr_reserved(
         // entirely: what SlashIt holds does not match what happened, so the URL
         // travels back inside the error and asking again rediscovers this same
         // PR rather than opening a second one.
-        if let Err(failure) =
-            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await
-        {
+        let linked =
+            link_pr_to_task_reserved(state, task_uuid, &existing_pr_url, reservation).await;
+        // Only after the link: the read-back waits on GitHub.
+        review_record::report(state, task_uuid, &working_dir, &existing_pr_url, Some(&commit), None)
+            .await;
+        if let Err(failure) = linked {
             if let Some(message) = pr_link_error(&failure, &existing_pr_url) {
                 return Err(message);
             }
@@ -8332,6 +8368,8 @@ async fn create_pr_reserved(
         eprintln!("[pr] pull request repository unknown, so no Issue is closed: {e}");
         String::new()
     });
+    // For the review record's privacy check, read before the re-check below.
+    let record_task = state.task.tasks.read().await.get(&task_uuid).cloned();
     #[cfg(test)]
     after_slug_hook::run(&working_dir);
     // The lookup is a `gh` call, so an approval can be withdrawn or a
@@ -8341,14 +8379,32 @@ async fn create_pr_reserved(
         return Err(retract_pr_create_attempt(state, task_uuid, &attempt, refused).await);
     }
     let template = read_pr_template(&working_dir).await;
-    let pr_body = build_public_pr_body(&pr_source, &pr_repo, template.as_deref());
-    let mut create_args = vec![
-        "pr", "create", "--title", &pr_title, "--body", &pr_body, "--head", &branch,
-    ];
+    let mut pr_body = build_public_pr_body(&pr_source, &pr_repo, template.as_deref());
+    // The review record travels only with the commit it is about.
+    let mut record_omitted = None;
+    // Evidence, not a gate: a record that cannot be added blocks nothing.
+    match state.storage.load_review_record(task_uuid) {
+        Ok(None) => {}
+        Ok(Some(record)) if record.commit == attempt.commit => {
+            let added = record_task
+                .as_ref()
+                .ok_or_else(|| "Task not found".to_string())
+                .and_then(|task| {
+                    review_record::add_to_new_body(&record, &pr_body, &working_dir, task)
+                });
+            match added {
+                Ok(body) => pr_body = body,
+                Err(e) => record_omitted = Some(e),
+            }
+        }
+        // Another commit's record, or one that cannot be read: `report` says so.
+        Ok(Some(_)) | Err(_) => {}
+    }
+    let mut create_args = vec!["--title", &pr_title, "--head", &branch];
     if let Some(base) = base.base.as_deref() {
         create_args.extend(["--base", base]);
     }
-    let pr_url = match run_gh_pr_create(&create_args, &working_dir).await {
+    let pr_url = match run_gh_pr_create(&create_args, &pr_body, &working_dir).await {
         Ok(answer) => confirm_created_pr(&working_dir, &attempt, answer).await?,
         Err(error) => {
             reconcile_failed_pr_create(state, task_uuid, &working_dir, &attempt, error).await?
@@ -8366,7 +8422,13 @@ async fn create_pr_reserved(
     // entirely: what SlashIt holds does not match what happened, so the URL
     // travels back inside the error and asking again rediscovers this same
     // PR rather than opening a second one.
-    if let Err(failure) = link_pr_to_task_reserved(state, task_uuid, &pr_url, reservation).await {
+    let linked = link_pr_to_task_reserved(state, task_uuid, &pr_url, reservation).await;
+    // Only after the link: the read-back waits on GitHub. After a failed
+    // create, the URL may be another creator's pull request, which never
+    // received the body assembled here.
+    let commit = Some(attempt.commit.as_str());
+    review_record::report(state, task_uuid, &working_dir, &pr_url, commit, record_omitted).await;
+    if let Err(failure) = linked {
         if let Some(message) = pr_link_error(&failure, &pr_url) {
             return Err(message);
         }
@@ -8751,11 +8813,33 @@ enum GhCreateError {
     Failed(String),
 }
 
-/// Runs `gh pr create` with `args`, telling a process that could not be
+/// Writes `body` to a temporary file only this user can read, which is removed
+/// when the returned path is dropped.
+fn write_pr_body_file(body: &str) -> std::io::Result<tempfile::TempPath> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("slashit-pr-body-")
+        .suffix(".md")
+        .tempfile()?;
+    file.write_all(body.as_bytes())?;
+    Ok(file.into_temp_path())
+}
+
+/// Runs `gh pr create` with the flags in `args` and with `body`, telling a process that could not be
 /// started from one that was started and failed. [`run_cmd`] cannot: its
 /// "Failed to run" covers the wait and the reading of the output too.
-async fn run_gh_pr_create(args: &[&str], cwd: &str) -> Result<String, GhCreateError> {
+///
+/// The body goes in a file: an argument has a size limit in bytes that is
+/// smaller than GitHub's limit in characters, above all on Windows. The file is
+/// complete before `gh` starts, so `gh` cannot send a cut-off description if
+/// SlashIt exits meanwhile, as it could when reading a pipe.
+async fn run_gh_pr_create(args: &[&str], body: &str, cwd: &str) -> Result<String, GhCreateError> {
+    let body_file = write_pr_body_file(body).map_err(|e| {
+        GhCreateError::NotSpawned(format!("The pull request description could not be written: {e}"))
+    })?;
     let child = crate::host_process::tokio_command(program("gh"))
+        .args(["pr", "create", "--body-file"])
+        .arg(&*body_file)
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -8763,7 +8847,8 @@ async fn run_gh_pr_create(args: &[&str], cwd: &str) -> Result<String, GhCreateEr
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| GhCreateError::NotSpawned(format!("Failed to run gh: {e}")))?;
-    let output = child.wait_with_output().await.map_err(|e| {
+    let output = child.wait_with_output().await;
+    let output = output.map_err(|e| {
         GhCreateError::Failed(format!("gh was started, but waiting for it failed: {e}"))
     })?;
     if !output.status.success() {

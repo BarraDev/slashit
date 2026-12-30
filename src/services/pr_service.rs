@@ -49,6 +49,23 @@ pub fn subscribe_pr_review_progress<F: Fn(PrReviewProgress) + 'static>(handler: 
     cb.forget();
 }
 
+/// Call `handler` with the message about each pull request that was not given
+/// its Task's review record. The listener lives for the whole session.
+pub fn listen_review_record_omitted(handler: impl Fn(String) + 'static) {
+    let cb = Closure::wrap(Box::new(move |event: JsValue| {
+        let payload = js_sys::Reflect::get(&event, &JsValue::from_str("payload"))
+            .unwrap_or(JsValue::NULL);
+        if let Some(message) = payload.as_string() {
+            handler(message);
+        }
+    }) as Box<dyn Fn(JsValue)>);
+    let promise = tauri_event_listen("pr-review-record-omitted", &cb);
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = JsFuture::from(promise).await;
+    });
+    cb.forget();
+}
+
 async fn invoke(cmd: &str, args: JsValue) -> Result<JsValue, String> {
     JsFuture::from(raw_invoke(cmd, args))
         .await
@@ -783,5 +800,35 @@ pub async fn set_task_pr_description(
 ) -> Result<Option<crate::models::Task>, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "text": text })).unwrap();
     let response = invoke("set_task_pr_description", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ReviewRecord {
+    pub commit: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ReviewRecordStatus {
+    pub tip: Option<String>,
+    pub tip_error: Option<String>,
+    pub record: Option<ReviewRecord>,
+    pub section: Option<String>,
+}
+
+pub async fn get_task_review_record(task_id: String) -> Result<ReviewRecordStatus, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+    let response = invoke("get_task_review_record", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
+pub async fn attach_task_review_record(
+    task_id: String,
+    commit: String,
+    text: String,
+) -> Result<ReviewRecord, String> {
+    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id, "commit": commit, "text": text })).unwrap();
+    let response = invoke("attach_task_review_record", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }

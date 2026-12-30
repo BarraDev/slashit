@@ -246,6 +246,12 @@ pub fn App() -> impl IntoView {
     // the whole session, so it is installed once, with this component.
     setup_keyboard_shortcuts(on_navigate);
 
+    // Sticky: the pull request exists without its record until a person acts.
+    crate::services::pr_service::listen_review_record_omitted(|message| {
+        use crate::components::toast::{show_toast, ToastVariant};
+        show_toast(message, ToastVariant::Warning, Some(0));
+    });
+
     view! {
         <QuitDialog />
         // Floats over the layout rather than sitting above it: AppLayout's root

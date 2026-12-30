@@ -2032,8 +2032,9 @@ impl MockGh {
             .map(|(args, shell)| format!("  '{args}') {shell} ;;\n"))
             .collect();
         let script = format!(
-            "#!/bin/sh\nprintf 'PWD=%s\\n' \"$PWD\" >> {log:?}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n{extra}  'repo view --json defaultBranchRef') printf '%s' '{{\"defaultBranchRef\":{{\"name\":\"main\"}}}}' ;;\n  *'pr list'*) printf '[]' ;;\n  *'pr create'*) printf '%s' {pr_url:?} ;;\n  *'pr view'*) printf '%s' {state_json:?} ;;\n  *) printf '{{}}' ;;\nesac\n",
+            "#!/bin/sh\nprintf 'PWD=%s\\n' \"$PWD\" >> {log:?}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log:?}; done\nprev=; for a in \"$@\"; do if [ \"$prev\" = --body-file ]; then cat \"$a\" > {body:?}; fi; prev=$a; done\nprintf '%s\\n' '---END-ARGS---' >> {log:?}\ncase \"$*\" in\n{extra}  'repo view --json defaultBranchRef') printf '%s' '{{\"defaultBranchRef\":{{\"name\":\"main\"}}}}' ;;\n  *'pr list'*) printf '[]' ;;\n  *'pr create'*) printf '%s' {pr_url:?} ;;\n  *'pr view'*) printf '%s' {state_json:?} ;;\n  *) printf '{{}}' ;;\nesac\n",
             log = log,
+            body = tmp.path().join("gh.body"),
             pr_url = pr_url,
             state_json = state_json,
         );
@@ -2058,6 +2059,11 @@ impl MockGh {
 
     fn read_log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// What the last `--body-file` named file held.
+    fn read_body(&self) -> String {
+        std::fs::read_to_string(self._tmp.path().join("gh.body")).expect("a body file")
     }
 }
 
@@ -5007,9 +5013,9 @@ esac"#
         let cwd = working.path().to_str().unwrap();
 
         let not_started =
-            test_programs::scope([("gh", missing)], run_gh_pr_create(&["pr", "create"], cwd)).await;
+            test_programs::scope([("gh", missing)], run_gh_pr_create(&[], "", cwd)).await;
         let failed =
-            test_programs::scope([("gh", failing)], run_gh_pr_create(&["pr", "create"], cwd)).await;
+            test_programs::scope([("gh", failing)], run_gh_pr_create(&[], "", cwd)).await;
 
         assert!(
             matches!(not_started, Err(GhCreateError::NotSpawned(ref e)) if e.starts_with("Failed to run gh:")),
@@ -6339,3 +6345,6 @@ exec {real} "$@"
         (repo, sha, gh, state, tmp, task_id, bin)
     }
 }
+
+#[cfg(unix)]
+mod review_record;

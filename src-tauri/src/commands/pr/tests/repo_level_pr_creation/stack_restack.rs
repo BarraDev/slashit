@@ -2561,6 +2561,37 @@ mod published {
     /// as they are, so nothing is rewritten and nothing is
     /// pushed; only the pull request is retargeted.
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_restack_reports_that_the_review_record_is_for_the_replaced_commit() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        let approved = p.landed.child_tip.clone();
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: approved.clone(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        p.state.storage.save_review_record(p.task_id, &record).unwrap();
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        p.state.set_event_sink(sink.clone());
+
+        let outcome = p.restack().await.expect("restack");
+
+        let told: Vec<String> = sink
+            .recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .filter_map(|(_, message)| message.as_str().map(str::to_string))
+            .collect();
+        let [notice] = told.as_slice() else {
+            panic!("one notice: {told:?}");
+        };
+        assert!(
+            notice.contains(&approved) && notice.contains(&outcome.new_tip),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_published_child_after_a_merge_commit_is_only_retargeted() {
         let _guard = PATH_LOCK.lock().await;
         let p = published(Spec::new(Landing::Merge), "task-parent").await;
@@ -2867,13 +2898,147 @@ mod published {
 
         let err = p.restack().await.expect_err("lease");
         let other = moved.lock().unwrap().clone();
-        assert!(err.contains("did not overwrite origin"), "{err}");
+        assert!(err.contains("it is not known whether"), "{err}");
+        assert!(err.contains(&other), "{err}");
+        assert!(!err.contains("Nothing on origin"), "{err}");
         assert_eq!(p.remote_child().as_deref(), Some(other.as_str()));
         assert_eq!(
             p.republish_backup().as_deref(),
             Some(p.landed.child_tip.as_str())
         );
         assert!(p.task().await.pending_republish.is_some());
+    }
+
+    /// The remote applies the push and its connection then drops, so the push
+    /// fails although it landed. The restack stays pending, and the record of
+    /// the replaced commit is reported all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_that_landed_and_reported_a_failure_still_reports_the_record() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        // Run by `receive-pack` once the ref has moved; its parent is that
+        // `receive-pack`, which this ends before it can answer the push.
+        let hook = p.landed.repo.remote.join("hooks").join("reference-transaction");
+        let ran = p.landed.repo._tmp.path().join("hook-ran");
+        crate::test_helpers::write_executable(
+            &hook,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\ntouch '{}'\nkill -9 $PPID\n",
+                ran.display()
+            ),
+        );
+
+        let approved = p.landed.child_tip.clone();
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: approved.clone(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        p.state.storage.save_review_record(p.task_id, &record).unwrap();
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        p.state.set_event_sink(sink.clone());
+
+        let error = p.restack().await.expect_err("the push reported a failure");
+
+        assert!(ran.exists(), "the push went through the hook");
+        let pushed = p.remote_child().expect("the branch is on origin");
+        assert_ne!(pushed, approved);
+        assert!(error.contains(&pushed), "{error}");
+        assert!(!error.contains("Nothing on origin"), "{error}");
+        assert!(p.task().await.pending_republish.is_some());
+        let told = sink
+            .recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .count();
+        assert_eq!(told, 1);
+
+        std::fs::remove_file(&hook).unwrap();
+        let outcome = p.restack().await.expect("the retry finishes it");
+        assert_eq!(outcome.new_tip, pushed);
+        assert!(p.task().await.pending_republish.is_none());
+    }
+
+    /// The push fails and origin cannot be read back, whether or not the
+    /// push had landed: the outcome is reported as unknown, the restack's
+    /// record and backup are kept, and a retry finishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_push_with_an_unreadable_origin_reports_an_unknown_outcome() {
+        let _guard = PATH_LOCK.lock().await;
+        for landed in [false, true] {
+            let p = published(Spec::new(Landing::Squash), "task-parent").await;
+            let remote = p.landed.repo.remote.clone();
+            let gone = p.landed.repo._tmp.path().join("unreachable.git");
+            let hook = remote.join("hooks").join("reference-transaction");
+            let _hooks = Hooks;
+            if landed {
+                // The ref has moved; take the remote away and end
+                // `receive-pack` before it can answer.
+                crate::test_helpers::write_executable(
+                    &hook,
+                    &format!(
+                        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nmv '{}' '{}'\n\
+                         kill -9 $PPID\n",
+                        remote.display(),
+                        gone.display()
+                    ),
+                );
+            } else {
+                let (remote, gone) = (remote.clone(), gone.clone());
+                *republish::BEFORE_PUSH.lock().unwrap() = Some(Box::new(move || {
+                    std::fs::rename(remote, gone).unwrap();
+                }));
+            }
+
+            let error = p.restack().await.expect_err("the push reported a failure");
+
+            let rewritten = local_tip(&p.landed);
+            assert!(
+                error.contains("it is not known whether"),
+                "{landed}: {error}"
+            );
+            assert!(error.contains(&rewritten), "{landed}: {error}");
+            assert!(!error.contains("Nothing on origin"), "{landed}: {error}");
+            let pending = p.task().await.pending_republish.expect("record kept");
+            assert_eq!(pending.rewritten_tip.as_deref(), Some(rewritten.as_str()));
+            assert_eq!(
+                p.republish_backup().as_deref(),
+                Some(p.landed.child_tip.as_str())
+            );
+            assert!(!p.retargeted(), "{landed}");
+
+            std::fs::rename(&gone, &remote).unwrap();
+            if landed {
+                std::fs::remove_file(&hook).unwrap();
+            }
+            let expected = if landed {
+                &rewritten
+            } else {
+                &p.landed.child_tip
+            };
+            assert_eq!(p.remote_child().as_ref(), Some(expected), "{landed}");
+            p.restack().await.expect("the retry finishes it");
+            assert_restacked(&p, "after origin is readable again").await;
+        }
+    }
+
+    /// The push is rejected and origin reads back at the approved tip: the
+    /// outcome is known, and the record is kept for a retry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_push_that_reads_back_unchanged_says_nothing_changed() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        let hook = p.landed.repo.remote.join("hooks").join("pre-receive");
+        crate::test_helpers::write_executable(&hook, "#!/bin/sh\nexit 1\n");
+
+        let error = p.restack().await.expect_err("rejected");
+
+        assert!(error.contains("Nothing on origin was changed"), "{error}");
+        assert_eq!(p.remote_child().as_ref(), Some(&p.landed.child_tip));
+        assert!(p.task().await.pending_republish.is_some());
+        std::fs::remove_file(&hook).unwrap();
+        p.restack().await.expect("the retry finishes it");
+        assert_restacked(&p, "after the rejection is lifted").await;
     }
 
     /// A pull request that appears after the push, before a retry
@@ -2891,6 +3056,84 @@ mod published {
         p.restack().await.expect("finishes");
         assert!(p.retargeted(), "{}", p.mock.read_log());
         assert_eq!(p.task().await.pending_republish, None);
+    }
+
+    /// Store a review record for the approved tip and record what is told.
+    fn attach_record(p: &Pub) -> std::sync::Arc<crate::events::RecordingEventSink> {
+        let record = crate::domain::review_record::ReviewRecord {
+            commit: p.landed.child_tip.clone(),
+            text: "stored".to_string(),
+            attached_at: chrono::Utc::now(),
+        };
+        p.state.storage.save_review_record(p.task_id, &record).unwrap();
+        let sink = std::sync::Arc::new(crate::events::RecordingEventSink::new());
+        p.state.set_event_sink(sink.clone());
+        sink
+    }
+
+    /// The review record notices told so far.
+    fn record_notices(sink: &crate::events::RecordingEventSink) -> Vec<String> {
+        sink.recorded()
+            .iter()
+            .filter(|(event, _)| event == "pr-review-record-omitted")
+            .filter_map(|(_, message)| message.as_str().map(str::to_string))
+            .collect()
+    }
+
+    fn assert_one_unlinked_notice(p: &Pub, notices: &[String]) {
+        let [notice] = notices else {
+            panic!("one notice: {notices:?}");
+        };
+        assert!(
+            notice.contains(&format!("#{CHILD_NUMBER}"))
+                && notice.contains(&p.landed.child_tip)
+                && notice.contains(&local_tip(&p.landed)),
+            "{notice}"
+        );
+    }
+
+    /// The branch has an open pull request the Task has no saved link to: the
+    /// record of the replaced commit is reported for it all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restack_reports_the_review_record_for_an_unlinked_pull_request() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = published(Spec::new(Landing::Squash), "task-parent").await;
+        p.state
+            .task
+            .tasks
+            .write()
+            .await
+            .get_mut(&p.task_id)
+            .unwrap()
+            .pr_url = None;
+        let sink = attach_record(&p);
+
+        p.restack().await.expect("restack");
+
+        assert_one_unlinked_notice(&p, &record_notices(&sink));
+    }
+
+    /// Nothing is reported while the branch has no pull request. One found
+    /// while retargeting is reported for, even when the retarget then fails.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_retarget_still_reports_the_record_for_the_pull_request_it_found() {
+        let _guard = PATH_LOCK.lock().await;
+        let p = pushed_without_pr(Spec::new(Landing::Squash)).await;
+        let sink = attach_record(&p);
+        {
+            let _hooks = crash_after(Stage::Pushed);
+            p.restack().await.expect_err("crash");
+        }
+        assert_eq!(record_notices(&sink), Vec::<String>::new());
+        p.open_a_pull_request();
+        // The mocked `gh pr edit` cannot write its base over a directory.
+        std::fs::remove_file(&p.base_file).unwrap();
+        std::fs::create_dir(&p.base_file).unwrap();
+
+        let error = p.restack().await.expect_err("the retarget fails");
+
+        assert!(error.contains("could not be retargeted"), "{error}");
+        assert_one_unlinked_notice(&p, &record_notices(&sink));
     }
 
     /// A pull request opened after the approval was never part of
@@ -3143,7 +3386,8 @@ mod published {
         let err = p.restack().await.expect_err("lease");
         let other = moved.lock().unwrap().clone();
         assert!(!other.is_empty(), "the hook ran");
-        assert!(err.contains("did not overwrite origin"), "{err}");
+        assert!(err.contains("it is not known whether"), "{err}");
+        assert!(!err.contains("Nothing on origin"), "{err}");
         assert_eq!(
             p.remote_child().as_deref(),
             Some(other.as_str()),

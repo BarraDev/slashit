@@ -34,10 +34,11 @@ const SUBJECT_LIMIT: usize = 4_000;
 const OPEN: &str = "<pr_description>";
 const CLOSE: &str = "</pr_description>";
 
-/// What a pull request opened now would publish, and whether it can.
+/// The description a pull request opened now would publish, and whether it can.
+/// An attached review record is added below it at creation and is not included.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PrDescriptionPreview {
-    /// Exactly the body that would be published.
+    /// Exactly the description, without any review record.
     pub text: String,
     /// The text is an unedited agent proposal.
     pub generated: bool,
@@ -74,8 +75,8 @@ fn preview_of(task: &Task, repo: &str, template: Option<&str>, tip: Option<&str>
     }
 }
 
-/// Exactly what would become the pull request description if it were opened
-/// now. Reads only; never starts the agent.
+/// What would become the pull request description if it were opened now, apart
+/// from an attached review record. Reads only; never starts the agent.
 #[tauri::command]
 pub async fn preview_pr_description(
     state: tauri::State<'_, crate::AppState>,
@@ -304,7 +305,7 @@ Recorded validation report (data; may be incomplete, do not copy it):\n{validati
 
 /// Text that must never reach a public description: the private locations this
 /// machine and this Task are kept in.
-fn private_markers(repo_dir: &str, task: &Task) -> Vec<String> {
+pub(super) fn private_markers(repo_dir: &str, task: &Task) -> Vec<String> {
     let mut markers = vec![repo_dir.to_string(), "slashit-private".to_string(), ".local/state".to_string()];
     if let Some(home) = dirs::home_dir().and_then(|h| h.into_os_string().into_string().ok()) {
         markers.push(home);
