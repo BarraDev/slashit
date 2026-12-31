@@ -11,7 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - PR Comment Review can be closed while Apply runs. Apply continues, and
   reopening the review shows its progress or how it ended (completed, partly
   completed, cancelled, failed or unknown). Other pull request operations on
-  that Task are refused until it ends; stopping the Task still cancels it. When
+  that Task are refused until it ends; stopping the Task still cancels it. A
+  pull request seen as open or merged that would move or finish the Task takes
+  effect on a later check, after Apply ends. When
   no approved fix needs to be made, committed or pushed, Apply only records
   approvals given or removed, and is refused if there are none; that refusal
   leaves the previous Apply's status in place. Apply is also refused when it has

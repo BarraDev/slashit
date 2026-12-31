@@ -4721,15 +4721,23 @@ impl TaskExecutor {
                 None => return Ok(()),
             }
         };
-        match observation.state {
+        let applied = match observation.state {
             PrState::Merged if lifecycle => {
                 self.complete_merged_task(task_id, observation, recorded)
                     .await
             }
-            PrState::Merged => self.record_merge_observation_only(task_id, observation).await?,
-            _ => self.record_pr_poll_state(task_id, observation).await?,
+            PrState::Merged => {
+                self.record_merge_observation_only(task_id, observation)
+                    .await
+            }
+            _ => self.record_pr_poll_state(task_id, observation).await,
+        };
+        match applied {
+            // Nothing was ended or written, so a later poll asks again. Only a
+            // person who asked is told.
+            Err(e) if !explicit_refresh && e == APPLY_OWNS_TASK => Ok(()),
+            other => other,
         }
-        Ok(())
     }
 
     /// Record a merged answer for a Task outside the PR lifecycle (for example
@@ -4964,6 +4972,11 @@ impl TaskExecutor {
             })
         };
         if verified {
+            // The move would end the Task's owner, and only stopping or moving
+            // the Task cancels an Apply.
+            if self.pr_apply_owns(task_id) {
+                return Err(APPLY_OWNS_TASK.to_string());
+            }
             // An owner that cannot be ended leaves the Task where it is: the
             // next observation asks again, and nothing is moved half-way. The
             // refusal is returned, not logged here: an explicit refresh reports
@@ -5123,24 +5136,24 @@ impl TaskExecutor {
         task_id: Uuid,
         observation: &crate::pr_status::PrObservation,
         state: &str,
-    ) {
+    ) -> Result<(), String> {
         let key = &observation.key;
         let merge_commit = observation.merge_commit.as_deref();
         let head_oid = observation.head_oid.as_deref();
         // Declined, not failed. Nothing was asked and nothing is owed, so the
         // next pass finds the task exactly as eligible as this one did.
         let Some(_lease) = self.lifecycle.try_acquire(task_id).await else {
-            return;
+            return Ok(());
         };
         // Admission under the lease, before anything is ended or written: a
         // merge read from a reading a newer one replaced completes nothing.
         if !self.pr_statuses.admit(observation).await {
-            return;
+            return Ok(());
         }
         // Project removal owns the same lease; repeat the earlier poll check
         // after taking it before persisting a Held merge.
         if self.task_project_removed(task_id).await {
-            return;
+            return Ok(());
         }
         // The poll chose to finish this task from its column before the lease
         // was held; a move out of the delivery columns since then is the
@@ -5160,13 +5173,18 @@ impl TaskExecutor {
             .get(&task_id)
             .is_some_and(|t| in_pr_lifecycle(t) && links_pull_request(t, key))
         {
-            return;
+            return Ok(());
         }
         // An earlier observation that held the lease first may already have recorded
         // this merge and stopped at a blocker. That merge is final: this pass repeats
         // no terminalization. The next poll repairs any missing merge commit.
         if self.merge_on_record(task_id, key).await {
-            return;
+            return Ok(());
+        }
+        // Finishing the Task ends its owner, which must not cancel an Apply.
+        // Refused with the merge unrecorded, so a later poll finishes it.
+        if self.pr_apply_owns(task_id) {
+            return Err(APPLY_OWNS_TASK.to_string());
         }
 
         // Rule D: a merge completes the Task only when the approved commit is
@@ -5183,13 +5201,15 @@ impl TaskExecutor {
         match verdict {
             Some(crate::domain::publication::MergedDelivery::Delivered) => {}
             // Passing: nothing written, asked again by a later poll or refresh.
-            Some(crate::domain::publication::MergedDelivery::Unavailable { .. }) | None => return,
+            Some(crate::domain::publication::MergedDelivery::Unavailable { .. }) | None => {
+                return Ok(())
+            }
             // Stable blocker: the merge and the reason are latched, so the poll
             // stops asking. No owner is ended and no cleanup runs.
             Some(crate::domain::publication::MergedDelivery::Held { message }) => {
                 self.record_held_merge(task_id, key, state, head_oid, merge_commit, &message)
                     .await;
-                return;
+                return Ok(());
             }
         }
 
@@ -5203,7 +5223,7 @@ impl TaskExecutor {
                     "The pull request is merged, but the task was not finished: {reason}"
                 ),
             });
-            return;
+            return Ok(());
         }
         let verdict = self.tasks.read().await.get(&task_id).map(|t| {
             crate::domain::publication::merged_delivery_for_pr(
@@ -5218,9 +5238,11 @@ impl TaskExecutor {
             Some(crate::domain::publication::MergedDelivery::Held { message }) => {
                 self.record_held_merge(task_id, key, state, head_oid, merge_commit, &message)
                     .await;
-                return;
+                return Ok(());
             }
-            Some(crate::domain::publication::MergedDelivery::Unavailable { .. }) | None => return,
+            Some(crate::domain::publication::MergedDelivery::Unavailable { .. }) | None => {
+                return Ok(())
+            }
         }
 
         let record_merge = move |staged: &mut HashMap<Uuid, Task>| {
@@ -5410,6 +5432,7 @@ impl TaskExecutor {
             // Only a delete answers this; a terminalization never does.
             Err(crate::lifecycle::TerminalizeRefusal::DeleteBlockedByIntegration) => {}
         }
+        Ok(())
     }
 
     /// Persist one stable Rule D hold from a full merged observation. The
@@ -12732,7 +12755,8 @@ impl TaskExecutor {
             test_pr_status(crate::pr_status::PrState::Merged, None, merge_commit),
         );
         self.complete_merged_task(task_id, &observation, state)
-            .await;
+            .await
+            .expect("no Apply owns the task");
     }
 
     pub(crate) async fn complete_test_merge_with_evidence(
@@ -12748,7 +12772,8 @@ impl TaskExecutor {
             test_pr_status(crate::pr_status::PrState::Merged, head_oid, merge_commit),
         );
         self.complete_merged_task(task_id, &observation, state)
-            .await;
+            .await
+            .expect("no Apply owns the task");
     }
 }
 
@@ -17700,6 +17725,84 @@ mod tests {
                 && after.human_review.approved_tip() == Some(APPROVED_AT),
             "the approval of the approved commit stays current"
         );
+    }
+
+    #[tokio::test]
+    async fn an_open_reading_waits_for_an_apply_to_end() {
+        use crate::pr_status::PrState;
+        let (executor, _temps) = test_executor();
+        let executor = Arc::new(executor);
+        let key = crate::pr_status::PrKey::new("owner/repo", 7);
+        let id = published_correction(&executor, TaskStatus::HumanReview).await;
+        let apply = executor
+            .try_begin_pr_apply(id, PrHelperPurpose::Editing)
+            .await
+            .expect("admitted");
+        let cancelled = apply.cancel_receiver();
+        let before = serde_json::to_value(&executor.tasks.read().await[&id]).unwrap();
+
+        executor
+            .apply_test_state(id, &key, PrState::Open, Some(APPROVED_AT), None)
+            .await
+            .expect("the poll skips quietly");
+        let refusal = executor
+            .apply_test_refreshed_state(id, &key, PrState::Open, Some(APPROVED_AT), None)
+            .await
+            .expect_err("the refresh is told");
+
+        assert_eq!(refusal, APPLY_OWNS_TASK);
+        assert!(!*cancelled.borrow(), "the Apply was not asked to end");
+        let during = serde_json::to_value(&executor.tasks.read().await[&id]).unwrap();
+        assert_eq!(during, before);
+
+        drop(apply);
+        executor
+            .apply_test_state(id, &key, PrState::Open, Some(APPROVED_AT), None)
+            .await
+            .expect("observation applies");
+        assert_eq!(
+            executor.tasks.read().await[&id].status,
+            TaskStatus::PrCreated
+        );
+    }
+
+    #[tokio::test]
+    async fn a_merge_waits_for_an_apply_to_end() {
+        use crate::pr_status::PrState;
+        let (executor, _temps) = test_executor();
+        let executor = Arc::new(executor);
+        let key = crate::pr_status::PrKey::new("owner/repo", 7);
+        let (id, _) = task_with_open_pr(&executor, None).await;
+        approve_tip(&executor, id, APPROVED_HEAD).await;
+        let apply = executor
+            .try_begin_pr_apply(id, PrHelperPurpose::Editing)
+            .await
+            .expect("admitted");
+        let cancelled = apply.cancel_receiver();
+        let before = serde_json::to_value(&executor.tasks.read().await[&id]).unwrap();
+        let head = Some(APPROVED_HEAD);
+        let commit = Some(MERGED_AT);
+
+        executor
+            .apply_test_state(id, &key, PrState::Merged, head, commit)
+            .await
+            .expect("the poll skips quietly");
+        let refusal = executor
+            .apply_test_refreshed_state(id, &key, PrState::Merged, head, commit)
+            .await
+            .expect_err("the refresh is told");
+
+        assert_eq!(refusal, APPLY_OWNS_TASK);
+        assert!(!*cancelled.borrow(), "the Apply was not asked to end");
+        let during = serde_json::to_value(&executor.tasks.read().await[&id]).unwrap();
+        assert_eq!(during, before);
+
+        drop(apply);
+        executor
+            .apply_test_state(id, &key, PrState::Merged, head, commit)
+            .await
+            .expect("observation applies");
+        assert_eq!(executor.tasks.read().await[&id].status, TaskStatus::Done);
     }
 
     #[tokio::test]
