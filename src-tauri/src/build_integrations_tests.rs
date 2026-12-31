@@ -211,6 +211,7 @@ fn stub_tools(home: &Path) {
         &home.join(".local/bin/mise"),
         "#!/bin/sh\ncase \"$1\" in\n\
          config) if /usr/bin/grep -q mr-boxington mise.toml 2>/dev/null; then echo '[{\"tools\":[\"rust\",\"mr-boxington\"]}]'; \
+         elif /usr/bin/grep -q '^mbx ' mise.toml 2>/dev/null; then echo '[{\"tools\":[\"rust\",\"mbx\"]}]'; \
          else echo '[{\"tools\":[\"rust\"]}]'; fi ;;\n\
          reshim) if [ -e \"$HOME/wraps\" ]; then d=\"$HOME/.local/share/mise/command-wrappers/bin\"; \
          /usr/bin/mkdir -p \"$d\"; printf '#!/bin/sh\\n' > \"$d/cargo\"; /usr/bin/chmod 755 \"$d/cargo\"; fi ;;\n\
@@ -249,6 +250,12 @@ async fn the_settings_say_what_blocks_it_and_enabling_then_saves_nothing() {
 
     stub_tools(&home);
     refused("mise use mr-boxington").await;
+
+    // Declared with `mise use mbx`: only the missing route is left.
+    write(&dir.join("mise.toml"), "[tools]\nmbx = \"latest\"\n");
+    let blockers = status().await.blockers;
+    assert!(blockers.is_empty(), "{blockers:?}");
+    refused("no Cargo shim or mise Cargo wrapper").await;
 
     write(&dir.join("mise.toml"), "[tools]\nmr-boxington = \"latest\"\n");
     // mbx is installed, but there is neither a shim nor a wrapper to run.

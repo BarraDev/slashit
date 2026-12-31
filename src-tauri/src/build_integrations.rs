@@ -646,12 +646,13 @@ fn unsupported(env: Env) -> Option<String> {
 }
 
 /// Whether mise has mbx declared in a configuration it loads for `dir`. mise
-/// refuses the option without that, and `mbx` on PATH does not count.
+/// refuses the option without that, and `mbx` on PATH does not count. mise
+/// lists the tool as `mbx` or `mr-boxington`.
 async fn mise_declares_mbx(dir: &Path, env: Env<'_>) -> Result<bool, String> {
     let out = run_mise(dir, env, &["config", "ls", "--json"]).await?;
     let files: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
     let tools = files.as_array().into_iter().flatten().filter_map(|file| file.get("tools")?.as_array());
-    Ok(tools.flatten().any(|tool| tool == "mr-boxington"))
+    Ok(tools.flatten().any(|tool| matches!(tool.as_str(), Some("mbx" | "mr-boxington"))))
 }
 
 /// The integrations offered to the project at `path`. Empty when it is not a
