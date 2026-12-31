@@ -318,6 +318,12 @@ pub struct ReviewFixResidue {
     pub reason: String,
     #[serde(default)]
     pub commit_authorized: bool,
+    /// Set for a PR comment review Apply, not an AI Review fix.
+    #[serde(default)]
+    pub apply_scope: bool,
+    /// On an apply scope: every fix succeeded and only their commit is missing.
+    #[serde(default)]
+    pub awaiting_commit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -384,6 +390,10 @@ pub struct PrReviewPlan {
     pub pr_url: String,
     pub review_decision: Option<String>,
     pub comments: Vec<PrReviewComment>,
+    /// Mirrors the backend field: severity and review status of every finding,
+    /// also those in resolved or outdated threads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<PrReviewFinding>,
     pub items: Vec<PrReviewItem>,
     pub raw_plan: String,
     #[serde(default)]
@@ -421,7 +431,135 @@ fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
+/// Where one finding's fix is, from what is recorded for that finding alone. A
+/// commit that several findings share is named by each of them, and one finding's
+/// record never speaks for another's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixState {
+    /// Not made.
+    Pending,
+    /// The last attempt to make it failed.
+    Failed,
+    /// Made in the Task Checkout; no commit holds it.
+    Local,
+    /// In a commit on the task branch, not verified on the pull request.
+    Committed,
+    /// Its commit is being published.
+    Publishing,
+    /// Publishing its commit was refused.
+    PublishRefused,
+    /// Publishing its commit has an unknown outcome.
+    PublishUncertain,
+    /// Its commit was amended or rebased away: neither the task branch nor the pull
+    /// request has it. The change may still be on the branch in another commit.
+    OffBranch,
+    /// Made, but no commit can be shown to carry it. It may be in one.
+    Unattributed,
+    /// Its commit is on the pull request, but its change was not found there: it was
+    /// changed or reverted since, or an edit beside it makes that impossible to tell.
+    Unproven,
+    /// The pull request's branch was read and holds it.
+    Verified,
+}
+
 impl PrReviewItem {
+    /// [`PrReviewItem::fix_state_in`], where only a publication of the fix's own commit counts.
+    pub fn fix_state(&self, publication: Option<&PrPublication>) -> FixState {
+        self.fix_state_in(publication, None)
+    }
+
+    /// The state of this item's fix. `publication` is the Task's record, which
+    /// counts only when it names the commit that carries this fix, or a commit that
+    /// `history` shows to have that one under it.
+    pub fn fix_state_in(
+        &self,
+        publication: Option<&PrPublication>,
+        history: Option<&PublicationHistory>,
+    ) -> FixState {
+        if !self.fix_done {
+            return if self.last_error.is_some() { FixState::Failed } else { FixState::Pending };
+        }
+        // Without its recorded change nothing can tie the fix to a commit.
+        if self.fix_effect.is_none() {
+            return FixState::Unattributed;
+        }
+        let Some(commit) = self.fix_commit.as_deref() else {
+            return FixState::Local;
+        };
+        if !self.fix_uncommitted {
+            return FixState::Verified;
+        }
+        // The commit was seen on the pull request, so publishing it again is moot.
+        if self.fix_unproven_on_pr {
+            return FixState::Unproven;
+        }
+        // No push of the branch can publish a commit the branch does not have.
+        if self.fix_commit_off_branch {
+            return FixState::OffBranch;
+        }
+        let carries = |p: &&PrPublication| {
+            p.commit == commit
+                || history.is_some_and(|h| {
+                    h.commit == p.commit && h.fix_commits.iter().any(|c| c == commit)
+                })
+        };
+        match publication.filter(carries).map(|p| &p.state) {
+            Some(PublicationState::Pending) => FixState::Publishing,
+            Some(PublicationState::Refused { .. }) => FixState::PublishRefused,
+            Some(PublicationState::Unknown { .. }) => FixState::PublishUncertain,
+            Some(PublicationState::Published) | None => FixState::Committed,
+        }
+    }
+
+    /// Whether Apply has something to do for this item: make the fix, commit it,
+    /// or (with `auto_push`) push its commit, unless that commit was recovered, which
+    /// only Publish to PR pushes. `auto_push` is whether Auto-push is on and would push:
+    /// the caller passes `false` while it is held back. A completed fix is not pending work;
+    /// one whose commit is unknown, unproven or off the branch is made again only when
+    /// `remake` asks for it. A dry run
+    /// previews only the fixes an Apply would make.
+    pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
+        if !self.approved || !matches!(self.decision, PrReviewDecisionKind::Fix) {
+            return false;
+        }
+        match self.fix_state(None) {
+            FixState::Pending | FixState::Failed => true,
+            FixState::Unattributed | FixState::Unproven | FixState::OffBranch => remake && !self.reply_posted,
+            FixState::Local => !dry_run,
+            FixState::Verified => false,
+            _ => auto_push && !dry_run && !self.fix_commit_recovered,
+        }
+    }
+
+    /// Why the reply of this approved, made fix cannot be posted yet, and what
+    /// would allow it. `None` when the fix is verified and its tests are on record.
+    /// Mirrors the backend's `reply_claim_allowed`, which decides.
+    pub fn reply_refusal(&self) -> Option<&'static str> {
+        match self.fix_state(None) {
+            FixState::Pending | FixState::Failed => Some("The fix is not made yet. Apply makes it."),
+            FixState::Local => Some("The fix is not committed yet. Apply commits it without making it again."),
+            FixState::Unattributed => Some(
+                "No commit can be shown to carry this fix. Check the published changes. If the fix is missing, use \"Make unconfirmed fixes again\".",
+            ),
+            FixState::Unproven => Some(
+                "The commit is on the pull request, but this fix could not be found there: it was changed or reverted, or an edit beside it makes that unclear. Check the pull request. If the fix is there, answer the comment on GitHub. If it is missing, use \"Make unconfirmed fixes again\".",
+            ),
+            FixState::OffBranch => Some(
+                "The task branch no longer has this fix's commit: it was amended or rebased away. Check the task's changes. If the fix is in them, answer the comment on GitHub after publishing. If it is missing, use \"Make unconfirmed fixes again\".",
+            ),
+            FixState::Verified => match self.test_evidence_status() {
+                TestEvidenceStatus::Current(_) => None,
+                TestEvidenceStatus::Invalidated(_) => {
+                    Some("The recorded tests no longer apply to this fix. Run them again and confirm them on the item.")
+                }
+                TestEvidenceStatus::Absent => {
+                    Some("No passing tests are recorded for this fix. Run them and confirm them on the item.")
+                }
+            },
+            _ => Some("The fix is committed, but not verified on the pull request. Publish its commit first."),
+        }
+    }
+
     /// Sets the Human's instruction; empty or blank text clears it, which
     /// restores the original proposal. Changing the instruction the backend
     /// will act on clears the approval, so it must be given again.
@@ -437,10 +575,11 @@ impl PrReviewItem {
         }
     }
 
-    /// Whether a fix for this item was already made, so its instruction is
-    /// no longer editable (the backend refuses the edit as well).
+    /// Whether a fix for this item stands as made, so its instruction is
+    /// no longer editable (the backend refuses the edit as well). A remake that
+    /// failed keeps the earlier fix's commit and effect, but is pending again.
     pub fn instruction_is_locked(&self) -> bool {
-        self.fix_done || self.fix_commit.is_some() || self.fix_effect.is_some()
+        self.fix_done
     }
 
     /// Mirrors the backend rule (`applicable_evidence`): evidence applies only
@@ -552,6 +691,49 @@ pub struct FixedContent {
 }
 
 impl PrReviewPlan {
+    /// Takes from `stored` what only the backend writes: which fixes are made,
+    /// which commit carries each, whether it is on the pull request, its tests and
+    /// its reply. The person's own unsaved decisions, approvals, notes and
+    /// instructions stay. The instruction revision is taken only when both hold the
+    /// same instructions, so a copy that would undo a newer edit is still refused.
+    /// Refused (`false`) when `stored` is another analysis.
+    pub fn adopt_delivery(&mut self, stored: &PrReviewPlan) -> bool {
+        let same = self.generated_at == stored.generated_at
+            && self.pr_url == stored.pr_url
+            && self.items.len() == stored.items.len()
+            && self.items.iter().zip(&stored.items).all(|(a, b)| a.comment_id == b.comment_id);
+        if !same {
+            return false;
+        }
+        for (item, from) in self.items.iter_mut().zip(&stored.items) {
+            item.fix_done = from.fix_done;
+            item.fix_uncommitted = from.fix_uncommitted;
+            item.fix_commit = from.fix_commit.clone();
+            item.fix_commit_recovered = from.fix_commit_recovered;
+            item.fix_unproven_on_pr = from.fix_unproven_on_pr;
+            item.fix_commit_off_branch = from.fix_commit_off_branch;
+            item.fix_effect = from.fix_effect.clone();
+            item.fix_test_evidence = from.fix_test_evidence.clone();
+            item.reply_posted = from.reply_posted;
+            item.reply_uncertain = from.reply_uncertain;
+            item.reply_comment_id = from.reply_comment_id;
+            item.pr_reply_text = from.pr_reply_text.clone();
+            item.last_agent_summary = from.last_agent_summary.clone();
+            item.last_error = from.last_error.clone();
+        }
+        self.last_apply = stored.last_apply.clone();
+        self.fixed_content = stored.fixed_content.clone();
+        let same_instructions = self
+            .items
+            .iter()
+            .zip(&stored.items)
+            .all(|(a, b)| a.proposed_change_override == b.proposed_change_override);
+        if same_instructions {
+            self.human_edit_revision = stored.human_edit_revision;
+        }
+        true
+    }
+
     /// The comments whose Fix this plan approves. The dialog keeps a copy of
     /// this as loaded from the backend, so a checkbox ticked in the browser is
     /// not mistaken for a recorded approval.
@@ -561,6 +743,16 @@ impl PrReviewPlan {
             .filter(|i| i.approved && matches!(i.decision, PrReviewDecisionKind::Fix))
             .filter_map(|i| i.comment_id)
             .collect()
+    }
+
+    /// How many approvals differ from the `recorded` ones (`approved_fix_ids` of
+    /// the stored plan), in either direction: given here and not recorded, or
+    /// recorded and since removed or switched away from Fix.
+    pub fn unrecorded_approval_changes(&self, recorded: &[u64]) -> usize {
+        let approved = self.approved_fix_ids();
+        let added = approved.iter().filter(|id| !recorded.contains(id)).count();
+        let removed = recorded.iter().filter(|id| !approved.contains(id)).count();
+        added + removed
     }
 
     /// Mirrors the backend rule of the same name, through the same shared
@@ -666,6 +858,42 @@ impl PrReviewComment {
     }
 }
 
+/// Mirrors the backend type of the same name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrReviewFinding {
+    pub comment_id: Option<u64>,
+    pub kind: PrCommentKind,
+    pub author: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub outdated: bool,
+}
+
+impl PrReviewFinding {
+    /// Its severity and review status, as one line. Only an inline comment has
+    /// a thread that can be resolved or outdated.
+    pub fn label(&self) -> String {
+        let status = match (self.kind == PrCommentKind::Inline, self.resolved, self.outdated) {
+            (false, ..) => "PR-level",
+            (true, true, true) => "resolved, outdated",
+            (true, true, false) => "resolved",
+            (true, false, true) => "outdated",
+            (true, false, false) => "current",
+        };
+        let severity = self.severity.as_deref().unwrap_or("not stated");
+        format!("Severity: {severity} · Status: {status}")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrCommentKind {
@@ -700,6 +928,18 @@ pub struct PrReviewItem {
     /// look like one saved before commits were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_commit: Option<String>,
+    /// Mirrors the backend field: `fix_commit` was found again after its record
+    /// was lost, so only Publish to PR pushes it, never Auto-push.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_recovered: bool,
+    /// Mirrors the backend field: `fix_commit` is on the pull request, but the
+    /// last read did not find the fix's change there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_unproven_on_pr: bool,
+    /// Mirrors the backend field: the last read found `fix_commit` neither on the task
+    /// branch nor on the pull request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_off_branch: bool,
     /// Mirrors the backend field; it must round trip for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_effect: Option<FixEffect>,
@@ -902,6 +1142,14 @@ pub struct PrPublication {
     pub state: PublicationState,
     pub requested_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Mirrors the backend type of the same name: the fix commits in the history of the
+/// publication's `commit`. It says nothing about a publication of another commit.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PublicationHistory {
+    pub commit: String,
+    pub fix_commits: Vec<String>,
 }
 
 /// Mirrors the backend `RevisionComparison`: what changes going from `from` to
@@ -1264,6 +1512,26 @@ mod tests {
 
     /// Two Fix items, comments 1 and 2, fixed and answered by an apply at
     /// `applied_at` whose lifecycle flags are not set yet.
+    #[test]
+    fn a_finding_shows_its_severity_and_thread_status() {
+        let mut finding = PrReviewFinding {
+            comment_id: Some(1),
+            kind: PrCommentKind::Inline,
+            author: "rev".into(),
+            path: None,
+            line: None,
+            url: None,
+            severity: Some("Major".into()),
+            resolved: true,
+            outdated: true,
+        };
+        assert_eq!(finding.label(), "Severity: Major · Status: resolved, outdated");
+        (finding.severity, finding.resolved, finding.outdated) = (None, false, false);
+        assert_eq!(finding.label(), "Severity: not stated · Status: current");
+        finding.kind = PrCommentKind::Review;
+        assert_eq!(finding.label(), "Severity: not stated · Status: PR-level");
+    }
+
     fn plan_applied_at(applied_at: &str, updated: [Option<&str>; 2]) -> PrReviewPlan {
         let comment = |id: u64, updated_at: Option<&str>| {
             serde_json::json!({
@@ -1905,5 +2173,123 @@ mod test_evidence_tests {
     #[test]
     fn no_evidence_is_absent() {
         assert_eq!(item(true, "tree-a").test_evidence_status(), TestEvidenceStatus::Absent);
+    }
+
+    fn made_fix(id: u64) -> PrReviewItem {
+        serde_json::from_value(serde_json::json!({
+            "comment_id": id, "summary": "s", "decision": "fix", "reasoning": "r",
+            "proposed_change": "p", "approved": true, "fix_done": true, "fix_uncommitted": true,
+            "fix_effect": { "before_tree": "before", "after_tree": format!("after-{id}") },
+        }))
+        .unwrap()
+    }
+
+    fn publication(commit: &str, state: serde_json::Value) -> PrPublication {
+        serde_json::from_value(serde_json::json!({
+            "request_id": "r", "commit": commit, "branch": "b", "pr_url": "u", "state": state,
+            "requested_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn every_fix_state_is_told_apart() {
+        let local = made_fix(1);
+        assert_eq!(local.fix_state(None), FixState::Local);
+        assert_eq!(PrReviewItem { fix_done: false, ..local.clone() }.fix_state(None), FixState::Pending);
+        let failed = PrReviewItem { fix_done: false, last_error: Some("e".into()), ..local.clone() };
+        assert_eq!(failed.fix_state(None), FixState::Failed);
+        let failed_remake = PrReviewItem { fix_commit: Some("c1".into()), ..failed.clone() };
+        assert!(local.instruction_is_locked() && !failed_remake.instruction_is_locked());
+        assert_eq!(PrReviewItem { fix_effect: None, ..local.clone() }.fix_state(None), FixState::Unattributed);
+
+        let committed = PrReviewItem { fix_commit: Some("c1".into()), ..local };
+        assert_eq!(committed.fix_state(None), FixState::Committed);
+        for (state, expected) in [
+            (serde_json::json!({ "kind": "pending" }), FixState::Publishing),
+            (serde_json::json!({ "kind": "refused", "reason": "r" }), FixState::PublishRefused),
+            (serde_json::json!({ "kind": "unknown", "reason": "r" }), FixState::PublishUncertain),
+            // The record of a past push is not a read of the pull request.
+            (serde_json::json!({ "kind": "published" }), FixState::Committed),
+        ] {
+            assert_eq!(committed.fix_state(Some(&publication("c1", state.clone()))), expected);
+            assert_eq!(
+                committed.fix_state(Some(&publication("c2", state))),
+                FixState::Committed,
+                "another commit's record says nothing about this fix"
+            );
+        }
+        let unproven = PrReviewItem { fix_unproven_on_pr: true, ..committed.clone() };
+        assert_eq!(unproven.fix_state(None), FixState::Unproven);
+        let published = publication("c1", serde_json::json!({ "kind": "published" }));
+        assert_eq!(unproven.fix_state(Some(&published)), FixState::Unproven);
+        let refusal = unproven.reply_refusal().expect("nothing is claimed");
+        assert!(!refusal.contains("Publish its commit") && refusal.contains("again"), "{refusal}");
+        let off_branch = PrReviewItem { fix_commit_off_branch: true, ..committed.clone() };
+        assert_eq!(off_branch.fix_state(None), FixState::OffBranch);
+        let refused = publication("c1", serde_json::json!({ "kind": "refused", "reason": "r" }));
+        assert_eq!(off_branch.fix_state(Some(&refused)), FixState::OffBranch, "publishing cannot help");
+        let refusal = off_branch.reply_refusal().expect("nothing is claimed");
+        assert!(!refusal.contains("Publish its commit") && refusal.contains("again"), "{refusal}");
+        let verified = PrReviewItem { fix_uncommitted: false, ..committed };
+        assert_eq!(verified.fix_state(None), FixState::Verified);
+    }
+
+    /// Publishing a newer commit publishes the fix commits under it, so its state is
+    /// theirs too, but only for the commit whose history was read.
+    #[test]
+    fn a_publication_speaks_for_the_fix_commits_under_it() {
+        let fix = PrReviewItem { fix_commit: Some("c1".into()), ..made_fix(1) };
+        let history = |commit: &str, fixes: &[&str]| PublicationHistory {
+            commit: commit.into(),
+            fix_commits: fixes.iter().map(|c| c.to_string()).collect(),
+        };
+        for (state, expected) in [
+            (serde_json::json!({ "kind": "pending" }), FixState::Publishing),
+            (serde_json::json!({ "kind": "refused", "reason": "r" }), FixState::PublishRefused),
+            (serde_json::json!({ "kind": "unknown", "reason": "r" }), FixState::PublishUncertain),
+            (serde_json::json!({ "kind": "published" }), FixState::Committed),
+        ] {
+            let tip = publication("tip", state);
+            assert_eq!(fix.fix_state_in(Some(&tip), Some(&history("tip", &["c1"]))), expected);
+            for other in [history("tip", &["c2"]), history("earlier", &["c1"])] {
+                assert_eq!(fix.fix_state_in(Some(&tip), Some(&other)), FixState::Committed);
+            }
+        }
+    }
+
+    #[test]
+    fn only_unfinished_fixes_are_pending_apply_work() {
+        let local = made_fix(1);
+        assert!(local.needs_apply(false, false, false), "it still owes a commit");
+        assert!(!local.needs_apply(false, true, false), "a preview makes nothing for it");
+        let committed = PrReviewItem { fix_commit: Some("c1".into()), ..local.clone() };
+        assert!(!committed.needs_apply(false, false, false), "committed is done when nothing is pushed");
+        assert!(committed.needs_apply(true, false, false), "Auto-push still owes it a push");
+        let recovered = PrReviewItem { fix_commit_recovered: true, ..committed.clone() };
+        assert!(!recovered.needs_apply(true, false, true), "only Publish to PR pushes it");
+        assert_eq!(recovered.fix_state(None), FixState::Committed, "so Publish to PR is offered");
+        let verified = PrReviewItem { fix_uncommitted: false, ..committed };
+        assert!(!verified.needs_apply(true, false, true));
+        let unattributed = PrReviewItem { fix_effect: None, ..local.clone() };
+        assert!(!unattributed.needs_apply(true, false, false), "never repeated by itself");
+        assert!(unattributed.needs_apply(true, false, true), "only when asked for");
+        for (commit_recovered, off_branch) in [(false, false), (true, false), (false, true), (true, true)] {
+            let unproven = PrReviewItem {
+                fix_commit: Some("c1".into()),
+                fix_unproven_on_pr: !off_branch,
+                fix_commit_off_branch: off_branch,
+                fix_commit_recovered: commit_recovered,
+                ..local.clone()
+            };
+            for auto_push in [false, true] {
+                assert!(!unproven.needs_apply(auto_push, false, false), "no push is left to make");
+                assert!(unproven.needs_apply(auto_push, false, true), "the person can ask for it again");
+            }
+            let answered = PrReviewItem { reply_posted: true, ..unproven };
+            assert!(!answered.needs_apply(true, false, true));
+        }
+        let unapproved = PrReviewItem { approved: false, fix_done: false, ..local };
+        assert!(!unapproved.needs_apply(true, false, true));
     }
 }

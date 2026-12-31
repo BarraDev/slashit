@@ -16,12 +16,13 @@ use crate::domain::publication::{
     MergedDeliveryHold, PrObservationEffect, PublicationState, PushFailure,
 };
 use crate::domain::task::{
-    ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision,
+    ExternalRef, PrCommentKind, PrReviewApplyResult, PrReviewComment, PrReviewDecision, PrReviewFinding,
     PrReviewItem, PrReviewPlan,
 };
 use crate::domain::{BranchOrigin, Task, TaskStatus};
 use crate::queue::PrHelperPurpose;
 use crate::worktree::checked_task_branch;
+use crate::worktree::remote_read::{is_stopped, Stop, STOPPED};
 use sha2::Digest as _;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -144,15 +145,14 @@ pub(crate) mod test_programs {
     }
 
     /// Runs `future` with each `(name, path)` in `overrides` started in place
-    /// of the program `name`. Only this task sees the overrides.
+    /// of the program `name`. Only this task sees the overrides. A scope inside
+    /// another keeps the outer one's.
     pub(crate) async fn scope<F: std::future::Future>(
         overrides: impl IntoIterator<Item = (&'static str, PathBuf)>,
         future: F,
     ) -> F::Output {
-        let map = overrides
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
+        let mut map = OVERRIDES.try_with(Clone::clone).unwrap_or_default();
+        map.extend(overrides.into_iter().map(|(k, v)| (k.to_string(), v)));
         OVERRIDES.scope(map, future).await
     }
 }
@@ -1182,7 +1182,8 @@ pub async fn analyze_pr_comments(
         pr_log_label(&pr_url),
         task_uuid
     );
-    let (head_oid, pr_state, review_decision, comments) = fetch_pr_review_data(&pr_url).await?;
+    let (head_oid, pr_state, review_decision, comments, findings) =
+        fetch_pr_review_data(&pr_url).await?;
     eprintln!(
         "[pr-review] {} comments fetched (decision={:?})",
         comments.len(),
@@ -1201,10 +1202,12 @@ pub async fn analyze_pr_comments(
                 pr_url,
                 review_decision,
                 comments,
+                findings,
                 items: Vec::new(),
                 raw_plan: String::new(),
                 last_apply: None,
                 fixed_content: Vec::new(),
+                recovered_commits: Vec::new(),
                 analyzed_head_oid: Some(head_oid),
                 analyzed_pr_state: pr_state,
                 analyzed_worktree_oid: Some(facts.tip),
@@ -1223,14 +1226,39 @@ pub async fn analyze_pr_comments(
             refuse_unassociable_overrides(&[], prev, &comments)?;
         }
         let human_edit_revision = prior_plan.as_ref().map_or(0, |p| p.human_edit_revision);
+        // The stored plan keeps its records, with the status just read: a
+        // thread resolved since is why no comment is left.
+        if !findings.is_empty() && prior_plan.is_some() {
+            let (_lease, _cancel_rx) =
+                begin_pr_helper(&state, task_uuid, PrHelperPurpose::Inspection).await?;
+            let stored = state.task.tasks.read().await.get(&task_uuid).and_then(|t| {
+                t.pr_review_plan.clone().filter(|p| same_pull_request(&p.pr_url, &pr_url))
+            });
+            if let Some(mut stored) = stored {
+                stored.findings = findings.clone();
+                save_review_state_on_task(
+                    &state.task.tasks,
+                    &state.storage,
+                    task_uuid,
+                    stored,
+                    None,
+                )
+                .await?;
+            }
+        }
         return Ok(PrReviewPlan {
             generated_at,
             pr_url,
             review_decision,
             comments,
+            findings,
             items: Vec::new(),
             raw_plan: String::new(),
             last_apply: prior_plan.as_ref().and_then(|p| p.last_apply.clone()),
+            recovered_commits: prior_plan
+                .as_ref()
+                .map(PrReviewPlan::held_recovered_commits)
+                .unwrap_or_default(),
             fixed_content: prior_plan.map(|p| p.fixed_content).unwrap_or_default(),
             analyzed_head_oid: Some(head_oid),
             analyzed_pr_state: pr_state,
@@ -1247,11 +1275,12 @@ pub async fn analyze_pr_comments(
     // The snapshot the carry-forward and the final save use is read under the
     // helper lease. A Sync or Apply that recorded a reply or fix during the
     // fetch above is in it; the earlier clone would be written back over it.
-    let (stored_plan, task_records) = {
+    let (mut stored_plan, residue, task_records) = {
         let tasks = state.task.tasks.read().await;
         let stored = tasks.get(&task_uuid);
         (
             stored.and_then(|t| t.pr_review_plan.clone()),
+            stored.and_then(|t| t.review_fix_residue.clone()),
             stored
                 .map(|t| t.pr_reply_records.clone())
                 .unwrap_or_default(),
@@ -1260,6 +1289,40 @@ pub async fn analyze_pr_comments(
     // The records outlive the plan: a plan for another pull request is replaced
     // below, and its PR-level reply facts are kept under that pull request.
     let records = pr_reply_records_for(task_records, stored_plan.as_ref());
+    // Before this analysis drops the fix of an edited comment, a commit whose
+    // record was lost is found again: afterwards nothing would say that the
+    // branch holds it, and Auto-push would publish it under a newer fix.
+    // An unresolved record rules that search out, and the commit it may stand for
+    // would be forgotten the same way, so the analysis waits for its resolution.
+    // Fixes known to still await their commit are in the checkout, not in one.
+    if residue.as_ref().is_some_and(|r| !r.awaiting_commit)
+        && stored_plan.as_ref().is_some_and(may_have_lost_commit)
+    {
+        return Err(
+            "Re-analysis refused: this Task has an unresolved fix, and fixes already made may \
+             be in a commit that was not recorded. Resolve the unresolved fix in the Task \
+             drawer, then re-analyze. Nothing was changed."
+                .to_string(),
+        );
+    }
+    if let (Some(stored), Some(branch), None) =
+        (stored_plan.as_mut(), task.branch_name.as_deref(), residue)
+    {
+        let searched = match adopt_committed_fixes(&working_dir, branch, stored).await {
+            Ok(_) => settle_lost_fixes(&working_dir, stored).await,
+            Err(e) => Err(e),
+        };
+        searched.map_err(|e| {
+            format!(
+                "Re-analysis refused: fixes already made may be in a commit that was not \
+                 recorded, and the task branch could not be searched for it ({e}). Nothing was \
+                 changed. Re-analyze to try again."
+            )
+        })?;
+    }
+    // Held whichever pull request the stored plan was for: the branch is the same.
+    let recovered_commits =
+        stored_plan.as_ref().map(PrReviewPlan::held_recovered_commits).unwrap_or_default();
     let prior_plan = stored_plan.filter(|p| same_pull_request(&p.pr_url, &pr_url));
     let (mut items, raw_output) = triage_pr_comments(
         &task,
@@ -1308,10 +1371,12 @@ pub async fn analyze_pr_comments(
         pr_url,
         review_decision,
         comments,
+        findings,
         items,
         raw_plan: raw_output,
         last_apply: prior_plan.and_then(|p| p.last_apply),
         fixed_content,
+        recovered_commits,
         analyzed_head_oid: Some(head_oid),
         analyzed_pr_state: pr_state,
         analyzed_worktree_oid: Some(facts.tip),
@@ -1650,6 +1715,9 @@ fn carry_forward_reanalysis_lifecycle(
         // and neither answers the other's question).
         if prev_item.fix_done && item.fix_commit.is_none() {
             item.fix_commit = prev_item.fix_commit.clone();
+            item.fix_commit_recovered = prev_item.fix_commit_recovered;
+            item.fix_unproven_on_pr = prev_item.fix_unproven_on_pr;
+            item.fix_commit_off_branch = prev_item.fix_commit_off_branch;
         }
         if prev_item.fix_done && item.fix_effect.is_none() {
             item.fix_effect = prev_item.fix_effect.clone();
@@ -2050,6 +2118,13 @@ pub struct AddressPrReviewOptions {
     /// `agent_summary` containing the dry-run report.
     #[serde(default)]
     pub dry_run: bool,
+    /// Make again the fixes recorded as done that no commit can be shown to
+    /// carry, or whose commit is on the pull request without their change being
+    /// found there ([`PrReviewItem::fix_may_be_remade`]). Off unless the caller
+    /// asks for it: such a fix may already be in the branch, inside a commit it
+    /// shares with others, so it is never repeated as if it were pending.
+    #[serde(default)]
+    pub remake_unproven: bool,
 }
 
 /// Progress event emitted during a per-item apply so the UI can update a
@@ -2240,6 +2315,7 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
     let mut content = plan.clone();
     content.last_apply = None;
     content.fixed_content.clear();
+    content.recovered_commits.clear();
     content.human_edit_revision = 0;
     for item in &mut content.items {
         item.decision = PrReviewDecision::Fix;
@@ -2249,6 +2325,9 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
         item.fix_done = false;
         item.fix_uncommitted = false;
         item.fix_commit = None;
+        item.fix_commit_recovered = false;
+        item.fix_unproven_on_pr = false;
+        item.fix_commit_off_branch = false;
         item.fix_effect = None;
         item.fix_test_evidence = None;
         item.reply_posted = false;
@@ -2308,6 +2387,9 @@ struct DeliveryRecord<'a> {
     fix_done: bool,
     fix_uncommitted: bool,
     fix_commit: Option<&'a str>,
+    fix_commit_recovered: bool,
+    fix_unproven_on_pr: bool,
+    fix_commit_off_branch: bool,
     fix_effect: Option<&'a crate::domain::task::FixEffect>,
     fix_test_evidence: Option<&'a crate::domain::pr_reply_stage::FixTestEvidence>,
     reply_posted: bool,
@@ -2320,6 +2402,9 @@ fn delivery_record(item: &PrReviewItem) -> DeliveryRecord<'_> {
         fix_done: item.fix_done,
         fix_uncommitted: item.fix_uncommitted,
         fix_commit: item.fix_commit.as_deref(),
+        fix_commit_recovered: item.fix_commit_recovered,
+        fix_unproven_on_pr: item.fix_unproven_on_pr,
+        fix_commit_off_branch: item.fix_commit_off_branch,
         fix_effect: item.fix_effect.as_ref(),
         fix_test_evidence: item.fix_test_evidence.as_ref(),
         reply_posted: item.reply_posted,
@@ -2390,10 +2475,11 @@ fn refuse_stale_human_edits(stored: &PrReviewPlan, sent: &PrReviewPlan) -> Resul
     Ok(())
 }
 
-/// Whether the item's fix was already made: done, committed or recorded with
-/// its effect.
+/// Whether the item's fix stands as made. The commit and effect alone do not say
+/// so: [`PrReviewPlan::withdraw_fix`] keeps them as evidence of the earlier fix
+/// when a remake is started, and a remake that failed needs its instruction again.
 fn fix_delivered(item: &PrReviewItem) -> bool {
-    item.fix_done || item.fix_commit.is_some() || item.fix_effect.is_some()
+    item.fix_done
 }
 
 /// Records, on a copy that passed [`refuse_stale_analysis`], that it changes
@@ -2993,7 +3079,36 @@ pub async fn address_pr_review_inner(
         .map(|(idx, _)| idx)
         .collect();
     if approved_indices.is_empty() {
-        return Err("No approved fix items to apply".to_string());
+        // The person removed the last recorded approval. That is recorded by the
+        // caller saving this plan; there is nothing to make, commit or push.
+        // `last_apply` stays: it says when fixes were last made, and this made none.
+        let removes_an_approval = task.pr_review_plan.as_ref().is_some_and(|stored| {
+            stored
+                .items
+                .iter()
+                .any(|i| i.approved && matches!(i.decision, PrReviewDecision::Fix))
+        });
+        if options.dry_run || !removes_an_approval {
+            return Err("No approved fix items to apply".to_string());
+        }
+        let result = PrReviewApplyResult {
+            applied_at: chrono::Utc::now(),
+            agent_summary: "The removed approvals were recorded. No fix was made, committed or \
+                            pushed."
+                .to_string(),
+            fixed_ids: Vec::new(),
+            skipped_ids: plan.items.iter().filter_map(|i| i.comment_id).collect(),
+            pushed: false,
+            push_branch: None,
+            replies_posted: 0,
+            reply_errors: Vec::new(),
+            dry_run: false,
+            failed_ids: Vec::new(),
+            fix_errors: Vec::new(),
+            push_error: None,
+            auto_reply: Some(false),
+        };
+        return Ok((result, plan));
     }
     let total = approved_indices.len();
     eprintln!(
@@ -3015,6 +3130,10 @@ pub async fn address_pr_review_inner(
     // is what we hand back to the caller; the in-loop snapshot of an item is
     // cloned so we don't hold a borrow across the async agent call.
     let mut updated_plan = plan;
+    // The browser's copy does not carry the held commits.
+    if let Some(stored) = task.pr_review_plan.as_ref() {
+        updated_plan.keep_recovered_commits_of(stored);
+    }
     // The PR-review apply operation: its scope record is keyed by this id, and
     // `apply_ran` says whether any of its items ran a fix agent.
     let apply_op = Uuid::new_v4();
@@ -3025,15 +3144,80 @@ pub async fn address_pr_review_inner(
     // so nothing can prove it reached the pull request (#96). That is a fix
     // saved by a build from before commits were recorded, one whose agent
     // changed nothing, and one whose change was found missing from the commit
-    // that took the checkout. Its reply was never posted, so it is made again,
-    // once per Apply, never on load or backfill: the new fix is committed and
-    // recorded like any other, and a reply waits for that commit to be on the
-    // remote.
-    if !options.dry_run {
-        for &idx in &approved_indices {
-            let item = &mut updated_plan.items[idx];
-            if item.fix_has_no_provenance() && !item.reply_posted {
-                item.fix_done = false;
+    // that took the checkout. Its reply was never posted. It is a completed fix,
+    // not pending work, so it is made again only when the person asks for that
+    // (`remake_unproven`), never on load or backfill: the new fix is committed
+    // and recorded like any other, and a reply waits for that commit to be on
+    // the remote. A fix whose commit is on the pull request, but whose change was
+    // not found there, or whose commit the task branch no longer has, is made again on
+    // the same request: nothing else can settle it. A dry run only previews these: its plan keeps saying they are made.
+    // Each keeps its record until its own agent is launched: a cancelled Apply, a
+    // stop or a refused launch leaves the others the completed fixes they are.
+    // What the pull request holds is read first, into a copy: a fix taken back there
+    // since the review was opened is made again by this Apply, not only by the next.
+    let mut remade: Vec<usize> = if options.remake_unproven {
+        let mut observed = updated_plan.clone();
+        read_pull_request_fixes(&working_dir, &task, &mut observed, None, Some(&cancel_rx)).await;
+        approved_indices
+            .iter()
+            .copied()
+            .filter(|&idx| observed.items[idx].fix_may_be_remade())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // A commit whose record was lost is found again, not made again. An open
+    // scope record says the checkout is unsettled, so nothing is read from it.
+    let record_open = task.review_fix_residue.is_some()
+        || ledger
+            .tasks
+            .read()
+            .await
+            .get(&task.id)
+            .is_some_and(|t| t.review_fix_residue.is_some());
+    // What the summary says of fixes that no longer wait for a commit.
+    let mut settled_note: Option<String> = None;
+    if !options.dry_run && !record_open {
+        if let Some(branch) = task.branch_name.as_deref() {
+            let searched = match adopt_committed_fixes(&working_dir, branch, &mut updated_plan).await {
+                Ok(_) => {
+                    let held_adopted = updated_plan.held_recovered_commits().len();
+                    settle_lost_fixes(&working_dir, &mut updated_plan)
+                        .await
+                        .map(|settled| (settled, held_adopted))
+                }
+                Err(e) => Err(e),
+            };
+            match searched {
+                Ok((settled, held_adopted)) if !settled.is_empty() => {
+                    let mut note = "the changes made by some review fixes are no longer \
+                                    in the task checkout as uncommitted edits, and no commit could \
+                                    be shown to be theirs, so they get no reply."
+                        .to_string();
+                    if updated_plan.held_recovered_commits().len() > held_adopted {
+                        note.push_str(
+                            " The task branch may hold them in a commit SlashIt did not make, so \
+                             Auto-push does not publish it. Review it and use Publish to PR.",
+                        );
+                    }
+                    if options.remake_unproven {
+                        remade.extend(settled.into_iter().filter(|idx| {
+                            approved_indices.contains(idx) && updated_plan.items[*idx].fix_may_be_remade()
+                        }));
+                    } else {
+                        note.push_str(
+                            " Applying again does not make them again unless \"Make unconfirmed \
+                             fixes again\" is ticked.",
+                        );
+                    }
+                    settled_note = Some(note);
+                }
+                Ok(_) => {}
+                // Nothing is given up on an answer that did not arrive.
+                Err(e) => eprintln!(
+                    "[pr-review] lost fix commits of task {} were not searched for: {e}",
+                    task.id
+                ),
             }
         }
     }
@@ -3042,7 +3226,9 @@ pub async fn address_pr_review_inner(
     // could do either over edits the plan does not own.
     if !options.dry_run
         && approved_indices.iter().any(|&idx| {
-            !updated_plan.items[idx].fix_done || owes_a_commit(&updated_plan.items[idx])
+            !updated_plan.items[idx].fix_done
+                || remade.contains(&idx)
+                || owes_a_commit(&updated_plan.items[idx])
         })
     {
         let snapshot = crate::worktree::delivery::checkout_snapshot(&working_dir).await;
@@ -3080,6 +3266,7 @@ pub async fn address_pr_review_inner(
             break;
         }
         let item = updated_plan.items[orig_idx].clone();
+        let make_fix = !item.fix_done || remade.contains(&orig_idx);
         let current = loop_idx + 1;
         let label = item
             .comment_id
@@ -3096,7 +3283,9 @@ pub async fn address_pr_review_inner(
         });
 
         // --- Dry-run path: agent only, never touch plan state -----------------
-        if options.dry_run {
+        // A preview covers what an Apply would make, so not a completed fix
+        // unless it was asked to be made again.
+        if options.dry_run && make_fix {
             let single = vec![&item];
             let prompt = build_review_fix_prompt(
                 &task,
@@ -3157,7 +3346,7 @@ pub async fn address_pr_review_inner(
         }
 
         // --- Already fully done — skip silently ------------------------------
-        if item.fix_done && item.reply_posted {
+        if !make_fix && (item.reply_posted || options.dry_run) {
             per_item_summaries.push(format!(
                 "## Item {}/{} — comment {}: {} — already addressed (skipped)\n",
                 current, total, label, item.summary,
@@ -3168,13 +3357,13 @@ pub async fn address_pr_review_inner(
                 current: Some(current),
                 total: Some(total),
                 comment_id: item.comment_id,
-                message: Some("already fixed and replied".to_string()),
+                message: Some("already fixed".to_string()),
             });
             continue;
         }
 
-        // --- Run agent only if the fix isn't already on disk -----------------
-        if !item.fix_done {
+        // --- Run agent only if the fix isn't already on disk, or is remade ----
+        if make_fix {
             let single = vec![&item];
             let prompt = build_review_fix_prompt(
                 &task,
@@ -3217,6 +3406,9 @@ pub async fn address_pr_review_inner(
             // HEAD before the helper runs. A helper with a shell can commit on the
             // Task branch itself, and that commit is not the plan's.
             let mut head_before_run: Option<String> = None;
+            // What the plan said of a completed fix before it was withdrawn to be made again.
+            let mut withdrawn: Option<Option<PrReviewApplyResult>> = None;
+            let mut agent_started = false;
             let outcome = match launch {
                 Err(error) => Err(error),
                 Ok(()) => match crate::agents::provider_lease::acquire_proven(&provider_lease_path) {
@@ -3229,16 +3421,35 @@ pub async fn address_pr_review_inner(
                                 residue_attempt = Some(attempt);
                                 apply_ran = true;
                                 head_before_run = crate::worktree::checkout_head_commit(&working_dir).await.ok();
-                                run_claude_pr_helper_for_task(
-                                    prompt,
-                                    working_dir.clone(),
-                                    true,
-                                    cancel_rx.clone(),
-                                    lease,
-                                    ledger.resource_recovery.clone(),
-                                    task.id,
-                                )
-                                .await
+                                // From the start of its process the agent may change what the
+                                // earlier fix left, so a fix made again stops being done, on disk
+                                // too, before that: a stop during the run or a failed run must not
+                                // read as the completed fix after a restart.
+                                let recorded = if item.fix_done {
+                                    withdrawn = Some(updated_plan.last_apply.clone());
+                                    updated_plan.withdraw_fix(orig_idx);
+                                    checkpoint_plan(&ledger, task.id, &updated_plan).await
+                                } else {
+                                    Ok(())
+                                };
+                                match recorded {
+                                    Ok(()) => {
+                                        let started = &mut agent_started;
+                                        run_claude_pr_helper_with_task(
+                                            prompt,
+                                            working_dir.clone(),
+                                            true,
+                                            cancel_rx.clone(),
+                                            lease,
+                                            Some(task.id),
+                                            Some(ledger.resource_recovery.clone()),
+                                            None,
+                                            move || *started = true,
+                                        )
+                                        .await
+                                    }
+                                    Err(error) => Err(format!("{error}, so no fix agent was launched")),
+                                }
                             }
                             Err(error) => Err(error),
                         },
@@ -3248,6 +3459,14 @@ pub async fn address_pr_review_inner(
                     )),
                 },
             };
+            // No agent touched what the earlier fix left, so it is the completed fix it was.
+            if let (Some(last_apply), false) = (withdrawn, agent_started) {
+                updated_plan.items[orig_idx].fix_done = true;
+                updated_plan.last_apply = last_apply;
+                if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                    fix_errors.push(format!("comment {label}: {e}"));
+                }
+            }
             // A helper that committed by itself failed this item: no commit or push
             // is built on a commit SlashIt did not make. The record stays, so the
             // checkout is unresolved until a person resolves it.
@@ -3259,10 +3478,10 @@ pub async fn address_pr_review_inner(
                     // the helper committed. Any other move, such as a reset to an
                     // unrelated commit, fails the item too: the commit guard checks only
                     // the branch name and would commit onto that foreign lineage.
-                    Ok(now) => match run_cmd("git", &["merge-base", &head, &now], &working_dir).await {
-                        Ok(base) if base.trim() == head => Err(committed_itself.to_string()),
+                    Ok(now) => match is_real_ancestor(&working_dir, &head, &now).await {
+                        Ok(true) => Err(committed_itself.to_string()),
                         // Another branch is refused by the commit's own branch check.
-                        Ok(_) => match run_cmd("git", &["symbolic-ref", "-q", "HEAD"], &working_dir).await {
+                        Ok(false) => match run_cmd("git", &["symbolic-ref", "-q", "HEAD"], &working_dir).await {
                             Ok(reference) if Some(reference.trim()) == task.branch_name.as_deref().map(|b| format!("refs/heads/{b}")).as_deref() => Err(
                                 "The fix agent moved the Task branch to a commit that does not descend from the tip it started from. SlashIt does not commit or push onto that history, so this fix is not applied, and the Task Checkout stays unresolved until a person resolves it.".to_string(),
                             ),
@@ -3344,6 +3563,9 @@ pub async fn address_pr_review_inner(
                         p.fix_done = true;
                         p.fix_uncommitted = true;
                         p.fix_commit = None;
+                        p.fix_commit_recovered = false;
+                        p.fix_unproven_on_pr = false;
+                        p.fix_commit_off_branch = false;
                         p.fix_effect = effect.take();
                         // A fix made now is a new fix: evidence for an earlier
                         // one no longer describes it, so a Human attests again.
@@ -3358,6 +3580,11 @@ pub async fn address_pr_review_inner(
                     // the comment, not what GitHub holds by now.
                     if let Some(id) = item.comment_id {
                         updated_plan.record_fixed_content(id);
+                    }
+                    // Saved now, not only when the whole Apply ends: a stop before
+                    // then must find this fix made, or a later Apply makes it again.
+                    if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                        fix_errors.push(format!("comment {label}: {e}"));
                     }
                     per_item_summaries.push(format!(
                         "## Item {}/{} — comment {}: {}\n\n{}",
@@ -3381,6 +3608,12 @@ pub async fn address_pr_review_inner(
                     }
                     fix_errors.push(format!("comment {}: {}", label, e));
                     updated_plan.items[orig_idx].last_error = Some(e.clone());
+                    // Why the fix failed is kept through a stop, like a fix that was made.
+                    if agent_started {
+                        if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                            fix_errors.push(format!("comment {label}: {e}"));
+                        }
+                    }
                     per_item_summaries.push(format!(
                         "## Item {}/{} — comment {}: {} — FAILED\n\n{}",
                         current, total, label, item.summary, e,
@@ -3398,10 +3631,10 @@ pub async fn address_pr_review_inner(
                 }
             }
         } else {
-            // Fix was completed in a prior run; we're only here because the
-            // reply is missing. Don't re-run the agent.
+            // Fix was completed in a prior run. Don't re-run the agent: it may
+            // still owe a commit or a push, which the steps below handle.
             per_item_summaries.push(format!(
-                "## Item {}/{} — comment {}: {} — fix already on disk, posting deferred reply\n",
+                "## Item {}/{} — comment {}: {} — fix already made, not made again\n",
                 current, total, label, item.summary,
             ));
             progress(PrReviewProgress {
@@ -3425,6 +3658,17 @@ pub async fn address_pr_review_inner(
     }
 
     let mut agent_summary = per_item_summaries.join("\n\n---\n\n");
+    if let Some(note) = settled_note {
+        progress(PrReviewProgress {
+            task_id: task_id_str.clone(),
+            kind: "nothing_to_commit".to_string(),
+            current: None,
+            total: None,
+            comment_id: None,
+            message: Some(note.clone()),
+        });
+        agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+    }
 
     let mut pushed = false;
     let mut push_branch_name: Option<String> = None;
@@ -3433,9 +3677,10 @@ pub async fn address_pr_review_inner(
     // Once a lifecycle transition has asked this flow to end, it begins no
     // new VCS or remote side effect: no commit, no push. Whatever fixes
     // already landed stay in the checkout and are reported as fixed, and the
-    // push is reported as not having happened, which is true. Checked once,
-    // here, rather than per step: a transition that arrives after the push
-    // has begun is waited on, bounded, like every other owner-ending path.
+    // push is reported as not having happened, which is true. Checked
+    // here and after the remote read below, rather than per step: a transition
+    // that arrives after the push has begun is waited on, bounded, like every
+    // other owner-ending path.
     let cancelled = *cancel_rx.borrow();
 
     // The approved fixes still owing something. `owed_a_commit` are the ones
@@ -3445,13 +3690,17 @@ pub async fn address_pr_review_inner(
     // were not seen on the remote: an earlier apply's commit whose push
     // failed, was cancelled or was switched off. Both sets are replayed
     // without running their fix agents again, and a fix whose commit the
-    // remote already holds is in neither. The replies note counts only the
+    // remote already holds is in neither, also when its change was not found there.
+    // Neither is one whose commit was amended or rebased away: no push of the branch
+    // can deliver it, and an answered fix keeps that commit. The replies note counts only the
     // posted replies of these.
-    // What `origin` holds now decides what is still owed a push: a commit a
+    // What the push destination holds now decides what is still owed a push: a commit a
     // force-push dropped is owed again, and one it already holds is not.
     if !options.dry_run && !cancelled {
-        read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
+        read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None, Some(&cancel_rx)).await;
     }
+    // That read may have been stopped by such a transition.
+    let cancelled = *cancel_rx.borrow();
     let owed_a_commit: Vec<usize> = updated_plan
         .items
         .iter()
@@ -3459,14 +3708,6 @@ pub async fn address_pr_review_inner(
         .filter(|(_, i)| owes_a_commit(i))
         .map(|(idx, _)| idx)
         .collect();
-    let owed_a_push = |plan: &PrReviewPlan| -> Vec<usize> {
-        plan.items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| approved_fix(i) && i.fix_commit.is_some())
-            .map(|(idx, _)| idx)
-            .collect()
-    };
     let unpushed_replies_note = unpushed_replies_note(
         owed_a_commit
             .iter()
@@ -3506,6 +3747,12 @@ pub async fn address_pr_review_inner(
             message: Some(error.clone()),
         });
         push_error = Some(error);
+    } else if cancelled && !options.dry_run && anything_owed && uncommitted.is_empty() {
+        push_error = Some(format!(
+            "the task was changed while this apply ran, so its review fixes, which are committed, \
+             were not pushed; publish the commit with Publish to PR, or apply again with \
+             Auto-push branch on.{unpushed_replies_note}"
+        ));
     } else if cancelled && !options.dry_run && anything_owed {
         push_error = Some(format!(
             "the task was changed while these fixes were being applied, so they were not \
@@ -3680,7 +3927,16 @@ pub async fn address_pr_review_inner(
                     // item's fix only if that item's own effect (what its
                     // agent changed) is still in it. Edits discarded or
                     // overwritten since leave the item unproven, and a
-                    // fix that left no effect to check never is.
+                    // fix that left no effect to check never is. An effect the
+                    // parent already holds was not brought by this commit: it is in
+                    // an earlier one SlashIt did not make for it, which is held.
+                    let parent = run_cmd(
+                        "git",
+                        &["--no-replace-objects", "rev-parse", &format!("{commit}^")],
+                        &working_dir,
+                    )
+                    .await
+                    .ok();
                     for &idx in uncommitted {
                         let item = &mut updated_plan.items[idx];
                         use crate::worktree::delivery::{effect_survives_in, Survival};
@@ -3696,20 +3952,43 @@ pub async fn address_pr_review_inner(
                             }
                             None => Survival::Absent,
                         };
+                        let inherited = match (&item.fix_effect, &parent) {
+                            (Some(e), Some(parent)) if verdict != Survival::Absent => {
+                                effect_survives_in(
+                                    &working_dir,
+                                    &e.before_tree,
+                                    &e.after_tree,
+                                    parent,
+                                )
+                                .await
+                                    == Survival::Present
+                            }
+                            _ => false,
+                        };
+                        if let (true, Some(parent)) = (inherited, &parent) {
+                            item.fix_effect = None;
+                            item.fix_test_evidence = None;
+                            if !updated_plan.recovered_commits.contains(parent) {
+                                updated_plan.recovered_commits.push(parent.clone());
+                            }
+                            continue;
+                        }
                         match verdict {
-                            // Present, or Git could not be asked: the commit is
-                            // recorded with its effect, which is checked again
-                            // against the remote branch before any reply, so a
-                            // transient failure here loses nothing and claims
-                            // nothing.
+                            // Present, or it cannot be told (Git could not be
+                            // asked, or another fix's edits make the position
+                            // ambiguous): the commit is recorded with its
+                            // effect, which is checked again against the remote
+                            // branch before any reply, so this loses nothing
+                            // and claims nothing.
                             Survival::Present | Survival::Unknown => {
                                 item.fix_commit = Some(commit.clone());
+                                item.fix_commit_recovered = false;
                             }
                             // Weighed against the commit that took the
                             // checkout and not there. An item left without a
                             // commit has nothing more to wait for: it is
-                            // unproven, gets no reply, and a later Apply makes
-                            // the fix again.
+                            // unproven, gets no reply, and is made again only
+                            // when a person asks for it (`remake_unproven`).
                             Survival::Absent => {
                                 item.fix_effect = None;
                                 item.fix_test_evidence = None;
@@ -3733,8 +4012,9 @@ pub async fn address_pr_review_inner(
                     }
                     let note = format!(
                         "the changes made by some review fixes are no longer in the task checkout, \
-                         so no commit carries them and they get no reply; a later apply makes \
-                         them again.{unpushed_replies_note}"
+                         so no commit carries them and they get no reply. Applying again does not \
+                         make them again unless \"Make unconfirmed fixes again\" is \
+                         ticked.{unpushed_replies_note}"
                     );
                     // Informational only: not a push error (nothing failed,
                     // and a push error would hide the delivery status and
@@ -3771,13 +4051,32 @@ pub async fn address_pr_review_inner(
             }
         }
 
+        // Which commit carries which fix is durable before anything is
+        // published: a push whose attribution is lost on a restart cannot be
+        // told from one that never happened. Saved before every push, not only
+        // after a commit made here: a commit found again above, or one whose
+        // record an earlier Apply failed to save, is known in memory alone.
+        if committed_ok && (!uncommitted.is_empty() || options.auto_push) {
+            if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+                committed_ok = false;
+                push_error = Some(format!(
+                    "the review fixes are committed, but {e}, so nothing was pushed. Apply again to retry"
+                ));
+            }
+        }
+
         // The fixes a commit now holds are owed a push, those of this apply
         // and those of an earlier one alike.
         // "Auto-push branch" asks to publish review fixes. It is not a decision
         // about a Task that is awaiting its Human Review decision, so for a Task
         // nobody has approved the fixes stay in the local branch, as they do with
         // auto-push off, and nothing reaches the remote branch.
-        let to_push = owed_a_push(&updated_plan);
+        let mut to_push = owed_a_push(&updated_plan);
+        if committed_ok && options.auto_push && !to_push.is_empty() {
+            to_push =
+                not_on_remote(&working_dir, task.branch_name.as_deref(), &updated_plan, to_push, Some(&cancel_rx))
+                    .await;
+        }
         // An unresolved scope record means the checkout's content is not known to be the
         // plan's, whichever Apply left it. Nothing is published while it stands, so an
         // unsettled commit kept by an earlier Apply is not pushed by a later one.
@@ -3809,7 +4108,65 @@ pub async fn address_pr_review_inner(
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
         }
-        if committed_ok && !to_push.is_empty() && options.auto_push && !push_held_for_review {
+        let push_wanted =
+            committed_ok && !to_push.is_empty() && options.auto_push && !push_held_for_review;
+        // The push publishes the newest commit the plan owes a push, never the tip: a
+        // commit above it was not made for these fixes. It is fixed here, once, and
+        // every later check and the push itself are about this commit, so a branch
+        // that moves meanwhile changes neither what was checked nor what is pushed.
+        let pinned = if push_wanted {
+            Some(owed_push_commit(&working_dir, &updated_plan, &to_push).await)
+        } else {
+            None
+        };
+        // A recovered attribution says which commit holds a fix, not that the
+        // history under it may be published. A push also publishes every ancestor,
+        // so a newer fix commit is held with it, until a person publishes it.
+        let recovery = match &pinned {
+            Some(Ok(commit)) => {
+                check_recovered_ancestors(&working_dir, &task, &updated_plan, commit, Some(&cancel_rx)).await
+            }
+            _ => Ok(None),
+        };
+        if let Err(why) = &recovery {
+            let note = format!(
+                "the commit of a review fix was found again after its record was lost, and the \
+                 history under it was not checked, so Auto-push pushed nothing: {why}. Review and \
+                 publish it with Publish to PR.{unpushed_replies_note}"
+            );
+            progress(PrReviewProgress {
+                task_id: task_id_str.clone(),
+                kind: "push_held_for_recovery".to_string(),
+                current: None,
+                total: None,
+                comment_id: None,
+                message: Some(note.clone()),
+            });
+            agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+        }
+        // A push publishes what it carries as the approved fixes, so each must be found in it.
+        let proven = match (&pinned, &recovery) {
+            (Some(Ok(commit)), Ok(_)) => {
+                refuse_unproven_fixes(&working_dir, &updated_plan, &to_push, commit).await
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = &proven {
+            let note = format!(
+                "Auto-push pushed nothing: {why}. Review the commit and publish it with Publish \
+                 to PR.{unpushed_replies_note}"
+            );
+            progress(PrReviewProgress {
+                task_id: task_id_str.clone(),
+                kind: "push_held_for_unproven_fix".to_string(),
+                current: None,
+                total: None,
+                comment_id: None,
+                message: Some(note.clone()),
+            });
+            agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+        }
+        if let (Some(pinned), Ok(published), Ok(())) = (pinned, recovery, proven) {
             progress(PrReviewProgress {
                 task_id: task_id_str.clone(),
                 kind: "push_started".to_string(),
@@ -3836,8 +4193,6 @@ pub async fn address_pr_review_inner(
             // The head may have moved while the fixes were being made. It is
             // read again here, so a push never lands on a review the plan did
             // not analyze.
-            // The push publishes the newest commit the plan owes a push, never the
-            // tip: a commit above it was not made for these fixes.
             let gated_push = match ensure_plan_matches_pr_head(&pr_url, &updated_plan)
                 .await
                 .map_err(|e| {
@@ -3845,9 +4200,10 @@ pub async fn address_pr_review_inner(
                         "The fixes were made and kept in the checkout, but were not pushed: {e}"
                     )
                 }) {
-                Ok(()) => match owed_push_commit(&working_dir, &updated_plan, &to_push).await {
+                Ok(()) => match pinned {
                     Ok(commit) => {
-                        push_commit_gated(&working_dir, &branch, &commit, &stop_if_cancelled).await
+                        push_commit_gated(&working_dir, &branch, &commit, published.as_ref(), &stop_if_cancelled)
+                            .await
                     }
                     Err(e) => Err(e),
                 },
@@ -3885,14 +4241,16 @@ pub async fn address_pr_review_inner(
     //
     // Apply publishes no reply. A fix is delivered, and so may be described to
     // the reviewer, only when the commit that carries it is contained in the
-    // pull request's branch on `origin` as `origin` reports it now. That is
+    // pull request's branch as `origin`'s push destination reports it now. That is
     // decided by [`settle_delivery`], the rule Sync replies uses too (#96),
     // and it is evaluated only to report a push problem: the reply itself is
     // proposed in the plan and posted later, only after the person approves
     // its exact text (see `sync_pr_review_replies_inner`). Disabled for a dry
     // run and when this flow was cancelled before its commit.
     if !options.dry_run && !cancelled {
-        let delivered = read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
+        let delivered =
+            read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None, Some(&cancel_rx))
+                .await;
         if let Some(why) = delivered.refusal.as_ref() {
             if push_error.is_none() && delivered.owed_delivery > 0 {
                 push_error = Some(format!(
@@ -3947,6 +4305,413 @@ pub async fn address_pr_review_inner(
     Ok((result, updated_plan))
 }
 
+/// Saves `plan` on the Task while an Apply is still running, so a stop does not
+/// lose what is already done.
+async fn checkpoint_plan(
+    ledger: &crate::review_fix_residue::Ledger,
+    task_id: Uuid,
+    plan: &PrReviewPlan,
+) -> Result<(), String> {
+    save_review_plan_on_task(&ledger.tasks, &ledger.storage, task_id, plan.clone())
+        .await
+        .map_err(|e| format!("the record of the fixes could not be saved ({e})"))
+}
+
+/// How far back on the task branch a lost fix commit is looked for.
+const ADOPTION_DEPTH: &str = "50";
+
+/// Whether the plan holds a made fix with a recorded effect and no commit: its
+/// commit may have been made and its record lost.
+fn may_have_lost_commit(plan: &PrReviewPlan) -> bool {
+    plan.items.iter().any(lost_its_commit)
+}
+
+fn lost_its_commit(i: &PrReviewItem) -> bool {
+    matches!(i.decision, PrReviewDecision::Fix)
+        && i.fix_done
+        && i.fix_commit.is_none()
+        && i.fix_effect.is_some()
+}
+
+/// Names the commit of each fix whose edits were committed but whose commit was
+/// never recorded: SlashIt stopped, or could not save, between the two. Returns
+/// whether any item changed. Running it again changes nothing.
+///
+/// A fix is attributed to a commit only when its effect is a link of the chain
+/// that leads exactly from the tree of the commit's parent to the commit's own
+/// tree ([`effects_between`]), and that effect is not shown to be gone from the
+/// commit or from the branch's tip. A commit that also holds anything else has no such chain, and a
+/// later commit that merely still contains an earlier fix does not have that fix
+/// in its chain, so nothing is attributed by guess. The caller rules out an unresolved scope record. The item is marked
+/// `fix_commit_recovered`, so Auto-push does not publish what lies under it.
+///
+/// `Err` when Git could not be asked: whether such a commit exists is then not known.
+async fn adopt_committed_fixes(
+    working_dir: &str,
+    branch: &str,
+    plan: &mut PrReviewPlan,
+) -> Result<bool, String> {
+    use crate::worktree::delivery::{effect_survives_in, Survival};
+    if !may_have_lost_commit(plan) {
+        return Ok(false);
+    }
+    let git_dir = git_read_dir(working_dir).await?;
+    let working_dir = git_dir.as_str();
+    let reference = format!("refs/heads/{branch}");
+    // The commits themselves, as they would be pushed: a replace ref or graft can show
+    // another tree or parent in their place.
+    let listed = crate::host_process::tokio_command(program("git"))
+        .args(["--no-replace-objects", "log", "--first-parent", "-n", ADOPTION_DEPTH])
+        .args(["--format=%H %T", &reference, "--"])
+        .env("GIT_GRAFT_FILE", crate::worktree::restack::NO_GRAFTS)
+        .current_dir(working_dir)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("the commits of the task branch could not be listed: {e}"))?;
+    if !listed.status.success() {
+        return Err(format!(
+            "the commits of the task branch could not be listed: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let history: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.trim().split_once(' ')).collect();
+    let Some(&(tip, _)) = history.first() else {
+        return Err("the task branch has no commits".to_string());
+    };
+    let mut adopted = false;
+    // Newest first, each commit beside its first parent.
+    for pair in history.windows(2) {
+        let ((commit, tree), (_, parent_tree)) = (pair[0], pair[1]);
+        // A fix already on record for this commit is part of its chain too; one
+        // on record for another commit is not.
+        let links: Vec<(usize, &crate::domain::task::FixEffect)> = plan
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i.decision, PrReviewDecision::Fix) && i.fix_done)
+            .filter(|(_, i)| i.fix_commit.as_deref().is_none_or(|c| c == commit))
+            .filter_map(|(idx, i)| Some((idx, i.fix_effect.as_ref()?)))
+            .collect();
+        let mut found = Vec::new();
+        for (idx, effect) in effects_between(&links, parent_tree, tree) {
+            if plan.items[idx].fix_commit.is_some() {
+                continue;
+            }
+            let (before, after) = (&effect.before_tree, &effect.after_tree);
+            // The chain already shows that this commit took the edits, so a position
+            // that cannot be told is no reason to leave it unnamed. Delivery is
+            // checked again against the remote branch.
+            if effect_survives_in(working_dir, before, after, commit).await != Survival::Absent
+                && (commit == tip
+                    || effect_survives_in(working_dir, before, after, tip).await
+                        != Survival::Absent)
+            {
+                found.push(idx);
+            }
+        }
+        for idx in found {
+            plan.items[idx].fix_commit = Some(commit.to_string());
+            plan.items[idx].fix_commit_recovered = true;
+            adopted = true;
+        }
+        plan.recovered_commits = plan.held_recovered_commits();
+    }
+    Ok(adopted)
+}
+
+/// Ends the wait of made fixes for a commit that will not come: no commit was found to be
+/// theirs ([`adopt_committed_fixes`] ran and answered), and a clean checkout holds none
+/// of their edits. The edits were removed, or a person committed them with others.
+/// Such a fix becomes unproven, and is made again only on request. Returns its items.
+///
+/// A change that may be in the branch is in a commit SlashIt did not make for it. The
+/// tip is then held like a recovered commit, so only a person publishes that history.
+///
+/// The caller rules out an unresolved scope record. While the checkout has edits, no fix
+/// is given up, as they may be its own.
+async fn settle_lost_fixes(
+    working_dir: &str,
+    plan: &mut PrReviewPlan,
+) -> Result<Vec<usize>, String> {
+    use crate::worktree::delivery::{checkout_snapshot, effect_survives_in, Survival};
+    if !may_have_lost_commit(plan) {
+        return Ok(Vec::new());
+    }
+    let git = ["--no-replace-objects", "rev-parse"];
+    let tip = run_cmd("git", &[git[0], git[1], "HEAD"], working_dir).await?;
+    let tree = run_cmd("git", &[git[0], git[1], "HEAD^{tree}"], working_dir).await?;
+    let clean = checkout_snapshot(working_dir).await? == tree;
+    let mut settled = Vec::new();
+    for idx in 0..plan.items.len() {
+        let item = &plan.items[idx];
+        if !lost_its_commit(item) {
+            continue;
+        }
+        let Some(effect) = &item.fix_effect else { continue };
+        let in_tip =
+            effect_survives_in(working_dir, &effect.before_tree, &effect.after_tree, &tip).await;
+        let may_be_in_tip =
+            in_tip == Survival::Present || (clean && in_tip == Survival::Unknown);
+        if may_be_in_tip && !plan.recovered_commits.contains(&tip) {
+            plan.recovered_commits.push(tip.clone());
+        }
+        if clean {
+            plan.items[idx].fix_effect = None;
+            plan.items[idx].fix_test_evidence = None;
+            settled.push(idx);
+        }
+    }
+    Ok(settled)
+}
+
+/// The effects that lead, each starting from the tree the previous one left,
+/// from the tree `from` to the tree `to`. Empty when no such chain exists. Only
+/// shortest chains count, so edits that were made and undone again, and so lead
+/// back to a tree already passed, are not part of the answer.
+fn effects_between<'a>(
+    effects: &[(usize, &'a crate::domain::task::FixEffect)],
+    from: &str,
+    to: &str,
+) -> Vec<(usize, &'a crate::domain::task::FixEffect)> {
+    // How many effects lead from `from` to each tree they reach.
+    let mut steps = std::collections::HashMap::from([(from, 0usize)]);
+    let mut reached = std::collections::VecDeque::from([from]);
+    while let Some(tree) = reached.pop_front() {
+        let next = steps[tree] + 1;
+        for (_, effect) in effects.iter().filter(|(_, e)| e.before_tree == tree) {
+            if !steps.contains_key(effect.after_tree.as_str()) {
+                steps.insert(&effect.after_tree, next);
+                reached.push_back(&effect.after_tree);
+            }
+        }
+    }
+    // Back from `to`, along the effects that brought it one step closer.
+    let mut chain = Vec::new();
+    let mut ends = vec![to];
+    while let Some(&end) = ends.last() {
+        let Some(&at) = steps.get(end) else { break };
+        let layer: Vec<_> = effects
+            .iter()
+            .filter(|(_, e)| {
+                ends.contains(&e.after_tree.as_str())
+                    && steps.get(e.before_tree.as_str()).is_some_and(|s| s + 1 == at)
+            })
+            .copied()
+            .collect();
+        ends = layer.iter().map(|(_, e)| e.before_tree.as_str()).collect();
+        chain.extend(layer);
+    }
+    chain
+}
+
+/// The head of the Task's linked pull request, as its push destination held it when
+/// it was read.
+struct LinkedPrHead {
+    /// The one URL a push to `origin` goes to.
+    destination: String,
+    tip: String,
+}
+
+impl LinkedPrHead {
+    /// Whether `commit` is this head or one of its ancestors. Any doubt answers `false`.
+    async fn holds(&self, working_dir: &str, commit: &str) -> bool {
+        matches!(is_real_ancestor(working_dir, commit, &self.tip).await, Ok(true))
+    }
+}
+
+/// Reads the head of the pull request linked to `task`: the pull request is this
+/// repository's own for the task branch, and GitHub names as its head the commit
+/// that the push destination's branch is at. A branch that merely has the right
+/// name on `origin` is not that.
+///
+/// The reads of the destination are bounded, and end early once `stop` is set. One
+/// that did not finish is an error, so nothing is allowed or released on it.
+async fn linked_pr_head(
+    working_dir: &str,
+    task: &Task,
+    stop: Stop<'_>,
+) -> Result<LinkedPrHead, String> {
+    if is_stopped(stop) {
+        return Err(STOPPED.to_string());
+    }
+    let (Some(branch), Some(pr_url)) = (task.branch_name.as_deref(), task.pr_url.as_deref()) else {
+        return Err("this task has no linked pull request for its branch".to_string());
+    };
+    refuse_unless_own_pull_request(working_dir, branch, pr_url).await?;
+    let (destination, _) = origin_push_destination(working_dir, stop).await?;
+    let remote = refresh_push_branch(working_dir, branch, &destination, stop).await?;
+    let tip = remote
+        .tip()
+        .ok_or("the task branch is not on the remote it is pushed to")?
+        .to_string();
+    check_pr_head_is_remote_tip(pr_url, Some(&tip)).await?;
+    Ok(LinkedPrHead { destination, tip })
+}
+
+/// The recovered commits `plan` holds that a push of `commit` would publish. One whose
+/// place cannot be told counts as published by it.
+///
+/// Git reads no parents past the boundary of a shallow repository, so there a commit
+/// that is not found in the history may still be in it. It counts as published too,
+/// also when it was in fact amended away: Auto-push then stays held until the commit is
+/// on the linked pull request or the history is made complete (`git fetch --unshallow`).
+async fn carried_recovered_commits(
+    working_dir: &str,
+    plan: &PrReviewPlan,
+    commit: &str,
+) -> Result<Vec<String>, String> {
+    let git_dir = git_read_dir(working_dir).await?;
+    let dir = std::path::Path::new(&git_dir);
+    let mut carried = Vec::new();
+    for held in plan.held_recovered_commits() {
+        // A commit this repository does not have is in no history it can push.
+        let elsewhere = matches!(crate::worktree::restack::has_commit(dir, &held).await, Ok(false))
+            || (matches!(is_real_ancestor(working_dir, &held, commit).await, Ok(false))
+                && history_is_complete(dir).await);
+        if !elsewhere {
+            carried.push(held);
+        }
+    }
+    Ok(carried)
+}
+
+/// Whether pushing exactly `commit` would publish a recovered fix commit
+/// ([`PrReviewPlan::recovered_commits`]), whether or not an item still names it, that
+/// no person published. `Err` says why the push is held.
+///
+/// Only the history of `commit` counts, never where the local branch is: that is what
+/// a push of `commit` publishes. A recovered commit that is not in it (amended or
+/// rebased away) holds nothing back, unless the repository is shallow and that cannot be
+/// told ([`carried_recovered_commits`]). One that is needs the linked pull request's head
+/// to hold it already. That head is returned, and the push must go to the same
+/// destination while it is still there.
+async fn check_recovered_ancestors(
+    working_dir: &str,
+    task: &Task,
+    plan: &PrReviewPlan,
+    commit: &str,
+    stop: Stop<'_>,
+) -> Result<Option<LinkedPrHead>, String> {
+    let carried = carried_recovered_commits(working_dir, plan, commit).await?;
+    if carried.is_empty() {
+        return Ok(None);
+    }
+    let head = linked_pr_head(working_dir, task, stop)
+        .await
+        .map_err(|why| why.trim_end_matches('.').to_string())?;
+    for held in &carried {
+        if !head.holds(working_dir, held).await {
+            return Err(format!(
+                "the head of the linked pull request, {}, does not hold {}",
+                short_oid(&head.tip),
+                short_oid(held)
+            ));
+        }
+    }
+    Ok(Some(head))
+}
+
+/// The fixes of `owed` whose commit the push destination's branch does not hold now. A fix can
+/// be on the remote and still not be proven there, and pushing its commit again
+/// would be refused once the remote has moved past it. A remote that cannot be
+/// read leaves every fix owed, so the push itself reports why.
+async fn not_on_remote(
+    working_dir: &str,
+    branch: Option<&str>,
+    plan: &PrReviewPlan,
+    owed: Vec<usize>,
+    stop: Stop<'_>,
+) -> Vec<usize> {
+    let remote = read_push_branch(working_dir, branch, stop).await;
+    let mut missing = Vec::new();
+    for idx in owed {
+        match plan.items[idx].fix_commit.as_deref() {
+            Some(commit) if remote.contains(commit).await => {}
+            _ => missing.push(idx),
+        }
+    }
+    missing
+}
+
+/// The approved fixes whose commit a push of the branch could still deliver, whether or
+/// not the remote already has it.
+fn owed_a_push(plan: &PrReviewPlan) -> Vec<usize> {
+    plan.items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            approved_fix(i)
+                && i.fix_commit.is_some()
+                && !i.fix_unproven_on_pr
+                && !i.fix_commit_off_branch
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Whether Auto-push would refuse to publish the committed fixes `plan` owes, for a
+/// reason that applying again does not change. These are the refusals of Apply's own push:
+/// the Task awaits its Human Review decision (`awaits_review`), the fix commits are not on
+/// one line of history, the push would carry a recovered commit, or the change of a fix is
+/// not found in the commit ([`refuse_unproven_fixes`]).
+///
+/// `plan` no longer holds the recovered commits that the linked pull request's head was
+/// just seen to have ([`PrReviewPlan::release_recovered_commits`]), so any it still holds
+/// is one [`check_recovered_ancestors`] refuses.
+async fn auto_push_is_held(working_dir: &str, plan: &PrReviewPlan, awaits_review: bool) -> bool {
+    let mut owed = owed_a_push(plan);
+    owed.retain(|&idx| plan.items[idx].fix_uncommitted);
+    if owed.is_empty() {
+        return false;
+    }
+    if awaits_review {
+        return true;
+    }
+    let Ok(commit) = owed_push_commit(working_dir, plan, &owed).await else { return true };
+    !matches!(carried_recovered_commits(working_dir, plan, &commit).await, Ok(c) if c.is_empty())
+        || refuse_unproven_fixes(working_dir, plan, &owed, &commit).await.is_err()
+}
+
+/// Refuses unless the change of every fix in `owed` is found in `commit`, the commit an
+/// Auto-push would publish. A commit can be recorded for a fix whose change could not
+/// be placed in it, such as in a file that another fix replaced with binary content.
+/// Only a person decides to publish that.
+async fn refuse_unproven_fixes(
+    working_dir: &str,
+    plan: &PrReviewPlan,
+    owed: &[usize],
+    commit: &str,
+) -> Result<(), String> {
+    use crate::worktree::delivery::{effect_survives_in, Survival};
+    let mut unproven = Vec::new();
+    for &idx in owed {
+        let item = &plan.items[idx];
+        let found = match &item.fix_effect {
+            Some(e) => {
+                effect_survives_in(working_dir, &e.before_tree, &e.after_tree, commit).await
+                    == Survival::Present
+            }
+            None => false,
+        };
+        if !found {
+            unproven.push(match item.comment_id {
+                Some(id) => format!("comment {id}"),
+                None => format!("\"{}\"", item.summary),
+            });
+        }
+    }
+    if unproven.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the change made for {} could not be found for certain in commit {}",
+        unproven.join(", "),
+        short_oid(commit)
+    ))
+}
+
 /// The closing instruction of a message saying review fixes were not committed
 /// or pushed. Applying again commits them, and pushes them only when Auto-push
 /// is on. With it off, a push needs the person to publish the commit.
@@ -3977,9 +4742,13 @@ fn unpushed_replies_note(replies: usize) -> String {
 /// The approved fixes of a plan whose delivery has been settled against the
 /// pull request's remote branch.
 struct SettledDelivery {
-    /// The plan indices of the fixes whose commit `origin` holds now: the only
+    /// The plan indices of the fixes whose commit the remote holds now: the only
     /// ones a reply may call fixed.
     indices: std::collections::HashSet<usize>,
+    /// The fixes whose commit the remote holds without their change being found there.
+    unproven: std::collections::HashSet<usize>,
+    /// See [`RemoteFixes::off_branch`].
+    off_branch: std::collections::HashSet<usize>,
     /// How many approved fixes were made and not proven delivered.
     owed_delivery: u32,
     /// Why the remote could not be asked, if it could not.
@@ -3996,20 +4765,36 @@ async fn commit_is_unreachable_locally(
     branch: Option<&str>,
     commit: &str,
 ) -> bool {
-    use crate::worktree::restack;
     let Some(branch) = branch else { return false };
-    let dir = std::path::Path::new(working_dir);
-    let Ok(Some(local_tip)) = restack::exact_ref(dir, &format!("refs/heads/{branch}")).await else {
+    let Ok(Some(local_tip)) = branch_tip_read_only(working_dir, branch).await else {
         return false;
     };
+    history_lacks(working_dir, &local_tip, commit).await
+}
+
+/// Whether `commit` is neither `tip` nor one of its ancestors. A commit this
+/// repository does not have is in no history it has. Any doubt answers `false`, and so
+/// does a shallow repository that has the commit: it may be past the boundary. A
+/// replace ref or graft that hides the commit does not remove it from what a push sends.
+async fn history_lacks(working_dir: &str, tip: &str, commit: &str) -> bool {
+    use crate::worktree::restack;
+    let Ok(git_dir) = git_read_dir(working_dir).await else { return false };
+    let dir = std::path::Path::new(&git_dir);
     match restack::has_commit(dir, commit).await {
         Ok(false) => true,
-        Ok(true) => matches!(
-            restack::is_ancestor(dir, commit, &local_tip).await,
-            Ok(false)
-        ),
+        Ok(true) => {
+            matches!(is_real_ancestor(working_dir, commit, tip).await, Ok(false))
+                && history_is_complete(dir).await
+        }
         Err(_) => false,
     }
+}
+
+/// Whether the repository is known not to be shallow, so that a commit not found in a
+/// history is not in it. A failed check answers `false`.
+async fn history_is_complete(dir: &std::path::Path) -> bool {
+    let query = ["rev-parse", "--is-shallow-repository"];
+    matches!(crate::worktree::restack::git_text(dir, &query).await.as_deref(), Ok("false"))
 }
 
 /// The one rule deciding whether a review item's fix reached the pull
@@ -4017,9 +4802,9 @@ async fn commit_is_unreachable_locally(
 /// disagree (#96).
 ///
 /// A fix is delivered when it is done, a commit is recorded as carrying it
-/// (`fix_commit`), that exact commit is contained in `origin`'s branch for
-/// the pull request, and the item's recorded effect (`fix_effect`) is still
-/// provably in that branch's tip. The branch is refreshed here, once, by the
+/// (`fix_commit`), that exact commit is contained in the pull request's branch
+/// at `origin`'s push destination, and the item's recorded effect (`fix_effect`) is still
+/// provably in that branch's tip. The branch is read here, once, by the
 /// user's own command. A commit with another ID but the same changes is not
 /// that commit, and a later commit that reverted or overwrote the change
 /// leaves the old commit an ancestor without leaving the fix there. Nothing
@@ -4030,13 +4815,15 @@ async fn commit_is_unreachable_locally(
 ///
 /// The plan's `fix_uncommitted` is updated to match what was seen: cleared for
 /// a fix whose commit the remote holds, and set again for one it no longer
-/// holds (a force-push that dropped it). Neither change is read back as
+/// holds (a force-push that dropped it). `fix_unproven_on_pr` is set while the
+/// remote holds the commit and the change was not found in it. Neither change is read back as
 /// proof.
 async fn settle_delivery(
     working_dir: &str,
     task: &Task,
     plan: &mut PrReviewPlan,
     only: Option<usize>,
+    stop: Stop<'_>,
 ) -> SettledDelivery {
     let branch = task.branch_name.as_deref();
     // `only` limits the settlement to one item, so a per-reply check does not
@@ -4057,6 +4844,8 @@ async fn settle_delivery(
     };
     let mut settled = SettledDelivery {
         indices: Default::default(),
+        unproven: Default::default(),
+        off_branch: Default::default(),
         owed_delivery: owing(plan, &Default::default()),
         unavailable: None,
         remote_tip: None,
@@ -4064,7 +4853,11 @@ async fn settle_delivery(
     if with_commit == 0 {
         return settled;
     }
-    // Containment in `origin/<branch>` speaks for the pull request only if
+    if is_stopped(stop) {
+        settled.unavailable = Some(STOPPED.to_string());
+        return settled;
+    }
+    // Containment in the push destination's branch speaks for the pull request only if
     // the recorded pull request is still this repository's pull request whose
     // head is that branch. Do not trust stale or imported task metadata: a
     // different PR may name a different head while the task branch still
@@ -4077,30 +4870,38 @@ async fn settle_delivery(
         );
         return settled;
     };
-    match own_pr_url_for_branch(working_dir, branch).await {
-        Ok(Some(head_url)) if same_pull_request(&head_url, pr_url) => {}
-        Ok(_) => {
-            settled.unavailable = Some(
-                "the recorded pull request is not this repository's pull request for the task \
-                 branch, so the branch's contents say nothing about it"
-                    .to_string(),
-            );
-            return settled;
-        }
-        Err(error) => {
-            settled.unavailable = Some(format!(
-                "could not verify the recorded pull request's head branch: {error}"
-            ));
-            return settled;
-        }
+    if let Err(why) = refuse_unless_own_pull_request(working_dir, branch, pr_url).await {
+        settled.unavailable = Some(why);
+        return settled;
     }
-    let remote = crate::worktree::delivery::RemoteBranch::refresh(working_dir, Some(branch)).await;
+    let remote = read_push_branch(working_dir, Some(branch), stop).await;
     settled.unavailable = remote.unavailable().map(str::to_string);
     settled.remote_tip = remote.tip().map(str::to_string);
-    settled.indices =
-        delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
+    let found = delivered_against_remote(working_dir, branch, plan, &remote, &candidates).await;
+    settled.indices = found.delivered;
+    settled.unproven = found.unproven;
+    settled.off_branch = found.off_branch;
     settled.owed_delivery = owing(plan, &settled.indices);
     settled
+}
+
+/// Refuses unless `pr_url` is this repository's own pull request for `branch`.
+async fn refuse_unless_own_pull_request(
+    working_dir: &str,
+    branch: &str,
+    pr_url: &str,
+) -> Result<(), String> {
+    match own_pr_url_for_branch(working_dir, branch).await {
+        Ok(Some(head_url)) if same_pull_request(&head_url, pr_url) => Ok(()),
+        Ok(_) => Err(
+            "the recorded pull request is not this repository's pull request for the task \
+             branch, so the branch's contents say nothing about it"
+                .to_string(),
+        ),
+        Err(error) => Err(format!(
+            "could not verify the recorded pull request's head branch: {error}"
+        )),
+    }
 }
 
 /// [`settle_delivery`] asked again for one item, immediately before its reply
@@ -4114,7 +4915,7 @@ async fn confirm_still_delivered(
     idx: usize,
     label: &str,
 ) -> Result<(), String> {
-    let read = read_pull_request_fixes(working_dir, task, plan, Some(idx)).await;
+    let read = read_pull_request_fixes(working_dir, task, plan, Some(idx), None).await;
     if read.verified.contains(&idx) {
         return Ok(());
     }
@@ -4133,6 +4934,12 @@ struct PullRequestRead {
     /// and surviving effect, the recorded pull request is the branch's own, and
     /// GitHub's head for that pull request is the tip the read observed.
     verified: std::collections::HashSet<usize>,
+    /// The approved fixes whose commit is on the pull request, but whose change this
+    /// read did not find there. Established under the same head check as `verified`.
+    unproven: std::collections::HashSet<usize>,
+    /// The approved fixes whose commit neither the pull request's branch, as read, nor the
+    /// task branch has. Also known when the remote has no such branch at all.
+    off_branch: std::collections::HashSet<usize>,
     /// Why nothing more is verified, when the read could not establish it.
     refusal: Option<String>,
     /// Approved fixes still owed delivery: not verified by this read and not
@@ -4155,22 +4962,28 @@ async fn read_pull_request_fixes(
     task: &Task,
     plan: &mut PrReviewPlan,
     only: Option<usize>,
+    stop: Stop<'_>,
 ) -> PullRequestRead {
     let mut staged = plan.clone();
-    let settled = settle_delivery(working_dir, task, &mut staged, only).await;
-    // Clearing proof (a commit, effect or test record removed) is the only
-    // change that needs the head. Setting `fix_uncommitted` only withholds, and
+    let settled = settle_delivery(working_dir, task, &mut staged, only, stop).await;
+    // Clearing proof (a commit, effect or test record removed) and saying that a
+    // commit is on the pull request are the changes that need the head. Setting `fix_uncommitted` only withholds, and
     // with no delivery claimed and no remote tip, there is no head to compare.
     let clears_proof = staged.items.iter().zip(&plan.items).any(|(s, p)| {
         s.fix_commit != p.fix_commit
             || s.fix_effect != p.fix_effect
             || s.fix_test_evidence != p.fix_test_evidence
     });
-    if settled.indices.is_empty() && (!clears_proof || settled.remote_tip.is_none()) {
+    if settled.indices.is_empty()
+        && settled.unproven.is_empty()
+        && (!clears_proof || settled.remote_tip.is_none())
+    {
         *plan = staged;
         return PullRequestRead {
             owed_delivery: settled.owed_delivery,
             verified: Default::default(),
+            unproven: Default::default(),
+            off_branch: settled.off_branch,
             refusal: settled.unavailable,
         };
     }
@@ -4184,11 +4997,15 @@ async fn read_pull_request_fixes(
             PullRequestRead {
                 owed_delivery: settled.owed_delivery,
                 verified: settled.indices,
+                unproven: settled.unproven,
+                off_branch: settled.off_branch,
                 refusal: settled.unavailable,
             }
         }
         Err(why) => PullRequestRead {
             verified: Default::default(),
+            unproven: Default::default(),
+            off_branch: Default::default(),
             owed_delivery: delivery_candidates(plan)
                 .into_iter()
                 .filter(|&idx| only.is_none_or(|o| o == idx) && !plan.items[idx].reply_posted)
@@ -4261,11 +5078,23 @@ fn delivery_candidates(plan: &PrReviewPlan) -> Vec<usize> {
         .collect()
 }
 
+/// What a remote branch holds of the fixes asked about. A fix in neither set has
+/// no commit there.
+struct RemoteFixes {
+    /// Commit and change are both there.
+    delivered: std::collections::HashSet<usize>,
+    /// The commit is there, and the change was not found: gone, or ambiguous.
+    unproven: std::collections::HashSet<usize>,
+    /// The commit is not there, and the task branch does not have it either: amended
+    /// or rebased away.
+    off_branch: std::collections::HashSet<usize>,
+}
+
 /// The per-item rule of [`settle_delivery`], against a remote branch already
-/// read: which of `candidates` have their commit in `remote` with their
-/// recorded effect still in its tip. The plan's `fix_uncommitted` (and, for a
-/// fix that can never be proven, `fix_commit`/`fix_effect`) is updated as
-/// [`settle_delivery`] documents. Reads Git only; the caller decides whether
+/// read: which of `candidates` have their commit in `remote`, and whether their
+/// recorded effect is still in its tip. The plan's `fix_uncommitted`,
+/// `fix_unproven_on_pr` and `fix_commit_off_branch` (and, for a fix that can never be proven,
+/// `fix_commit`/`fix_effect`) are updated as [`settle_delivery`] documents. Reads Git only; the caller decides whether
 /// the remote branch speaks for the pull request.
 async fn delivered_against_remote(
     working_dir: &str,
@@ -4273,8 +5102,11 @@ async fn delivered_against_remote(
     plan: &mut PrReviewPlan,
     remote: &crate::worktree::delivery::RemoteBranch,
     candidates: &[usize],
-) -> std::collections::HashSet<usize> {
+) -> RemoteFixes {
     let mut delivered = std::collections::HashSet::new();
+    let mut unproven = std::collections::HashSet::new();
+    let mut off_branch = std::collections::HashSet::new();
+    let remote_was_read = remote.tip().is_some() || remote.is_absent();
     for &idx in candidates {
         let Some(commit) = plan.items[idx].fix_commit.clone() else {
             continue;
@@ -4286,8 +5118,9 @@ async fn delivered_against_remote(
         use crate::worktree::delivery::Survival;
         let verdict = match (on_remote, remote.tip(), plan.items[idx].fix_effect.clone()) {
             (true, Some(tip), Some(e)) => {
+                // In the repository the tip was read into.
                 crate::worktree::delivery::effect_survives_in(
-                    working_dir,
+                    remote.dir(),
                     &e.before_tree,
                     &e.after_tree,
                     tip,
@@ -4300,33 +5133,48 @@ async fn delivered_against_remote(
         };
         if on_remote && verdict == Survival::Present {
             plan.items[idx].fix_uncommitted = false;
+            plan.items[idx].fix_unproven_on_pr = false;
+            plan.items[idx].fix_commit_off_branch = false;
             delivered.insert(idx);
             continue;
         }
         plan.items[idx].fix_uncommitted = true;
+        if on_remote {
+            unproven.insert(idx);
+        }
+        if remote_was_read {
+            let lost = !on_remote
+                && commit_is_unreachable_locally(working_dir, Some(branch), &commit).await;
+            plan.items[idx].fix_unproven_on_pr = on_remote;
+            plan.items[idx].fix_commit_off_branch = lost;
+            if lost {
+                off_branch.insert(idx);
+            }
+        }
         if plan.items[idx].reply_posted {
             continue;
         }
         // An item is left with a way out when its evidence can never prove
         // anything: the branch has the commit and the change is gone from it,
         // or the commit can never reach the remote because this repository's
-        // branch no longer contains it (amended, rebased away). The next
-        // Apply then makes the fix again. A verdict of `Unknown` (Git could
-        // not be asked) keeps everything: it says nothing.
+        // branch no longer contains it (amended, rebased away). An Apply
+        // asked to (`remake_unproven`) then makes the fix again. A verdict of `Unknown` (Git could
+        // not be asked, or the change's position is ambiguous) keeps everything: it says nothing.
         let hopeless = if on_remote {
             verdict == Survival::Absent
-        } else if remote.is_absent() || remote.unavailable().is_none() {
-            commit_is_unreachable_locally(working_dir, Some(branch), &commit).await
         } else {
-            false
+            off_branch.contains(&idx)
         };
         if hopeless {
             plan.items[idx].fix_commit = None;
+            plan.items[idx].fix_commit_recovered = false;
+            plan.items[idx].fix_unproven_on_pr = false;
+            plan.items[idx].fix_commit_off_branch = false;
             plan.items[idx].fix_effect = None;
             plan.items[idx].fix_test_evidence = None;
         }
     }
-    delivered
+    RemoteFixes { delivered, unproven, off_branch }
 }
 
 /// The lifecycle stage of one approved Fix item, as a Sync derived it. Read-only:
@@ -4435,7 +5283,7 @@ pub async fn sync_pr_review_replies(
     let _lease = crate::commands::project::lease_active_task(&state, task_uuid).await?;
     refuse_sync_while_pr_helper_runs(&state, task_uuid)?;
     // The checkout when the task still has one; the repository otherwise,
-    // which holds the same remote-tracking refs and is only asked where the
+    // which has the same push destination and is only asked where the
     // pull request's branch is, never to run work.
     let working_dir = sync_working_dir(&state, task_uuid).await?;
     let task = {
@@ -4481,39 +5329,230 @@ async fn sync_working_dir(state: &crate::AppState, task_uuid: Uuid) -> Result<St
     }
 }
 
-/// The lifecycle stage of each approved Fix, read now. It changes nothing: it
-/// reads the Task's records and makes the same remote read a Sync makes, so the
-/// stages are visible between Syncs. Only Sync posts replies.
+/// A fix a read found on the pull request, and the commit it was found in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerifiedFix {
+    pub comment_id: Option<u64>,
+    pub commit: String,
+}
+
+/// The stored review plan as it stands after [`reconcile_pr_review_fixes`], and
+/// the lifecycle stage of each approved Fix as the same read showed it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReconciledPrReview {
+    pub plan: PrReviewPlan,
+    pub reply_stages: Vec<FixReplyStage>,
+    /// The fixes this read found on the pull request, each with the commit that
+    /// carries it. Nothing recorded earlier is in here.
+    pub verified: Vec<VerifiedFix>,
+    /// Why this read could not establish what the pull request holds. The plan
+    /// then keeps what an earlier read recorded, which is not confirmed now.
+    pub refusal: Option<String>,
+    /// Which fix commits the Task's publication record is also about.
+    pub publication_history: Option<PublicationHistory>,
+    /// Auto-push would push none of the committed fixes of this plan, and applying again
+    /// does not change that ([`auto_push_is_held`]).
+    pub auto_push_held: bool,
+}
+
+/// The fix commits that are in the history of a publication's commit: publishing
+/// `commit` publishes each of them. Commit history never changes, so this stays true
+/// for exactly this commit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PublicationHistory {
+    pub commit: String,
+    pub fix_commits: Vec<String>,
+}
+
+/// The [`PublicationHistory`] of `commit` among the fix commits `plan` names.
+async fn publication_history(working_dir: &str, plan: &PrReviewPlan, commit: &str) -> PublicationHistory {
+    let mut fix_commits: Vec<String> = Vec::new();
+    for fix in plan.items.iter().filter_map(|i| i.fix_commit.as_ref()) {
+        if !fix_commits.contains(fix)
+            && matches!(is_real_ancestor(working_dir, fix, commit).await, Ok(true))
+        {
+            fix_commits.push(fix.clone());
+        }
+    }
+    PublicationHistory { commit: commit.to_string(), fix_commits }
+}
+
+/// Makes the Task's review plan agree with its branch and its pull request:
+/// names a fix commit whose record was lost, and records whether each committed
+/// fix is on the pull request's branch now. It runs no agent, commits, pushes
+/// and posts nothing, and changes no approval. Asking again changes nothing.
+///
+/// Evidence is never dropped here: a fix the branch no longer holds is marked as
+/// not delivered, one whose commit is there without its change being found is
+/// marked as that ([`PrReviewItem::fix_unproven_on_pr`]), one whose commit was amended or
+/// rebased away is marked as that ([`PrReviewItem::fix_commit_off_branch`]), and only Apply or Sync
+/// decides that its proof is of no use.
+///
+/// It takes no [`GuiMutation`]: that would make a shutdown wait for its reads of the
+/// remote. The process admission is taken for the write alone.
 #[tauri::command]
-pub async fn get_pr_reply_stages(
+pub async fn reconcile_pr_review_fixes(
     state: tauri::State<'_, crate::AppState>,
     task_id: String,
-) -> Result<Vec<FixReplyStage>, String> {
+) -> Result<Option<ReconciledPrReview>, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    reconcile_pr_review_fixes_inner(&state, task_uuid).await
+}
+
+/// [`reconcile_pr_review_fixes`] over the state itself.
+pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+) -> Result<Option<ReconciledPrReview>, String> {
     let task = {
         let tasks = state.task.tasks.read().await;
         tasks.get(&task_uuid).cloned().ok_or("Task not found")?
     };
-    let Some(mut plan) = task.pr_review_plan.clone() else {
-        return Ok(Vec::new());
+    let Some(stored) = task.pr_review_plan.clone() else {
+        return Ok(None);
     };
-    // A plan for another pull request has no stages on this Task's pull request.
+    // A plan for another pull request says nothing about this Task's.
     let Ok(pr_url) = pr_url_for_task(&task) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    if !same_pull_request(&plan.pr_url, &pr_url) {
-        return Ok(Vec::new());
+    if !same_pull_request(&stored.pr_url, &pr_url) {
+        return Ok(None);
     }
+    // Read without the Task's lease, which a slow remote would otherwise hold
+    // against the person's own actions. The result is refused below, written or
+    // not, if anything changed the plan meanwhile.
+    let working_dir = sync_working_dir(state, task_uuid).await?;
+    let mut plan = stored.clone();
     plan.backfill_lifecycle_from_last_apply();
-    let working_dir = sync_working_dir(&state, task_uuid).await?;
-    let verified = read_pull_request_fixes(&working_dir, &task, &mut plan, None)
+    if task.review_fix_residue.is_none() {
+        if let Some(branch) = task.branch_name.as_deref() {
+            if let Err(e) = adopt_committed_fixes(&working_dir, branch, &mut plan).await {
+                eprintln!("[pr-review] lost fix commits of task {task_uuid} were not searched for: {e}");
+            }
+        }
+    }
+    let mut observed = plan.clone();
+    let read = read_pull_request_fixes(&working_dir, &task, &mut observed, None, None).await;
+    if task.review_fix_residue.is_none() {
+        for idx in delivery_candidates(&plan) {
+            if plan.items[idx].fix_commit.is_none() {
+                continue;
+            }
+            if read.verified.contains(&idx) {
+                plan.items[idx].fix_uncommitted = false;
+                plan.items[idx].fix_unproven_on_pr = false;
+                plan.items[idx].fix_commit_off_branch = false;
+            } else if read.refusal.is_none() {
+                plan.items[idx].fix_uncommitted = true;
+                plan.items[idx].fix_unproven_on_pr = read.unproven.contains(&idx);
+                plan.items[idx].fix_commit_off_branch = read.off_branch.contains(&idx);
+            } else if plan.items[idx].fix_uncommitted && read.off_branch.contains(&idx) {
+                // The remote has no such branch, so only what the task branch lost is known.
+                plan.items[idx].fix_commit_off_branch = true;
+            }
+        }
+    }
+    let reply_stages = fix_reply_stages(&plan, task.pr_publication.as_ref(), &read.verified);
+    let verified = plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| read.verified.contains(idx))
+        .filter_map(|(_, i)| Some(VerifiedFix { comment_id: i.comment_id, commit: i.fix_commit.clone()? }))
+        .collect();
+
+    let mut settled = stored.clone();
+    for (item, seen) in settled.items.iter_mut().zip(&plan.items) {
+        item.fix_commit = seen.fix_commit.clone();
+        item.fix_commit_recovered = seen.fix_commit_recovered;
+        item.fix_uncommitted = seen.fix_uncommitted;
+        item.fix_unproven_on_pr = seen.fix_unproven_on_pr;
+        item.fix_commit_off_branch = seen.fix_commit_off_branch;
+    }
+    settled.recovered_commits = plan.recovered_commits.clone();
+    // A held commit the linked pull request's head has was published by a person. The
+    // hold ends here, also for the previous release, which cannot check that for it.
+    let mut published = Vec::new();
+    let held = settled.held_recovered_commits();
+    if !held.is_empty() {
+        let head = match read.refusal.clone() {
+            None => linked_pr_head(&working_dir, &task, None).await,
+            Some(why) => Err(why),
+        };
+        if let Err(why) = &head {
+            eprintln!("[pr-review] recovered commits of task {task_uuid} stay held: {why}");
+        }
+        if let Ok(head) = &head {
+            for commit in held {
+                if head.holds(&working_dir, &commit).await {
+                    published.push(commit);
+                }
+            }
+        }
+        settled.release_recovered_commits(&published);
+    }
+    let publication_history = match task.pr_publication.as_ref() {
+        Some(record) => Some(publication_history(&working_dir, &settled, &record.commit).await),
+        None => None,
+    };
+    // The review decision may have been made while the remote was read.
+    let awaits_review = state
+        .task
+        .tasks
+        .read()
         .await
-        .verified;
-    Ok(fix_reply_stages(
-        &plan,
-        task.pr_publication.as_ref(),
-        &verified,
-    ))
+        .get(&task_uuid)
+        .is_some_and(|now| now.unapproved_human_review_delivery_refusal().is_some());
+    let auto_push_held = auto_push_is_held(&working_dir, &settled, awaits_review).await;
+    // A plan whose last write failed is in memory alone, so it is written again even
+    // when this read changes nothing: success here says the plan is on disk.
+    let to_record = settled != stored || state.storage.review_plan_save_owed(task_uuid);
+    // Held until the write is done, so a shutdown waits for it and none starts after.
+    let _admission = match state.executor.get() {
+        Some(executor) if to_record => Some(executor.admit_external_start()?),
+        _ => None,
+    };
+    // With nothing to record no lease is needed, but the plan read before the
+    // remote may be stale by now, and the caller shows what is returned here.
+    let _lease = if !to_record {
+        None
+    } else {
+        let lease = crate::commands::project::lease_active_task(state, task_uuid).await?;
+        refuse_sync_while_pr_helper_runs(state, task_uuid)?;
+        Some(lease)
+    };
+    let unchanged = state.task.tasks.read().await.get(&task_uuid).is_some_and(|now| {
+        now.pr_review_plan.as_ref() == Some(&stored)
+            && now.review_fix_residue == task.review_fix_residue
+            && now.branch_name == task.branch_name
+            && now.pr_url == task.pr_url
+    });
+    if !unchanged {
+        return Err(
+            "The review changed while the pull request was being read, so nothing was recorded. \
+             Open the review again."
+                .to_string(),
+        );
+    }
+    if to_record {
+        save_review_state_releasing(
+            &state.task.tasks,
+            &state.storage,
+            task_uuid,
+            settled.clone(),
+            None,
+            &published,
+        )
+        .await?;
+    }
+    Ok(Some(ReconciledPrReview {
+        plan: settled,
+        reply_stages,
+        verified,
+        refusal: read.refusal,
+        publication_history,
+        auto_push_held,
+    }))
 }
 
 /// Core logic of `sync_pr_review_replies` without a store, for tests that do
@@ -4659,7 +5698,8 @@ where
 
     // The fixes this Sync may call delivered, from one read of the pull request
     // and its branch. Every later check in this request replaces this set.
-    let initial_read = read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None).await;
+    let initial_read =
+        read_pull_request_fixes(&working_dir, &task, &mut updated_plan, None, None).await;
     // Why the remote read held back the fixes it did not verify, if it did.
     let head_refusal = initial_read.refusal;
     let mut verified = initial_read.verified;
@@ -5365,13 +6405,28 @@ async fn save_review_plan_on_task(
 
 /// Saves `task_id`'s review plan and, when given, its reply records, in one
 /// write of the Task. Records are kept apart from the plan so a re-analysis
-/// cannot erase them; see [`PrReplyRecord`].
+/// cannot erase them; see [`PrReplyRecord`]. The recovered commits the stored
+/// plan holds are kept whatever `plan` says, so a plan made without them, by a new
+/// analysis or from the browser's copy, cannot release the hold.
 async fn save_review_state_on_task(
     tasks: &Tasks,
     storage: &Storage,
     task_id: Uuid,
     plan: PrReviewPlan,
     records: Option<Vec<PrReplyRecord>>,
+) -> Result<(), String> {
+    save_review_state_releasing(tasks, storage, task_id, plan, records, &[]).await
+}
+
+/// [`save_review_state_on_task`], which also stops holding the recovered commits in
+/// `published`: the caller just found those on the pull request's branch.
+async fn save_review_state_releasing(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    mut plan: PrReviewPlan,
+    records: Option<Vec<PrReplyRecord>>,
+    published: &[String],
 ) -> Result<(), String> {
     let mut tasks_w = tasks.write().await;
 
@@ -5382,6 +6437,10 @@ async fn save_review_state_on_task(
             "Task {task_id} no longer exists, so its review plan was not saved"
         ));
     };
+    if let Some(stored) = task.pr_review_plan.as_ref() {
+        plan.keep_recovered_commits_of(stored);
+        plan.release_recovered_commits(published);
+    }
     let project_id = task.project_id;
     let now = chrono::Utc::now();
 
@@ -5404,6 +6463,7 @@ async fn save_review_state_on_task(
     let saved = storage
         .save_project_tasks(project_id, &staged)
         .map_err(|e| format!("Failed to save the PR review plan for task {task_id}: {e}"));
+    storage.note_review_plan_save(task_id, saved.is_err());
 
     // Committed to memory even when the write failed, which is the opposite of
     // what terminalization does, and deliberately so. There, memory has to
@@ -5440,11 +6500,15 @@ fn parse_gh_ts(v: Option<&serde_json::Value>) -> Option<chrono::DateTime<chrono:
 ///
 /// Fails closed. A review that cannot be read in full is an error, never an
 /// empty list: an empty list would make the plan look analyzed, and an Apply
-/// on it would act on a review nobody read. A resolved or outdated review
-/// thread is left out, because there is nothing left in it to fix.
+/// on it would act on a review nobody read. A comment in a resolved or outdated
+/// review thread is not returned for triage; it is returned only as a finding,
+/// with that status, beside the findings of every returned comment.
 async fn fetch_pr_review_data(
     pr_url: &str,
-) -> Result<(String, Option<String>, Option<String>, Vec<PrReviewComment>), String> {
+) -> Result<
+    (String, Option<String>, Option<String>, Vec<PrReviewComment>, Vec<PrReviewFinding>),
+    String,
+> {
     let (repo, number) = parse_pr_url(pr_url)?;
     let mut comments: Vec<PrReviewComment> = Vec::new();
 
@@ -5606,6 +6670,7 @@ async fn fetch_pr_review_data(
     )
     .await?;
     let non_actionable = fetch_non_actionable_review_comment_ids(&repo, &number).await?;
+    let mut closed: Vec<PrReviewFinding> = Vec::new();
     for c in inline {
         // A comment without a numeric id is still shown, and Apply refuses it.
         // Its thread cannot be matched to the resolved set, so it is not
@@ -5618,9 +6683,6 @@ async fn fetch_pr_review_data(
             .trim()
             .to_string();
         if body.is_empty() {
-            continue;
-        }
-        if id.is_some_and(|id| non_actionable.contains(&id)) {
             continue;
         }
         // A reply in a thread answers a finding already listed; when our own
@@ -5648,7 +6710,7 @@ async fn fetch_pr_review_data(
         let url = c.get("html_url").and_then(|v| v.as_str()).map(String::from);
         let created_at = parse_gh_ts(c.get("created_at"));
         let updated_at = parse_gh_ts(c.get("updated_at")).or(created_at);
-        comments.push(PrReviewComment {
+        let comment = PrReviewComment {
             id,
             kind: PrCommentKind::Inline,
             author,
@@ -5659,11 +6721,71 @@ async fn fetch_pr_review_data(
             url,
             created_at,
             updated_at,
-        });
+        };
+        match id.and_then(|id| non_actionable.get(&id)) {
+            None => comments.push(comment),
+            // A reply in a closed thread is not a finding of its own.
+            Some(&(resolved, outdated)) => {
+                if c.get("in_reply_to_id").is_none_or(|v| v.is_null()) {
+                    closed.push(review_finding(&comment, resolved, outdated));
+                }
+            }
+        }
     }
     withhold_unusable_comment_ids(&mut comments);
+    let findings = comments
+        .iter()
+        .map(|c| review_finding(c, false, false))
+        .chain(closed)
+        .collect();
 
-    Ok((head_oid, pr_state, review_decision, comments))
+    Ok((head_oid, pr_state, review_decision, comments, findings))
+}
+
+fn review_finding(c: &PrReviewComment, resolved: bool, outdated: bool) -> PrReviewFinding {
+    PrReviewFinding {
+        comment_id: c.id,
+        kind: c.kind.clone(),
+        author: c.author.clone(),
+        path: c.path.clone(),
+        line: c.line,
+        url: c.url.clone(),
+        severity: stated_severity(&c.body),
+        resolved,
+        outdated,
+    }
+}
+
+/// The severity a reviewer states at the top of a comment: a CodeRabbit label, a
+/// priority badge, or a leading `[high]`-style tag or `Severity:` line. Words in
+/// running text are not a statement of severity, so anything else is `None`.
+fn stated_severity(body: &str) -> Option<String> {
+    for line in body.lines().filter(|l| !l.trim().is_empty()).take(3) {
+        for (mark, word) in [("🔴", "Critical"), ("🟠", "Major"), ("🟡", "Minor"), ("🔵", "Trivial")] {
+            if line.contains(&format!("_{mark} {word}_")) {
+                return Some(word.to_string());
+            }
+        }
+        for priority in ["P0", "P1", "P2", "P3"] {
+            if line.contains(&format!("![{priority} Badge]")) {
+                return Some(priority.to_string());
+            }
+        }
+        let start = line
+            .trim_start_matches(|c: char| c.is_whitespace() || "#*->".contains(c))
+            .to_ascii_lowercase();
+        let tagged = start.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(tag, _)| tag);
+        let labelled = start
+            .strip_prefix("severity:")
+            .and_then(|r| r.split(|c: char| !c.is_alphabetic()).find(|w| !w.is_empty()));
+        for word in ["Critical", "Major", "High", "Medium", "Minor", "Low", "Trivial"] {
+            let is = |found: Option<&str>| found.is_some_and(|f| f.eq_ignore_ascii_case(word));
+            if is(tagged) || is(labelled) {
+                return Some(word.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Largest integer a JavaScript number holds exactly. The webview parses the
@@ -5769,11 +6891,11 @@ fn pr_head_oid_from_json(json: &str) -> Result<String, String> {
 const REVIEW_THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated comments(first: 100) { totalCount nodes { fullDatabaseId } } } } } } }";
 
 /// The ids of the inline review comments in threads GitHub reports as
-/// resolved or outdated.
+/// resolved or outdated, each with `(resolved, outdated)`.
 async fn fetch_non_actionable_review_comment_ids(
     repo: &str,
     number: &str,
-) -> Result<std::collections::HashSet<u64>, String> {
+) -> Result<std::collections::HashMap<u64, (bool, bool)>, String> {
     let (owner, name) = repo
         .split_once('/')
         .ok_or_else(|| format!("invalid repository name {repo}"))?;
@@ -5804,8 +6926,8 @@ async fn fetch_non_actionable_review_comment_ids(
 /// actionable.
 fn non_actionable_review_comment_ids(
     pages: &str,
-) -> Result<std::collections::HashSet<u64>, String> {
-    let mut ids = std::collections::HashSet::new();
+) -> Result<std::collections::HashMap<u64, (bool, bool)>, String> {
+    let mut ids = std::collections::HashMap::new();
     let mut pages_read = 0usize;
     for page in serde_json::Deserializer::from_str(pages).into_iter::<serde_json::Value>() {
         let page = page.map_err(|e| format!("review threads answer is not JSON: {e}"))?;
@@ -5851,7 +6973,7 @@ fn non_actionable_review_comment_ids(
                     .and_then(|v| v.as_str())
                     .and_then(|s| s.parse::<u64>().ok())
                     .ok_or("a review thread comment has no database id")?;
-                ids.insert(id);
+                ids.insert(id, (resolved, outdated));
             }
         }
     }
@@ -6253,6 +7375,9 @@ fn parse_review_items(output: &str, batch: &[PrReviewComment]) -> Vec<PrReviewIt
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: None,
             proposed_change_override: None,
         })
@@ -6821,7 +7946,7 @@ async fn run_claude_pr_helper(
     lease: Option<crate::agents::provider_lease::ProviderLease>,
 ) -> Result<String, String> {
     run_claude_pr_helper_with_task(
-        prompt, working_dir, can_edit, cancel_rx, lease, None, None, None,
+        prompt, working_dir, can_edit, cancel_rx, lease, None, None, None, || {},
     )
     .await
 }
@@ -6844,10 +7969,13 @@ async fn run_claude_pr_helper_for_task(
         Some(task_id),
         Some(resource_recovery),
         None,
+        || {},
     )
     .await
 }
 
+/// `on_started` runs once, when the helper's process exists. A launch refused
+/// or cancelled before that never calls it.
 #[allow(clippy::too_many_arguments)]
 async fn run_claude_pr_helper_with_task(
     prompt: String,
@@ -6858,6 +7986,7 @@ async fn run_claude_pr_helper_with_task(
     task_id: Option<Uuid>,
     resource_recovery: Option<std::sync::Arc<crate::resource_recovery::ResourceRecovery>>,
     model: Option<&str>,
+    on_started: impl FnOnce(),
 ) -> Result<String, String> {
     eprintln!(
         "[pr-review] spawning claude helper (can_edit={}, prompt_chars={})",
@@ -6880,11 +8009,16 @@ async fn run_claude_pr_helper_with_task(
                 task_id,
                 resource_recovery
                     .expect("Task-bound PR helpers carry their AppState recovery service"),
-                |_| {},
+                |_| on_started(),
             )
             .await
         }
-        None => crate::agents::runner::ClaudeRunner::start_leased(config, lease).await,
+        None => {
+            crate::agents::runner::ClaudeRunner::start_leased_registered(config, lease, |_| {
+                on_started()
+            })
+            .await
+        }
     }
     .map_err(|e| format!("Failed to spawn claude: {}", e))?;
 
@@ -7466,21 +8600,38 @@ async fn run_git_in(working_dir: &str, prefix: &[String], args: &[&str]) -> Resu
     run_cmd("git", &all, working_dir).await
 }
 
+/// [`run_git_in`] for a read-only query of a remote: bounded, and ended early once
+/// `stop` is set (see [`crate::worktree::remote_read`]).
+async fn query_remote(
+    working_dir: &str,
+    prefix: &[String],
+    args: &[&str],
+    stop: Stop<'_>,
+) -> Result<String, String> {
+    let mut all: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    all.extend_from_slice(args);
+    crate::worktree::remote_read::query(program("git"), working_dir, &all, stop).await
+}
+
 /// Compare the remote branch `branch` with `approved`, reading the same remote
 /// a push would write (`origin`'s push URL). When the remote tip is not known
-/// locally, it is fetched into `FETCH_HEAD`, which never moves a branch.
+/// locally, that object is fetched. No local ref, nor `FETCH_HEAD`, is written or read.
+///
+/// The remote queries are bounded, and end early once `stop` is set.
 async fn remote_branch_relation_at(
     working_dir: &str,
     branch: &str,
     approved: &str,
     url: &str,
+    stop: Stop<'_>,
 ) -> Result<(RemoteBranchRelation, Option<String>), String> {
     let prefix: Vec<String> = jj_git_dir_arg(working_dir).await?.into_iter().collect();
     let refspec = format!("refs/heads/{branch}");
-    let listed = run_git_in(
+    let listed = query_remote(
         working_dir,
         &prefix,
         &["ls-remote", "--heads", url, &refspec],
+        stop,
     )
     .await?;
     let Some(remote_tip) = listed.split_whitespace().next().map(str::to_string) else {
@@ -7489,45 +8640,43 @@ async fn remote_branch_relation_at(
     if remote_tip == approved {
         return Ok((RemoteBranchRelation::At, Some(remote_tip)));
     }
-    run_git_in(
+    query_remote(
         working_dir,
         &prefix,
-        &["fetch", "--no-tags", "--quiet", url, &refspec],
+        &["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", url, &refspec],
+        stop,
     )
     .await?;
-    let fetched = run_git_in(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"]).await?;
-    if fetched != remote_tip {
+    let git_dir = git_read_dir(working_dir).await?;
+    if !crate::worktree::restack::has_commit(std::path::Path::new(&git_dir), &remote_tip).await? {
         return Err(
             "The branch on GitHub moved while SlashIt was checking it, so nothing was pushed. \
              Try again."
                 .to_string(),
         );
     }
-    let mut ancestry = crate::host_process::tokio_command(program("git"));
-    ancestry
-        .args(&prefix)
-        .args(["merge-base", "--is-ancestor", approved, &remote_tip]);
-    let status = ancestry
-        .current_dir(working_dir)
-        .status()
-        .await
-        .map_err(|e| format!("Failed to run git: {e}"))?;
-    match status.code() {
-        Some(0) => Ok((RemoteBranchRelation::Contains, Some(remote_tip))),
-        Some(1) => Ok((RemoteBranchRelation::Other, Some(remote_tip))),
-        _ => Err("Git could not tell whether the approved commit is on the branch on GitHub, so nothing was pushed.".to_string()),
+    match is_real_ancestor(working_dir, approved, &remote_tip).await {
+        Ok(true) => Ok((RemoteBranchRelation::Contains, Some(remote_tip))),
+        Ok(false) => Ok((RemoteBranchRelation::Other, Some(remote_tip))),
+        Err(_) => Err("Git could not tell whether the approved commit is on the branch on GitHub, so nothing was pushed.".to_string()),
     }
 }
 
-pub(super) async fn origin_push_destination(working_dir: &str) -> Result<(String, String), String> {
+/// The one URL a push to `origin` goes to, and its identity without credentials.
+/// Bounded, and ended early once `stop` is set, like the reads of the remote it names.
+pub(super) async fn origin_push_destination(
+    working_dir: &str,
+    stop: Stop<'_>,
+) -> Result<(String, String), String> {
     let prefix = jj_git_dir_arg(working_dir)
         .await?
         .into_iter()
         .collect::<Vec<_>>();
-    let output = run_git_in(
+    let output = query_remote(
         working_dir,
         &prefix,
         &["remote", "get-url", "--push", "--all", "origin"],
+        stop,
     )
     .await?;
     let urls: Vec<_> = output
@@ -7543,21 +8692,46 @@ pub(super) async fn origin_push_destination(working_dir: &str) -> Result<(String
     Ok((url, identity))
 }
 
+/// Reads where the Task's `branch` is at the one URL a push to `origin` goes to: what
+/// decides whether a fix is delivered. `origin`'s fetch URL can be another repository.
+/// Any failure is a [`RemoteBranch`](crate::worktree::delivery::RemoteBranch) that proves
+/// nothing, never an older or another remote's answer.
+pub(crate) async fn read_push_branch(
+    working_dir: &str,
+    branch: Option<&str>,
+    stop: Stop<'_>,
+) -> crate::worktree::delivery::RemoteBranch {
+    let read = async {
+        let branch = branch.ok_or("this task records no branch")?;
+        let (url, _) = origin_push_destination(working_dir, stop).await?;
+        refresh_push_branch(working_dir, branch, &url, stop).await
+    };
+    read.await.unwrap_or_else(|why: String| {
+        crate::worktree::delivery::RemoteBranch::unread(working_dir, why)
+    })
+}
+
+/// Reads where `branch` is at the push destination `url` and fetches that commit. The
+/// answer is the object ID the destination listed; no local ref is written or read.
+/// The queries are bounded, and end early once `stop` is set.
 pub(super) async fn refresh_push_branch(
     working_dir: &str,
     branch: &str,
     url: &str,
+    stop: Stop<'_>,
 ) -> Result<crate::worktree::delivery::RemoteBranch, String> {
     let branch = checked_task_branch(branch)?;
+    let git_dir = git_read_dir(working_dir).await?;
     let prefix = jj_git_dir_arg(working_dir)
         .await?
         .into_iter()
         .collect::<Vec<_>>();
     let refname = format!("refs/heads/{branch}");
-    let listed = run_git_in(
+    let listed = query_remote(
         working_dir,
         &prefix,
         &["ls-remote", "--heads", "--", url, &refname],
+        stop,
     )
     .await
     .map_err(|error| redact_urls_in(&error))?;
@@ -7566,23 +8740,25 @@ pub(super) async fn refresh_push_branch(
         (name.trim() == refname).then(|| oid.to_string())
     }) else {
         return Ok(crate::worktree::delivery::RemoteBranch::from_observed_tip(
-            working_dir,
+            &git_dir,
             None,
         ));
     };
-    run_git_in(
+    query_remote(
         working_dir,
         &prefix,
-        &["fetch", "--no-tags", "--quiet", url, &refname],
+        &["fetch", "--no-tags", "--no-write-fetch-head", "--quiet", url, &refname],
+        stop,
     )
     .await
     .map_err(|error| redact_urls_in(&error))?;
-    let fetched = run_git_in(working_dir, &prefix, &["rev-parse", "FETCH_HEAD"]).await?;
-    if fetched != head {
+    // The review dialog reads this while an agent may be using `FETCH_HEAD`, so the commit
+    // itself is asked for. It is missing when the branch was replaced since it was listed.
+    if !crate::worktree::restack::has_commit(std::path::Path::new(&git_dir), &head).await? {
         return Err("The push destination branch moved while SlashIt was checking it. Nothing was pushed; try again.".into());
     }
     Ok(crate::worktree::delivery::RemoteBranch::from_observed_tip(
-        working_dir,
+        &git_dir,
         Some(head),
     ))
 }
@@ -7613,7 +8789,9 @@ async fn publish_approved_to_existing_pr(
 ) -> Result<(), String> {
     refuse_if_pr_operation_cancelled(reservation, "pushing the branch")?;
     refuse_unless_still_approved(state, task_id).await?;
-    let (push_url, push_destination) = origin_push_destination(working_dir).await?;
+    // Ends the remote reads before the push when the task is moved meanwhile.
+    let stop = reservation.as_ref().map(|r| r.cancel_receiver());
+    let (push_url, push_destination) = origin_push_destination(working_dir, stop.as_ref()).await?;
     if let Some((pending_branch, pending_commit, pending_destination)) =
         publication::pending_approved_publication_identity(state, task_id).await
     {
@@ -7623,8 +8801,14 @@ async fn publish_approved_to_existing_pr(
         // An interrupted request may name an earlier commit or branch. Read
         // that exact push ref before deciding whether it reached the remote.
         let (_, pending_remote) =
-            remote_branch_relation_at(working_dir, &pending_branch, &pending_commit, &push_url)
-                .await?;
+            remote_branch_relation_at(
+                working_dir,
+                &pending_branch,
+                &pending_commit,
+                &push_url,
+                stop.as_ref(),
+            )
+            .await?;
         if publication::reconcile_approved_publication(
             state,
             task_id,
@@ -7646,7 +8830,7 @@ async fn publish_approved_to_existing_pr(
         }
     }
     let (relation, remote_before) =
-        remote_branch_relation_at(working_dir, branch, tip, &push_url).await?;
+        remote_branch_relation_at(working_dir, branch, tip, &push_url, stop.as_ref()).await?;
     match relation {
         // Already on the remote (an earlier attempt pushed it): the outcome is
         // still recorded, so the link that follows finds the evidence it needs.
@@ -7694,7 +8878,8 @@ async fn publish_approved_to_existing_pr(
     // The reads above are waits too: the approval and the cancellation are read
     // again by the gate, just before git is spawned.
     let stopped_before_push = std::sync::atomic::AtomicBool::new(false);
-    let (_, current_destination) = origin_push_destination(working_dir).await?;
+    // Not stopped early: the gate below refuses a cancelled push and settles its record.
+    let (_, current_destination) = origin_push_destination(working_dir, None).await?;
     if current_destination != push_destination {
         publication::refuse_approved_publication_before_push(
             state,
@@ -7745,7 +8930,7 @@ async fn publish_approved_to_existing_pr(
         }
         // Git says the push failed, but it was sent: read the destination back
         // now instead of leaving the record pending until the next request.
-        let read_back = remote_branch_relation_at(working_dir, branch, tip, &push_url).await;
+        let read_back = remote_branch_relation_at(working_dir, branch, tip, &push_url, None).await;
         if let Ok((RemoteBranchRelation::At | RemoteBranchRelation::Contains, remote_after)) =
             &read_back
         {
@@ -7789,7 +8974,7 @@ async fn publish_approved_to_existing_pr(
     if let Some(authorized) = exact {
         authorized.reached(PublicationReach::PullRequest(pr_url.to_string()));
     }
-    let (_, remote_after) = remote_branch_relation_at(working_dir, branch, tip, &push_url).await?;
+    let (_, remote_after) = remote_branch_relation_at(working_dir, branch, tip, &push_url, None).await?;
     publication::record_approved_publication_on_observed_remote(
         state,
         task_id,
@@ -10497,9 +11682,9 @@ async fn list_existing_prs(
             "url,headRefName,isCrossRepository",
         ])
         .current_dir(working_dir);
-    let resource = working_dir.to_string();
-    crate::acp::v1::process::run_bounded_shared_on(
-        &resource,
+    // It asks GitHub and changes nothing here, so it does not claim the checkout: the
+    // review dialog asks this without owning the Task (see `worktree::remote_read`).
+    crate::acp::v1::process::run_bounded(
         &mut command,
         deadline,
         PR_LOOKUP_MAX_OUTPUT,
@@ -10547,7 +11732,9 @@ async fn list_existing_prs(
 /// caller uses the result to bind delivery proof to the pull request recorded
 /// on the task, rather than to an unrelated local branch.
 async fn own_pr_url_for_branch(working_dir: &str, branch: &str) -> Result<Option<String>, String> {
-    let output = list_existing_prs(working_dir, branch, PR_LOOKUP_DEADLINE).await?;
+    // gh names the repository from the remotes Git finds where it runs.
+    let git_dir = git_read_dir(working_dir).await?;
+    let output = list_existing_prs(&git_dir, branch, PR_LOOKUP_DEADLINE).await?;
     if !output.status.success() {
         return Err(format!(
             "gh pr list failed: {}",
@@ -12266,17 +13453,12 @@ pub(super) async fn push_reviewed_commit_to_url_gated(
     .map(|_| ())
 }
 
-/// Refuse unless `ancestor` is an ancestor of `commit` in the commit objects
-/// themselves.
-async fn require_real_ancestor(
-    working_dir: &str,
-    git_dir: &[String],
-    ancestor: &str,
-    commit: &str,
-) -> Result<(), String> {
-    let no_grafts = if cfg!(windows) { "NUL" } else { "/dev/null" };
+/// Whether `ancestor` is `commit` or one of its ancestors in the commit objects
+/// themselves, which are what a push sends: replace refs and grafts are ignored.
+/// `Err` when Git could not tell.
+async fn is_real_ancestor(working_dir: &str, ancestor: &str, commit: &str) -> Result<bool, String> {
     let status = crate::host_process::tokio_command(program("git"))
-        .args(git_dir)
+        .args(jj_git_dir_arg(working_dir).await?)
         .args([
             "--no-replace-objects",
             "merge-base",
@@ -12284,21 +13466,30 @@ async fn require_real_ancestor(
             ancestor,
             commit,
         ])
-        .env("GIT_GRAFT_FILE", no_grafts)
+        .env("GIT_GRAFT_FILE", crate::worktree::restack::NO_GRAFTS)
         .current_dir(working_dir)
         .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("Failed to run git: {e}"))?
         .status;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(
-            "The commit could not be shown to be a fast-forward of the reviewed remote head."
-                .to_string(),
-        )
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "Git could not tell whether {} is in the history of {}",
+            short_oid(ancestor),
+            short_oid(commit)
+        )),
     }
+}
+
+/// Refuse unless [`is_real_ancestor`].
+async fn require_real_ancestor(working_dir: &str, ancestor: &str, commit: &str) -> Result<(), String> {
+    if let Ok(true) = is_real_ancestor(working_dir, ancestor, commit).await {
+        return Ok(());
+    }
+    Err("The commit could not be shown to be a fast-forward of the reviewed remote head.".to_string())
 }
 
 /// Whether `git push --porcelain` reported every branch update as rejected. A
@@ -12359,7 +13550,7 @@ async fn push_task_branch(
     let refspec = format!("{source}:refs/heads/{branch}");
     let mut options = vec!["-u".to_string()];
     if let Some((commit, expected)) = lease {
-        require_real_ancestor(working_dir, &git_args, expected, commit)
+        require_real_ancestor(working_dir, expected, commit)
             .await
             .map_err(NotSent)?;
         options.push("--porcelain".to_string());
@@ -12415,12 +13606,10 @@ async fn owed_push_commit(
         newest = Some(match newest {
             None => commit,
             Some(current) => {
-                let base = run_cmd("git", &["merge-base", &current, &commit], working_dir)
-                    .await
-                    .map_err(|e| format!("could not compare the review fix commits: {e}"))?;
-                if base.trim() == current {
+                let compared = |e| format!("could not compare the review fix commits: {e}");
+                if is_real_ancestor(working_dir, &current, &commit).await.map_err(compared)? {
                     commit
-                } else if base.trim() == commit {
+                } else if is_real_ancestor(working_dir, &commit, &current).await.map_err(compared)? {
                     current
                 } else {
                     return Err(
@@ -12435,10 +13624,15 @@ async fn owed_push_commit(
 
 /// Pushes `commit` to the remote `branch`. The task branch may be ahead of
 /// `commit`: commits above it are not the plan's, and they stay local.
+///
+/// With `published`, a check that allowed this push only because of what that head
+/// holds, the push goes to that destination, only as a fast-forward of that head and
+/// only while the branch is still there.
 async fn push_commit_gated(
     working_dir: &str,
     branch: &str,
     commit: &str,
+    published: Option<&LinkedPrHead>,
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
 ) -> Result<String, String> {
     let branch = checked_task_branch(branch)?;
@@ -12455,8 +13649,7 @@ async fn push_commit_gated(
     let tip = git_branch_tip(working_dir, branch)
         .await?
         .ok_or_else(|| "the task branch does not exist, so nothing was pushed".to_string())?;
-    let base = run_cmd("git", &["merge-base", commit, &tip], working_dir).await?;
-    if base.trim() != commit {
+    if !is_real_ancestor(working_dir, commit, &tip).await? {
         return Err(
             "the review fix commit is not on the task branch, so nothing was pushed".to_string(),
         );
@@ -12466,14 +13659,20 @@ async fn push_commit_gated(
         git_args.push(git_dir);
     }
     let refspec = format!("{commit}:refs/heads/{branch}");
-    git_args.extend(["push", "-u", "--", "origin", &refspec].map(String::from));
+    git_args.extend(["push", "-u"].map(String::from));
+    if let Some(head) = published {
+        require_real_ancestor(working_dir, &head.tip, commit).await?;
+        git_args.push(format!("--force-with-lease=refs/heads/{branch}:{}", head.tip));
+    }
+    let destination = published.map_or("origin", |head| head.destination.as_str());
+    git_args.extend(["--", destination, &refspec].map(String::from));
     #[cfg(test)]
     before_gate_hook::run(working_dir);
     before_push()?;
     let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
     run_cmd("git", &git_args, working_dir)
         .await
-        .map_err(|e| format!("git push failed: {}", e))?;
+        .map_err(|e| format!("git push failed: {}", redact_urls_in(&e)))?;
     // A push by object ID cannot record the upstream.
     track_pushed_branch(working_dir, branch).await?;
     Ok(branch.to_string())
@@ -12632,25 +13831,7 @@ pub(crate) async fn commit_is_ancestor_read_only(
             "{ancestor:?} and {descendant:?} must both be full object IDs to be compared"
         ));
     }
-    // A non-colocated jj repository has no `.git` for Git to find here, so the
-    // query names the Git store behind it, as the other reads of it do.
-    let mut args: Vec<String> = jj_git_dir_arg(working_dir).await?.into_iter().collect();
-    args.extend(["merge-base", "--is-ancestor", ancestor, descendant].map(String::from));
-    let output = crate::host_process::tokio_command(program("git"))
-        .args(&args)
-        .current_dir(working_dir)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run git: {e}"))?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(format!(
-            "git could not tell whether {ancestor} is an ancestor of {descendant}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-    }
+    is_real_ancestor(working_dir, ancestor, descendant).await
 }
 
 /// [`branch_tip_read_only`] within `bound`. Expiry drops the read, and each
@@ -12744,6 +13925,26 @@ async fn jj_git_dir_arg(working_dir: &str) -> Result<Option<String>, String> {
         )));
     }
     Ok(None)
+}
+
+/// The directory to read Git objects from for `working_dir`: itself, or the Git
+/// directory backing a jj repository that `git` would not find there. Git run in such
+/// a workspace finds no repository, or an unrelated one around it, whose branches and
+/// remote say nothing about this Task. Refused when that directory cannot be named,
+/// also because experimental Jujutsu support is off.
+pub(super) async fn git_read_dir(working_dir: &str) -> Result<String, String> {
+    if is_jj_repo(working_dir).await && !git_repository_is_inside_jj_workspace(working_dir).await {
+        return jj_backing_git_dir(working_dir).await;
+    }
+    let root = std::path::Path::new(working_dir);
+    if root.join(".jj").is_dir() && !root.join(".git").exists() {
+        ensure_jj_not_disabled(working_dir)?;
+        return Err(format!(
+            "{working_dir} is a Jujutsu repository that is not colocated with Git, and its Git \
+             repository could not be found, so nothing was read"
+        ));
+    }
+    Ok(working_dir.to_string())
 }
 
 /// Whether `git`, run in `working_dir`, discovers a repository whose top
@@ -12962,10 +14163,12 @@ mod tests {
             pr_url: "https://github.com/org/repo/pull/1".to_string(),
             review_decision: None,
             comments: Vec::new(),
+            findings: Vec::new(),
             items: Vec::new(),
             raw_plan: marker.to_string(),
             last_apply: None,
             fixed_content: Vec::new(),
+            recovered_commits: Vec::new(),
         }
     }
 
@@ -14526,6 +15729,9 @@ mod tests {
             reply_comment_id: None,
             fix_test_evidence: None,
             fix_commit: None,
+            fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: None,
             proposed_change_override: None,
         }
@@ -14592,10 +15798,12 @@ mod tests {
             pr_url: String::new(),
             review_decision: None,
             comments,
+            findings: Vec::new(),
             items,
             raw_plan: String::new(),
             last_apply: applied_at.map(|t| real_apply_at(t, fixed_ids, Some(true))),
             fixed_content: fixed,
+            recovered_commits: Vec::new(),
         }
     }
 
@@ -14895,6 +16103,33 @@ mod tests {
                 with_saved_instructions(stored, &overriding(stored, Some("again"))).unwrap_err();
             assert!(err.contains("already made"), "{err}");
         }
+    }
+
+    /// A remake that failed keeps the earlier fix's commit and effect, but the
+    /// fix is pending again, so its instruction can be corrected before a retry.
+    #[test]
+    fn the_instruction_of_a_failed_remake_can_be_saved() {
+        let mut item = fresh_item(42);
+        item.fix_done = true;
+        item.fix_commit = Some("a".repeat(40));
+        item.fix_effect = Some(crate::domain::task::FixEffect {
+            before_tree: "b".repeat(40),
+            after_tree: "c".repeat(40),
+        });
+        let mut stored = prior_plan(
+            vec![item],
+            vec![comment_text(42, "a", None)],
+            Some("2024-06-01T00:00:00Z"),
+            vec![],
+        );
+        assert!(with_saved_instructions(&stored, &overriding(&stored, Some("again"))).is_err());
+
+        stored.withdraw_fix(0);
+        let saved =
+            with_saved_instructions(&stored, &overriding(&stored, Some("again"))).unwrap();
+        assert_eq!(saved.items[0].proposed_change_override.as_deref(), Some("again"));
+        assert_eq!(saved.items[0].fix_commit, stored.items[0].fix_commit);
+        assert_eq!(saved.items[0].fix_effect, stored.items[0].fix_effect);
     }
 
     #[test]
@@ -15982,10 +17217,12 @@ mod review_plan_provenance {
             pr_url: PR_URL.to_string(),
             review_decision: None,
             comments: Vec::new(),
+            findings: Vec::new(),
             items: Vec::new(),
             raw_plan: String::new(),
             last_apply: None,
             fixed_content: Vec::new(),
+            recovered_commits: Vec::new(),
             analyzed_head_oid: head.map(str::to_string),
             analyzed_worktree_oid: head.map(str::to_string),
             analyzed_worktree_fingerprint: None,
@@ -16085,7 +17322,8 @@ mod review_plan_provenance {
             thread(false, true, &[4]),
         ]);
         let ids = non_actionable_review_comment_ids(&pages).unwrap();
-        assert_eq!(ids, [2, 3, 4].into_iter().collect());
+        let expected = [(2, (true, false)), (3, (true, false)), (4, (false, true))];
+        assert_eq!(ids, expected.into_iter().collect());
     }
 
     #[test]
@@ -16096,7 +17334,7 @@ mod review_plan_provenance {
             page(vec![thread(false, true, &[8])])
         );
         let ids = non_actionable_review_comment_ids(&pages).unwrap();
-        assert_eq!(ids, [7, 8].into_iter().collect());
+        assert_eq!(ids, [(7, (true, false)), (8, (false, true))].into_iter().collect());
     }
 
     #[test]
@@ -16245,6 +17483,7 @@ mod review_plan_provenance {
         let options = AddressPrReviewOptions {
             auto_push: true,
             dry_run: false,
+            remake_unproven: true,
         };
 
         let err = address_pr_review_inner(
@@ -16350,7 +17589,7 @@ mod review_plan_provenance {
         let inline = format!("[{},{}]", inline_comment(11, "fix this"), own_thread_reply);
         let _gh = fake_gh_reads_with(&pr, "[]", "[]", &inline, &open_threads()).await;
 
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let inline_ids: Vec<Option<u64>> = comments
             .iter()
             .filter(|c| c.kind == PrCommentKind::Inline)
@@ -16361,6 +17600,21 @@ mod review_plan_provenance {
             comments.iter().all(|c| !c.body.starts_with("Re https://")),
             "{comments:?}"
         );
+    }
+
+    #[test]
+    fn severity_is_only_what_the_reviewer_states() {
+        for (body, expected) in [
+            ("_⚠️ Potential issue_ | _🟠 Major_\n\nText", Some("Major")),
+            ("**<sub>![P1 Badge](https://x)</sub> Title**", Some("P1")),
+            ("- [medium] src/a.rs:3 - text", Some("Medium")),
+            ("**Severity:** high", Some("High")),
+            ("Severity: high", Some("High")),
+            ("This is a critical path, minor nit.", None),
+            ("one\ntwo\nthree\n[high] too far down", None),
+        ] {
+            assert_eq!(stated_severity(body).as_deref(), expected, "{body}");
+        }
     }
 
     fn open_threads() -> String {
@@ -16387,7 +17641,7 @@ mod review_plan_provenance {
         )
         .await;
 
-        let (head, _state, decision, comments) =
+        let (head, _state, decision, comments, findings) =
             fetch_pr_review_data(PR_URL).await.expect("review is read");
         assert_eq!(head, ANALYZED);
         assert_eq!(decision, None);
@@ -16401,6 +17655,13 @@ mod review_plan_provenance {
             vec![Some(11)],
             "the resolved thread's comment is left out"
         );
+        let status: Vec<_> = findings
+            .iter()
+            .filter(|f| f.kind == PrCommentKind::Inline)
+            .map(|f| (f.comment_id, f.resolved, f.outdated))
+            .collect();
+        assert_eq!(status, vec![(Some(11), false, false), (Some(12), true, false)]);
+        assert_eq!(findings.len(), comments.len() + 1, "every comment has a finding");
         assert!(
             comments
                 .iter()
@@ -16493,6 +17754,9 @@ mod review_plan_provenance {
         let item = PrReviewItem {
             fix_done: true,
             fix_commit: Some("c1".into()),
+            fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: Some(FixEffect {
                 before_tree: "b".into(),
                 after_tree: "t".into(),
@@ -16557,6 +17821,9 @@ mod review_plan_provenance {
             fix_done: false,
             fix_uncommitted: false,
             fix_commit: None,
+            fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: None,
             proposed_change_override: None,
             reply_posted: false,
@@ -16575,10 +17842,12 @@ mod review_plan_provenance {
             pr_url: PR_URL.to_string(),
             review_decision: None,
             comments,
+            findings: Vec::new(),
             items,
             raw_plan: String::new(),
             last_apply: None,
             fixed_content: Vec::new(),
+            recovered_commits: Vec::new(),
             analyzed_head_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_oid: Some(ANALYZED.to_string()),
             analyzed_worktree_fingerprint: None,
@@ -16617,7 +17886,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let review = comments
             .iter()
             .find(|c| c.kind == PrCommentKind::Review)
@@ -16651,7 +17920,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL).await.expect("review is read");
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL).await.expect("review is read");
         let id_of =
             |kind: PrCommentKind| comments.iter().find(|c| c.kind == kind).and_then(|c| c.id);
         assert_eq!(id_of(PrCommentKind::Review), Some(101));
@@ -16669,7 +17938,7 @@ mod review_plan_provenance {
         }));
         let _gh =
             fake_gh_reads_with(&pr, r#"[{"node_id":"PRR_1"}]"#, "[]", "[]", &open_threads()).await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL)
             .await
             .expect("display still works");
         let review = comments
@@ -16940,7 +18209,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL)
             .await
             .expect("display still works");
         let inline: Vec<_> = comments
@@ -16965,7 +18234,7 @@ mod review_plan_provenance {
             &open_threads(),
         )
         .await;
-        let (_, _, _, comments) = fetch_pr_review_data(PR_URL)
+        let (_, _, _, comments, _) = fetch_pr_review_data(PR_URL)
             .await
             .expect("both pages are read");
         let ids: Vec<_> = comments
@@ -17177,6 +18446,7 @@ mod review_plan_provenance {
                 p.items[0].fix_commit = Some("0ldcommit".into())
             }),
             ("fix_commit forgotten", |p| p.items[0].fix_commit = None),
+            ("fix_commit_recovered changed", |p| p.items[0].fix_commit_recovered = true),
             ("fix_effect replaced", |p| {
                 p.items[0].fix_effect.as_mut().unwrap().after_tree = "other".into()
             }),
@@ -17185,6 +18455,7 @@ mod review_plan_provenance {
                 p.items[0].fix_done = false
             }),
             ("fix_uncommitted set", |p| p.items[0].fix_uncommitted = true),
+            ("fix_unproven_on_pr set", |p| p.items[0].fix_unproven_on_pr = true),
         ];
         for (name, mutate) in cases {
             let mut sent = stored.clone();

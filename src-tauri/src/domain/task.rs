@@ -1910,6 +1910,12 @@ pub struct PrReviewPlan {
     pub pr_url: String,
     pub review_decision: Option<String>,
     pub comments: Vec<PrReviewComment>,
+    /// Severity and review status of every reviewer finding the last analysis
+    /// read, also the ones in resolved or outdated threads, which are not in
+    /// `comments` and are not triaged. The board never stores it under this
+    /// name; see `config/fix_attribution.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<PrReviewFinding>,
     pub items: Vec<PrReviewItem>,
     /// Raw model output, preserved for fallback display when JSON parsing fails.
     pub raw_plan: String,
@@ -1921,6 +1927,19 @@ pub struct PrReviewPlan {
     /// [`PrReviewPlan::fixed_content_is_current`] for what that means.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_content: Vec<FixedContent>,
+    /// Every unpublished commit that was found again after its record was lost (see
+    /// [`PrReviewItem::fix_commit_recovered`]). It belongs to the branch, not to an
+    /// item: an edited comment, a new analysis or a fix made again drops the
+    /// item's `fix_commit`, and the commit is still under everything made after
+    /// it. Auto-push pushes no commit above one of these that the linked pull
+    /// request does not hold. Only
+    /// the backend writes it, and every save keeps what the stored plan holds, so
+    /// a copy without it cannot release the hold. A commit the branch lost stays held:
+    /// the branch can be put back on it. Only a read that finds the commit
+    /// in the linked pull request's head releases it ([`PrReviewPlan::release_recovered_commits`]).
+    /// The board never stores it under this name; see `config/fix_attribution.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered_commits: Vec<String>,
     /// The pull request's head commit when this plan was analyzed. Apply
     /// refuses unless the head is still this commit. `None` for every plan
     /// saved before it was recorded: such a plan is unknown and must be
@@ -1989,6 +2008,39 @@ impl PrReviewItem {
 }
 
 impl PrReviewPlan {
+    /// Keep holding every recovered commit `prior` names, on the plan or on one
+    /// of its items.
+    pub fn keep_recovered_commits_of(&mut self, prior: &PrReviewPlan) {
+        for commit in prior.held_recovered_commits() {
+            if !self.recovered_commits.contains(&commit) {
+                self.recovered_commits.push(commit);
+            }
+        }
+    }
+
+    /// Stop holding the commits in `published`, which the linked pull request holds: a
+    /// person published them, so there is nothing left to hold back.
+    pub fn release_recovered_commits(&mut self, published: &[String]) {
+        self.recovered_commits.retain(|c| !published.contains(c));
+        for item in &mut self.items {
+            if item.fix_commit.as_ref().is_some_and(|c| published.contains(c)) {
+                item.fix_commit_recovered = false;
+            }
+        }
+    }
+
+    /// The commits [`PrReviewPlan::recovered_commits`] holds, and those only an
+    /// item names.
+    pub fn held_recovered_commits(&self) -> Vec<String> {
+        let mut held = self.recovered_commits.clone();
+        for item in self.items.iter().filter(|i| i.fix_commit_recovered) {
+            if let Some(commit) = item.fix_commit.as_ref().filter(|c| !held.contains(c)) {
+                held.push(commit.clone());
+            }
+        }
+        held
+    }
+
     /// The stored comment `comment_id` names, only when that number is unique
     /// in the plan. The analysis withholds a number that two comments share,
     /// but a legacy plan can still hold one, and a number shared by comments
@@ -2076,6 +2128,18 @@ impl PrReviewPlan {
             applied_at,
             self.generated_at <= applied_at,
         )
+    }
+
+    /// The completed fix of item `idx` is about to be made again, so it is not done.
+    /// The last Apply stops naming it too, or
+    /// [`PrReviewPlan::backfill_lifecycle_from_last_apply`] would read a fix that
+    /// failed or was interrupted as the completed one after a restart. What is
+    /// recorded of the earlier fix's commit and effect stays.
+    pub fn withdraw_fix(&mut self, idx: usize) {
+        self.items[idx].fix_done = false;
+        if let (Some(id), Some(last)) = (self.items[idx].comment_id, self.last_apply.as_mut()) {
+            last.fixed_ids.retain(|fixed| *fixed != id);
+        }
     }
 
     /// Derive per-item `fix_done` and `reply_posted` from the persisted
@@ -2191,6 +2255,32 @@ impl PrReviewComment {
     }
 }
 
+/// One reviewer finding as GitHub showed it when it was read. `resolved` and
+/// `outdated` describe the thread of an inline comment and are not evidence that
+/// anything was corrected. A finding with neither is current.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrReviewFinding {
+    pub comment_id: Option<u64>,
+    pub kind: PrCommentKind,
+    pub author: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The severity the reviewer wrote in the comment, in its own word. `None`
+    /// when it states none: GitHub has no severity of its own, and none is
+    /// guessed.
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub outdated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrCommentKind {
@@ -2255,6 +2345,31 @@ pub struct PrReviewItem {
     /// fix was made from; this records which commit holds the fix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_commit: Option<String>,
+    /// True when `fix_commit` was found again in the branch's history after its
+    /// record was lost. That proves which commit holds the fix, not that the
+    /// history under it may be published, so Auto-push never pushes it: only a
+    /// person's explicit Publish to PR does. It is set and cleared together
+    /// with `fix_commit`; the hold itself outlives both, in
+    /// [`PrReviewPlan::recovered_commits`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_recovered: bool,
+    /// True when the last read of the pull request found `fix_commit` on its
+    /// branch but could not find the fix's change there: it was reverted or
+    /// overwritten since, or another edit beside it makes its position
+    /// ambiguous. It is no delivery, so `fix_uncommitted` stays set and no reply
+    /// may claim the fix. It also is no pending work: there is nothing left to
+    /// commit or push. It describes `fix_commit` and is cleared with it, and only a
+    /// remote that was read changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_unproven_on_pr: bool,
+    /// True when the last read of the pull request found `fix_commit` neither on its
+    /// branch nor on the task branch: it was amended or rebased away, so no
+    /// push of the branch can deliver it. The change itself may still be on the branch in
+    /// another commit, so the fix is made again only on request. The evidence is
+    /// kept, because the branch can be put back. It describes `fix_commit` and is
+    /// cleared with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_off_branch: bool,
     /// What this item's fix agent changed in the checkout: the trees before
     /// and after its run. It is the evidence behind every claim that the fix
     /// is delivered, so it is kept for as long as the item stands behind a
@@ -2263,12 +2378,12 @@ pub struct PrReviewItem {
     /// remote branch as refreshed at that moment (a later commit may have
     /// overwritten or reverted it, whatever the ancestry says). The change is
     /// found by its content, not its path, so later unrelated edits keep the
-    /// proof, including edits to other parts of the same file. An overlapping
-    /// edit removes it, and so does one that merely moves the hunk, such as a
-    /// line inserted above it: the change must still sit where it was made.
+    /// proof, including edits to other parts of the same file that move the
+    /// change's lines down or up. An edit that overlaps the change or its
+    /// immediate context removes it.
     /// A false negative is acceptable and a false positive is not. The trees
     /// are ordinary unreferenced Git objects, so once Git prunes them the
-    /// proof is unavailable and the fix is made again.
+    /// proof is unavailable and the fix counts as unproven.
     ///
     /// It is dropped when no commit can carry it: a commit or a finding of
     /// nothing to commit weighed it and it was not there, or the remote
@@ -2332,10 +2447,19 @@ impl PrReviewItem {
     /// or without a commit named: every fix a build from before #96 saved, an
     /// agent that changed nothing, and a fix whose change was found missing
     /// from the commit that took the checkout. Nothing can prove it reached
-    /// the pull request, so it never gets a reply; an Apply makes it again
-    /// once, rather than leaving it stuck.
+    /// the pull request, so it never gets a reply. An Apply makes it again
+    /// only when a person asks for that (`remake_unproven`), because the fix
+    /// may already be in the branch.
     pub fn fix_has_no_provenance(&self) -> bool {
         self.fix_done && self.fix_effect.is_none()
+    }
+
+    /// Whether an Apply asked to (`remake_unproven`) makes this completed fix
+    /// again: nothing can prove it, its commit is on the pull request and its
+    /// change was not found there, or the task branch no longer has its commit. An answered fix is never made again.
+    pub fn fix_may_be_remade(&self) -> bool {
+        !self.reply_posted
+            && (self.fix_has_no_provenance() || (self.fix_done && (self.fix_unproven_on_pr || self.fix_commit_off_branch)))
     }
 }
 

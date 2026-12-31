@@ -16,6 +16,7 @@
 
 use super::human_review::{approve_and_open_the_pull_request, click, install_fakes, open_card_menu};
 use super::*;
+use slashit_acceptance::apply_click_diagnostics::{self, Step};
 use slashit_acceptance::fake_gh::FakeGh;
 
 pub(super) const MODAL: &str = "[data-testid=\"pr-review-modal\"]";
@@ -32,6 +33,7 @@ pub(super) const POST: &str = "[data-testid=\"pr-review-post-replies\"]";
 const APPLY: &str = "[data-testid=\"pr-review-apply\"]";
 pub(super) const ERROR: &str = "[data-testid=\"pr-review-error\"]";
 pub(super) const CLOSE: &str = "[data-testid=\"pr-review-close\"]";
+const PUBLISH: &str = "[data-testid=\"pr-review-publish\"]";
 const UNRECORDED: &str = "[data-testid=\"pr-review-unrecorded\"]";
 const UNRECORDED_ITEM: &str = "[data-testid=\"pr-review-unrecorded-item\"]";
 
@@ -85,7 +87,7 @@ async fn journey(context: &TestContext) -> Result<()> {
 
     // Launch two: the dialog, with every approval and selection made by hand.
     let session = context.start_session("review").await?;
-    let outcome = review(session.driver(), &gh, &executed, &root).await;
+    let outcome = review(session.driver(), &gh, &executed, &root, context.artifacts_dir()).await;
     context.close_session_with(session, "review", outcome).await?;
 
     // Between launches, the stored plan records the approval of the contributor's
@@ -246,7 +248,7 @@ fn rev(directory: &Path, spec: &str) -> Result<String> {
 /// The dialog as a person sees it on the first launch. Nothing is approved
 /// yet, so no reply is offered, and only the approvals and selections the
 /// person makes move anything.
-async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: &Path) -> Result<()> {
+async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: &Path, artifacts: &Path) -> Result<()> {
     open_dialog(driver, executed).await?;
     await_count(driver, ITEM, 6).await?;
     for comment in [THREAD_RENAME, THREAD_TEST, THREAD_MESSAGE, PR_CHANGELOG, PR_DOCS] {
@@ -391,9 +393,20 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     // Apply never publishes a reply, whatever happens to it. This plan has no
     // checkout provenance, so Apply refuses it before any edit or reply. It must
     // be refused, and the refusal must post nothing.
-    let before_apply = gh.invocations()?.len();
-    click(driver, APPLY, "Apply").await?;
-    let refusal = await_text(driver, ERROR, |t| !t.is_empty(), "Apply's refusal").await?;
+    // Every approved fix is already made and on the pull request, so none of them
+    // is offered as pending work.
+    await_text(driver, APPLY, |t| t.contains("No fixes to apply"), "the label of a completed batch").await?;
+    if !disabled(driver, APPLY).await? {
+        bail!("Apply is offered for a batch whose fixes are all completed");
+    }
+    // Ticking the contributor's completed fix leaves only its approval to record.
+    // The page is watched throughout and read only once the step is over, so a
+    // refused press leaves what the button looked like when it was refused.
+    apply_click_diagnostics::watch(driver, APPLY, &format!("{ITEM}[data-comment-id=\"{THREAD_RETRY}\"]")).await;
+    let mut step = Step::Tick;
+    let applied = record_approval_alone(driver, gh, &mut step).await;
+    apply_click_diagnostics::finish(driver, artifacts, step, applied.as_ref().err()).await;
+    let (before_apply, refusal) = applied?;
     if !refusal.contains("does not record the checkout state") {
         bail!("Apply was not refused for its missing provenance: {refusal:?}");
     }
@@ -548,6 +561,69 @@ pub(super) async fn open_dialog(driver: &WebDriver, executed: &ExecutedTask) -> 
     click(driver, MENU_ANALYZE, "Analyze PR comments").await?;
     ui::visible(driver, MODAL).await.context("the PR Comment Review did not open")?;
     Ok(())
+}
+
+/// Where the dialog and a footer button are, and whether a press at the button's
+/// center reaches it. It scrolls nothing.
+const FOOTER_REACH: &str = r#"
+const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+const modal = box(document.querySelector(arguments[0]));
+const button = document.querySelector(arguments[1]);
+const [left, top, right, bottom] = box(button);
+const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+return {
+  modal, button: [left, top, right, bottom], viewport: [innerWidth, innerHeight],
+  inside: left >= modal[0] && top >= modal[1] && right <= modal[2] && bottom <= modal[3],
+  hit: !!hit && button.contains(hit),
+};
+"#;
+
+/// With the publication and the unrecorded-approval panels both open, the
+/// footer's buttons stay whole inside the dialog and can be pressed. Ends at
+/// 1280x800, the size the caller then presses Apply at.
+async fn assert_footer_reachable(driver: &WebDriver) -> Result<()> {
+    for (width, height) in [(900, 600), (1280, 800)] {
+        driver
+            .set_window_rect(0, 0, width, height)
+            .await
+            .with_context(|| format!("could not size the window to {width}x{height}"))?;
+        for panel in [PUBLISH, UNRECORDED] {
+            await_count(driver, panel, 1).await?;
+        }
+        for button in [POST, CLOSE, APPLY] {
+            let started = Instant::now();
+            loop {
+                let reach = driver.execute(FOOTER_REACH, vec![json!(MODAL), json!(button)]).await?.json().clone();
+                // The page may not have been laid out at the new size yet.
+                let resized = reach["viewport"] == json!([width, height]);
+                if resized && reach["inside"] == true && reach["hit"] == true {
+                    break;
+                }
+                if started.elapsed() > ui::ELEMENT_TIMEOUT {
+                    bail!("at {width}x{height} the footer button {button} cannot be pressed: {reach}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ticks the contributor's completed fix and presses Apply, which then has only
+/// that approval to record. Returns how many `gh` calls came before the press,
+/// and the refusal shown after it. `step` holds how far it got.
+async fn record_approval_alone(driver: &WebDriver, gh: &FakeGh, step: &mut Step) -> Result<(usize, String)> {
+    click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of a completed fix").await?;
+    *step = Step::AwaitLabel;
+    await_text(driver, APPLY, |t| t.contains("Record approvals"), "the label for an approval alone").await?;
+    assert_footer_reachable(driver).await?;
+    let before_apply = gh.invocations()?.len();
+    *step = Step::Press;
+    click(driver, APPLY, "Apply").await?;
+    *step = Step::AwaitRefusal;
+    let refusal = await_text(driver, ERROR, |t| !t.is_empty(), "Apply's refusal").await?;
+    *step = Step::Done;
+    Ok((before_apply, refusal))
 }
 
 /// Whether a recorded `gh` call wrote to the pull request: a PR-level comment

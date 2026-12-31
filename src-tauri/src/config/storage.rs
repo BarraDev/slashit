@@ -79,6 +79,17 @@ pub struct ProjectTasksFile {
     pub tasks: Vec<Task>,
 }
 
+impl ProjectTasksFile {
+    /// The board a save writes, in the form the previous release can also read.
+    /// See [`super::fix_attribution`].
+    pub(super) fn of(tasks: &[Task]) -> Self {
+        Self {
+            version: TASKS_FILE_VERSION,
+            tasks: tasks.iter().map(super::fix_attribution::stored_form).collect(),
+        }
+    }
+}
+
 /// A configuration-class write (`config.toml`, the workspace registry, the
 /// feature flags) that did not complete, and what that means for the file.
 ///
@@ -390,6 +401,9 @@ pub struct Storage {
     /// Serializes the read-check-write of a composer draft, so two saves cannot
     /// interleave and let the older text win.
     draft_tx: Arc<Mutex<()>>,
+    /// Tasks whose review plan is held in memory after a write of it failed, so the
+    /// board on disk may hold an older one. See [`Self::review_plan_save_owed`].
+    unsaved_review_plans: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 /// One durable Task cleanup retry record: the Project whose board file
@@ -985,7 +999,25 @@ impl Storage {
             config_unconfirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             held_back: Arc::new(Mutex::new(HashSet::new())),
             draft_tx: Arc::new(Mutex::new(())),
+            unsaved_review_plans: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Records whether the last write of a Task's review plan failed. The caller keeps
+    /// the plan in memory either way.
+    pub fn note_review_plan_save(&self, task_id: Uuid, failed: bool) {
+        let mut unsaved = self.unsaved_review_plans.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failed {
+            unsaved.insert(task_id);
+        } else {
+            unsaved.remove(&task_id);
+        }
+    }
+
+    /// Whether the review plan in memory still has to be written: the last write of it
+    /// failed. A plan equal to that one is then not a saved plan.
+    pub fn review_plan_save_owed(&self, task_id: Uuid) -> bool {
+        self.unsaved_review_plans.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&task_id)
     }
 
     /// The resolved application directories. The single source of truth for
@@ -1665,6 +1697,9 @@ impl Storage {
             Ok(file) => {
                 let mut tasks = file.tasks;
                 for task in &mut tasks {
+                    if let Err(reason) = super::fix_attribution::restore(task) {
+                        return unreadable(reason);
+                    }
                     migrate_task_refs(task);
                 }
                 TasksFileState::Board(tasks)
@@ -1962,10 +1997,7 @@ impl Storage {
         let legacy = self.legacy_tasks_path(project_id);
         self.ensure_board_replaceable(project_id, &path, &legacy)?;
 
-        let tasks_file = ProjectTasksFile {
-            version: TASKS_FILE_VERSION,
-            tasks: tasks.to_vec(),
-        };
+        let tasks_file = ProjectTasksFile::of(tasks);
         let contents = toml::to_string_pretty(&tasks_file).context("Failed to serialize tasks")?;
 
         let staged = slashit_durable_fs::stage(&path, contents.as_bytes(), slashit_durable_fs::Permissions::Preserve)
@@ -2015,10 +2047,7 @@ impl Storage {
         if self.tasks_board_files(project_id).iter().any(|file| file.exists()) {
             anyhow::bail!("a Task board already exists for this Project");
         }
-        let tasks_file = ProjectTasksFile {
-            version: TASKS_FILE_VERSION,
-            tasks: tasks.to_vec(),
-        };
+        let tasks_file = ProjectTasksFile::of(tasks);
         let contents = toml::to_string_pretty(&tasks_file).context("Failed to serialize tasks")?;
         slashit_durable_fs::stage(&path, contents.as_bytes(), slashit_durable_fs::Permissions::Preserve)
             .map_err(|e| write_failure(e, "stage tasks file"))

@@ -29,6 +29,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   work remains: it is shown with a warning, and only when the assessment lists
   that exact path under `intentional_removals` with an explanation and evidence.
   A merge that stays blocked names the commits, the paths and what can be done.
+- PR Comment Review records each finding's severity and whether its thread is
+  current, resolved or outdated. Resolved and outdated findings are listed with
+  their link and are still not analyzed or taken as corrected.
+- PR Comment Review shows the Publish to PR confirmation, with its diffs, while
+  a fix's commit is not verified on the pull request. Applying, publishing and
+  posting replies stay three separate actions.
 
 ### Fixed
 
@@ -40,6 +46,93 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   now offers "Reconcile merged delivery" and the acknowledgment preview there too.
 - A held merge of a pull request the Task is no longer delivered through does not
   block finishing the Task from its current pull request.
+- The buttons at the bottom of PR Comment Review stay inside the dialog and can
+  be pressed when several panels are open. The panels now scroll together above
+  the buttons. Before, they could push Apply out of the dialog, where a click
+  reached the board behind it.
+- Fixes that share one commit are each attributed to it, also when another fix
+  in the same file moved their lines. Before, such a fix lost its commit, was
+  shown as not delivered and was offered for Apply again. When it cannot be told
+  whether a fix is still in place, it is not shown as delivered, but its commit
+  and test evidence are kept.
+- A fix in a file that was later replaced with binary content is no longer shown
+  as delivered. Content that cannot be compared as text counts only when it is
+  exactly what the fix left. Auto-push pushes nothing while the change of a fix it
+  would publish cannot be found for certain in the commit; review that commit and
+  use Publish to PR.
+- Apply is not offered again only to push committed fixes when Auto-push would
+  refuse that push: a change is not found in the commit, a fix commit whose
+  record was lost is under it, the fix commits are not on one line of history, or
+  the Task is in Human Review and not approved.
+- In a Jujutsu repository that is not colocated with Git, whether a fix is on the
+  pull request is read from the Git repository behind it, never from another Git
+  repository around it. When that repository cannot be found, nothing is claimed.
+- A fix whose commit is on the pull request, but whose change was not found
+  there, is shown as that. This happens when it was changed or reverted, or when
+  an edit beside it makes its place unclear. It is no longer offered for Apply
+  or Publish to PR, and can be made again with "Make unconfirmed fixes again".
+- A fix whose commit was amended or rebased away is shown as no longer on the
+  branch, with Auto-push off and for a recovered commit too. It is not offered for
+  Publish to PR, and can be made again with "Make unconfirmed fixes again".
+- When a newer commit is being published, was refused or is unconfirmed, the
+  fixes in the commits under it show that as well.
+- PR Comment Review no longer offers completed fixes as pending work. A fix no
+  commit can be shown to carry is made again only when a person asks for it.
+  Removing an approval, also the last one, can be recorded with Apply.
+- Each fix now shows whether it is local, committed, being published, refused,
+  unconfirmed, of unknown commit, or verified on the pull request. A reply that
+  cannot be posted yet is listed with the reason instead of being selectable.
+  When the pull request cannot be read, the dialog says why, no longer shows a
+  fix as verified from an earlier check, and offers no reply to post.
+- The fixes made during an Apply, and the commit that carries them, are saved
+  as they happen and before anything is pushed. A commit whose record was lost
+  is found again when the review is opened, and is never guessed. This search reads
+  only the latest 50 first-parent commits of the Task branch and needs an exact
+  match of the fix's effect, so a fix in an older commit, or in one that also holds
+  other changes, stays unattributed. Auto-push does
+  not push a commit found again this way or anything above it, unless the head of
+  the linked pull request already holds it; publish it with Publish to PR. The check is made for
+  the exact commit that is pushed, so a branch that moves meanwhile does not
+  change the answer.
+  Only the real history counts: a local replace ref or graft neither hides such a
+  commit nor makes a fix look published. In a shallow clone, where history can be
+  missing, such a commit holds Auto-push back even after it was amended away, until
+  it is on the pull request or the full history is fetched.
+  This holds also after the comment was edited and analyzed again. While an
+  unresolved fix record may stand for such a commit, analyzing again is refused
+  until the record is resolved.
+  It holds after going back to 0.0.5, too. The Task board stays readable there.
+  0.0.5 shows such a Task as having an unresolved fix, with the commit named,
+  refuses to resolve it, and applies and publishes nothing for that Task. Return
+  to this version and use Publish to PR to release it. Amending or
+  rebasing the commit away does not release it. See "Downgrading to
+  0.0.5" in the installation guide.
+- When the reconciled review could not be saved, opening the review again tries to save
+  it again. Before, it reported success and a restart brought the older record back.
+- "Make unconfirmed fixes again" also makes a fix again that was reverted on the pull
+  request after the review was opened. Before, that took a second Apply. A fix found there meanwhile is not made again.
+- When making a fix again fails, its instruction can be corrected before the
+  next try.
+- A remote that stops answering no longer keeps a Task busy while SlashIt reads the
+  pull request's branch. Each query ends after 60 seconds, or at once when the Task
+  is moved during Apply or before a publication, and nothing is pushed on an answer
+  that did not arrive.
+- A completed fix that is made again, and fails or is interrupted, is pending after
+  a restart. Before, an earlier Apply could show it as completed.
+- The recovery panel no longer calls successful PR comment fixes that only wait
+  for their commit unresolved.
+- A fix whose uncommitted edits were removed, or committed by hand with other edits,
+  no longer blocks Apply after the unresolved record is resolved. It is shown as
+  unconfirmed and can be made again. A commit that only inherited such a fix is not
+  recorded for it, and Auto-push does not publish the history that may hold it.
+- Analyzing again is refused when the task branch cannot be searched for a fix commit
+  whose record was lost. Before, the commit could be forgotten.
+- Closing SlashIt does not wait for PR Comment Review to read a slow remote.
+
+### Known issues
+
+- A finding's severity is recorded only when the reviewer states it in a form
+  SlashIt recognizes at the top of the comment; otherwise it is shown as not stated.
 
 ## [0.0.5]
 

@@ -270,7 +270,7 @@ async fn an_owed_push_publishes_the_fix_commit_and_not_the_tip_above_it() {
     git(&repo.checkout, &["commit", "-q", "-m", "agent commit"]);
     let tip = git(&repo.checkout, &["rev-parse", "HEAD"]);
 
-    let pushed = push_commit_gated(&dir, "task-branch", &fix, &|| Ok(()))
+    let pushed = push_commit_gated(&dir, "task-branch", &fix, None, &|| Ok(()))
         .await
         .expect("the owed fix commit is pushed");
     assert_eq!(pushed, "task-branch");
@@ -692,13 +692,19 @@ async fn push_branch_pushes_a_git_repository_nested_in_an_unrelated_jj_workspace
     );
 }
 
-/// The other nesting: a non-colocated jj workspace inside an
-/// unrelated Git repository. Git discovers the outer repository,
-/// which even has a branch of the same name, but the jj workspace is
-/// the nearer repository, so its backing repository is the one
-/// pushed, to its own `origin`.
-#[tokio::test]
-async fn push_branch_pushes_a_jj_workspace_nested_in_an_unrelated_git_repository() {
+/// A non-colocated jj workspace, with one task commit under the bookmark
+/// `task-branch`, inside an unrelated Git repository that has a branch of the
+/// same name and an `origin` of its own.
+struct JjInsideUnrelatedGit {
+    _tmp: tempfile::TempDir,
+    outer: PathBuf,
+    outer_remote: PathBuf,
+    jj_remote: PathBuf,
+    workspace: PathBuf,
+    task_sha: String,
+}
+
+fn jj_inside_unrelated_git() -> JjInsideUnrelatedGit {
     let tmp = tempfile::tempdir().expect("tempdir");
     let outer = tmp.path().join("outer");
     let outer_remote = tmp.path().join("outer-remote.git");
@@ -754,6 +760,18 @@ async fn push_branch_pushes_a_jj_workspace_nested_in_an_unrelated_git_repository
             &jj_exact_bookmark_revset("task-branch"),
         ],
     );
+    JjInsideUnrelatedGit { _tmp: tmp, outer, outer_remote, jj_remote, workspace, task_sha }
+}
+
+/// The other nesting: a non-colocated jj workspace inside an
+/// unrelated Git repository. Git discovers the outer repository,
+/// which even has a branch of the same name, but the jj workspace is
+/// the nearer repository, so its backing repository is the one
+/// pushed, to its own `origin`.
+#[tokio::test]
+async fn push_branch_pushes_a_jj_workspace_nested_in_an_unrelated_git_repository() {
+    let JjInsideUnrelatedGit { _tmp, outer, outer_remote, jj_remote, workspace, task_sha } =
+        jj_inside_unrelated_git();
 
     push_branch(workspace.to_str().unwrap(), "task-branch")
         .await
@@ -2294,10 +2312,12 @@ async fn a_failed_attestation_write_leaves_shared_state_as_the_file_holds_it() {
         pr_url: "https://github.com/testorg/testrepo/pull/405".to_string(),
         review_decision: None,
         comments: Vec::new(),
+        findings: Vec::new(),
         items: Vec::new(),
         raw_plan: String::new(),
         last_apply: None,
         fixed_content: Vec::new(),
+        recovered_commits: Vec::new(),
     };
     state
         .task

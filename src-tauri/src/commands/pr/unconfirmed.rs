@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::commands::gui_admission::GuiMutation;
 use crate::commands::pr::{
     find_existing_pr_for_branch, github_repository_of_remote_url, is_pull_request_url,
-    jj_git_dir_arg, link_pr_to_task_reserved, pr_link_error, program, redact_remote_url,
+    is_real_ancestor, jj_git_dir_arg, link_pr_to_task_reserved, pr_link_error, redact_remote_url,
     redact_urls_in, refuse_if_pr_operation_cancelled, reserve_task_admitted_as,
     resolve_repository_dir, run_cmd, PrSideEffectAdmission,
 };
@@ -516,9 +516,9 @@ async fn verify_pull_request(
         return refused("gh did not report the pull request's head commit.".into());
     };
     if head_commit != attempt.commit {
-        match commit_is_ancestor(working_dir, &attempt.commit, head_commit).await {
-            Some(true) => {}
-            Some(false) => {
+        match is_real_ancestor(working_dir, &attempt.commit, head_commit).await {
+            Ok(true) => {}
+            Ok(false) => {
                 return refused(format!(
                     "The pull request's head commit {} does not contain the commit this request \
                      was made for ({}).",
@@ -526,7 +526,7 @@ async fn verify_pull_request(
                     short(&attempt.commit)
                 ))
             }
-            None => {
+            Err(_) => {
                 return refused(format!(
                     "SlashIt cannot establish whether the pull request's head commit {} contains \
                      the commit this request was made for ({}): it is not in this repository.",
@@ -542,27 +542,6 @@ async fn verify_pull_request(
 
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
-}
-
-/// Whether `ancestor` is `descendant` or an ancestor of it, as the repository
-/// knows them; `None` when either commit is not there to compare.
-async fn commit_is_ancestor(working_dir: &str, ancestor: &str, descendant: &str) -> Option<bool> {
-    let mut command = crate::host_process::tokio_command(program("git"));
-    if let Ok(Some(git_dir)) = jj_git_dir_arg(working_dir).await {
-        command.arg(git_dir);
-    }
-    let status = command
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .current_dir(working_dir)
-        .output()
-        .await
-        .ok()?
-        .status;
-    match status.code() {
-        Some(0) => Some(true),
-        Some(1) => Some(false),
-        _ => None,
-    }
 }
 
 /// Test-only seam: one hook, armed for one working directory, runs once the
