@@ -2702,12 +2702,26 @@ fn delivery_check_of(
     }
 }
 
+/// A commit as the badges name it: its first 7 characters.
+fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+/// The badge text of a made fix whose reply is posted. It names the recorded
+/// commit; a fix saved before commits were recorded has none to name.
+fn replied_fix_label(commit: Option<&str>) -> String {
+    match commit {
+        Some(commit) => format!("✓ Fixed in {} · ✓ Replied", short_commit(commit)),
+        None => "✓ Fixed · ✓ Replied".to_string(),
+    }
+}
+
 /// The badge of a made fix that has no reply yet: its text, its color classes
 /// and what it means. Each state is worded apart, and only a remote read says
 /// the fix is on the pull request: without one now (`confirmed`), a stored
 /// `Verified` is shown as an earlier result.
 fn fix_badge(state: FixState, commit: Option<&str>, auto_push: bool, confirmed: bool) -> (String, &'static str, &'static str) {
-    let short = commit.map(|c| c.get(..7).unwrap_or(c)).unwrap_or_default();
+    let short = commit.map(short_commit).unwrap_or_default();
     let amber = "bg-amber-500/15 text-amber-300";
     let red = "bg-red-500/15 text-red-300";
     match state {
@@ -3279,7 +3293,7 @@ fn review_item_body(item: PrReviewItem, row: ReviewRow) -> impl IntoView {
                                         if fix_done_init && reply_posted_init {
                                             view! {
                                                 <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-medium text-[10px]" title="Fix applied and reply posted on the PR">
-                                                    "✓ Fixed · ✓ Replied"
+                                                    {replied_fix_label(fix_item.fix_commit.as_deref())}
                                                 </span>
                                             }.into_any()
                                         } else if fix_done_init {
@@ -5405,6 +5419,12 @@ mod tests {
         assert!(hint.contains("not confirmed now"), "{hint}");
         let (label, _, _) = super::fix_badge(FixState::Verified, Some("abcdef1234"), true, true);
         assert!(label.contains("✓ Fixed in abcdef1"), "{label}");
+    }
+
+    #[test]
+    fn a_replied_fix_names_its_recorded_commit() {
+        assert_eq!(super::replied_fix_label(Some("abcdef1234")), "✓ Fixed in abcdef1 · ✓ Replied");
+        assert_eq!(super::replied_fix_label(None), "✓ Fixed · ✓ Replied");
     }
 
     #[test]

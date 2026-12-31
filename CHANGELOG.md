@@ -86,9 +86,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fix as verified from an earlier check, and offers no reply to post.
 - The fixes made during an Apply, and the commit that carries them, are saved
   as they happen and before anything is pushed. A commit whose record was lost
-  is found again when the review is opened, and is never guessed. Auto-push does
-  not push such a commit or anything above it, unless the head of the linked pull
-  request already holds it; publish it with Publish to PR. The check is made for
+  is found again when the review is opened, and is never guessed. This search reads
+  only the latest 50 first-parent commits of the Task branch and needs an exact
+  match of the fix's effect, so a fix in an older commit, or in one that also holds
+  other changes, stays unattributed. Auto-push does
+  not push a commit found again this way or anything above it, unless the head of
+  the linked pull request already holds it; publish it with Publish to PR. The check is made for
   the exact commit that is pushed, so a branch that moves meanwhile does not
   change the answer.
   Only the real history counts: a local replace ref or graft neither hides such a

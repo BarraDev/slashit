@@ -4564,16 +4564,12 @@ async fn carried_recovered_commits(
 ) -> Result<Vec<String>, String> {
     let git_dir = git_read_dir(working_dir).await?;
     let dir = std::path::Path::new(&git_dir);
-    let shallow_query = ["rev-parse", "--is-shallow-repository"];
     let mut carried = Vec::new();
     for held in plan.held_recovered_commits() {
         // A commit this repository does not have is in no history it can push.
         let elsewhere = matches!(crate::worktree::restack::has_commit(dir, &held).await, Ok(false))
             || (matches!(is_real_ancestor(working_dir, &held, commit).await, Ok(false))
-                && matches!(
-                    crate::worktree::restack::git_text(dir, &shallow_query).await.as_deref(),
-                    Ok("false")
-                ));
+                && history_is_complete(dir).await);
         if !elsewhere {
             carried.push(held);
         }
@@ -4777,16 +4773,28 @@ async fn commit_is_unreachable_locally(
 }
 
 /// Whether `commit` is neither `tip` nor one of its ancestors. A commit this
-/// repository does not have is in no history it has. Any doubt answers `false`. A
+/// repository does not have is in no history it has. Any doubt answers `false`, and so
+/// does a shallow repository that has the commit: it may be past the boundary. A
 /// replace ref or graft that hides the commit does not remove it from what a push sends.
 async fn history_lacks(working_dir: &str, tip: &str, commit: &str) -> bool {
     use crate::worktree::restack;
     let Ok(git_dir) = git_read_dir(working_dir).await else { return false };
-    match restack::has_commit(std::path::Path::new(&git_dir), commit).await {
+    let dir = std::path::Path::new(&git_dir);
+    match restack::has_commit(dir, commit).await {
         Ok(false) => true,
-        Ok(true) => matches!(is_real_ancestor(working_dir, commit, tip).await, Ok(false)),
+        Ok(true) => {
+            matches!(is_real_ancestor(working_dir, commit, tip).await, Ok(false))
+                && history_is_complete(dir).await
+        }
         Err(_) => false,
     }
+}
+
+/// Whether the repository is known not to be shallow, so that a commit not found in a
+/// history is not in it. A failed check answers `false`.
+async fn history_is_complete(dir: &std::path::Path) -> bool {
+    let query = ["rev-parse", "--is-shallow-repository"];
+    matches!(crate::worktree::restack::git_text(dir, &query).await.as_deref(), Ok("false"))
 }
 
 /// The one rule deciding whether a review item's fix reached the pull

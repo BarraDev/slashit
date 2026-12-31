@@ -252,11 +252,16 @@ state together:
    must come from the same backup. Never restore only one of them: an older board
    does not name the commit, so with the Task branch still where this version left
    it, 0.0.5 can push that commit.
-4. Before starting 0.0.5, run `git merge-base --is-ancestor <commit> <task-branch>`
-   in the repository. If it succeeds, the commit was already on the Task branch
-   when the backup was made. 0.0.5 then has nothing that holds it back, so review
-   that history first, and keep Auto-push off for that Task until you have. If the
-   commit is unknown or the command fails without a message, the branch does not
+4. Before starting 0.0.5, run `git rev-parse --is-shallow-repository` in the
+   repository. If it prints `true`, run `git fetch --unshallow`, then check again: in
+   a shallow clone, Git can miss a commit that the branch does hold. If the fetch
+   fails, or the check does not print `false`, keep Auto-push off for that Task and
+   do not rely on the next step to show that the commit is absent.
+5. Run `git merge-base --is-ancestor <commit> <task-branch>` there. If it succeeds,
+   the commit was already on the Task branch when the backup was made. 0.0.5 then has
+   nothing that holds it back, so review that history first, and keep Auto-push off
+   for that Task until you have. Only when the history is complete does an unknown
+   commit, or a command that fails without a message, mean that the branch does not
    hold it.
 
 Do not edit the board by hand to remove the block, for the same reason. This
@@ -276,8 +281,11 @@ looked for while the Task has an unresolved fix record.
    checked its latest commits, press Resolve.
 4. Open PR Comment Review again after that, and wait for it to finish reading.
 5. Confirm that each committed fix names its commit, for example "Committed in
-   1a2b3c4, not verified on the PR", and that the message "The fixes could not be
-   checked on the pull request now" does not appear. A failed save is reported there.
+   1a2b3c4, not verified on the PR", or "✓ Fixed in 1a2b3c4 · ✓ Replied" once its
+   reply is posted. A replied fix that shows only "✓ Fixed · ✓ Replied" has no
+   recorded commit: look for it with `git log` on the Task branch. Also confirm that
+   the message "The fixes could not be checked on the pull request now" does not
+   appear. A failed save is reported there.
    If that message appears, close the review and open it again. While it stays, or a
    fix shows "Fixed, commit unknown", do not downgrade: 0.0.5 may have nothing that
    stops it from pushing the commit.

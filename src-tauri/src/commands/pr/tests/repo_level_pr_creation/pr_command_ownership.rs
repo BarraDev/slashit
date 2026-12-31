@@ -12804,6 +12804,52 @@ async fn a_fix_commit_amended_away_is_reported_and_can_be_made_again() {
     }
 }
 
+/// In a shallow repository a fix commit below the boundary is not found in the branch's
+/// history. That does not show it was lost, so it is not offered to be made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shallow_boundary_does_not_report_a_fix_commit_as_lost() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "-u", "origin", "task-branch"]);
+    let base = git(&worktree, &["rev-parse", "task-branch"]);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    apply_on_board(&state, &task, plan, &worktree, no_jj, false).await;
+    let fix = git(&worktree, &["rev-parse", "task-branch"]);
+    std::fs::write(
+        claude.gh.with_file_name("pr_head.json"),
+        format!("{{\"headRefOid\":\"{base}\",\"state\":\"OPEN\"}}"),
+    )
+    .unwrap();
+    git(&worktree, &["commit", "-q", "--allow-empty", "-m", "boundary"]);
+    let boundary = git(&worktree, &["rev-parse", "task-branch"]);
+    git(&worktree, &["commit", "-q", "--allow-empty", "-m", "tip"]);
+    let tip = git(&worktree, &["rev-parse", "task-branch"]);
+    let dir = worktree.to_str().unwrap();
+    let common = git(&worktree, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let shallow = Path::new(&common).join("shallow");
+    std::fs::write(&shallow, format!("{boundary}\n")).unwrap();
+    assert_eq!(git(&worktree, &["rev-parse", "--is-shallow-repository"]), "true");
+    assert_eq!(is_real_ancestor(dir, &fix, &tip).await, Ok(false), "Git stops at the boundary");
+
+    let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert!(read.refusal.is_none(), "{read:?}");
+    let item = &read.plan.items[0];
+    assert_eq!(item.fix_commit.as_deref(), Some(fix.as_str()));
+    assert!(!item.fix_commit_off_branch && !item.fix_may_be_remade(), "{item:?}");
+    assert!(history_lacks(dir, &tip, &"0".repeat(fix.len())).await, "no such commit here");
+
+    // With the whole history, a commit that is not in it is lost.
+    std::fs::remove_file(&shallow).unwrap();
+    assert!(!history_lacks(dir, &tip, &fix).await);
+    git(&worktree, &["reset", "-q", "--hard", &base]);
+    let read = reconcile_pr_review_fixes_inner(&state, task.id).await.unwrap().unwrap();
+    assert!(read.plan.items[0].fix_commit_off_branch, "{read:?}");
+}
+
 /// Publishing the tip publishes the fix commits under it, so a reconciliation names
 /// them beside the record, and no commit that is not there.
 #[tokio::test(flavor = "multi_thread")]
