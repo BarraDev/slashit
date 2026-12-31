@@ -27,7 +27,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use slashit_ipc::client::ClientOptions;
 use slashit_ipc::{Endpoint, IpcRequest};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Listener, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use crate::release_channel::{PlainVersion, ReleaseChannel};
@@ -43,9 +43,11 @@ const LOG_ROTATIONS: u32 = 2;
 /// Bound on each backend probe, so a stuck lock or socket delays the event and
 /// the notice instead of preventing them.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the automatic reload has to commit a page before the notice is
-/// shown instead.
+/// How long the automatic reload has to bring the frontend back before the
+/// notice is shown instead.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Emitted by the frontend once it has mounted (`src/main.rs`).
+const FRONTEND_READY: &str = "frontend-ready";
 
 /// Why WebKit reported the renderer as gone. The signal carries no exit status,
 /// signal number or process ID.
@@ -226,7 +228,7 @@ struct Incidents {
     /// The current loss has been handled.
     lost: AtomicBool,
     reload_used: AtomicBool,
-    /// The reload was requested and no page has committed since.
+    /// The reload was requested and no frontend has mounted since.
     reloading: AtomicBool,
 }
 
@@ -252,12 +254,17 @@ impl Incidents {
         self.lost.store(false, Ordering::SeqCst);
     }
 
+    /// A renderer lost from here on is a new loss. The page is not yet known
+    /// to work: its frontend may still fail to start.
     fn page_committed(&self) {
-        self.reloading.store(false, Ordering::SeqCst);
         self.lost.store(false, Ordering::SeqCst);
     }
 
-    /// True once if the reload still has not committed a page.
+    fn frontend_ready(&self) {
+        self.reloading.store(false, Ordering::SeqCst);
+    }
+
+    /// True once if the reload still has not brought a frontend back.
     fn reload_stalled(&self) -> bool {
         self.reloading.swap(false, Ordering::SeqCst)
     }
@@ -432,18 +439,20 @@ async fn probe(app: &AppHandle, endpoint: Option<Endpoint>) -> BackendState {
 
 /// Connects `webview`'s signals to the recovery rules. `lost` hears each loss
 /// once; after a [`Recovery::Reload`] the reload is made here. `stalled` is
-/// called if that reload commits no page within `reload_timeout`.
+/// called if that reload is not followed by [`Incidents::frontend_ready`] on
+/// the returned value within `reload_timeout`.
 fn watch(
     webview: &webkit2gtk::WebView,
     reload_timeout: Duration,
     lost: impl Fn(Reason, Recovery) + 'static,
     stalled: impl Fn() + 'static,
-) {
+) -> Arc<Incidents> {
     use webkit2gtk::{glib, LoadEvent, WebProcessTerminationReason, WebViewExt};
 
     let incidents = Arc::new(Incidents::default());
     let stalled = Rc::new(stalled);
 
+    let watched = incidents.clone();
     let committed = incidents.clone();
     webview.connect_load_changed(move |_, event| {
         if event == LoadEvent::Committed {
@@ -478,6 +487,7 @@ fn watch(
             });
         }
     });
+    watched
 }
 
 fn show_notice(app: &AppHandle, message: String) {
@@ -497,6 +507,7 @@ pub(crate) fn install(
 ) -> tauri::Result<()> {
     // Only an OS-authenticated endpoint can be asked without a token.
     let endpoint = endpoints.into_iter().find(Endpoint::is_os_authenticated);
+    let app_for_ready = app.clone();
     window.with_webview(move |platform| {
         let lost = {
             let app = app.clone();
@@ -540,7 +551,9 @@ pub(crate) fn install(
                 show_notice(&app, message);
             });
         };
-        watch(&platform.inner(), RELOAD_TIMEOUT, lost, stalled);
+        let ready = app_for_ready.clone();
+        let incidents = watch(&platform.inner(), RELOAD_TIMEOUT, lost, stalled);
+        ready.listen_any(FRONTEND_READY, move |_| incidents.frontend_ready());
     })
 }
 
@@ -611,15 +624,21 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_stalls_only_while_no_page_has_committed() {
+    fn a_reload_stalls_until_the_frontend_is_ready() {
         let incidents = Incidents::default();
         assert_eq!(incidents.begin(), Some(Recovery::Reload));
         incidents.reload_started();
         assert!(incidents.reload_stalled());
         assert!(!incidents.reload_stalled(), "reported once");
 
+        // A page that commits and never mounts is still a stalled reload.
         incidents.reload_started();
         incidents.page_committed();
+        assert!(incidents.reload_stalled());
+
+        incidents.reload_started();
+        incidents.page_committed();
+        incidents.frontend_ready();
         assert!(!incidents.reload_stalled());
 
         // Lost again before committing: the second loss is what gets reported.
@@ -657,7 +676,7 @@ mod tests {
         });
         let losses = Rc::new(RefCell::new(Vec::new()));
         let seen = losses.clone();
-        watch(
+        let incidents = watch(
             &webview,
             Duration::from_secs(10),
             move |reason, recovery| seen.borrow_mut().push((reason, recovery)),
@@ -674,11 +693,13 @@ mod tests {
             }
         };
 
+        // There is no frontend here, so the test reports it ready itself.
         webview.load_html("<p>simulated</p>", None);
         pump(&|| finished.get() == 1);
 
         webview.terminate_web_process();
         pump(&|| finished.get() == 2);
+        incidents.frontend_ready();
 
         webview.terminate_web_process();
         pump(&|| losses.borrow().len() == 2);

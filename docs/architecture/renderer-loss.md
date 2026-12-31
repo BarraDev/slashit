@@ -13,8 +13,8 @@ On WebKitGTK's `web-process-terminated` signal SlashIt:
 - on the first loss since it started, reloads the WebView once; on a later
   loss, shows a native notice outside the window and leaves the view alone.
 
-The notice is also shown when the automatic reload commits no page within 30
-seconds. One renderer's loss produces one event. The limit of one reload lasts
+The notice is also shown when the frontend has not mounted again within 30
+seconds of the automatic reload. One renderer's loss produces one event. The limit of one reload lasts
 until SlashIt restarts, so a renderer that keeps dying cannot cause a loop.
 
 The event holds the time, WebKit's termination reason, what was done

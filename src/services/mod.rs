@@ -36,6 +36,9 @@ pub mod conversation_service;
 pub mod task_board_service;
 pub mod portability_service;
 pub mod resource_recovery_service;
+mod frontend_ready;
+
+pub use frontend_ready::announce_frontend_ready;
 
 pub use opener_service::{is_safe_link_destination, open_url_external, route_external_links};
 pub use repository_service::{list_repositories, pick_folder, check_is_git_repo};

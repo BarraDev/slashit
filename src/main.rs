@@ -31,4 +31,5 @@ fn main() {
     {
         screen.remove();
     }
+    services::announce_frontend_ready();
 }
