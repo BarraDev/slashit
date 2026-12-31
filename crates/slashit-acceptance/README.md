@@ -72,6 +72,7 @@ stops and says what to install (Arch `xorg-server-xvfb`, Debian and Ubuntu
 The journeys also need `tauri-driver` on `PATH` and a `WebKitWebDriver`. The
 provider is installed with `cargo install tauri-driver --version "^2" --locked`;
 on Debian and Ubuntu the native driver is `apt install webkit2gtk-driver`.
+The renderer-loss journey also needs `xdotool`, to find the native notice.
 
 > **Rebuild after any ordinary cargo command that touches `slashit-ui`.**
 > `cargo build`, `cargo test -p slashit-ui` and `cargo clippy` all write
