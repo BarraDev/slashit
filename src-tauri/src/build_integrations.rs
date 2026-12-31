@@ -16,7 +16,8 @@
 //!    too.
 //!
 //! The option is read from the main checkout, not from the Task Checkout: a
-//! Task branch that predates the setting still gets the route.
+//! Task branch that predates the setting still gets the route. The files are
+//! those mise loads, including the environment ones `MISE_ENV` selects.
 //!
 //! SlashIt never installs mise or mbx. It refuses to turn the integration on
 //! when it could not take effect, and a route that later stops existing never
@@ -58,6 +59,25 @@ const MISE_FILES: &[&str] = &[
     ".config/mise/conf.d/",
 ];
 
+/// The files each `MISE_ENV` environment adds, `{}` standing for its name,
+/// highest precedence first, as `mise config ls` reports them.
+const MISE_ENV_LOCAL_FILES: &[&str] = &[
+    ".mise.{}.local.toml",
+    ".mise/config.{}.local.toml",
+    "mise.{}.local.toml",
+    "mise/config.{}.local.toml",
+    ".config/mise.{}.local.toml",
+    ".config/mise/config.{}.local.toml",
+];
+const MISE_ENV_FILES: &[&str] = &[
+    ".mise.{}.toml",
+    ".mise/config.{}.toml",
+    "mise.{}.toml",
+    "mise/config.{}.toml",
+    ".config/mise.{}.toml",
+    ".config/mise/config.{}.toml",
+];
+
 /// How mise configurations name the Rust tool.
 const RUST_KEYS: &[&str] = &["rust", "core:rust"];
 
@@ -68,6 +88,7 @@ const MISE_TIMEOUT: Duration = Duration::from_secs(30);
 /// store, budgets and wrapper as the user's own shell. The provider environment
 /// is an allowlist that has none of them. Only passed while the route is active.
 const ROUTE_ENV: &[&str] = &[
+    "MISE_ENV",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
@@ -171,10 +192,25 @@ fn entry_is_on(entry: &Item) -> bool {
 }
 
 /// The mise configuration files of `dir` that may exist, highest precedence
-/// first.
-fn mise_files(dir: &Path) -> Vec<PathBuf> {
+/// first. Of the environments `MISE_ENV` lists, a later one wins. Every local
+/// file, of an environment or not, outranks every shared one.
+fn mise_files(dir: &Path, env: Env) -> Vec<PathBuf> {
+    let selected = env("MISE_ENV").and_then(|value| value.into_string().ok()).unwrap_or_default();
+    let environments: Vec<&str> = selected.split(',').map(str::trim).filter(|name| !name.is_empty()).rev().collect();
+    let of_environments = |patterns: &[&str]| {
+        environments
+            .iter()
+            .flat_map(|environment| patterns.iter().map(move |pattern| pattern.replace("{}", environment)))
+            .collect::<Vec<_>>()
+    };
+    let plain = |local: bool| MISE_FILES.iter().filter(move |n| n.contains(".local.") == local).map(|n| n.to_string());
+    let names = of_environments(MISE_ENV_LOCAL_FILES)
+        .into_iter()
+        .chain(plain(true))
+        .chain(of_environments(MISE_ENV_FILES))
+        .chain(plain(false));
     let mut files = Vec::new();
-    for name in MISE_FILES {
+    for name in names {
         if !name.ends_with('/') {
             files.push(dir.join(name));
             continue;
@@ -189,23 +225,50 @@ fn mise_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The mise configuration in `dir` whose Rust entry mise loads, and whether that
-/// entry turns the option on. A file that does not parse is skipped: mise itself
-/// reports it.
-fn configured_in(dir: &Path) -> Option<(PathBuf, bool)> {
-    mise_files(dir).into_iter().find_map(|path| {
+/// The mise configuration in `dir` whose Rust entry mise loads, and that entry.
+/// A file that does not parse is skipped: mise itself reports it.
+fn configured_in(dir: &Path, env: Env) -> Option<(PathBuf, Item)> {
+    mise_files(dir, env).into_iter().find_map(|path| {
         let doc: DocumentMut = std::fs::read_to_string(&path).ok()?.parse().ok()?;
-        rust_entry(&doc).map(|entry| (path, entry_is_on(entry)))
+        rust_entry(&doc).map(|entry| (path, entry.clone()))
     })
 }
 
-/// Whether the option is on for `dir`, from the nearest configuration with a
-/// Rust entry between `dir` and `top`.
-fn is_on(dir: &Path, top: &Path) -> bool {
-    dir.ancestors()
-        .take_while(|a| a.starts_with(top))
-        .find_map(configured_in)
-        .is_some_and(|(_, on)| on)
+/// The Rust entry that applies in `dir`, from the nearest configuration with one
+/// between `dir` and `top`.
+fn effective_entry(dir: &Path, top: &Path, env: Env) -> Option<Item> {
+    dir.ancestors().take_while(|a| a.starts_with(top)).find_map(|a| configured_in(a, env)).map(|(_, entry)| entry)
+}
+
+/// Whether the option is on for `dir`.
+fn is_on(dir: &Path, top: &Path, env: Env) -> bool {
+    effective_entry(dir, top, env).is_some_and(|entry| entry_is_on(&entry))
+}
+
+/// `text`, which has no Rust entry, with a copy of the one inherited from a
+/// parent directory. mise replaces an inherited entry whole, so an override has
+/// to carry its version and options.
+fn with_inherited(text: &str, entry: &Item) -> Result<String, String> {
+    // A fresh table: a copied one keeps its position in the file it came from.
+    let copy = |table: &Table| {
+        let mut new = Table::new();
+        for (key, value) in table.iter() {
+            new.insert(key, value.clone());
+        }
+        new
+    };
+    let entry = match entry {
+        Item::Table(table) => Item::Table(copy(table)),
+        Item::ArrayOfTables(tables) => Item::ArrayOfTables(tables.iter().map(copy).collect()),
+        other => other.clone(),
+    };
+    let mut doc: DocumentMut = text.parse().map_err(|e| format!("it is not valid TOML: {e}"))?;
+    doc.entry("tools")
+        .or_insert_with(|| Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or("its [tools] is not a table")?
+        .insert("rust", entry);
+    Ok(doc.to_string())
 }
 
 /// `text` with the option set to `on` on its Rust entry. Every other option,
@@ -355,7 +418,7 @@ pub fn cargo_route(dir: &Path) -> Option<CargoRoute> {
         return None;
     }
     let (settings, top) = settings_dir(dir);
-    if !is_on(&settings, &top) {
+    if !is_on(&settings, &top, &daily_env) {
         return None;
     }
     let route = route_from(dir, &daily_env);
@@ -374,7 +437,7 @@ fn route_from(dir: &Path, env: Env) -> Option<CargoRoute> {
         .or_else(|| {
             // mise reads the checkout's own configuration, not the main one.
             let top = dir.ancestors().find(|a| a.join(".git").exists()).unwrap_or(dir);
-            wrapper_dir(env).filter(|_| is_on(dir, top))
+            wrapper_dir(env).filter(|_| is_on(dir, top, env))
         })
         .map(|dir| CargoRoute { dir })
 }
@@ -479,17 +542,23 @@ __slashit_cargo_route
 "#;
 
 /// The `.zshenv` of a routed zsh terminal. It gives `ZDOTDIR` back before the
-/// user's own files are read, and leaves only a prompt hook behind.
+/// user's own files are read, and leaves only hooks behind. Those files add their
+/// hooks after this one, so it moves itself back to the end each time it runs:
+/// from the second prompt it runs after theirs, and before every command,
+/// including the first, it runs after their prompt hooks.
 #[cfg(unix)]
 const ZSH_ENV: &str = r#"# Written by SlashIt for the terminals of a project with the mbx integration on.
 if [[ -n "$SLASHIT_USER_ZDOTDIR" ]]; then export ZDOTDIR="$SLASHIT_USER_ZDOTDIR"; else unset ZDOTDIR; fi
 unset SLASHIT_USER_ZDOTDIR
 [[ -r "${ZDOTDIR:-$HOME}/.zshenv" ]] && . "${ZDOTDIR:-$HOME}/.zshenv"
 __slashit_cargo_route() {
+  precmd_functions=(${precmd_functions:#__slashit_cargo_route} __slashit_cargo_route)
+  preexec_functions=(${preexec_functions:#__slashit_cargo_route} __slashit_cargo_route)
   case ":$PATH" in ":$SLASHIT_CARGO_ROUTE:"*) ;; *) export PATH="$SLASHIT_CARGO_ROUTE:$PATH" ;; esac
 }
-typeset -ga precmd_functions
+typeset -ga precmd_functions preexec_functions
 precmd_functions+=(__slashit_cargo_route)
+preexec_functions+=(__slashit_cargo_route)
 "#;
 
 /// Run by fish after its configuration.
@@ -560,9 +629,11 @@ fn find_program(program: &str, env: Env) -> Option<PathBuf> {
 fn mbx_installed(env: Env) -> bool {
     usable_shim(env).is_some()
         || find_program("mbx", env).is_some()
-        || mise_data_dir(env)
-            .and_then(|d| std::fs::read_dir(d.join("installs/mr-boxington")).ok())
-            .is_some_and(|mut versions| versions.next().is_some())
+        || mise_data_dir(env).is_some_and(|d| {
+            ["mr-boxington", "mbx"].iter().any(|tool| {
+                std::fs::read_dir(d.join("installs").join(tool)).is_ok_and(|mut versions| versions.next().is_some())
+            })
+        })
 }
 
 /// Whether `dir` is a Rust project: a manifest at its root or one level down
@@ -666,7 +737,7 @@ async fn list_with(path: &Path, env: Env<'_>) -> Vec<BuildIntegration> {
         return Vec::new();
     }
     let (settings, top) = settings_dir(path);
-    let enabled = is_on(&settings, &top);
+    let enabled = is_on(&settings, &top, env);
     let unsupported = unsupported(env);
     let supported = unsupported.is_none();
     let mut blockers: Vec<String> = unsupported.into_iter().collect();
@@ -741,12 +812,12 @@ async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), S
     if on && !status.blockers.is_empty() {
         return Err(status.blockers.join("\n"));
     }
-    let (dir, _) = settings_dir(path);
+    let (dir, top) = settings_dir(path);
     let version = match toolchain_channel(&dir) {
         Some(channel) => channel,
         None => mise_rust_version(&dir, env).await.unwrap_or_else(|| "stable".to_string()),
     };
-    let Some(previous) = write_option(&dir, on, &version)? else {
+    let Some(previous) = write_option(&dir, &top, on, &version, env)? else {
         return Ok(());
     };
     // Only mise's wrapper needs this: mise adds or removes it on reshim.
@@ -765,7 +836,7 @@ async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), S
         Ok(_) if route_from(path, env).is_some() => return Ok(()),
         Ok(_) => "there is no Cargo shim or mise Cargo wrapper that a task could run".to_string(),
     };
-    previous.restore()?;
+    previous.restore().map_err(|e| format!("Turning it on failed, because {reason}. {e}"))?;
     if let Err(e) = run_mise(&dir, env, &["reshim"]).await {
         eprintln!("[build-integrations] mise reshim failed: {e}");
     }
@@ -777,10 +848,19 @@ struct Previous {
     path: PathBuf,
     /// `None` when the file did not exist.
     text: Option<String>,
+    /// What SlashIt wrote over it.
+    written: String,
 }
 
 impl Previous {
+    /// Puts the file back, unless it changed since SlashIt wrote it.
     fn restore(&self) -> Result<(), String> {
+        if std::fs::read_to_string(&self.path).ok().as_deref() != Some(self.written.as_str()) {
+            return Err(format!(
+                "{} changed after SlashIt wrote it, so the newer content was kept. Check mr_boxington there.",
+                self.path.display()
+            ));
+        }
         match &self.text {
             Some(text) => {
                 slashit_durable_fs::write_atomic(&self.path, text.as_bytes(), slashit_durable_fs::Permissions::Preserve)
@@ -794,19 +874,27 @@ impl Previous {
 }
 
 /// Records the option in the project's mise configuration in `dir`. `None` when
-/// there was nothing to turn off.
-fn write_option(dir: &Path, on: bool, version: &str) -> Result<Option<Previous>, String> {
-    let path = match configured_in(dir) {
-        Some((path, _)) => path,
-        None if !on => return Ok(None),
-        // A shared file, never a personal `*.local.toml`.
-        None => MISE_FILES
+/// there was nothing to turn off. An option inherited from a parent directory, up
+/// to `top`, is turned off by an override in `dir`, which leaves the parent's
+/// other projects as they are.
+fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Result<Option<Previous>, String> {
+    let configured = configured_in(dir, env).map(|(path, _)| path);
+    let inherited = match configured {
+        None if !on => match effective_entry(dir, top, env).filter(entry_is_on) {
+            Some(entry) => Some(entry),
+            None => return Ok(None),
+        },
+        _ => None,
+    };
+    // A new entry goes to a shared file, never a personal `*.local.toml`.
+    let path = configured.unwrap_or_else(|| {
+        MISE_FILES
             .iter()
             .filter(|name| !name.contains(".local.") && !name.ends_with('/'))
             .map(|name| dir.join(name))
             .find(|path| path.exists())
-            .unwrap_or_else(|| dir.join("mise.toml")),
-    };
+            .unwrap_or_else(|| dir.join("mise.toml"))
+    });
     // Through a symbolic link, so the link itself is kept.
     let path = path.canonicalize().unwrap_or(path);
     let describe = |e: String| format!("Could not update {}: {e}", path.display());
@@ -815,10 +903,15 @@ fn write_option(dir: &Path, on: bool, version: &str) -> Result<Option<Previous>,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(describe(e.to_string())),
     };
-    let updated = with_option(text.as_deref().unwrap_or_default(), on, version).map_err(describe)?;
+    let current = text.as_deref().unwrap_or_default();
+    let updated = match &inherited {
+        Some(entry) => with_inherited(current, entry).and_then(|base| with_option(&base, on, version)),
+        None => with_option(current, on, version),
+    }
+    .map_err(describe)?;
     slashit_durable_fs::write_atomic(&path, updated.as_bytes(), slashit_durable_fs::Permissions::Preserve)
         .map_err(|e| describe(e.to_string()))?;
-    Ok(Some(Previous { path, text }))
+    Ok(Some(Previous { path, text, written: updated }))
 }
 
 /// The toolchain a rust-toolchain file pins.

@@ -9,9 +9,16 @@ fn write(path: &Path, text: &str) {
 
 #[cfg(unix)]
 fn executable(path: &Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    write(path, text);
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::test_helpers::write_executable(path, text);
+}
+
+fn no_env(_: &str) -> Option<OsString> {
+    None
+}
+
+fn put_option(dir: &Path, on: bool) -> Option<Previous> {
+    write_option(dir, dir, on, "stable", &no_env).unwrap()
 }
 
 /// Turning on, checked to change nothing else: turning off again must give the
@@ -74,18 +81,18 @@ fn a_file_that_cannot_be_edited_is_refused() {
 fn the_option_is_written_where_the_rust_entry_is_and_off_creates_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    assert!(write_option(dir, false, "stable").unwrap().is_none());
+    assert!(put_option(dir, false).is_none());
     assert!(!dir.join("mise.toml").exists());
 
     write(&dir.join("mise.local.toml"), "[tools]\nnode = \"24\"\n");
-    assert!(write_option(dir, true, "stable").unwrap().is_some());
+    assert!(put_option(dir, true).is_some());
     assert!(!std::fs::read_to_string(dir.join("mise.local.toml")).unwrap().contains("rust"));
-    assert!(is_on(dir, dir), "a new entry goes to the shared mise.toml");
+    assert!(is_on(dir, dir, &no_env), "a new entry goes to the shared mise.toml");
 
     write(&dir.join("mise.local.toml"), "[tools]\nrust = \"1.99\"\n");
-    assert!(!is_on(dir, dir), "the more specific entry replaces the shared one");
-    write_option(dir, true, "stable").unwrap();
-    assert!(is_on(dir, dir));
+    assert!(!is_on(dir, dir, &no_env), "the more specific entry replaces the shared one");
+    put_option(dir, true);
+    assert!(is_on(dir, dir, &no_env));
 }
 
 #[test]
@@ -98,7 +105,7 @@ fn a_task_checkout_follows_the_main_checkout() {
     std::fs::create_dir_all(checkout.join("src-tauri")).unwrap();
     let on = |dir: &Path| {
         let (settings, top) = settings_dir(dir);
-        is_on(&settings, &top)
+        is_on(&settings, &top, &no_env)
     };
     assert!(!on(&checkout));
 
@@ -165,11 +172,123 @@ fn dotted_local_and_fragment_files_are_read_and_written_in_mises_order() {
     ];
     for name in ascending {
         write(&dir.join(name), off);
-        assert_eq!(configured_in(dir).unwrap().0, dir.join(name), "{name}");
-        write_option(dir, true, "stable").unwrap();
+        assert_eq!(configured_in(dir, &no_env).unwrap().0, dir.join(name), "{name}");
+        put_option(dir, true);
         assert!(std::fs::read_to_string(dir.join(name)).unwrap().contains("mr_boxington = true"), "{name}");
         write(&dir.join(name), off);
     }
+}
+
+#[test]
+fn the_files_of_mise_env_are_read_and_written_in_mises_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let env = |name: &str| (name == "MISE_ENV").then(|| OsString::from("ci, dev"));
+    // Lowest first: each one added takes over from those before it.
+    let ascending = [
+        "mise.toml",
+        ".config/mise/config.ci.toml",
+        "mise.ci.toml",
+        ".mise.ci.toml",
+        "mise.dev.toml",
+        ".mise.dev.toml",
+        ".config/mise/config.local.toml",
+        ".mise.local.toml",
+        ".config/mise/config.ci.local.toml",
+        ".mise.ci.local.toml",
+        "mise.dev.local.toml",
+        ".mise.dev.local.toml",
+    ];
+    for name in ascending {
+        write(&dir.join(name), "[tools]\nrust = \"1\"\n");
+        assert_eq!(configured_in(dir, &env).unwrap().0, dir.join(name), "{name}");
+        write_option(dir, dir, true, "stable", &env).unwrap();
+        assert!(is_on(dir, dir, &env), "{name}");
+        assert!(std::fs::read_to_string(dir.join(name)).unwrap().contains("mr_boxington = true"), "{name}");
+        write(&dir.join(name), "[tools]\nrust = \"1\"\n");
+    }
+    assert_eq!(configured_in(dir, &no_env).unwrap().0, dir.join(".mise.local.toml"));
+}
+
+#[test]
+fn turning_off_an_inherited_option_overrides_it_in_the_project_only() {
+    let cases = [
+        "[tools]\nrust = { version = \"1.99\", components = [\"clippy\"], mr_boxington = true }\n",
+        "[tools]\njj = \"1\"\n\n[tools.rust]\nversion = \"1.99\" # why\ncomponents = [\"clippy\"]\nmr_boxington = true\n",
+    ];
+    for parent in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let (top, project) = (tmp.path(), tmp.path().join("project"));
+        write(&top.join("mise.toml"), parent);
+        write(&project.join("mise.toml"), "[tools]\nnode = \"24\"\n\n[env]\nA = \"b\"\n");
+        assert!(is_on(&project, top, &no_env));
+
+        write_option(&project, top, false, "stable", &no_env).unwrap().expect("an override");
+        assert!(!is_on(&project, top, &no_env));
+        assert_eq!(std::fs::read_to_string(top.join("mise.toml")).unwrap(), parent);
+        let text = std::fs::read_to_string(project.join("mise.toml")).unwrap();
+        let doc: toml::Table = toml::from_str(&text).expect(&text);
+        assert_eq!(doc["tools"]["rust"]["version"].as_str(), Some("1.99"), "{text}");
+        assert_eq!(doc["tools"]["rust"]["components"][0].as_str(), Some("clippy"), "{text}");
+        assert_eq!(doc["tools"]["node"].as_str(), Some("24"), "{text}");
+        assert_eq!(doc["env"]["A"].as_str(), Some("b"), "{text}");
+    }
+}
+
+#[test]
+fn taking_a_write_back_keeps_a_newer_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("mise.toml");
+    for before in [Some("[tools]\nrust = \"1\"\n"), None] {
+        let _ = std::fs::remove_file(&path);
+        if let Some(text) = before {
+            write(&path, text);
+        }
+        put_option(tmp.path(), true).unwrap().restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), before);
+
+        let previous = put_option(tmp.path(), true).unwrap();
+        write(&path, "# newer\n");
+        assert!(previous.restore().unwrap_err().contains("newer content was kept"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# newer\n");
+    }
+}
+
+/// A user's `.zshrc` adds its prompt hook after SlashIt's `.zshenv` did.
+#[cfg(unix)]
+#[test]
+fn a_zsh_terminal_keeps_the_route_first_after_the_users_prompt_hooks() {
+    let Ok(zsh) = which::which("zsh") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let route = CargoRoute { dir: tmp.path().join("shim") };
+    executable(&route.dir.join("cargo"), "#!/bin/sh\n");
+    executable(&tmp.path().join("plain/cargo"), "#!/bin/sh\n");
+    write(
+        &tmp.path().join(".zshrc"),
+        "rustup_first() { PATH=\"$HOME/plain:$PATH\" }\nprecmd_functions+=(rustup_first)\n",
+    );
+    let mut terminal = portable_pty::CommandBuilder::new(&zsh);
+    terminal.env_remove("ZDOTDIR");
+    route_terminal(&mut terminal, &route, tmp.path()).unwrap();
+    let mut child = std::process::Command::new(zsh)
+        .args(["-d", "-i"])
+        .env_clear()
+        .env("HOME", tmp.path())
+        .env("PATH", terminal.get_env("PATH").unwrap())
+        .env("ZDOTDIR", terminal.get_env("ZDOTDIR").unwrap())
+        .env("SLASHIT_CARGO_ROUTE", &route.dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(b"command -v cargo\ncommand -v cargo\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let cargo = route.dir.join("cargo").display().to_string();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().collect::<Vec<_>>(), [&cargo, &cargo]);
 }
 
 #[cfg(unix)]

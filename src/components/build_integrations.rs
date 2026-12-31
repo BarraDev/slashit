@@ -41,38 +41,49 @@ pub fn BuildIntegrations(project_id: String) -> impl IntoView {
         });
     };
 
+    let any = Memo::new(move |_| !integrations.with(Vec::is_empty));
+    // The row outlives its record's changes, so it reads the current one. A
+    // derived signal, not a memo: every answer resets the checkbox, also one
+    // equal to what was there before the click.
+    let row = move |first: BuildIntegration| {
+        let id = first.id.clone();
+        let item = Signal::derive(move || {
+            integrations.with(|list| list.iter().find(|i| i.id == first.id).cloned()).unwrap_or_else(|| first.clone())
+        });
+        // On in the file, but not in effect here: neither checked nor clear.
+        let inert = move || item.with(|i| i.enabled && !i.supported);
+        let toggle_id = id.clone();
+        view! {
+            <div class="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2" data-testid=format!("build-integration-{id}")>
+                <label class="flex items-start gap-2 text-sm text-white/85">
+                    <input type="checkbox" class="mt-0.5" data-testid=format!("build-integration-{id}-toggle")
+                        prop:checked=move || item.with(|i| i.enabled) && !inert()
+                        prop:indeterminate=inert
+                        disabled=move || busy.get() || !item.with(BuildIntegration::can_toggle)
+                        on:change=move |_| toggle(toggle_id.clone(), !item.with_untracked(|i| i.enabled)) />
+                    <span>
+                        <span class="block font-medium">
+                            {move || item.with(|i| i.name.clone())}
+                            {move || item.with(|i| (!i.supported).then_some(" (unsupported here)"))}
+                        </span>
+                        <span class="block text-xs text-white/50">{move || item.with(|i| i.description.clone())}</span>
+                    </span>
+                </label>
+                {move || item.with(|i| i.blockers.iter().chain(&i.warnings).map(|text| view! {
+                    <p class="text-xs text-amber-400" data-testid="build-integration-notice">{text.clone()}</p>
+                }).collect::<Vec<_>>())}
+            </div>
+        }
+    };
+
     view! {
         {move || error.get().map(|e| view! {
             <div class="p-3 mt-6 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-sm whitespace-pre-line" data-testid="build-integrations-error">{e}</div>
         })}
-        {move || (!integrations.get().is_empty()).then(|| view! {
+        {move || any.get().then(|| view! {
             <div class="mt-6 space-y-4" data-testid="build-integrations">
                 <h2 class="text-lg font-semibold text-white/90">"Build integrations"</h2>
-                {integrations.get().into_iter().map(|item| {
-                    let id = item.id.clone();
-                    let enabled = item.enabled;
-                    let can_toggle = item.can_toggle();
-                    // On in the file, but not in effect here: neither checked nor clear.
-                    let inert = enabled && !item.supported;
-                    view! {
-                        <div class="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2" data-testid=format!("build-integration-{}", item.id)>
-                            <label class="flex items-start gap-2 text-sm text-white/85">
-                                <input type="checkbox" class="mt-0.5" data-testid=format!("build-integration-{}-toggle", item.id)
-                                    prop:checked=enabled && !inert
-                                    prop:indeterminate=inert
-                                    disabled=move || busy.get() || !can_toggle
-                                    on:change=move |_| toggle(id.clone(), !enabled) />
-                                <span>
-                                    <span class="block font-medium">{item.name}{(!item.supported).then_some(" (unsupported here)")}</span>
-                                    <span class="block text-xs text-white/50">{item.description}</span>
-                                </span>
-                            </label>
-                            {item.blockers.into_iter().chain(item.warnings).map(|text| view! {
-                                <p class="text-xs text-amber-400" data-testid="build-integration-notice">{text}</p>
-                            }).collect::<Vec<_>>()}
-                        </div>
-                    }
-                }).collect::<Vec<_>>()}
+                <For each=move || integrations.get() key=|item| item.id.clone() children=row />
             </div>
         })}
     }
