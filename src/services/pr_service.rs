@@ -276,8 +276,14 @@ pub struct PrApplyOperation {
     pub plan: Option<crate::models::task::PrReviewPlan>,
 }
 
-pub async fn get_pr_apply_operation(task_id: String) -> Result<Option<PrApplyOperation>, String> {
-    let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
+/// `watched` is the attempt being followed, so that it is still answered if it
+/// was withdrawn for having nothing to do.
+pub async fn get_pr_apply_operation(
+    task_id: String,
+    watched: Option<String>,
+) -> Result<Option<PrApplyOperation>, String> {
+    let args = serde_json::json!({ "taskId": task_id, "watched": watched });
+    let args = serde_wasm_bindgen::to_value(&args).unwrap();
     let response = invoke("get_pr_apply_operation", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }

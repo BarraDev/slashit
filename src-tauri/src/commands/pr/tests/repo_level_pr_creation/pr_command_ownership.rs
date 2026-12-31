@@ -442,10 +442,18 @@ async fn a_duplicate_or_redundant_apply_is_refused() {
         run_pr_apply(&state, task_id, plan, options, no_progress())
     };
 
+    state
+        .pr_applies
+        .begin(task_id, false, &kept)
+        .expect("earlier")
+        .finish(crate::pr_apply::PrApplyOutcome::Completed, None, None, None);
+    let earlier = state.pr_applies.get(task_id).expect("kept").attempt_id;
+
     let refusal = apply(plan.clone()).await.expect_err("nothing is owed");
     assert_eq!(refusal, NOTHING_TO_APPLY);
     let op = state.pr_applies.get(task_id).expect("kept");
-    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Failed));
+    assert_eq!(op.attempt_id, earlier);
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Completed));
     assert!(!executor.pr_helper_owns(task_id), "the lease was released");
 
     let _running = state
@@ -13016,6 +13024,122 @@ async fn a_dropped_fix_is_owed_a_push_before_the_records_say_so() {
     push_an_unrelated_commit(&worktree);
 
     assert_eq!(remote_owes_a_push(&state, task.id, &plan).await, Ok(true));
+}
+
+/// A pull request that cannot be looked up, or whose head cannot be
+/// confirmed, is not read as "nothing to push".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_pull_request_is_not_reported_as_nothing_owed() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+
+    std::fs::write(
+        claude.gh.with_file_name("pr_head.json"),
+        format!("{{\"headRefOid\":\"{}\",\"state\":\"OPEN\"}}", "0".repeat(40)),
+    )
+    .unwrap();
+    let refusal = remote_owes_a_push(&state, task.id, &plan)
+        .await
+        .expect_err("the head is not the branch tip");
+    assert!(refusal.contains("could not check"), "{refusal}");
+
+    write_executable(&claude.gh, "#!/bin/sh\necho offline >&2\nexit 1\n");
+    let refusal = remote_owes_a_push(&state, task.id, &plan)
+        .await
+        .expect_err("the lookup failed");
+    assert!(refusal.contains("offline"), "{refusal}");
+}
+
+/// A stop that arrives while Apply reads the remote saves no approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_remote_read_records_nothing() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    let mut stored = delivered.clone();
+    stored.items[0].approved = false;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+
+    // The lookup reports that it started, then takes long enough for the stop.
+    let started = tmp.path().join("lookup-started");
+    let answer = std::fs::read_to_string(&claude.gh).unwrap();
+    let slow = format!(
+        "#!/bin/sh\ncase \"$*\" in *'pr list'*) : > '{}'; sleep 2 ;; esac\n",
+        started.display()
+    );
+    write_executable(&claude.gh, &answer.replacen("#!/bin/sh\n", &slow, 1));
+
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+    };
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    let stop = async {
+        wait_until(|| started.exists()).await;
+        crate::lifecycle::end_active_ownership(running, task.id)
+            .await
+            .expect("the stop ends the Apply");
+    };
+    let (applied, ()) = tokio::join!(
+        run_pr_apply(&state, task.id, delivered, options, no_progress()),
+        stop
+    );
+
+    let refusal = applied.expect_err("cancelled");
+    assert!(refusal.starts_with("Apply was cancelled"), "{refusal}");
+    let op = state.pr_applies.get(task.id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Cancelled));
+    assert_eq!(
+        state.task.tasks.read().await[&task.id].pr_review_plan,
+        Some(stored)
+    );
+}
+
+/// Linking and refreshing a pull request write state after ending the Task's
+/// owner. Neither ends an Apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn linking_or_refreshing_a_pull_request_does_not_end_an_apply() {
+    use tauri::Manager;
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, _plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let lease = executor
+        .try_begin_pr_apply(task.id, crate::queue::PrHelperPurpose::Editing)
+        .await
+        .expect("admitted");
+    let cancelled = lease.cancel_receiver();
+    let url = task.pr_url.clone().unwrap();
+
+    match link_pr_to_task(&state, task.id, &url).await {
+        Err(PrLinkFailure::NotRecorded(why)) => {
+            assert!(why.contains(crate::queue::APPLY_OWNS_TASK), "{why}")
+        }
+        _ => panic!("the link must be refused"),
+    }
+    let app = tauri::test::mock_app();
+    app.manage(state);
+    let refusal = refresh_task_pr_state(GuiMutation::untracked(), app.state(), task.id.to_string())
+        .await
+        .expect_err("the refresh must be refused");
+    assert!(refusal.contains(crate::queue::APPLY_OWNS_TASK), "{refusal}");
+    assert!(!*cancelled.borrow(), "the Apply was not asked to end");
 }
 
 /// When the remote cannot be asked, nothing is proven and the

@@ -1570,7 +1570,8 @@ fn follow_pr_apply(
         let mut watched: Option<Uuid> = None;
         let mut failed_reads = 0;
         loop {
-            let read = get_pr_apply_operation(opening.task_id.to_string()).await;
+            let followed = watched.map(|id| id.to_string());
+            let read = get_pr_apply_operation(opening.task_id.to_string(), followed).await;
             if !dialog.shows(opening) || !dialog.show.try_get_untracked().unwrap_or(false) {
                 return;
             }

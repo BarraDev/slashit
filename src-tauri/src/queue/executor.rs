@@ -1972,6 +1972,11 @@ struct PrHelperOwner {
     kind: PrOwnerKind,
 }
 
+/// What a pull request operation is told while an Apply owns its Task.
+pub const APPLY_OWNS_TASK: &str = "review fixes are being applied to this task, so nothing was \
+                                   changed; wait for the Apply to finish, or stop the task to \
+                                   cancel it";
+
 /// Which PR flow a [`PrHelperOwner`] entry stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrOwnerKind {
@@ -9124,11 +9129,7 @@ impl TaskExecutor {
             .get(&task_id)
             .map(|owner| owner.kind);
         if owner == Some(PrOwnerKind::Apply) {
-            return Err(
-                "review fixes are being applied to this task, so nothing was changed; wait for \
-                 the Apply to finish, or stop the task to cancel it"
-                    .to_string(),
-            );
+            return Err(APPLY_OWNS_TASK.to_string());
         }
         if owner == Some(PrOwnerKind::SideEffect) {
             return Err(
@@ -9152,6 +9153,15 @@ impl TaskExecutor {
             .lock()
             .unwrap()
             .contains_key(&task_id)
+    }
+
+    /// Whether an Apply owns `task_id` now, settled as [`Self::pr_helper_owns`].
+    pub fn pr_apply_owns(&self, task_id: Uuid) -> bool {
+        self.pr_helper_handles
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .is_some_and(|owner| owner.kind == PrOwnerKind::Apply)
     }
 
     /// Insert a PR owner into `pr_helper_handles` and hand back the lease

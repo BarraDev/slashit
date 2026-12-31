@@ -69,23 +69,44 @@ pub struct PrApplyOperation {
     pub plan: Option<PrReviewPlan>,
 }
 
+#[derive(Default)]
+struct Operations {
+    latest: HashMap<Uuid, PrApplyOperation>,
+    /// The last attempt of each Task that was withdrawn, kept for a dialog
+    /// that was already following it.
+    withdrawn: HashMap<Uuid, PrApplyOperation>,
+}
+
 /// The latest Apply of each Task.
 #[derive(Clone, Default)]
-pub struct PrApplyOperations(Arc<Mutex<HashMap<Uuid, PrApplyOperation>>>);
+pub struct PrApplyOperations(Arc<Mutex<Operations>>);
 
 impl PrApplyOperations {
-    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, PrApplyOperation>> {
+    fn lock(&self) -> MutexGuard<'_, Operations> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn get(&self, task_id: Uuid) -> Option<PrApplyOperation> {
-        self.lock().get(&task_id).cloned()
+        self.lock().latest.get(&task_id).cloned()
+    }
+
+    /// [`Self::get`] for a dialog following the attempt `watched`, which is
+    /// answered with that attempt if it was withdrawn.
+    pub fn get_followed(&self, task_id: Uuid, watched: Option<Uuid>) -> Option<PrApplyOperation> {
+        let operations = self.lock();
+        operations
+            .withdrawn
+            .get(&task_id)
+            .filter(|op| watched == Some(op.attempt_id))
+            .or_else(|| operations.latest.get(&task_id))
+            .cloned()
     }
 
     pub fn is_running(&self, task_id: Uuid) -> bool {
         self.lock()
+            .latest
             .get(&task_id)
             .is_some_and(|op| op.outcome.is_none())
     }
@@ -101,12 +122,13 @@ impl PrApplyOperations {
     ) -> Result<PrApplyRun, String> {
         let mut operations = self.lock();
         if operations
+            .latest
             .get(&task_id)
             .is_some_and(|op| op.outcome.is_none())
         {
             return Err(ALREADY_RUNNING.to_string());
         }
-        operations.insert(
+        let previous = operations.latest.insert(
             task_id,
             PrApplyOperation {
                 attempt_id: Uuid::new_v4(),
@@ -125,13 +147,14 @@ impl PrApplyOperations {
         Ok(PrApplyRun {
             operations: self.clone(),
             task_id,
+            previous,
             finished: false,
         })
     }
 
     fn record(&self, task_id: Uuid, event: &PrReviewProgress) {
         let mut operations = self.lock();
-        let Some(op) = operations.get_mut(&task_id) else {
+        let Some(op) = operations.latest.get_mut(&task_id) else {
             return;
         };
         let item = match event.kind.as_str() {
@@ -166,6 +189,8 @@ pub const ALREADY_RUNNING: &str = "An Apply is already running for this Task, so
 pub struct PrApplyRun {
     operations: PrApplyOperations,
     task_id: Uuid,
+    /// The operation this one replaced.
+    previous: Option<PrApplyOperation>,
     finished: bool,
 }
 
@@ -187,6 +212,21 @@ impl PrApplyRun {
         self.finished = true;
     }
 
+    /// Ends an attempt that was refused with nothing to do: the operation it
+    /// replaced is the Task's latest again.
+    pub fn withdraw(mut self, why: String) {
+        self.close(PrApplyOutcome::Failed, Some(why), None, None);
+        self.finished = true;
+        let mut operations = self.operations.lock();
+        let attempt = match self.previous.take() {
+            Some(previous) => operations.latest.insert(self.task_id, previous),
+            None => operations.latest.remove(&self.task_id),
+        };
+        if let Some(attempt) = attempt {
+            operations.withdrawn.insert(self.task_id, attempt);
+        }
+    }
+
     fn close(
         &self,
         outcome: PrApplyOutcome,
@@ -194,7 +234,7 @@ impl PrApplyRun {
         result: Option<PrReviewApplyResult>,
         plan: Option<PrReviewPlan>,
     ) {
-        if let Some(op) = self.operations.lock().get_mut(&self.task_id) {
+        if let Some(op) = self.operations.lock().latest.get_mut(&self.task_id) {
             op.outcome = Some(outcome);
             op.error = error;
             op.result = result;
@@ -271,6 +311,26 @@ mod tests {
         let attempt = operations.get(task).expect("running").attempt_id;
         assert_ne!(attempt, done.attempt_id);
         drop(next);
+    }
+
+    #[test]
+    fn a_withdrawn_attempt_leaves_the_earlier_one_and_answers_its_follower() {
+        let operations = PrApplyOperations::default();
+        let task = Uuid::new_v4();
+        let first = operations.begin(task, false, &plan()).expect("first");
+        first.finish(PrApplyOutcome::Completed, None, None, None);
+        let earlier = operations.get(task).expect("kept").attempt_id;
+
+        let run = operations.begin(task, false, &plan()).expect("second");
+        let attempt = operations.get(task).expect("running").attempt_id;
+        run.withdraw("nothing to do".to_string());
+
+        assert_eq!(operations.get(task).expect("kept").attempt_id, earlier);
+        let followed = operations.get_followed(task, Some(attempt)).expect("told");
+        assert_eq!(followed.attempt_id, attempt);
+        assert_eq!(followed.outcome, Some(PrApplyOutcome::Failed));
+        let other = operations.get_followed(task, None).expect("kept");
+        assert_eq!(other.attempt_id, earlier);
     }
 
     #[test]

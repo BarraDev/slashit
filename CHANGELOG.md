@@ -13,8 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   completed, cancelled, failed or unknown). Other pull request operations on
   that Task are refused until it ends; stopping the Task still cancels it. When
   no approved fix needs to be made, committed or pushed, Apply only records new
-  approvals, and is refused if there are none. The operation status is not kept
-  across a SlashIt restart.
+  approvals, and is refused if there are none; that refusal leaves the previous
+  Apply's status in place. With Auto-push on, Apply is also refused when the
+  pull request cannot be checked for a fix still waiting to be pushed. The
+  operation status is not kept across a SlashIt restart.
 - On Linux, SlashIt now reports the loss of the window's WebKit renderer
   process: a native notice outside the window, and one event in
   `logs/renderer.jsonl` in SlashIt's data directory. It does not reload,

@@ -2115,9 +2115,10 @@ pub struct PrApplyResponse {
 pub async fn get_pr_apply_operation(
     state: tauri::State<'_, crate::AppState>,
     task_id: String,
+    watched: Option<Uuid>,
 ) -> Result<Option<crate::pr_apply::PrApplyOperation>, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
-    Ok(state.pr_applies.get(task_uuid))
+    Ok(state.pr_applies.get_followed(task_uuid, watched))
 }
 
 /// Runs one Apply as an operation of `state`: it holds the Task's PR helper
@@ -2161,6 +2162,11 @@ async fn run_pr_apply(
         Err(error) => return Err(finish_failed_apply(run, *cancel_rx.borrow(), error)),
     };
     if !owes_work {
+        // A stop that arrived while the remote was read saves nothing.
+        if *cancel_rx.borrow() {
+            let why = "no approval was saved".to_string();
+            return Err(finish_failed_apply(run, true, why));
+        }
         match record_approvals(state, task_uuid, plan).await {
             Ok(saved) => run.finish(
                 crate::pr_apply::PrApplyOutcome::Completed,
@@ -2168,6 +2174,11 @@ async fn run_pr_apply(
                 None,
                 Some(saved),
             ),
+            // A redundant request says nothing about the Apply before it.
+            Err(error) if error == NOTHING_TO_APPLY && !*cancel_rx.borrow() => {
+                run.withdraw(error.clone());
+                return Err(error);
+            }
             Err(error) => return Err(finish_failed_apply(run, *cancel_rx.borrow(), error)),
         }
         return Ok(PrApplyResponse {
@@ -2323,7 +2334,8 @@ async fn record_approvals(
 /// Whether reading the pull request's branch shows a committed fix owed a push
 /// that the plan's records do not: a force-push can drop one already seen
 /// there. A branch that cannot be fetched counts as owing, and the Apply then
-/// makes its own check.
+/// makes its own check. A read that cannot verify the pull request or its head
+/// is an error, never "nothing owed".
 async fn remote_owes_a_push(
     state: &crate::AppState,
     task_uuid: Uuid,
@@ -2339,8 +2351,17 @@ async fn remote_owes_a_push(
     let task = state.task.tasks.read().await.get(&task_uuid).cloned();
     let task = task.ok_or("Task not found")?;
     let mut read = plan.clone();
-    read_pull_request_fixes(&working_dir, &task, &mut read, None).await;
-    Ok(read.apply_owes_work(true))
+    let outcome = read_pull_request_fixes(&working_dir, &task, &mut read, None).await;
+    if read.apply_owes_work(true) {
+        return Ok(true);
+    }
+    match outcome.refusal {
+        Some(why) => Err(format!(
+            "could not check whether a committed fix is still waiting to be pushed, so nothing \
+             was run or saved: {why} Try again, or turn Auto-push off to only record approvals."
+        )),
+        None => Ok(false),
+    }
 }
 
 const NOTHING_TO_APPLY: &str = "Every approved fix is already recorded, made and committed, and \
@@ -7556,6 +7577,21 @@ async fn reserve_task_admitted_as(
     Ok(Some(reservation))
 }
 
+/// Ends the Task's active owner before a pull request state is written, except
+/// an Apply: only stopping or moving the Task cancels one. The caller holds the
+/// Task's lifecycle lease.
+async fn end_ownership_unless_applying(
+    state: &crate::AppState,
+    task_id: Uuid,
+) -> Result<(), String> {
+    let executor = state.executor.get();
+    if executor.is_some_and(|e| e.pr_apply_owns(task_id)) {
+        return Err(crate::queue::APPLY_OWNS_TASK.to_string());
+    }
+    let running = executor.map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
+    crate::lifecycle::end_active_ownership(running, task_id).await
+}
+
 /// [`reserve_task_for_pr_side_effect`] for the restack's own Resume and
 /// Discard, which are the one thing allowed to act on a task whose restack is
 /// unfinished.
@@ -11268,11 +11304,7 @@ async fn link_pr_to_task_reserved(
                 ) == PrObservationEffect::RecordsStateOnly
             });
     if !pinned && !held && ends_owner {
-        let running = state
-            .executor
-            .get()
-            .map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
-        crate::lifecycle::end_active_ownership(running, task_uuid)
+        end_ownership_unless_applying(state, task_uuid)
             .await
             .map_err(PrLinkFailure::NotRecorded)?;
     }
@@ -11898,11 +11930,7 @@ pub async fn refresh_task_pr_state(
                 ) == PrObservationEffect::RecordsStateOnly
             });
     if !pinned && !held && !holding {
-        let running = state
-            .executor
-            .get()
-            .map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
-        crate::lifecycle::end_active_ownership(running, task_uuid)
+        end_ownership_unless_applying(&state, task_uuid)
             .await
             .map_err(|e| format!("recording the pull request state failed: {e}"))?;
     }
