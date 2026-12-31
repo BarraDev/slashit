@@ -129,7 +129,7 @@ async fn applied(driver: &WebDriver, agent: &FakeAgent, executed: &ExecutedTask,
 
     dismiss_toasts(driver).await?;
     open_dialog(driver, executed).await?;
-    await_text(driver, APPLY, |t| t.contains("Nothing to apply"), "the finished Apply").await?;
+    await_text(driver, APPLY, |t| t.contains("No fixes to apply"), "the finished Apply").await?;
     if count(driver, ERROR).await? != 0 {
         bail!("a completed Apply shows an error: {:?}", text_of(driver, ERROR).await?);
     }
@@ -142,8 +142,22 @@ async fn applied(driver: &WebDriver, agent: &FakeAgent, executed: &ExecutedTask,
     if !fixed {
         bail!("the stored plan does not record the committed fix: {plan}");
     }
+    // A request the button cannot make is refused by the backend as well.
+    let refused = ui::invoke_expecting_refusal(
+        driver,
+        "address_pr_review",
+        json!({
+            "taskId": executed.id,
+            "plan": plan,
+            "options": { "auto_push": false, "dry_run": false },
+        }),
+    )
+    .await?;
+    if !refused.contains("nothing was run") {
+        bail!("an Apply with nothing to do was refused for another reason: {refused}");
+    }
     if work_runs(agent)? != runs_before + 1 {
-        bail!("reading the outcome ran another fix agent");
+        bail!("a finished Apply ran another fix agent");
     }
     Ok(())
 }

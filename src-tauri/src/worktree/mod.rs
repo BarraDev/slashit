@@ -13,6 +13,7 @@ mod ownership;
 pub mod project_base;
 pub mod readiness;
 pub mod remote_head;
+pub(crate) mod remote_read;
 mod registry_lock;
 pub mod restack;
 pub mod vcs;

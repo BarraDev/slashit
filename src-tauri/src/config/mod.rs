@@ -6,6 +6,7 @@
 
 pub mod conversations;
 pub mod features;
+mod fix_attribution;
 pub mod migration;
 pub mod paths;
 pub mod queue;
@@ -13,6 +14,8 @@ pub mod storage;
 pub mod updates;
 pub mod workspace_registry;
 
+#[cfg(test)]
+pub(crate) mod fix_attribution_tests;
 #[cfg(test)]
 mod task_board_schema_tests;
 

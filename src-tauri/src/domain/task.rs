@@ -1505,11 +1505,56 @@ impl Task {
     /// request request whose outcome is unknown) has not delivered anything,
     /// so Done would claim it did. Merged deliveries finish through Rule D or
     /// reconciliation; a pull request closed unmerged is closed through
-    /// `close_task_without_delivery`. Other columns, and local completion
-    /// (which reaches Done from Human Review), are not judged here.
+    /// `close_task_without_delivery`.
+    ///
+    /// A held merge refuses from every column but Done: it did merge, and moving
+    /// the Task elsewhere first resolves nothing. Outside PR Created nothing
+    /// else is judged here: closing without merging, once confirmed, and local
+    /// completion stay open for a Task that is not held.
     pub fn done_move_refusal(&self) -> Option<String> {
-        if self.status != TaskStatus::PrCreated {
-            return None;
+        // A recorded merge does not prove verified delivery while the hold
+        // that says the merged evidence disagrees is still unresolved. A hold
+        // for another linked pull request does not hold one that has not merged.
+        // It refuses beside a recorded merge, because the one record may have
+        // replaced the authoritative pull request's own hold. Unlinking the pull
+        // request verifies nothing, so the hold also stands when none is linked.
+        let linked = self.authoritative_pr_url();
+        let held = self.merged_delivery_hold.as_ref().is_some_and(|hold| {
+            self.pr_recorded_merged()
+                || linked.is_none_or(|url| crate::pr_status::same_pr_url(&hold.pr_url, url))
+        });
+        // Reconciliation and acknowledgment both act on the linked pull request.
+        let relink = match &self.merged_delivery_hold {
+            Some(hold) if linked.is_none() => {
+                format!("No pull request is linked now, so link {} again first. ", hold.pr_url)
+            }
+            _ => String::new(),
+        };
+        match self.status {
+            TaskStatus::Done => return None,
+            // The pull request merged, so neither waiting for the merge nor
+            // closing without delivery can finish a held Task.
+            TaskStatus::PrCreated | TaskStatus::HumanReview if held => {
+                return Some(format!(
+                    "This Task's delivery is not resolved: its pull request merged, but the merged \
+                     delivery is held unverified. {relink}Use Reconcile merged delivery, or preview its \
+                     acknowledgment if the merged head moved on after the approval. Both need a \
+                     current approval, which is given in Human Review: if the Task has none, \
+                     review and approve it there first. Nothing was changed."
+                ))
+            }
+            TaskStatus::PrCreated => {}
+            // Reconciliation and acknowledgment need Human Review (or PR
+            // Created) and a current approval, which leaving review withdrew.
+            _ if held => {
+                return Some(format!(
+                    "This Task's delivery is not resolved: its pull request merged, but the merged \
+                     delivery is held unverified. {relink}Move the Task back to Human Review and approve \
+                     it, then use Reconcile merged delivery or preview its acknowledgment. Nothing \
+                     was changed."
+                ))
+            }
+            _ => return None,
         }
         let unsettled = self.pr_create_unconfirmed.is_some()
             || self
@@ -1517,10 +1562,7 @@ impl Task {
                 .as_ref()
                 .is_some_and(|p| p.needs_reconciliation());
         let unresolved_pr = self.authoritative_pr_url().is_some() && !self.pr_recorded_merged();
-        // A recorded merge does not prove verified delivery while the hold
-        // that says the merged evidence disagrees is still unresolved.
-        let held = self.merged_delivery_hold.is_some();
-        (unsettled || unresolved_pr || held).then(|| {
+        (unsettled || unresolved_pr).then(|| {
             "This Task's delivery is not resolved: its authoritative pull request is not recorded as merged, or a \
              merged delivery is held unverified. Done would claim a delivery that did not happen. Wait for the merge, reconcile a \
              merged delivery, or close the Task without delivery with a reason. Nothing was \
@@ -1868,6 +1910,12 @@ pub struct PrReviewPlan {
     pub pr_url: String,
     pub review_decision: Option<String>,
     pub comments: Vec<PrReviewComment>,
+    /// Severity and review status of every reviewer finding the last analysis
+    /// read, also the ones in resolved or outdated threads, which are not in
+    /// `comments` and are not triaged. The board never stores it under this
+    /// name; see `config/fix_attribution.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<PrReviewFinding>,
     pub items: Vec<PrReviewItem>,
     /// Raw model output, preserved for fallback display when JSON parsing fails.
     pub raw_plan: String,
@@ -1879,6 +1927,19 @@ pub struct PrReviewPlan {
     /// [`PrReviewPlan::fixed_content_is_current`] for what that means.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_content: Vec<FixedContent>,
+    /// Every unpublished commit that was found again after its record was lost (see
+    /// [`PrReviewItem::fix_commit_recovered`]). It belongs to the branch, not to an
+    /// item: an edited comment, a new analysis or a fix made again drops the
+    /// item's `fix_commit`, and the commit is still under everything made after
+    /// it. Auto-push pushes no commit above one of these that the linked pull
+    /// request does not hold. Only
+    /// the backend writes it, and every save keeps what the stored plan holds, so
+    /// a copy without it cannot release the hold. A commit the branch lost stays held:
+    /// the branch can be put back on it. Only a read that finds the commit
+    /// in the linked pull request's head releases it ([`PrReviewPlan::release_recovered_commits`]).
+    /// The board never stores it under this name; see `config/fix_attribution.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered_commits: Vec<String>,
     /// The pull request's head commit when this plan was analyzed. Apply
     /// refuses unless the head is still this commit. `None` for every plan
     /// saved before it was recorded: such a plan is unknown and must be
@@ -1936,6 +1997,27 @@ pub struct FixedContent {
 }
 
 impl PrReviewItem {
+    /// Whether Apply has something to do for this item. The rule is
+    /// [`slashit_review_content::needs_apply`], which the frontend uses too.
+    pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
+        slashit_review_content::needs_apply(
+            &slashit_review_content::FixRecord {
+                approved_fix: self.approved && matches!(self.decision, PrReviewDecision::Fix),
+                done: self.fix_done,
+                has_effect: self.fix_effect.is_some(),
+                has_commit: self.fix_commit.is_some(),
+                uncommitted: self.fix_uncommitted,
+                unproven_on_pr: self.fix_unproven_on_pr,
+                commit_off_branch: self.fix_commit_off_branch,
+                commit_recovered: self.fix_commit_recovered,
+                reply_posted: self.reply_posted,
+            },
+            auto_push,
+            dry_run,
+            remake,
+        )
+    }
+
     /// The one fix instruction every consumer uses: the Human's override when
     /// it has text, otherwise the analysis's original proposal.
     pub fn effective_proposed_change(&self) -> &str {
@@ -1947,6 +2029,39 @@ impl PrReviewItem {
 }
 
 impl PrReviewPlan {
+    /// Keep holding every recovered commit `prior` names, on the plan or on one
+    /// of its items.
+    pub fn keep_recovered_commits_of(&mut self, prior: &PrReviewPlan) {
+        for commit in prior.held_recovered_commits() {
+            if !self.recovered_commits.contains(&commit) {
+                self.recovered_commits.push(commit);
+            }
+        }
+    }
+
+    /// Stop holding the commits in `published`, which the linked pull request holds: a
+    /// person published them, so there is nothing left to hold back.
+    pub fn release_recovered_commits(&mut self, published: &[String]) {
+        self.recovered_commits.retain(|c| !published.contains(c));
+        for item in &mut self.items {
+            if item.fix_commit.as_ref().is_some_and(|c| published.contains(c)) {
+                item.fix_commit_recovered = false;
+            }
+        }
+    }
+
+    /// The commits [`PrReviewPlan::recovered_commits`] holds, and those only an
+    /// item names.
+    pub fn held_recovered_commits(&self) -> Vec<String> {
+        let mut held = self.recovered_commits.clone();
+        for item in self.items.iter().filter(|i| i.fix_commit_recovered) {
+            if let Some(commit) = item.fix_commit.as_ref().filter(|c| !held.contains(c)) {
+                held.push(commit.clone());
+            }
+        }
+        held
+    }
+
     /// The stored comment `comment_id` names, only when that number is unique
     /// in the plan. The analysis withholds a number that two comments share,
     /// but a legacy plan can still hold one, and a number shared by comments
@@ -2036,20 +2151,16 @@ impl PrReviewPlan {
         )
     }
 
-    /// Whether a real Apply of this plan would do anything: make an approved
-    /// fix, commit one, or (with `auto_push`) push one not yet seen on the
-    /// pull request's branch. Read from the persisted completion and delivery
-    /// records, so call it after the lifecycle backfill.
-    pub fn apply_owes_work(&self, auto_push: bool) -> bool {
-        self.items
-            .iter()
-            .filter(|i| i.approved && matches!(i.decision, PrReviewDecision::Fix))
-            .any(|i| {
-                !i.fix_done
-                    || (i.fix_effect.is_none() && !i.reply_posted)
-                    || (i.fix_effect.is_some() && i.fix_commit.is_none())
-                    || (auto_push && i.fix_commit.is_some() && i.fix_uncommitted)
-            })
+    /// The completed fix of item `idx` is about to be made again, so it is not done.
+    /// The last Apply stops naming it too, or
+    /// [`PrReviewPlan::backfill_lifecycle_from_last_apply`] would read a fix that
+    /// failed or was interrupted as the completed one after a restart. What is
+    /// recorded of the earlier fix's commit and effect stays.
+    pub fn withdraw_fix(&mut self, idx: usize) {
+        self.items[idx].fix_done = false;
+        if let (Some(id), Some(last)) = (self.items[idx].comment_id, self.last_apply.as_mut()) {
+            last.fixed_ids.retain(|fixed| *fixed != id);
+        }
     }
 
     /// Derive per-item `fix_done` and `reply_posted` from the persisted
@@ -2165,6 +2276,32 @@ impl PrReviewComment {
     }
 }
 
+/// One reviewer finding as GitHub showed it when it was read. `resolved` and
+/// `outdated` describe the thread of an inline comment and are not evidence that
+/// anything was corrected. A finding with neither is current.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrReviewFinding {
+    pub comment_id: Option<u64>,
+    pub kind: PrCommentKind,
+    pub author: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The severity the reviewer wrote in the comment, in its own word. `None`
+    /// when it states none: GitHub has no severity of its own, and none is
+    /// guessed.
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub outdated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrCommentKind {
@@ -2229,6 +2366,31 @@ pub struct PrReviewItem {
     /// fix was made from; this records which commit holds the fix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_commit: Option<String>,
+    /// True when `fix_commit` was found again in the branch's history after its
+    /// record was lost. That proves which commit holds the fix, not that the
+    /// history under it may be published, so Auto-push never pushes it: only a
+    /// person's explicit Publish to PR does. It is set and cleared together
+    /// with `fix_commit`; the hold itself outlives both, in
+    /// [`PrReviewPlan::recovered_commits`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_recovered: bool,
+    /// True when the last read of the pull request found `fix_commit` on its
+    /// branch but could not find the fix's change there: it was reverted or
+    /// overwritten since, or another edit beside it makes its position
+    /// ambiguous. It is no delivery, so `fix_uncommitted` stays set and no reply
+    /// may claim the fix. It also is no pending work: there is nothing left to
+    /// commit or push. It describes `fix_commit` and is cleared with it, and only a
+    /// remote that was read changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_unproven_on_pr: bool,
+    /// True when the last read of the pull request found `fix_commit` neither on its
+    /// branch nor on the task branch: it was amended or rebased away, so no
+    /// push of the branch can deliver it. The change itself may still be on the branch in
+    /// another commit, so the fix is made again only on request. The evidence is
+    /// kept, because the branch can be put back. It describes `fix_commit` and is
+    /// cleared with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_commit_off_branch: bool,
     /// What this item's fix agent changed in the checkout: the trees before
     /// and after its run. It is the evidence behind every claim that the fix
     /// is delivered, so it is kept for as long as the item stands behind a
@@ -2237,12 +2399,12 @@ pub struct PrReviewItem {
     /// remote branch as refreshed at that moment (a later commit may have
     /// overwritten or reverted it, whatever the ancestry says). The change is
     /// found by its content, not its path, so later unrelated edits keep the
-    /// proof, including edits to other parts of the same file. An overlapping
-    /// edit removes it, and so does one that merely moves the hunk, such as a
-    /// line inserted above it: the change must still sit where it was made.
+    /// proof, including edits to other parts of the same file that move the
+    /// change's lines down or up. An edit that overlaps the change or its
+    /// immediate context removes it.
     /// A false negative is acceptable and a false positive is not. The trees
     /// are ordinary unreferenced Git objects, so once Git prunes them the
-    /// proof is unavailable and the fix is made again.
+    /// proof is unavailable and the fix counts as unproven.
     ///
     /// It is dropped when no commit can carry it: a commit or a finding of
     /// nothing to commit weighed it and it was not there, or the remote
@@ -2306,10 +2468,19 @@ impl PrReviewItem {
     /// or without a commit named: every fix a build from before #96 saved, an
     /// agent that changed nothing, and a fix whose change was found missing
     /// from the commit that took the checkout. Nothing can prove it reached
-    /// the pull request, so it never gets a reply; an Apply makes it again
-    /// once, rather than leaving it stuck.
+    /// the pull request, so it never gets a reply. An Apply makes it again
+    /// only when a person asks for that (`remake_unproven`), because the fix
+    /// may already be in the branch.
     pub fn fix_has_no_provenance(&self) -> bool {
         self.fix_done && self.fix_effect.is_none()
+    }
+
+    /// Whether an Apply asked to (`remake_unproven`) makes this completed fix
+    /// again: nothing can prove it, its commit is on the pull request and its
+    /// change was not found there, or the task branch no longer has its commit. An answered fix is never made again.
+    pub fn fix_may_be_remade(&self) -> bool {
+        !self.reply_posted
+            && (self.fix_has_no_provenance() || (self.fix_done && (self.fix_unproven_on_pr || self.fix_commit_off_branch)))
     }
 }
 
@@ -4647,5 +4818,92 @@ mod tests {
             !written.contains("local_integration"),
             "an absent record is not written"
         );
+    }
+
+    #[test]
+    fn a_held_merge_refuses_done_from_every_other_column() {
+        for status in [
+            TaskStatus::Backlog,
+            TaskStatus::Queue,
+            TaskStatus::InProgress,
+            TaskStatus::AiReview,
+            TaskStatus::HumanReview,
+            TaskStatus::PrCreated,
+            TaskStatus::Error,
+            TaskStatus::Done,
+        ] {
+            let mut task = crate::test_helpers::create_test_task_full("held", Uuid::new_v4(), status.clone(), 0);
+            assert_eq!(task.done_move_refusal(), None, "{status:?}: not held");
+            task.pr_url = Some("https://github.com/o/r/pull/9".into());
+            task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            let refusal = task.done_move_refusal();
+            assert_eq!(refusal.is_some(), status != TaskStatus::Done, "{status:?}");
+            let in_review = matches!(status, TaskStatus::PrCreated | TaskStatus::HumanReview);
+            if let Some(refusal) = refusal {
+                assert!(refusal.contains("Reconcile merged delivery"), "{status:?}: {refusal}");
+                assert!(refusal.contains("acknowledgment"), "{status:?}: {refusal}");
+                assert_eq!(refusal.contains("back to Human Review and approve"), !in_review, "{status:?}: {refusal}");
+                // Approval happens only in Human Review, never in PR Created.
+                assert!(refusal.contains("Human Review"), "{status:?}: {refusal}");
+                assert_eq!(refusal.contains("approval, which is given in Human Review"), in_review, "{status:?}: {refusal}");
+                // Neither can finish a pull request that already merged.
+                assert!(!refusal.contains("Wait for the merge"), "{status:?}: {refusal}");
+                assert!(!refusal.contains("without delivery"), "{status:?}: {refusal}");
+                assert!(!refusal.contains("No pull request is linked"), "{status:?}: {refusal}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hold_refuses_done_when_no_pull_request_is_linked() {
+        for status in [TaskStatus::PrCreated, TaskStatus::HumanReview, TaskStatus::Backlog] {
+            let mut task = crate::test_helpers::create_test_task_full("unlinked", Uuid::new_v4(), status.clone(), 0);
+            task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            let refusal = task.done_move_refusal().expect("unverified");
+            assert!(refusal.contains("link https://github.com/o/r/pull/9 again first"), "{status:?}: {refusal}");
+            assert!(refusal.contains("Reconcile merged delivery"), "{status:?}: {refusal}");
+        }
+    }
+
+    #[test]
+    fn a_hold_for_another_pull_request_refuses_done_only_beside_a_recorded_merge() {
+        let held_elsewhere = |status, state: &str| {
+            let mut task = crate::test_helpers::create_test_task_full("relinked", Uuid::new_v4(), status, 0);
+            let url = "https://github.com/o/r/pull/10".to_string();
+            task.pr_url = Some(url.clone());
+            task.external_refs.push(ExternalRef::GithubPr {
+                url,
+                number: 10,
+                repo: "o/r".into(),
+                state: Some(state.into()),
+                merge_commit: None,
+            });
+            task.merged_delivery_hold = Some(crate::domain::publication::MergedDeliveryHold {
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                head_oid: "2".repeat(40),
+                merge_commit: "3".repeat(40),
+                message: "held".into(),
+            });
+            task
+        };
+        // The current pull request is open: it did not merge, and nothing says so.
+        assert_eq!(held_elsewhere(TaskStatus::HumanReview, "OPEN").done_move_refusal(), None);
+        let open = held_elsewhere(TaskStatus::PrCreated, "OPEN").done_move_refusal().expect("not delivered");
+        assert!(open.contains("Wait for the merge"), "{open}");
+        // It merged too, and its own hold may have been replaced by this one.
+        for status in [TaskStatus::HumanReview, TaskStatus::PrCreated, TaskStatus::Backlog] {
+            let merged = held_elsewhere(status, "MERGED").done_move_refusal().expect("unverified");
+            assert!(merged.contains("Reconcile merged delivery"), "{merged}");
+        }
     }
 }

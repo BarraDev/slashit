@@ -223,6 +223,10 @@ pub struct AddressPrReviewOptions {
     pub auto_push: bool,
     #[serde(default)]
     pub dry_run: bool,
+    /// Make completed fixes that no commit can be shown to carry again. Only
+    /// the person asks for it; Apply never repeats them by itself.
+    #[serde(default)]
+    pub remake_unproven: bool,
 }
 
 pub async fn address_pr_review(
@@ -442,11 +446,41 @@ pub async fn sync_pr_review_replies(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
-/// The lifecycle stage of each approved Fix, read now. Read-only: it changes no
-/// record, and only `sync_pr_review_replies` posts.
-pub async fn get_pr_reply_stages(task_id: String) -> Result<Vec<FixReplyStage>, String> {
+/// A fix a read found on the pull request, and the commit it was found in.
+/// Mirrors `commands::pr::VerifiedFix`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct VerifiedFix {
+    pub comment_id: Option<u64>,
+    pub commit: String,
+}
+
+/// The stored plan after a reconciliation, and each approved Fix's stage as the
+/// same read showed it. Mirrors `commands::pr::ReconciledPrReview`.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ReconciledPrReview {
+    pub plan: crate::models::task::PrReviewPlan,
+    pub reply_stages: Vec<FixReplyStage>,
+    /// The fixes this read itself found on the pull request.
+    pub verified: Vec<VerifiedFix>,
+    /// Why the pull request could not be checked. `plan` then holds what an
+    /// earlier check recorded.
+    pub refusal: Option<String>,
+    /// Which fix commits the Task's publication record is also about.
+    #[serde(default)]
+    pub publication_history: Option<crate::models::task::PublicationHistory>,
+    /// Auto-push would push none of the committed fixes, and applying again does not
+    /// change that: the Task awaits its Human Review decision, or the commit it would
+    /// push is one only a person may publish.
+    #[serde(default)]
+    pub auto_push_held: bool,
+}
+
+/// Makes the stored plan agree with the task branch and the pull request as they
+/// are now. It runs no agent and commits, pushes and posts nothing. `None` when
+/// the Task has no plan for its pull request.
+pub async fn reconcile_pr_review_fixes(task_id: String) -> Result<Option<ReconciledPrReview>, String> {
     let args = serde_wasm_bindgen::to_value(&serde_json::json!({ "taskId": task_id })).unwrap();
-    let response = invoke("get_pr_reply_stages", args).await?;
+    let response = invoke("reconcile_pr_review_fixes", args).await?;
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
@@ -499,6 +533,7 @@ pub struct EvolvedAcknowledgment {
     #[serde(default)]
     pub checkout_ref: Option<String>,
     pub assessment_version: String,
+    pub approved_paths_version: String,
 }
 
 /// The Git evidence that controls the gate.
@@ -511,6 +546,34 @@ pub struct DeliveryProof {
     pub common_base: Option<String>,
     pub real_parent: Option<String>,
     pub composed_tree: Option<String>,
+    #[serde(default)]
+    pub approved_paths: Vec<PathEvolution>,
+}
+
+/// A commit that changed an approved path after the approval.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LaterChange {
+    pub commit: String,
+    /// `base_branch`, `integration`, `task_branch` or `undetermined`.
+    pub origin: String,
+}
+
+/// What the merge holds of an approved path that later commits changed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct PathEvolution {
+    pub path: String,
+    pub back_to_task_base: bool,
+    /// The approved file mode, when the merge has another.
+    #[serde(default)]
+    pub lost_mode: Option<String>,
+    pub added_lines: u32,
+    pub added_lines_present: u32,
+    pub removed_lines: u32,
+    pub removed_lines_present: u32,
+    pub changes: Vec<LaterChange>,
+    /// Why the reviewer says a follow-up deleted this added file on purpose.
+    #[serde(default)]
+    pub intentional_removal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -524,7 +587,16 @@ pub struct AssessedItem {
     pub effective: String,
 }
 
-/// The reviewer's functional assessment. It informs; it never gates.
+/// The reviewer's statement that deleting approved files was intentional.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct IntentionalRemoval {
+    pub paths: Vec<String>,
+    pub explanation: String,
+    pub evidence: Vec<String>,
+}
+
+/// The reviewer's functional assessment. It informs; the backend lets it gate
+/// only the deletion of a file the approval added.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct FunctionalAssessment {
     /// `nothing_reported_left_out`, `do_not_close_silently` or `not_verified`.
@@ -532,6 +604,8 @@ pub struct FunctionalAssessment {
     pub unavailable: Option<String>,
     pub author: Option<String>,
     pub items: Vec<AssessedItem>,
+    #[serde(default)]
+    pub intentional_removals: Vec<IntentionalRemoval>,
 }
 
 /// What the backend verified about an evolved merge, shown before the person
@@ -702,6 +776,7 @@ mod tests {
         let options: AddressPrReviewOptions = serde_json::from_str("{}").unwrap();
         assert!(!options.auto_push);
         assert!(!options.dry_run);
+        assert!(!options.remake_unproven);
     }
 
     #[test]

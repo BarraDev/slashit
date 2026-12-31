@@ -30,17 +30,21 @@ pub enum ResidueState {
     Correcting,
     /// A run owns the checkout, but it is not the fix (for example a PR review analysis).
     RunActive,
+    /// Fixes for PR comments succeeded and only their commit is missing. No run owns the checkout.
+    AwaitingCommit,
     /// No run owns the checkout: the fix was interrupted or its result is uncertain.
     Residue,
 }
 
 /// The residue's state from whether a run is live and the Task's phase. Resolve
-/// is offered only in [`ResidueState::Residue`]: the backend refuses it while
-/// the Task is running.
-pub fn residue_state(running: bool, phase: &TaskPhase) -> ResidueState {
+/// is offered once no run owns the checkout: the backend refuses it while
+/// the Task is running, and uncommitted fixes that succeeded are committed by
+/// Apply, not resolved away.
+pub fn residue_state(running: bool, phase: &TaskPhase, awaiting_commit: bool) -> ResidueState {
     match (running, phase) {
         (true, TaskPhase::QaFixing) => ResidueState::Correcting,
         (true, _) => ResidueState::RunActive,
+        (false, _) if awaiting_commit => ResidueState::AwaitingCommit,
         (false, _) => ResidueState::Residue,
     }
 }
@@ -60,9 +64,10 @@ pub fn ReviewFixRecoveryPanel(
     let reference_missing = move || task.get().is_some_and(|t| t.worktree_path.is_none());
     // An AI Review fix that is running now edits the checkout itself; the record
     // is only residue once no run owns it.
-    let state = move || residue_state(running.get(), &task.get().map(|t| t.phase).unwrap_or(TaskPhase::Idle));
+    let state = move || residue_state(running.get(), &task.get().map(|t| t.phase).unwrap_or(TaskPhase::Idle), record().is_some_and(|r| r.apply_scope && r.awaiting_commit));
     let correcting = move || state() == ResidueState::Correcting;
-    let resolvable = move || state() == ResidueState::Residue;
+    let resolvable = move || matches!(state(), ResidueState::Residue | ResidueState::AwaitingCommit);
+    let pr_fix = move || record().is_some_and(|r| r.apply_scope);
 
     let resolve = move |_| {
         let Some(attempt_id) = record().map(|r| r.attempt_id) else {
@@ -98,12 +103,16 @@ pub fn ReviewFixRecoveryPanel(
 
     view! {
         {move || record().map(|r| view! {
-            <section data-testid="review-fix-recovery" data-state=move || match state() { ResidueState::Correcting => "correcting", ResidueState::RunActive => "run-active", ResidueState::Residue => "residue" } class="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3 space-y-2">
+            <section data-testid="review-fix-recovery" data-state=move || match state() { ResidueState::Correcting => "correcting", ResidueState::RunActive => "run-active", ResidueState::AwaitingCommit => "awaiting-commit", ResidueState::Residue => "residue" } class="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3 space-y-2">
                 <h3 class="text-xs font-semibold uppercase tracking-wide text-amber-200">
                     {move || if correcting() {
                         "AI correction in progress"
+                    } else if state() == ResidueState::RunActive && pr_fix() {
+                        "PR comment fixes protected while a run is active"
                     } else if state() == ResidueState::RunActive {
                         "Fix unresolved, while a run is active"
+                    } else if state() == ResidueState::AwaitingCommit {
+                        "Fixes made, not committed"
                     } else {
                         "Fix unresolved"
                     }}
@@ -111,6 +120,10 @@ pub fn ReviewFixRecoveryPanel(
                 <p class="text-sm text-amber-100/90">
                     {move || if correcting() {
                         "An AI Review fix is editing this Task Checkout now. Its record stays until the run ends. SlashIt is not committing, pushing or removing anything meanwhile."
+                    } else if state() == ResidueState::RunActive && pr_fix() {
+                        "A run owns this Task Checkout. While PR comment fixes are being applied, this record protects their edits and clears when their commit is made. If it is still here after the run ends, it can be resolved then."
+                    } else if state() == ResidueState::AwaitingCommit {
+                        "The fixes for the PR comments succeeded, but no commit holds them yet. Apply in PR Comment Review commits them without making them again. Resolve is only for edits you removed or committed yourself."
                     } else if state() == ResidueState::RunActive {
                         "A run owns this Task Checkout, so the unresolved edits cannot be cleared yet. Stop the run or wait for it to finish."
                     } else {
@@ -167,18 +180,23 @@ mod tests {
 
     #[test]
     fn a_live_fix_is_an_active_correction_not_residue() {
-        assert_eq!(residue_state(true, &TaskPhase::QaFixing), ResidueState::Correcting);
+        assert_eq!(residue_state(true, &TaskPhase::QaFixing, false), ResidueState::Correcting);
     }
 
     #[test]
     fn another_live_run_is_not_called_a_fix() {
-        assert_eq!(residue_state(true, &TaskPhase::Coding), ResidueState::RunActive);
-        assert_eq!(residue_state(true, &TaskPhase::Complete), ResidueState::RunActive);
+        assert_eq!(residue_state(true, &TaskPhase::Coding, false), ResidueState::RunActive);
+        assert_eq!(residue_state(true, &TaskPhase::Complete, true), ResidueState::RunActive);
     }
 
     #[test]
-    fn residue_with_no_run_is_the_only_state_that_offers_resolve() {
-        assert_eq!(residue_state(false, &TaskPhase::QaFixing), ResidueState::Residue);
-        assert_eq!(residue_state(false, &TaskPhase::Idle), ResidueState::Residue);
+    fn a_fix_with_no_run_is_residue() {
+        assert_eq!(residue_state(false, &TaskPhase::QaFixing, false), ResidueState::Residue);
+        assert_eq!(residue_state(false, &TaskPhase::Idle, false), ResidueState::Residue);
+    }
+
+    #[test]
+    fn successful_fixes_waiting_for_their_commit_are_not_called_unresolved() {
+        assert_eq!(residue_state(false, &TaskPhase::Complete, true), ResidueState::AwaitingCommit);
     }
 }

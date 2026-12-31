@@ -443,14 +443,29 @@ pub(crate) struct BoundedRun {
 /// of an unconfirmed tree. `cancelled` resolves when the caller stops the run;
 /// the tree is then ended and confirmed before this returns. Dropping this
 /// future ends the tree as well, because the owner's handle goes with it.
-#[cfg(test)]
+///
+/// The run claims no resource, so it neither waits for nor refuses an agent that
+/// edits the directory it runs in. Only for a command that leaves the working tree and
+/// the index alone, such as a query of a remote.
 pub(crate) async fn run_bounded(
     command: &mut Command,
     timeout: Duration,
     max_output: u64,
     cancelled: impl std::future::Future<Output = ()>,
 ) -> Result<BoundedRun, BoundedError> {
-    run_bounded_with(command, timeout, max_output, cancelled, None, &RETAINED, start_tree).await
+    run_bounded_core(
+        command,
+        timeout,
+        max_output,
+        async move { cancelled.await; BoundedStop::Cancelled },
+        None,
+        ResourceAccess::Shared,
+        None,
+        &RETAINED,
+        start_tree,
+        |_| {},
+    )
+    .await
 }
 
 /// Runs a bounded process that may share `resource` with other read-only users.

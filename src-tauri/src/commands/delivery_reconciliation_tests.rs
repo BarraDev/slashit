@@ -1681,7 +1681,7 @@ async fn publish(f: &Fixture, commit: &str) {
     t.pr_publication = Some(record);
 }
 
-fn acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
+async fn acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
     let squash_parent = git(&f.repo, &["rev-parse", &format!("{}^", f.merge)]);
     let task_base = git(&f.repo, &["merge-base", &f.approved, &squash_parent]);
     rules::EvolvedAcknowledgment {
@@ -1699,6 +1699,11 @@ fn acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
         review_arrival: 1,
         checkout_head: Some(f.approved.clone()),
         checkout_ref: Some(format!("refs/heads/{}", f.branch)),
+        // Empty where the evidence itself refuses.
+        approved_paths_version: preview(f)
+            .await
+            .map(|p| p.acknowledgment.approved_paths_version)
+            .unwrap_or_default(),
     }
 }
 
@@ -1714,7 +1719,9 @@ async fn evolved_work_is_acknowledged_by_a_person_and_recorded_distinctly() {
     assert_eq!(pre.differences, vec!["a.txt".to_string()]);
     let before: Task = f.task().await;
 
-    let done = reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&acknowledgment(&f)))
+    // Each preview reads GitHub again, so the confirmation reads after it.
+    let ack = acknowledgment(&f).await;
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&ack))
         .await
         .expect("acknowledged");
     assert_eq!(done.status, TaskStatus::Done);
@@ -1741,7 +1748,7 @@ async fn an_acknowledgment_must_name_the_identities_observed_now() {
     let f = fixture(Followup::SamePath).await;
     publish(&f, &f.head).await;
     let before = serde_json::to_value(f.task().await).unwrap();
-    let mut stale = acknowledgment(&f);
+    let mut stale = acknowledgment(&f).await;
     stale.merge_commit = "f".repeat(40);
     let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&stale))
         .await
@@ -1750,10 +1757,10 @@ async fn an_acknowledgment_must_name_the_identities_observed_now() {
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), before);
 }
 
-fn historical_acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
+async fn historical_acknowledgment(f: &Fixture) -> rules::EvolvedAcknowledgment {
     rules::EvolvedAcknowledgment {
         published_commit: None,
-        ..acknowledgment(f)
+        ..acknowledgment(f).await
     }
 }
 
@@ -1770,13 +1777,15 @@ async fn a_historical_task_with_no_publication_record_is_acknowledged_end_to_end
     assert_eq!(serde_json::to_value(f.task().await).unwrap(), serde_json::to_value(&before).unwrap());
 
     // A confirmation naming an invented publication commit is refused.
-    let err = reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&acknowledgment(&f)))
+    let ack = acknowledgment(&f).await;
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&ack))
         .await
         .unwrap_err();
     assert!(err.contains("no longer match"), "{err}");
     assert_eq!(f.task().await.status, TaskStatus::PrCreated);
 
-    let done = reconcile_merged_with(&f.state, f.task_id, PR, &obs, Some(&historical_acknowledgment(&f)))
+    let ack = historical_acknowledgment(&f).await;
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&ack))
         .await
         .expect("acknowledged");
     assert_eq!(done.status, TaskStatus::Done);
@@ -1800,7 +1809,7 @@ async fn a_historical_task_with_no_publication_record_is_acknowledged_end_to_end
 async fn no_record_acknowledgment_refuses_stale_or_contradictory_github_evidence() {
     let f = fixture(Followup::SamePath).await;
     let before = serde_json::to_value(f.task().await).unwrap();
-    let ack = historical_acknowledgment(&f);
+    let ack = historical_acknowledgment(&f).await;
     // Not merged (closed).
     let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.closed(), Some(&ack))
         .await
@@ -1839,7 +1848,7 @@ async fn a_pending_publication_record_still_refuses_acknowledgment() {
         ));
     }
     let before = serde_json::to_value(f.task().await).unwrap();
-    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f)))
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f).await))
         .await
         .unwrap_err();
     assert!(err.contains("not settled"), "{err}");
@@ -1851,14 +1860,14 @@ async fn acknowledgment_refuses_unique_branch_work_and_uncommitted_work() {
     let f = fixture(Followup::SamePath).await;
     publish(&f, &f.head).await;
     std::fs::write(f.worktree.join("notes.txt"), "unsaved\n").unwrap();
-    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f)))
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f).await))
         .await
         .unwrap_err();
     assert!(err.contains("uncommitted work"), "{err}");
     std::fs::remove_file(f.worktree.join("notes.txt")).unwrap();
     // Work on the branch the merged head does not contain is unique.
     commit(&f.worktree, "unique.txt", "u\n", "unique");
-    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f)))
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&acknowledgment(&f).await))
         .await
         .unwrap_err();
     assert!(err.contains("does not contain"), "{err}");
@@ -1936,6 +1945,33 @@ async fn assert_preview_refused(f: &Fixture, wanted: &str) {
     let err = preview(f).await.expect_err("must refuse");
     assert!(err.contains(wanted), "{err}");
     assert_eq!(untouched(f).await, before);
+}
+
+/// Leaving Human Review does not resolve a held merge, so Done stays refused,
+/// and the way back the refusal names reaches both ways to finish.
+#[tokio::test]
+async fn a_held_task_moved_to_backlog_cannot_reach_done_and_recovers_through_review() {
+    let f = fixture(Followup::OtherPath).await;
+    f.state.task.tasks.write().await.get_mut(&f.task_id).unwrap().status = TaskStatus::HumanReview;
+    let move_to = |status| crate::commands::task::set_task_status(&f.state, f.task_id, status, Some(true));
+
+    move_to(TaskStatus::Backlog).await.expect("moved to Backlog");
+    let parked = serde_json::to_value(f.task().await).unwrap();
+    let refused = move_to(TaskStatus::Done).await.expect_err("the merge is still held");
+    assert!(refused.contains("Move the Task back to Human Review and approve"), "{refused}");
+    assert_eq!(serde_json::to_value(f.task().await).unwrap(), parked, "nothing was written");
+    assert!(f.worktree.is_dir(), "the checkout is kept");
+
+    move_to(TaskStatus::HumanReview).await.expect("moved back");
+    f.assert_reconcile_refused("No approval of this Task is current").await;
+    crate::commands::human_review::approve_shown(&f.state, f.task_id, false)
+        .await
+        .expect("approved again");
+    preview(&f).await.expect("the acknowledgment preview is available");
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("reconciled");
+    assert_eq!(done.status, TaskStatus::Done);
 }
 
 #[tokio::test]
@@ -2108,6 +2144,74 @@ async fn a_merge_commit_that_is_not_a_one_parent_squash_is_refused() {
     let head = f.head.clone();
     resquash(&mut f, &tree, &[&parent, &head]).await;
     assert_preview_refused(&f, "not a one-parent squash").await;
+    assert_blocked_with_a_way_forward(&f, "shared.txt").await;
+}
+
+/// The refusal names where the trees differ, the commits and the next step.
+async fn assert_blocked_with_a_way_forward(f: &Fixture, first_path: &str) {
+    assert_preview_refused(f, &format!("They differ in {first_path}")).await;
+    let command = format!("diff {} {} -- {first_path}", f.approved, f.merge);
+    assert_preview_refused(f, &command).await;
+    assert_preview_refused(f, "follow-up Task").await;
+}
+
+/// What a blocked acknowledgment says about a held Task is what happens.
+#[tokio::test]
+async fn the_actions_a_blocked_acknowledgment_names_work_on_a_held_task() {
+    let mut f = fixture(Followup::OtherPath).await;
+    // An ordinary merge commit on a base that advanced elsewhere, on a path
+    // that sorts before the approved ones.
+    let base = f.task().await.base_commit.unwrap();
+    let advanced = commit_tree(&f, &tree_with(&f, &base, "0.txt", Some("m\n")), &[&base]);
+    let tree = tree_with(&f, &f.head, "0.txt", Some("m\n"));
+    let head = f.head.clone();
+    resquash(&mut f, &tree, &[&advanced, &head]).await;
+    assert!(f.task().await.merged_delivery_hold.is_some());
+    assert_blocked_with_a_way_forward(&f, "0.txt").await;
+
+    // It says Done is refused, and it is.
+    assert_preview_refused(&f, "cannot be moved to Done").await;
+    let before = untouched(&f).await;
+    crate::commands::task::set_task_status(&f.state, f.task_id, TaskStatus::Done, Some(true))
+        .await
+        .expect_err("a held merge is not moved to Done");
+    assert_eq!(untouched(&f).await, before);
+
+    // Nor from Human Review, even as a confirmed close without merging.
+    let set_status = |status: TaskStatus| {
+        let (state, id) = (f.state.clone(), f.task_id);
+        async move { state.task.tasks.write().await.get_mut(&id).unwrap().status = status }
+    };
+    set_status(TaskStatus::HumanReview).await;
+    assert_preview_refused(&f, "keeps its current status").await;
+    let before = untouched(&f).await;
+    let err = crate::commands::task::set_task_status(&f.state, f.task_id, TaskStatus::Done, Some(true))
+        .await
+        .expect_err("the held merge did merge");
+    assert!(err.contains("held unverified"), "{err}");
+    assert_eq!(untouched(&f).await, before);
+    assert!(f.worktree.exists(), "the Checkout is kept");
+    set_status(TaskStatus::PrCreated).await;
+
+    // It names Reconcile for a merge that holds the approved paths unchanged.
+    assert_preview_refused(&f, "Reconcile merged delivery can finish this Task").await;
+    let done = reconcile_merged(&f.state, f.task_id, PR, &f.merged())
+        .await
+        .expect("the advertised action finishes the held Task");
+    assert_eq!(done.status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn a_blocked_acknowledgment_names_the_approved_paths_first() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    let advanced = commit_tree(&f, &tree_with(&f, &base, "0.txt", Some("m\n")), &[&base]);
+    // The merge lacks the approved `a.txt` and has the base's own `0.txt`.
+    let lost = commit_tree(&f, &tree_with(&f, &f.head, "a.txt", None), &[&f.head]);
+    let tree = tree_with(&f, &lost, "0.txt", Some("m\n"));
+    let head = f.head.clone();
+    resquash(&mut f, &tree, &[&advanced, &head]).await;
+    assert_blocked_with_a_way_forward(&f, "a.txt").await;
 }
 
 #[tokio::test]
@@ -2224,7 +2328,9 @@ async fn a_new_arrival_while_confirmation_waits_is_refused() {
 
 /// Commit `tree` on `parents` without moving any ref.
 fn commit_tree(f: &Fixture, tree: &str, parents: &[&str]) -> String {
-    let mut args = vec!["commit-tree", tree, "-m", "history"];
+    // Named after its content, so that only a copy shares a subject.
+    let subject = format!("history {tree}");
+    let mut args = vec!["commit-tree", tree, "-m", &subject];
     for parent in parents {
         args.extend(["-p", parent]);
     }
@@ -2290,6 +2396,7 @@ async fn a_squash_parent_with_no_common_base_is_refused() {
     let squash = tree_of(&f, &f.merge);
     resquash(&mut f, &squash, &[&parent]).await;
     assert_preview_refused(&f, "no single common base").await;
+    assert_preview_refused(&f, "follow-up Task").await;
 }
 
 #[tokio::test]
@@ -2304,6 +2411,7 @@ async fn a_squash_parent_with_two_common_bases_is_refused() {
     let squash = tree_with(&f, &parent, "extra.txt", Some("e\n"));
     resquash(&mut f, &squash, &[&parent]).await;
     assert_preview_refused(&f, "no single common base").await;
+    assert_blocked_with_a_way_forward(&f, "extra.txt").await;
 }
 
 #[tokio::test]
@@ -2548,7 +2656,8 @@ async fn a_changed_assessment_or_identity_needs_a_new_preview() {
     refused(first).await;
 
     let shown = preview(&f).await.unwrap().acknowledgment;
-    let changes: [fn(&mut rules::EvolvedAcknowledgment); 5] = [
+    let changes: [fn(&mut rules::EvolvedAcknowledgment); 6] = [
+        |a| a.approved_paths_version = String::new(),
         |a| a.pr_url = SUPERSEDING.to_string(),
         |a| a.base_branch = "release".to_string(),
         |a| a.task_base = "a".repeat(40),
@@ -2626,6 +2735,15 @@ async fn swapping_between_unavailable_assessments_needs_a_new_preview() {
     assert_eq!(done.status, TaskStatus::Done);
 }
 
+/// No assessment was supplied.
+fn unreviewed() -> Review {
+    Review {
+        path: PathBuf::from("assessment.json"),
+        version: "none".to_string(),
+        assessment: rules::FunctionalAssessment::not_verified("none"),
+    }
+}
+
 /// PR #421 itself, from this repository's own objects: the base advanced
 /// before the squash and the head had merged it twice. Reads only; no Task is
 /// touched. Needs the history holding these commits.
@@ -2646,18 +2764,761 @@ async fn pr_421_is_content_equivalent_and_nothing_approved_was_taken_back() {
         review_arrival: 11,
     };
     let task = create_test_task_full("pr421", Uuid::new_v4(), TaskStatus::PrCreated, 0);
-    let (differences, _, proof) = verify_evolved(repo, &task, &plan, None).await.expect("proven");
+    // The approval held scratch run logs that a follow-up removed.
+    let refused = verify_evolved(repo, &task, &plan, None, &unreviewed())
+        .await
+        .expect_err("the removals need a disposition");
+    assert!(refused.contains("- scratch/test2.log (deleted by 3aff6dac"), "{refused}");
+    let example = include_str!("../../../docs/examples/delivery-assessment-pr421.json");
+    let review = Review {
+        assessment: rules::assess(serde_json::from_str(example).unwrap(), &plan),
+        ..unreviewed()
+    };
+    let (differences, _, proof) =
+        verify_evolved(repo, &task, &plan, None, &review).await.expect("proven");
     println!("{proof:#?}\n{} differing paths", differences.len());
     assert_eq!(proof.mode, rules::ProofMode::ComposedContent);
     assert_eq!(proof.composed_tree.as_ref(), Some(&proof.integrated_tree));
 
-    let example = include_str!("../../../docs/examples/delivery-assessment-pr421.json");
-    let assessment = rules::assess(serde_json::from_str(example).unwrap(), &plan);
     assert_eq!(
-        assessment.recommendation,
+        review.assessment.recommendation,
         rules::Recommendation::NothingReportedLeftOut,
-        "{assessment:#?}"
+        "{:#?}",
+        review.assessment
     );
+}
+
+/// PR #422, from this repository's own objects. The base branch had never held
+/// the approval's removal of a function signature line, and added two more
+/// functions with the same line: the base advanced and took nothing back.
+#[tokio::test]
+#[ignore = "needs the PR #422 commits in this repository"]
+async fn pr_422_base_advancement_is_shown_and_not_refused_as_a_revert() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let id = |short: &str| git(repo, &["rev-parse", &format!("{short}^{{commit}}")]);
+    let advance = id("fb3ea0d1");
+    let plan = rules::MergedReconciliation {
+        evolved: true,
+        published_commit: None,
+        pr_url: "https://github.com/BarraDev/slashit/pull/422".to_string(),
+        key: PrKey::new("BarraDev/slashit", 422),
+        merged_head: id("1a779397"),
+        merge_commit: id("5766f7eb"),
+        approved_commit: id("31dc0fef"),
+        base_commit: id("f49a977d"),
+        review_arrival: 5,
+    };
+    let task = create_test_task_full("pr422", Uuid::new_v4(), TaskStatus::PrCreated, 0);
+    let (_, _, proof) =
+        verify_evolved(repo, &task, &plan, None, &unreviewed()).await.expect("proven");
+    println!("{:#?}", proof.approved_paths);
+    assert_eq!(proof.mode, rules::ProofMode::IdenticalTree);
+    let path = proof
+        .approved_paths
+        .iter()
+        .find(|p| p.path == "src-tauri/src/pr_status.rs")
+        .expect("listed");
+    assert!(!path.back_to_task_base);
+    assert!(path.changes.contains(&rules::LaterChange {
+        commit: advance,
+        origin: rules::ChangeOrigin::BaseBranch,
+    }));
+}
+
+// ---- What changed an approved path after the approval ----
+
+const SIGNATURE: &str = ") -> Result<Status, Error> {";
+
+fn code(functions: &[&str]) -> String {
+    let mut text = String::new();
+    for f in functions {
+        text.push_str(&format!("fn {f}(\n{SIGNATURE}\n    {f}_body\n}}\n\n"));
+    }
+    text
+}
+
+/// The approval replaced the only `SIGNATURE` line of `lib.txt`; the base
+/// side then has `on_base` there, the head merges it as `merged`, and that is
+/// squashed onto the base. Returns the base commit and the merge in the head.
+async fn base_changes_lib(
+    f: &mut Fixture,
+    before_approval: &str,
+    on_base: &str,
+    merged: &str,
+) -> (String, String) {
+    let init = f.task().await.base_commit.unwrap();
+    let task_base = commit_tree(f, &tree_with(f, &init, "lib.txt", Some(&code(&["one"]))), &[&init]);
+    let approved = tree_with(f, &f.approved, "lib.txt", Some("fn one() -> Kept {\n    one_body\n}\n"));
+    f.approved = commit_tree(f, &approved, &[&task_base]);
+    git(&f.worktree, &["reset", "-q", "--hard", &f.approved]);
+    // What the base held before the change under test.
+    let held = commit_tree(f, &tree_with(f, &task_base, "lib.txt", Some(before_approval)), &[&task_base]);
+    let base = commit_tree(f, &tree_with(f, &held, "lib.txt", Some(on_base)), &[&held]);
+    let tree = tree_with(f, &f.approved, "lib.txt", Some(merged));
+    f.head = commit_tree(f, &tree, &[&f.approved, &base]);
+    hold_head(f).await;
+    {
+        let mut tasks = f.state.task.tasks.write().await;
+        let task = tasks.get_mut(&f.task_id).unwrap();
+        task.base_commit = Some(task_base);
+        task.human_review.record_arrival();
+        task.human_review
+            .approve(Some(f.approved.clone()), chrono::Utc::now());
+    }
+    resquash(f, &tree, &[&base]).await;
+    let head = f.head.clone();
+    (base, head)
+}
+
+const APPROVED_LIB: &str = "fn one() -> Kept {\n    one_body\n}\n";
+
+#[tokio::test]
+async fn a_base_that_only_repeats_a_line_the_approval_removed_is_advancement() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let merged = format!("{APPROVED_LIB}{}", code(&["two"]));
+    let (base, integration) =
+        base_changes_lib(&mut f, &code(&["one"]), &code(&["one", "two", "three"]), &merged).await;
+    assert_eq!(tree_of(&f, &f.head), tree_of(&f, &f.merge));
+
+    // An open residue: it must warn and survive the decision.
+    let mut supplied = supply(
+        &f,
+        serde_json::json!([
+            {"requirement": "R1", "classification": "delivered", "evidence": ["lib.txt"]},
+            {"requirement": "R2", "classification": "residual", "evidence": ["review note"]},
+        ]),
+    );
+    supplied["review_arrival"] = 2.into();
+    write_assessment(&f, &supplied.to_string());
+
+    let before = untouched(&f).await;
+    let shown = preview(&f).await.expect("the base took nothing back");
+    assert_eq!(untouched(&f).await, before, "nothing is acknowledged by looking");
+    assert_eq!(shown.proof.mode, rules::ProofMode::IdenticalTree);
+    assert_eq!(
+        shown.proof.approved_paths,
+        vec![rules::PathEvolution {
+            path: "lib.txt".to_string(),
+            back_to_task_base: false,
+            lost_mode: None,
+            added_lines: 1,
+            added_lines_present: 1,
+            // `fn one(` and the signature; the merge has the signature again.
+            removed_lines: 2,
+            removed_lines_present: 1,
+            changes: vec![
+                rules::LaterChange {
+                    commit: integration,
+                    origin: rules::ChangeOrigin::Integration,
+                },
+                rules::LaterChange {
+                    commit: base,
+                    origin: rules::ChangeOrigin::BaseBranch,
+                },
+            ],
+            intentional_removal: None,
+        }]
+    );
+    assert_eq!(
+        shown.assessment.recommendation,
+        rules::Recommendation::DoNotCloseSilently
+    );
+
+    let approval = serde_json::to_value(&f.task().await.human_review).unwrap();
+    let ack = shown.acknowledgment;
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&ack))
+        .await
+        .expect("a person confirmed exactly this");
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(serde_json::to_value(&done.human_review).unwrap(), approval);
+    let record = std::fs::read_to_string(acknowledgment_record(&f.state, f.task_id)).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    assert!(
+        record["warning"].as_str().unwrap().contains("R2"),
+        "the residue stays recorded as open: {record}"
+    );
+    assert_eq!(
+        record["approved_paths"],
+        serde_json::to_value(&shown.proof.approved_paths).unwrap(),
+        "the evidence shown is recorded"
+    );
+    let kept = std::fs::read_to_string(assessment_file(&f.state, f.task_id)).unwrap();
+    assert_eq!(kept, supplied.to_string());
+}
+
+#[tokio::test]
+async fn a_base_that_held_the_removal_and_undid_it_is_blocked_with_a_way_forward() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let restored = format!("{APPROVED_LIB}{}", code(&["two"]));
+    let (base, _) = base_changes_lib(&mut f, APPROVED_LIB, &restored, &restored).await;
+    let held = git(&f.repo, &["rev-parse", &format!("{base}^")]);
+
+    let err = preview(&f).await.expect_err("the base undid an approved removal");
+    for wanted in [
+        base.as_str(),
+        held.as_str(),
+        f.approved.as_str(),
+        f.head.as_str(),
+        f.merge.as_str(),
+        "in lib.txt",
+        &format!("a line the approval removed is back: `{SIGNATURE}`"),
+        &format!("diff {} {} -- lib.txt`", f.approved, f.merge),
+        "follow-up Task",
+        "Nothing was changed",
+    ] {
+        assert!(err.contains(wanted), "missing {wanted:?} in: {err}");
+    }
+    assert_preview_refused(&f, "may have been reverted").await;
+}
+
+#[tokio::test]
+async fn a_follow_up_that_supersedes_an_approved_path_is_shown_with_what_is_missing() {
+    let f = fixture(Followup::SamePath).await;
+    let shown = preview(&f).await.expect("the Task branch's own follow-up");
+    assert_eq!(
+        shown.proof.approved_paths,
+        vec![rules::PathEvolution {
+            path: "a.txt".to_string(),
+            back_to_task_base: false,
+            lost_mode: None,
+            added_lines: 1,
+            added_lines_present: 0,
+            removed_lines: 0,
+            removed_lines_present: 0,
+            changes: vec![rules::LaterChange {
+                commit: f.head.clone(),
+                origin: rules::ChangeOrigin::TaskBranch,
+            }],
+            intentional_removal: None,
+        }]
+    );
+}
+
+/// GitHub's rebase merge of the head: each Task commit is copied onto `onto`,
+/// the advanced base. Returns the copies, newest first.
+async fn rebase_merge(f: &mut Fixture, onto: &str) -> Vec<String> {
+    let base = f.task().await.base_commit.unwrap();
+    let dir = f._tmp.path().join("rebase");
+    let at = dir.to_str().unwrap();
+    git(&f.repo, &["worktree", "add", "-q", "--detach", at, &f.head]);
+    git(&dir, &["rebase", "-q", "--onto", onto, &base]);
+    let copies = git(&dir, &["rev-list", &format!("{onto}..HEAD")]);
+    git(&f.repo, &["worktree", "remove", "--force", at]);
+    let copies: Vec<String> = copies.lines().map(str::to_string).collect();
+    f.merge = copies[0].clone();
+    git(&f.repo, &["update-ref", "refs/heads/main", &f.merge]);
+    hold_head(f).await;
+    let mut tasks = f.state.task.tasks.write().await;
+    let task = tasks.get_mut(&f.task_id).unwrap();
+    task.merged_delivery_hold.as_mut().unwrap().merge_commit = f.merge.clone();
+    drop(tasks);
+    copies
+}
+
+#[tokio::test]
+async fn a_rebase_merge_does_not_show_the_tasks_own_commits_as_base_advances() {
+    let mut f = fixture(Followup::SamePath).await;
+    let rewrite = f.head.clone();
+    f.head = commit_tree(&f, &tree_with(&f, &rewrite, "c.txt", Some("c\n")), &[&rewrite]);
+    // The base changes the approved path itself, and puts it back.
+    let base = f.task().await.base_commit.unwrap();
+    let own = commit_tree(&f, &tree_with(&f, &base, "a.txt", Some("base\n")), &[&base]);
+    let own_undone = commit_tree(&f, &tree_with(&f, &own, "a.txt", None), &[&own]);
+    let copies = rebase_merge(&mut f, &own_undone).await;
+    assert_eq!(copies.len(), 3, "the approval, the rewrite and the follow-up");
+
+    let shown = preview(&f).await.expect("the Task branch's own follow-up");
+    let path = &shown.proof.approved_paths[0];
+    assert_eq!(path.path, "a.txt");
+    let origin_of = |commit: &str| path.changes.iter().find(|c| c.commit == commit).map(|c| c.origin);
+    assert_eq!(origin_of(&rewrite), Some(rules::ChangeOrigin::TaskBranch));
+    assert_eq!(origin_of(&copies[1]), Some(rules::ChangeOrigin::TaskCommitCopy));
+    assert_eq!(origin_of(&copies[2]), Some(rules::ChangeOrigin::TaskCommitCopy));
+    assert_eq!(origin_of(&own), Some(rules::ChangeOrigin::BaseBranch));
+    assert_eq!(origin_of(&own_undone), Some(rules::ChangeOrigin::BaseBranch));
+}
+
+/// The copy of a follow-up that deleted an approved file must not turn a
+/// reviewed removal into a refusal.
+#[tokio::test]
+async fn a_reviewed_removal_is_still_shown_after_a_rebase_merge() {
+    let path = "scratch/run.log";
+    let mut f = added_then_deleted(path).await;
+    f.head = commit_tree(&f, &tree_with(&f, &f.head, "d.txt", Some("d\n")), &[&f.head]);
+    let base = f.task().await.base_commit.unwrap();
+    let advanced = commit_tree(&f, &tree_with(&f, &base, "main-only.txt", Some("m\n")), &[&base]);
+    rebase_merge(&mut f, &advanced).await;
+    let body = dispose(
+        &f,
+        serde_json::json!([{"paths": [path], "explanation": "Run output.", "evidence": ["the follow-up"]}]),
+    );
+    write_assessment(&f, &body.to_string());
+    let shown = preview(&f).await.expect("a reviewed, intentional removal");
+    let changes = &shown.proof.approved_paths[0].changes;
+    assert!(changes.iter().any(|c| c.origin == rules::ChangeOrigin::TaskCommitCopy), "{changes:?}");
+    assert!(changes.iter().all(|c| c.origin != rules::ChangeOrigin::BaseBranch), "{changes:?}");
+}
+
+/// Make `head` the merged head and squash it unchanged onto the Task's base.
+async fn deliver_head(f: &mut Fixture, head: String) {
+    f.head = head;
+    hold_head(f).await;
+    let base = f.task().await.base_commit.unwrap();
+    let tree = tree_of(f, &f.head);
+    resquash(f, &tree, &[&base]).await;
+}
+
+/// `a.txt` and `b.txt` (added) and `README.md` (changed) approved, then `undone` put back
+/// to the Task's base by a follow-up, or by an integration merge.
+async fn put_back(undone: &[&str], by_merge: bool) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    let base = f.task().await.base_commit.unwrap();
+    std::fs::write(f.worktree.join("README.md"), "approved text\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "change the readme").await;
+    let tree = tree_edited(&f, &f.approved, |dir| {
+        for path in undone {
+            if try_git(dir, &["cat-file", "-e", &format!("{base}:{path}")]) {
+                git(dir, &["checkout", &base, "--", path]);
+            } else {
+                git(dir, &["rm", "-q", path]);
+            }
+        }
+    });
+    let mut parents = vec![f.approved.clone()];
+    if by_merge {
+        let side = tree_with(&f, &base, "side.txt", Some("s\n"));
+        parents.push(commit_tree(&f, &side, &[&base]));
+    }
+    let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+    let head = commit_tree(&f, &tree, &parents);
+    deliver_head(&mut f, head).await;
+    f
+}
+
+#[tokio::test]
+async fn an_approved_path_the_task_side_put_back_is_blocked() {
+    for (undone, by_merge, named) in [
+        (&["README.md"][..], false, "README.md"),
+        (&["README.md"][..], true, "README.md"),
+        (&["a.txt"][..], true, "a.txt"),
+        // Nothing approved is left, whoever deleted it.
+        (&["README.md", "a.txt", "b.txt"][..], false, "README.md, a.txt, b.txt"),
+    ] {
+        let f = put_back(undone, by_merge).await;
+        let wanted = format!("The merge has {named} exactly as the Task's base did");
+        assert_preview_refused(&f, &wanted).await;
+        assert_preview_refused(&f, "renamed or moved later").await;
+        assert_preview_refused(&f, "`intentional_removals` entry does not clear this").await;
+    }
+}
+
+/// Approve an added file `path`, delete it in a follow-up and squash that.
+async fn added_then_deleted(path: &str) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    let file = f.worktree.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, "approved\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "add a file").await;
+    let head = commit_tree(&f, &tree_with(&f, &f.head, path, None), &[&f.head]);
+    deliver_head(&mut f, head).await;
+    f
+}
+
+/// An assessment that reports nothing left out, with `removals`.
+fn dispose(f: &Fixture, removals: serde_json::Value) -> serde_json::Value {
+    let mut body = supply(
+        f,
+        serde_json::json!([{"requirement": "R1", "classification": "delivered",
+            "evidence": ["b.txt at the merge"]}]),
+    );
+    // `approve_checkout` approves in a second arrival.
+    body["review_arrival"] = 2.into();
+    body["intentional_removals"] = removals;
+    body
+}
+
+/// As PR #421: scratch output was approved by accident and removed later.
+#[tokio::test]
+async fn a_deleted_scratch_file_with_a_reviewed_disposition_is_shown_and_acknowledged() {
+    let path = "scratch/run.log";
+    let f = added_then_deleted(path).await;
+    // The deletion alone does not say it was meant.
+    assert_preview_refused(&f, "no reviewed disposition").await;
+    let why = "Run output, never part of the change.";
+    let body = dispose(
+        &f,
+        serde_json::json!([{"paths": [path], "explanation": why, "evidence": ["the follow-up"]}]),
+    );
+    write_assessment(&f, &body.to_string());
+
+    let shown = preview(&f).await.expect("a reviewed, intentional removal");
+    let evolved = &shown.proof.approved_paths[0];
+    assert_eq!((evolved.path.as_str(), evolved.back_to_task_base), (path, true));
+    assert_eq!(evolved.changes[0].origin, rules::ChangeOrigin::TaskBranch);
+    assert_eq!(evolved.intentional_removal.as_deref(), Some(why));
+    assert_ne!(f.task().await.status, TaskStatus::Done, "a preview decides nothing");
+
+    // Withdrawing the disposition after the preview blocks the confirmation.
+    write_assessment(&f, &dispose(&f, serde_json::json!([])).to_string());
+    let before = untouched(&f).await;
+    let observed = f.merged();
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &observed, Some(&shown.acknowledgment))
+        .await
+        .expect_err("withdrawn");
+    assert!(err.contains("no reviewed disposition"), "{err}");
+    assert_eq!(untouched(&f).await, before);
+
+    write_assessment(&f, &body.to_string());
+    let done = reconcile_merged_with(&f.state, f.task_id, PR, &observed, Some(&shown.acknowledgment))
+        .await
+        .expect("acknowledged");
+    assert_eq!(done.status, TaskStatus::Done);
+    let record = std::fs::read(acknowledgment_record(&f.state, f.task_id)).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["approved_paths"][0]["intentional_removal"], why);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_disposition_clears_a_deleted_file_whose_name_is_only_spaces() {
+    let f = added_then_deleted(" ").await;
+    assert_preview_refused(&f, "no reviewed disposition").await;
+    let removals = serde_json::json!([{"paths": [" "], "explanation": "meant", "evidence": ["note"]}]);
+    write_assessment(&f, &dispose(&f, removals).to_string());
+    preview(&f).await.expect("reviewed");
+}
+
+/// The pair of the scratch case: the same history, but nobody reviewed the loss
+/// of this exact path.
+#[tokio::test]
+async fn a_deleted_source_file_without_its_own_disposition_is_refused() {
+    let path = "src/feature.rs";
+    let f = added_then_deleted(path).await;
+    let named = format!("- {path} (deleted by {})", f.head);
+    assert_preview_refused(&f, &named).await;
+    assert_preview_refused(&f, "No functional assessment was supplied.").await;
+    assert_preview_refused(&f, &assessment_file(&f.state, f.task_id).display().to_string()).await;
+
+    let removal = |paths: &[&str], why: &str, evidence: &[&str]| {
+        dispose(
+            &f,
+            serde_json::json!([{"paths": paths, "explanation": why, "evidence": evidence}]),
+        )
+    };
+    let mut stale = removal(&[path], "meant", &["note"]);
+    stale["merged_head"] = f.approved.clone().into();
+    let mut discardable = dispose(&f, serde_json::json!([]));
+    discardable["items"] = serde_json::json!([{"requirement": path,
+        "classification": "discardable", "explanation": "not needed", "evidence": ["note"]}]);
+    for body in [
+        // A general assessment, even one that calls the file discardable.
+        dispose(&f, serde_json::json!([])),
+        discardable,
+        // Another path, its directory, or a pattern is not this path.
+        removal(&["scratch/run.log"], "meant", &["note"]),
+        removal(&["src", "src/", "src/*", "./src/feature.rs"], "meant", &["note"]),
+        // Without a reason or a source, or about another merge.
+        removal(&[path], " ", &["note"]),
+        removal(&[path], "meant", &[" "]),
+    ] {
+        write_assessment(&f, &body.to_string());
+        assert_preview_refused(&f, &named).await;
+        // The assessment itself was usable: the disposition is what is missing.
+        assert_preview_refused(&f, "says that was intentional. Nothing was changed.").await;
+    }
+    write_assessment(&f, &stale.to_string());
+    assert_preview_refused(&f, "examined other commits").await;
+
+    // The same assessment, naming exactly this path, is what lifts it.
+    write_assessment(&f, &removal(&[path], "meant", &["note"]).to_string());
+    preview(&f).await.expect("reviewed");
+}
+
+#[tokio::test]
+async fn a_disposition_does_not_excuse_other_reversals() {
+    for (undone, by_merge) in [
+        (&["README.md"][..], false),
+        (&["a.txt"][..], true),
+        (&["README.md", "a.txt", "b.txt"][..], false),
+    ] {
+        let f = put_back(undone, by_merge).await;
+        let removals =
+            serde_json::json!([{"paths": undone, "explanation": "meant", "evidence": ["note"]}]);
+        write_assessment(&f, &dispose(&f, removals).to_string());
+        assert_preview_refused(&f, "exactly as the Task's base did").await;
+    }
+}
+
+/// Approve `a.txt` (added), `README.md` (changed, or deleted when `readme` is
+/// `None`) and, if `keep_b`, `b.txt` (added). A follow-up then deletes `a.txt`
+/// and `README.md`, and adds an unapproved `c.txt`.
+async fn approved_then_deleted(readme: Option<&str>, keep_b: bool) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    let file = f.worktree.join("README.md");
+    match readme {
+        Some(body) => std::fs::write(file, body).unwrap(),
+        None => std::fs::remove_file(file).unwrap(),
+    }
+    if !keep_b {
+        std::fs::remove_file(f.worktree.join("b.txt")).unwrap();
+    }
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "change the readme").await;
+    let tree = tree_edited(&f, &f.approved, |dir| {
+        git(dir, &["rm", "-q", "--ignore-unmatch", "a.txt", "README.md"]);
+        std::fs::write(dir.join("c.txt"), "c\n").unwrap();
+        git(dir, &["add", "-A"]);
+    });
+    let head = commit_tree(&f, &tree, &[&f.approved]);
+    deliver_head(&mut f, head).await;
+    let removals =
+        serde_json::json!([{"paths": ["a.txt"], "explanation": "meant", "evidence": ["note"]}]);
+    write_assessment(&f, &dispose(&f, removals).to_string());
+    f
+}
+
+#[tokio::test]
+async fn a_changed_file_that_was_then_deleted_is_not_remaining_approved_work() {
+    let f = approved_then_deleted(Some("approved text\n"), false).await;
+    assert_preview_refused(&f, "The merge has a.txt exactly as the Task's base did").await;
+
+    // With other approved work in the merge, the deleted file is only shown.
+    let f = approved_then_deleted(Some("approved text\n"), true).await;
+    let shown = preview(&f).await.expect("b.txt remains");
+    let readme = shown.proof.approved_paths.iter().find(|p| p.path == "README.md");
+    let readme = readme.expect("listed");
+    assert!(!readme.back_to_task_base);
+    assert_eq!(readme.added_lines_present, 0);
+}
+
+#[tokio::test]
+async fn an_approved_deletion_the_merge_kept_is_remaining_approved_work() {
+    let f = approved_then_deleted(None, false).await;
+    preview(&f).await.expect("the approved deletion remains");
+}
+
+/// `new.txt` (added) and `old.txt` (from `base` to `approved`) are approved. A
+/// follow-up deletes `new.txt`, which has a valid disposition, and leaves
+/// `old.txt` as `merged`.
+async fn approved_then_rewritten(base: &str, approved: &str, merged: &str) -> Fixture {
+    let mut f = fixture(Followup::OtherPath).await;
+    std::fs::write(f.worktree.join("old.txt"), base).unwrap();
+    std::fs::remove_file(f.worktree.join("a.txt")).unwrap();
+    std::fs::remove_file(f.worktree.join("b.txt")).unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    git(&f.worktree, &["commit", "-q", "-m", "old.txt before the approved change"]);
+    let task_base = git(&f.worktree, &["rev-parse", "HEAD"]);
+    std::fs::write(f.worktree.join("old.txt"), approved).unwrap();
+    std::fs::write(f.worktree.join("new.txt"), "approved file\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    f.state.task.tasks.write().await.get_mut(&f.task_id).unwrap().base_commit = Some(task_base);
+    approve_checkout(&mut f, "add new.txt and change old.txt").await;
+    let tree = tree_edited(&f, &f.approved, |dir| {
+        git(dir, &["rm", "-q", "new.txt"]);
+        std::fs::write(dir.join("old.txt"), merged).unwrap();
+        git(dir, &["add", "-A"]);
+    });
+    let head = commit_tree(&f, &tree, &[&f.approved]);
+    deliver_head(&mut f, head).await;
+    let removals =
+        serde_json::json!([{"paths": ["new.txt"], "explanation": "meant", "evidence": ["note"]}]);
+    write_assessment(&f, &dispose(&f, removals).to_string());
+    f
+}
+
+#[tokio::test]
+async fn a_replaced_file_is_not_remaining_approved_work() {
+    let f = approved_then_rewritten(
+        "one\ntwo\n",
+        "one\ntwo\napproved line\n",
+        "unrelated text\n",
+    )
+    .await;
+    assert_preview_refused(&f, "The merge has new.txt exactly as the Task's base did").await;
+}
+
+#[tokio::test]
+async fn a_file_that_evolved_around_the_approved_line_is_remaining_approved_work() {
+    let f = approved_then_rewritten(
+        "one\ntwo\n",
+        "one\ntwo\napproved line\n",
+        "one\nlater\napproved line\n",
+    )
+    .await;
+    let shown = preview(&f).await.expect("the approved line remains");
+    let removed = shown.proof.approved_paths.iter().find(|p| p.path == "new.txt");
+    assert_eq!(removed.and_then(|p| p.intentional_removal.as_deref()), Some("meant"));
+}
+
+#[test]
+fn only_part_of_the_approved_edit_counts_as_remaining() {
+    let lines = |text: &str| {
+        let mut counts = HashMap::new();
+        for line in text.lines() {
+            *counts.entry(line.as_bytes().to_vec()).or_insert(0) += 1;
+        }
+        counts
+    };
+    for (before, after, merged, remains, why) in [
+        ("a\nb", "a\nb\nnew", "z\nnew", true, "an added line"),
+        ("a\nb", "a\nb\nnew", "a\nb\nz", false, "only what the base had"),
+        ("a\nb", "a\nb\nnew", "z", false, "a replacement"),
+        ("a\nb", "a\nnew", "a\nz", false, "the approved line was replaced"),
+        ("", "fn a() {\n}", "fn z() {\n}", false, "only a shared brace"),
+        ("a\nb", "a", "a\nz", true, "a kept removal"),
+        ("a\nb", "a", "a\nb\nz", false, "a removal undone"),
+        ("a\nb", "a", "z", false, "a replacement after a removal"),
+    ] {
+        assert_eq!(
+            content_remains(&lines(before), &lines(after), &lines(merged)),
+            remains,
+            "{why}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_side_branch_older_than_the_removed_line_took_nothing_back() {
+    // The side branch forked before `lib.txt` had the signature, or before
+    // `lib.txt` existed, and adds its own function with it.
+    for file_existed in [true, false] {
+        let mut f = fixture(Followup::OtherPath).await;
+        let init = f.task().await.base_commit.unwrap();
+        let old = if file_existed { "// lib\n" } else { "" };
+        let fork = match file_existed {
+            true => commit_tree(&f, &tree_with(&f, &init, "lib.txt", Some(old)), &[&init]),
+            false => init,
+        };
+        let with = |f: &Fixture, on: &str, text: String| {
+            tree_with(f, on, "lib.txt", Some(&format!("{old}{text}")))
+        };
+        let task_base = commit_tree(&f, &with(&f, &fork, code(&["one"])), &[&fork]);
+        f.approved = commit_tree(&f, &with(&f, &task_base, APPROVED_LIB.into()), &[&task_base]);
+        git(&f.worktree, &["reset", "-q", "--hard", &f.approved]);
+        // The base branch: the side branch, merged after the approval. A commit
+        // before its function makes the merge's second parent lack it too.
+        let quiet = commit_tree(&f, &tree_with(&f, &fork, "side.txt", Some("s\n")), &[&fork]);
+        let side = commit_tree(&f, &with(&f, &quiet, code(&["two"])), &[&quiet]);
+        let merged_side = commit_tree(
+            &f,
+            &with(&f, &task_base, code(&["one", "two"])),
+            &[&task_base, &side],
+        );
+        let base = commit_tree(&f, &tree_of(&f, &merged_side), &[&merged_side, &quiet]);
+        let tree = with(&f, &f.approved, format!("{APPROVED_LIB}{}", code(&["two"])));
+        f.head = commit_tree(&f, &tree, &[&f.approved, &base]);
+        hold_head(&f).await;
+        {
+            let mut tasks = f.state.task.tasks.write().await;
+            let task = tasks.get_mut(&f.task_id).unwrap();
+            task.base_commit = Some(task_base);
+            task.human_review.record_arrival();
+            task.human_review
+                .approve(Some(f.approved.clone()), chrono::Utc::now());
+        }
+        resquash(&mut f, &tree, &[&base]).await;
+        let shown = preview(&f).await.expect("the side branch never held the removal");
+        assert!(shown.proof.approved_paths.iter().any(|p| p.path == "lib.txt"));
+    }
+}
+
+#[tokio::test]
+async fn an_approved_executable_bit_a_follow_up_dropped_is_shown() {
+    let mut f = fixture(Followup::OtherPath).await;
+    git(&f.worktree, &["update-index", "--chmod=+x", "a.txt"]);
+    git(&f.worktree, &["checkout-index", "-f", "a.txt"]);
+    approve_checkout(&mut f, "make it executable").await;
+    let plain = tree_edited(&f, &f.approved, |dir| {
+        git(dir, &["update-index", "--chmod=-x", "a.txt"]);
+    });
+    let head = commit_tree(&f, &plain, &[&f.approved]);
+    deliver_head(&mut f, head).await;
+    let shown = preview(&f).await.expect("the text is delivered");
+    let path = &shown.proof.approved_paths[0];
+    assert_eq!(path.lost_mode.as_deref(), Some("100755"));
+    assert_eq!(path.added_lines_present, path.added_lines);
+}
+
+#[tokio::test]
+async fn a_conflicting_composition_names_the_path_and_a_way_forward() {
+    let mut f = fixture(Followup::AdvancedBase).await;
+    let base = f.task().await.base_commit.unwrap();
+    let tree = tree_with(&f, &base, "shared.txt", Some(&shared("other", "9")));
+    let parent = commit_tree(&f, &tree, &[&base]);
+    let squash = tree_of(&f, &f.merge);
+    resquash(&mut f, &squash, &[&parent]).await;
+    assert_preview_refused(&f, "conflicts in shared.txt.").await;
+    assert_preview_refused(&f, "follow-up Task").await;
+}
+
+/// The inspection command must name the file itself, whatever Git would quote
+/// or a trim would drop.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_inspection_command_names_an_unusual_path_exactly() {
+    let name = "it's \"odd\"\nname ";
+    let command = format!(" -- {}`", crate::worktree::integration::shell_quote(name));
+    let mut f = fixture(Followup::OtherPath).await;
+    std::fs::write(f.worktree.join(name), "approved\n").unwrap();
+    git(&f.worktree, &["add", "-A"]);
+    approve_checkout(&mut f, "add an odd name").await;
+    let base = f.task().await.base_commit.unwrap();
+
+    // The composition succeeds, and the squash has something else there.
+    let advanced = commit_tree(&f, &tree_with(&f, &base, "0.txt", Some("m\n")), &[&base]);
+    let both = commit_tree(&f, &tree_with(&f, &f.head, "0.txt", Some("m\n")), &[&f.head]);
+    let other = tree_with(&f, &both, name, Some("other\n"));
+    resquash(&mut f, &other, &[&advanced]).await;
+    assert_preview_refused(&f, "does not reproduce it").await;
+    assert_preview_refused(&f, &command).await;
+
+    // The base has its own file of that name, so the composition conflicts.
+    let taken = commit_tree(&f, &tree_with(&f, &advanced, name, Some("base\n")), &[&advanced]);
+    resquash(&mut f, &other, &[&taken]).await;
+    assert_preview_refused(&f, "conflicts in ").await;
+    assert_preview_refused(&f, &command).await;
+}
+
+/// The commits stay the same while a deepened repository lists more of them.
+#[tokio::test]
+async fn path_evidence_that_changes_after_the_preview_needs_a_new_preview() {
+    let mut f = fixture(Followup::OtherPath).await;
+    let first = tree_with(&f, &f.approved, "a.txt", Some("first\n"));
+    let first = commit_tree(&f, &first, &[&f.approved]);
+    let tree = tree_with(&f, &first, "a.txt", Some("second\n"));
+    let second = commit_tree(&f, &tree, &[&first]);
+    let head = commit_tree(&f, &tree, &[&f.approved, &second]);
+    deliver_head(&mut f, head).await;
+
+    let shallow = f.repo.join(git(&f.repo, &["rev-parse", "--git-path", "shallow"]));
+    std::fs::write(&shallow, format!("{second}\n")).unwrap();
+    let shown = preview(&f).await.expect("proven in a shallow repository");
+    let listed = |p: &EvolvedAcknowledgmentPreview| {
+        p.proof.approved_paths[0].changes.iter().any(|c| c.commit == first)
+    };
+    assert!(!listed(&shown));
+
+    std::fs::remove_file(&shallow).unwrap();
+    let before = untouched(&f).await;
+    let observed = f.merged();
+    let err = reconcile_merged_with(&f.state, f.task_id, PR, &observed, Some(&shown.acknowledgment))
+        .await
+        .expect_err("the evidence shown is not the evidence found");
+    assert!(err.contains("Preview it again"), "{err}");
+    assert_eq!(untouched(&f).await, before);
+
+    let now = preview(&f).await.expect("proven");
+    assert!(listed(&now));
+    let same = |a: &rules::EvolvedAcknowledgment| rules::EvolvedAcknowledgment {
+        approved_paths_version: String::new(),
+        ..a.clone()
+    };
+    assert_eq!(same(&now.acknowledgment), same(&shown.acknowledgment), "only the evidence differs");
+    reconcile_merged_with(&f.state, f.task_id, PR, &f.merged(), Some(&now.acknowledgment))
+        .await
+        .expect("acknowledged");
 }
 
 // ---- File modes, paths and the Checkout's identity ----
@@ -2757,6 +3618,10 @@ async fn a_reverted_file_whose_name_is_not_utf8_is_refused() {
     squash_head_onto(&mut f, &reverted).await;
     assert_eq!(tree_of(&f, &f.head), tree_of(&f, &f.merge));
     assert_preview_refused(&f, "not valid UTF-8").await;
+    // The shown name is not the file's, so the command names no path.
+    let command = format!("diff {} {}`", f.approved, f.merge);
+    assert_preview_refused(&f, &command).await;
+    assert_preview_refused(&f, "follow-up Task").await;
 }
 
 /// A clean commit outside the merged head that another branch names, so that

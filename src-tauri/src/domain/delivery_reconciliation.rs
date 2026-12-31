@@ -101,6 +101,10 @@ pub struct EvolvedAcknowledgment {
     /// informs the person and authorizes nothing.
     #[serde(default)]
     pub assessment_version: String,
+    /// A content hash of the approved-path evidence shown
+    /// ([`DeliveryProof::approved_paths`]).
+    #[serde(default)]
+    pub approved_paths_version: String,
 }
 
 /// How the integrated tree was shown to hold the merged head's content. It says
@@ -130,6 +134,57 @@ pub struct DeliveryProof {
     pub real_parent: Option<String>,
     /// The composed tree; `None` when nothing had to be composed.
     pub composed_tree: Option<String>,
+    /// The approved paths the merge does not hold exactly as approved. It
+    /// informs the person; a path wholly back to the Task's base refuses
+    /// instead, unless the Task branch deleted a file the approval added and a
+    /// reviewer recorded that exact path as an [`IntentionalRemoval`].
+    pub approved_paths: Vec<PathEvolution>,
+}
+
+/// Where a commit that changed an approved path after the approval came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOrigin {
+    /// The base branch advanced.
+    BaseBranch,
+    /// A base branch commit with the author, author date and subject of a Task
+    /// commit: what a rebase merge or a cherry-pick makes of one.
+    TaskCommitCopy,
+    /// A merge on the Task's side whose file differs from at least one parent's.
+    /// It may only carry a change the other parent made.
+    Integration,
+    /// A follow-up on the Task's branch.
+    TaskBranch,
+    /// The merge commit is the merged head, so Git cannot tell the sides apart.
+    Undetermined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LaterChange {
+    pub commit: String,
+    pub origin: ChangeOrigin,
+}
+
+/// What the merge holds of one approved path that later commits changed. Only
+/// lines that appear exactly once on one side of the approved change count.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PathEvolution {
+    pub path: String,
+    /// The merge has the path exactly as the Task's base did.
+    pub back_to_task_base: bool,
+    /// The file mode the approval set, when the merge has the file with another.
+    pub lost_mode: Option<String>,
+    pub added_lines: u32,
+    /// Added lines still in the merge.
+    pub added_lines_present: u32,
+    pub removed_lines: u32,
+    /// Removed lines the merge has again.
+    pub removed_lines_present: u32,
+    /// Newest first. Empty when the path's history could not be searched.
+    pub changes: Vec<LaterChange>,
+    /// Why the reviewer says a follow-up meant to delete this added file. Only
+    /// set when that disposition is what let the proof pass.
+    pub intentional_removal: Option<String>,
 }
 
 /// What a reviewer says became of one requirement or difference.
@@ -166,6 +221,16 @@ pub struct AssessmentItem {
     pub evidence: Vec<String>,
 }
 
+/// Files the approval added that a reviewer says a follow-up deleted on
+/// purpose. Each path is matched exactly, never as a pattern or a directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentionalRemoval {
+    pub paths: Vec<String>,
+    pub explanation: String,
+    pub evidence: Vec<String>,
+}
+
 /// The assessment a coordinator or reviewer supplies, bound to what they
 /// examined.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -177,6 +242,8 @@ pub struct SuppliedAssessment {
     pub review_arrival: u32,
     pub author: String,
     pub items: Vec<AssessmentItem>,
+    #[serde(default)]
+    pub intentional_removals: Vec<IntentionalRemoval>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -197,7 +264,8 @@ pub struct AssessedItem {
     pub effective: Classification,
 }
 
-/// The second layer: informs the person, never the gate.
+/// The second layer: it informs the person. The gate asks it one thing only,
+/// whether an approved file that a follow-up deleted was meant to go.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FunctionalAssessment {
     pub recommendation: Recommendation,
@@ -205,9 +273,19 @@ pub struct FunctionalAssessment {
     pub unavailable: Option<String>,
     pub author: Option<String>,
     pub items: Vec<AssessedItem>,
+    /// Only those with an explanation and a source.
+    pub intentional_removals: Vec<IntentionalRemoval>,
 }
 
 impl FunctionalAssessment {
+    /// Why the reviewer says exactly `path` was deleted on purpose.
+    pub fn intentional_removal(&self, path: &str) -> Option<&str> {
+        self.intentional_removals
+            .iter()
+            .find(|r| r.paths.iter().any(|p| p == path))
+            .map(|r| r.explanation.trim())
+    }
+
     /// The warning a person was shown, for the Task's record. It blocks
     /// nothing.
     pub fn reservation(&self) -> Option<String> {
@@ -233,6 +311,7 @@ impl FunctionalAssessment {
             unavailable: Some(why.into()),
             author: None,
             items: Vec::new(),
+            intentional_removals: Vec::new(),
         }
     }
 }
@@ -293,11 +372,17 @@ pub fn assess(
     } else {
         Recommendation::NothingReportedLeftOut
     };
+    let intentional_removals = supplied
+        .intentional_removals
+        .into_iter()
+        .filter(|r| !blank(&r.explanation) && r.evidence.iter().any(|e| !blank(e)))
+        .collect();
     FunctionalAssessment {
         recommendation,
         unavailable: None,
         author: Some(author),
         items,
+        intentional_removals,
     }
 }
 
@@ -467,11 +552,14 @@ fn plan_merged(
                 .to_string(),
         );
     };
-    if let Some(hold) = task.merged_delivery_hold.as_ref() {
-        if !crate::pr_status::same_pr_url(&hold.pr_url, pr_url)
-            || hold.head_oid != head
-            || hold.merge_commit != merge_commit
-        {
+    // A hold for another linked pull request says nothing about this one, as in
+    // `merged_delivery_for_pr`; every check below still applies.
+    if let Some(hold) = task
+        .merged_delivery_hold
+        .as_ref()
+        .filter(|hold| crate::pr_status::same_pr_url(&hold.pr_url, pr_url))
+    {
+        if hold.head_oid != head || hold.merge_commit != merge_commit {
             return Err(format!(
                 "The recorded Rule D hold names merged head {} and merge commit {} of {}, but \
                  GitHub now reports head {head} and merge commit {merge_commit} of {pr_url}. The \
@@ -856,6 +944,10 @@ mod tests {
         });
         let err = merged_reconciliation(&t, PR, &merged()).unwrap_err();
         assert!(err.contains("evidence disagrees"), "{err}");
+
+        // Another pull request's hold is not evidence about this one.
+        t.merged_delivery_hold.as_mut().unwrap().pr_url = "https://github.com/o/r/pull/1".into();
+        assert!(merged_reconciliation(&t, PR, &merged()).is_ok());
     }
 
     #[test]
@@ -966,6 +1058,7 @@ mod tests {
             review_arrival: plan.review_arrival,
             author: "reviewer".into(),
             items,
+            intentional_removals: Vec::new(),
         };
 
         let unsourced = assess(

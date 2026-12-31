@@ -10,13 +10,13 @@
 //! a person's approval of a fix. The journey then uses the rendered PR Comment
 //! Review: it checks the replies offered for approved fixes, sends a tampered
 //! approval through the command boundary, posts one selected reply, posts the
-//! uncertain reply only after accepting its duplicate risk, records one more
-//! approval through Apply with Auto-push off, and reopens the dialog after a
-//! restart. Every public write is read back from the fake `gh`, which holds the
-//! exact body it was given.
+//! uncertain reply only after accepting its duplicate risk, presses Apply, and
+//! reopens the dialog after a restart. Every public write is read back from the
+//! fake `gh`, which holds the exact body it was given.
 
 use super::human_review::{approve_and_open_the_pull_request, click, install_fakes, open_card_menu};
 use super::*;
+use slashit_acceptance::apply_click_diagnostics::{self, Step};
 use slashit_acceptance::fake_gh::FakeGh;
 
 pub(super) const MODAL: &str = "[data-testid=\"pr-review-modal\"]";
@@ -33,6 +33,7 @@ pub(super) const POST: &str = "[data-testid=\"pr-review-post-replies\"]";
 pub(super) const APPLY: &str = "[data-testid=\"pr-review-apply\"]";
 pub(super) const ERROR: &str = "[data-testid=\"pr-review-error\"]";
 pub(super) const CLOSE: &str = "[data-testid=\"pr-review-close\"]";
+const PUBLISH: &str = "[data-testid=\"pr-review-publish\"]";
 const UNRECORDED: &str = "[data-testid=\"pr-review-unrecorded\"]";
 const UNRECORDED_ITEM: &str = "[data-testid=\"pr-review-unrecorded-item\"]";
 
@@ -86,8 +87,13 @@ async fn journey(context: &TestContext) -> Result<()> {
 
     // Launch two: the dialog, with every approval and selection made by hand.
     let session = context.start_session("review").await?;
-    let outcome = review(session.driver(), &gh, &executed, &root).await;
+    let outcome = review(session.driver(), &gh, &executed, &root, context.artifacts_dir()).await;
     context.close_session_with(session, "review", outcome).await?;
+
+    // Between launches, the stored plan records the approval of the contributor's
+    // fix, as Apply does. The journey cannot run Apply on this seeded plan (it has
+    // no checkout provenance), so the record is written directly.
+    record_apply_approval(&root, &executed.id, THREAD_RETRY)?;
 
     // Launch three: the restart shows what the stored plan records, and nothing else.
     let session = context.start_session("reopened").await?;
@@ -242,7 +248,7 @@ fn rev(directory: &Path, spec: &str) -> Result<String> {
 /// The dialog as a person sees it on the first launch. Nothing is approved
 /// yet, so no reply is offered, and only the approvals and selections the
 /// person makes move anything.
-async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: &Path) -> Result<()> {
+async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: &Path, artifacts: &Path) -> Result<()> {
     open_dialog(driver, executed).await?;
     await_count(driver, ITEM, 6).await?;
     for comment in [THREAD_RENAME, THREAD_TEST, THREAD_MESSAGE, PR_CHANGELOG, PR_DOCS] {
@@ -384,11 +390,35 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     }
     await_count(driver, &reply_row(PR_DOCS), 0).await?;
 
-    // Every approved fix is made and committed and every approval is recorded,
-    // so Apply has nothing to do.
-    await_text(driver, APPLY, |t| t.contains("Nothing to apply"), "the idle Apply button").await?;
+    // Apply never publishes a reply, whatever happens to it. This plan has no
+    // checkout provenance, so Apply refuses it before any edit or reply. It must
+    // be refused, and the refusal must post nothing.
+    // Every approved fix is already made and on the pull request, so none of them
+    // is offered as pending work.
+    await_text(driver, APPLY, |t| t.contains("No fixes to apply"), "the label of a completed batch").await?;
     if !disabled(driver, APPLY).await? {
-        bail!("Apply is enabled with nothing to make, push or record");
+        bail!("Apply is offered for a batch whose fixes are all completed");
+    }
+    // Ticking the contributor's completed fix leaves only its approval to record.
+    // The page is watched throughout and read only once the step is over, so a
+    // refused press leaves what the button looked like when it was refused.
+    apply_click_diagnostics::watch(driver, APPLY, &format!("{ITEM}[data-comment-id=\"{THREAD_RETRY}\"]")).await;
+    let mut step = Step::Tick;
+    let applied = record_approval_alone(driver, gh, &mut step).await;
+    apply_click_diagnostics::finish(driver, artifacts, step, applied.as_ref().err()).await;
+    let (before_apply, refusal) = applied?;
+    if !refusal.contains("does not record the checkout state") {
+        bail!("Apply was not refused for its missing provenance: {refusal:?}");
+    }
+    let after_apply = gh.invocations()?;
+    if after_apply.len() < before_apply {
+        bail!("the fake gh history shrank");
+    }
+    if after_apply[before_apply..].iter().any(|args| publishes(args)) {
+        bail!("Apply reached GitHub with a public write: {:?}", &after_apply[before_apply..]);
+    }
+    if gh.posts()?.len() != 2 {
+        bail!("Apply changed the public replies: {:?}", gh.posts()?);
     }
 
     // Closing and reopening shows the stored plan: the two replies still pending
@@ -455,30 +485,6 @@ async fn review(driver: &WebDriver, gh: &FakeGh, executed: &ExecutedTask, root: 
     }
     if gh.posts()?.len() != 2 {
         bail!("reopening the dialog posted a reply: {:?}", gh.posts()?);
-    }
-
-    // With Auto-push off, Apply records a new approval and does nothing else:
-    // no agent run, no commit and no public write.
-    click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of the contributor's fix").await?;
-    await_text(driver, APPLY, |t| t.contains("Record approvals"), "the record-only Apply button").await?;
-    let before_apply = gh.invocations()?.len();
-    click(driver, APPLY, "Record approvals").await?;
-    await_count(driver, &reply_row(THREAD_RETRY), 1).await?;
-    if count(driver, ERROR).await? != 0 {
-        bail!("recording the approval failed: {:?}", text_of(driver, ERROR).await?);
-    }
-    let plan = board_plan(root, &executed.id)?;
-    let recorded = plan["items"]
-        .as_array()
-        .context("the stored plan has no items")?
-        .iter()
-        .any(|i| i["comment_id"].as_u64() == Some(THREAD_RETRY) && i["approved"] == json!(true));
-    if !recorded {
-        bail!("Apply did not record the approval of comment {THREAD_RETRY}");
-    }
-    let after_apply = gh.invocations()?;
-    if after_apply.iter().skip(before_apply).any(|args| publishes(args)) || gh.posts()?.len() != 2 {
-        bail!("recording an approval made a public write: {:?}", &after_apply[before_apply..]);
     }
     Ok(())
 }
@@ -557,12 +563,104 @@ pub(super) async fn open_dialog(driver: &WebDriver, executed: &ExecutedTask) -> 
     Ok(())
 }
 
+/// Where the dialog and a footer button are, and whether a press at the button's
+/// center reaches it. It scrolls nothing.
+const FOOTER_REACH: &str = r#"
+const box = (node) => { const r = node.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+const modal = box(document.querySelector(arguments[0]));
+const button = document.querySelector(arguments[1]);
+const [left, top, right, bottom] = box(button);
+const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+return {
+  modal, button: [left, top, right, bottom], viewport: [innerWidth, innerHeight],
+  inside: left >= modal[0] && top >= modal[1] && right <= modal[2] && bottom <= modal[3],
+  hit: !!hit && button.contains(hit),
+};
+"#;
+
+/// With the publication and the unrecorded-approval panels both open, the
+/// footer's buttons stay whole inside the dialog and can be pressed. Ends at
+/// 1280x800, the size the caller then presses Apply at.
+async fn assert_footer_reachable(driver: &WebDriver) -> Result<()> {
+    for (width, height) in [(900, 600), (1280, 800)] {
+        driver
+            .set_window_rect(0, 0, width, height)
+            .await
+            .with_context(|| format!("could not size the window to {width}x{height}"))?;
+        for panel in [PUBLISH, UNRECORDED] {
+            await_count(driver, panel, 1).await?;
+        }
+        for button in [POST, CLOSE, APPLY] {
+            let started = Instant::now();
+            loop {
+                let reach = driver.execute(FOOTER_REACH, vec![json!(MODAL), json!(button)]).await?.json().clone();
+                // The page may not have been laid out at the new size yet.
+                let resized = reach["viewport"] == json!([width, height]);
+                if resized && reach["inside"] == true && reach["hit"] == true {
+                    break;
+                }
+                if started.elapsed() > ui::ELEMENT_TIMEOUT {
+                    bail!("at {width}x{height} the footer button {button} cannot be pressed: {reach}");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ticks the contributor's completed fix and presses Apply, which then has only
+/// that approval to record. Returns how many `gh` calls came before the press,
+/// and the refusal shown after it. `step` holds how far it got.
+async fn record_approval_alone(driver: &WebDriver, gh: &FakeGh, step: &mut Step) -> Result<(usize, String)> {
+    click(driver, &item_part(THREAD_RETRY, ITEM_APPROVE), "the approval of a completed fix").await?;
+    *step = Step::AwaitLabel;
+    await_text(driver, APPLY, |t| t.contains("Record approvals"), "the label for an approval alone").await?;
+    assert_footer_reachable(driver).await?;
+    let before_apply = gh.invocations()?.len();
+    *step = Step::Press;
+    click(driver, APPLY, "Apply").await?;
+    *step = Step::AwaitRefusal;
+    let refusal = await_text(driver, ERROR, |t| !t.is_empty(), "Apply's refusal").await?;
+    *step = Step::Done;
+    Ok((before_apply, refusal))
+}
+
 /// Whether a recorded `gh` call wrote to the pull request: a PR-level comment
 /// or any API call that is not a read.
 pub(super) fn publishes(args: &[String]) -> bool {
     let is_comment = args.first().map(String::as_str) == Some("pr") && args.get(1).map(String::as_str) == Some("comment");
     let is_write = args.first().map(String::as_str) == Some("api") && args.iter().any(|a| a == "-X");
     is_comment || is_write
+}
+
+/// Records a person's approval of one fix in the stored plan, which is what Apply
+/// does when it runs that fix. Written while the app is closed, so the next
+/// launch loads it from the board.
+fn record_apply_approval(root: &Path, task_id: &str, comment: u64) -> Result<()> {
+    let file = board_holding(root, task_id)?;
+    let mut document: toml::Value = std::fs::read_to_string(&file)?.parse()?;
+    let task = document
+        .get_mut("tasks")
+        .and_then(toml::Value::as_array_mut)
+        .context("the board has no task list")?
+        .iter_mut()
+        .find(|t| t.get("id").and_then(toml::Value::as_str) == Some(task_id))
+        .context("the task is missing from its board")?;
+    let items = task
+        .get_mut("pr_review_plan")
+        .and_then(|plan| plan.get_mut("items"))
+        .and_then(toml::Value::as_array_mut)
+        .context("the stored plan has no items")?;
+    let item = items
+        .iter_mut()
+        .find(|i| i.get("comment_id").and_then(toml::Value::as_integer) == i64::try_from(comment).ok())
+        .context("the stored plan has no such item")?;
+    item.as_table_mut()
+        .context("the stored item is not a table")?
+        .insert("approved".to_string(), toml::Value::Boolean(true));
+    std::fs::write(&file, toml::to_string(&document)?)
+        .with_context(|| format!("could not write {}", file.display()))
 }
 
 pub(super) fn board_plan(root: &Path, task_id: &str) -> Result<Value> {
