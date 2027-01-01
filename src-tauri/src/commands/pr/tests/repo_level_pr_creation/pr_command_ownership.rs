@@ -15857,6 +15857,7 @@ fn a_cancelled_apply_says_what_was_published() {
         failed_ids: Vec::new(),
         fix_errors: Vec::new(),
         push_error: None,
+        push_unconfirmed: false,
         auto_reply: Some(false),
     };
     let cancelled = crate::pr_apply::PrApplyOutcome::Cancelled;
@@ -15868,4 +15869,153 @@ fn a_cancelled_apply_says_what_was_published() {
     result.push_error = Some("the remote refused".to_string());
     let said = apply_outcome_detail(cancelled, &result, None).unwrap();
     assert!(said.contains("Nothing was pushed") && said.contains("the remote refused"), "{said}");
+}
+
+/// Changing an instruction clears its approval. The checkpoint does not put the
+/// approval given for the old instruction back, so a stop before the final save
+/// does not leave the changed one approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_the_checkpoint_does_not_approve_a_changed_instruction() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    // Awaiting Human Review, the fix is committed and its push held: nothing is
+    // left to do, but the commit is still owed a push, so a checkpoint is saved.
+    task.status = TaskStatus::HumanReview;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().status = TaskStatus::HumanReview;
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let (first, committed) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(!first.pushed && first.push_error.is_none(), "{first:?}");
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut stored = committed;
+    stored.analyzed_head_oid = Some(head);
+    stored.analyzed_worktree_oid = Some(facts.tip);
+    stored.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    // A second fix, approved and not made yet: a made one's instruction is fixed.
+    let mut comment = stored.comments[0].clone();
+    comment.id = Some(stored.comments[0].id.unwrap() + 1);
+    let item = PrReviewItem {
+        comment_id: comment.id,
+        approved: true,
+        fix_done: false,
+        fix_uncommitted: false,
+        fix_commit: None,
+        fix_effect: None,
+        fix_test_evidence: None,
+        last_agent_summary: None,
+        ..stored.items[0].clone()
+    };
+    stored.comments.push(comment);
+    stored.items.push(item);
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+    let mut sent = stored;
+    sent.items[1].proposed_change_override = Some("do it differently".to_string());
+    sent.items[1].approved = false;
+
+    // Holds the Apply between its checkpoint and its final save.
+    let gate = std::sync::Arc::new(GhGate {
+        started: tmp.path().join("all-done"),
+        release: tmp.path().join("all-done-release"),
+    });
+    let sink: ProgressSink = {
+        let gate = gate.clone();
+        std::sync::Arc::new(move |event: PrReviewProgress| {
+            if event.kind == "all_done" {
+                std::fs::write(&gate.started, b"").unwrap();
+                tokio::task::block_in_place(|| {
+                    for _ in 0..1200 {
+                        if gate.release.exists() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+            }
+        })
+    };
+    let stopper = tokio::spawn({
+        let (executor, gate, id) = (executor.clone(), gate.clone(), task.id);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while !gate.started.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the Apply reached its end");
+            let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
+                Some(executor.as_ref());
+            let (stopped, ()) = tokio::join!(
+                crate::lifecycle::end_active_ownership(running, id),
+                gate.release_once_stopping(&executor, id)
+            );
+            stopped.expect("the stop ends the Apply");
+        }
+    });
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+
+    run_pr_apply(&state, task.id, sent, options, sink)
+        .await
+        .expect_err("stopped before the final save");
+    stopper.await.unwrap();
+
+    let tasks = state.task.tasks.read().await;
+    let item = &tasks[&task.id].pr_review_plan.as_ref().unwrap().items[1];
+    assert_eq!(
+        item.proposed_change_override.as_deref(),
+        Some("do it differently"),
+        "the checkpoint was written"
+    );
+    assert!(!item.approved, "the old approval is not restored");
+}
+
+/// A push that succeeded but could not be tracked is not reported as "nothing
+/// was pushed"; one the remote rejected is.
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_tells_an_unconfirmed_push_from_a_refused_one() {
+    let _guard = PATH_LOCK.lock().await;
+    for refused in [false, true] {
+        let repo = RepoFixture::new();
+        let worktree = task_checkout_for_review(&repo, false);
+        let claude = EditingClaude::install(&repo.remote, "");
+        let (state, tmp) = build_test_state().await;
+        let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+        if refused {
+            write_executable(&repo.remote.join("hooks/pre-receive"), "#!/bin/sh\nexit 1\n");
+        } else {
+            let real = which::which("git").expect("git");
+            write_executable(
+                &claude.gh.with_file_name("git"),
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in *'config branch.task-branch.remote'*) exit 1 ;; esac\n\
+                     exec '{}' \"$@\"\n",
+                    real.display()
+                ),
+            );
+        }
+
+        let (result, _) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+
+        assert!(!result.pushed && result.push_error.is_some(), "{result:?}");
+        assert_eq!(result.push_unconfirmed, !refused, "{result:?}");
+        let ended = apply_outcome(false, Some(&result));
+        let said = apply_outcome_detail(ended, &result, None).unwrap();
+        assert_eq!(said.contains("could not be confirmed. Check the branch"), !refused, "{said}");
+        let cancelled = crate::pr_apply::PrApplyOutcome::Cancelled;
+        let said = apply_outcome_detail(cancelled, &result, None).unwrap();
+        assert_eq!(said.contains("Nothing was pushed."), refused, "{said}");
+        assert_eq!(said.contains("could not be confirmed. Check the branch"), !refused, "{said}");
+    }
 }

@@ -2336,10 +2336,13 @@ fn apply_outcome_detail(
     if outcome == PrApplyOutcome::Completed {
         return None;
     }
+    const UNCONFIRMED: &str = "The push outcome could not be confirmed. Check the branch on the \
+                               remote before approving again.";
     let mut parts = Vec::new();
     if outcome == PrApplyOutcome::Cancelled {
         let push = match &result.push_branch {
             Some(branch) if result.pushed => format!("The branch {branch} was pushed."),
+            _ if result.push_unconfirmed => UNCONFIRMED.to_string(),
             _ => "Nothing was pushed.".to_string(),
         };
         parts.push(format!(
@@ -2349,6 +2352,9 @@ fn apply_outcome_detail(
         ));
     }
     parts.extend(result.fix_errors.iter().chain(&result.push_error).cloned());
+    if outcome != PrApplyOutcome::Cancelled && result.push_unconfirmed {
+        parts.push(UNCONFIRMED.to_string());
+    }
     parts.extend(save_error.map(str::to_string));
     Some(parts.join("; "))
 }
@@ -3406,6 +3412,7 @@ pub async fn address_pr_review_inner(
             failed_ids: Vec::new(),
             fix_errors: Vec::new(),
             push_error: None,
+            push_unconfirmed: false,
             auto_reply: Some(false),
         };
         return Ok((result, plan));
@@ -3973,6 +3980,7 @@ pub async fn address_pr_review_inner(
     let mut pushed = false;
     let mut push_branch_name: Option<String> = None;
     let mut push_error: Option<String> = None;
+    let mut push_unconfirmed = false;
 
     // Once a lifecycle transition has asked this flow to end, it begins no
     // new VCS or remote side effect: no commit, no push. Whatever fixes
@@ -4505,13 +4513,14 @@ pub async fn address_pr_review_inner(
                     format!(
                         "The fixes were made and kept in the checkout, but were not pushed: {e}"
                     )
-                }) {
+                })
+                .map_err(PushFailure::NotSent) {
                 Ok(()) => match pinned {
                     Ok(commit) => {
                         push_commit_gated(&working_dir, &branch, &commit, published.as_ref(), &stop_if_cancelled)
                             .await
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(PushFailure::NotSent(e)),
                 },
                 Err(e) => Err(e),
             };
@@ -4528,7 +4537,9 @@ pub async fn address_pr_review_inner(
                         message: Some(b),
                     });
                 }
-                Err(e) => {
+                Err(failure) => {
+                    push_unconfirmed = matches!(failure, PushFailure::Unconfirmed(_));
+                    let e = failure.into_message();
                     push_error = Some(e.clone());
                     progress(PrReviewProgress {
                         task_id: task_id_str.clone(),
@@ -4587,6 +4598,7 @@ pub async fn address_pr_review_inner(
         failed_ids,
         fix_errors,
         push_error,
+        push_unconfirmed,
         // Apply never publishes replies; see `PrReviewApplyResult::auto_reply`.
         auto_reply: Some(false),
     };
@@ -4611,12 +4623,17 @@ pub async fn address_pr_review_inner(
     Ok((result, updated_plan))
 }
 
-/// Gives every item of `plan` the approval its stored item has.
+/// Gives every item of `plan` that is unchanged from its stored item the approval
+/// that item has. A changed item is left unapproved: the stored approval was for
+/// what it said before, and a new one is recorded only by the final save.
 async fn keep_stored_approvals(tasks: &Tasks, task_id: Uuid, plan: &mut PrReviewPlan) {
     let tasks = tasks.read().await;
     if let Some(stored) = tasks.get(&task_id).and_then(|t| t.pr_review_plan.as_ref()) {
         for (item, held) in plan.items.iter_mut().zip(&stored.items) {
-            item.approved = held.approved;
+            let unchanged = item.comment_id == held.comment_id
+                && item.decision == held.decision
+                && item.effective_proposed_change() == held.effective_proposed_change();
+            item.approved = unchanged && held.approved;
         }
     }
 }
@@ -14013,9 +14030,10 @@ async fn push_commit_gated(
     commit: &str,
     published: Option<&LinkedPrHead>,
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
-) -> Result<String, String> {
-    let branch = checked_task_branch(branch)?;
-    ensure_jj_not_disabled(working_dir)?;
+) -> Result<String, PushFailure> {
+    use PushFailure::{NotSent, Rejected, Unconfirmed};
+    let branch = checked_task_branch(branch).map_err(NotSent)?;
+    ensure_jj_not_disabled(working_dir).map_err(NotSent)?;
     if is_jj_repo(working_dir).await {
         run_cmd(
             "jj",
@@ -14023,37 +14041,54 @@ async fn push_commit_gated(
             working_dir,
         )
         .await
-        .map_err(|e| format!("jj git export failed: {}", e))?;
+        .map_err(|e| NotSent(format!("jj git export failed: {}", e)))?;
     }
     let tip = git_branch_tip(working_dir, branch)
-        .await?
-        .ok_or_else(|| "the task branch does not exist, so nothing was pushed".to_string())?;
-    if !is_real_ancestor(working_dir, commit, &tip).await? {
-        return Err(
+        .await
+        .map_err(NotSent)?
+        .ok_or_else(|| NotSent("the task branch does not exist, so nothing was pushed".to_string()))?;
+    if !is_real_ancestor(working_dir, commit, &tip).await.map_err(NotSent)? {
+        return Err(NotSent(
             "the review fix commit is not on the task branch, so nothing was pushed".to_string(),
-        );
+        ));
     }
     let mut git_args: Vec<String> = Vec::new();
-    if let Some(git_dir) = jj_git_dir_arg(working_dir).await? {
+    if let Some(git_dir) = jj_git_dir_arg(working_dir).await.map_err(NotSent)? {
         git_args.push(git_dir);
     }
     let refspec = format!("{commit}:refs/heads/{branch}");
-    git_args.extend(["push", "-u"].map(String::from));
+    git_args.extend(["push", "-u", "--porcelain"].map(String::from));
     if let Some(head) = published {
-        require_real_ancestor(working_dir, &head.tip, commit).await?;
+        require_real_ancestor(working_dir, &head.tip, commit)
+            .await
+            .map_err(NotSent)?;
         git_args.push(format!("--force-with-lease=refs/heads/{branch}:{}", head.tip));
     }
     let destination = published.map_or("origin", |head| head.destination.as_str());
     git_args.extend(["--", destination, &refspec].map(String::from));
     #[cfg(test)]
     before_gate_hook::run(working_dir);
-    before_push()?;
-    let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
-    run_cmd("git", &git_args, working_dir)
+    before_push().map_err(NotSent)?;
+    let output = crate::host_process::tokio_command(program("git"))
+        .args(&git_args)
+        .current_dir(working_dir)
+        .output()
         .await
-        .map_err(|e| format!("git push failed: {}", redact_urls_in(&e)))?;
+        .map_err(|e| NotSent(format!("git push failed: Failed to run git: {e}")))?;
+    if !output.status.success() {
+        let porcelain = redact_urls_in(&String::from_utf8_lossy(&output.stdout));
+        let stderr = redact_urls_in(&String::from_utf8_lossy(&output.stderr));
+        let message = format!("git push failed: {}\n{}", porcelain.trim(), stderr.trim());
+        return Err(if push_was_rejected(&porcelain) {
+            Rejected(message)
+        } else {
+            Unconfirmed(message)
+        });
+    }
     // A push by object ID cannot record the upstream.
-    track_pushed_branch(working_dir, branch).await?;
+    track_pushed_branch(working_dir, branch)
+        .await
+        .map_err(Unconfirmed)?;
     Ok(branch.to_string())
 }
 
@@ -16150,6 +16185,7 @@ mod tests {
             failed_ids: Vec::new(),
             fix_errors: Vec::new(),
             push_error: None,
+            push_unconfirmed: false,
             auto_reply,
         }
     }
@@ -17214,6 +17250,7 @@ mod tests {
                 prior.last_apply = Some(PrReviewApplyResult {
                     pushed: false,
                     push_error: Some("the push was rejected".to_string()),
+                    push_unconfirmed: false,
                     ..real_apply_at("2024-06-01T00:00:00Z", vec![42], Some(auto_reply))
                 });
 
@@ -18954,6 +18991,7 @@ mod review_plan_provenance {
             failed_ids: Vec::new(),
             fix_errors: fix_errors.iter().map(|s| s.to_string()).collect(),
             push_error: None,
+            push_unconfirmed: false,
             auto_reply: Some(false),
         }
     }
@@ -18976,6 +19014,7 @@ mod review_plan_provenance {
             failed_ids: Vec::new(),
             fix_errors: Vec::new(),
             push_error: None,
+            push_unconfirmed: false,
             auto_reply: None,
         });
         legacy.items[0].fix_done = false;

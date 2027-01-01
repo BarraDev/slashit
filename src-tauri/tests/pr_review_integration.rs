@@ -1490,6 +1490,7 @@ fn backfill_lifecycle_from_last_apply_marks_fixed_items_and_skips_failed_replies
         failed_ids: vec![],
         fix_errors: vec![],
         push_error: None,
+        push_unconfirmed: false,
         auto_reply: Some(true),
     });
 
@@ -1535,6 +1536,7 @@ fn backfill_lifecycle_from_last_apply_marks_fixed_items_and_skips_failed_replies
             failed_ids: vec![],
             fix_errors: vec![],
             push_error: None,
+            push_unconfirmed: false,
             auto_reply: Some(true),
         }),
         fixed_content: Vec::new(),
@@ -1573,6 +1575,7 @@ fn two_fix_plan_applied_at(applied_at: chrono::DateTime<chrono::Utc>) -> PrRevie
         failed_ids: vec![],
         fix_errors: vec![],
         push_error: None,
+        push_unconfirmed: false,
         auto_reply: Some(true),
     });
     plan
@@ -1656,6 +1659,7 @@ async fn apply_reruns_the_fix_for_a_comment_edited_after_the_apply_that_fixed_it
         failed_ids: vec![],
         fix_errors: vec![],
         push_error: None,
+        push_unconfirmed: false,
         auto_reply: Some(true),
     });
     plan.comments[0].updated_at = Some(applied_at + chrono::Duration::seconds(60));
@@ -1698,6 +1702,7 @@ fn backfill_lifecycle_from_last_apply_never_attempted_reply_leaves_reply_posted_
         failed_ids: vec![],
         fix_errors: vec![],
         push_error: None,
+        push_unconfirmed: false,
         auto_reply: Some(false),
     });
 
@@ -1994,6 +1999,7 @@ fn backfill_does_not_infer_a_posted_reply_for_a_fix_with_a_recorded_commit() {
         failed_ids: vec![],
         fix_errors: vec![],
         push_error: None,
+        push_unconfirmed: false,
         auto_reply: Some(true),
     });
     // Item 0 has a commit; item 1 is a fix saved by a build that recorded none.

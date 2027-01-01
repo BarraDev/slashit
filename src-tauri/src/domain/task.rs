@@ -2528,6 +2528,10 @@ pub struct PrReviewApplyResult {
     /// disk; this records why.
     #[serde(default)]
     pub push_error: Option<String>,
+    /// The push was started and did not say whether the branch was updated.
+    /// Read only by the Apply that made it, so it is not persisted.
+    #[serde(skip)]
+    pub push_unconfirmed: bool,
     /// Whether this apply published replies itself. Applies from this change on
     /// never do, so they record `Some(false)`; an older apply may have recorded
     /// `Some(true)`, and `None` marks a result persisted before this field
