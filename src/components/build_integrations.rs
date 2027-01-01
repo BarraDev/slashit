@@ -14,27 +14,30 @@ pub fn BuildIntegrations(project_id: String) -> impl IntoView {
     let busy = RwSignal::new(false);
     let pid = StoredValue::new(project_id);
 
-    let load = move || async move {
-        match get_build_integrations(pid.get_value()).await {
+    // The tab can be left while a call is pending, which disposes `pid`: it is
+    // read only before an await.
+    let load = move |project_id: String| async move {
+        match get_build_integrations(project_id).await {
             Ok(list) => integrations.set(list),
             Err(e) => error.set(Some(e)),
         }
     };
     if !pid.get_value().is_empty() {
-        spawn_local(load());
+        spawn_local(load(pid.get_value()));
     }
 
     let toggle = move |id: String, enabled: bool| {
         busy.set(true);
         error.set(None);
+        let project_id = pid.get_value();
         spawn_local(async move {
-            match set_build_integration(pid.get_value(), id, enabled).await {
+            match set_build_integration(project_id.clone(), id, enabled).await {
                 Ok(list) => integrations.set(list),
                 Err(e) => {
                     error.set(Some(e));
                     // Show what the file holds, never the value that was clicked.
                     integrations.set(Vec::new());
-                    load().await;
+                    load(project_id).await;
                 }
             }
             busy.set(false);

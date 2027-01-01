@@ -23,8 +23,10 @@
 //! when it could not take effect, and a route that later stops existing never
 //! stops a run: the project's settings say what is wrong. Windows has no route.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -808,11 +810,13 @@ async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), S
     if id != MBX {
         return Err(format!("Unknown build integration: {id}"));
     }
+    let (dir, top) = settings_dir(path);
+    // Held until the file is saved, or put back as it was.
+    let _file = lock_file(&option_file(&dir, env)).await;
     let status = list_with(path, env).await.pop().ok_or("This is not a Rust project, so mbx does not apply to it")?;
     if on && !status.blockers.is_empty() {
         return Err(status.blockers.join("\n"));
     }
-    let (dir, top) = settings_dir(path);
     let version = match toolchain_channel(&dir) {
         Some(channel) => channel,
         None => mise_rust_version(&dir, env).await.unwrap_or_else(|| "stable".to_string()),
@@ -841,6 +845,15 @@ async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), S
         eprintln!("[build-integrations] mise reshim failed: {e}");
     }
     Err(format!("The setting was not saved, because {reason}. Run `mbx setup`, then try again."))
+}
+
+/// Waits for any other save of `file`. A main checkout and its linked worktrees
+/// are separate projects that save one file, so a project's own gate is not
+/// enough.
+async fn lock_file(file: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+    let lock = LOCKS.lock().unwrap_or_else(PoisonError::into_inner).entry(file.to_path_buf()).or_default().clone();
+    lock.lock_owned().await
 }
 
 /// A mise configuration as it was before SlashIt edited it.
@@ -873,21 +886,12 @@ impl Previous {
     }
 }
 
-/// Records the option in the project's mise configuration in `dir`. `None` when
-/// there was nothing to turn off. An option inherited from a parent directory, up
-/// to `top`, is turned off by an override in `dir`, which leaves the parent's
-/// other projects as they are.
-fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Result<Option<Previous>, String> {
-    let configured = configured_in(dir, env).map(|(path, _)| path);
-    let inherited = match configured {
-        None if !on => match effective_entry(dir, top, env).filter(entry_is_on) {
-            Some(entry) => Some(entry),
-            None => return Ok(None),
-        },
-        _ => None,
-    };
+/// The file [`write_option`] edits for `dir`.
+fn option_file(dir: &Path, env: Env) -> PathBuf {
+    // One spelling of the directory, also while the file does not exist yet.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     // A new entry goes to a shared file, never a personal `*.local.toml`.
-    let path = configured.unwrap_or_else(|| {
+    let path = configured_in(&dir, env).map(|(path, _)| path).unwrap_or_else(|| {
         MISE_FILES
             .iter()
             .filter(|name| !name.contains(".local.") && !name.ends_with('/'))
@@ -896,7 +900,22 @@ fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Re
             .unwrap_or_else(|| dir.join("mise.toml"))
     });
     // Through a symbolic link, so the link itself is kept.
-    let path = path.canonicalize().unwrap_or(path);
+    path.canonicalize().unwrap_or(path)
+}
+
+/// Records the option in the project's mise configuration in `dir`. `None` when
+/// there was nothing to turn off. An option inherited from a parent directory, up
+/// to `top`, is turned off by an override in `dir`, which leaves the parent's
+/// other projects as they are.
+fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Result<Option<Previous>, String> {
+    let inherited = match configured_in(dir, env) {
+        None if !on => match effective_entry(dir, top, env).filter(entry_is_on) {
+            Some(entry) => Some(entry),
+            None => return Ok(None),
+        },
+        _ => None,
+    };
+    let path = option_file(dir, env);
     let describe = |e: String| format!("Could not update {}: {e}", path.display());
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),

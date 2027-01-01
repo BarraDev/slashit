@@ -29,7 +29,8 @@ pub async fn set_build_integration(
     enabled: bool,
 ) -> Result<Vec<BuildIntegration>, String> {
     let project_id = Uuid::parse_str(&project_id).map_err(|e| e.to_string())?;
-    // Two edits of the same file must not overlap, nor a removal of the project.
+    // The project is not removed meanwhile. Saves of one file, which several
+    // projects can share, are serialized by `set` itself.
     let _gate = state.task.project_gate.write(project_id).await;
     let (_, path) = project_and_path(&state, project_id).await?;
     build_integrations::set(Path::new(&path), &integration_id, enabled).await?;

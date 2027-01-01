@@ -405,6 +405,43 @@ async fn the_settings_say_what_blocks_it_and_enabling_then_saves_nothing() {
     assert!(set_with(&dir, MBX, true, &dash).await.is_err());
 }
 
+/// A main checkout and its linked worktree are two projects saving one file. A
+/// save that fails takes its own write back, never the other's successful one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_save_does_not_undo_one_made_from_a_linked_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (home, main, linked) = (root.join("home"), root.join("repo"), root.join("linked"));
+    write(&main.join(".git/worktrees/linked/commondir"), "../..\n");
+    write(&linked.join(".git"), &format!("gitdir: {}\n", main.join(".git/worktrees/linked").display()));
+    write(&main.join("Cargo.toml"), "");
+    write(&linked.join("Cargo.toml"), "");
+    write(&main.join("mise.toml"), "[tools]\nmr-boxington = \"latest\"\n");
+    write(&linked.join("mise.toml"), "[tools]\nrust = { version = \"1\", mr_boxington = true }\n");
+    stub_tools(&home);
+    // The first reshim is slow and fails, the next one adds the wrapper.
+    executable(
+        &home.join(".local/bin/mise"),
+        "#!/bin/sh\ncase \"$1\" in\n\
+         config) echo '[{\"tools\":[\"rust\",\"mr-boxington\"]}]' ;;\n\
+         reshim) if /usr/bin/mkdir \"$HOME/first\" 2>/dev/null; then /usr/bin/sleep 1; exit 1; fi; \
+         d=\"$HOME/.local/share/mise/command-wrappers/bin\"; /usr/bin/mkdir -p \"$d\"; \
+         printf '#!/bin/sh\\n' > \"$d/cargo\"; /usr/bin/chmod 755 \"$d/cargo\" ;;\n\
+         *) echo '[]' ;;\nesac\n",
+    );
+    let env = |name: &str| match name {
+        "HOME" => Some(home.clone().into_os_string()),
+        "SHELL" => Some("/bin/bash".into()),
+        _ => None,
+    };
+
+    let (first, second) = tokio::join!(set_with(&main, MBX, true, &env), set_with(&linked, MBX, true, &env));
+    assert!(first.is_ok() != second.is_ok(), "one save fails: {first:?} {second:?}");
+    let saved = std::fs::read_to_string(main.join("mise.toml")).unwrap();
+    assert!(saved.contains("mr_boxington = true"), "{saved}");
+}
+
 /// OpenCode runs each command with `$SHELL -c`, after its environment was set.
 #[cfg(unix)]
 #[test]
