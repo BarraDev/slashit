@@ -14959,7 +14959,7 @@ async fn has_work_with_auto_push(
         dry_run: false,
         remake_unproven: false,
     };
-    apply_has_work(state, task_id, plan, &options).await
+    apply_has_work(state, task_id, plan, &options, None).await
 }
 
 /// The records still say the fix was delivered after a force-push
@@ -15029,14 +15029,8 @@ async fn a_stop_during_the_remote_read_records_nothing() {
     state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
         Some(stored.clone());
 
-    // The lookup reports that it started, then takes long enough for the stop.
-    let started = tmp.path().join("lookup-started");
-    let answer = std::fs::read_to_string(&claude.gh).unwrap();
-    let slow = format!(
-        "#!/bin/sh\ncase \"$*\" in *'pr list'*) : > '{}'; sleep 2 ;; esac\n",
-        started.display()
-    );
-    write_executable(&claude.gh, &answer.replacen("#!/bin/sh\n", &slow, 1));
+    // The lookup is held until the Apply has been asked to stop.
+    let gate = GhGate::install(&claude.gh, "pr list", tmp.path());
 
     let options = AddressPrReviewOptions {
         auto_push: true,
@@ -15044,16 +15038,15 @@ async fn a_stop_during_the_remote_read_records_nothing() {
         remake_unproven: false,
     };
     let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
-    let stop = async {
-        wait_until(|| started.exists()).await;
-        crate::lifecycle::end_active_ownership(running, task.id)
-            .await
-            .expect("the stop ends the Apply");
-    };
-    let (applied, ()) = tokio::join!(
+    let (applied, stopped, ()) = tokio::join!(
         run_pr_apply(&state, task.id, delivered, options, no_progress()),
-        stop
+        async {
+            wait_until(|| gate.started.exists()).await;
+            crate::lifecycle::end_active_ownership(running, task.id).await
+        },
+        gate.release_once_stopping(&executor, task.id)
     );
+    stopped.expect("the stop ends the Apply");
 
     let refusal = applied.expect_err("cancelled");
     assert!(refusal.starts_with("Apply was cancelled"), "{refusal}");
@@ -15063,6 +15056,180 @@ async fn a_stop_during_the_remote_read_records_nothing() {
         state.task.tasks.read().await[&task.id].pr_review_plan,
         Some(stored)
     );
+}
+
+/// Holds one kind of `gh` call until the test releases it.
+struct GhGate {
+    started: PathBuf,
+    release: PathBuf,
+}
+
+impl GhGate {
+    /// Parks the first `call` of the fake `gh` script. It fails rather than
+    /// answer when it is not released within a minute.
+    fn install(gh: &Path, call: &str, dir: &Path) -> Self {
+        let gate = GhGate {
+            started: dir.join("gh-started"),
+            release: dir.join("gh-release"),
+        };
+        let park = format!(
+            "#!/bin/sh\ncase \"$*\" in *'{call}'*) : > '{started}'; i=0; \
+             while [ ! -f '{release}' ]; do [ $i -lt 1200 ] || exit 1; sleep 0.05; i=$((i + 1)); done ;; esac\n",
+            started = gate.started.display(),
+            release = gate.release.display(),
+        );
+        let answer = std::fs::read_to_string(gh).unwrap();
+        write_executable(gh, &answer.replacen("#!/bin/sh\n", &park, 1));
+        gate
+    }
+
+    /// Releases the held call once the Task's owner has been asked to stop.
+    async fn release_once_stopping(
+        &self,
+        executor: &crate::queue::executor::TaskExecutor,
+        task_id: Uuid,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while executor.task_run(task_id).await.status
+                != Some(crate::domain::agent::AgentStatus::Stopping)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stop was never signalled");
+        std::fs::write(&self.release, b"").expect("release the held gh");
+    }
+}
+
+/// A stop that arrives during the pre-flight of an approval-only Apply is not
+/// followed by the write of its approvals.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_approval_only_save_keeps_the_stored_approvals() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    // The pre-flight compares the checkout with what an analysis records of it.
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut delivered = delivered;
+    delivered.analyzed_head_oid = Some(facts.tip.clone());
+    delivered.analyzed_worktree_oid = Some(facts.tip);
+    delivered.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    let mut stored = delivered.clone();
+    stored.items[0].approved = false;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+
+    // Without Auto-push nothing is read before the pre-flight's `pr view`.
+    let gate = GhGate::install(&claude.gh, "pr view", tmp.path());
+    let options = AddressPrReviewOptions {
+        auto_push: false,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    let (applied, stopped, ()) = tokio::join!(
+        run_pr_apply(&state, task.id, delivered, options, no_progress()),
+        async {
+            wait_until(|| gate.started.exists()).await;
+            crate::lifecycle::end_active_ownership(running, task.id).await
+        },
+        gate.release_once_stopping(&executor, task.id)
+    );
+    stopped.expect("the stop ends the Apply");
+
+    let refusal = applied.expect_err("cancelled");
+    assert_eq!(refusal, "Apply was cancelled: no approval was saved");
+    let op = state.pr_applies.get(task.id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Cancelled));
+    assert_eq!(
+        state.task.tasks.read().await[&task.id].pr_review_plan,
+        Some(stored)
+    );
+}
+
+/// A remote that never answers the has-work check does not outlive the stop of
+/// the Apply that asked it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_a_stalled_has_work_remote_query() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+
+    // `git ls-remote` never answers. Its pid is what must be gone afterwards.
+    let pid_file = tmp.path().join("ls-remote.pid");
+    let real = which::which("git").expect("git");
+    write_executable(
+        &claude.gh.with_file_name("git"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *ls-remote*) echo $$ > '{pid}.tmp'; mv '{pid}.tmp' '{pid}'; \
+             exec sleep 600 ;; esac\nexec '{real}' \"$@\"\n",
+            pid = pid_file.display(),
+            real = real.display(),
+        ),
+    );
+
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    let (applied, stopped) = tokio::join!(
+        run_pr_apply(&state, task.id, delivered, options, no_progress()),
+        async {
+            wait_until(|| pid_file.exists()).await;
+            crate::lifecycle::end_active_ownership(running, task.id).await
+        }
+    );
+    stopped.expect("the stop ends the stalled query");
+
+    let refusal = applied.expect_err("cancelled");
+    assert!(refusal.starts_with("Apply was cancelled"), "{refusal}");
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .expect("kill -0");
+    assert!(!alive.status.success(), "the remote query is still running");
+}
+
+/// A dialog reopened after a later save is not answered with the older plan the
+/// finished Apply saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_apply_is_answered_with_the_plan_stored_now() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let run = state.pr_applies.begin(task.id, false, &plan).expect("begin");
+    let completed = crate::pr_apply::PrApplyOutcome::Completed;
+    run.finish(completed, None, None, Some(plan.clone()));
+
+    let mut later = plan;
+    later.items[0].proposed_change_override = Some("rename it instead".to_string());
+    later.human_edit_revision += 1;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(later.clone());
+
+    let answered = followed_apply(&state, task.id, None).await.expect("kept");
+    assert_eq!(answered.plan, Some(later));
 }
 
 /// Linking and refreshing a pull request write state after ending the Task's

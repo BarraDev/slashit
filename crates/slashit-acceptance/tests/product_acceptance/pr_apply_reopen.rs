@@ -58,6 +58,17 @@ async fn journey(context: &TestContext) -> Result<()> {
     context.close_session_with(session, "applied", outcome).await
 }
 
+async fn await_enabled(driver: &WebDriver, selector: &str) -> Result<()> {
+    let started = Instant::now();
+    while disabled(driver, selector).await? {
+        if started.elapsed() > RENDER_DEADLINE {
+            bail!("{selector} was never enabled");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
+}
+
 /// Agent runs other than triage: the coding run and every fix run.
 fn work_runs(agent: &FakeAgent) -> Result<usize> {
     let prompted = agent.invocations()?.into_iter().filter(|i| i.prompt.is_some()).count();
@@ -69,6 +80,32 @@ async fn close_dialog(driver: &WebDriver) -> Result<()> {
     await_gone(driver, MODAL, "the dialog after Close").await
 }
 
+const UNVERIFIED: &str = "[data-testid='pr-review-apply-unverified']";
+const RETRY: &str = "[data-testid='pr-review-apply-retry']";
+
+/// Makes the frontend's reads of the Apply fail. The backend is not touched.
+async fn cut_apply_lookup(driver: &WebDriver) -> Result<()> {
+    driver
+        .execute(
+            "const core = window.__TAURI__.core; window.__uncut = core;
+             window.__TAURI__.core = { ...core, invoke: (cmd, args) =>
+               cmd === 'get_pr_apply_operation' ? Promise.reject('offline') : core.invoke(cmd, args) };",
+            Vec::new(),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn retry_after_lost_lookup(driver: &WebDriver, said: &str) -> Result<()> {
+    await_text(driver, UNVERIFIED, |t| t.contains(said), "the failed lookup").await?;
+    if !disabled(driver, APPLY).await? || text_of(driver, APPLY).await?.is_some_and(|t| t.contains("Applying")) {
+        bail!("an unread Apply is offered again or shown as running");
+    }
+    driver.execute("window.__TAURI__.core = window.__uncut;", Vec::new()).await?;
+    click(driver, RETRY, "Retry").await?;
+    await_gone(driver, UNVERIFIED, "the failed lookup after Retry").await
+}
+
 async fn operation(driver: &WebDriver, task: &str) -> Result<Value> {
     ui::invoke(driver, "get_pr_apply_operation", json!({ "taskId": task })).await
 }
@@ -77,6 +114,7 @@ async fn applied(driver: &WebDriver, agent: &FakeAgent, executed: &ExecutedTask,
     let runs_before = work_runs(agent)?;
     open_dialog(driver, executed).await?;
     await_analysis(driver).await?;
+    await_enabled(driver, APPLY).await?;
     click(driver, APPLY, "Apply").await?;
     let started = Instant::now();
     while agent.blocked_pids()?.is_empty() {
@@ -86,8 +124,15 @@ async fn applied(driver: &WebDriver, agent: &FakeAgent, executed: &ExecutedTask,
         tokio::time::sleep(POLL).await;
     }
 
+    // A dialog that cannot read the Apply says so, and a retry reattaches. Once
+    // for the first lookup, and once while it is being watched.
     close_dialog(driver).await?;
+    cut_apply_lookup(driver).await?;
     open_dialog(driver, executed).await?;
+    retry_after_lost_lookup(driver, "Apply status is unverified").await?;
+    await_text(driver, APPLY, |t| t.contains("Applying"), "the reattached Apply").await?;
+    cut_apply_lookup(driver).await?;
+    retry_after_lost_lookup(driver, "Disconnected from the running Apply").await?;
     await_text(driver, APPLY, |t| t.contains("Applying"), "the reattached Apply").await?;
     if !disabled(driver, APPLY).await? {
         bail!("Apply can be pressed again while it runs");

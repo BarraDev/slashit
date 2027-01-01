@@ -65,7 +65,8 @@ pub struct PrApplyOperation {
     /// Why it did not complete cleanly.
     pub error: Option<String>,
     pub result: Option<PrReviewApplyResult>,
-    /// The review plan as this Apply saved it. `None` for a dry run.
+    /// The review plan as this Apply saved it. `None` for a dry run. A reader
+    /// is answered with the Task's stored plan instead.
     pub plan: Option<PrReviewPlan>,
 }
 

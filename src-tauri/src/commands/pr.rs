@@ -2190,7 +2190,23 @@ pub async fn get_pr_apply_operation(
     watched: Option<Uuid>,
 ) -> Result<Option<crate::pr_apply::PrApplyOperation>, String> {
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
-    Ok(state.pr_applies.get_followed(task_uuid, watched))
+    Ok(followed_apply(&state, task_uuid, watched).await)
+}
+
+/// [`get_pr_apply_operation`] over the state itself. A finished Apply that saved
+/// a plan is answered with the Task's stored plan as it is now: later saves, such
+/// as new instructions, are not in the copy the Apply saved.
+async fn followed_apply(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    watched: Option<Uuid>,
+) -> Option<crate::pr_apply::PrApplyOperation> {
+    let mut operation = state.pr_applies.get_followed(task_uuid, watched)?;
+    if operation.plan.is_some() {
+        let tasks = state.task.tasks.read().await;
+        operation.plan = tasks.get(&task_uuid).and_then(|t| t.pr_review_plan.clone());
+    }
+    Some(operation)
 }
 
 /// Runs one Apply as an operation of `state`: it holds the Task's PR helper
@@ -2222,7 +2238,7 @@ async fn run_pr_apply(
         .begin(task_uuid, options.dry_run, &plan)?;
     let mut sent = plan.clone();
     sent.backfill_lifecycle_from_last_apply();
-    let owes_work = match apply_has_work(state, task_uuid, &sent, &options).await {
+    let owes_work = match apply_has_work(state, task_uuid, &sent, &options, Some(&cancel_rx)).await {
         Ok(owes_work) => owes_work,
         Err(error) => return Err(finish_failed_apply(run, *cancel_rx.borrow(), error)),
     };
@@ -2367,6 +2383,7 @@ async fn apply_has_work(
     task_uuid: Uuid,
     plan: &PrReviewPlan,
     options: &AddressPrReviewOptions,
+    stop: Stop<'_>,
 ) -> Result<bool, String> {
     let remake = options.remake_unproven;
     let pending = |plan: &PrReviewPlan, push: bool| {
@@ -2398,7 +2415,7 @@ async fn apply_has_work(
     if let Some(stored) = task.pr_review_plan.as_ref() {
         read.keep_recovered_commits_of(stored);
     }
-    let outcome = read_pull_request_fixes(&working_dir, &task, &mut read, None, None).await;
+    let outcome = read_pull_request_fixes(&working_dir, &task, &mut read, None, stop).await;
     let push = options.auto_push && !auto_push_is_held(&working_dir, &read, awaits_review).await;
     if pending(&read, push) {
         return Ok(true);
@@ -2459,6 +2476,7 @@ async fn apply_under_lease(
     // A dry run is the same flag that makes every provider call below
     // read-only and skips the commit, push and replies; anything else can edit.
     let dry_run = options.dry_run;
+    let stop = cancel_rx.clone();
     let (result, updated_plan) = address_pr_review_inner(
         task,
         working_dir,
@@ -2474,10 +2492,11 @@ async fn apply_under_lease(
     if !dry_run {
         // With nothing done outside this process, memory keeps the previous plan
         // when the file does, so asking again saves the approvals.
-        let unsaved = if owes_work || result.pushed {
-            UnsavedPlan::Keep
-        } else {
+        let approval_only = !owes_work && !result.pushed;
+        let unsaved = if approval_only {
             UnsavedPlan::Discard
+        } else {
+            UnsavedPlan::Keep
         };
         write_review_state(
             &state.task.tasks,
@@ -2487,6 +2506,9 @@ async fn apply_under_lease(
             None,
             &[],
             unsaved,
+            // A stop leaves the approvals as they were. Fixes and pushes
+            // already made are recorded all the same.
+            approval_only.then_some(&stop),
         )
         .await?;
     }
@@ -6701,6 +6723,7 @@ async fn save_review_state_releasing(
         records,
         published,
         UnsavedPlan::Keep,
+        None,
     )
     .await
 }
@@ -6722,8 +6745,13 @@ async fn write_review_state(
     records: Option<Vec<PrReplyRecord>>,
     published: &[String],
     unsaved: UnsavedPlan,
+    stop: Stop<'_>,
 ) -> Result<(), String> {
     let mut tasks_w = tasks.write().await;
+    // Read under the lock: the wait for it is the last one before the write.
+    if crate::worktree::remote_read::is_stopped(stop) {
+        return Err("no approval was saved".to_string());
+    }
 
     let Some(task) = tasks_w.get(&task_id) else {
         // Explicit rather than a silent `Ok`: the caller is about to hand the

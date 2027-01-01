@@ -638,6 +638,7 @@ pub fn Kanban(
         selected_replies: pr_review_selected_replies,
         applying: pr_review_applying,
         reattaching: RwSignal::new(false),
+        unverified_apply: RwSignal::new(None),
         generation: RwSignal::new(0_u64),
         stage_refresh: RwSignal::new(0_u64),
         delivery_read: RwSignal::new(0_u64),
@@ -665,6 +666,7 @@ pub fn Kanban(
                 pr_review_dry_run,
                 pr_review_item_status,
                 pr_review_overall,
+                None,
             );
             // Refresh the Project's defaults at every opening, including one
             // that reuses a cached plan, so a changed default applies at once.
@@ -1297,6 +1299,9 @@ struct PrReviewDialog {
     /// Set until the opening has read the backend's Apply, which may replace
     /// the plan, so no edit is made that it would discard.
     reattaching: RwSignal<bool>,
+    /// Set while the backend's Apply could not be read. It says nothing about
+    /// the Apply itself, and editing stays locked until a retry reads it.
+    unverified_apply: RwSignal<Option<UnverifiedApply>>,
     /// Advanced by every `open`. An asynchronous operation records the opening
     /// it started from, and may change the dialog only while that one is shown.
     generation: RwSignal<u64>,
@@ -1344,6 +1349,27 @@ impl DeliveryCheck {
             DeliveryCheck::Confirmed(_) => "The last check did not find this fix on the pull request.",
             DeliveryCheck::Failed(_) => "The pull request could not be checked for this fix now. Close this review and open it again to retry.",
         }
+    }
+}
+
+/// A lookup of the backend's Apply that gave up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnverifiedApply {
+    /// The attempt that was seen running before the reads failed.
+    watched: Option<Uuid>,
+    error: String,
+}
+
+impl UnverifiedApply {
+    fn message(&self) -> String {
+        let (state, about) = match self.watched {
+            Some(_) => ("Disconnected from the running Apply", "It may still be running or have finished."),
+            None => ("Apply status is unverified", "An Apply of this Task may be running."),
+        };
+        format!(
+            "{state}: SlashIt could not read it. {about} Editing stays locked until it is read. {}",
+            self.error
+        )
     }
 }
 
@@ -1529,10 +1555,20 @@ impl PrReviewDialog {
         })
     }
 
-    /// Shows how an Apply ended, unless a later analysis supersedes it. Its
-    /// saved plan replaces the shown one when this opening watched it run, or
-    /// when it is newer than the shown one (the board record may not have been
-    /// refreshed yet).
+    /// Gives up reading the backend's Apply: stops showing it as running, which
+    /// can no longer be told, and keeps editing locked until a retry.
+    fn lose_apply_lookup(self, opening: ReviewOpening, watched: Option<Uuid>, error: String) {
+        if !self.shows(opening) {
+            return;
+        }
+        self.applying.set(false);
+        self.reattaching.set(true);
+        self.unverified_apply.set(Some(UnverifiedApply { watched, error }));
+    }
+
+    /// Shows how an Apply ended, unless a later analysis supersedes it. The plan
+    /// that comes with it is the stored one, read now, so it replaces the shown
+    /// one (the board record may not have been refreshed yet).
     fn adopt_finished_apply(self, opening: ReviewOpening, watched: bool, op: PrApplyOperation) {
         if !self.shows(opening) || (!watched && self.supersedes(&op)) {
             return;
@@ -1545,7 +1581,8 @@ impl PrReviewDialog {
             .result
             .as_ref()
             .is_some_and(|r| !r.dry_run && shown_at.is_none_or(|at| r.applied_at > at));
-        if let Some(plan) = op.plan.filter(|_| watched || newer) {
+        if let Some(mut plan) = op.plan {
+            plan.backfill_lifecycle_from_last_apply();
             self.adopt_plan(opening, plan);
         }
         if let Some(mut result) = op.result.filter(|r| watched || newer || r.dry_run) {
@@ -1590,6 +1627,7 @@ impl PrReviewDialog {
         // Another Task's Apply must not lock this one.
         self.applying.set(false);
         self.reattaching.set(true);
+        self.unverified_apply.set(None);
         self.task.set(Some(task.clone()));
         self.error.set(None);
         self.last_apply.set(task.pr_review_plan.as_ref().and_then(|p| p.last_apply.clone()));
@@ -1664,8 +1702,8 @@ fn lost_watched_attempt(watched: Option<Uuid>, reported: Option<Uuid>) -> bool {
 const APPLY_OUTCOME_LOST: &str = "Apply outcome is unverified: SlashIt no longer reports it. Check \
                                   the Task Checkout and the pull request before applying again.";
 
-/// How many times in a row the first read of an Apply may fail before the
-/// dialog stops trying to reattach.
+/// How many times in a row a read of an Apply may fail before the dialog stops
+/// and says it cannot verify it.
 const APPLY_READ_ATTEMPTS: u32 = 5;
 
 /// Shows the backend's Apply of the opened Task: its progress while it runs,
@@ -1677,10 +1715,11 @@ fn follow_pr_apply(
     dry_run: RwSignal<bool>,
     item_status: RwSignal<std::collections::HashMap<u64, PrItemStatus>>,
     overall: RwSignal<Option<(usize, usize)>>,
+    seen: Option<Uuid>,
 ) {
     spawn_local(async move {
         // The attempt seen running, the only one whose end this may announce.
-        let mut watched: Option<Uuid> = None;
+        let mut watched = seen;
         let mut failed_reads = 0;
         loop {
             let followed = watched.map(|id| id.to_string());
@@ -1690,6 +1729,7 @@ fn follow_pr_apply(
             }
             // Cleared in the same step that applies the answer below.
             if read.is_ok() {
+                failed_reads = 0;
                 dialog.reattaching.set(false);
             }
             if let Ok(op) = &read {
@@ -1706,7 +1746,6 @@ fn follow_pr_apply(
             }
             match read {
                 Ok(Some(op)) => {
-                    failed_reads = 0;
                     if watched.is_none() && op.outcome.is_some() && dialog.supersedes(&op) {
                         return;
                     }
@@ -1743,11 +1782,11 @@ fn follow_pr_apply(
                 }
                 Ok(None) => return,
                 // A failed read says nothing about the Apply.
-                Err(_) if watched.is_some() => {}
-                Err(_) => {
+                Err(error) => {
                     failed_reads += 1;
                     if failed_reads >= APPLY_READ_ATTEMPTS {
-                        dialog.reattaching.set(false);
+                        overall.set(None);
+                        dialog.lose_apply_lookup(opening, watched, error);
                         return;
                     }
                 }
@@ -1820,7 +1859,7 @@ fn PrReviewModal(
     // Publishing is offered here only while a fix's commit is not verified on the
     // pull request, and never beside another operation of this dialog.
     let publish_target = Memo::new(move |before: Option<&Option<Uuid>>| {
-        if !show.get() || applying.get() || loading.get() || discussing.get() {
+        if !show.get() || applying.get() || loading.get() || discussing.get() || dialog.reattaching.get() {
             return None;
         }
         let target = live_task.with(|t| t.as_ref().filter(|t| t.pr_url.is_some() && t.branch_name.is_some()).map(|t| t.id))?;
@@ -2364,7 +2403,7 @@ fn PrReviewModal(
                     // PR-review operation is in flight (analyze / discuss /
                     // apply / dry-run). The bar slides horizontally so the
                     // user sees activity even when the agent is silent.
-                    <Show when=move || busy()>
+                    <Show when=move || busy() && dialog.unverified_apply.with(Option::is_none)>
                         <div
                             class="h-0.5 w-full bg-white/5 overflow-hidden"
                             role="progressbar"
@@ -2389,6 +2428,24 @@ fn PrReviewModal(
                                 </div>
                             }
                         >
+                            {move || dialog.unverified_apply.get().map(|lost| view! {
+                                <div class="px-3 py-2 rounded-md border border-amber-500/30 bg-amber-500/10 text-xs text-amber-100 flex items-start gap-2" role="status" data-testid="pr-review-apply-unverified">
+                                    <div class="flex-1 break-words">{lost.message()}</div>
+                                    <button
+                                        class="flex-shrink-0 px-2 py-1 rounded border border-amber-500/30 hover:bg-amber-500/15"
+                                        type="button"
+                                        data-testid="pr-review-apply-retry"
+                                        on:click=move |_| {
+                                            let Some(opening) = dialog.opening() else { return };
+                                            dialog.unverified_apply.set(None);
+                                            follow_pr_apply(dialog, opening, dry_run, item_status, overall_progress, lost.watched);
+                                        }
+                                    >
+                                        "Retry"
+                                    </button>
+                                </div>
+                            })}
+
                             {move || error.get().map(|msg| view! {
                                 <div class="px-3 py-2 rounded-md border border-red-500/30 bg-red-500/10 text-xs text-red-200 flex items-start gap-2" data-testid="pr-review-error">
                                     <div class="flex-1 whitespace-pre-wrap break-words font-mono">{msg}</div>
@@ -4995,6 +5052,7 @@ mod tests {
             selected_replies: RwSignal::new(Vec::new()),
             applying: RwSignal::new(false),
             reattaching: RwSignal::new(false),
+            unverified_apply: RwSignal::new(None),
             generation: RwSignal::new(0),
             stage_refresh: RwSignal::new(0),
             delivery_read: RwSignal::new(0),
@@ -5015,6 +5073,28 @@ mod tests {
         dialog.show.set(false);
         dialog.open(task_with_plan_for_pr(2, 202), Default::default());
         assert!(!dialog.applying.get_untracked());
+    }
+
+    /// A lookup that gave up is not shown as a running Apply, keeps editing
+    /// locked and does not carry into another opening.
+    #[test]
+    fn a_lost_apply_lookup_is_said_and_locks_editing() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        dialog.open(task_with_plan_for_pr(1, 101), Default::default());
+        dialog.applying.set(true);
+        let watched = Some(Uuid::nil());
+
+        dialog.lose_apply_lookup(dialog.opening().expect("shown"), watched, "offline".to_string());
+
+        assert!(!dialog.applying.get_untracked());
+        assert!(dialog.reattaching.get_untracked());
+        let lost = dialog.unverified_apply.get_untracked().expect("said");
+        assert_eq!(lost.watched, watched);
+        assert!(lost.message().starts_with("Disconnected from the running Apply"));
+        assert!(lost.message().ends_with("offline"));
+        dialog.open(task_with_plan_for_pr(2, 202), Default::default());
+        assert!(dialog.unverified_apply.get_untracked().is_none());
     }
 
     fn finished_apply(plan: &PrReviewPlan, outcome: &str) -> super::PrApplyOperation {
