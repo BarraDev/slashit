@@ -627,14 +627,14 @@ async fn send_message(driver: &WebDriver, message: &str, expected: &str) -> Resu
     await_text(driver, "[data-testid=\"project-conversation\"]", expected).await
 }
 
-async fn submit_message(driver: &WebDriver, message: &str) -> Result<()> {
+pub(super) async fn submit_message(driver: &WebDriver, message: &str) -> Result<()> {
     let input = ui::visible(driver, INPUT).await?;
     ui::send_keys(&input, INPUT, message).await?;
     ui::click(&ui::visible(driver, SEND).await?, SEND).await?;
     Ok(())
 }
 
-async fn await_conversation_idle(
+pub(super) async fn await_conversation_idle(
     driver: &WebDriver,
     project_id: &str,
     minimum_entries: usize,

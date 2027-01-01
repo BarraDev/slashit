@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Detects the loss of the main window's WebKit renderer process.
+//! Detects the loss of the main window's WebKit renderer process and recovers
+//! from it once.
 //!
 //! When that process dies the window stays gray while the backend keeps
 //! running, and nothing inside the WebView can say so. This module listens for
-//! WebKitGTK's `web-process-terminated` signal, records one local structured
-//! event per incident, and shows a native notice.
+//! WebKitGTK's `web-process-terminated` signal and records one local structured
+//! event per incident. The first loss in a run of the application reloads the
+//! WebView; a later one, or a reload that brings no page back, shows a native
+//! notice instead.
 //!
-//! It observes only: it does not reload or recreate the WebView, restart or
-//! quit the application, or touch running work. See
+//! Reloading the page is all it does: it does not recreate the WebView, restart
+//! or quit the application, or touch running work. See
 //! `docs/architecture/renderer-loss.md`.
 
 use std::fs::{File, Metadata, OpenOptions, Permissions};
@@ -15,15 +18,16 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use slashit_ipc::client::ClientOptions;
 use slashit_ipc::{Endpoint, IpcRequest};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Listener, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use crate::release_channel::{PlainVersion, ReleaseChannel};
@@ -39,6 +43,11 @@ const LOG_ROTATIONS: u32 = 2;
 /// Bound on each backend probe, so a stuck lock or socket delays the event and
 /// the notice instead of preventing them.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the automatic reload has to bring the frontend back before the
+/// notice is shown instead.
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Emitted by the frontend once it has mounted (`src/main.rs`).
+const FRONTEND_READY: &str = "frontend-ready";
 
 /// Why WebKit reported the renderer as gone. The signal carries no exit status,
 /// signal number or process ID.
@@ -60,6 +69,16 @@ enum IpcState {
     Unknown,
 }
 
+/// What is done about a loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    /// The one automatic reload.
+    Reload,
+    /// The reload was already used, so the person is told instead.
+    None,
+}
+
 /// What the backend looked like just after the loss. Counts only: no names,
 /// identifiers or content. `None` means the count could not be read in time.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -78,6 +97,7 @@ struct Event {
     event: &'static str,
     at: String,
     reason: Reason,
+    recovery: Recovery,
     version: Option<String>,
     channel: Option<&'static str>,
     commit: Option<String>,
@@ -92,6 +112,7 @@ impl Event {
     fn new(
         at: DateTime<Utc>,
         reason: Reason,
+        recovery: Recovery,
         webkitgtk: Option<&str>,
         backend: BackendState,
     ) -> Self {
@@ -104,10 +125,11 @@ impl Event {
             Provenance::Unknown => (None, "unknown"),
         };
         Self {
-            schema: 1,
+            schema: 2,
             event: "renderer_terminated",
             at: at.to_rfc3339_opts(SecondsFormat::Millis, true),
             reason,
+            recovery,
             version: version_token(env!("CARGO_PKG_VERSION")),
             channel: ReleaseChannel::parse(env!("SLASHIT_RELEASE_CHANNEL"))
                 .map(ReleaseChannel::as_str),
@@ -198,35 +220,75 @@ fn append(dir: &Path, event: &Event) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// One renderer's loss is one incident, however often it is signalled. It ends
-/// when a renderer commits a page again.
+/// One renderer's loss is one incident, however often it is signalled, and only
+/// the first one in the life of this value is answered with a reload. So a
+/// renderer that keeps dying cannot make the application loop.
 #[derive(Default)]
-struct Incident(AtomicBool);
+struct Incidents {
+    /// The current loss has been handled.
+    lost: AtomicBool,
+    reload_used: AtomicBool,
+    /// The reload was requested and no frontend has mounted since.
+    reloading: AtomicBool,
+}
 
-impl Incident {
-    /// True only for the first signal of an incident.
-    fn begin(&self) -> bool {
-        !self.0.swap(true, Ordering::SeqCst)
+impl Incidents {
+    /// What to do about a signalled loss; nothing for a repeated signal.
+    fn begin(&self) -> Option<Recovery> {
+        if self.lost.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        // A renderer lost during the reload is a new loss, reported as one.
+        self.reloading.store(false, Ordering::SeqCst);
+        Some(if self.reload_used.swap(true, Ordering::SeqCst) {
+            Recovery::None
+        } else {
+            Recovery::Reload
+        })
     }
 
-    fn end(&self) {
-        self.0.store(false, Ordering::SeqCst);
+    /// Ends the incident before the replacement renderer commits, so that one
+    /// dying earlier than that is not taken for a repeated signal.
+    fn reload_started(&self) {
+        self.reloading.store(true, Ordering::SeqCst);
+        self.lost.store(false, Ordering::SeqCst);
+    }
+
+    /// A renderer lost from here on is a new loss. The page is not yet known
+    /// to work: its frontend may still fail to start.
+    fn page_committed(&self) {
+        self.lost.store(false, Ordering::SeqCst);
+    }
+
+    fn frontend_ready(&self) {
+        self.reloading.store(false, Ordering::SeqCst);
+    }
+
+    /// True once if the reload still has not brought a frontend back.
+    fn reload_stalled(&self) -> bool {
+        self.reloading.swap(false, Ordering::SeqCst)
     }
 }
 
-/// Records one event and then raises one notice. A log that cannot be written
-/// does not suppress the notice.
+/// Records one event and, unless the view is about to be reloaded, raises one
+/// notice. A log that cannot be written does not suppress the notice. Returns
+/// the log the event was written to, or nothing if it was not recorded.
+#[allow(clippy::too_many_arguments)]
 async fn report(
     log_dir: &Path,
     at: DateTime<Utc>,
     reason: Reason,
+    recovery: Recovery,
     webkitgtk: Option<&str>,
     endpoint: Option<&Endpoint>,
     probe: impl Future<Output = BackendState>,
     notify: impl FnOnce(String),
-) {
+) -> Option<PathBuf> {
     let backend = probe.await;
-    let log = append(log_dir, &Event::new(at, reason, webkitgtk, backend));
+    let log = append(
+        log_dir,
+        &Event::new(at, reason, recovery, webkitgtk, backend),
+    );
     match &log {
         Ok(path) => eprintln!(
             "SlashIt: the frontend renderer terminated; recorded in {}",
@@ -236,7 +298,22 @@ async fn report(
             "SlashIt: the frontend renderer terminated, and it could not be recorded: {error}"
         ),
     }
-    notify(notice(&backend, endpoint, log.as_deref().ok()));
+    if recovery == Recovery::None {
+        notify(notice(
+            Failure::LostAgain,
+            &backend,
+            endpoint,
+            log.as_deref().ok(),
+        ));
+    }
+    log.ok()
+}
+
+/// Why the window is being left as it is.
+#[derive(Debug, Clone, Copy)]
+enum Failure {
+    LostAgain,
+    ReloadStalled,
 }
 
 /// The `slashit` invocation that reaches `endpoint` and no other instance, or
@@ -254,7 +331,22 @@ fn cli_for(endpoint: &Endpoint) -> Option<String> {
 
 /// `endpoint` is the one this instance bound. Every command shown names it: a
 /// bare `slashit` reaches the default endpoint, which may be another instance.
-fn notice(backend: &BackendState, endpoint: Option<&Endpoint>, log: Option<&Path>) -> String {
+fn notice(
+    failure: Failure,
+    backend: &BackendState,
+    endpoint: Option<&Endpoint>,
+    log: Option<&Path>,
+) -> String {
+    let headline = match failure {
+        Failure::LostAgain => {
+            "SlashIt's frontend renderer terminated again after the one automatic reload, so the \
+             window may stay gray."
+        }
+        Failure::ReloadStalled => {
+            "SlashIt's frontend renderer terminated and the one automatic reload did not bring \
+             the window back."
+        }
+    };
     let ipc = match backend.ipc {
         IpcState::Responsive => "The backend is still answering.",
         IpcState::Unresponsive | IpcState::Unknown => {
@@ -291,8 +383,8 @@ fn notice(backend: &BackendState, endpoint: Option<&Endpoint>, log: Option<&Path
         |path| format!("Details: {}", path.display()),
     );
     format!(
-        "SlashIt's frontend renderer terminated, so the window may stay gray. SlashIt has not \
-         reloaded the window, restarted, or stopped any work.\n\n\
+        "{headline} SlashIt will not reload it again, and has not restarted or stopped any \
+         work.\n\n\
          {ipc}\n\
          Agent runs: {}. Terminal sessions: {}.\n\n\
          {recovery}\n\n\
@@ -347,6 +439,67 @@ async fn probe(app: &AppHandle, endpoint: Option<Endpoint>) -> BackendState {
     }
 }
 
+/// Connects `webview`'s signals to the recovery rules. `lost` hears each loss
+/// once; after a [`Recovery::Reload`] the reload is made here. `stalled` is
+/// called if that reload is not followed by [`Incidents::frontend_ready`] on
+/// the returned value within `reload_timeout`.
+fn watch(
+    webview: &webkit2gtk::WebView,
+    reload_timeout: Duration,
+    lost: impl Fn(Reason, Recovery) + 'static,
+    stalled: impl Fn() + 'static,
+) -> Arc<Incidents> {
+    use webkit2gtk::{glib, LoadEvent, WebProcessTerminationReason, WebViewExt};
+
+    let incidents = Arc::new(Incidents::default());
+    let stalled = Rc::new(stalled);
+
+    let watched = incidents.clone();
+    let committed = incidents.clone();
+    webview.connect_load_changed(move |_, event| {
+        if event == LoadEvent::Committed {
+            committed.page_committed();
+        }
+    });
+
+    webview.connect_web_process_terminated(move |webview, reason| {
+        let Some(recovery) = incidents.begin() else {
+            return;
+        };
+        let reason = match reason {
+            WebProcessTerminationReason::Crashed => Reason::Crashed,
+            WebProcessTerminationReason::ExceededMemoryLimit => Reason::ExceededMemoryLimit,
+            WebProcessTerminationReason::TerminatedByApi => Reason::TerminatedByApi,
+            _ => Reason::Unknown,
+        };
+        lost(reason, recovery);
+        if recovery == Recovery::Reload {
+            // Not from inside the signal that reports the old process gone.
+            let webview = webview.clone();
+            let incidents = incidents.clone();
+            let stalled = stalled.clone();
+            glib::idle_add_local_once(move || {
+                incidents.reload_started();
+                webview.reload();
+                glib::timeout_add_local_once(reload_timeout, move || {
+                    if incidents.reload_stalled() {
+                        stalled();
+                    }
+                });
+            });
+        }
+    });
+    watched
+}
+
+fn show_notice(app: &AppHandle, message: String) {
+    app.dialog()
+        .message(message)
+        .title("SlashIt: the desktop view stopped")
+        .kind(MessageDialogKind::Warning)
+        .show(|_| {});
+}
+
 /// Listens for the loss of `window`'s renderer. `endpoints` are the control
 /// channel endpoints this instance bound.
 pub(crate) fn install(
@@ -354,57 +507,72 @@ pub(crate) fn install(
     app: AppHandle,
     endpoints: Vec<Endpoint>,
 ) -> tauri::Result<()> {
-    use webkit2gtk::{LoadEvent, WebProcessTerminationReason, WebViewExt};
-
     // Only an OS-authenticated endpoint can be asked without a token.
     let endpoint = endpoints.into_iter().find(Endpoint::is_os_authenticated);
+    let app_for_ready = app.clone();
     window.with_webview(move |platform| {
-        let webview = platform.inner();
-        let incident = Arc::new(Incident::default());
-
-        let loaded = incident.clone();
-        webview.connect_load_changed(move |_, event| {
-            if event == LoadEvent::Committed {
-                loaded.end();
-            }
-        });
-
-        webview.connect_web_process_terminated(move |_, reason| {
-            if !incident.begin() {
-                return;
-            }
-            // Read before the probes, which can take seconds.
-            let at = Utc::now();
-            let reason = match reason {
-                WebProcessTerminationReason::Crashed => Reason::Crashed,
-                WebProcessTerminationReason::ExceededMemoryLimit => Reason::ExceededMemoryLimit,
-                WebProcessTerminationReason::TerminatedByApi => Reason::TerminatedByApi,
-                _ => Reason::Unknown,
-            };
-            // This runs on the GTK main thread, which must not wait.
+        // Where the loss that was answered with the reload was recorded, for
+        // the notice if that reload stalls. Only the loss handler writes it and
+        // only the stall notice reads it. Nothing clears it: a run answers one
+        // loss with a reload, which `Incidents::reload_used`, never reset,
+        // enforces.
+        //
+        // Neither task spawned below keeps a handle, because nothing waits for
+        // its result. One still running when the application shuts down is
+        // abandoned. That is safe: it only reads backend state, writes at most
+        // the bounded local log and may show a notice, repeating no effect.
+        let reload_log = Arc::new(OnceLock::new());
+        let lost = {
             let app = app.clone();
             let endpoint = endpoint.clone();
+            let reload_log = reload_log.clone();
+            move |reason, recovery| {
+                // Read before the probes, which can take seconds.
+                let at = Utc::now();
+                // This runs on the GTK main thread, which must not wait.
+                let app = app.clone();
+                let endpoint = endpoint.clone();
+                let reload_log = reload_log.clone();
+                tauri::async_runtime::spawn(async move {
+                    let log_dir = app.state::<AppState>().paths.logs_dir();
+                    let webkitgtk = tauri::webview_version().ok();
+                    let log = report(
+                        &log_dir,
+                        at,
+                        reason,
+                        recovery,
+                        webkitgtk.as_deref(),
+                        endpoint.as_ref(),
+                        probe(&app, endpoint.clone()),
+                        |message| show_notice(&app, message),
+                    )
+                    .await;
+                    if let (Recovery::Reload, Some(log)) = (recovery, log) {
+                        // Set once: only one loss is answered with a reload.
+                        let _ = reload_log.set(log);
+                    }
+                });
+            }
+        };
+        let stalled = move || {
+            let app = app.clone();
+            let endpoint = endpoint.clone();
+            let reload_log = reload_log.clone();
             tauri::async_runtime::spawn(async move {
-                let log_dir = app.state::<AppState>().paths.logs_dir();
-                let webkitgtk = tauri::webview_version().ok();
-                report(
-                    &log_dir,
-                    at,
-                    reason,
-                    webkitgtk.as_deref(),
+                let backend = probe(&app, endpoint.clone()).await;
+                eprintln!("SlashIt: the automatic reload of the frontend did not complete");
+                let message = notice(
+                    Failure::ReloadStalled,
+                    &backend,
                     endpoint.as_ref(),
-                    probe(&app, endpoint.clone()),
-                    |message| {
-                        app.dialog()
-                            .message(message)
-                            .title("SlashIt: the desktop view stopped")
-                            .kind(MessageDialogKind::Warning)
-                            .show(|_| {});
-                    },
-                )
-                .await;
+                    reload_log.get().map(PathBuf::as_path),
+                );
+                show_notice(&app, message);
             });
-        });
+        };
+        let ready = app_for_ready.clone();
+        let incidents = watch(&platform.inner(), RELOAD_TIMEOUT, lost, stalled);
+        ready.listen_any(FRONTEND_READY, move |_| incidents.frontend_ready());
     })
 }
 
@@ -435,30 +603,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_signals_give_one_event_and_one_notice_per_incident() {
+    async fn the_first_loss_reloads_silently_and_a_later_one_raises_one_notice() {
         let dir = tempfile::tempdir().unwrap();
-        let incident = Incident::default();
+        let incidents = Incidents::default();
         let mut notices = Vec::new();
 
-        for _ in 0..3 {
-            if incident.begin() {
-                report(
-                    dir.path(),
-                    signalled_at(),
-                    Reason::Crashed,
-                    Some("2.54.2"),
-                    None,
-                    async { backend(IpcState::Responsive) },
-                    |message| notices.push(message),
-                )
-                .await;
+        for expected in [Recovery::Reload, Recovery::None, Recovery::None] {
+            for signal in 0..3 {
+                let recovery = incidents.begin();
+                assert_eq!(recovery, (signal == 0).then_some(expected));
+                if let Some(recovery) = recovery {
+                    report(
+                        dir.path(),
+                        signalled_at(),
+                        Reason::Crashed,
+                        recovery,
+                        Some("2.54.2"),
+                        None,
+                        async { backend(IpcState::Responsive) },
+                        |message| notices.push(message),
+                    )
+                    .await;
+                }
+            }
+            match expected {
+                Recovery::Reload => {
+                    assert!(notices.is_empty(), "{notices:?}");
+                    incidents.reload_started();
+                }
+                Recovery::None => incidents.page_committed(),
             }
         }
-        assert_eq!(notices.len(), 1);
-        assert_eq!(lines(&dir.path().join(LOG_FILE)).len(), 1);
 
-        incident.end();
-        assert!(incident.begin(), "a replaced renderer can be lost again");
+        let log = lines(&dir.path().join(LOG_FILE));
+        let recoveries: Vec<_> = log.iter().map(|event| event["recovery"].clone()).collect();
+        assert_eq!(recoveries, ["reload", "none", "none"]);
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].contains("terminated again after the one automatic reload"));
+    }
+
+    #[test]
+    fn a_reload_stalls_until_the_frontend_is_ready() {
+        let incidents = Incidents::default();
+        assert_eq!(incidents.begin(), Some(Recovery::Reload));
+        incidents.reload_started();
+        assert!(incidents.reload_stalled());
+        assert!(!incidents.reload_stalled(), "reported once");
+
+        // A page that commits and never mounts is still a stalled reload.
+        incidents.reload_started();
+        incidents.page_committed();
+        assert!(incidents.reload_stalled());
+
+        incidents.reload_started();
+        incidents.page_committed();
+        incidents.frontend_ready();
+        assert!(!incidents.reload_stalled());
+
+        // Lost again before committing: the second loss is what gets reported.
+        incidents.reload_started();
+        assert_eq!(incidents.begin(), Some(Recovery::None));
+        assert!(!incidents.reload_stalled());
+    }
+
+    /// Terminates the web process of a bare WebKit view made by this test,
+    /// twice, and checks the reaction to each. It involves no SlashIt instance.
+    /// Run it only where ending a renderer is acceptable, on a private display:
+    ///
+    /// `GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- cargo test -p slashit-ui
+    /// --lib renderer_watch::tests::a_terminated_renderer_is_reloaded_once --
+    /// --ignored --exact`
+    #[test]
+    #[ignore = "terminates a WebKit web process and needs a display"]
+    fn a_terminated_renderer_is_reloaded_once() {
+        use std::cell::{Cell, RefCell};
+        use std::time::Instant;
+        use webkit2gtk::{glib, LoadEvent, WebViewExt};
+
+        gtk::init().expect("a display");
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let webview = webkit2gtk::WebView::new();
+        gtk::prelude::ContainerExt::add(&window, &webview);
+        gtk::prelude::WidgetExt::show_all(&window);
+
+        let finished = Rc::new(Cell::new(0));
+        let counter = finished.clone();
+        webview.connect_load_changed(move |_, event| {
+            if event == LoadEvent::Finished {
+                counter.set(counter.get() + 1);
+            }
+        });
+        let losses = Rc::new(RefCell::new(Vec::new()));
+        let seen = losses.clone();
+        let incidents = watch(
+            &webview,
+            Duration::from_secs(10),
+            move |reason, recovery| seen.borrow_mut().push((reason, recovery)),
+            || panic!("the reload did not complete"),
+        );
+
+        let context = glib::MainContext::default();
+        let pump = |until: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !until() {
+                assert!(Instant::now() < deadline, "timed out");
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // There is no frontend here, so the test reports it ready itself.
+        webview.load_html("<p>simulated</p>", None);
+        pump(&|| finished.get() == 1);
+
+        webview.terminate_web_process();
+        pump(&|| finished.get() == 2);
+        incidents.frontend_ready();
+
+        webview.terminate_web_process();
+        pump(&|| losses.borrow().len() == 2);
+        let settled = Instant::now() + Duration::from_secs(2);
+        pump(&|| Instant::now() >= settled);
+
+        assert_eq!(finished.get(), 2, "the second loss must not reload");
+        assert_eq!(
+            *losses.borrow(),
+            [
+                (Reason::TerminatedByApi, Recovery::Reload),
+                (Reason::TerminatedByApi, Recovery::None),
+            ]
+        );
     }
 
     #[test]
@@ -466,6 +740,7 @@ mod tests {
         let event = Event::new(
             signalled_at(),
             Reason::ExceededMemoryLimit,
+            Recovery::None,
             Some("2.54.2"),
             backend(IpcState::Unresponsive),
         );
@@ -483,6 +758,7 @@ mod tests {
                 "commit_state",
                 "event",
                 "reason",
+                "recovery",
                 "schema",
                 "tauri",
                 "version",
@@ -522,6 +798,7 @@ mod tests {
             let event = Event::new(
                 signalled_at(),
                 Reason::Crashed,
+                Recovery::None,
                 Some(invalid),
                 backend(IpcState::Unknown),
             );
@@ -544,6 +821,7 @@ mod tests {
         let event = Event::new(
             signalled_at(),
             Reason::Crashed,
+            Recovery::None,
             Some("2.54.2"),
             backend(IpcState::Unknown),
         );
@@ -587,6 +865,7 @@ mod tests {
         let event = Event::new(
             signalled_at(),
             Reason::Crashed,
+            Recovery::None,
             Some("2.54.2"),
             backend(IpcState::Unknown),
         );
@@ -640,6 +919,7 @@ mod tests {
                     &logs,
                     signalled_at(),
                     Reason::Crashed,
+                    Recovery::None,
                     None,
                     None,
                     async { backend(IpcState::Responsive) },
@@ -660,6 +940,7 @@ mod tests {
         let event = Event::new(
             signalled_at(),
             Reason::Crashed,
+            Recovery::None,
             Some("2.54.2"),
             backend(IpcState::Unknown),
         );
@@ -686,6 +967,7 @@ mod tests {
                             dir.path(),
                             signalled_at(),
                             Reason::Crashed,
+                            Recovery::None,
                             Some("2.54.2"),
                             None,
                             async {
@@ -718,6 +1000,7 @@ mod tests {
             &not_a_directory,
             signalled_at(),
             Reason::Crashed,
+            Recovery::None,
             None,
             None,
             async { backend(IpcState::Unresponsive) },
@@ -730,13 +1013,44 @@ mod tests {
         assert!(notices[0].contains("could not be confirmed"));
     }
 
+    #[tokio::test]
+    async fn a_stall_after_a_failed_write_does_not_point_at_a_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older");
+        std::fs::write(&older, "{}\n").unwrap();
+        // A refused log that still looks like a file to anyone who follows it.
+        std::os::unix::fs::symlink(&older, dir.path().join(LOG_FILE)).unwrap();
+
+        let recorded = report(
+            dir.path(),
+            signalled_at(),
+            Reason::Crashed,
+            Recovery::Reload,
+            None,
+            None,
+            async { backend(IpcState::Responsive) },
+            |message| panic!("the first loss raised a notice: {message}"),
+        )
+        .await;
+        assert_eq!(recorded, None);
+
+        let stalled = notice(
+            Failure::ReloadStalled,
+            &backend(IpcState::Responsive),
+            None,
+            recorded.as_deref(),
+        );
+        assert!(stalled.contains("could not be written"), "{stalled}");
+        assert!(!stalled.contains("Details:"), "{stalled}");
+    }
+
     #[test]
     fn every_command_in_the_notice_names_the_affected_endpoint() {
         let endpoint = Endpoint::Unix {
             path: "/run/it's a dir/slashit.sock".into(),
         };
         for ipc in [IpcState::Responsive, IpcState::Unresponsive] {
-            let notice = notice(&backend(ipc), Some(&endpoint), None);
+            let notice = notice(Failure::LostAgain, &backend(ipc), Some(&endpoint), None);
             let commands: Vec<_> = notice
                 .lines()
                 .filter(|line| line.starts_with("slashit "))
@@ -758,7 +1072,12 @@ mod tests {
     fn a_notice_without_a_usable_endpoint_shows_no_command() {
         use std::os::unix::ffi::OsStringExt;
 
-        let unknown = notice(&backend(IpcState::Unknown), None, None);
+        let unknown = notice(
+            Failure::ReloadStalled,
+            &backend(IpcState::Unknown),
+            None,
+            None,
+        );
         assert!(unknown.contains("endpoint of this instance (PID 42) is unknown"));
 
         let mut notices = vec![unknown];
@@ -771,7 +1090,12 @@ mod tests {
             let endpoint = Endpoint::Unix {
                 path: std::ffi::OsString::from_vec(path).into(),
             };
-            let notice = notice(&backend(IpcState::Responsive), Some(&endpoint), None);
+            let notice = notice(
+                Failure::LostAgain,
+                &backend(IpcState::Responsive),
+                Some(&endpoint),
+                None,
+            );
             assert!(notice.contains("cannot be written as a `slashit` command"));
             notices.push(notice);
         }
