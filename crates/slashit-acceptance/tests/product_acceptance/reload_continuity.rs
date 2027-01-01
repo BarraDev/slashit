@@ -29,6 +29,10 @@ const PAST_RELOAD_TIMEOUT: Duration = Duration::from_secs(35);
 const COUNTING_SHELL: &str =
     "#!/bin/sh\necho $$ >> \"$SHELL_STARTS\"\nwhile :; do sleep 1; done\n";
 
+/// Git runs this for every push, also one with nothing left to update, which
+/// the remote's refs cannot show.
+const COUNTING_PRE_PUSH: &str = "#!/bin/sh\necho \"$2\" >> \"$PUSH_STARTS\"\ncat >/dev/null\n";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn losing_the_renderer_reloads_once_keeps_live_work_and_repeats_nothing() {
     let context = TestContext::new("reload_continuity").expect("harness setup");
@@ -44,6 +48,7 @@ struct Effects {
     github_posts: usize,
     approvals: Vec<(String, Option<String>)>,
     pushed_tip: Option<String>,
+    push_invocations: usize,
     conversation_files: Vec<(PathBuf, Vec<u8>)>,
     shell_starts: Vec<String>,
     task_statuses: [String; 2],
@@ -57,6 +62,7 @@ struct Work<'a> {
     config_home: PathBuf,
     data_home: PathBuf,
     starts: PathBuf,
+    pushes: PathBuf,
     context: &'a TestContext,
 }
 
@@ -73,6 +79,13 @@ async fn journey(context: &TestContext) -> Result<()> {
     context.set_child_env("SHELL_STARTS", starts.as_os_str().to_os_string());
     let repository = GitFixture::create(&root.join("fixture-repo"))?;
     repository.point_origin_at_github()?;
+    // Installed after the fixture's own push, so only the product's count.
+    let pushes = root.join("push-starts");
+    context.set_child_env("PUSH_STARTS", pushes.as_os_str().to_os_string());
+    slashit_acceptance::fixture::write_executable(
+        &repository.path.join(".git/hooks/pre-push"),
+        COUNTING_PRE_PUSH,
+    )?;
 
     let work = Work {
         agent,
@@ -82,6 +95,7 @@ async fn journey(context: &TestContext) -> Result<()> {
         config_home: context.state().config_home(),
         data_home: context.state().data_home(),
         starts,
+        pushes,
         context,
     };
     let session = context.start_session("renderer-loss").await?;
@@ -144,7 +158,7 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
     let started = Instant::now();
     let session_id = loop {
         let mut sessions = session_ids(driver).await?;
-        let shells = shell_starts(&work.starts);
+        let shells = recorded_lines(&work.starts);
         if sessions.len() == 1 && shells.len() == 1 {
             break sessions.remove(0);
         }
@@ -153,12 +167,18 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
         }
         tokio::time::sleep(POLL).await;
     };
-    let shell_pid: u32 = shell_starts(&work.starts)[0].parse().context("the shell's process id")?;
+    let shell_pid: u32 = recorded_lines(&work.starts)[0].parse().context("the shell's process id")?;
     let before = effects(work, &executed, tasks)?;
     if before.pull_request_creations != 1 {
         bail!("expected one pull request, found {}", before.pull_request_creations);
     }
+    if before.push_invocations != 1 {
+        bail!("expected one push, found {}", before.push_invocations);
+    }
 
+    // The refreshed page attaches asynchronously. The baseline for the first
+    // loss has to be that attach, not what was recorded before the refresh.
+    let created = await_attached(work, &session_id, None).await?;
     ui::refresh(driver).await.context("could not reload the application window")?;
     ui::assert_frontend_is_real(driver).await?;
     ui::assert_absent(driver, "#boot-screen").await?;
@@ -169,7 +189,9 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
     }
 
     // --- First loss: one reload ---------------------------------------------
-    let attached = await_attached(work, &session_id, None).await?;
+    let attached = await_attached(work, &session_id, Some(&created))
+        .await
+        .context("the refreshed page did not attach to the terminal")?;
     let lost_at = Instant::now();
     let renderer = await_renderer(work, None).await?;
     kill_renderer(&renderer)?;
@@ -191,6 +213,7 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
 
     // --- Second loss: the notice, and no reload -----------------------------
     kill_renderer(&replacement)?;
+    await_no_renderer(work).await?;
     let events = await_losses(work, 2).await?;
     let second = &events[1];
     if second["recovery"] != "none"
@@ -202,12 +225,18 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
     }
     let started = Instant::now();
     while !notice_is_shown()? {
+        assert_no_renderer(work)?;
         if started.elapsed() > ui::ELEMENT_TIMEOUT {
             bail!("the second loss showed no native notice");
         }
         tokio::time::sleep(POLL).await;
     }
-    tokio::time::sleep(RESTART_WINDOW).await;
+    // A second reload would bring a web process back.
+    let notified = Instant::now();
+    while notified.elapsed() < RESTART_WINDOW {
+        assert_no_renderer(work)?;
+        tokio::time::sleep(POLL).await;
+    }
     assert_unchanged(work, &executed, tasks, &before, agent_pid, shell_pid)?;
     let events = losses(work)?;
     if events.len() != 2 {
@@ -267,8 +296,9 @@ fn effects(work: &Work<'_>, executed: &ExecutedTask, tasks: [&str; 2]) -> Result
         github_posts: work.gh.posts()?.len(),
         approvals: persisted_review(&work.root, &executed.id)?.entries,
         pushed_tip: work.repository.origin_tip(&branch)?,
+        push_invocations: recorded_lines(&work.pushes).len(),
         conversation_files,
-        shell_starts: shell_starts(&work.starts),
+        shell_starts: recorded_lines(&work.starts),
         task_statuses: [
             persisted_review(&work.root, tasks[0])?.status,
             persisted_review(&work.root, tasks[1])?.status,
@@ -352,6 +382,26 @@ async fn await_renderer(work: &Work<'_>, previous: Option<&ProcessInfo>) -> Resu
     }
 }
 
+/// Waits for the application to have no web process at all.
+async fn await_no_renderer(work: &Work<'_>) -> Result<()> {
+    let started = Instant::now();
+    while let Err(present) = assert_no_renderer(work) {
+        if started.elapsed() > ui::ELEMENT_TIMEOUT {
+            return Err(present);
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
+}
+
+fn assert_no_renderer(work: &Work<'_>) -> Result<()> {
+    let found = renderers(work);
+    if !found.is_empty() {
+        bail!("expected no web process after the second loss, found {found:?}");
+    }
+    Ok(())
+}
+
 fn kill_renderer(renderer: &ProcessInfo) -> Result<()> {
     let status = std::process::Command::new("kill")
         .args(["-KILL", &renderer.pid.to_string()])
@@ -396,8 +446,9 @@ fn notice_is_shown() -> Result<bool> {
     Ok(found.status.success())
 }
 
-fn shell_starts(starts: &Path) -> Vec<String> {
-    std::fs::read_to_string(starts)
+/// The lines the counting scripts have appended to `file`.
+fn recorded_lines(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
         .unwrap_or_default()
         .lines()
         .map(str::to_string)
