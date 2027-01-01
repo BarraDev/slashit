@@ -39,7 +39,7 @@ async fn losing_the_renderer_reloads_once_keeps_live_work_and_repeats_nothing() 
 /// Everything the journey's actions leave behind, read without the window.
 #[derive(Debug, PartialEq)]
 struct Effects {
-    agent_invocations: usize,
+    agent_runs: usize,
     pull_request_creations: usize,
     github_posts: usize,
     approvals: Vec<(String, Option<String>)>,
@@ -262,7 +262,7 @@ fn effects(work: &Work<'_>, executed: &ExecutedTask, tasks: [&str; 2]) -> Result
         bail!("no stored Conversation holds the submitted message");
     }
     Ok(Effects {
-        agent_invocations: work.agent.invocation_count()?,
+        agent_runs: agent_runs(&work.agent)?.len(),
         pull_request_creations: work.gh.create_attempts()?,
         github_posts: work.gh.posts()?.len(),
         approvals: persisted_review(&work.root, &executed.id)?.entries,
