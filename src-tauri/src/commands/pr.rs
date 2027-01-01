@@ -2276,9 +2276,12 @@ async fn run_pr_apply(
     .await;
     let cancelled = *cancel_rx.borrow();
     match outcome {
-        Ok((result, saved)) => {
-            let ended = apply_outcome(cancelled, Some(&result));
-            let error = apply_outcome_detail(ended, &result);
+        Ok((result, saved, save_error)) => {
+            let mut ended = apply_outcome(cancelled, Some(&result));
+            if save_error.is_some() && ended == crate::pr_apply::PrApplyOutcome::Completed {
+                ended = crate::pr_apply::PrApplyOutcome::Partial;
+            }
+            let error = apply_outcome_detail(ended, &result, save_error.as_deref());
             let saved = (!dry_run).then_some(saved);
             run.finish(ended, error.clone(), Some(result.clone()), saved);
             Ok(PrApplyResponse {
@@ -2327,25 +2330,27 @@ fn apply_outcome(
 fn apply_outcome_detail(
     outcome: crate::pr_apply::PrApplyOutcome,
     result: &PrReviewApplyResult,
+    save_error: Option<&str>,
 ) -> Option<String> {
     use crate::pr_apply::PrApplyOutcome;
-    match outcome {
-        PrApplyOutcome::Completed => None,
-        PrApplyOutcome::Cancelled => Some(format!(
-            "The Task was stopped or changed while its review fixes were being applied. \
-             Fixes made before that: {}.",
-            result.fixed_ids.len()
-        )),
-        _ => Some(
-            result
-                .fix_errors
-                .iter()
-                .chain(&result.push_error)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("; "),
-        ),
+    if outcome == PrApplyOutcome::Completed {
+        return None;
     }
+    let mut parts = Vec::new();
+    if outcome == PrApplyOutcome::Cancelled {
+        let push = match &result.push_branch {
+            Some(branch) if result.pushed => format!("The branch {branch} was pushed."),
+            _ => "Nothing was pushed.".to_string(),
+        };
+        parts.push(format!(
+            "The Task was stopped or changed while its review fixes were being applied. \
+             Fixes made before that: {}. {push}",
+            result.fixed_ids.len()
+        ));
+    }
+    parts.extend(result.fix_errors.iter().chain(&result.push_error).cloned());
+    parts.extend(save_error.map(str::to_string));
+    Some(parts.join("; "))
 }
 
 /// Whether the sent plan approves a fix the stored plan does not, or no longer
@@ -2436,6 +2441,9 @@ const NOTHING_TO_APPLY: &str = "Every approved fix is already recorded, made and
 
 /// The Apply itself, under the lease [`run_pr_apply`] holds. `owes_work` is
 /// false when only the approvals are to be saved.
+///
+/// The last value says why a result could not be saved. The result is still
+/// returned, as its fixes may already be committed or pushed.
 async fn apply_under_lease(
     state: &crate::AppState,
     task_uuid: Uuid,
@@ -2444,7 +2452,7 @@ async fn apply_under_lease(
     owes_work: bool,
     progress: ProgressSink,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<(PrReviewApplyResult, PrReviewPlan), String> {
+) -> Result<(PrReviewApplyResult, PrReviewPlan, Option<String>), String> {
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
     let task = {
         let tasks = state.task.tasks.read().await;
@@ -2489,6 +2497,7 @@ async fn apply_under_lease(
     .await?;
     // A dry run is a preview. Saving its plan would persist the approvals the
     // browser sent, which only a real Apply or Discuss may record.
+    let mut save_error = None;
     if !dry_run {
         // With nothing done outside this process, memory keeps the previous plan
         // when the file does, so asking again saves the approvals.
@@ -2498,7 +2507,7 @@ async fn apply_under_lease(
         } else {
             UnsavedPlan::Keep
         };
-        write_review_state(
+        let saved = write_review_state(
             &state.task.tasks,
             &state.storage,
             task_uuid,
@@ -2510,9 +2519,13 @@ async fn apply_under_lease(
             // already made are recorded all the same.
             approval_only.then_some(&stop),
         )
-        .await?;
+        .await;
+        match saved {
+            Err(error) if approval_only => return Err(error),
+            saved => save_error = saved.err(),
+        }
     }
-    Ok((result, updated_plan))
+    Ok((result, updated_plan, save_error))
 }
 
 /// The head commit GitHub reports for `pr_url` now, once the pull request is
@@ -4344,7 +4357,13 @@ pub async fn address_pr_review_inner(
         // after a commit made here: a commit found again above, or one whose
         // record an earlier Apply failed to save, is known in memory alone.
         if committed_ok && (!uncommitted.is_empty() || options.auto_push) {
-            if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+            let mut record = updated_plan.clone();
+            // With no commit made here the request may only save approvals.
+            // Those are left to the final save, which a stop can still withdraw.
+            if uncommitted.is_empty() {
+                keep_stored_approvals(&ledger.tasks, task.id, &mut record).await;
+            }
+            if let Err(e) = checkpoint_plan(&ledger, task.id, &record).await {
                 committed_ok = false;
                 push_error = Some(format!(
                     "the review fixes are committed, but {e}, so nothing was pushed. Apply again to retry"
@@ -4590,6 +4609,16 @@ pub async fn address_pr_review_inner(
     }
 
     Ok((result, updated_plan))
+}
+
+/// Gives every item of `plan` the approval its stored item has.
+async fn keep_stored_approvals(tasks: &Tasks, task_id: Uuid, plan: &mut PrReviewPlan) {
+    let tasks = tasks.read().await;
+    if let Some(stored) = tasks.get(&task_id).and_then(|t| t.pr_review_plan.as_ref()) {
+        for (item, held) in plan.items.iter_mut().zip(&stored.items) {
+            item.approved = held.approved;
+        }
+    }
 }
 
 /// Saves `plan` on the Task while an Apply is still running, so a stop does not
@@ -6737,6 +6766,7 @@ enum UnsavedPlan {
     Discard,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_review_state(
     tasks: &Tasks,
     storage: &Storage,

@@ -15743,3 +15743,129 @@ async fn a_pr_operation_that_finds_its_pr_merged_is_held_without_an_approval() {
     drop(tasks);
     assert!(!executor.is_task_running(task_id).await);
 }
+
+/// With Auto-push on and the fix already delivered, an approval-only Apply
+/// leaves the approvals to its final save, which a stop can still withdraw.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_only_apply_with_auto_push_saves_nothing_before_the_end() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut delivered = delivered;
+    delivered.analyzed_head_oid = Some(facts.tip.clone());
+    delivered.analyzed_worktree_oid = Some(facts.tip);
+    delivered.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    let mut stored = delivered.clone();
+    stored.items[0].approved = false;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan = Some(stored);
+
+    let approved_at_the_end = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: ProgressSink = {
+        let (tasks, seen, id) = (state.task.tasks.clone(), approved_at_the_end.clone(), task.id);
+        std::sync::Arc::new(move |event: PrReviewProgress| {
+            if event.kind == "all_done" {
+                let tasks = tasks.try_read().expect("unlocked");
+                let plan = tasks[&id].pr_review_plan.as_ref().expect("stored");
+                *seen.lock().unwrap() = Some(plan.items[0].approved);
+            }
+        })
+    };
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    run_pr_apply(&state, task.id, delivered, options, sink)
+        .await
+        .expect("the approval is saved");
+
+    assert_eq!(*approved_at_the_end.lock().unwrap(), Some(false), "nothing was saved early");
+    let tasks = state.task.tasks.read().await;
+    assert!(tasks[&task.id].pr_review_plan.as_ref().unwrap().items[0].approved);
+}
+
+/// A last save that fails does not hide the commit and push already made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_final_save_keeps_the_result_of_a_pushed_apply() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut plan = plan;
+    plan.analyzed_head_oid = Some(facts.tip.clone());
+    plan.analyzed_worktree_oid = Some(facts.tip);
+    plan.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan = Some(plan.clone());
+
+    let fault = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: ProgressSink = {
+        let fault = fault.clone();
+        std::sync::Arc::new(move |event: PrReviewProgress| {
+            if event.kind == "all_done" {
+                *fault.lock().unwrap() = Some(slashit_durable_fs::fault::fail_every(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                ));
+            }
+        })
+    };
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let applied = run_pr_apply(&state, task.id, plan, options, sink).await;
+    fault.lock().unwrap().take();
+
+    let applied = applied.expect("the result is kept");
+    assert!(applied.result.pushed, "{:?}", applied.result);
+    assert_eq!(applied.outcome, crate::pr_apply::PrApplyOutcome::Partial);
+    let error = applied.outcome_error.unwrap_or_default();
+    assert!(error.contains("Failed to save the PR review plan"), "{error}");
+    let op = state.pr_applies.get(task.id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Partial));
+    assert!(op.result.is_some_and(|r| r.pushed));
+}
+
+/// A cancelled Apply says whether its fixes were published, and why not.
+#[test]
+fn a_cancelled_apply_says_what_was_published() {
+    let mut result = PrReviewApplyResult {
+        applied_at: chrono::Utc::now(),
+        agent_summary: String::new(),
+        fixed_ids: vec![1],
+        skipped_ids: Vec::new(),
+        pushed: true,
+        push_branch: Some("task-branch".to_string()),
+        replies_posted: 0,
+        reply_errors: Vec::new(),
+        dry_run: false,
+        failed_ids: Vec::new(),
+        fix_errors: Vec::new(),
+        push_error: None,
+        auto_reply: Some(false),
+    };
+    let cancelled = crate::pr_apply::PrApplyOutcome::Cancelled;
+    let said = apply_outcome_detail(cancelled, &result, None).unwrap();
+    assert!(said.contains("task-branch was pushed"), "{said}");
+
+    result.pushed = false;
+    result.push_branch = None;
+    result.push_error = Some("the remote refused".to_string());
+    let said = apply_outcome_detail(cancelled, &result, None).unwrap();
+    assert!(said.contains("Nothing was pushed") && said.contains("the remote refused"), "{said}");
+}
