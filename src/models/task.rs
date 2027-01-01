@@ -725,8 +725,10 @@ impl PrReviewPlan {
         self.last_apply = stored.last_apply.clone();
         self.fixed_content = stored.fixed_content.clone();
         self.findings = stored.findings.clone();
-        // An Apply that commits moves these to its own commit, and the backend
-        // refuses a plan sent back with the earlier ones.
+        // An Apply that commits moves the checkout state to its own commit, and
+        // one that pushes moves the head too. The backend refuses a plan sent
+        // back with the earlier ones.
+        self.analyzed_head_oid = stored.analyzed_head_oid.clone();
         self.analyzed_worktree_oid = stored.analyzed_worktree_oid.clone();
         self.analyzed_worktree_fingerprint = stored.analyzed_worktree_fingerprint.clone();
         let same_instructions = self
@@ -1597,17 +1599,19 @@ mod tests {
         assert_eq!(back.analyzed_worktree_fingerprint.as_deref(), Some("fp"),);
     }
 
-    /// An Apply committed its fix, but the read of the pull request after it
+    /// An Apply committed and pushed its fix, but the read of the pull request after it
     /// failed, so the dialog still holds the plan it sent. The backend refuses
-    /// a plan whose checkout state differs from the stored one, so the next
-    /// reconciliation has to bring that state over for Apply to be accepted.
+    /// a plan whose head or checkout state differs from the stored one, so the
+    /// next reconciliation has to bring both over for Apply to be accepted.
     #[test]
     fn reconciling_after_a_missed_refresh_takes_the_checkout_state_the_apply_left() {
         let mut shown = plan_applied_at("2026-09-30T12:30:00Z", [None, None]);
+        shown.analyzed_head_oid = Some("1111111111111111111111111111111111111111".into());
         shown.analyzed_worktree_oid = Some("1111111111111111111111111111111111111111".into());
         shown.analyzed_worktree_fingerprint = Some("before".into());
         let mut stored = shown.clone();
         stored.items[0].fix_done = true;
+        stored.analyzed_head_oid = Some("2222222222222222222222222222222222222222".into());
         stored.analyzed_worktree_oid = Some("2222222222222222222222222222222222222222".into());
         stored.analyzed_worktree_fingerprint = Some("after".into());
         shown.items[1].approved = false;
@@ -1617,6 +1621,7 @@ mod tests {
 
         assert!(shown.adopt_delivery(&stored));
 
+        assert_eq!(shown.analyzed_head_oid, stored.analyzed_head_oid);
         assert_eq!(shown.analyzed_worktree_oid, stored.analyzed_worktree_oid);
         assert_eq!(
             shown.analyzed_worktree_fingerprint,
