@@ -220,6 +220,78 @@ created after the backup, including new Tasks, is lost from SlashIt's state.
 Changes made on GitHub, such as pull requests and comments, are not restored by
 any file copy.
 
+### Downgrading to 0.0.5
+
+0.0.5 reads the boards this version writes. One kind of Task stays blocked there:
+a Task whose review fix commit this version found again after its record was
+lost, and that is not verified on the pull request yet. Only a person may publish
+such a commit, and 0.0.5 has no way to ask for that. So 0.0.5 shows the Task under
+"Fix unresolved", names the commit, and refuses Resolve with "the Task's branch or
+checkout no longer matches the unresolved fix". While that stands, it applies,
+pushes and publishes nothing for the Task, and does not finish or remove it.
+Approvals and history stay as they are. Other Tasks work normally.
+
+To release the Task, open it in this version again and use Publish to PR. The
+block ends when PR Comment Review, opened after that, finds the commit in the
+head of the Task's linked pull request. Finding it only on a branch of `origin`
+is not enough. A Task whose commit was published but not read again yet is still
+blocked in 0.0.5.
+
+Amending or rebasing the commit away does not end the block. The Task branch can be
+put back on the commit while only 0.0.5 runs, and 0.0.5 would then push it. This
+version keeps working on such a Task; to work on it in 0.0.5, use the procedure
+below.
+
+To keep working on such a Task in 0.0.5 instead, roll back the board and the Git
+state together:
+
+1. Note the commit that "Fix unresolved" names.
+2. Quit SlashIt and `slashitd`.
+3. Restore the backup taken before the first launch of this version, all of it, as
+   described under [Back up](#back-up). The board and each repository's Git state
+   must come from the same backup. Never restore only one of them: an older board
+   does not name the commit, so with the Task branch still where this version left
+   it, 0.0.5 can push that commit.
+4. Before starting 0.0.5, run `git rev-parse --is-shallow-repository` in the
+   repository. If it prints `true`, run `git fetch --unshallow`, then check again: in
+   a shallow clone, Git can miss a commit that the branch does hold. If the fetch
+   fails, or the check does not print `false`, keep Auto-push off for that Task and
+   do not rely on the next step to show that the commit is absent.
+5. Run `git merge-base --is-ancestor <commit> <task-branch>` there. If it succeeds,
+   the commit was already on the Task branch when the backup was made. 0.0.5 then has
+   nothing that holds it back, so review that history first, and keep Auto-push off
+   for that Task until you have. Only when the history is complete does an unknown
+   commit, or a command that fails without a message, mean that the branch does not
+   hold it.
+
+Do not edit the board by hand to remove the block, for the same reason. This
+procedure has not been tested with a 0.0.5 binary.
+
+The block covers commits this version has already found again. If SlashIt was
+stopped while it was committing review fixes, do this for that Task in this version
+before downgrading. Opening PR Comment Review alone is not enough: the commit is not
+looked for while the Task has an unresolved fix record.
+
+1. Keep Auto-push off for the Task.
+2. If the Task shows "Fixes made, not committed", do not press Resolve. Use Apply in
+   PR Comment Review, which commits the fixes without making them again.
+3. If the Task shows "Fix unresolved", check in its checkout whether the commit was
+   made. If the fixes are still uncommitted, Apply is refused: commit them yourself
+   on the Task branch, or remove them. When the checkout is clean and you have
+   checked its latest commits, press Resolve.
+4. Open PR Comment Review again after that, and wait for it to finish reading.
+5. Confirm that each committed fix names its commit, for example "Committed in
+   1a2b3c4, not verified on the PR", or "✓ Fixed in 1a2b3c4 · ✓ Replied" once its
+   reply is posted. A replied fix that shows only "✓ Fixed · ✓ Replied" has no
+   recorded commit: look for it with `git log` on the Task branch. Also confirm that
+   the message "The fixes could not be checked on the pull request now" does not
+   appear. A failed save is reported there.
+   If that message appears, close the review and open it again. While it stays, or a
+   fix shows "Fixed, commit unknown", do not downgrade: 0.0.5 may have nothing that
+   stops it from pushing the commit.
+
+Nothing here limits a `git push` you run yourself.
+
 ### Downgrading to 0.0.4
 
 A Project's board is one file, and 0.0.5 can write Task fields that 0.0.4 does not

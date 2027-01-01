@@ -181,7 +181,7 @@ fn checkout_evidence(task: &Task) -> ExistingCheckoutEvidence {
 /// One Task with every optional field set, every list non-empty, every flag
 /// that is omitted when false set to true, and the first variant of each
 /// tagged payload.
-fn full_task(project_id: Uuid) -> Task {
+pub(super) fn full_task(project_id: Uuid) -> Task {
     let mut task = crate::test_helpers::create_test_task("Full");
     task.project_id = project_id;
     task.description = Some("described".into());
@@ -365,6 +365,17 @@ fn full_task(project_id: Uuid) -> Task {
         generated_at: at(6),
         pr_url: "https://github.com/o/r/pull/1".into(),
         review_decision: Some("APPROVED".into()),
+        findings: vec![crate::domain::task::PrReviewFinding {
+            comment_id: Some(2),
+            kind: PrCommentKind::Inline,
+            author: "reviewer".into(),
+            path: Some("a.rs".into()),
+            line: Some(4),
+            url: Some("https://github.com/o/r/pull/1#d".into()),
+            severity: Some("Major".into()),
+            resolved: true,
+            outdated: true,
+        }],
         comments: vec![
             PrReviewComment {
                 id: Some(1),
@@ -405,6 +416,9 @@ fn full_task(project_id: Uuid) -> Task {
             fix_done: true,
             fix_uncommitted: true,
             fix_commit: Some(commit('8')),
+            fix_commit_recovered: true,
+            fix_unproven_on_pr: true,
+            fix_commit_off_branch: true,
             proposed_change_override: Some("human".into()),
             fix_effect: Some(FixEffect { before_tree: commit('9'), after_tree: commit('0') }),
             reply_posted: true,
@@ -455,6 +469,7 @@ fn full_task(project_id: Uuid) -> Task {
             auto_reply: Some(true),
         }),
         fixed_content: vec![FixedContent { comment_id: 1, fingerprint: "print".into() }],
+        recovered_commits: vec![commit('d')],
     });
     task.activity = every_activity_kind()
         .into_iter()

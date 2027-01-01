@@ -147,8 +147,10 @@ Tauri builds it when the invocation is dispatched, so a command dispatched after
 the fence closed is refused before its body runs, and the lease it holds lives
 as long as the command's own future, so the drain waits for every command that
 was admitted earlier. Commands that only read, and the two that perform the
-shutdown itself (`force_quit`, `updater_restart`), are listed by name; a test
-fails when a command is neither. The desktop therefore releases the endpoint
+shutdown itself (`force_quit`, `updater_restart`), are listed by name. So is
+`reconcile_pr_review_fixes`, which reads a remote first and enters the fence only
+for its write, so the drain does not wait for a slow remote. A test fails when a
+command is none of these. The desktop therefore releases the endpoint
 (at `RunEvent::Exit`) only after no admitted command is still running.
 
 If the task running the server dies, the supervisor above it still holds the

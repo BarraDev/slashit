@@ -175,12 +175,14 @@ pub async fn exact_ref(dir: &Path, refname: &str) -> Result<Option<String>, Stri
     }))
 }
 
-/// Whether the repository has the commit `oid`. Only for a full object ID.
+/// Whether the repository has the commit `oid`. Only for a full object ID. A partial
+/// clone is not let ask its remote for it, which could take forever.
 pub async fn has_commit(dir: &Path, oid: &str) -> Result<bool, String> {
     if !is_full_object_id(oid) {
         return Ok(false);
     }
-    let ran = run(dir, &["cat-file", "-e", &format!("{oid}^{{commit}}")], &[]).await?;
+    let spec = format!("{oid}^{{commit}}");
+    let ran = run(dir, &["--no-replace-objects", "cat-file", "-e", &spec], &[("GIT_NO_LAZY_FETCH", "1".to_string())]).await?;
     match ran.code {
         Some(0) => Ok(true),
         // This Git version reports an absent full object with this explicit
@@ -209,6 +211,29 @@ pub async fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result
         )),
     }
 }
+
+/// [`is_ancestor`] in the commit objects themselves, which are what a push sends and
+/// what a remote holds: replace refs and grafts, which exist only here, are ignored.
+pub async fn is_real_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    if !is_full_object_id(ancestor) || !is_full_object_id(descendant) {
+        return Err(format!(
+            "{ancestor:?} and {descendant:?} must both be full object IDs to be compared"
+        ));
+    }
+    let args = ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, descendant];
+    let ran = run(dir, &args, &[("GIT_GRAFT_FILE", NO_GRAFTS.to_string())]).await?;
+    match ran.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git could not tell whether {ancestor} is an ancestor of {descendant}: {}",
+            ran.stderr
+        )),
+    }
+}
+
+/// A `GIT_GRAFT_FILE` that holds no graft.
+pub(crate) const NO_GRAFTS: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// The commits in `from..to`, oldest first.
 async fn commits_between(dir: &Path, from: &str, to: &str) -> Result<Vec<String>, String> {
@@ -247,18 +272,6 @@ pub async fn fetch_remote_branch(dir: &Path, branch: &str) -> Result<String, Str
     exact_ref(dir, &tracking)
         .await?
         .ok_or_else(|| format!("{tracking} does not exist after fetching {branch} from origin"))
-}
-
-/// Whether `origin` currently has exactly this branch. An empty successful
-/// `ls-remote` result is a definite absence; a failed request remains an
-/// unavailable remote rather than being mistaken for an absent branch.
-pub async fn remote_branch_exists(dir: &Path, branch: &str) -> Result<bool, String> {
-    let refname = format!("refs/heads/{branch}");
-    let ran = run(dir, &["ls-remote", "--heads", "origin", &refname], &[]).await?;
-    if ran.code != Some(0) {
-        return Err(format!("git ls-remote failed: {}", ran.stderr));
-    }
-    Ok(ran.stdout.lines().any(|line| line.ends_with(&format!("\t{refname}"))))
 }
 
 /// What a task's worktree has in progress and uncommitted, as far as a

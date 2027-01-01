@@ -134,6 +134,7 @@ pub async fn generate_pr_description(
             Some(task_uuid),
             Some(state.resource_recovery.clone()),
             model,
+            || {},
         )
         .await?;
         accept_proposal(&answer, &task, &forbidden)?

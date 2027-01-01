@@ -20,8 +20,8 @@
 //! `invoke()` payload.
 //!
 //! `every_desktop_command_is_classified` keeps the boundary complete: adding a
-//! command without either the argument or an entry in [`READ_ONLY`] /
-//! [`LIFECYCLE`] fails that test.
+//! command without either the argument or an entry in [`READ_ONLY`],
+//! [`ADMITS_ITS_WRITE`] or [`LIFECYCLE`] fails that test.
 
 use tauri::ipc::{CommandArg, CommandItem, InvokeError};
 use tauri::{Manager, Runtime};
@@ -108,10 +108,6 @@ const READ_ONLY: &[&str] = &[
     "get_issue",
     "get_prs",
     "get_pr",
-    // Reads the reply stages from a copy of the plan and the remote branch. It
-    // persists no Task state and changes nothing on GitHub; its only local write is
-    // the Task branch's remote-tracking reference, a cache (see READ_ONLY above).
-    "get_pr_reply_stages",
     "check_acli_available",
     "check_github_availability",
     "list_jira_projects",
@@ -152,6 +148,12 @@ const READ_ONLY: &[&str] = &[
     "get_pty_scrollback",
     "get_active_process_count",
 ];
+
+/// Commands that read a remote, possibly for minutes, before a write they may not even
+/// need. They enter the process admission themselves for that write alone, so the drain
+/// waits for the write and not for the remote, and no write starts after the gate closed.
+#[cfg(test)]
+const ADMITS_ITS_WRITE: &[&str] = &["reconcile_pr_review_fixes"];
 
 /// The commands that start or perform the shutdown itself. Refusing them
 /// would make the drain impossible to request.
@@ -231,6 +233,7 @@ mod tests {
             .filter(|(name, params)| {
                 !params.contains("_gui: GuiMutation")
                     && !READ_ONLY.contains(&name.as_str())
+                    && !ADMITS_ITS_WRITE.contains(&name.as_str())
                     && !LIFECYCLE.contains(&name.as_str())
             })
             .map(|(name, _)| name.as_str())
@@ -258,7 +261,7 @@ mod tests {
             .filter(|name| !name.is_empty() && !names.contains(name))
             .collect();
         assert!(unscanned.is_empty(), "registered but not found by the scan: {unscanned:?}");
-        for listed in READ_ONLY.iter().chain(LIFECYCLE) {
+        for listed in READ_ONLY.iter().chain(ADMITS_ITS_WRITE).chain(LIFECYCLE) {
             assert!(names.contains(listed), "{listed} is classified but is not a command");
         }
         for (name, params) in &commands {

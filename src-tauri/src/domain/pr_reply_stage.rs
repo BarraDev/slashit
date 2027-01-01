@@ -257,6 +257,9 @@ mod tests {
             fix_done: true,
             fix_uncommitted: false,
             fix_commit: Some("abc".into()),
+            fix_commit_recovered: false,
+            fix_unproven_on_pr: false,
+            fix_commit_off_branch: false,
             fix_effect: Some(FixEffect {
                 before_tree: "before".into(),
                 after_tree: after.into(),

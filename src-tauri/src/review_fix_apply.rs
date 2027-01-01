@@ -215,22 +215,18 @@ impl Ledger {
     }
 }
 
-/// Whether `base` is an ancestor of `head` in `checkout`. Fails closed: an
-/// unreadable answer counts as not an ancestor.
+/// Whether `base` is an ancestor of `head` in `checkout`, in the commits a push
+/// would send. Fails closed: an unreadable answer counts as not an ancestor.
 async fn is_ancestor(base: &str, head: &str, checkout: &str) -> bool {
-    crate::host_process::tokio_command("git")
-        .args(["merge-base", "--is-ancestor", base, head])
-        .current_dir(checkout)
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let checkout = std::path::Path::new(checkout);
+    crate::worktree::restack::is_real_ancestor(checkout, base, head).await.unwrap_or(false)
 }
 
 /// Proves that every commit on `checkout`'s HEAD since `base` is one of
 /// `owned`, the commits SlashIt's own fix plan made. Commits SlashIt did not
 /// make, such as an agent's own commit, make the proof fail, so a later commit
-/// or push cannot publish them.
+/// or push cannot publish them. A replace ref or graft that hides such a commit
+/// does not remove it from what a push sends, so both are ignored.
 pub async fn history_since_is_owned(checkout: &str, base: &str, owned: &[String]) -> Result<(), String> {
     // A detached HEAD (a rebase in progress, or a checkout left detached) is refused
     // by the commit's own guard with its own diagnosis, so there is nothing to prove.
@@ -244,7 +240,8 @@ pub async fn history_since_is_owned(checkout: &str, base: &str, owned: &[String]
         return Ok(());
     }
     let output = crate::host_process::tokio_command("git")
-        .args(["rev-list", &format!("{base}..HEAD")])
+        .args(["--no-replace-objects", "rev-list", &format!("{base}..HEAD")])
+        .env("GIT_GRAFT_FILE", crate::worktree::restack::NO_GRAFTS)
         .current_dir(checkout)
         .output()
         .await
@@ -617,6 +614,21 @@ mod tests {
         assert!(history_since_is_owned(&dir(&fx), &base, &no_owned).await.is_err(), "the agent commit is not ours");
         let plan_owned = vec![agent.clone()];
         assert!(history_since_is_owned(&dir(&fx), &base, &plan_owned).await.is_ok(), "a plan commit is ours");
+
+        // Neither a replace ref nor a graft that hides the agent's commit makes it ours.
+        git(&fx.checkout, &["commit", "-q", "--allow-empty", "-m", "plan commit"]);
+        let plan_owned = vec![git(&fx.checkout, &["rev-parse", "HEAD"])];
+        let hidden = || git(&fx.checkout, &["rev-list", &format!("{base}..HEAD")]) == plan_owned[0];
+        git(&fx.checkout, &["replace", "--graft", &plan_owned[0], &base]);
+        assert!(hidden());
+        assert!(history_since_is_owned(&dir(&fx), &base, &plan_owned).await.is_err());
+        assert!(is_ancestor(&agent, &plan_owned[0], &dir(&fx)).await);
+        git(&fx.checkout, &["replace", "-d", &plan_owned[0]]);
+        std::fs::create_dir_all(fx.checkout.join(".git/info")).unwrap();
+        std::fs::write(fx.checkout.join(".git/info/grafts"), format!("{} {base}\n", plan_owned[0])).unwrap();
+        assert!(hidden());
+        assert!(history_since_is_owned(&dir(&fx), &base, &plan_owned).await.is_err());
+        assert!(is_ancestor(&agent, &plan_owned[0], &dir(&fx)).await);
     }
 
     #[tokio::test]
