@@ -181,6 +181,17 @@ fn rust_entry(doc: &DocumentMut) -> Option<&Item> {
     RUST_KEYS.iter().find_map(|key| tools.get(key))
 }
 
+/// The version a Rust entry records, the first when it lists several.
+fn entry_version(entry: &Item) -> Option<&str> {
+    match entry.as_array() {
+        Some(versions) => versions.get(0).and_then(|v| v.as_str().or_else(|| v.as_inline_table()?.get("version")?.as_str())),
+        None => match entry.as_array_of_tables() {
+            Some(tables) => tables.get(0).and_then(|t| t.get("version")).and_then(Item::as_str),
+            None => entry.as_str().or_else(|| entry.get("version").and_then(Item::as_str)),
+        },
+    }
+}
+
 /// Whether a Rust entry turns the option on. mise applies it to the first
 /// version when an entry lists several.
 fn entry_is_on(entry: &Item) -> bool {
@@ -726,6 +737,20 @@ fn pinned_target(dir: &Path) -> Option<PinnedTarget> {
     pins.into_iter().next()
 }
 
+/// A warning when the mise configuration in `dir` records another Rust version
+/// than the rust-toolchain file there names. The recorded one outranks the file,
+/// and enabling the integration may have recorded it.
+fn ignored_toolchain(dir: &Path, env: Env) -> Option<String> {
+    let channel = toolchain_channel(dir)?;
+    let (path, entry) = configured_in(dir, env)?;
+    let version = entry_version(&entry).filter(|version| *version != channel)?;
+    Some(format!(
+        "{} records Rust \"{version}\", but the rust-toolchain file names \"{channel}\". The recorded version is the \
+         one in force, and the toolchain file is ignored until the two are brought back in step.",
+        path.strip_prefix(dir).unwrap_or(&path).display()
+    ))
+}
+
 /// Why the integration cannot cover this platform or the shell terminals start.
 fn unsupported(env: Env) -> Option<String> {
     if cfg!(windows) {
@@ -805,6 +830,7 @@ async fn list_with(path: &Path, env: Env<'_>) -> Vec<BuildIntegration> {
         )),
         None => {}
     }
+    warnings.extend(ignored_toolchain(&settings, env));
     if enabled && usable_shim(env).is_none() {
         warnings.push(if route_from(path, env).is_some() {
             "mbx's Cargo shim is not installed, so mise's own Cargo wrapper is used. It works only in checkouts \

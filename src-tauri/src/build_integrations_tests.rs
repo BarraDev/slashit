@@ -435,6 +435,35 @@ async fn the_settings_say_what_blocks_it_and_enabling_then_saves_nothing() {
     assert!(set_with(&dir, MBX, true, &dash).await.is_err());
 }
 
+#[tokio::test]
+async fn a_recorded_version_that_differs_from_the_toolchain_file_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(&dir.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.91\"\n");
+    let warnings = |entry: &str| {
+        write(&dir.join("mise.toml"), entry);
+        async { list_with(dir, &no_env).await.pop().unwrap().warnings }
+    };
+    for entry in [
+        "[tools]\nrust = \"1.90\"\n",
+        "[tools]\nrust = { version = \"1.90\", mr_boxington = false }\n",
+        "[tools.rust]\nversion = \"1.90\"\n",
+        "[tools]\nrust = [\"1.90\", \"1.91\"]\n",
+        "[[tools.rust]]\nversion = \"1.90\"\n",
+    ] {
+        let found = warnings(entry).await;
+        assert_eq!(found.len(), 1, "{entry}: {found:?}");
+        assert!(
+            found[0].starts_with("mise.toml records Rust \"1.90\"") && found[0].contains("names \"1.91\""),
+            "{found:?}"
+        );
+    }
+    for entry in ["[tools]\nrust = { version = \"1.91\", mr_boxington = false }\n", "[tools]\njj = \"0.42.0\"\n"] {
+        let found = warnings(entry).await;
+        assert!(found.is_empty(), "{entry}: {found:?}");
+    }
+}
+
 /// A main checkout and its linked worktree are two projects saving one file. A
 /// save that fails takes its own write back, never the other's successful one.
 #[cfg(unix)]
