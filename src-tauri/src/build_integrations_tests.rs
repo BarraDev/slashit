@@ -211,6 +211,36 @@ fn the_files_of_mise_env_are_read_and_written_in_mises_order() {
 }
 
 #[test]
+fn a_miserc_selects_the_environment_when_mise_env_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (top, dir) = (tmp.path(), tmp.path().join("p"));
+    let off = "[tools]\nrust = \"1\"\n";
+    for name in ["mise.toml", "mise.dev.toml", "mise.ci.toml"] {
+        write(&dir.join(name), off);
+    }
+    // Lowest first: each one added takes over from those before it.
+    for (miserc, environment) in [
+        (top.join(".miserc.toml"), "ci"),
+        (dir.join(".config/miserc.toml"), "dev"),
+        (dir.join(".miserc.toml"), "ci"),
+        (dir.join(".miserc.local.toml"), "dev"),
+    ] {
+        write(&miserc, &format!("env = [\"{environment}\"]\n"));
+        let file = dir.join(format!("mise.{environment}.toml"));
+        write_option(&dir, &dir, true, "stable", &no_env).unwrap();
+        assert!(is_on(&dir, &dir, &no_env), "{}", miserc.display());
+        assert!(std::fs::read_to_string(&file).unwrap().contains("mr_boxington = true"), "{}", miserc.display());
+        assert_eq!(std::fs::read_to_string(dir.join("mise.toml")).unwrap(), off);
+        write(&file, off);
+    }
+    // A set `MISE_ENV` wins, also an empty one.
+    for (value, file) in [("ci", "mise.ci.toml"), ("", "mise.toml")] {
+        let env = |name: &str| (name == "MISE_ENV").then(|| OsString::from(value));
+        assert_eq!(configured_in(&dir, &env).unwrap().0, dir.join(file));
+    }
+}
+
+#[test]
 fn turning_off_an_inherited_option_overrides_it_in_the_project_only() {
     let cases = [
         "[tools]\nrust = { version = \"1.99\", components = [\"clippy\"], mr_boxington = true }\n",
@@ -440,6 +470,89 @@ async fn a_failed_save_does_not_undo_one_made_from_a_linked_worktree() {
     assert!(first.is_ok() != second.is_ok(), "one save fails: {first:?} {second:?}");
     let saved = std::fs::read_to_string(main.join("mise.toml")).unwrap();
     assert!(saved.contains("mr_boxington = true"), "{saved}");
+}
+
+/// mise can declare the tool under either name, and installs it under that one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_declared_tool_counts_as_installed_only_once_mise_installed_it() {
+    for key in ["mbx", "mr-boxington"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, dir) = (tmp.path().join("home"), tmp.path().join("p"));
+        write(&dir.join("Cargo.toml"), "");
+        write(&dir.join("mise.toml"), &format!("[tools]\n{key} = \"latest\"\n"));
+        stub_tools(&home);
+        std::fs::remove_file(home.join(".local/bin/mbx")).unwrap();
+        let env = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "SHELL" => Some("/bin/bash".into()),
+            _ => None,
+        };
+
+        let blockers = list_with(&dir, &env).await.pop().unwrap().blockers;
+        assert!(blockers.len() == 1 && blockers[0].contains("is not installed"), "{key}: {blockers:?}");
+        std::fs::create_dir_all(home.join(".local/share/mise/installs").join(key).join("1.0.0")).unwrap();
+        let blockers = list_with(&dir, &env).await.pop().unwrap().blockers;
+        assert!(blockers.is_empty(), "{key}: {blockers:?}");
+    }
+}
+
+/// Turning it on fails after a wait in `mise reshim`. A process that takes the
+/// lock edits after the file is put back; one that does not is kept as it wrote.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edit_made_while_a_failing_save_waits_is_not_discarded() {
+    const BEFORE: &str = "[tools]\nmr-boxington = \"latest\"\n";
+    for takes_the_lock in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, dir) = (root.join("home"), root.join("p"));
+        let file = dir.join("mise.toml");
+        write(&dir.join("Cargo.toml"), "");
+        write(&file, BEFORE);
+        stub_tools(&home);
+        executable(
+            &home.join(".local/bin/mise"),
+            "#!/bin/sh\ncase \"$1\" in\n\
+             config) echo '[{\"tools\":[\"rust\",\"mr-boxington\"]}]' ;;\n\
+             reshim) : > \"$HOME/waiting\"; while [ ! -e \"$HOME/go\" ]; do /usr/bin/sleep 0.05; done; exit 1 ;;\n\
+             *) echo '[]' ;;\nesac\n",
+        );
+        let env = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "SHELL" => Some("/bin/bash".into()),
+            _ => None,
+        };
+        let append = || {
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, format!("{text}# theirs\n")).unwrap();
+        };
+        let other = async {
+            for _ in 0..1000 {
+                if home.join("waiting").exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if takes_the_lock {
+                let held = std::fs::File::open(&file).unwrap().try_lock();
+                assert!(matches!(held, Err(std::fs::TryLockError::WouldBlock)), "{held:?}");
+                write(&home.join("go"), "");
+                let _lock = lock_on_disk(&file).await.unwrap();
+                append();
+            } else {
+                append();
+                write(&home.join("go"), "");
+            }
+        };
+
+        let (saved, ()) = tokio::join!(set_with(&dir, MBX, true, &env), other);
+        let error = saved.unwrap_err();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.ends_with("# theirs\n"), "{text}");
+        assert_eq!(text == format!("{BEFORE}# theirs\n"), takes_the_lock, "{text}");
+        assert_eq!(error.contains("newer content was kept"), !takes_the_lock, "{error}");
+    }
 }
 
 /// OpenCode runs each command with `$SHELL -c`, after its environment was set.

@@ -355,6 +355,12 @@ pub fn stage(path: &Path, bytes: &[u8], permissions: Permissions) -> Result<Stag
 }
 
 impl StagedFile {
+    /// The file that [`StagedFile::publish`] moves to the destination, for a
+    /// caller that has to lock it before it appears there.
+    pub fn temp_path(&self) -> &Path {
+        &self.tmp
+    }
+
     /// Atomically replace the destination, then synchronize its directory.
     pub fn publish(self) -> Result<Committed, WriteError> {
         self.publish_with(platform::replace)

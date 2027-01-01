@@ -17,7 +17,8 @@
 //!
 //! The option is read from the main checkout, not from the Task Checkout: a
 //! Task branch that predates the setting still gets the route. The files are
-//! those mise loads, including the environment ones `MISE_ENV` selects.
+//! those mise loads, including the environment ones that `MISE_ENV`, else the
+//! project's `.miserc.toml`, selects.
 //!
 //! SlashIt never installs mise or mbx. It refuses to turn the integration on
 //! when it could not take effect, and a route that later stops existing never
@@ -193,11 +194,36 @@ fn entry_is_on(entry: &Item) -> bool {
     first.and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// The project files that can select mise's environment, highest precedence
+/// first.
+const MISERC_FILES: &[&str] = &[".miserc.local.toml", ".miserc.toml", ".config/miserc.toml"];
+
+/// The environments mise selects in `dir`, as `MISE_ENV` spells them. The
+/// variable wins whenever it is set. Without it, the nearest `.miserc.toml`
+/// between `dir` and the home directory that has an `env` list decides.
+fn selected_environments(dir: &Path, env: Env) -> String {
+    if let Some(value) = env("MISE_ENV") {
+        return value.into_string().unwrap_or_default();
+    }
+    let home = home(env);
+    let listed = dir
+        .ancestors()
+        .take_while(|a| home.as_deref() != Some(*a))
+        .flat_map(|a| MISERC_FILES.iter().map(move |name| a.join(name)))
+        .find_map(|path| {
+            let doc: DocumentMut = std::fs::read_to_string(path).ok()?.parse().ok()?;
+            let names = doc.get("env")?.as_array()?;
+            // mise drops a name that is a path.
+            Some(names.iter().filter_map(Value::as_str).filter(|n| !n.contains(['/', '\\'])).collect::<Vec<_>>().join(","))
+        });
+    listed.unwrap_or_default()
+}
+
 /// The mise configuration files of `dir` that may exist, highest precedence
-/// first. Of the environments `MISE_ENV` lists, a later one wins. Every local
+/// first. Of the selected environments, a later one wins. Every local
 /// file, of an environment or not, outranks every shared one.
 fn mise_files(dir: &Path, env: Env) -> Vec<PathBuf> {
-    let selected = env("MISE_ENV").and_then(|value| value.into_string().ok()).unwrap_or_default();
+    let selected = selected_environments(dir, env);
     let environments: Vec<&str> = selected.split(',').map(str::trim).filter(|name| !name.is_empty()).rev().collect();
     let of_environments = |patterns: &[&str]| {
         environments
@@ -239,7 +265,10 @@ fn configured_in(dir: &Path, env: Env) -> Option<(PathBuf, Item)> {
 /// The Rust entry that applies in `dir`, from the nearest configuration with one
 /// between `dir` and `top`.
 fn effective_entry(dir: &Path, top: &Path, env: Env) -> Option<Item> {
-    dir.ancestors().take_while(|a| a.starts_with(top)).find_map(|a| configured_in(a, env)).map(|(_, entry)| entry)
+    // mise selects the environment once, from where it runs, not per parent.
+    let selected = OsString::from(selected_environments(dir, env));
+    let env = |name: &str| if name == "MISE_ENV" { Some(selected.clone()) } else { env(name) };
+    dir.ancestors().take_while(|a| a.starts_with(top)).find_map(|a| configured_in(a, &env)).map(|(_, entry)| entry)
 }
 
 /// Whether the option is on for `dir`.
@@ -821,6 +850,8 @@ async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), S
         Some(channel) => channel,
         None => mise_rust_version(&dir, env).await.unwrap_or_else(|| "stable".to_string()),
     };
+    // Held, with the lock on what is written, until this save is settled.
+    let _on_disk = lock_on_disk(&option_file(&dir, env)).await?;
     let Some(previous) = write_option(&dir, &top, on, &version, env)? else {
         return Ok(());
     };
@@ -856,6 +887,49 @@ async fn lock_file(file: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
+/// An exclusive OS lock on the file now at `path`, which makes other processes
+/// that take it wait, another SlashIt among them. It is advisory: an editor that
+/// takes no lock is only caught by [`Previous::restore`]'s content check.
+/// `None` when there is no file, and on Windows, where a lock would also stop
+/// mise from reading it.
+async fn lock_on_disk(path: &Path) -> Result<Option<std::fs::File>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let describe = |e: std::io::Error| format!("Could not lock {}: {e}", path.display());
+        let inode = |m: std::fs::Metadata| (m.dev(), m.ino());
+        // Longer than a holder's two reshims.
+        let deadline = tokio::time::Instant::now() + MISE_TIMEOUT * 3;
+        loop {
+            let file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(describe(e)),
+            };
+            match file.try_lock() {
+                // A save replaces the file, so the one locked may be gone.
+                Ok(()) => {
+                    let locked = file.metadata().map(inode).map_err(describe)?;
+                    if std::fs::metadata(path).map(inode).ok() == Some(locked) {
+                        return Ok(Some(file));
+                    }
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(describe(e)),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("{} stayed locked by another process. Try again.", path.display()));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
 /// A mise configuration as it was before SlashIt edited it.
 struct Previous {
     path: PathBuf,
@@ -863,6 +937,8 @@ struct Previous {
     text: Option<String>,
     /// What SlashIt wrote over it.
     written: String,
+    /// The OS lock on the written file.
+    _lock: Option<std::fs::File>,
 }
 
 impl Previous {
@@ -928,9 +1004,20 @@ fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Re
         None => with_option(current, on, version),
     }
     .map_err(describe)?;
-    slashit_durable_fs::write_atomic(&path, updated.as_bytes(), slashit_durable_fs::Permissions::Preserve)
+    let staged = slashit_durable_fs::stage(&path, updated.as_bytes(), slashit_durable_fs::Permissions::Preserve)
         .map_err(|e| describe(e.to_string()))?;
-    Ok(Some(Previous { path, text, written: updated }))
+    // Locked before it is published, so the new file is never there unlocked.
+    let lock = if cfg!(unix) {
+        let file = std::fs::File::open(staged.temp_path()).map_err(|e| describe(e.to_string()))?;
+        file.lock().map_err(|e| describe(e.to_string()))?;
+        Some(file)
+    } else {
+        None
+    };
+    // A file another process created meanwhile is not replaced.
+    let published = if text.is_some() { staged.publish() } else { staged.publish_new() };
+    published.map_err(|e| describe(e.to_string()))?;
+    Ok(Some(Previous { path, text, written: updated, _lock: lock }))
 }
 
 /// The toolchain a rust-toolchain file pins.
