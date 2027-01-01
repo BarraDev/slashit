@@ -3,7 +3,12 @@
 //!
 //! An Apply is owned by the backend, not by the dialog that started it: the
 //! dialog may close, reopen or reload, and reads the operation back from here.
-//! Each Task keeps its latest operation, running or finished.
+//! Each Task keeps its latest operation, running or finished, until the Task
+//! is deleted.
+//!
+//! The report is the summary of the result with the elapsed times appended.
+//! It does not record validation commands or their results against the trees
+//! they ran on, and it cannot be exported.
 //!
 //! Outcomes: [`PrApplyOutcome`] names every terminal state. Nothing here is
 //! persisted, so after SlashIt restarts no operation is reported and none is
@@ -139,9 +144,12 @@ pub struct PrApplyOperation {
     /// Why it did not complete cleanly.
     pub error: Option<String>,
     pub result: Option<PrReviewApplyResult>,
-    /// The review plan as this Apply saved it. `None` for a dry run. A reader
-    /// is answered with the Task's stored plan instead.
+    /// The Task's stored review plan, filled in for a reader. The operation
+    /// keeps no copy of its own.
     pub plan: Option<PrReviewPlan>,
+    /// Whether this Apply saved the plan, so a reader is given the stored one.
+    #[serde(skip)]
+    pub saved_plan: bool,
 }
 
 #[derive(Default)]
@@ -177,6 +185,13 @@ impl PrApplyOperations {
             .filter(|op| watched == Some(op.attempt_id))
             .or_else(|| operations.latest.get(&task_id))
             .cloned()
+    }
+
+    /// Drops the operations of every Task `keep` does not name.
+    pub fn retain(&self, keep: impl Fn(Uuid) -> bool) {
+        let mut operations = self.lock();
+        operations.latest.retain(|id, _| keep(*id));
+        operations.withdrawn.retain(|id, _| keep(*id));
     }
 
     pub fn is_running(&self, task_id: Uuid) -> bool {
@@ -217,6 +232,7 @@ impl PrApplyOperations {
                 error: None,
                 result: None,
                 plan: None,
+                saved_plan: false,
             },
         );
         Ok(PrApplyRun {
@@ -281,16 +297,16 @@ impl PrApplyRun {
         outcome: PrApplyOutcome,
         error: Option<String>,
         result: Option<PrReviewApplyResult>,
-        plan: Option<PrReviewPlan>,
+        saved_plan: bool,
     ) {
-        self.close(outcome, error, result, plan);
+        self.close(outcome, error, result, saved_plan);
         self.finished = true;
     }
 
     /// Ends an attempt that was refused with nothing to do: the operation it
     /// replaced is the Task's latest again.
     pub fn withdraw(mut self, why: String) {
-        self.close(PrApplyOutcome::Failed, Some(why), None, None);
+        self.close(PrApplyOutcome::Failed, Some(why), None, false);
         self.finished = true;
         let mut operations = self.operations.lock();
         let attempt = match self.previous.take() {
@@ -307,13 +323,13 @@ impl PrApplyRun {
         outcome: PrApplyOutcome,
         error: Option<String>,
         result: Option<PrReviewApplyResult>,
-        plan: Option<PrReviewPlan>,
+        saved_plan: bool,
     ) {
         if let Some(op) = self.operations.lock().latest.get_mut(&self.task_id) {
             op.outcome = Some(outcome);
             op.error = error;
             op.result = result;
-            op.plan = plan;
+            op.saved_plan = saved_plan;
             op.items
                 .retain(|_, state| *state != PrApplyItemState::Running);
         }
@@ -331,7 +347,7 @@ impl Drop for PrApplyRun {
                         .to_string(),
                 ),
                 None,
-                None,
+                false,
             );
         }
     }
@@ -402,7 +418,7 @@ mod tests {
         assert_eq!(shown.items.get(&7), Some(&PrApplyItemState::Running));
         assert_eq!((shown.current, shown.total), (Some(1), Some(2)));
 
-        run.finish(PrApplyOutcome::Cancelled, None, None, None);
+        run.finish(PrApplyOutcome::Cancelled, None, None, false);
         assert!(!operations.is_running(task));
         let done = operations.get(task).expect("the outcome stays readable");
         assert_eq!(done.outcome, Some(PrApplyOutcome::Cancelled));
@@ -418,7 +434,7 @@ mod tests {
         let operations = PrApplyOperations::default();
         let task = Uuid::new_v4();
         let first = operations.begin(task, false, &plan()).expect("first");
-        first.finish(PrApplyOutcome::Completed, None, None, None);
+        first.finish(PrApplyOutcome::Completed, None, None, false);
         let earlier = operations.get(task).expect("kept").attempt_id;
 
         let run = operations.begin(task, false, &plan()).expect("second");
@@ -443,6 +459,19 @@ mod tests {
         let shown = operations.get(task).expect("running");
         assert_eq!(shown.outcome, None);
         assert!(!shown.items.contains_key(&7));
+    }
+
+    #[test]
+    fn a_deleted_tasks_operations_are_dropped() {
+        let operations = PrApplyOperations::default();
+        let (gone, kept) = (Uuid::new_v4(), Uuid::new_v4());
+        for task in [gone, kept] {
+            let run = operations.begin(task, false, &plan()).expect("begin");
+            run.finish(PrApplyOutcome::Completed, None, None, true);
+        }
+        operations.retain(|id| id != gone);
+        assert!(operations.get(gone).is_none());
+        assert!(operations.get(kept).is_some());
     }
 
     #[test]

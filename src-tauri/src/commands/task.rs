@@ -1043,9 +1043,11 @@ pub async fn delete_task(
     // handler calls too. A refusal is returned rather than logged past: the
     // task keeps its record, its `worktree_path`, its branch and its work, and
     // the user can put the checkout right and ask again.
-    crate::lifecycle::delete(terminalize_ctx(&state), task_id)
-        .await
-        .map_err(|refusal| refusal.to_string())
+    let deleted = crate::lifecycle::delete(terminalize_ctx(&state), task_id).await;
+    // Also after a refusal that removed the record but not durably.
+    let tasks = state.task.tasks.read().await;
+    state.pr_applies.retain(|id| tasks.contains_key(&id));
+    deleted.map_err(|refusal| refusal.to_string())
 }
 
 /// Refuse to finish a task in Human Review unless the caller says, explicitly,

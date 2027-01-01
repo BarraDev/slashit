@@ -455,7 +455,7 @@ async fn a_duplicate_or_redundant_apply_is_refused() {
         .pr_applies
         .begin(task_id, false, &kept)
         .expect("earlier")
-        .finish(crate::pr_apply::PrApplyOutcome::Completed, None, None, None);
+        .finish(crate::pr_apply::PrApplyOutcome::Completed, None, None, false);
     let earlier = state.pr_applies.get(task_id).expect("kept").attempt_id;
 
     let refusal = apply(plan.clone()).await.expect_err("nothing is owed");
@@ -15297,7 +15297,7 @@ async fn a_finished_apply_is_answered_with_the_plan_stored_now() {
     let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
     let run = state.pr_applies.begin(task.id, false, &plan).expect("begin");
     let completed = crate::pr_apply::PrApplyOutcome::Completed;
-    run.finish(completed, None, None, Some(plan.clone()));
+    run.finish(completed, None, None, true);
 
     let mut later = plan;
     later.items[0].proposed_change_override = Some("rename it instead".to_string());
@@ -16096,4 +16096,131 @@ async fn apply_tells_an_unconfirmed_push_from_a_refused_one() {
         assert_eq!(said.contains("Nothing was pushed."), refused, "{said}");
         assert_eq!(said.contains("could not be confirmed. Check the branch"), !refused, "{said}");
     }
+}
+
+/// An analyzed plan of three fixes, none approved, for a branch that is on the
+/// remote, with the provenance an analysis records of it now.
+async fn analyzed_task(
+    state: &crate::AppState,
+    repo: &RepoFixture,
+    worktree: &Path,
+) -> (Task, PrReviewPlan) {
+    let (task, mut plan) = task_with_one_fix(state, repo, worktree).await;
+    for id in [2, 3] {
+        let mut comment = plan.comments[0].clone();
+        comment.id = Some(id);
+        plan.comments.push(comment);
+        plan = with_item(plan, id);
+    }
+    for item in &mut plan.items {
+        item.approved = false;
+    }
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    plan.analyzed_head_oid = repo.remote_has_branch("task-branch");
+    plan.analyzed_worktree_oid = Some(facts.tip);
+    plan.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan = Some(plan.clone());
+    (task, plan)
+}
+
+/// Approves the fix of `approve` on the stored plan and runs the Apply, as the
+/// dialog does after reading the plan back.
+async fn approve_and_apply(
+    state: &crate::AppState,
+    task_id: Uuid,
+    approve: usize,
+    auto_push: bool,
+) -> Result<PrApplyResponse, String> {
+    let mut plan = state.task.tasks.read().await[&task_id]
+        .pr_review_plan
+        .clone()
+        .expect("a stored plan");
+    plan.items[approve].approved = true;
+    let options = AddressPrReviewOptions {
+        auto_push,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    run_pr_apply(state, task_id, plan, options, no_progress()).await
+}
+
+/// A person's commit that was on the branch before the Apply is not published
+/// with an ordinary fix made on top of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_push_does_not_publish_a_commit_no_fix_made() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let published = repo.remote_has_branch("task-branch");
+    std::fs::write(worktree.join("unrelated.txt"), "not for publication\n").unwrap();
+    git(&worktree, &["add", "unrelated.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "unrelated"]);
+    let unrelated = git(&worktree, &["rev-parse", "HEAD"]);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, _) = analyzed_task(&state, &repo, &worktree).await;
+
+    let applied = approve_and_apply(&state, task.id, 0, true).await.expect("applied");
+
+    assert!(!applied.result.pushed, "{applied:?}");
+    let held = applied.result.push_held.expect("held");
+    assert!(held.contains(short_oid(&unrelated)), "{held}");
+    assert_eq!(repo.remote_has_branch("task-branch"), published);
+}
+
+/// The commits and pushes of an Apply do not make its own analysis stale: it
+/// can be applied again, without the provenance being recorded anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_apply_can_follow_one_that_committed_or_pushed() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, _) = analyzed_task(&state, &repo, &worktree).await;
+
+    let first = approve_and_apply(&state, task.id, 0, false).await.expect("commits");
+    assert!(first.result.failed_ids.is_empty() && !first.result.pushed, "{first:?}");
+    let second = approve_and_apply(&state, task.id, 1, true).await.expect("pushes");
+    assert!(second.result.pushed, "{second:?}");
+    let third = approve_and_apply(&state, task.id, 2, true).await.expect("pushes again");
+    assert!(third.result.pushed, "{third:?}");
+    assert_eq!(
+        repo.remote_has_branch("task-branch"),
+        Some(git(&worktree, &["rev-parse", "task-branch"]))
+    );
+}
+
+/// A refused commit leaves the fix's edit in the checkout, and applying again
+/// commits it. An edit no fix made still refuses the Apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_commit_can_be_retried_by_applying_again() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, _) = analyzed_task(&state, &repo, &worktree).await;
+    let hook = reject_commits(&repo);
+    let first = approve_and_apply(&state, task.id, 0, false).await.expect("reports");
+    assert!(first.result.push_error.is_some(), "{first:?}");
+    std::fs::remove_file(hook).unwrap();
+
+    std::fs::write(worktree.join("leftover.txt"), "someone else's\n").unwrap();
+    let refusal = approve_and_apply(&state, task.id, 0, false).await.expect_err("foreign edit");
+    assert!(refusal.contains("content is not what"), "{refusal}");
+    std::fs::remove_file(worktree.join("leftover.txt")).unwrap();
+
+    let second = approve_and_apply(&state, task.id, 0, false).await.expect("commits");
+    assert!(second.result.push_error.is_none(), "{second:?}");
+    assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+    assert_eq!(claude.runs(), 1, "the fix is not made again");
 }
