@@ -890,8 +890,8 @@ async fn lock_file(file: &Path) -> tokio::sync::OwnedMutexGuard<()> {
 /// An exclusive OS lock on the file now at `path`, which makes other processes
 /// that take it wait, another SlashIt among them. It is advisory: an editor that
 /// takes no lock is only caught by [`Previous::restore`]'s content check.
-/// `None` when there is no file, and on Windows, where a lock would also stop
-/// mise from reading it.
+/// `None` when there is no file, when its filesystem cannot lock it, and on
+/// Windows, where a lock would also stop mise from reading it.
 async fn lock_on_disk(path: &Path) -> Result<Option<std::fs::File>, String> {
     #[cfg(unix)]
     {
@@ -901,14 +901,15 @@ async fn lock_on_disk(path: &Path) -> Result<Option<std::fs::File>, String> {
         // Longer than a holder's two reshims.
         let deadline = tokio::time::Instant::now() + MISE_TIMEOUT * 3;
         loop {
-            let file = match std::fs::File::open(path) {
+            let file = match open_to_lock(path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(describe(e)),
             };
-            match file.try_lock() {
+            match try_exclusive(&file) {
+                Ok(false) => return Ok(None),
                 // A save replaces the file, so the one locked may be gone.
-                Ok(()) => {
+                Ok(true) => {
                     let locked = file.metadata().map(inode).map_err(describe)?;
                     if std::fs::metadata(path).map(inode).ok() == Some(locked) {
                         return Ok(Some(file));
@@ -927,6 +928,37 @@ async fn lock_on_disk(path: &Path) -> Result<Option<std::fs::File>, String> {
     {
         let _ = path;
         Ok(None)
+    }
+}
+
+/// Opens `path` to lock it. NFS gives an exclusive lock only on a handle open
+/// for writing; nothing is written through it. A file that cannot be opened so
+/// is opened to read.
+#[cfg(unix)]
+fn open_to_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(path).or_else(|_| std::fs::File::open(path))
+}
+
+/// Tries for an exclusive lock on `file` without waiting. `false` when this
+/// filesystem or handle cannot be locked at all, which is no reason to refuse a
+/// save: [`Previous::restore`] still checks the content.
+#[cfg(unix)]
+fn try_exclusive(file: &std::fs::File) -> Result<bool, std::fs::TryLockError> {
+    #[cfg(not(test))]
+    let locked = file.try_lock();
+    // A test stands in for a filesystem that local disks cannot imitate.
+    #[cfg(test)]
+    let locked = tests::try_lock(file);
+    match locked {
+        Ok(()) => Ok(true),
+        // EBADF is NFS refusing a handle not open for writing, ENOLCK a mount
+        // with no lock service. The others mean there are no such locks.
+        Err(std::fs::TryLockError::Error(e))
+            if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS)) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1007,13 +1039,19 @@ fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Re
     let staged = slashit_durable_fs::stage(&path, updated.as_bytes(), slashit_durable_fs::Permissions::Preserve)
         .map_err(|e| describe(e.to_string()))?;
     // Locked before it is published, so the new file is never there unlocked.
-    let lock = if cfg!(unix) {
-        let file = std::fs::File::open(staged.temp_path()).map_err(|e| describe(e.to_string()))?;
-        file.lock().map_err(|e| describe(e.to_string()))?;
+    #[cfg(unix)]
+    let lock = {
+        let file = open_to_lock(staged.temp_path()).map_err(|e| describe(e.to_string()))?;
+        match try_exclusive(&file) {
+            Ok(_) => Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => file.lock(),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+        .map_err(|e| describe(e.to_string()))?;
         Some(file)
-    } else {
-        None
     };
+    #[cfg(not(unix))]
+    let lock = None;
     // A file another process created meanwhile is not replaced.
     let published = if text.is_some() { staged.publish() } else { staged.publish_new() };
     published.map_err(|e| describe(e.to_string()))?;

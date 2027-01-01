@@ -555,6 +555,104 @@ async fn an_edit_made_while_a_failing_save_waits_is_not_discarded() {
     }
 }
 
+/// What the filesystem under this test's thread does with an exclusive lock.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Locks {
+    Local,
+    /// Only a handle open for writing can take one.
+    Nfs,
+    /// Every attempt fails with this error number.
+    Refused(i32),
+}
+
+#[cfg(unix)]
+thread_local! {
+    static LOCKS_HERE: std::cell::Cell<Locks> = const { std::cell::Cell::new(Locks::Local) };
+}
+
+#[cfg(unix)]
+pub(super) fn try_lock(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
+    use std::os::fd::AsRawFd;
+    let refused = match LOCKS_HERE.get() {
+        Locks::Local => None,
+        // SAFETY: F_GETFL only reads the flags of a descriptor `file` keeps open.
+        Locks::Nfs => (unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDONLY)
+            .then_some(libc::EBADF),
+        Locks::Refused(errno) => Some(errno),
+    };
+    match refused {
+        Some(errno) => Err(std::fs::TryLockError::Error(std::io::Error::from_raw_os_error(errno))),
+        None => file.try_lock(),
+    }
+}
+
+/// Turns the option on, then off, in a project on such a filesystem, and gives
+/// back the lock then taken on the saved file.
+#[cfg(unix)]
+async fn saved_on(locks: Locks, mode: u32) -> Option<std::fs::File> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, dir) = (tmp.path().join("home"), tmp.path().join("p"));
+    let file = dir.join("mise.toml");
+    write(&dir.join("Cargo.toml"), "");
+    write(&file, "[tools]\nmr-boxington = \"latest\"\n");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    stub_tools(&home);
+    install_shim(&home);
+    let env = |name: &str| match name {
+        "HOME" => Some(home.clone().into_os_string()),
+        "SHELL" => Some("/bin/bash".into()),
+        _ => None,
+    };
+    LOCKS_HERE.set(locks);
+    let state = || (std::fs::read_to_string(&file).unwrap(), std::fs::metadata(&file).unwrap().permissions().mode());
+
+    for on in [true, false] {
+        set_with(&dir, MBX, on, &env).await.unwrap();
+        let (text, saved_mode) = state();
+        assert!(text.contains(&format!("mr_boxington = {on}")), "{text}");
+        assert_eq!(saved_mode & 0o777, mode);
+    }
+    let before = state();
+    let lock = lock_on_disk(&file).await.unwrap();
+    assert_eq!(state(), before);
+    if lock.is_some() {
+        let other = std::fs::File::open(&file).unwrap().try_lock();
+        assert!(matches!(other, Err(std::fs::TryLockError::WouldBlock)), "{other:?}");
+    }
+    lock
+}
+
+/// NFS refuses an exclusive lock on a read-only handle, so both the file saved
+/// over and the one written must be opened for writing.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_lock_is_taken_where_a_read_only_handle_is_refused() {
+    assert!(saved_on(Locks::Nfs, 0o644).await.is_some());
+    // A read-only file can still be saved. Root opens it for writing anyway.
+    saved_on(Locks::Nfs, 0o444).await;
+
+    // The file written is locked too, not only the one saved over.
+    let tmp = tempfile::tempdir().unwrap();
+    let written = put_option(tmp.path(), true).unwrap();
+    let other = std::fs::File::open(&written.path).unwrap().try_lock();
+    assert!(matches!(other, Err(std::fs::TryLockError::WouldBlock)), "{other:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_filesystem_that_cannot_lock_does_not_stop_a_save() {
+    for errno in [libc::EBADF, libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOSYS] {
+        assert!(saved_on(Locks::Refused(errno), 0o644).await.is_none(), "{errno}");
+    }
+    LOCKS_HERE.set(Locks::Refused(libc::EIO));
+    let tmp = tempfile::tempdir().unwrap();
+    write(&tmp.path().join("mise.toml"), "");
+    let error = lock_on_disk(&tmp.path().join("mise.toml")).await.unwrap_err();
+    assert!(error.starts_with("Could not lock"), "{error}");
+}
+
 /// OpenCode runs each command with `$SHELL -c`, after its environment was set.
 #[cfg(unix)]
 #[test]
