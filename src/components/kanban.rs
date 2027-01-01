@@ -1577,15 +1577,16 @@ impl PrReviewDialog {
         let shown_at = self
             .last_apply
             .with_untracked(|a| a.as_ref().map(|a| a.applied_at));
-        let newer = op
+        // The same timestamp is this Apply's stored record, which has no outcome.
+        let not_older = op
             .result
             .as_ref()
-            .is_some_and(|r| !r.dry_run && shown_at.is_none_or(|at| r.applied_at > at));
+            .is_some_and(|r| !r.dry_run && shown_at.is_none_or(|at| r.applied_at >= at));
         if let Some(mut plan) = op.plan {
             plan.backfill_lifecycle_from_last_apply();
             self.adopt_plan(opening, plan);
         }
-        if let Some(mut result) = op.result.filter(|r| watched || newer || r.dry_run) {
+        if let Some(mut result) = op.result.filter(|r| watched || not_older || r.dry_run) {
             result.outcome = op.outcome;
             result.outcome_error = op.error;
             self.last_apply.set(Some(result));
@@ -5157,6 +5158,34 @@ mod tests {
         assert_eq!(dialog.plan.get_untracked().expect("a plan").raw_plan, "saved by the Apply");
         assert!(dialog.last_apply.get_untracked().is_some());
         assert_eq!(dialog.error.get_untracked().as_deref(), Some("Apply was cancelled: why"));
+    }
+
+    /// Reopening shows the stored record of the finished Apply, which gets its
+    /// outcome from the operation. A later record is not replaced.
+    #[test]
+    fn a_reopened_apply_gives_its_outcome_to_its_own_stored_record() {
+        let owner = Owner::new();
+        let dialog = dialog(&owner);
+        for (stored_at, adopted) in [("2026-01-02T00:00:00Z", true), ("2026-01-03T00:00:00Z", false)] {
+            let mut task = task_with_cached_plan(1);
+            let plan = task.pr_review_plan.as_mut().expect("a plan");
+            let mut stored = answer(None);
+            stored.applied_at = stored_at.parse().unwrap();
+            stored.outcome_error = None;
+            plan.last_apply = Some(stored.clone());
+            let op = finished_apply(plan, "completed");
+            dialog.open(task, Default::default());
+
+            dialog.adopt_finished_apply(dialog.opening().expect("shown"), false, op);
+
+            let shown = dialog.last_apply.get_untracked().expect("a record");
+            if adopted {
+                assert_eq!(shown.outcome, Some(super::PrApplyOutcome::Completed));
+                assert_eq!(shown.outcome_error.as_deref(), Some("why"));
+            } else {
+                assert_eq!(shown, stored);
+            }
+        }
     }
 
     /// Neither a newer analysis nor another pull request's plan is replaced by

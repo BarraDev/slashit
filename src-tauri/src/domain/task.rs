@@ -2492,7 +2492,7 @@ pub enum PrReviewDecision {
     Question,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrReviewApplyResult {
     pub applied_at: chrono::DateTime<chrono::Utc>,
@@ -2552,6 +2552,44 @@ pub struct PrReviewApplyResult {
     /// evidence (`in_reply_to_id`) rather than a guess.
     #[serde(default)]
     pub auto_reply: Option<bool>,
+}
+
+/// Compares what is serialized. The stale-plan guard compares the stored record
+/// with the copy the browser sends back, which cannot carry a skipped field.
+impl PartialEq for PrReviewApplyResult {
+    fn eq(&self, other: &Self) -> bool {
+        // Destructured in full, so a new field has to be placed here.
+        let Self {
+            applied_at,
+            agent_summary,
+            fixed_ids,
+            skipped_ids,
+            pushed,
+            push_branch,
+            replies_posted,
+            reply_errors,
+            dry_run,
+            failed_ids,
+            fix_errors,
+            push_error,
+            push_unconfirmed: _,
+            push_held: _,
+            auto_reply,
+        } = self;
+        *applied_at == other.applied_at
+            && *agent_summary == other.agent_summary
+            && *fixed_ids == other.fixed_ids
+            && *skipped_ids == other.skipped_ids
+            && *pushed == other.pushed
+            && *push_branch == other.push_branch
+            && *replies_posted == other.replies_posted
+            && *reply_errors == other.reply_errors
+            && *dry_run == other.dry_run
+            && *failed_ids == other.failed_ids
+            && *fix_errors == other.fix_errors
+            && *push_error == other.push_error
+            && *auto_reply == other.auto_reply
+    }
 }
 
 /// The coding Worker that runs a Task. Claude Code is the default, and the

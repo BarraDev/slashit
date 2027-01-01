@@ -19043,6 +19043,25 @@ mod review_plan_provenance {
         }
     }
 
+    /// The browser's copy cannot carry the Apply's unserialized push fields, so
+    /// their absence must not make it look stale.
+    #[test]
+    fn a_copy_without_the_unserialized_push_fields_is_accepted() {
+        let (_task, mut stored) = analyzed_plan_with_items();
+        let mut record = apply_record(&[]);
+        record.push_unconfirmed = true;
+        record.push_held = Some("held".to_string());
+        stored.last_apply = Some(record);
+
+        let sent: PrReviewPlan =
+            serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+
+        let returned = sent.last_apply.as_ref().expect("round-tripped");
+        assert!(!returned.push_unconfirmed && returned.push_held.is_none());
+        refuse_stale_delivery_records(&stored, &sent).expect("the copy is not stale");
+        refuse_stale_copy_for_discuss(&stored, &sent).expect("the copy is not stale");
+    }
+
     /// A copy the browser backfilled on load from `last_apply` is the same plan
     /// as the stored one, not a stale copy, so it must still be accepted.
     #[test]
