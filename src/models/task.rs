@@ -724,6 +724,7 @@ impl PrReviewPlan {
         }
         self.last_apply = stored.last_apply.clone();
         self.fixed_content = stored.fixed_content.clone();
+        self.findings = stored.findings.clone();
         let same_instructions = self
             .items
             .iter()

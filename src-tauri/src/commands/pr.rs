@@ -1788,6 +1788,7 @@ pub async fn discuss_pr_review_questions(
     if let Some(stored) = task.pr_review_plan.as_ref() {
         refuse_stale_copy_for_discuss(stored, &plan)?;
         stamp_human_edit_revision(stored, &mut plan);
+        plan.findings = stored.findings.clone();
     }
     let merged = discuss_pr_review_questions_inner(
         task,
@@ -2326,7 +2327,7 @@ fn apply_outcome(
 }
 
 /// What the dialog says about an Apply that returned a result but did not
-/// complete cleanly.
+/// complete cleanly, or that completed with its requested Auto-push held.
 fn apply_outcome_detail(
     outcome: crate::pr_apply::PrApplyOutcome,
     result: &PrReviewApplyResult,
@@ -2334,7 +2335,7 @@ fn apply_outcome_detail(
 ) -> Option<String> {
     use crate::pr_apply::PrApplyOutcome;
     if outcome == PrApplyOutcome::Completed {
-        return None;
+        return result.push_held.clone();
     }
     const UNCONFIRMED: &str = "The push outcome could not be confirmed. Check the branch on the \
                                remote before approving again.";
@@ -2352,6 +2353,7 @@ fn apply_outcome_detail(
         ));
     }
     parts.extend(result.fix_errors.iter().chain(&result.push_error).cloned());
+    parts.extend(result.push_held.clone());
     if outcome != PrApplyOutcome::Cancelled && result.push_unconfirmed {
         parts.push(UNCONFIRMED.to_string());
     }
@@ -2485,6 +2487,7 @@ async fn apply_under_lease(
     let mut plan = plan;
     if let Some(stored) = task.pr_review_plan.as_ref() {
         stamp_human_edit_revision(stored, &mut plan);
+        plan.findings = stored.findings.clone();
     }
     plan.backfill_lifecycle_from_last_apply();
     // A dry run is the same flag that makes every provider call below
@@ -2621,6 +2624,9 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
     let mut content = plan.clone();
     content.last_apply = None;
     content.fixed_content.clear();
+    // A status read of the comments, not analysis: a later one can replace it
+    // without making a loaded copy another plan.
+    content.findings.clear();
     content.recovered_commits.clear();
     content.human_edit_revision = 0;
     for item in &mut content.items {
@@ -3372,6 +3378,8 @@ pub async fn address_pr_review_inner(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     ledger: crate::review_fix_residue::Ledger,
 ) -> Result<(PrReviewApplyResult, PrReviewPlan), String> {
+    let timings = crate::pr_apply::ApplyTimings::start();
+    let progress = timings.observe(progress);
     // The Task's provider lease, read from the same storage the ledger writes to.
     let provider_lease_path = crate::queue::task_provider_lease_path(&ledger.storage, task.id);
     let pr_url = pr_url_for_task(&task)?;
@@ -3413,6 +3421,7 @@ pub async fn address_pr_review_inner(
             fix_errors: Vec::new(),
             push_error: None,
             push_unconfirmed: false,
+            push_held: None,
             auto_reply: Some(false),
         };
         return Ok((result, plan));
@@ -3950,7 +3959,7 @@ pub async fn address_pr_review_inner(
                 current: Some(current),
                 total: Some(total),
                 comment_id: item.comment_id,
-                message: Some("reusing prior fix".to_string()),
+                message: Some(crate::pr_apply::REUSED_FIX.to_string()),
             });
         }
 
@@ -3981,6 +3990,7 @@ pub async fn address_pr_review_inner(
     let mut push_branch_name: Option<String> = None;
     let mut push_error: Option<String> = None;
     let mut push_unconfirmed = false;
+    let mut push_held: Option<String> = None;
 
     // Once a lifecycle transition has asked this flow to end, it begins no
     // new VCS or remote side effect: no commit, no push. Whatever fixes
@@ -4016,10 +4026,13 @@ pub async fn address_pr_review_inner(
         .filter(|(_, i)| owes_a_commit(i))
         .map(|(idx, _)| idx)
         .collect();
+    // Of `owed_a_push`, the ones not seen on the remote: what a message may call unpushed.
+    let mut unpushed = owed_a_push(&updated_plan);
+    unpushed.retain(|&idx| updated_plan.items[idx].fix_uncommitted);
     let unpushed_replies_note = unpushed_replies_note(
         owed_a_commit
             .iter()
-            .chain(owed_a_push(&updated_plan).iter())
+            .chain(unpushed.iter())
             .filter(|&&idx| updated_plan.items[idx].reply_posted)
             .count(),
     );
@@ -4055,13 +4068,13 @@ pub async fn address_pr_review_inner(
             message: Some(error.clone()),
         });
         push_error = Some(error);
-    } else if cancelled && !options.dry_run && anything_owed && uncommitted.is_empty() {
+    } else if cancelled && !options.dry_run && uncommitted.is_empty() && !unpushed.is_empty() {
         push_error = Some(format!(
             "the task was changed while this apply ran, so its review fixes, which are committed, \
              were not pushed; publish the commit with Publish to PR, or apply again with \
              Auto-push branch on.{unpushed_replies_note}"
         ));
-    } else if cancelled && !options.dry_run && anything_owed {
+    } else if cancelled && !options.dry_run && !uncommitted.is_empty() {
         push_error = Some(format!(
             "the task was changed while these fixes were being applied, so they were not \
              committed or pushed; {apply_again}.{unpushed_replies_note}"
@@ -4422,6 +4435,13 @@ pub async fn address_pr_review_inner(
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
         }
+        if committed_ok && !to_push.is_empty() && options.auto_push && push_held_for_review {
+            push_held = Some(
+                "Auto-push pushed nothing: this task is in Human Review and its changes have not \
+                 been approved."
+                    .to_string(),
+            );
+        }
         let push_wanted =
             committed_ok && !to_push.is_empty() && options.auto_push && !push_held_for_review;
         // The push publishes the newest commit the plan owes a push, never the tip: a
@@ -4457,6 +4477,7 @@ pub async fn address_pr_review_inner(
                 message: Some(note.clone()),
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+            push_held = Some(note);
         }
         // A push publishes what it carries as the approved fixes, so each must be found in it.
         let proven = match (&pinned, &recovery) {
@@ -4479,6 +4500,7 @@ pub async fn address_pr_review_inner(
                 message: Some(note.clone()),
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+            push_held = Some(note);
         }
         if let (Some(pinned), Ok(published), Ok(())) = (pinned, recovery, proven) {
             progress(PrReviewProgress {
@@ -4578,6 +4600,8 @@ pub async fn address_pr_review_inner(
         }
     }
 
+    agent_summary.push_str(&timings.report());
+
     let skipped_ids: Vec<u64> = updated_plan
         .items
         .iter()
@@ -4599,6 +4623,7 @@ pub async fn address_pr_review_inner(
         fix_errors,
         push_error,
         push_unconfirmed,
+        push_held,
         // Apply never publishes replies; see `PrReviewApplyResult::auto_reply`.
         auto_reply: Some(false),
     };
@@ -16186,6 +16211,7 @@ mod tests {
             fix_errors: Vec::new(),
             push_error: None,
             push_unconfirmed: false,
+            push_held: None,
             auto_reply,
         }
     }
@@ -18661,6 +18687,26 @@ mod review_plan_provenance {
         assert_eq!(ids, vec![Some(21), Some(22)]);
     }
 
+    /// An analysis with no comment left saves new findings onto the stored
+    /// plan. A copy loaded before it is still the same analysis.
+    #[test]
+    fn refreshed_findings_do_not_make_a_loaded_plan_stale() {
+        let sent = plan_analyzed_at(Some(ANALYZED));
+        let mut stored = sent.clone();
+        stored.findings = vec![crate::domain::task::PrReviewFinding {
+            comment_id: Some(1),
+            kind: crate::domain::task::PrCommentKind::Inline,
+            author: "reviewer".to_string(),
+            path: None,
+            line: None,
+            url: None,
+            severity: None,
+            resolved: true,
+            outdated: false,
+        }];
+        assert!(stored_plan_for_apply(Some(&stored), &sent).is_ok());
+    }
+
     #[test]
     fn apply_needs_a_stored_plan_and_a_sent_plan_that_is_the_stored_one() {
         let stored = plan_analyzed_at(Some(ANALYZED));
@@ -18992,6 +19038,7 @@ mod review_plan_provenance {
             fix_errors: fix_errors.iter().map(|s| s.to_string()).collect(),
             push_error: None,
             push_unconfirmed: false,
+            push_held: None,
             auto_reply: Some(false),
         }
     }
@@ -19015,6 +19062,7 @@ mod review_plan_provenance {
             fix_errors: Vec::new(),
             push_error: None,
             push_unconfirmed: false,
+            push_held: None,
             auto_reply: None,
         });
         legacy.items[0].fix_done = false;

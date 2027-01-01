@@ -2532,6 +2532,10 @@ pub struct PrReviewApplyResult {
     /// Read only by the Apply that made it, so it is not persisted.
     #[serde(skip)]
     pub push_unconfirmed: bool,
+    /// Why the requested Auto-push published nothing although nothing failed.
+    /// Read only by the Apply that made it; `agent_summary` keeps the reason.
+    #[serde(skip)]
+    pub push_held: Option<String>,
     /// Whether this apply published replies itself. Applies from this change on
     /// never do, so they record `Some(false)`; an older apply may have recorded
     /// `Some(true)`, and `None` marks a result persisted before this field

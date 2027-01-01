@@ -16,11 +16,85 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::commands::pr::PrReviewProgress;
+use crate::commands::pr::{ProgressSink, PrReviewProgress};
 use crate::domain::task::{PrReviewApplyResult, PrReviewPlan};
+
+/// Per comment id: when its agent run started, and how long it took.
+type ItemRuns = BTreeMap<u64, (Instant, Option<Duration>)>;
+
+/// How long one Apply and each of its fix agent runs took, for its report.
+pub struct ApplyTimings {
+    started: Instant,
+    items: Arc<Mutex<ItemRuns>>,
+}
+
+impl ApplyTimings {
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            items: Arc::default(),
+        }
+    }
+
+    /// `sink`, with each item's run timed from the events passing through.
+    pub fn observe(&self, sink: ProgressSink) -> ProgressSink {
+        let items = self.items.clone();
+        Arc::new(move |event: PrReviewProgress| {
+            if let Some(id) = event.comment_id {
+                let mut items = items.lock().unwrap_or_else(|p| p.into_inner());
+                match event.kind.as_str() {
+                    "item_started" => {
+                        items.insert(id, (Instant::now(), None));
+                    }
+                    // No agent ran for it.
+                    "item_skipped" => {
+                        items.remove(&id);
+                    }
+                    "item_succeeded" if event.message.as_deref() == Some(REUSED_FIX) => {
+                        items.remove(&id);
+                    }
+                    "item_succeeded" | "item_failed" => {
+                        if let Some((started, took)) = items.get_mut(&id) {
+                            *took = Some(started.elapsed());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            sink(event)
+        })
+    }
+
+    /// The section appended to the Apply's summary.
+    pub fn report(&self) -> String {
+        let mut report = format!(
+            "\n\n---\n\n**Elapsed time:** {}\n",
+            elapsed_text(self.started.elapsed())
+        );
+        let items = self.items.lock().unwrap_or_else(|p| p.into_inner());
+        for (id, (_, took)) in items.iter() {
+            if let Some(took) = took {
+                report.push_str(&format!("\n- comment {id}: {}", elapsed_text(*took)));
+            }
+        }
+        report
+    }
+}
+
+/// The message of `item_succeeded` for a fix made by an earlier Apply.
+pub const REUSED_FIX: &str = "reusing prior fix";
+
+fn elapsed_text(took: Duration) -> String {
+    let secs = took.as_secs();
+    match (secs / 60, secs % 60) {
+        (0, s) => format!("{s}s"),
+        (m, s) => format!("{m}m {s}s"),
+    }
+}
 
 /// How a finished Apply ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -288,6 +362,31 @@ mod tests {
             "raw_plan": ""
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_report_times_only_the_items_an_agent_ran() {
+        let timings = ApplyTimings::start();
+        let sink = timings.observe(Arc::new(|_| {}));
+        let send = |kind: &str, id: u64, message: Option<&str>| {
+            sink(PrReviewProgress {
+                task_id: String::new(),
+                kind: kind.to_string(),
+                current: None,
+                total: None,
+                comment_id: Some(id),
+                message: message.map(str::to_string),
+            })
+        };
+        send("item_started", 1, None);
+        send("item_failed", 1, None);
+        send("item_started", 2, None);
+        send("item_succeeded", 2, Some(REUSED_FIX));
+        let report = timings.report();
+        assert!(report.contains("**Elapsed time:**"), "{report}");
+        assert!(report.contains("comment 1: 0s"), "{report}");
+        assert!(!report.contains("comment 2"), "{report}");
+        assert_eq!(elapsed_text(Duration::from_secs(125)), "2m 5s");
     }
 
     #[test]

@@ -1587,6 +1587,7 @@ impl PrReviewDialog {
         }
         if let Some(mut result) = op.result.filter(|r| watched || newer || r.dry_run) {
             result.outcome = op.outcome;
+            result.outcome_error = op.error;
             self.last_apply.set(Some(result));
         }
         if let Some(message) = failure {
@@ -1684,6 +1685,11 @@ fn apply_announcement(result: &PrReviewApplyResult) -> Result<String, String> {
     }
     let mut msg = String::from(if result.dry_run { "Dry-run complete. " } else { "Applied. " });
     if result.pushed { msg.push_str("Pushed. "); }
+    // A completed run says why it held the requested push.
+    if let Some(held) = &result.outcome_error {
+        msg.push_str(held);
+        msg.push(' ');
+    }
     if result.replies_posted > 0 {
         msg.push_str(&format!("Posted {} replies. ", result.replies_posted));
     }
@@ -2488,9 +2494,14 @@ fn PrReviewModal(
                                     || !res.fix_errors.is_empty()
                                     || !res.reply_errors.is_empty()
                                     || res.push_error.is_some();
+                                // A completed run with a reason held its requested push.
+                                let held = res
+                                    .outcome_error
+                                    .clone()
+                                    .filter(|_| res.outcome == Some(PrApplyOutcome::Completed));
                                 let summary_class = if res.dry_run {
                                     "border-sky-500/30 bg-sky-500/10 text-sky-100"
-                                } else if !any_failure {
+                                } else if !any_failure && held.is_none() {
                                     "border-emerald-500/30 bg-emerald-500/10 text-emerald-100"
                                 } else {
                                     "border-amber-500/30 bg-amber-500/10 text-amber-100"
@@ -2512,7 +2523,15 @@ fn PrReviewModal(
                                         } else {
                                             format!(" ({} failed)", res.failed_ids.len())
                                         },
-                                        if res.pushed { "yes" } else if res.push_error.is_some() { "FAILED" } else { "skipped" },
+                                        if res.pushed {
+                                            "yes"
+                                        } else if res.push_error.is_some() {
+                                            "FAILED"
+                                        } else if held.is_some() {
+                                            "held"
+                                        } else {
+                                            "skipped"
+                                        },
                                         res.replies_posted,
                                     )
                                 };
@@ -2521,6 +2540,7 @@ fn PrReviewModal(
                                 view! {
                                     <div class=format!("px-3 py-2 rounded-md border text-xs space-y-2 {}", summary_class)>
                                         <div class="font-medium">{header}</div>
+                                        {held.map(|why| view! { <div class="opacity-80">{why}</div> })}
                                         {res.push_error.as_ref().map(|e| view! {
                                             <div class="opacity-80"><span class="font-medium">"Push error: "</span>{e.clone()}</div>
                                         })}
@@ -5178,7 +5198,14 @@ mod tests {
 
     #[test]
     fn only_a_completed_apply_is_announced_as_applied() {
-        assert_eq!(super::apply_announcement(&answer(Some("completed"))), Ok("Applied. ".to_string()));
+        // A completed run carries a reason only when its requested push was held.
+        assert_eq!(
+            super::apply_announcement(&answer(Some("completed"))),
+            Ok("Applied. why ".to_string())
+        );
+        let mut clean = answer(Some("completed"));
+        clean.outcome_error = None;
+        assert_eq!(super::apply_announcement(&clean), Ok("Applied. ".to_string()));
         for (outcome, said) in [
             ("cancelled", "Apply was cancelled: why"),
             ("partial", "Apply only partly completed: why"),

@@ -467,6 +467,7 @@ pub(super) fn full_task(project_id: Uuid) -> Task {
             fix_errors: vec!["fix".into()],
             push_error: Some("push".into()),
             push_unconfirmed: false,
+            push_held: None,
             auto_reply: Some(true),
         }),
         fixed_content: vec![FixedContent { comment_id: 1, fingerprint: "print".into() }],

@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- The Apply summary in PR Comment Review shows how long the Apply and each fix
+  agent run took. An Apply that completes but holds the requested Auto-push now
+  says so.
 - PR Comment Review can be closed while Apply runs. Apply continues, and
   reopening the review shows its progress or how it ended (completed, partly
   completed, cancelled, failed or unknown). Other pull request operations on

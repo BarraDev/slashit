@@ -1122,9 +1122,6 @@ mod tests {
         );
     }
 
-    /// The file a fix added text to at its end is replaced by binary content. Git shows
-    /// no hunks for that, which must not read as "nothing changed since". The control:
-    /// the same fix, with text added after it, is still there.
     /// Indentation can be the whole fix, as in Python or YAML.
     #[tokio::test]
     async fn a_reverted_indentation_fix_is_absent() {
@@ -1137,6 +1134,9 @@ mod tests {
         assert_eq!(verdict_of(base, &fixed, &kept).await, Survival::Present, "kept beside another edit");
     }
 
+    /// The file a fix added text to at its end is replaced by binary content. Git shows
+    /// no hunks for that, which must not read as "nothing changed since". The control:
+    /// the same fix, with text added after it, is still there.
     #[tokio::test]
     async fn a_binary_replacement_is_not_an_empty_diff() {
         let base = numbered(1..=20);

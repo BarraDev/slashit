@@ -5644,6 +5644,29 @@ async fn a_cancellation_after_the_review_fix_commit_stops_the_push() {
     );
 }
 
+/// With the branch already on the remote, a held push fails nothing, so the
+/// run completes. It still says the requested push did not happen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_apply_says_its_auto_push_was_held() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let published = repo.remote_has_branch("task-branch");
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    task.status = TaskStatus::HumanReview;
+
+    let (result, _plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+
+    assert_eq!(repo.remote_has_branch("task-branch"), published);
+    let ended = super::apply_outcome(false, Some(&result));
+    assert_eq!(ended, crate::pr_apply::PrApplyOutcome::Completed, "{result:?}");
+    let detail = super::apply_outcome_detail(ended, &result, None).unwrap_or_default();
+    assert!(detail.contains("pushed nothing"), "{detail:?}");
+}
+
 /// The other side of the same rule: an approved Human Review task still
 /// gets its review fixes pushed when auto-push is on.
 #[tokio::test(flavor = "multi_thread")]
@@ -7249,6 +7272,60 @@ async fn a_fix_killed_by_cancellation_withholds_the_commit_like_any_failed_fix()
         "",
         "nothing is staged"
     );
+    wait_until(|| !pid_is_alive(blocked)).await;
+}
+
+/// A stopped Apply does not call a fix that is already on the pull request
+/// unpushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_apply_does_not_report_a_delivered_fix_as_unpushed() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let pidfile = repo.checkout.parent().unwrap().join("blocked.pid");
+    let _claude = EditingClaude::install(
+        &repo.remote,
+        &format!(
+            "if [ \"$n\" -eq 2 ]; then printf '%s\\n' \"$$\" > {pidfile:?}; exec sleep 300; fi"
+        ),
+    );
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, plan) = apply(&task, plan, &worktree, no_jj.clone()).await;
+    assert!(first.pushed && !plan.items[0].fix_uncommitted, "{first:?}");
+
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let apply = tokio::spawn(test_programs::scope(
+        [("jj", no_jj)],
+        address_pr_review_inner(
+            task,
+            worktree.to_str().unwrap().to_string(),
+            with_second_item(plan, Some(2)),
+            options,
+            no_progress(),
+            cancel_rx,
+            crate::review_fix_residue::Ledger::of(&state),
+        ),
+    ));
+    let blocked =
+        wait_for_pid(|| std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()).await;
+    cancel_tx
+        .send(true)
+        .expect("the apply flow is still listening");
+    let (result, _plan) = tokio::time::timeout(std::time::Duration::from_secs(10), apply)
+        .await
+        .expect("a cancelled apply must settle promptly")
+        .expect("the apply task must not panic")
+        .expect("cancellation is reported per item, not as a command error");
+
+    assert_eq!(result.failed_ids, vec![2], "{result:?}");
+    assert_eq!(result.push_error, None, "{result:?}");
     wait_until(|| !pid_is_alive(blocked)).await;
 }
 
@@ -15858,6 +15935,7 @@ fn a_cancelled_apply_says_what_was_published() {
         fix_errors: Vec::new(),
         push_error: None,
         push_unconfirmed: false,
+        push_held: None,
         auto_reply: Some(false),
     };
     let cancelled = crate::pr_apply::PrApplyOutcome::Cancelled;
