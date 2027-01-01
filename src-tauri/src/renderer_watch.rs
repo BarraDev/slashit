@@ -512,7 +512,15 @@ pub(crate) fn install(
     let app_for_ready = app.clone();
     window.with_webview(move |platform| {
         // Where the loss that was answered with the reload was recorded, for
-        // the notice if that reload stalls.
+        // the notice if that reload stalls. Only the loss handler writes it and
+        // only the stall notice reads it. Nothing clears it: a run answers one
+        // loss with a reload, which `Incidents::reload_used`, never reset,
+        // enforces.
+        //
+        // Neither task spawned below keeps a handle, because nothing waits for
+        // its result. One still running when the application shuts down is
+        // abandoned. That is safe: it only reads backend state, writes at most
+        // the bounded local log and may show a notice, repeating no effect.
         let reload_log = Arc::new(OnceLock::new());
         let lost = {
             let app = app.clone();
