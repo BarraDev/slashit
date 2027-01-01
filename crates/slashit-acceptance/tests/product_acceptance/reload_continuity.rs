@@ -276,17 +276,33 @@ fn effects(work: &Work<'_>, executed: &ExecutedTask, tasks: [&str; 2]) -> Result
     })
 }
 
+/// The files under `dir`. The application is still writing there, so an entry
+/// that is gone by the time it is read, such as a temporary file, is left out.
 fn collect_files(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
+    let Some(entries) = unless_vanished(std::fs::read_dir(dir))? else {
+        return Ok(());
+    };
+    for entry in entries {
         let entry = entry?;
-        let kind = entry.file_type()?;
+        let Some(kind) = unless_vanished(entry.file_type())? else {
+            continue;
+        };
         if kind.is_dir() {
             collect_files(&entry.path(), found)?;
         } else if kind.is_file() {
-            found.push((entry.path(), std::fs::read(entry.path())?));
+            if let Some(content) = unless_vanished(std::fs::read(entry.path()))? {
+                found.push((entry.path(), content));
+            }
         }
     }
     Ok(())
+}
+
+fn unless_vanished<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
 }
 
 fn assert_unchanged(

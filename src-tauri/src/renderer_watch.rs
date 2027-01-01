@@ -20,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -271,7 +271,8 @@ impl Incidents {
 }
 
 /// Records one event and, unless the view is about to be reloaded, raises one
-/// notice. A log that cannot be written does not suppress the notice.
+/// notice. A log that cannot be written does not suppress the notice. Returns
+/// the log the event was written to, or nothing if it was not recorded.
 #[allow(clippy::too_many_arguments)]
 async fn report(
     log_dir: &Path,
@@ -282,7 +283,7 @@ async fn report(
     endpoint: Option<&Endpoint>,
     probe: impl Future<Output = BackendState>,
     notify: impl FnOnce(String),
-) {
+) -> Option<PathBuf> {
     let backend = probe.await;
     let log = append(
         log_dir,
@@ -305,6 +306,7 @@ async fn report(
             log.as_deref().ok(),
         ));
     }
+    log.ok()
 }
 
 /// Why the window is being left as it is.
@@ -509,19 +511,24 @@ pub(crate) fn install(
     let endpoint = endpoints.into_iter().find(Endpoint::is_os_authenticated);
     let app_for_ready = app.clone();
     window.with_webview(move |platform| {
+        // Where the loss that was answered with the reload was recorded, for
+        // the notice if that reload stalls.
+        let reload_log = Arc::new(OnceLock::new());
         let lost = {
             let app = app.clone();
             let endpoint = endpoint.clone();
+            let reload_log = reload_log.clone();
             move |reason, recovery| {
                 // Read before the probes, which can take seconds.
                 let at = Utc::now();
                 // This runs on the GTK main thread, which must not wait.
                 let app = app.clone();
                 let endpoint = endpoint.clone();
+                let reload_log = reload_log.clone();
                 tauri::async_runtime::spawn(async move {
                     let log_dir = app.state::<AppState>().paths.logs_dir();
                     let webkitgtk = tauri::webview_version().ok();
-                    report(
+                    let log = report(
                         &log_dir,
                         at,
                         reason,
@@ -532,21 +539,25 @@ pub(crate) fn install(
                         |message| show_notice(&app, message),
                     )
                     .await;
+                    if let (Recovery::Reload, Some(log)) = (recovery, log) {
+                        // Set once: only one loss is answered with a reload.
+                        let _ = reload_log.set(log);
+                    }
                 });
             }
         };
         let stalled = move || {
             let app = app.clone();
             let endpoint = endpoint.clone();
+            let reload_log = reload_log.clone();
             tauri::async_runtime::spawn(async move {
-                let log = app.state::<AppState>().paths.logs_dir().join(LOG_FILE);
                 let backend = probe(&app, endpoint.clone()).await;
                 eprintln!("SlashIt: the automatic reload of the frontend did not complete");
                 let message = notice(
                     Failure::ReloadStalled,
                     &backend,
                     endpoint.as_ref(),
-                    log.is_file().then_some(log.as_path()),
+                    reload_log.get().map(PathBuf::as_path),
                 );
                 show_notice(&app, message);
             });
@@ -992,6 +1003,37 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("could not be written"));
         assert!(notices[0].contains("could not be confirmed"));
+    }
+
+    #[tokio::test]
+    async fn a_stall_after_a_failed_write_does_not_point_at_a_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older");
+        std::fs::write(&older, "{}\n").unwrap();
+        // A refused log that still looks like a file to anyone who follows it.
+        std::os::unix::fs::symlink(&older, dir.path().join(LOG_FILE)).unwrap();
+
+        let recorded = report(
+            dir.path(),
+            signalled_at(),
+            Reason::Crashed,
+            Recovery::Reload,
+            None,
+            None,
+            async { backend(IpcState::Responsive) },
+            |message| panic!("the first loss raised a notice: {message}"),
+        )
+        .await;
+        assert_eq!(recorded, None);
+
+        let stalled = notice(
+            Failure::ReloadStalled,
+            &backend(IpcState::Responsive),
+            None,
+            recorded.as_deref(),
+        );
+        assert!(stalled.contains("could not be written"), "{stalled}");
+        assert!(!stalled.contains("Details:"), "{stalled}");
     }
 
     #[test]

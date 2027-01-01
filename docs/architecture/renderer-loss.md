@@ -14,8 +14,9 @@ On WebKitGTK's `web-process-terminated` signal SlashIt:
   loss, shows a native notice outside the window and leaves the view alone.
 
 The notice is also shown when the frontend has not mounted again within 30
-seconds of the automatic reload. One renderer's loss produces one event. The limit of one reload lasts
-until SlashIt restarts, so a renderer that keeps dying cannot cause a loop.
+seconds of the automatic reload. One renderer's loss produces one event. The
+limit of one reload lasts until SlashIt restarts, so a renderer that keeps
+dying cannot cause a loop.
 
 The event holds the time, WebKit's termination reason, what was done
 (`reload` or `none`), the application version,
@@ -27,8 +28,10 @@ event holds no prompts, task or pull request
 content, credentials, URLs or screenshots. The file is owner-readable only,
 rotates at 64 KiB and keeps two older files. Files that already exist with
 wider permissions are restricted before the event is written. If any of them
-is a link or belongs to another user, the event is not recorded and the notice
-says so. Nothing is uploaded.
+is a link or belongs to another user, the event is not recorded. A notice about
+that loss says so, including the one for a reload that stalls. A first loss
+whose reload succeeds shows no notice, so a failure to record it is reported
+only on standard error. Nothing is uploaded.
 
 SlashIt does not recreate the view, restart, quit, or stop work.
 
