@@ -643,7 +643,7 @@ async fn the_lock_is_taken_where_a_read_only_handle_is_refused() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_filesystem_that_cannot_lock_does_not_stop_a_save() {
-    for errno in [libc::EBADF, libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOSYS] {
+    for errno in [libc::EBADF, libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS] {
         assert!(saved_on(Locks::Refused(errno), 0o644).await.is_none(), "{errno}");
     }
     LOCKS_HERE.set(Locks::Refused(libc::EIO));

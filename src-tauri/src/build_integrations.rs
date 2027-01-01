@@ -952,9 +952,12 @@ fn try_exclusive(file: &std::fs::File) -> Result<bool, std::fs::TryLockError> {
     match locked {
         Ok(()) => Ok(true),
         // EBADF is NFS refusing a handle not open for writing, ENOLCK a mount
-        // with no lock service. The others mean there are no such locks.
+        // with no lock service. The others mean there are no such locks. A list,
+        // not a pattern: ENOTSUP and EOPNOTSUPP are one value on Linux only.
         Err(std::fs::TryLockError::Error(e))
-            if matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS)) =>
+            if e.raw_os_error().is_some_and(|errno| {
+                [libc::EBADF, libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS].contains(&errno)
+            }) =>
         {
             Ok(false)
         }
