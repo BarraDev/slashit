@@ -1041,16 +1041,19 @@ fn option_file(dir: &Path, env: Env) -> PathBuf {
 }
 
 /// Records the option in the project's mise configuration in `dir`. `None` when
-/// there was nothing to turn off. An option inherited from a parent directory, up
-/// to `top`, is turned off by an override in `dir`, which leaves the parent's
+/// there was nothing to turn off. A Rust entry inherited from a parent directory,
+/// up to `top`, is copied into `dir` and changed there, which leaves the parent's
 /// other projects as they are.
 fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Result<Option<Previous>, String> {
     let inherited = match configured_in(dir, env) {
-        None if !on => match effective_entry(dir, top, env).filter(entry_is_on) {
-            Some(entry) => Some(entry),
-            None => return Ok(None),
-        },
-        _ => None,
+        None => {
+            let entry = effective_entry(dir, top, env);
+            if !on && !entry.as_ref().is_some_and(entry_is_on) {
+                return Ok(None);
+            }
+            entry
+        }
+        Some(_) => None,
     };
     let path = option_file(dir, env);
     let describe = |e: String| format!("Could not update {}: {e}", path.display());

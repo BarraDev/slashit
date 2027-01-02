@@ -266,6 +266,28 @@ fn turning_off_an_inherited_option_overrides_it_in_the_project_only() {
 }
 
 #[test]
+fn turning_on_keeps_what_an_inherited_entry_carries() {
+    let parent = "[tools]\nrust = [{ version = \"1.99\", components = [\"clippy\"], targets = \"wasm32-unknown-unknown\" }, \"nightly\"]\n";
+    let tmp = tempfile::tempdir().unwrap();
+    let (top, project) = (tmp.path(), tmp.path().join("project"));
+    write(&top.join("mise.toml"), parent);
+    write(&project.join("mise.toml"), "[tools]\nnode = \"24\"\n");
+
+    write_option(&project, top, true, "stable", &no_env).unwrap().expect("an override");
+    assert!(is_on(&project, top, &no_env));
+    assert_eq!(std::fs::read_to_string(top.join("mise.toml")).unwrap(), parent);
+    let text = std::fs::read_to_string(project.join("mise.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect(&text);
+    let rust = &doc["tools"]["rust"];
+    assert_eq!(rust[0]["version"].as_str(), Some("1.99"), "{text}");
+    assert_eq!(rust[0]["components"][0].as_str(), Some("clippy"), "{text}");
+    assert_eq!(rust[0]["targets"].as_str(), Some("wasm32-unknown-unknown"), "{text}");
+    assert_eq!(rust[0]["mr_boxington"].as_bool(), Some(true), "{text}");
+    assert_eq!(rust[1].as_str(), Some("nightly"), "{text}");
+    assert_eq!(doc["tools"]["node"].as_str(), Some("24"), "{text}");
+}
+
+#[test]
 fn taking_a_write_back_keeps_a_newer_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mise.toml");
