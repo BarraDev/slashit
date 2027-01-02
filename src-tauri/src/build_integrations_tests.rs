@@ -288,6 +288,28 @@ fn turning_on_keeps_what_an_inherited_entry_carries() {
 }
 
 #[test]
+fn turning_on_refuses_to_copy_an_inherited_location_dependent_template() {
+    let cases = [
+        "[tools]\nrust = \"{{ read_file(path='rust-version') | trim }}\"\n",
+        "[tools]\nrust = [{ version = \"1.99\", components = [\"{{ config_root }}\"] }]\n",
+        "[tools.rust]\nversion = \"{% if 'pin' is file %}1.99{% else %}stable{% endif %}\"\n",
+    ];
+    for parent in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let (top, project) = (tmp.path(), tmp.path().join("project"));
+        let child = "[tools]\nnode = \"24\"\n";
+        write(&top.join("mise.toml"), parent);
+        write(&project.join("mise.toml"), child);
+
+        let error = write_option(&project, top, true, "stable", &no_env).err().expect(parent);
+        assert!(error.contains("location-dependent template"), "{error}");
+        assert_eq!(std::fs::read_to_string(project.join("mise.toml")).unwrap(), child);
+    }
+    assert!(!is_location_template("{{ arch() }}"));
+    assert!(!is_location_template("path:/opt/cwd"));
+}
+
+#[test]
 fn taking_a_write_back_keeps_a_newer_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mise.toml");

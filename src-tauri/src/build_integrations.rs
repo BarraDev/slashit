@@ -287,6 +287,45 @@ fn is_on(dir: &Path, top: &Path, env: Env) -> bool {
     effective_entry(dir, top, env).is_some_and(|entry| entry_is_on(&entry))
 }
 
+/// Names in a mise template whose result depends on the directory it is
+/// rendered for.
+const LOCATION_NAMES: &[&str] = &[
+    "config_root", "cwd", "PWD", "exec", "read_file", "hash_file", "file_size", "last_modified", "absolute",
+    "canonicalize", "task_source_files",
+];
+/// mise's template tests that look a path up.
+const PATH_TESTS: &[&str] = &["dir", "file", "exists"];
+
+/// Whether `value` is a template that can render differently in another
+/// directory.
+fn is_location_template(value: &str) -> bool {
+    if !value.contains("{{") && !value.contains("{%") {
+        return false;
+    }
+    let words: Vec<&str> = value.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+    words.iter().any(|word| LOCATION_NAMES.contains(word))
+        || words.windows(2).any(|pair| matches!(pair[0], "is" | "not") && PATH_TESTS.contains(&pair[1]))
+}
+
+/// The first version or option of a Rust entry that [`is_location_template`].
+fn location_template(entry: &Item) -> Option<&str> {
+    fn in_value(value: &Value) -> Option<&str> {
+        match value {
+            Value::String(text) => Some(text.value().as_str()).filter(|text| is_location_template(text)),
+            Value::Array(values) => values.iter().find_map(in_value),
+            Value::InlineTable(table) => table.iter().find_map(|(_, value)| in_value(value)),
+            _ => None,
+        }
+    }
+    let in_table = |table| Table::iter(table).find_map(|(_, item)| location_template(item));
+    match entry {
+        Item::Value(value) => in_value(value),
+        Item::Table(table) => in_table(table),
+        Item::ArrayOfTables(tables) => tables.iter().find_map(in_table),
+        Item::None => None,
+    }
+}
+
 /// `text`, which has no Rust entry, with a copy of the one inherited from a
 /// parent directory. mise replaces an inherited entry whole, so an override has
 /// to carry its version and options.
@@ -1043,7 +1082,8 @@ fn option_file(dir: &Path, env: Env) -> PathBuf {
 /// Records the option in the project's mise configuration in `dir`. `None` when
 /// there was nothing to turn off. A Rust entry inherited from a parent directory,
 /// up to `top`, is copied into `dir` and changed there, which leaves the parent's
-/// other projects as they are.
+/// other projects as they are. Turning it on refuses an entry whose copy could
+/// mean something else in `dir`.
 fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Result<Option<Previous>, String> {
     let inherited = match configured_in(dir, env) {
         None => {
@@ -1063,6 +1103,13 @@ fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Re
         Err(e) => return Err(describe(e.to_string())),
     };
     let current = text.as_deref().unwrap_or_default();
+    if let Some(template) = inherited.as_ref().filter(|_| on).and_then(location_template) {
+        return Err(describe(format!(
+            "the Rust entry inherited from a parent directory has the location-dependent template \"{template}\", \
+             which could resolve differently if copied here. Add a Rust entry to this project's mise configuration, \
+             then turn the integration on again."
+        )));
+    }
     let updated = match &inherited {
         Some(entry) => with_inherited(current, entry).and_then(|base| with_option(&base, on, version)),
         None => with_option(current, on, version),
