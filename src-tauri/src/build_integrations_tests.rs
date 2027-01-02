@@ -18,7 +18,7 @@ fn no_env(_: &str) -> Option<OsString> {
 }
 
 fn put_option(dir: &Path, on: bool) -> Option<Previous> {
-    write_option(dir, dir, on, "stable", &no_env).unwrap()
+    write_option(dir, on, "stable", &no_env).unwrap()
 }
 
 /// Turning on, checked to change nothing else: turning off again must give the
@@ -87,12 +87,12 @@ fn the_option_is_written_where_the_rust_entry_is_and_off_creates_nothing() {
     write(&dir.join("mise.local.toml"), "[tools]\nnode = \"24\"\n");
     assert!(put_option(dir, true).is_some());
     assert!(!std::fs::read_to_string(dir.join("mise.local.toml")).unwrap().contains("rust"));
-    assert!(is_on(dir, dir, &no_env), "a new entry goes to the shared mise.toml");
+    assert!(is_on(dir, &no_env), "a new entry goes to the shared mise.toml");
 
     write(&dir.join("mise.local.toml"), "[tools]\nrust = \"1.99\"\n");
-    assert!(!is_on(dir, dir, &no_env), "the more specific entry replaces the shared one");
+    assert!(!is_on(dir, &no_env), "the more specific entry replaces the shared one");
     put_option(dir, true);
-    assert!(is_on(dir, dir, &no_env));
+    assert!(is_on(dir, &no_env));
 }
 
 #[test]
@@ -104,8 +104,7 @@ fn a_task_checkout_follows_the_main_checkout() {
     write(&checkout.join(".git"), &format!("gitdir: {}\n", main.join(".git/worktrees/task").display()));
     std::fs::create_dir_all(checkout.join("src-tauri")).unwrap();
     let on = |dir: &Path| {
-        let (settings, top) = settings_dir(dir);
-        is_on(&settings, &top, &no_env)
+        is_on(&settings_dir(dir), &no_env)
     };
     assert!(!on(&checkout));
 
@@ -202,8 +201,8 @@ fn the_files_of_mise_env_are_read_and_written_in_mises_order() {
     for name in ascending {
         write(&dir.join(name), "[tools]\nrust = \"1\"\n");
         assert_eq!(configured_in(dir, &env).unwrap().0, dir.join(name), "{name}");
-        write_option(dir, dir, true, "stable", &env).unwrap();
-        assert!(is_on(dir, dir, &env), "{name}");
+        write_option(dir, true, "stable", &env).unwrap();
+        assert!(is_on(dir, &env), "{name}");
         assert!(std::fs::read_to_string(dir.join(name)).unwrap().contains("mr_boxington = true"), "{name}");
         write(&dir.join(name), "[tools]\nrust = \"1\"\n");
     }
@@ -227,8 +226,8 @@ fn a_miserc_selects_the_environment_when_mise_env_does_not() {
     ] {
         write(&miserc, &format!("env = [\"{environment}\"]\n"));
         let file = dir.join(format!("mise.{environment}.toml"));
-        write_option(&dir, &dir, true, "stable", &no_env).unwrap();
-        assert!(is_on(&dir, &dir, &no_env), "{}", miserc.display());
+        write_option(&dir, true, "stable", &no_env).unwrap();
+        assert!(is_on(&dir, &no_env), "{}", miserc.display());
         assert!(std::fs::read_to_string(&file).unwrap().contains("mr_boxington = true"), "{}", miserc.display());
         assert_eq!(std::fs::read_to_string(dir.join("mise.toml")).unwrap(), off);
         write(&file, off);
@@ -241,123 +240,37 @@ fn a_miserc_selects_the_environment_when_mise_env_does_not() {
 }
 
 #[test]
-fn turning_off_an_inherited_option_overrides_it_in_the_project_only() {
-    let cases = [
-        "[tools]\nrust = { version = \"1.99\", components = [\"clippy\"], mr_boxington = true }\n",
-        "[tools]\njj = \"1\"\n\n[tools.rust]\nversion = \"1.99\" # why\ncomponents = [\"clippy\"]\nmr_boxington = true\n",
-    ];
-    for parent in cases {
+fn an_inherited_entry_is_neither_copied_nor_edited() {
+    for option in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
-        let (top, project) = (tmp.path(), tmp.path().join("project"));
-        write(&top.join("mise.toml"), parent);
-        write(&project.join("mise.toml"), "[tools]\nnode = \"24\"\n\n[env]\nA = \"b\"\n");
-        assert!(is_on(&project, top, &no_env));
-
-        write_option(&project, top, false, "stable", &no_env).unwrap().expect("an override");
-        assert!(!is_on(&project, top, &no_env));
-        assert_eq!(std::fs::read_to_string(top.join("mise.toml")).unwrap(), parent);
-        let text = std::fs::read_to_string(project.join("mise.toml")).unwrap();
-        let doc: toml::Table = toml::from_str(&text).expect(&text);
-        assert_eq!(doc["tools"]["rust"]["version"].as_str(), Some("1.99"), "{text}");
-        assert_eq!(doc["tools"]["rust"]["components"][0].as_str(), Some("clippy"), "{text}");
-        assert_eq!(doc["tools"]["node"].as_str(), Some("24"), "{text}");
-        assert_eq!(doc["env"]["A"].as_str(), Some("b"), "{text}");
-    }
-}
-
-#[test]
-fn turning_on_keeps_what_an_inherited_entry_carries() {
-    let parent = "[tools]\nrust = [{ version = \"1.99\", components = [\"clippy\"], targets = \"wasm32-unknown-unknown\" }, \"nightly\"]\n";
-    let tmp = tempfile::tempdir().unwrap();
-    let (top, project) = (tmp.path(), tmp.path().join("project"));
-    write(&top.join("mise.toml"), parent);
-    write(&project.join("mise.toml"), "[tools]\nnode = \"24\"\n");
-
-    write_option(&project, top, true, "stable", &no_env).unwrap().expect("an override");
-    assert!(is_on(&project, top, &no_env));
-    assert_eq!(std::fs::read_to_string(top.join("mise.toml")).unwrap(), parent);
-    let text = std::fs::read_to_string(project.join("mise.toml")).unwrap();
-    let doc: toml::Table = toml::from_str(&text).expect(&text);
-    let rust = &doc["tools"]["rust"];
-    assert_eq!(rust[0]["version"].as_str(), Some("1.99"), "{text}");
-    assert_eq!(rust[0]["components"][0].as_str(), Some("clippy"), "{text}");
-    assert_eq!(rust[0]["targets"].as_str(), Some("wasm32-unknown-unknown"), "{text}");
-    assert_eq!(rust[0]["mr_boxington"].as_bool(), Some(true), "{text}");
-    assert_eq!(rust[1].as_str(), Some("nightly"), "{text}");
-    assert_eq!(doc["tools"]["node"].as_str(), Some("24"), "{text}");
-}
-
-#[test]
-fn turning_on_refuses_to_copy_an_inherited_location_dependent_template() {
-    let cases = [
-        "[tools]\nrust = \"{{ read_file(path='rust-version') | trim }}\"\n",
-        "[tools]\nrust = [{ version = \"1.99\", components = [\"{{ config_root }}\"] }]\n",
-        "[tools.rust]\nversion = \"{% if 'pin' is file %}1.99{% else %}stable{% endif %}\"\n",
-        "[tools]\nrust = \"{{ read_toml(path='versions.toml')['rust'] }}\"\n",
-    ];
-    for parent in cases {
-        let tmp = tempfile::tempdir().unwrap();
-        let (top, project) = (tmp.path(), tmp.path().join("project"));
+        let (top, project) = (tmp.path(), tmp.path().join("repo"));
+        let parent = format!("[tools]\nrust = {{ version = \"1.99\", mr_boxington = {option} }}\n");
         let child = "[tools]\nnode = \"24\"\n";
-        write(&top.join("mise.toml"), parent);
+        write(&top.join("mise.toml"), &parent);
         write(&project.join("mise.toml"), child);
+        // The parent is above the repository too.
+        std::fs::create_dir(project.join(".git")).unwrap();
+        assert_eq!(is_on(&project, &no_env), option);
 
-        let error = write_option(&project, top, true, "stable", &no_env).err().expect(parent);
-        assert!(error.contains("location-dependent template"), "{error}");
+        let error = write_option(&project, true, "stable", &no_env).err().expect("refused");
+        assert!(error.contains("inherited") && error.contains("does not copy or edit"), "{error}");
+        // Turning off has nothing to do unless the inherited entry has it on.
+        assert_eq!(write_option(&project, false, "stable", &no_env).is_err(), option);
+        assert_eq!(std::fs::read_to_string(top.join("mise.toml")).unwrap(), parent);
         assert_eq!(std::fs::read_to_string(project.join("mise.toml")).unwrap(), child);
     }
 }
 
 #[test]
-fn only_template_code_makes_a_template_location_dependent() {
-    let dependent = [
-        "{{ read_json(path='v.json')['v'] }}",
-        "{{ read_yaml(path='v.yaml')['v'] }}",
-        "{{ config_source }}",
-        "{{- cwd -}}",
-        "{{ env['PWD'] }}",
-        "{{ env?[ \"PWD\" ] }}",
-        "{{ get_env(name='PWD') }}",
-        "{{ 'a\\'b' ~ cwd }}",
-        "{{ '}}' ~ cwd }}",
-        "{# '#}{{ cwd }}",
-        "{% raw %}{#{% endraw %}{{ cwd }}",
-        "{% raw %}{#{%- endraw -%}{{ cwd }}",
-        "{% raw %}{#{%-endraw-%}{{ cwd }}",
-    ];
-    for template in dependent {
-        assert!(is_location_template(template), "{template}");
-    }
-    let safe = [
-        "{{ arch() }}",
-        "path:/opt/cwd",
-        "{{ 'stable' }}{# cwd #}",
-        "{# {{ read_file(path='v') }} #}{{ 'stable' }}",
-        "{{ 'cwd' }} exec",
-        "{{ \"config_root\" ~ `PWD is file` }}",
-        "{{ 'a\\' cwd' }}",
-        "{% raw %}{{ cwd }}{% endraw %}",
-        "{% if false %}{% raw %}{% endraw_extra %}{{ cwd }}{% endraw %}{% endif %}stable",
-        "{% raw %}{% endraw\u{a0}%}{{ cwd }}{% endraw %}",
-    ];
-    for template in safe {
-        assert!(!is_location_template(template), "{template}");
-    }
-}
-
-#[test]
-fn turning_on_copies_a_template_that_only_mentions_a_location_name() {
+fn the_global_configuration_is_not_an_inherited_entry() {
     let tmp = tempfile::tempdir().unwrap();
-    let (top, project) = (tmp.path(), tmp.path().join("project"));
-    let version = "{{ 'stable' }}{# cwd #}{{ '' ~ '' }}{% if 'read_file' == 'exec' %}{% endif %}{% if false %}{% raw %}{% endraw_extra %}{{ cwd }}{% endraw %}{% endif %}{% if false %}{% raw %}{% endraw\u{a0}%}{{ cwd }}{% endraw %}{% endif %}";
-    write(&top.join("mise.toml"), &format!("[tools]\nrust = \"{version}\"\n"));
-    write(&project.join("mise.toml"), "[tools]\nnode = \"24\"\n");
+    let (home, project) = (tmp.path().to_path_buf(), tmp.path().join("p"));
+    let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+    write(&home.join(".config/mise/config.toml"), "[tools]\nrust = \"1.99\"\n");
+    std::fs::create_dir(&project).unwrap();
 
-    write_option(&project, top, true, "stable", &no_env).unwrap().expect("an override");
-    assert!(is_on(&project, top, &no_env));
-    let text = std::fs::read_to_string(project.join("mise.toml")).unwrap();
-    let doc: toml::Table = toml::from_str(&text).expect(&text);
-    assert_eq!(doc["tools"]["rust"]["version"].as_str(), Some(version), "{text}");
+    write_option(&project, true, "1.99", &env).unwrap().expect("a new entry");
+    assert!(is_on(&project, &env));
 }
 
 #[test]

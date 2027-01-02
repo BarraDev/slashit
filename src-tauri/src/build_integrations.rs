@@ -151,17 +151,12 @@ fn home(env: Env) -> Option<PathBuf> {
 // ---------------------------------------------------------------- the option
 
 /// The directory whose mise configuration speaks for `dir`: the same place in
-/// the main checkout when `dir` is in a linked Git worktree, else `dir`. The
-/// second value is how far up a configuration is looked for.
-fn settings_dir(dir: &Path) -> (PathBuf, PathBuf) {
-    let own = || (dir.to_path_buf(), dir.to_path_buf());
-    let Some(top) = dir.ancestors().find(|a| a.join(".git").exists()) else {
-        return own();
-    };
-    match main_checkout(top) {
-        Some(main) => (main.join(dir.strip_prefix(top).unwrap_or(Path::new(""))), main),
-        None => (dir.to_path_buf(), top.to_path_buf()),
-    }
+/// the main checkout when `dir` is in a linked Git worktree, else `dir`.
+fn settings_dir(dir: &Path) -> PathBuf {
+    let linked = dir.ancestors().find(|a| a.join(".git").exists()).and_then(|top| {
+        Some(main_checkout(top)?.join(dir.strip_prefix(top).ok()?))
+    });
+    linked.unwrap_or_else(|| dir.to_path_buf())
 }
 
 /// The main checkout of the linked worktree at `top`, read from Git's own
@@ -273,152 +268,30 @@ fn configured_in(dir: &Path, env: Env) -> Option<(PathBuf, Item)> {
     })
 }
 
-/// The Rust entry that applies in `dir`, from the nearest configuration with one
-/// between `dir` and `top`.
-fn effective_entry(dir: &Path, top: &Path, env: Env) -> Option<Item> {
+/// Whether `file` belongs to the user's global mise configuration, which is not
+/// a parent directory's, although the home directory is a parent of most
+/// projects.
+fn is_global(file: &Path, env: Env) -> bool {
+    [dir_var(env, "MISE_CONFIG_DIR"), dir_var(env, "XDG_CONFIG_HOME"), home(env).map(|h| h.join(".config"))]
+        .into_iter()
+        .flatten()
+        .any(|global| file.starts_with(global))
+        || dir_var(env, "MISE_GLOBAL_CONFIG_FILE").is_some_and(|global| file == global)
+}
+
+/// The configuration of a parent directory of `dir` whose Rust entry mise would
+/// load there if `dir` had none, and that entry.
+fn inherited(dir: &Path, env: Env) -> Option<(PathBuf, Item)> {
     // mise selects the environment once, from where it runs, not per parent.
     let selected = OsString::from(selected_environments(dir, env));
     let env = |name: &str| if name == "MISE_ENV" { Some(selected.clone()) } else { env(name) };
-    dir.ancestors().take_while(|a| a.starts_with(top)).find_map(|a| configured_in(a, &env)).map(|(_, entry)| entry)
+    dir.ancestors().skip(1).find_map(|a| configured_in(a, &env)).filter(|(file, _)| !is_global(file, &env))
 }
 
-/// Whether the option is on for `dir`.
-fn is_on(dir: &Path, top: &Path, env: Env) -> bool {
-    effective_entry(dir, top, env).is_some_and(|entry| entry_is_on(&entry))
-}
-
-/// Names in a mise template whose result depends on the directory it is
-/// rendered for, or on the file it is written in. Relative paths given to the
-/// file functions and filters resolve from there.
-const LOCATION_NAMES: &[&str] = &[
-    "config_root", "config_source", "cwd", "PWD", "__tera_context", "exec", "read_file", "read_toml", "read_json",
-    "read_yaml", "hash_file", "file_size", "last_modified", "absolute", "canonicalize", "task_source_files",
-];
-/// mise's template tests that look a path up.
-const PATH_TESTS: &[&str] = &["dir", "file", "exists"];
-
-/// The code mise evaluates in `template`: what its tags hold, without comments,
-/// raw blocks and string literals. A literal that names an environment variable
-/// is kept.
-fn template_code(template: &str) -> String {
-    let mut code = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        rest = &rest[start..];
-        let close = match rest.get(..2) {
-            Some("{{") => "}}",
-            Some("{%") => "%}",
-            Some("{#") => {
-                rest = rest[2..].split_once("#}").map_or("", |(_, after)| after);
-                continue;
-            }
-            _ => {
-                rest = &rest[1..];
-                continue;
-            }
-        };
-        let tag = code.len();
-        let mut end = rest.len();
-        let mut chars = rest.char_indices().skip(2);
-        while let Some((at, c)) = chars.next() {
-            if rest[at..].starts_with(close) {
-                end = at + close.len();
-                break;
-            }
-            if !matches!(c, '\'' | '"' | '`') {
-                code.push(c);
-                continue;
-            }
-            let mut literal = String::new();
-            while let Some((_, next)) = chars.next() {
-                match next {
-                    '\\' => literal.extend(chars.next().map(|(_, escaped)| escaped)),
-                    _ if next == c => break,
-                    _ => literal.push(next),
-                }
-            }
-            // `env['PWD']`, `env?['PWD']` and `get_env(name='PWD')`.
-            let before: String = code[tag..].split_whitespace().collect();
-            let names_variable = before.ends_with("env[")
-                || before.ends_with("env?[")
-                || before.contains("get_env(") && before.ends_with("name=");
-            code.push(' ');
-            if names_variable {
-                code.push_str(&literal);
-                code.push(' ');
-            }
-        }
-        rest = &rest[end..];
-        if close == "%}" && code[tag..].trim_matches(|c: char| c == '-' || c.is_ascii_whitespace()) == "raw" {
-            while let Some((_, after)) = rest.split_once("{%") {
-                rest = after;
-                // Only the whole `endraw` tag closes the block. Tera takes only
-                // ASCII whitespace inside it.
-                let name = after.strip_prefix('-').unwrap_or(after).trim_ascii_start();
-                let end = name.strip_prefix("endraw").map(str::trim_ascii_start);
-                if let Some(following) = end.and_then(|end| end.strip_prefix('-').unwrap_or(end).strip_prefix("%}")) {
-                    rest = following;
-                    break;
-                }
-            }
-        }
-        code.push(' ');
-    }
-    code
-}
-
-/// Whether `value` is a template that can render differently from another
-/// directory or file.
-fn is_location_template(value: &str) -> bool {
-    let code = template_code(value);
-    let words: Vec<&str> = code.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
-    words.iter().any(|word| LOCATION_NAMES.contains(word))
-        || words.windows(2).any(|pair| matches!(pair[0], "is" | "not") && PATH_TESTS.contains(&pair[1]))
-}
-
-/// The first version or option of a Rust entry that [`is_location_template`].
-fn location_template(entry: &Item) -> Option<&str> {
-    fn in_value(value: &Value) -> Option<&str> {
-        match value {
-            Value::String(text) => Some(text.value().as_str()).filter(|text| is_location_template(text)),
-            Value::Array(values) => values.iter().find_map(in_value),
-            Value::InlineTable(table) => table.iter().find_map(|(_, value)| in_value(value)),
-            _ => None,
-        }
-    }
-    let in_table = |table| Table::iter(table).find_map(|(_, item)| location_template(item));
-    match entry {
-        Item::Value(value) => in_value(value),
-        Item::Table(table) => in_table(table),
-        Item::ArrayOfTables(tables) => tables.iter().find_map(in_table),
-        Item::None => None,
-    }
-}
-
-/// `text`, which has no Rust entry, with a copy of the one inherited from a
-/// parent directory. mise replaces an inherited entry whole, so an override has
-/// to carry its version and options.
-fn with_inherited(text: &str, entry: &Item) -> Result<String, String> {
-    // A fresh table: a copied one keeps its position in the file it came from.
-    let copy = |table: &Table| {
-        let mut new = Table::new();
-        for (key, value) in table.iter() {
-            new.insert(key, value.clone());
-        }
-        new
-    };
-    let entry = match entry {
-        Item::Table(table) => Item::Table(copy(table)),
-        Item::ArrayOfTables(tables) => Item::ArrayOfTables(tables.iter().map(copy).collect()),
-        other => other.clone(),
-    };
-    let mut doc: DocumentMut = text.parse().map_err(|e| format!("it is not valid TOML: {e}"))?;
-    doc.entry("tools")
-        .or_insert_with(|| Item::Table(Table::new()))
-        .as_table_like_mut()
-        .ok_or("its [tools] is not a table")?
-        .insert("rust", entry);
-    Ok(doc.to_string())
+/// Whether the option is on for `dir`: on its own Rust entry, else on the one it
+/// inherits.
+fn is_on(dir: &Path, env: Env) -> bool {
+    configured_in(dir, env).or_else(|| inherited(dir, env)).is_some_and(|(_, entry)| entry_is_on(&entry))
 }
 
 /// `text` with the option set to `on` on its Rust entry. Every other option,
@@ -567,8 +440,7 @@ pub fn cargo_route(dir: &Path) -> Option<CargoRoute> {
     if cfg!(windows) {
         return None;
     }
-    let (settings, top) = settings_dir(dir);
-    if !is_on(&settings, &top, &daily_env) {
+    if !is_on(&settings_dir(dir), &daily_env) {
         return None;
     }
     let route = route_from(dir, &daily_env);
@@ -586,8 +458,7 @@ fn route_from(dir: &Path, env: Env) -> Option<CargoRoute> {
     usable_shim(env)
         .or_else(|| {
             // mise reads the checkout's own configuration, not the main one.
-            let top = dir.ancestors().find(|a| a.join(".git").exists()).unwrap_or(dir);
-            wrapper_dir(env).filter(|_| is_on(dir, top, env))
+            wrapper_dir(env).filter(|_| is_on(dir, env))
         })
         .map(|dir| CargoRoute { dir })
 }
@@ -900,8 +771,8 @@ async fn list_with(path: &Path, env: Env<'_>) -> Vec<BuildIntegration> {
     if !is_rust(path) {
         return Vec::new();
     }
-    let (settings, top) = settings_dir(path);
-    let enabled = is_on(&settings, &top, env);
+    let settings = settings_dir(path);
+    let enabled = is_on(&settings, env);
     let unsupported = unsupported(env);
     let supported = unsupported.is_none();
     let mut blockers: Vec<String> = unsupported.into_iter().collect();
@@ -973,7 +844,7 @@ async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), S
     if id != MBX {
         return Err(format!("Unknown build integration: {id}"));
     }
-    let (dir, top) = settings_dir(path);
+    let dir = settings_dir(path);
     // Held until the file is saved, or put back as it was.
     let _file = lock_file(&option_file(&dir, env)).await;
     let status = list_with(path, env).await.pop().ok_or("This is not a Rust project, so mbx does not apply to it")?;
@@ -986,7 +857,7 @@ async fn set_with(path: &Path, id: &str, on: bool, env: Env<'_>) -> Result<(), S
     };
     // Held, with the lock on what is written, until this save is settled.
     let _on_disk = lock_on_disk(&option_file(&dir, env)).await?;
-    let Some(previous) = write_option(&dir, &top, on, &version, env)? else {
+    let Some(previous) = write_option(&dir, on, &version, env)? else {
         return Ok(());
     };
     // Only mise's wrapper needs this: mise adds or removes it on reshim.
@@ -1149,21 +1020,28 @@ fn option_file(dir: &Path, env: Env) -> PathBuf {
 }
 
 /// Records the option in the project's mise configuration in `dir`. `None` when
-/// there was nothing to turn off. A Rust entry inherited from a parent directory,
-/// up to `top`, is copied into `dir` and changed there, which leaves the parent's
-/// other projects as they are. Turning it on refuses an entry whose copy could
-/// mean something else in `dir`.
-fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Result<Option<Previous>, String> {
-    let inherited = match configured_in(dir, env) {
-        None => {
-            let entry = effective_entry(dir, top, env);
-            if !on && !entry.as_ref().is_some_and(entry_is_on) {
-                return Ok(None);
-            }
-            entry
+/// there was nothing to turn off. A Rust entry inherited from a parent directory
+/// is neither copied nor edited: changing it is refused.
+fn write_option(dir: &Path, on: bool, version: &str, env: Env) -> Result<Option<Previous>, String> {
+    if configured_in(dir, env).is_none() {
+        let inherited = inherited(dir, env);
+        if !on && !inherited.as_ref().is_some_and(|(_, entry)| entry_is_on(entry)) {
+            return Ok(None);
         }
-        Some(_) => None,
-    };
+        // An earlier version copied the inherited entry here and grew a mise
+        // template reader to do that safely. It reimplemented mise's own
+        // configuration semantics inside SlashIt, so it was removed on purpose.
+        // Do not rebuild it: if this case ever needs support, ask mise for the
+        // resolved configuration instead of parsing templates.
+        if let Some((owner, _)) = inherited {
+            let owner = owner.display();
+            return Err(format!(
+                "The Rust entry this project uses is inherited from {owner}. SlashIt does not copy or edit \
+                 inherited entries. Declare a Rust entry in this project's own mise configuration, or set \
+                 mr_boxington in {owner}, which owns the entry."
+            ));
+        }
+    }
     let path = option_file(dir, env);
     let describe = |e: String| format!("Could not update {}: {e}", path.display());
     let text = match std::fs::read_to_string(&path) {
@@ -1172,18 +1050,7 @@ fn write_option(dir: &Path, top: &Path, on: bool, version: &str, env: Env) -> Re
         Err(e) => return Err(describe(e.to_string())),
     };
     let current = text.as_deref().unwrap_or_default();
-    if let Some(template) = inherited.as_ref().filter(|_| on).and_then(location_template) {
-        return Err(describe(format!(
-            "the Rust entry inherited from a parent directory has the location-dependent template \"{template}\", \
-             which could resolve differently if copied here. Add a Rust entry to this project's mise configuration, \
-             then turn the integration on again."
-        )));
-    }
-    let updated = match &inherited {
-        Some(entry) => with_inherited(current, entry).and_then(|base| with_option(&base, on, version)),
-        None => with_option(current, on, version),
-    }
-    .map_err(describe)?;
+    let updated = with_option(current, on, version).map_err(describe)?;
     let staged = slashit_durable_fs::stage(&path, updated.as_bytes(), slashit_durable_fs::Permissions::Preserve)
         .map_err(|e| describe(e.to_string()))?;
     // Locked before it is published, so the new file is never there unlocked.

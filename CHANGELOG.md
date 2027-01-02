@@ -16,7 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   declared in mise, and `mbx setup` run once to cover every task checkout. It
   cannot be turned on where it would not take effect, and the setting says why:
   for example when `build.target-dir` keeps build output in the checkout. It is
-  not supported on Windows.
+  not supported on Windows. SlashIt does not copy or edit a Rust entry the
+  project inherits from a parent directory: changing the setting is then
+  refused.
 - The Apply summary in PR Comment Review shows how long the Apply and each fix
   agent run took. An Apply that completes but holds the requested Auto-push now
   says so. The summary does not yet record validation commands and their results
