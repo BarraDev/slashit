@@ -42,6 +42,7 @@ use crate::failure_record;
 use crate::ports::{self, ReservedPort};
 use crate::process::{self, OwnedProcess, ProcessHistory, ProcessInfo};
 use crate::state::StateRoot;
+use crate::web_process::{Capture, Deaths};
 use crate::{DEV_URL_PREFIX, ROOT_ELEMENT};
 
 // The three constants below are not independent per-stage caps: they only
@@ -143,6 +144,37 @@ fn renderer_was_lost(liveness: &Value) -> bool {
     })
 }
 
+/// How the session's web processes ended. Reading a core dump blocks.
+async fn deaths(capture: Option<Arc<Capture>>, dir: &Path, prefix: &str) -> Deaths {
+    let (dir, prefix) = (dir.to_path_buf(), prefix.to_string());
+    let read = tokio::task::spawn_blocking(move || {
+        capture.map(|capture| capture.deaths(&dir, &prefix))
+    })
+    .await;
+    match read {
+        Ok(Some(deaths)) => deaths,
+        other => Deaths {
+            records: Vec::new(),
+            summary: match other {
+                Err(error) => format!("\n  web process capture failed: {error}"),
+                _ => String::new(),
+            },
+            pids: HashSet::new(),
+        },
+    }
+}
+
+/// Whether a process is gone and nothing observed how it ended.
+fn unexplained_exit(liveness: &Value, deaths: &Deaths) -> bool {
+    any_process(liveness, |p| {
+        p["state"] == "gone"
+            && !p["pid"]
+                .as_i64()
+                .and_then(|pid| i32::try_from(pid).ok())
+                .is_some_and(|pid| deaths.pids.contains(&pid))
+    })
+}
+
 /// The renderer losses the application logged since the `seen` lines. It asks
 /// its backend for counts before writing one, so a known loss is waited for.
 async fn renderer_terminations(log: &Path, seen: &HashSet<String>, expected: bool) -> Vec<Value> {
@@ -177,6 +209,8 @@ pub struct Session {
     renderer_log: PathBuf,
     renderer_events_seen: HashSet<String>,
     captured: bool,
+    /// Traces the web processes, to say how one died.
+    web_processes: Option<Arc<Capture>>,
 }
 
 impl Session {
@@ -257,6 +291,7 @@ impl Session {
         trace.milestones.push("provider and native driver ready");
         let pgid = provider.process.pgid();
         trace.sampler = Some(sample(Arc::clone(&trace.history), pgid, process::group));
+        trace.web_processes = Some(Arc::new(Capture::start(pgid, log_path.to_path_buf())));
         let provider = trace.provider.insert(provider);
         let driver = provider
             .create_session(
@@ -435,7 +470,8 @@ impl Session {
             unknowns.push("events_and_backend_calls");
         }
 
-        if any_process(&liveness.after, |p| p["state"] == "gone") {
+        let deaths = deaths(self.web_processes.clone(), &dir, &prefix).await;
+        if unexplained_exit(&liveness.after, &deaths) {
             unknowns.extend(["exit_status_of_gone_processes", "core_dump_and_kernel_log"]);
         }
         let renderer_lost = renderer_was_lost(&liveness.after);
@@ -466,6 +502,7 @@ impl Session {
             "processes": liveness.before,
             "processes_changed_during_capture": liveness.changes,
             "renderer_terminations": terminations,
+            "web_process_deaths": deaths.records,
             "provider_exit": provider_exit,
             "driver_output_tail": log.ok().map(|log| failure_record::log_markers(&log)),
             "environment": failure_record::environment(),
@@ -483,7 +520,7 @@ impl Session {
                 eprintln!("[acceptance] could not write the driver responses: {write}");
             }
         }
-        format!("{notes}\n  diagnostics: {record_note}")
+        format!("{notes}\n  diagnostics: {record_note}{}", deaths.summary)
     }
 
     /// Where this session's provider and native-driver output went.
@@ -546,6 +583,7 @@ struct StartTrace {
     /// application mounted is still known.
     history: Arc<Mutex<ProcessHistory>>,
     sampler: Option<tokio::task::JoinHandle<()>>,
+    web_processes: Option<Arc<Capture>>,
     config_home: PathBuf,
     renderer_log: PathBuf,
     renderer_events_seen: HashSet<String>,
@@ -560,6 +598,7 @@ impl StartTrace {
             driver: None,
             history: Arc::default(),
             sampler: None,
+            web_processes: None,
             config_home: PathBuf::new(),
             renderer_log: PathBuf::new(),
             renderer_events_seen: HashSet::new(),
@@ -587,6 +626,7 @@ impl StartTrace {
             renderer_log: PathBuf::new(),
             renderer_events_seen: HashSet::new(),
             captured: false,
+            web_processes: self.web_processes,
         }
     }
 
@@ -689,7 +729,8 @@ impl StartTrace {
 
         let liveness = processes.unwrap_or_else(|| json!([]));
         let mut unknowns = vec!["page_state", "events_and_backend_calls"];
-        if any_process(&liveness, |p| p["state"] == "gone") {
+        let deaths = deaths(self.web_processes.clone(), dir, &prefix).await;
+        if unexplained_exit(&liveness, &deaths) {
             unknowns.extend(["exit_status_of_gone_processes", "core_dump_and_kernel_log"]);
         }
         let terminations = renderer_terminations(
@@ -710,6 +751,7 @@ impl StartTrace {
             "stages": failure_record::stage_log(),
             "processes": liveness,
             "renderer_terminations": terminations,
+            "web_process_deaths": deaths.records,
             "provider_exit": exit_status.flatten()
                 .map(|status| json!({ "code": status.code(), "signal": status.signal() })),
             "driver_output_tail": failure_record::log_markers(&log_tail),
@@ -733,7 +775,10 @@ impl StartTrace {
             &record_path,
             failure_record::write_session_record(&record_path, &record),
         );
-        format!("{report_note}, {summary_note}, {record_note}")
+        format!(
+            "{report_note}, {summary_note}, {record_note}{}",
+            deaths.summary
+        )
     }
 }
 

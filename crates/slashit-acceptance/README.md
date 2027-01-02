@@ -73,6 +73,7 @@ The journeys also need `tauri-driver` on `PATH` and a `WebKitWebDriver`. The
 provider is installed with `cargo install tauri-driver --version "^2" --locked`;
 on Debian and Ubuntu the native driver is `apt install webkit2gtk-driver`.
 The renderer-loss journey also needs `xdotool`, to find the native notice.
+`gdb` is optional: with it, a crashed web process's failure record has a stack.
 
 > **Rebuild after any ordinary cargo command that touches `slashit-ui`.**
 > `cargo build`, `cargo test -p slashit-ui` and `cargo clippy` all write
@@ -118,7 +119,9 @@ Publication policy: the CI failure artifact is an allowlist of
 `*/conversation-diagnostics.json`, `*/failure-summary.json` and
 `*/*-failure-diagnostics.json` only. Page source, screenshots, native driver
 status, URLs, window titles, provider logs, prompts and model answers stay on
-the runner and are not uploaded.
+the runner and are not uploaded. One exception: the session record's
+`web_process_deaths` quotes at most 20 filtered lines of the provider log, each
+with paths hidden and cut to 240 bytes.
 
 #### Failure records for every journey
 
@@ -159,7 +162,26 @@ outcome, and error counts. `driver_output_tail` counts failure markers in the
 provider log. `renderer_terminations` holds the reason and backend counts the
 application logged for a lost renderer. `unknowns` names what could not be established; for example the
 exit status of a process that is gone is not readable, because the harness is
-not its parent (unless it was observed as a zombie), and no core dump or kernel log is collected.
+not its parent (unless it was observed as a zombie), and the kernel log is not read (CI prints the matching lines of `dmesg` in the
+job log when a shard fails).
+
+`web_process_deaths` says how each web process of the session ended
+(`src/web_process.rs`). The harness traces them with `ptrace` from their start,
+which needs no privilege because it is their ancestor, so the record has the
+terminating signal or exit code, `SIGKILL` included. It also has the last fault
+signals received, the crashing thread's frames as function and module names
+with offsets, and the lines of stderr that name the process or look like a
+crash, with paths hidden. The same text is printed in the test output. Tracing
+pauses a process briefly at each signal, so it can shift the timing of a race,
+and a process that ends within 50 ms of starting can be missed.
+
+The stack needs a core dump: a file at an absolute `core_pattern`, which CI
+sets, or one stored by `systemd-coredump`, and `gdb` to read it. The runner
+raises `ulimit -c`. Without a core the record says why. The full stack
+(`*-web-process-<pid>-stack.txt`), the stderr of the whole process tree over the
+process's life (`*-stderr.txt`) and, with `systemd-coredump`, the core itself
+stay local in the failed run's directory. A core is a copy of the process's
+memory and is never uploaded.
 
 The probe is installed after mount and again by `ui::visible` and `ui::invoke`,
 so it restarts after a page reload. What it held when the page was left is kept

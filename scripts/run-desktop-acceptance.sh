@@ -78,6 +78,11 @@ prepare_timing_index() {
   : >"$SLASHIT_ACCEPTANCE_TIMING_FILE"
 }
 
+# A crashing process leaves a core, from which the harness reads its stack
+# (src/web_process.rs). Where the limit cannot be raised there is none, and the
+# failure record says so.
+ulimit -c unlimited 2>/dev/null || true
+
 manifest=crates/slashit-acceptance/shard-manifest.txt
 
 visible=0

@@ -57,6 +57,7 @@ pub mod card_diagnostics;
 pub mod diagnostics;
 pub mod failure_record;
 pub mod ports;
+pub mod renderer_log;
 pub mod ui;
 pub mod wasm_names;
 
@@ -80,6 +81,8 @@ pub mod fixture;
 pub mod process;
 #[cfg(target_os = "linux")]
 pub mod state;
+#[cfg(target_os = "linux")]
+pub mod web_process;
 
 #[cfg(target_os = "linux")]
 pub use context::{Environment, TestContext};

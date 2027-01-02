@@ -17,6 +17,7 @@ use super::human_review::{approve_and_open_the_pull_request, install_fakes, pers
 use super::task_runs::create_task;
 use slashit_acceptance::fake_gh::FakeGh;
 use slashit_acceptance::process::{self, ProcessInfo};
+use slashit_acceptance::renderer_log::{self, RendererLog};
 
 const NEW_TERMINAL: &str = "[data-testid=\"new-terminal-button\"]";
 const CLOSE_TERMINAL: &str = "[data-testid=\"terminal-close\"]";
@@ -54,7 +55,7 @@ struct Effects {
     task_statuses: [String; 2],
 }
 
-struct Work<'a> {
+struct Work {
     agent: FakeAgent,
     gh: FakeGh,
     repository: GitFixture,
@@ -63,7 +64,6 @@ struct Work<'a> {
     data_home: PathBuf,
     starts: PathBuf,
     pushes: PathBuf,
-    context: &'a TestContext,
 }
 
 async fn journey(context: &TestContext) -> Result<()> {
@@ -96,7 +96,6 @@ async fn journey(context: &TestContext) -> Result<()> {
         data_home: context.state().data_home(),
         starts,
         pushes,
-        context,
     };
     let session = context.start_session("renderer-loss").await?;
     let outcome = lose_the_renderer_twice(session.driver(), &work).await;
@@ -105,7 +104,7 @@ async fn journey(context: &TestContext) -> Result<()> {
     context.close_session_with(session, "renderer-loss", outcome).await
 }
 
-async fn lose_the_renderer_twice(driver: &WebDriver, work: &Work<'_>) -> Result<()> {
+async fn lose_the_renderer_twice(driver: &WebDriver, work: &Work) -> Result<()> {
     // --- Actions a replay would repeat --------------------------------------
     // Every run blocks in this session; these are let go as they appear.
     let release_runs = async {
@@ -129,7 +128,7 @@ async fn lose_the_renderer_twice(driver: &WebDriver, work: &Work<'_>) -> Result<
     match released? {}
 }
 
-async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: ExecutedTask) -> Result<()> {
+async fn live_work_then_losses(driver: &WebDriver, work: &Work, executed: ExecutedTask) -> Result<()> {
     let project_id = &executed.project_id;
     // --- Live work ----------------------------------------------------------
     let (task_id, title) = create_task(driver, project_id, "Renderer loss", &[]).await?;
@@ -200,9 +199,15 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
         bail!("the first loss was not answered with a reload: {}", events[0]);
     }
     let replacement = await_renderer(work, Some(&renderer)).await?;
-    await_attached(work, &session_id, Some(&attached))
-        .await
-        .context("the reload brought back no page that attached to the terminal")?;
+    if let Err(error) = await_attached(work, &session_id, Some(&attached)).await {
+        // A replacement that died cannot attach, however long the wait.
+        return Err(error.context(format!(
+            "the reload brought back no page that attached to the terminal; \
+             renderer log: {:?}; web processes now: {:?}",
+            losses(work),
+            renderers(work),
+        )));
+    }
     // Past the reload's deadline: a frontend that was not reported ready would
     // have raised the notice by now.
     tokio::time::sleep(PAST_RELOAD_TIMEOUT.saturating_sub(lost_at.elapsed())).await;
@@ -238,16 +243,16 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
         tokio::time::sleep(POLL).await;
     }
     assert_unchanged(work, &executed, tasks, &before, agent_pid, shell_pid)?;
-    let events = losses(work)?;
-    if events.len() != 2 {
-        bail!("expected two recorded losses, found {events:?}");
+    let log = losses(work);
+    if log.events.len() != 2 || !log.problems.is_empty() {
+        bail!("expected two recorded losses and nothing unreadable, found {log:?}");
     }
     Ok(())
 }
 
 /// When a page last attached to the terminal, as the backend persisted it.
 /// Waits for a value other than `previous`.
-async fn await_attached(work: &Work<'_>, session_id: &str, previous: Option<&str>) -> Result<String> {
+async fn await_attached(work: &Work, session_id: &str, previous: Option<&str>) -> Result<String> {
     let started = Instant::now();
     loop {
         let mut files = Vec::new();
@@ -270,7 +275,7 @@ async fn await_attached(work: &Work<'_>, session_id: &str, previous: Option<&str
     }
 }
 
-fn effects(work: &Work<'_>, executed: &ExecutedTask, tasks: [&str; 2]) -> Result<Effects> {
+fn effects(work: &Work, executed: &ExecutedTask, tasks: [&str; 2]) -> Result<Effects> {
     let branch = work
         .gh
         .invocations()?
@@ -336,7 +341,7 @@ fn unless_vanished<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> 
 }
 
 fn assert_unchanged(
-    work: &Work<'_>,
+    work: &Work,
     executed: &ExecutedTask,
     tasks: [&str; 2],
     before: &Effects,
@@ -358,7 +363,7 @@ fn assert_unchanged(
 
 /// The web processes of this journey's application, found by its own private
 /// configuration directory, so no other instance's process can match.
-fn renderers(work: &Work<'_>) -> Vec<ProcessInfo> {
+fn renderers(work: &Work) -> Vec<ProcessInfo> {
     // No process group is negative, so only the environment can match.
     let mut found = process::snapshot(-1, &work.config_home);
     found.retain(|p| p.role == "renderer" && p.state != 'Z');
@@ -366,7 +371,7 @@ fn renderers(work: &Work<'_>) -> Vec<ProcessInfo> {
 }
 
 /// Waits for exactly one web process that is not `previous`.
-async fn await_renderer(work: &Work<'_>, previous: Option<&ProcessInfo>) -> Result<ProcessInfo> {
+async fn await_renderer(work: &Work, previous: Option<&ProcessInfo>) -> Result<ProcessInfo> {
     let started = Instant::now();
     loop {
         let found = renderers(work);
@@ -383,7 +388,7 @@ async fn await_renderer(work: &Work<'_>, previous: Option<&ProcessInfo>) -> Resu
 }
 
 /// Waits for the application to have no web process at all.
-async fn await_no_renderer(work: &Work<'_>) -> Result<()> {
+async fn await_no_renderer(work: &Work) -> Result<()> {
     let started = Instant::now();
     while let Err(present) = assert_no_renderer(work) {
         if started.elapsed() > ui::ELEMENT_TIMEOUT {
@@ -394,7 +399,7 @@ async fn await_no_renderer(work: &Work<'_>) -> Result<()> {
     Ok(())
 }
 
-fn assert_no_renderer(work: &Work<'_>) -> Result<()> {
+fn assert_no_renderer(work: &Work) -> Result<()> {
     let found = renderers(work);
     if !found.is_empty() {
         bail!("expected no web process after the second loss, found {found:?}");
@@ -414,24 +419,20 @@ fn kill_renderer(renderer: &ProcessInfo) -> Result<()> {
 }
 
 /// What the application recorded in its renderer log.
-fn losses(work: &Work<'_>) -> Result<Vec<Value>> {
-    let log = work.context.state().data_home().join("slashit-app/logs/renderer.jsonl");
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .lines()
-        .map(|line| serde_json::from_str(line).context("a renderer log line is not JSON"))
-        .collect()
+fn losses(work: &Work) -> RendererLog {
+    renderer_log::read(&work.data_home.join("slashit-app/logs/renderer.jsonl"))
 }
 
-async fn await_losses(work: &Work<'_>, count: usize) -> Result<Vec<Value>> {
+/// Waits for `count` readable events. A line still being written is not one yet.
+async fn await_losses(work: &Work, count: usize) -> Result<Vec<Value>> {
     let started = Instant::now();
     loop {
-        let events = losses(work)?;
-        if events.len() >= count {
-            return Ok(events);
+        let log = losses(work);
+        if log.events.len() >= count {
+            return Ok(log.events);
         }
         if started.elapsed() > ui::ELEMENT_TIMEOUT {
-            bail!("expected {count} recorded renderer losses, found {events:?}");
+            bail!("expected {count} recorded renderer losses, found {log:?}");
         }
         tokio::time::sleep(POLL).await;
     }
