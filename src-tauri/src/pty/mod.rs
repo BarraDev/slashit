@@ -3,7 +3,7 @@ pub mod manager;
 pub mod commands;
 pub mod store;
 #[cfg(unix)]
-mod terminal_env;
+pub(crate) mod terminal_env;
 
 pub use manager::PtyState;
 pub use commands::*;

@@ -304,6 +304,14 @@ pub fn spawn_pty_session(
         set_default_cwd(&mut cmd);
     }
     println!("[PTY Manager] Step 5: ✓ Working directory set");
+    // Last, because the route depends on the directory the shell starts in.
+    #[cfg(unix)]
+    if let Some(route) = cmd.get_cwd().and_then(|cwd| crate::build_integrations::cargo_route(cwd.as_ref())) {
+        let files = crate::agents::runner::private_run_dir()
+            .ok_or("Failed to prepare the terminal's Cargo route: no private directory")?;
+        crate::build_integrations::route_terminal(&mut cmd, &route, &files)
+            .map_err(|e| format!("Failed to prepare the terminal's Cargo route: {e}"))?;
+    }
 
 
     

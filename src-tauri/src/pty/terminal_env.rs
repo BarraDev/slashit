@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// What the terminal child's environment does to one XDG variable.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum XdgChange {
+pub(crate) enum XdgChange {
     Set(OsString),
     Unset,
 }
@@ -41,7 +41,7 @@ const VARIABLES: [(&str, &str); 4] = [
 ///
 /// The redirect is active when the launcher's `XDG_STATE_HOME` is absolute and
 /// differs from `$HOME/.local/state`. Any other value passes through unchanged.
-pub(super) fn terminal_xdg_changes(
+pub(crate) fn terminal_xdg_changes(
     get: impl Fn(&str) -> Option<OsString>,
     home: &Path,
 ) -> Vec<(&'static str, XdgChange)> {

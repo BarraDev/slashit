@@ -677,6 +677,12 @@ fn isolated_settings_with(
     if let Some((name, value)) = instruction_env {
         env.insert(name.to_string(), value.into());
     }
+    // Only when SlashIt set one (see `route_cargo`): the project's own `env`
+    // block must not replace it.
+    let route_file = child_value(ROUTE_FILE_ENV);
+    if !route_file.is_empty() {
+        env.insert(ROUTE_FILE_ENV.to_string(), route_file.into());
+    }
     let mut settings = serde_json::Map::new();
     settings.insert("disableAllHooks".to_string(), true.into());
     settings.insert("autoMemoryEnabled".to_string(), false.into());
@@ -792,7 +798,7 @@ fn prompt_file_dir_from(
 /// The owner-only directory for per-run files that hold credentials or
 /// instructions: the directory chosen by [`prompt_file_dir_from`], created with
 /// mode `0700`. `None` when no directory can be chosen or created.
-fn private_run_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn private_run_dir() -> Option<std::path::PathBuf> {
     let dir = prompt_file_dir_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), dirs::data_local_dir())?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -851,6 +857,54 @@ impl AppendPromptFile {
     fn path(&self) -> &std::path::Path {
         &self.0
     }
+}
+
+/// Names a file Claude Code sources before each Bash command.
+const ROUTE_FILE_ENV: &str = "CLAUDE_ENV_FILE";
+
+/// Routes the run's plain Cargo through mbx when the project of `working_dir`
+/// turned that on (see `build_integrations`). PATH alone is not enough: Claude
+/// Code takes its Bash environment from the user's shell startup files, which can
+/// put another `cargo` first. The returned file puts the route first again before
+/// each command, and must outlive the run.
+fn route_cargo(
+    working_dir: &std::path::Path,
+    child_env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<Option<tempfile::TempPath>, String> {
+    let Some(route) = crate::build_integrations::cargo_route(working_dir) else {
+        return Ok(None);
+    };
+    route.apply(child_env);
+    #[cfg(unix)]
+    if let Some(script) = route.posix_reassert() {
+        let file = AppendPromptFile::create(&script)?.0;
+        child_env.push((ROUTE_FILE_ENV.into(), file.as_os_str().to_os_string()));
+        return Ok(Some(file));
+    }
+    Ok(None)
+}
+
+/// Starts `program` as an isolated Claude run in `dir`, for tests outside this
+/// module.
+#[cfg(all(test, unix))]
+pub(crate) async fn start_stub_in(program: &std::path::Path, dir: &std::path::Path) -> ClaudeRunner {
+    let config = ClaudeRunConfig {
+        prompt: "p".to_string(),
+        working_dir: dir.to_string_lossy().into_owned(),
+        tools: ToolAccess::Full { auto_approve: Vec::new(), permission_mode: None, denied_tools: Vec::new() },
+        max_turns: None,
+        max_budget_usd: None,
+        session_id: None,
+        resume_session: None,
+        model: None,
+        system_prompt: None,
+        append_system_prompt: None,
+        disable_mcp: true,
+        additional_dirs: Vec::new(),
+        isolate_customizations: true,
+        json_schema: None,
+    };
+    ClaudeRunner::start_program(program, config).await.expect("the stub starts")
 }
 
 /// Instruction files that Claude Code reads from each directory above the
@@ -1431,7 +1485,9 @@ impl ClaudeRunner {
         let mut cmd = Command::new(program);
 
         // Start from an empty environment; see `provider_env` for what is kept.
-        let child_env = provider_env(std::env::vars_os());
+        let mut child_env = provider_env(std::env::vars_os());
+        let route_file = route_cargo(std::path::Path::new(&config.working_dir), &mut child_env)
+            .map_err(LaunchError::before_spawn)?;
         let instruction_env = additional_dirs_instruction_env(&config);
         // Written before anything else is marked or spawned. If it cannot be
         // written securely the run does not start, and no file is left behind.
@@ -1471,7 +1527,7 @@ impl ClaudeRunner {
         // `process_tree::start`), so ending the run ends the tools it started.
         // The held files are read by the child, so they are deleted only once
         // its tree is confirmed ended.
-        let held: Box<dyn Send> = Box::new((settings_file, prompt_file));
+        let held: Box<dyn Send> = Box::new((settings_file, prompt_file, route_file));
         let launched = match launch_supervised(&mut cmd, lease.as_ref(), held, start_tree, register) {
             Ok(launched) => launched,
             Err(LaunchFailure::LeaseNotMarked(error)) => {

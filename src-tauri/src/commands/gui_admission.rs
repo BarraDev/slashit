@@ -89,6 +89,7 @@ const READ_ONLY: &[&str] = &[
     "get_storage_usage",
     "get_new_work_pause",
     "get_project_readiness",
+    "get_build_integrations",
     "check_worktree_exists",
     "get_unconfirmed_pr_repository",
     "get_task_run",

@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- A Rust project's Repository settings now list build integrations, with one
+  entry: mbx (mr-boxington), off by default. Turning it on records
+  `mr_boxington = true` on the Rust tool in the project's mise configuration,
+  and every agent run and terminal SlashIt starts for the project then runs
+  plain `cargo` through mbx. It needs mise and mbx installed, `mr-boxington`
+  declared in mise, and `mbx setup` run once to cover every task checkout. It
+  cannot be turned on where it would not take effect, and the setting says why:
+  for example when `build.target-dir` keeps build output in the checkout. It is
+  not supported on Windows. SlashIt does not copy or edit a Rust entry the
+  project inherits from a parent directory: changing the setting is then
+  refused.
 - The Apply summary in PR Comment Review shows how long the Apply and each fix
   agent run took. An Apply that completes but holds the requested Auto-push now
   says so. The summary does not yet record validation commands and their results

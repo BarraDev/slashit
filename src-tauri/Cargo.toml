@@ -45,6 +45,9 @@ directories = "5"
 # `GetDiskFreeSpaceExW` on Windows.
 fs4 = "1.1"
 toml = "0.8"
+# Edits the project's own mise configuration in place, keeping its comments and
+# layout (`build_integrations`).
+toml_edit = "0.25.5"
 portable-pty = "0.8"
 futures = "0.3"
 which = "8.0.0"
