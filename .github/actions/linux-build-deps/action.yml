@@ -30,7 +30,9 @@ runs:
           # hosted runners have none -- and dbus its private session bus
           # (scripts/run-desktop-acceptance.sh). xdotool finds a native dialog
           # on that display, which WebDriver cannot see.
-          packages+=(webkit2gtk-driver xvfb dbus xdotool)
+          # gdb reads the stack of a web process that crashed
+          # (crates/slashit-acceptance/src/web_process.rs).
+          packages+=(webkit2gtk-driver xvfb dbus xdotool gdb)
         fi
         sudo apt-get update
         sudo apt-get install -y "${packages[@]}"

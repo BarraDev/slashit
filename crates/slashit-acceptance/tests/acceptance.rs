@@ -228,6 +228,25 @@ async fn an_ineffective_click_records_what_the_pointer_hit() {
 }
 
 /// The session is dropped rather than closed, as a journey's `?` drops it.
+/// Waits for the harness to be tracing `pid`, which is when it can say how the
+/// process ended.
+async fn await_traced(pid: i32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+        if status
+            .lines()
+            .any(|line| line.starts_with("TracerPid:") && !line.ends_with("\t0"))
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("the web process {pid} is not traced");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_renderer_is_recorded_when_the_session_is_dropped() {
     let context = TestContext::new("control_renderer_loss").expect("harness setup");
@@ -238,6 +257,7 @@ async fn a_lost_renderer_is_recorded_when_the_session_is_dropped() {
             .into_iter()
             .find(|p| p.role == "renderer")
             .context("the session has no renderer process")?;
+        await_traced(renderer.pid).await?;
         // SAFETY: the pid was just read from this session's own process group.
         if unsafe { libc::kill(renderer.pid, libc::SIGKILL) } != 0 {
             bail!("could not kill the session's renderer");
@@ -258,6 +278,11 @@ async fn a_lost_renderer_is_recorded_when_the_session_is_dropped() {
             })
         });
         expect(&record, "the lost renderer", lost)?;
+        let killed = record["web_process_deaths"].as_array().is_some_and(|all| {
+            all.iter()
+                .any(|d| d["pid"] == renderer.pid && d["end"]["signal"] == "SIGKILL")
+        });
+        expect(&record, "the signal that killed it", killed)?;
         let others_live = record["processes"].as_array().is_some_and(|all| {
             all.iter().any(|p| p["role"] == "application" && p["state"] == "alive")
         });

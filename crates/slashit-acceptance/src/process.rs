@@ -280,6 +280,12 @@ pub fn group(pgid: i32) -> Vec<ProcessInfo> {
     keep_known(scan(|group, _| group == pgid))
 }
 
+/// When the process `pid` started, which tells it apart from a later one.
+pub fn snapshot_of(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(parse_stat(&stat)?.0.started)
+}
+
 /// The renderers in the group `pgid`. Cheap enough to sample while a session
 /// runs.
 pub fn renderers(pgid: i32) -> Vec<ProcessInfo> {

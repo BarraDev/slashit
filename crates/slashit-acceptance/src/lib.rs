@@ -81,6 +81,8 @@ pub mod fixture;
 pub mod process;
 #[cfg(target_os = "linux")]
 pub mod state;
+#[cfg(target_os = "linux")]
+pub mod web_process;
 
 #[cfg(target_os = "linux")]
 pub use context::{Environment, TestContext};
