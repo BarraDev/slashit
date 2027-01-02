@@ -212,17 +212,50 @@ fn selected_environments(dir: &Path, env: Env) -> String {
         return value.into_string().unwrap_or_default();
     }
     let home = home(env);
-    let listed = dir
+    let files = dir
         .ancestors()
         .take_while(|a| home.as_deref() != Some(*a))
-        .flat_map(|a| MISERC_FILES.iter().map(move |name| a.join(name)))
-        .find_map(|path| {
-            let doc: DocumentMut = std::fs::read_to_string(path).ok()?.parse().ok()?;
-            let names = doc.get("env")?.as_array()?;
-            // mise drops a name that is a path.
-            Some(names.iter().filter_map(Value::as_str).filter(|n| !n.contains(['/', '\\'])).collect::<Vec<_>>().join(","))
-        });
-    listed.unwrap_or_default()
+        .flat_map(|a| MISERC_FILES.iter().map(move |name| a.join(name)));
+    // mise drops a name that is a path.
+    miserc_list(files, "env")
+        .map(|names| names.into_iter().filter(|n| !n.contains(['/', '\\'])).collect::<Vec<_>>().join(","))
+        .unwrap_or_default()
+}
+
+/// The strings of the `key` array in the first of `files` that has one.
+fn miserc_list(mut files: impl Iterator<Item = PathBuf>, key: &str) -> Option<Vec<String>> {
+    files.find_map(|path| {
+        let doc: DocumentMut = std::fs::read_to_string(path).ok()?.parse().ok()?;
+        let values = doc.get(key)?.as_array()?;
+        Some(values.iter().filter_map(Value::as_str).map(str::to_string).collect())
+    })
+}
+
+/// The directories mise loads no configuration from, nor from above them:
+/// `MISE_CEILING_PATHS` whenever it is set, else the `ceiling_paths` of the
+/// nearest miserc, the one in mise's configuration directory last.
+fn ceilings(dir: &Path, env: Env) -> Vec<PathBuf> {
+    let listed: Vec<PathBuf> = match env("MISE_CEILING_PATHS") {
+        Some(value) => std::env::split_paths(&value).collect(),
+        None => {
+            let global = dir_var(env, "MISE_CONFIG_DIR")
+                .or_else(|| dir_var(env, "XDG_CONFIG_HOME").map(|d| d.join("mise")))
+                .or_else(|| home(env).map(|h| h.join(".config/mise")));
+            let files = dir
+                .ancestors()
+                .flat_map(|a| MISERC_FILES.iter().map(move |name| a.join(name)))
+                .chain(global.map(|d| d.join("miserc.toml")));
+            miserc_list(files, "ceiling_paths").unwrap_or_default().into_iter().map(PathBuf::from).collect()
+        }
+    };
+    let home = home(env);
+    listed
+        .into_iter()
+        .map(|path| match (path.strip_prefix("~"), &home) {
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => path,
+        })
+        .collect()
 }
 
 /// The mise configuration files of `dir` that may exist, highest precedence
@@ -262,7 +295,12 @@ fn mise_files(dir: &Path, env: Env) -> Vec<PathBuf> {
 /// The mise configuration in `dir` whose Rust entry mise loads, and that entry.
 /// A file that does not parse is skipped: mise itself reports it.
 fn configured_in(dir: &Path, env: Env) -> Option<(PathBuf, Item)> {
-    mise_files(dir, env).into_iter().find_map(|path| {
+    first_rust_entry(mise_files(dir, env).into_iter())
+}
+
+/// The first of `files` that has a Rust entry, and that entry.
+fn first_rust_entry(mut files: impl Iterator<Item = PathBuf>) -> Option<(PathBuf, Item)> {
+    files.find_map(|path| {
         let doc: DocumentMut = std::fs::read_to_string(&path).ok()?.parse().ok()?;
         rust_entry(&doc).map(|entry| (path, entry.clone()))
     })
@@ -272,20 +310,31 @@ fn configured_in(dir: &Path, env: Env) -> Option<(PathBuf, Item)> {
 /// a parent directory's, although the home directory is a parent of most
 /// projects.
 fn is_global(file: &Path, env: Env) -> bool {
-    [dir_var(env, "MISE_CONFIG_DIR"), dir_var(env, "XDG_CONFIG_HOME"), home(env).map(|h| h.join(".config"))]
-        .into_iter()
-        .flatten()
-        .any(|global| file.starts_with(global))
-        || dir_var(env, "MISE_GLOBAL_CONFIG_FILE").is_some_and(|global| file == global)
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    [
+        dir_var(env, "MISE_CONFIG_DIR"),
+        dir_var(env, "XDG_CONFIG_HOME").map(|d| d.join("mise")),
+        home(env).map(|h| h.join(".config/mise")),
+        dir_var(env, "MISE_GLOBAL_CONFIG_FILE"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|global| file.starts_with(&global) || real(file).starts_with(real(&global)))
 }
 
 /// The configuration of a parent directory of `dir` whose Rust entry mise would
 /// load there if `dir` had none, and that entry.
 fn inherited(dir: &Path, env: Env) -> Option<(PathBuf, Item)> {
+    // mise walks up from its working directory, which has no symlinks left.
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     // mise selects the environment once, from where it runs, not per parent.
-    let selected = OsString::from(selected_environments(dir, env));
+    let selected = OsString::from(selected_environments(&dir, env));
+    let ceilings = ceilings(&dir, env);
     let env = |name: &str| if name == "MISE_ENV" { Some(selected.clone()) } else { env(name) };
-    dir.ancestors().skip(1).find_map(|a| configured_in(a, &env)).filter(|(file, _)| !is_global(file, &env))
+    dir.ancestors()
+        .take_while(|a| !ceilings.iter().any(|ceiling| ceiling == a))
+        .skip(1)
+        .find_map(|a| first_rust_entry(mise_files(a, &env).into_iter().filter(|file| !is_global(file, &env))))
 }
 
 /// Whether the option is on for `dir`: on its own Rust entry, else on the one it

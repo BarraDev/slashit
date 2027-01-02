@@ -274,6 +274,87 @@ fn the_global_configuration_is_not_an_inherited_entry() {
 }
 
 #[test]
+fn a_parent_under_the_config_home_but_outside_mises_directory_is_inherited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let xdg = home.join("xdg");
+    let env = |name: &str| match name {
+        "HOME" => Some(home.clone().into_os_string()),
+        "XDG_CONFIG_HOME" => Some(xdg.clone().into_os_string()),
+        _ => None,
+    };
+    for parent in [home.join(".config/work"), xdg.join("work")] {
+        let project = parent.join("repo");
+        write(&parent.join("mise.toml"), "[tools]\nrust = \"1.99\"\n");
+        std::fs::create_dir_all(&project).unwrap();
+
+        assert_eq!(inherited(&project, &env).unwrap().0, parent.join("mise.toml"));
+        assert!(write_option(&project, true, "stable", &env).is_err());
+        assert!(!project.join("mise.toml").exists());
+    }
+}
+
+#[test]
+fn a_global_file_does_not_end_the_search_for_an_inherited_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let (mid, project) = (home.join("mid"), home.join("mid/repo"));
+    let env = |name: &str| match name {
+        "HOME" => Some(home.clone().into_os_string()),
+        "MISE_GLOBAL_CONFIG_FILE" => Some(mid.join("mise.toml").into_os_string()),
+        _ => None,
+    };
+    let entry = "[tools]\nrust = \"1.99\"\n";
+    std::fs::create_dir_all(&project).unwrap();
+    // A local file of the mise directory outranks `~/mise.toml`.
+    write(&home.join(".config/mise/config.local.toml"), entry);
+    write(&mid.join("mise.toml"), entry);
+    assert!(inherited(&project, &env).is_none());
+
+    write(&home.join("mise.toml"), entry);
+    assert_eq!(inherited(&project, &env).unwrap().0, home.join("mise.toml"));
+}
+
+#[test]
+fn a_parent_at_or_beyond_mises_ceiling_is_not_an_inherited_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let (top, mid, project) = (home.join("top"), home.join("top/mid"), home.join("top/mid/repo"));
+    std::fs::create_dir_all(&project).unwrap();
+    write(&top.join("mise.toml"), "[tools]\nrust = \"1.99\"\n");
+    let found = |ceiling: Option<&std::ffi::OsStr>| {
+        let env = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "MISE_CEILING_PATHS" => ceiling.map(OsString::from),
+            _ => None,
+        };
+        inherited(&project, &env).is_some()
+    };
+    for (ceiling, inherits) in [
+        (home.clone(), true),
+        (top.clone(), false),
+        (mid.clone(), false),
+        (project.clone(), false),
+        ("~/top".into(), false),
+    ] {
+        assert_eq!(found(Some(ceiling.as_os_str())), inherits, "{}", ceiling.display());
+    }
+    let several = std::env::join_paths([Path::new("/elsewhere"), &mid]).unwrap();
+    assert!(!found(Some(&several)));
+
+    // Without the variable the nearest miserc that has the list decides.
+    let miserc = |path: PathBuf, ceiling: &Path| write(&path, &format!("ceiling_paths = [\"{}\"]\n", ceiling.display()));
+    miserc(home.join(".config/mise/miserc.toml"), &top);
+    assert!(!found(None));
+    miserc(project.join(".miserc.toml"), Path::new("/elsewhere"));
+    assert!(found(None));
+    miserc(project.join(".miserc.toml"), &top);
+    assert!(!found(None));
+    // The variable wins whenever it is set, also an empty one.
+    assert!(found(Some("".as_ref())));
+}
+
+#[test]
 fn taking_a_write_back_keeps_a_newer_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("mise.toml");
