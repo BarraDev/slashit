@@ -57,6 +57,7 @@ pub mod card_diagnostics;
 pub mod diagnostics;
 pub mod failure_record;
 pub mod ports;
+pub mod renderer_log;
 pub mod ui;
 pub mod wasm_names;
 
