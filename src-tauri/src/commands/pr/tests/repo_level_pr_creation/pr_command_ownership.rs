@@ -375,6 +375,273 @@ async fn wait_until(mut cond: impl FnMut() -> bool) {
     panic!("condition never became true within the poll budget");
 }
 
+/// Another pull request operation must not end a running Apply. Stopping
+/// the Task still does, and an unrelated Task stays free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pr_operation_refuses_to_end_an_apply_and_a_stop_still_cancels_it() {
+    let (state, _tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let lease = executor
+        .try_begin_pr_apply(task_id, crate::queue::PrHelperPurpose::Editing)
+        .await
+        .expect("admitted");
+    let mut cancelled = lease.cancel_receiver();
+
+    let refusal = match reserve_task_for_pr_side_effect(&state, task_id).await {
+        Ok(_) => panic!("a pull request operation must not take over an Apply"),
+        Err(refusal) => refusal,
+    };
+    assert!(refusal.contains("review fixes are being applied"), "{refusal}");
+    assert!(!*cancelled.borrow(), "the Apply was not asked to end");
+    assert!(executor
+        .try_begin_pr_helper(Uuid::new_v4(), crate::queue::PrHelperPurpose::Editing)
+        .await
+        .is_ok());
+
+    let stopped = tokio::spawn(async move {
+        cancelled.changed().await.expect("cancellation is signalled");
+        drop(lease);
+    });
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    crate::lifecycle::end_active_ownership(running, task_id)
+        .await
+        .expect("a stop ends the Apply");
+    stopped.await.unwrap();
+}
+
+/// A second Apply is refused while one runs, and an Apply with nothing left to
+/// do runs nothing and leaves the last outcome as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_or_redundant_apply_is_refused() {
+    let (state, _tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let mut item = fix_item(1);
+    item.fix_done = true;
+    item.fix_commit = Some("c0ffee1".to_string());
+    item.fix_effect = Some(crate::domain::task::FixEffect {
+        before_tree: "a".to_string(),
+        after_tree: "b".to_string(),
+    });
+    let plan: PrReviewPlan = serde_json::from_value(serde_json::json!({
+        "generated_at": "2026-01-01T00:00:00Z",
+        "pr_url": "https://github.com/testorg/testrepo/pull/1",
+        "review_decision": null,
+        "comments": [],
+        "items": [item],
+        "raw_plan": ""
+    }))
+    .unwrap();
+    let kept = plan.clone();
+    state
+        .task
+        .tasks
+        .write()
+        .await
+        .get_mut(&task_id)
+        .unwrap()
+        .pr_review_plan = Some(plan.clone());
+    let apply = |plan: PrReviewPlan| {
+        let options = AddressPrReviewOptions {
+            auto_push: false,
+            dry_run: false,
+            remake_unproven: false,
+        };
+        run_pr_apply(&state, task_id, plan, options, no_progress())
+    };
+
+    state
+        .pr_applies
+        .begin(task_id, false, &kept)
+        .expect("earlier")
+        .finish(crate::pr_apply::PrApplyOutcome::Completed, None, None, false);
+    let earlier = state.pr_applies.get(task_id).expect("kept").attempt_id;
+
+    let refusal = apply(plan.clone()).await.expect_err("nothing is owed");
+    assert_eq!(refusal, NOTHING_TO_APPLY);
+    let op = state.pr_applies.get(task_id).expect("kept");
+    assert_eq!(op.attempt_id, earlier);
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Completed));
+    assert!(!executor.pr_helper_owns(task_id), "the lease was released");
+
+    let _running = state
+        .pr_applies
+        .begin(task_id, false, &kept)
+        .expect("running");
+    let refusal = apply(plan).await.expect_err("one is already running");
+    assert_eq!(refusal, crate::pr_apply::ALREADY_RUNNING);
+}
+
+/// A Task whose stored plan holds one fix that is made and committed, and not
+/// approved: approving it leaves only the approval to save.
+async fn task_with_an_unrecorded_approval(
+    state: &crate::AppState,
+    repo: &RepoFixture,
+    worktree: &Path,
+) -> (Task, PrReviewPlan) {
+    let (task, mut stored) = task_with_one_fix(state, repo, worktree).await;
+    // What the analysis recorded, so the preflight can pass.
+    git(worktree, &["push", "-q", "origin", "task-branch"]);
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    stored.analyzed_head_oid = Some(facts.tip.clone());
+    stored.analyzed_worktree_oid = Some(facts.tip);
+    stored.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    let item = &mut stored.items[0];
+    item.approved = false;
+    item.fix_done = true;
+    item.fix_commit = Some(git(worktree, &["rev-parse", "HEAD"]));
+    let tree = git(worktree, &["rev-parse", "HEAD^{tree}"]);
+    item.fix_effect = Some(crate::domain::task::FixEffect {
+        before_tree: tree.clone(),
+        after_tree: tree,
+    });
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+    let mut sent = stored;
+    sent.items[0].approved = true;
+    (task, sent)
+}
+
+/// A plan whose only change is a new approval goes through the whole
+/// preflight: it is not saved against a checkout nothing was recorded of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_approval_is_not_saved_without_the_preflight() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, mut sent) = task_with_an_unrecorded_approval(&state, &repo, &worktree).await;
+    let mut stored = sent.clone();
+    stored.items[0].approved = false;
+    stored.analyzed_worktree_oid = None;
+    stored.analyzed_worktree_fingerprint = None;
+    sent.analyzed_worktree_oid = None;
+    sent.analyzed_worktree_fingerprint = None;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+    let options = AddressPrReviewOptions {
+        auto_push: false,
+        dry_run: false,
+        remake_unproven: false,
+    };
+
+    let refusal = run_pr_apply(&state, task.id, sent, options, no_progress())
+        .await
+        .expect_err("no checkout state is recorded");
+
+    assert!(refusal.contains("does not record the checkout state"), "{refusal}");
+    assert_eq!(state.task.tasks.read().await[&task.id].pr_review_plan, Some(stored));
+}
+
+/// An approval whose save never reached the file is not held in memory, so
+/// asking again saves it instead of refusing it as already recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_that_was_not_saved_can_be_recorded_again() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, sent) = task_with_an_unrecorded_approval(&state, &repo, &worktree).await;
+    let stored = state.task.tasks.read().await[&task.id].pr_review_plan.clone();
+    let runs = claude.runs();
+    let record = || {
+        let options = AddressPrReviewOptions {
+            auto_push: false,
+            dry_run: false,
+            remake_unproven: false,
+        };
+        run_pr_apply(&state, task.id, sent.clone(), options, no_progress())
+    };
+
+    let fault = slashit_durable_fs::fault::fail_at(
+        slashit_durable_fs::Stage::Replace,
+        std::io::ErrorKind::Other,
+    );
+    record().await.expect_err("the board cannot be written");
+    drop(fault);
+    assert_eq!(state.task.tasks.read().await[&task.id].pr_review_plan, stored);
+
+    record().await.expect("recorded now");
+    let saved = state.task.tasks.read().await[&task.id].clone();
+    assert!(stored_plan_after_restart(&state, &saved).await.items[0].approved);
+    assert_eq!(claude.runs(), runs, "no agent ran");
+}
+
+/// An Apply that fails without a result is recorded as failed, with why, and
+/// under the analysis it was started from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_apply_is_recorded_with_its_error() {
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let task_id = seed_task(&state, "/nonexistent", Some("b"), TaskStatus::InProgress).await;
+    let plan: PrReviewPlan = serde_json::from_value(serde_json::json!({
+        "generated_at": "2026-01-01T00:00:00Z",
+        "pr_url": "https://github.com/testorg/testrepo/pull/1",
+        "review_decision": null,
+        "comments": [],
+        "items": [fix_item(1)],
+        "raw_plan": ""
+    }))
+    .unwrap();
+    let options = AddressPrReviewOptions {
+        auto_push: false,
+        dry_run: false,
+        remake_unproven: false,
+    };
+
+    let error = run_pr_apply(&state, task_id, plan.clone(), options, no_progress())
+        .await
+        .expect_err("there is no checkout");
+
+    let op = state.pr_applies.get(task_id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Failed));
+    assert_eq!(op.error, Some(error));
+    assert_eq!(
+        (op.pr_url, op.generated_at),
+        (plan.pr_url, plan.generated_at)
+    );
+}
+
+#[test]
+fn an_apply_outcome_names_how_it_ended() {
+    use crate::pr_apply::PrApplyOutcome;
+    let clean: PrReviewApplyResult = serde_json::from_value(serde_json::json!({
+        "applied_at": "2026-01-01T00:00:00Z",
+        "agent_summary": "",
+        "fixed_ids": [1],
+        "skipped_ids": []
+    }))
+    .unwrap();
+    let mut failed_push = clean.clone();
+    failed_push.push_error = Some("rejected".to_string());
+    let mut failed_fix = clean.clone();
+    failed_fix.failed_ids = vec![1];
+
+    assert_eq!(apply_outcome(false, Some(&clean)), PrApplyOutcome::Completed);
+    for result in [&failed_push, &failed_fix] {
+        assert_eq!(
+            apply_outcome(false, Some(result)),
+            PrApplyOutcome::Partial
+        );
+    }
+    let mut nothing_fixed = failed_fix.clone();
+    nothing_fixed.fixed_ids.clear();
+    assert_eq!(
+        apply_outcome(false, Some(&nothing_fixed)),
+        PrApplyOutcome::Failed
+    );
+    assert_eq!(apply_outcome(true, Some(&clean)), PrApplyOutcome::Cancelled);
+    assert_eq!(apply_outcome(true, None), PrApplyOutcome::Cancelled);
+    assert_eq!(apply_outcome(false, None), PrApplyOutcome::Failed);
+}
+
 /// Sync is refused while an Apply run owns the Task, so the Apply save
 /// that ends that run cannot be overwritten, or overwrite a reply
 /// record, from a Sync that overlapped it.
@@ -5377,6 +5644,29 @@ async fn a_cancellation_after_the_review_fix_commit_stops_the_push() {
     );
 }
 
+/// With the branch already on the remote, a held push fails nothing, so the
+/// run completes. It still says the requested push did not happen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completed_apply_says_its_auto_push_was_held() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let published = repo.remote_has_branch("task-branch");
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    task.status = TaskStatus::HumanReview;
+
+    let (result, _plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+
+    assert_eq!(repo.remote_has_branch("task-branch"), published);
+    let ended = super::apply_outcome(false, Some(&result));
+    assert_eq!(ended, crate::pr_apply::PrApplyOutcome::Completed, "{result:?}");
+    let detail = super::apply_outcome_detail(ended, &result, None).unwrap_or_default();
+    assert!(detail.contains("pushed nothing"), "{detail:?}");
+}
+
 /// The other side of the same rule: an approved Human Review task still
 /// gets its review fixes pushed when auto-push is on.
 #[tokio::test(flavor = "multi_thread")]
@@ -6982,6 +7272,60 @@ async fn a_fix_killed_by_cancellation_withholds_the_commit_like_any_failed_fix()
         "",
         "nothing is staged"
     );
+    wait_until(|| !pid_is_alive(blocked)).await;
+}
+
+/// A stopped Apply does not call a fix that is already on the pull request
+/// unpushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_apply_does_not_report_a_delivered_fix_as_unpushed() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let pidfile = repo.checkout.parent().unwrap().join("blocked.pid");
+    let _claude = EditingClaude::install(
+        &repo.remote,
+        &format!(
+            "if [ \"$n\" -eq 2 ]; then printf '%s\\n' \"$$\" > {pidfile:?}; exec sleep 300; fi"
+        ),
+    );
+    let (state, tmp) = build_test_state().await;
+    let no_jj = tmp.path().join("no-such-jj");
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, plan) = apply(&task, plan, &worktree, no_jj.clone()).await;
+    assert!(first.pushed && !plan.items[0].fix_uncommitted, "{first:?}");
+
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let apply = tokio::spawn(test_programs::scope(
+        [("jj", no_jj)],
+        address_pr_review_inner(
+            task,
+            worktree.to_str().unwrap().to_string(),
+            with_second_item(plan, Some(2)),
+            options,
+            no_progress(),
+            cancel_rx,
+            crate::review_fix_residue::Ledger::of(&state),
+        ),
+    ));
+    let blocked =
+        wait_for_pid(|| std::fs::read_to_string(&pidfile).ok()?.trim().parse().ok()).await;
+    cancel_tx
+        .send(true)
+        .expect("the apply flow is still listening");
+    let (result, _plan) = tokio::time::timeout(std::time::Duration::from_secs(10), apply)
+        .await
+        .expect("a cancelled apply must settle promptly")
+        .expect("the apply task must not panic")
+        .expect("cancellation is reported per item, not as a command error");
+
+    assert_eq!(result.failed_ids, vec![2], "{result:?}");
+    assert_eq!(result.push_error, None, "{result:?}");
     wait_until(|| !pid_is_alive(blocked)).await;
 }
 
@@ -14682,6 +15026,323 @@ async fn a_force_push_that_drops_the_fix_makes_it_unproven_again() {
     assert!(!plan.items[0].fix_uncommitted);
 }
 
+async fn has_work_with_auto_push(
+    state: &crate::AppState,
+    task_id: Uuid,
+    plan: &PrReviewPlan,
+) -> Result<bool, String> {
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    apply_has_work(state, task_id, plan, &options, None).await
+}
+
+/// The records still say the fix was delivered after a force-push
+/// dropped it, so Apply reads the branch before refusing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_fix_is_owed_a_push_before_the_records_say_so() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    assert!(!plan.items[0].needs_apply(true, false, false));
+    assert_eq!(has_work_with_auto_push(&state, task.id, &plan).await, Ok(false));
+
+    push_an_unrelated_commit(&worktree);
+
+    assert_eq!(has_work_with_auto_push(&state, task.id, &plan).await, Ok(true));
+}
+
+/// A pull request that cannot be looked up, or whose head cannot be
+/// confirmed, is not read as "nothing to push".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_pull_request_is_not_reported_as_nothing_owed() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, plan) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+
+    std::fs::write(
+        claude.gh.with_file_name("pr_head.json"),
+        format!("{{\"headRefOid\":\"{}\",\"state\":\"OPEN\"}}", "0".repeat(40)),
+    )
+    .unwrap();
+    let refusal = has_work_with_auto_push(&state, task.id, &plan)
+        .await
+        .expect_err("the head is not the branch tip");
+    assert!(refusal.contains("could not check"), "{refusal}");
+
+    write_executable(&claude.gh, "#!/bin/sh\necho offline >&2\nexit 1\n");
+    let refusal = has_work_with_auto_push(&state, task.id, &plan)
+        .await
+        .expect_err("the lookup failed");
+    assert!(refusal.contains("offline"), "{refusal}");
+}
+
+/// A stop that arrives while Apply reads the remote saves no approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_remote_read_records_nothing() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    let mut stored = delivered.clone();
+    stored.items[0].approved = false;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+
+    // The lookup is held until the Apply has been asked to stop.
+    let gate = GhGate::install(&claude.gh, "pr list", tmp.path());
+
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    let (applied, stopped, ()) = tokio::join!(
+        run_pr_apply(&state, task.id, delivered, options, no_progress()),
+        async {
+            wait_until(|| gate.started.exists()).await;
+            crate::lifecycle::end_active_ownership(running, task.id).await
+        },
+        gate.release_once_stopping(&executor, task.id)
+    );
+    stopped.expect("the stop ends the Apply");
+
+    let refusal = applied.expect_err("cancelled");
+    assert!(refusal.starts_with("Apply was cancelled"), "{refusal}");
+    let op = state.pr_applies.get(task.id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Cancelled));
+    assert_eq!(
+        state.task.tasks.read().await[&task.id].pr_review_plan,
+        Some(stored)
+    );
+}
+
+/// Holds one kind of `gh` call until the test releases it.
+struct GhGate {
+    started: PathBuf,
+    release: PathBuf,
+}
+
+impl GhGate {
+    /// Parks the first `call` of the fake `gh` script. It fails rather than
+    /// answer when it is not released within a minute.
+    fn install(gh: &Path, call: &str, dir: &Path) -> Self {
+        let gate = GhGate {
+            started: dir.join("gh-started"),
+            release: dir.join("gh-release"),
+        };
+        let park = format!(
+            "#!/bin/sh\ncase \"$*\" in *'{call}'*) : > '{started}'; i=0; \
+             while [ ! -f '{release}' ]; do [ $i -lt 1200 ] || exit 1; sleep 0.05; i=$((i + 1)); done ;; esac\n",
+            started = gate.started.display(),
+            release = gate.release.display(),
+        );
+        let answer = std::fs::read_to_string(gh).unwrap();
+        write_executable(gh, &answer.replacen("#!/bin/sh\n", &park, 1));
+        gate
+    }
+
+    /// Releases the held call once the Task's owner has been asked to stop.
+    async fn release_once_stopping(
+        &self,
+        executor: &crate::queue::executor::TaskExecutor,
+        task_id: Uuid,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while executor.task_run(task_id).await.status
+                != Some(crate::domain::agent::AgentStatus::Stopping)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stop was never signalled");
+        std::fs::write(&self.release, b"").expect("release the held gh");
+    }
+}
+
+/// A stop that arrives during the pre-flight of an approval-only Apply is not
+/// followed by the write of its approvals.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_approval_only_save_keeps_the_stored_approvals() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    // The pre-flight compares the checkout with what an analysis records of it.
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut delivered = delivered;
+    delivered.analyzed_head_oid = Some(facts.tip.clone());
+    delivered.analyzed_worktree_oid = Some(facts.tip);
+    delivered.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    let mut stored = delivered.clone();
+    stored.items[0].approved = false;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+
+    // Without Auto-push nothing is read before the pre-flight's `pr view`.
+    let gate = GhGate::install(&claude.gh, "pr view", tmp.path());
+    let options = AddressPrReviewOptions {
+        auto_push: false,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    let (applied, stopped, ()) = tokio::join!(
+        run_pr_apply(&state, task.id, delivered, options, no_progress()),
+        async {
+            wait_until(|| gate.started.exists()).await;
+            crate::lifecycle::end_active_ownership(running, task.id).await
+        },
+        gate.release_once_stopping(&executor, task.id)
+    );
+    stopped.expect("the stop ends the Apply");
+
+    let refusal = applied.expect_err("cancelled");
+    assert_eq!(refusal, "Apply was cancelled: no approval was saved");
+    let op = state.pr_applies.get(task.id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Cancelled));
+    assert_eq!(
+        state.task.tasks.read().await[&task.id].pr_review_plan,
+        Some(stored)
+    );
+}
+
+/// A remote that never answers the has-work check does not outlive the stop of
+/// the Apply that asked it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_a_stalled_has_work_remote_query() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+
+    // `git ls-remote` never answers. Its pid is what must be gone afterwards.
+    let pid_file = tmp.path().join("ls-remote.pid");
+    let real = which::which("git").expect("git");
+    write_executable(
+        &claude.gh.with_file_name("git"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *ls-remote*) echo $$ > '{pid}.tmp'; mv '{pid}.tmp' '{pid}'; \
+             exec sleep 600 ;; esac\nexec '{real}' \"$@\"\n",
+            pid = pid_file.display(),
+            real = real.display(),
+        ),
+    );
+
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let running: Option<&dyn crate::lifecycle::ExecutionOwnership> = Some(executor.as_ref());
+    let (applied, stopped) = tokio::join!(
+        run_pr_apply(&state, task.id, delivered, options, no_progress()),
+        async {
+            wait_until(|| pid_file.exists()).await;
+            crate::lifecycle::end_active_ownership(running, task.id).await
+        }
+    );
+    stopped.expect("the stop ends the stalled query");
+
+    let refusal = applied.expect_err("cancelled");
+    assert!(refusal.starts_with("Apply was cancelled"), "{refusal}");
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .expect("kill -0");
+    assert!(!alive.status.success(), "the remote query is still running");
+}
+
+/// A dialog reopened after a later save is not answered with the older plan the
+/// finished Apply saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_apply_is_answered_with_the_plan_stored_now() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let run = state.pr_applies.begin(task.id, false, &plan).expect("begin");
+    let completed = crate::pr_apply::PrApplyOutcome::Completed;
+    run.finish(completed, None, None, true);
+
+    let mut later = plan;
+    later.items[0].proposed_change_override = Some("rename it instead".to_string());
+    later.human_edit_revision += 1;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(later.clone());
+
+    let answered = followed_apply(&state, task.id, None).await.expect("kept");
+    assert_eq!(answered.plan, Some(later));
+}
+
+/// Linking and refreshing a pull request write state after ending the Task's
+/// owner. Neither ends an Apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn linking_or_refreshing_a_pull_request_does_not_end_an_apply() {
+    use tauri::Manager;
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (task, _plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let lease = executor
+        .try_begin_pr_apply(task.id, crate::queue::PrHelperPurpose::Editing)
+        .await
+        .expect("admitted");
+    let cancelled = lease.cancel_receiver();
+    let url = task.pr_url.clone().unwrap();
+
+    match link_pr_to_task(&state, task.id, &url).await {
+        Err(PrLinkFailure::NotRecorded(why)) => {
+            assert!(why.contains(crate::queue::APPLY_OWNS_TASK), "{why}")
+        }
+        _ => panic!("the link must be refused"),
+    }
+    let app = tauri::test::mock_app();
+    app.manage(state);
+    let refusal = refresh_task_pr_state(GuiMutation::untracked(), app.state(), task.id.to_string())
+        .await
+        .expect_err("the refresh must be refused");
+    assert!(refusal.contains(crate::queue::APPLY_OWNS_TASK), "{refusal}");
+    assert!(!*cancelled.borrow(), "the Apply was not asked to end");
+}
+
 /// When the remote cannot be asked, nothing is proven and the
 /// result says so; a cached tracking ref is not a fallback.
 #[tokio::test(flavor = "multi_thread")]
@@ -15158,4 +15819,408 @@ async fn a_pr_operation_that_finds_its_pr_merged_is_held_without_an_approval() {
     );
     drop(tasks);
     assert!(!executor.is_task_running(task_id).await);
+}
+
+/// With Auto-push on and the fix already delivered, an approval-only Apply
+/// leaves the approvals to its final save, which a stop can still withdraw.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_only_apply_with_auto_push_saves_nothing_before_the_end() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    let (first, delivered) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(first.pushed, "{:?}", first.push_error);
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut delivered = delivered;
+    delivered.analyzed_head_oid = Some(facts.tip.clone());
+    delivered.analyzed_worktree_oid = Some(facts.tip);
+    delivered.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    let mut stored = delivered.clone();
+    stored.items[0].approved = false;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan = Some(stored);
+
+    let approved_at_the_end = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: ProgressSink = {
+        let (tasks, seen, id) = (state.task.tasks.clone(), approved_at_the_end.clone(), task.id);
+        std::sync::Arc::new(move |event: PrReviewProgress| {
+            if event.kind == "all_done" {
+                let tasks = tasks.try_read().expect("unlocked");
+                let plan = tasks[&id].pr_review_plan.as_ref().expect("stored");
+                *seen.lock().unwrap() = Some(plan.items[0].approved);
+            }
+        })
+    };
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    run_pr_apply(&state, task.id, delivered, options, sink)
+        .await
+        .expect("the approval is saved");
+
+    assert_eq!(*approved_at_the_end.lock().unwrap(), Some(false), "nothing was saved early");
+    let tasks = state.task.tasks.read().await;
+    assert!(tasks[&task.id].pr_review_plan.as_ref().unwrap().items[0].approved);
+}
+
+/// A last save that fails does not hide the commit and push already made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_final_save_keeps_the_result_of_a_pushed_apply() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut plan = plan;
+    plan.analyzed_head_oid = Some(facts.tip.clone());
+    plan.analyzed_worktree_oid = Some(facts.tip);
+    plan.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan = Some(plan.clone());
+
+    let fault = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink: ProgressSink = {
+        let fault = fault.clone();
+        std::sync::Arc::new(move |event: PrReviewProgress| {
+            if event.kind == "all_done" {
+                *fault.lock().unwrap() = Some(slashit_durable_fs::fault::fail_every(
+                    slashit_durable_fs::Stage::Replace,
+                    std::io::ErrorKind::Other,
+                ));
+            }
+        })
+    };
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    let applied = run_pr_apply(&state, task.id, plan, options, sink).await;
+    fault.lock().unwrap().take();
+
+    let applied = applied.expect("the result is kept");
+    assert!(applied.result.pushed, "{:?}", applied.result);
+    assert_eq!(applied.outcome, crate::pr_apply::PrApplyOutcome::Partial);
+    let error = applied.outcome_error.unwrap_or_default();
+    assert!(error.contains("Failed to save the PR review plan"), "{error}");
+    let op = state.pr_applies.get(task.id).expect("kept");
+    assert_eq!(op.outcome, Some(crate::pr_apply::PrApplyOutcome::Partial));
+    assert!(op.result.is_some_and(|r| r.pushed));
+}
+
+/// A cancelled Apply says whether its fixes were published, and why not.
+#[test]
+fn a_cancelled_apply_says_what_was_published() {
+    let mut result = PrReviewApplyResult {
+        applied_at: chrono::Utc::now(),
+        agent_summary: String::new(),
+        fixed_ids: vec![1],
+        skipped_ids: Vec::new(),
+        pushed: true,
+        push_branch: Some("task-branch".to_string()),
+        replies_posted: 0,
+        reply_errors: Vec::new(),
+        dry_run: false,
+        failed_ids: Vec::new(),
+        fix_errors: Vec::new(),
+        push_error: None,
+        push_unconfirmed: false,
+        push_held: None,
+        auto_reply: Some(false),
+    };
+    let cancelled = crate::pr_apply::PrApplyOutcome::Cancelled;
+    let said = apply_outcome_detail(cancelled, &result, None).unwrap();
+    assert!(said.contains("task-branch was pushed"), "{said}");
+
+    result.pushed = false;
+    result.push_branch = None;
+    result.push_error = Some("the remote refused".to_string());
+    let said = apply_outcome_detail(cancelled, &result, None).unwrap();
+    assert!(said.contains("Nothing was pushed") && said.contains("the remote refused"), "{said}");
+}
+
+/// Changing an instruction clears its approval. The checkpoint does not put the
+/// approval given for the old instruction back, so a stop before the final save
+/// does not leave the changed one approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_the_checkpoint_does_not_approve_a_changed_instruction() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, tmp) = build_test_state().await;
+    let executor = attach_test_executor(&state);
+    let (mut task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+    // Awaiting Human Review, the fix is committed and its push held: nothing is
+    // left to do, but the commit is still owed a push, so a checkpoint is saved.
+    task.status = TaskStatus::HumanReview;
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().status = TaskStatus::HumanReview;
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    let (first, committed) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+    assert!(!first.pushed && first.push_error.is_none(), "{first:?}");
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    let mut stored = committed;
+    stored.analyzed_head_oid = Some(head);
+    stored.analyzed_worktree_oid = Some(facts.tip);
+    stored.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    // A second fix, approved and not made yet: a made one's instruction is fixed.
+    let mut comment = stored.comments[0].clone();
+    comment.id = Some(stored.comments[0].id.unwrap() + 1);
+    let item = PrReviewItem {
+        comment_id: comment.id,
+        approved: true,
+        fix_done: false,
+        fix_uncommitted: false,
+        fix_commit: None,
+        fix_effect: None,
+        fix_test_evidence: None,
+        last_agent_summary: None,
+        ..stored.items[0].clone()
+    };
+    stored.comments.push(comment);
+    stored.items.push(item);
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan =
+        Some(stored.clone());
+    let mut sent = stored;
+    sent.items[1].proposed_change_override = Some("do it differently".to_string());
+    sent.items[1].approved = false;
+
+    // Holds the Apply between its checkpoint and its final save.
+    let gate = std::sync::Arc::new(GhGate {
+        started: tmp.path().join("all-done"),
+        release: tmp.path().join("all-done-release"),
+    });
+    let sink: ProgressSink = {
+        let gate = gate.clone();
+        std::sync::Arc::new(move |event: PrReviewProgress| {
+            if event.kind == "all_done" {
+                std::fs::write(&gate.started, b"").unwrap();
+                tokio::task::block_in_place(|| {
+                    for _ in 0..1200 {
+                        if gate.release.exists() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+            }
+        })
+    };
+    let stopper = tokio::spawn({
+        let (executor, gate, id) = (executor.clone(), gate.clone(), task.id);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while !gate.started.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the Apply reached its end");
+            let running: Option<&dyn crate::lifecycle::ExecutionOwnership> =
+                Some(executor.as_ref());
+            let (stopped, ()) = tokio::join!(
+                crate::lifecycle::end_active_ownership(running, id),
+                gate.release_once_stopping(&executor, id)
+            );
+            stopped.expect("the stop ends the Apply");
+        }
+    });
+    let options = AddressPrReviewOptions {
+        auto_push: true,
+        dry_run: false,
+        remake_unproven: false,
+    };
+
+    run_pr_apply(&state, task.id, sent, options, sink)
+        .await
+        .expect_err("stopped before the final save");
+    stopper.await.unwrap();
+
+    let tasks = state.task.tasks.read().await;
+    let item = &tasks[&task.id].pr_review_plan.as_ref().unwrap().items[1];
+    assert_eq!(
+        item.proposed_change_override.as_deref(),
+        Some("do it differently"),
+        "the checkpoint was written"
+    );
+    assert!(!item.approved, "the old approval is not restored");
+}
+
+/// A push that succeeded but could not be tracked is not reported as "nothing
+/// was pushed"; one the remote rejected is.
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_tells_an_unconfirmed_push_from_a_refused_one() {
+    let _guard = PATH_LOCK.lock().await;
+    for refused in [false, true] {
+        let repo = RepoFixture::new();
+        let worktree = task_checkout_for_review(&repo, false);
+        let claude = EditingClaude::install(&repo.remote, "");
+        let (state, tmp) = build_test_state().await;
+        let (task, plan) = task_with_one_fix(&state, &repo, &worktree).await;
+        if refused {
+            write_executable(&repo.remote.join("hooks/pre-receive"), "#!/bin/sh\nexit 1\n");
+        } else {
+            let real = which::which("git").expect("git");
+            write_executable(
+                &claude.gh.with_file_name("git"),
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in *'config branch.task-branch.remote'*) exit 1 ;; esac\n\
+                     exec '{}' \"$@\"\n",
+                    real.display()
+                ),
+            );
+        }
+
+        let (result, _) = apply(&task, plan, &worktree, tmp.path().join("no-such-jj")).await;
+
+        assert!(!result.pushed && result.push_error.is_some(), "{result:?}");
+        assert_eq!(result.push_unconfirmed, !refused, "{result:?}");
+        let ended = apply_outcome(false, Some(&result));
+        let said = apply_outcome_detail(ended, &result, None).unwrap();
+        assert_eq!(said.contains("could not be confirmed. Check the branch"), !refused, "{said}");
+        let cancelled = crate::pr_apply::PrApplyOutcome::Cancelled;
+        let said = apply_outcome_detail(cancelled, &result, None).unwrap();
+        assert_eq!(said.contains("Nothing was pushed."), refused, "{said}");
+        assert_eq!(said.contains("could not be confirmed. Check the branch"), !refused, "{said}");
+    }
+}
+
+/// An analyzed plan of three fixes, none approved, for a branch that is on the
+/// remote, with the provenance an analysis records of it now.
+async fn analyzed_task(
+    state: &crate::AppState,
+    repo: &RepoFixture,
+    worktree: &Path,
+) -> (Task, PrReviewPlan) {
+    let (task, mut plan) = task_with_one_fix(state, repo, worktree).await;
+    for id in [2, 3] {
+        let mut comment = plan.comments[0].clone();
+        comment.id = Some(id);
+        plan.comments.push(comment);
+        plan = with_item(plan, id);
+    }
+    for item in &mut plan.items {
+        item.approved = false;
+    }
+    let facts = worktree_state_facts(worktree.to_str().unwrap(), "task-branch")
+        .await
+        .unwrap();
+    plan.analyzed_head_oid = repo.remote_has_branch("task-branch");
+    plan.analyzed_worktree_oid = Some(facts.tip);
+    plan.analyzed_worktree_fingerprint = Some(facts.fingerprint);
+    state.task.tasks.write().await.get_mut(&task.id).unwrap().pr_review_plan = Some(plan.clone());
+    (task, plan)
+}
+
+/// Approves the fix of `approve` on the stored plan and runs the Apply, as the
+/// dialog does after reading the plan back.
+async fn approve_and_apply(
+    state: &crate::AppState,
+    task_id: Uuid,
+    approve: usize,
+    auto_push: bool,
+) -> Result<PrApplyResponse, String> {
+    let mut plan = state.task.tasks.read().await[&task_id]
+        .pr_review_plan
+        .clone()
+        .expect("a stored plan");
+    plan.items[approve].approved = true;
+    let options = AddressPrReviewOptions {
+        auto_push,
+        dry_run: false,
+        remake_unproven: false,
+    };
+    run_pr_apply(state, task_id, plan, options, no_progress()).await
+}
+
+/// A person's commit that was on the branch before the Apply is not published
+/// with an ordinary fix made on top of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_push_does_not_publish_a_commit_no_fix_made() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let published = repo.remote_has_branch("task-branch");
+    std::fs::write(worktree.join("unrelated.txt"), "not for publication\n").unwrap();
+    git(&worktree, &["add", "unrelated.txt"]);
+    git(&worktree, &["commit", "-q", "-m", "unrelated"]);
+    let unrelated = git(&worktree, &["rev-parse", "HEAD"]);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, _) = analyzed_task(&state, &repo, &worktree).await;
+
+    let applied = approve_and_apply(&state, task.id, 0, true).await.expect("applied");
+
+    assert!(!applied.result.pushed, "{applied:?}");
+    let held = applied.result.push_held.expect("held");
+    assert!(held.contains(short_oid(&unrelated)), "{held}");
+    assert_eq!(repo.remote_has_branch("task-branch"), published);
+}
+
+/// The commits and pushes of an Apply do not make its own analysis stale: it
+/// can be applied again, without the provenance being recorded anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_apply_can_follow_one_that_committed_or_pushed() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let _claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, _) = analyzed_task(&state, &repo, &worktree).await;
+
+    let first = approve_and_apply(&state, task.id, 0, false).await.expect("commits");
+    assert!(first.result.failed_ids.is_empty() && !first.result.pushed, "{first:?}");
+    let second = approve_and_apply(&state, task.id, 1, true).await.expect("pushes");
+    assert!(second.result.pushed, "{second:?}");
+    let third = approve_and_apply(&state, task.id, 2, true).await.expect("pushes again");
+    assert!(third.result.pushed, "{third:?}");
+    assert_eq!(
+        repo.remote_has_branch("task-branch"),
+        Some(git(&worktree, &["rev-parse", "task-branch"]))
+    );
+}
+
+/// A refused commit leaves the fix's edit in the checkout, and applying again
+/// commits it. An edit no fix made still refuses the Apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_commit_can_be_retried_by_applying_again() {
+    let _guard = PATH_LOCK.lock().await;
+    let repo = RepoFixture::new();
+    let worktree = task_checkout_for_review(&repo, false);
+    git(&worktree, &["push", "-q", "origin", "task-branch"]);
+    let claude = EditingClaude::install(&repo.remote, "");
+    let (state, _tmp) = build_test_state().await;
+    let _executor = attach_test_executor(&state);
+    let (task, _) = analyzed_task(&state, &repo, &worktree).await;
+    let hook = reject_commits(&repo);
+    let first = approve_and_apply(&state, task.id, 0, false).await.expect("reports");
+    assert!(first.result.push_error.is_some(), "{first:?}");
+    std::fs::remove_file(hook).unwrap();
+
+    std::fs::write(worktree.join("leftover.txt"), "someone else's\n").unwrap();
+    let refusal = approve_and_apply(&state, task.id, 0, false).await.expect_err("foreign edit");
+    assert!(refusal.contains("content is not what"), "{refusal}");
+    std::fs::remove_file(worktree.join("leftover.txt")).unwrap();
+
+    let second = approve_and_apply(&state, task.id, 0, false).await.expect("commits");
+    assert!(second.result.push_error.is_none(), "{second:?}");
+    assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+    assert_eq!(claude.runs(), 1, "the fix is not made again");
 }

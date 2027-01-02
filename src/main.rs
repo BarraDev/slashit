@@ -24,4 +24,12 @@ fn main() {
     console_error_panic_hook::set_once();
     services::route_external_links();
     mount_to_body(App);
+    // The static loading screen of index.html.
+    if let Some(screen) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id("boot-screen"))
+    {
+        screen.remove();
+    }
+    services::announce_frontend_ready();
 }

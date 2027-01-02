@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Which version of a review comment a fix was made from.
+//! Review-fix rules the backend and the frontend share: whether Apply still has
+//! work for a fix ([`needs_apply`]), and which version of a review comment a fix
+//! was made from.
 //!
 //! GitHub keeps a comment's id when its text is edited, so the id says
 //! nothing about whether the wording a fix addressed is still the wording on
@@ -105,6 +107,51 @@ pub fn pr_level_reply_text(comment_url: Option<&str>, author: &str, reply: &str)
         None => format!("Re the comment by @{author}"),
     };
     format!("{named}\n\n{reply}")
+}
+
+/// What is recorded of one review item's fix, as [`needs_apply`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct FixRecord {
+    /// A Fix the Human approved.
+    pub approved_fix: bool,
+    pub done: bool,
+    pub has_effect: bool,
+    pub has_commit: bool,
+    /// Not seen on the pull request.
+    pub uncommitted: bool,
+    pub unproven_on_pr: bool,
+    pub commit_off_branch: bool,
+    pub commit_recovered: bool,
+    pub reply_posted: bool,
+}
+
+/// Whether Apply has something to do for this item: make the fix, commit it,
+/// or (with `auto_push`) push its commit, unless that commit was recovered, which
+/// only Publish to PR pushes. `auto_push` is whether Auto-push is on and would push:
+/// the caller passes `false` while it is held back. A completed fix is not pending work;
+/// one whose commit is unknown, unproven or off the branch is made again only when
+/// `remake` asks for it. A dry run previews only the fixes an Apply would make.
+pub fn needs_apply(fix: &FixRecord, auto_push: bool, dry_run: bool, remake: bool) -> bool {
+    if !fix.approved_fix {
+        return false;
+    }
+    if !fix.done {
+        return true;
+    }
+    let remade = remake && !fix.reply_posted;
+    if !fix.has_effect {
+        return remade;
+    }
+    if !fix.has_commit {
+        return !dry_run;
+    }
+    if !fix.uncommitted {
+        return false;
+    }
+    if fix.unproven_on_pr || fix.commit_off_branch {
+        return remade;
+    }
+    auto_push && !dry_run && !fix.commit_recovered
 }
 
 #[cfg(test)]

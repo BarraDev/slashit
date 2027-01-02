@@ -202,6 +202,7 @@ async fn build_state_from_paths(
         storage_accounting,
         start_guard,
         pr_statuses,
+        pr_applies: Default::default(),
     };
 
     let mut report = StartupReport::default();

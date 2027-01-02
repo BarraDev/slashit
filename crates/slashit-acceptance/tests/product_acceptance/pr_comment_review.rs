@@ -30,7 +30,7 @@ const DUPLICATE: &str = "[data-testid=\"pr-review-reply-duplicate\"]";
 const NO_REPLY: &str = "[data-testid=\"pr-review-no-reply\"]";
 const NO_REPLY_ITEM: &str = "[data-testid=\"pr-review-no-reply-item\"]";
 pub(super) const POST: &str = "[data-testid=\"pr-review-post-replies\"]";
-const APPLY: &str = "[data-testid=\"pr-review-apply\"]";
+pub(super) const APPLY: &str = "[data-testid=\"pr-review-apply\"]";
 pub(super) const ERROR: &str = "[data-testid=\"pr-review-error\"]";
 pub(super) const CLOSE: &str = "[data-testid=\"pr-review-close\"]";
 const PUBLISH: &str = "[data-testid=\"pr-review-publish\"]";
@@ -743,7 +743,7 @@ pub(super) async fn await_count(driver: &WebDriver, selector: &str, expected: us
     }
 }
 
-async fn await_gone(driver: &WebDriver, selector: &str, what: &str) -> Result<()> {
+pub(super) async fn await_gone(driver: &WebDriver, selector: &str, what: &str) -> Result<()> {
     let started = Instant::now();
     while count(driver, selector).await? > 0 {
         if started.elapsed() > RENDER_DEADLINE {

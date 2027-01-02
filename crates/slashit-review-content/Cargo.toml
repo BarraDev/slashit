@@ -3,7 +3,7 @@ name = "slashit-review-content"
 version = "0.0.5"
 edition = "2021"
 license = "MPL-2.0"
-description = "Which version of a PR review comment a fix was made from: the one rule the backend and the frontend share"
+description = "Review-fix rules the backend and the frontend share: the comment version a fix was made from, and pending Apply work"
 repository = "https://github.com/BarraDev/slashit"
 
 # Compiled into both the native backend and the WASM frontend, so it depends

@@ -511,24 +511,25 @@ impl PrReviewItem {
         }
     }
 
-    /// Whether Apply has something to do for this item: make the fix, commit it,
-    /// or (with `auto_push`) push its commit, unless that commit was recovered, which
-    /// only Publish to PR pushes. `auto_push` is whether Auto-push is on and would push:
-    /// the caller passes `false` while it is held back. A completed fix is not pending work;
-    /// one whose commit is unknown, unproven or off the branch is made again only when
-    /// `remake` asks for it. A dry run
-    /// previews only the fixes an Apply would make.
+    /// Whether Apply has something to do for this item. The rule is
+    /// [`slashit_review_content::needs_apply`], which the backend uses too.
     pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
-        if !self.approved || !matches!(self.decision, PrReviewDecisionKind::Fix) {
-            return false;
-        }
-        match self.fix_state(None) {
-            FixState::Pending | FixState::Failed => true,
-            FixState::Unattributed | FixState::Unproven | FixState::OffBranch => remake && !self.reply_posted,
-            FixState::Local => !dry_run,
-            FixState::Verified => false,
-            _ => auto_push && !dry_run && !self.fix_commit_recovered,
-        }
+        slashit_review_content::needs_apply(
+            &slashit_review_content::FixRecord {
+                approved_fix: self.approved && matches!(self.decision, PrReviewDecisionKind::Fix),
+                done: self.fix_done,
+                has_effect: self.fix_effect.is_some(),
+                has_commit: self.fix_commit.is_some(),
+                uncommitted: self.fix_uncommitted,
+                unproven_on_pr: self.fix_unproven_on_pr,
+                commit_off_branch: self.fix_commit_off_branch,
+                commit_recovered: self.fix_commit_recovered,
+                reply_posted: self.reply_posted,
+            },
+            auto_push,
+            dry_run,
+            remake,
+        )
     }
 
     /// Why the reply of this approved, made fix cannot be posted yet, and what
@@ -693,7 +694,7 @@ pub struct FixedContent {
 impl PrReviewPlan {
     /// Takes from `stored` what only the backend writes: which fixes are made,
     /// which commit carries each, whether it is on the pull request, its tests and
-    /// its reply. The person's own unsaved decisions, approvals, notes and
+    /// its reply, and the checkout state the analysis now holds for. The person's own unsaved decisions, approvals, notes and
     /// instructions stay. The instruction revision is taken only when both hold the
     /// same instructions, so a copy that would undo a newer edit is still refused.
     /// Refused (`false`) when `stored` is another analysis.
@@ -723,6 +724,13 @@ impl PrReviewPlan {
         }
         self.last_apply = stored.last_apply.clone();
         self.fixed_content = stored.fixed_content.clone();
+        self.findings = stored.findings.clone();
+        // An Apply that commits moves the checkout state to its own commit, and
+        // one that pushes moves the head too. The backend refuses a plan sent
+        // back with the earlier ones.
+        self.analyzed_head_oid = stored.analyzed_head_oid.clone();
+        self.analyzed_worktree_oid = stored.analyzed_worktree_oid.clone();
+        self.analyzed_worktree_fingerprint = stored.analyzed_worktree_fingerprint.clone();
         let same_instructions = self
             .items
             .iter()
@@ -1000,6 +1008,12 @@ pub struct PrReviewApplyResult {
     /// `PrReviewApplyResult::auto_reply` doc for the full reasoning.
     #[serde(default)]
     pub auto_reply: Option<bool>,
+    /// How the Apply that answered this ended. `None` for a stored result,
+    /// and for an answer that does not say. Never persisted.
+    #[serde(default, skip_serializing)]
+    pub outcome: Option<crate::services::pr_service::PrApplyOutcome>,
+    #[serde(default, skip_serializing)]
+    pub outcome_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1583,6 +1597,38 @@ mod tests {
             Some("1111111111111111111111111111111111111111"),
         );
         assert_eq!(back.analyzed_worktree_fingerprint.as_deref(), Some("fp"),);
+    }
+
+    /// An Apply committed and pushed its fix, but the read of the pull request after it
+    /// failed, so the dialog still holds the plan it sent. The backend refuses
+    /// a plan whose head or checkout state differs from the stored one, so the
+    /// next reconciliation has to bring both over for Apply to be accepted.
+    #[test]
+    fn reconciling_after_a_missed_refresh_takes_the_checkout_state_the_apply_left() {
+        let mut shown = plan_applied_at("2026-09-30T12:30:00Z", [None, None]);
+        shown.analyzed_head_oid = Some("1111111111111111111111111111111111111111".into());
+        shown.analyzed_worktree_oid = Some("1111111111111111111111111111111111111111".into());
+        shown.analyzed_worktree_fingerprint = Some("before".into());
+        let mut stored = shown.clone();
+        stored.items[0].fix_done = true;
+        stored.analyzed_head_oid = Some("2222222222222222222222222222222222222222".into());
+        stored.analyzed_worktree_oid = Some("2222222222222222222222222222222222222222".into());
+        stored.analyzed_worktree_fingerprint = Some("after".into());
+        shown.items[1].approved = false;
+        shown.items[1].decision = PrReviewDecisionKind::Skip;
+        shown.items[1].set_proposed_change_override("a draft");
+        let draft = shown.items[1].clone();
+
+        assert!(shown.adopt_delivery(&stored));
+
+        assert_eq!(shown.analyzed_head_oid, stored.analyzed_head_oid);
+        assert_eq!(shown.analyzed_worktree_oid, stored.analyzed_worktree_oid);
+        assert_eq!(
+            shown.analyzed_worktree_fingerprint,
+            stored.analyzed_worktree_fingerprint
+        );
+        assert!(shown.items[0].fix_done);
+        assert_eq!(shown.items[1], draft, "the person's draft is kept");
     }
 
     #[test]

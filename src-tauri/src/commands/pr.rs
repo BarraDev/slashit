@@ -1788,6 +1788,7 @@ pub async fn discuss_pr_review_questions(
     if let Some(stored) = task.pr_review_plan.as_ref() {
         refuse_stale_copy_for_discuss(stored, &plan)?;
         stamp_human_edit_revision(stored, &mut plan);
+        plan.findings = stored.findings.clone();
     }
     let merged = discuss_pr_review_questions_inner(
         task,
@@ -2159,9 +2160,69 @@ pub async fn address_pr_review(
     task_id: String,
     plan: PrReviewPlan,
     options: AddressPrReviewOptions,
-) -> Result<PrReviewApplyResult, String> {
+) -> Result<PrApplyResponse, String> {
     use tauri::Emitter;
     let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
+        if let Err(e) = app.emit("pr-review-progress", &ev) {
+            eprintln!("[pr-review] failed to emit progress event: {}", e);
+        }
+    });
+    run_pr_apply(&state, task_uuid, plan, options, progress).await
+}
+
+/// What an Apply command answers.
+#[derive(Debug, serde::Serialize)]
+pub struct PrApplyResponse {
+    #[serde(flatten)]
+    pub result: PrReviewApplyResult,
+    /// How this run ended.
+    pub outcome: crate::pr_apply::PrApplyOutcome,
+    /// Why this run did not complete cleanly.
+    pub outcome_error: Option<String>,
+}
+
+/// The latest Apply of the Task in this process, running or finished, so a
+/// reopened dialog can follow it.
+#[tauri::command]
+pub async fn get_pr_apply_operation(
+    state: tauri::State<'_, crate::AppState>,
+    task_id: String,
+    watched: Option<Uuid>,
+) -> Result<Option<crate::pr_apply::PrApplyOperation>, String> {
+    let task_uuid = Uuid::parse_str(&task_id).map_err(|e| e.to_string())?;
+    Ok(followed_apply(&state, task_uuid, watched).await)
+}
+
+/// [`get_pr_apply_operation`] over the state itself. A finished Apply that saved
+/// a plan is answered with the Task's stored plan as it is now: later saves, such
+/// as new instructions, are not in the copy the Apply saved.
+async fn followed_apply(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    watched: Option<Uuid>,
+) -> Option<crate::pr_apply::PrApplyOperation> {
+    let mut operation = state.pr_applies.get_followed(task_uuid, watched)?;
+    if operation.saved_plan {
+        let tasks = state.task.tasks.read().await;
+        operation.plan = tasks.get(&task_uuid).and_then(|t| t.pr_review_plan.clone());
+    }
+    Some(operation)
+}
+
+/// Runs one Apply as an operation of `state`: it holds the Task's PR helper
+/// lease until it has saved its result, and records its progress and outcome
+/// where [`get_pr_apply_operation`] reads them.
+async fn run_pr_apply(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    plan: PrReviewPlan,
+    options: AddressPrReviewOptions,
+    emit: ProgressSink,
+) -> Result<PrApplyResponse, String> {
+    if state.pr_applies.is_running(task_uuid) {
+        return Err(crate::pr_apply::ALREADY_RUNNING.to_string());
+    }
     // Record the dry-run decision first; it is what the helper lease is
     // acquired for, and the pre-flight runs under that lease so no analysis
     // can save a different plan between the checks and the final persist.
@@ -2170,7 +2231,244 @@ pub async fn address_pr_review(
     } else {
         PrHelperPurpose::Editing
     };
-    let (_lease, cancel_rx) = begin_pr_helper(&state, task_uuid, purpose).await?;
+    let (_lease, cancel_rx) = begin_pr_owner(state, task_uuid, purpose, true).await?;
+    // Registered before the remote is read, so a dialog reopened during that
+    // wait follows this Apply.
+    let run = state
+        .pr_applies
+        .begin(task_uuid, options.dry_run, &plan)?;
+    let mut sent = plan.clone();
+    sent.backfill_lifecycle_from_last_apply();
+    let owes_work = match apply_has_work(state, task_uuid, &sent, &options, Some(&cancel_rx)).await {
+        Ok(owes_work) => owes_work,
+        Err(error) => return Err(finish_failed_apply(run, *cancel_rx.borrow(), error)),
+    };
+    if !owes_work {
+        // A stop that arrived while the remote was read saves nothing.
+        if *cancel_rx.borrow() {
+            let why = "no approval was saved".to_string();
+            return Err(finish_failed_apply(run, true, why));
+        }
+        // A redundant request says nothing about the Apply before it. One whose
+        // last save failed still has that to write.
+        if !approvals_changed(state, task_uuid, &sent).await
+            && !state.storage.review_plan_save_owed(task_uuid)
+        {
+            run.withdraw(NOTHING_TO_APPLY.to_string());
+            return Err(NOTHING_TO_APPLY.to_string());
+        }
+    }
+
+    let record = run.record();
+    let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
+        record(&ev);
+        emit(ev);
+    });
+    let dry_run = options.dry_run;
+    let outcome = apply_under_lease(
+        state,
+        task_uuid,
+        plan,
+        options,
+        owes_work,
+        progress,
+        cancel_rx.clone(),
+    )
+    .await;
+    let cancelled = *cancel_rx.borrow();
+    match outcome {
+        Ok((result, save_error)) => {
+            let mut ended = apply_outcome(cancelled, Some(&result));
+            if save_error.is_some() && ended == crate::pr_apply::PrApplyOutcome::Completed {
+                ended = crate::pr_apply::PrApplyOutcome::Partial;
+            }
+            let error = apply_outcome_detail(ended, &result, save_error.as_deref());
+            run.finish(ended, error.clone(), Some(result.clone()), !dry_run);
+            Ok(PrApplyResponse {
+                result,
+                outcome: ended,
+                outcome_error: error,
+            })
+        }
+        Err(error) => Err(finish_failed_apply(run, cancelled, error)),
+    }
+}
+
+/// Records an Apply that failed without a result, and returns what its caller
+/// is told.
+fn finish_failed_apply(run: crate::pr_apply::PrApplyRun, cancelled: bool, error: String) -> String {
+    let ended = apply_outcome(cancelled, None);
+    run.finish(ended, Some(error.clone()), None, false);
+    match ended {
+        crate::pr_apply::PrApplyOutcome::Cancelled => format!("Apply was cancelled: {error}"),
+        _ => error,
+    }
+}
+
+/// How an Apply ended, from its result (`None` when it failed without one)
+/// and whether it was asked to stop.
+fn apply_outcome(
+    cancelled: bool,
+    result: Option<&PrReviewApplyResult>,
+) -> crate::pr_apply::PrApplyOutcome {
+    use crate::pr_apply::PrApplyOutcome;
+    match result {
+        _ if cancelled => PrApplyOutcome::Cancelled,
+        None => PrApplyOutcome::Failed,
+        Some(r)
+            if r.failed_ids.is_empty() && r.fix_errors.is_empty() && r.push_error.is_none() =>
+        {
+            PrApplyOutcome::Completed
+        }
+        Some(r) if r.fixed_ids.is_empty() && !r.pushed => PrApplyOutcome::Failed,
+        Some(_) => PrApplyOutcome::Partial,
+    }
+}
+
+/// What the dialog says about an Apply that returned a result but did not
+/// complete cleanly, or that completed with its requested Auto-push held.
+fn apply_outcome_detail(
+    outcome: crate::pr_apply::PrApplyOutcome,
+    result: &PrReviewApplyResult,
+    save_error: Option<&str>,
+) -> Option<String> {
+    use crate::pr_apply::PrApplyOutcome;
+    if outcome == PrApplyOutcome::Completed {
+        return result.push_held.clone();
+    }
+    const UNCONFIRMED: &str = "The push outcome could not be confirmed. Check the branch on the \
+                               remote before approving again.";
+    let mut parts = Vec::new();
+    if outcome == PrApplyOutcome::Cancelled {
+        let push = match &result.push_branch {
+            Some(branch) if result.pushed => format!("The branch {branch} was pushed."),
+            _ if result.push_unconfirmed => UNCONFIRMED.to_string(),
+            _ => "Nothing was pushed.".to_string(),
+        };
+        parts.push(format!(
+            "The Task was stopped or changed while its review fixes were being applied. \
+             Fixes made before that: {}. {push}",
+            result.fixed_ids.len()
+        ));
+    }
+    parts.extend(result.fix_errors.iter().chain(&result.push_error).cloned());
+    parts.extend(result.push_held.clone());
+    if outcome != PrApplyOutcome::Cancelled && result.push_unconfirmed {
+        parts.push(UNCONFIRMED.to_string());
+    }
+    parts.extend(save_error.map(str::to_string));
+    Some(parts.join("; "))
+}
+
+/// Whether the sent plan approves a fix the stored plan does not, or no longer
+/// approves one it does. Saving that is work even when no fix has any left.
+async fn approvals_changed(state: &crate::AppState, task_uuid: Uuid, sent: &PrReviewPlan) -> bool {
+    let approved = |i: &crate::domain::task::PrReviewItem| {
+        i.approved && matches!(i.decision, PrReviewDecision::Fix)
+    };
+    state
+        .task
+        .tasks
+        .read()
+        .await
+        .get(&task_uuid)
+        .and_then(|t| t.pr_review_plan.as_ref())
+        // Without a stored plan the preflight says why nothing can be applied.
+        .is_none_or(|stored| {
+            sent.items
+                .iter()
+                .zip(&stored.items)
+                .any(|(sent, held)| approved(sent) != approved(held))
+        })
+}
+
+/// Whether an approved fix of the sent plan has work left
+/// ([`crate::domain::task::PrReviewItem::needs_apply`]). Always true for a dry
+/// run, which the preflight and the Apply itself answer.
+///
+/// When the records show none, the pull request's branch is read before saying
+/// so: a force-push can drop a commit already seen there, and a change can be
+/// taken back, which "Make unconfirmed fixes again" makes anew. A read that
+/// cannot verify the pull request or its head is an error, never "nothing to do".
+async fn apply_has_work(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    plan: &PrReviewPlan,
+    options: &AddressPrReviewOptions,
+    stop: Stop<'_>,
+) -> Result<bool, String> {
+    let remake = options.remake_unproven;
+    let pending = |plan: &PrReviewPlan, push: bool| {
+        plan.items
+            .iter()
+            .any(|i| i.needs_apply(push, false, remake))
+    };
+    if options.dry_run || pending(plan, false) {
+        return Ok(true);
+    }
+    let committed = |i: &crate::domain::task::PrReviewItem| {
+        i.approved && matches!(i.decision, PrReviewDecision::Fix) && i.fix_commit.is_some()
+    };
+    if !(options.auto_push || remake) || !plan.items.iter().any(committed) {
+        return Ok(false);
+    }
+    let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
+    let task = state.task.tasks.read().await.get(&task_uuid).cloned();
+    let task = task.ok_or("Task not found")?;
+    let awaits_review = task.unapproved_human_review_delivery_refusal().is_some();
+    // Auto-push that is held would publish nothing, so it owes nothing.
+    if options.auto_push
+        && pending(plan, true)
+        && !auto_push_is_held(&working_dir, task.branch_name.as_deref(), plan, awaits_review, stop)
+            .await
+    {
+        return Ok(true);
+    }
+    let mut read = plan.clone();
+    if let Some(stored) = task.pr_review_plan.as_ref() {
+        read.keep_recovered_commits_of(stored);
+    }
+    let outcome = read_pull_request_fixes(&working_dir, &task, &mut read, None, stop).await;
+    let push = options.auto_push
+        && !auto_push_is_held(
+            &working_dir,
+            task.branch_name.as_deref(),
+            &read,
+            awaits_review,
+            stop,
+        )
+        .await;
+    if pending(&read, push) {
+        return Ok(true);
+    }
+    match outcome.refusal {
+        Some(why) => Err(format!(
+            "could not check whether a committed fix is still on the pull request, so nothing \
+             was run or saved: {why} Try again."
+        )),
+        None => Ok(false),
+    }
+}
+
+const NOTHING_TO_APPLY: &str = "Every approved fix is already recorded, made and committed, and \
+                                none is waiting to be pushed by this Apply, so nothing was run. Post \
+                                owed replies from the replies list, or publish an unpushed commit \
+                                with Publish to PR.";
+
+/// The Apply itself, under the lease [`run_pr_apply`] holds. `owes_work` is
+/// false when only the approvals are to be saved.
+///
+/// The second value says why a result could not be saved. The result is still
+/// returned, as its fixes may already be committed or pushed.
+async fn apply_under_lease(
+    state: &crate::AppState,
+    task_uuid: Uuid,
+    plan: PrReviewPlan,
+    options: AddressPrReviewOptions,
+    owes_work: bool,
+    progress: ProgressSink,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(PrReviewApplyResult, Option<String>), String> {
     let working_dir = resolve_task_workspace(&state.task.tasks, task_uuid).await?;
     let task = {
         let tasks = state.task.tasks.read().await;
@@ -2191,24 +2489,19 @@ pub async fn address_pr_review(
     )
     .await?;
 
-    let app_handle = app.clone();
-    let progress: ProgressSink = std::sync::Arc::new(move |ev: PrReviewProgress| {
-        if let Err(e) = app_handle.emit("pr-review-progress", &ev) {
-            eprintln!("[pr-review] failed to emit progress event: {}", e);
-        }
-    });
-
     // Plans written before the lifecycle fields existed (and plans where the
     // frontend hasn't backfilled yet) need fix_done / reply_posted derived from
     // the prior last_apply so the apply loop respects what's already on disk.
     let mut plan = plan;
     if let Some(stored) = task.pr_review_plan.as_ref() {
         stamp_human_edit_revision(stored, &mut plan);
+        plan.findings = stored.findings.clone();
     }
     plan.backfill_lifecycle_from_last_apply();
     // A dry run is the same flag that makes every provider call below
     // read-only and skips the commit, push and replies; anything else can edit.
     let dry_run = options.dry_run;
+    let stop = cancel_rx.clone();
     let (result, updated_plan) = address_pr_review_inner(
         task,
         working_dir,
@@ -2216,16 +2509,40 @@ pub async fn address_pr_review(
         options,
         progress,
         cancel_rx,
-        crate::review_fix_residue::Ledger::of(&state),
+        crate::review_fix_residue::Ledger::of(state),
     )
     .await?;
     // A dry run is a preview. Saving its plan would persist the approvals the
     // browser sent, which only a real Apply or Discuss may record.
+    let mut save_error = None;
     if !dry_run {
-        save_review_plan_on_task(&state.task.tasks, &state.storage, task_uuid, updated_plan)
-            .await?;
+        // With nothing done outside this process, memory keeps the previous plan
+        // when the file does, so asking again saves the approvals.
+        let approval_only = !owes_work && !result.pushed;
+        let unsaved = if approval_only {
+            UnsavedPlan::Discard
+        } else {
+            UnsavedPlan::Keep
+        };
+        let saved = write_review_state(
+            &state.task.tasks,
+            &state.storage,
+            task_uuid,
+            updated_plan,
+            None,
+            &[],
+            unsaved,
+            // A stop leaves the approvals as they were. Fixes and pushes
+            // already made are recorded all the same.
+            approval_only.then_some(&stop),
+        )
+        .await;
+        match saved {
+            Err(error) if approval_only => return Err(error),
+            saved => save_error = saved.err(),
+        }
     }
-    Ok(result)
+    Ok((result, save_error))
 }
 
 /// The head commit GitHub reports for `pr_url` now, once the pull request is
@@ -2315,6 +2632,9 @@ fn review_content(plan: &PrReviewPlan) -> PrReviewPlan {
     let mut content = plan.clone();
     content.last_apply = None;
     content.fixed_content.clear();
+    // A status read of the comments, not analysis: a later one can replace it
+    // without making a loaded copy another plan.
+    content.findings.clear();
     content.recovered_commits.clear();
     content.human_edit_revision = 0;
     for item in &mut content.items {
@@ -2650,17 +2970,39 @@ async fn check_plan_matches_worktree(
     let fingerprint = worktree_content_fingerprint(working_dir).await?;
     match plan.analyzed_worktree_fingerprint.as_deref() {
         None => Err(unknown()),
-        Some(analyzed) if analyzed != fingerprint => Err(
+        // An Apply that did not commit leaves its fixes' edits here. Those are
+        // the plan's own, so they do not make the analysis stale.
+        Some(analyzed)
+            if analyzed != fingerprint
+                && !holds_only_the_plans_edits(plan, working_dir).await =>
+        {
+            Err(
             "The checkout's content is not what this review plan was analyzed under: a file \
              it names can have been edited again, restaged, deleted or added since the \
              analysis read it, while its status letter looks unchanged. Re-analyze the PR \
              comments against the checkout as it is, then apply again. Nothing was changed \
              and no edit was discarded."
-                .to_string(),
-        ),
+                    .to_string(),
+            )
+        }
         Some(_) => Ok(()),
     }?;
     refuse_unless_checkout_on_branch(working_dir, branch).await
+}
+
+/// Whether the plan has fixes still waiting for their commit, and every
+/// uncommitted edit in the checkout is one of theirs
+/// ([`ensure_dirt_is_plan_owned`]).
+async fn holds_only_the_plans_edits(plan: &PrReviewPlan, working_dir: &str) -> bool {
+    let mut plan = plan.clone();
+    plan.backfill_lifecycle_from_last_apply();
+    if !plan.items.iter().any(owes_a_commit) {
+        return false;
+    }
+    let snapshot = crate::worktree::delivery::checkout_snapshot(working_dir).await;
+    ensure_dirt_is_plan_owned(&plan, working_dir, snapshot, &[])
+        .await
+        .is_ok()
 }
 
 /// [`refuse_unless_checkout_on_branch`] for a Task, refusing a Task with no
@@ -2723,6 +3065,11 @@ async fn worktree_state_facts(working_dir: &str, branch: &str) -> Result<Checkou
     })?;
     let fingerprint = worktree_content_fingerprint(working_dir).await?;
     Ok(CheckoutFacts { tip, fingerprint })
+}
+
+/// [`worktree_content_fingerprint`] of a checkout with nothing uncommitted.
+fn clean_checkout_fingerprint() -> String {
+    format!("{:x}", sha2::Sha256::digest(b""))
 }
 
 /// Fingerprint the checkout's uncommitted state as content, not as a listing.
@@ -3066,6 +3413,8 @@ pub async fn address_pr_review_inner(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
     ledger: crate::review_fix_residue::Ledger,
 ) -> Result<(PrReviewApplyResult, PrReviewPlan), String> {
+    let timings = crate::pr_apply::ApplyTimings::start();
+    let progress = timings.observe(progress);
     // The Task's provider lease, read from the same storage the ledger writes to.
     let provider_lease_path = crate::queue::task_provider_lease_path(&ledger.storage, task.id);
     let pr_url = pr_url_for_task(&task)?;
@@ -3106,6 +3455,8 @@ pub async fn address_pr_review_inner(
             failed_ids: Vec::new(),
             fix_errors: Vec::new(),
             push_error: None,
+            push_unconfirmed: false,
+            push_held: None,
             auto_reply: Some(false),
         };
         return Ok((result, plan));
@@ -3643,7 +3994,7 @@ pub async fn address_pr_review_inner(
                 current: Some(current),
                 total: Some(total),
                 comment_id: item.comment_id,
-                message: Some("reusing prior fix".to_string()),
+                message: Some(crate::pr_apply::REUSED_FIX.to_string()),
             });
         }
 
@@ -3673,6 +4024,8 @@ pub async fn address_pr_review_inner(
     let mut pushed = false;
     let mut push_branch_name: Option<String> = None;
     let mut push_error: Option<String> = None;
+    let mut push_unconfirmed = false;
+    let mut push_held: Option<String> = None;
 
     // Once a lifecycle transition has asked this flow to end, it begins no
     // new VCS or remote side effect: no commit, no push. Whatever fixes
@@ -3708,10 +4061,13 @@ pub async fn address_pr_review_inner(
         .filter(|(_, i)| owes_a_commit(i))
         .map(|(idx, _)| idx)
         .collect();
+    // Of `owed_a_push`, the ones not seen on the remote: what a message may call unpushed.
+    let mut unpushed = owed_a_push(&updated_plan);
+    unpushed.retain(|&idx| updated_plan.items[idx].fix_uncommitted);
     let unpushed_replies_note = unpushed_replies_note(
         owed_a_commit
             .iter()
-            .chain(owed_a_push(&updated_plan).iter())
+            .chain(unpushed.iter())
             .filter(|&&idx| updated_plan.items[idx].reply_posted)
             .count(),
     );
@@ -3747,13 +4103,13 @@ pub async fn address_pr_review_inner(
             message: Some(error.clone()),
         });
         push_error = Some(error);
-    } else if cancelled && !options.dry_run && anything_owed && uncommitted.is_empty() {
+    } else if cancelled && !options.dry_run && uncommitted.is_empty() && !unpushed.is_empty() {
         push_error = Some(format!(
             "the task was changed while this apply ran, so its review fixes, which are committed, \
              were not pushed; publish the commit with Publish to PR, or apply again with \
              Auto-push branch on.{unpushed_replies_note}"
         ));
-    } else if cancelled && !options.dry_run && anything_owed {
+    } else if cancelled && !options.dry_run && !uncommitted.is_empty() {
         push_error = Some(format!(
             "the task was changed while these fixes were being applied, so they were not \
              committed or pushed; {apply_again}.{unpushed_replies_note}"
@@ -3937,6 +4293,13 @@ pub async fn address_pr_review_inner(
                     )
                     .await
                     .ok();
+                    // This commit is the plan's own, so the analysis still holds
+                    // for the clean checkout it leaves.
+                    if parent.is_some() && parent == updated_plan.analyzed_worktree_oid {
+                        updated_plan.analyzed_worktree_oid = Some(commit.clone());
+                        updated_plan.analyzed_worktree_fingerprint =
+                            Some(clean_checkout_fingerprint());
+                    }
                     for &idx in uncommitted {
                         let item = &mut updated_plan.items[idx];
                         use crate::worktree::delivery::{effect_survives_in, Survival};
@@ -4057,7 +4420,13 @@ pub async fn address_pr_review_inner(
         // after a commit made here: a commit found again above, or one whose
         // record an earlier Apply failed to save, is known in memory alone.
         if committed_ok && (!uncommitted.is_empty() || options.auto_push) {
-            if let Err(e) = checkpoint_plan(&ledger, task.id, &updated_plan).await {
+            let mut record = updated_plan.clone();
+            // With no commit made here the request may only save approvals.
+            // Those are left to the final save, which a stop can still withdraw.
+            if uncommitted.is_empty() {
+                keep_stored_approvals(&ledger.tasks, task.id, &mut record).await;
+            }
+            if let Err(e) = checkpoint_plan(&ledger, task.id, &record).await {
                 committed_ok = false;
                 push_error = Some(format!(
                     "the review fixes are committed, but {e}, so nothing was pushed. Apply again to retry"
@@ -4108,6 +4477,13 @@ pub async fn address_pr_review_inner(
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
         }
+        if committed_ok && !to_push.is_empty() && options.auto_push && push_held_for_review {
+            push_held = Some(
+                "Auto-push pushed nothing: this task is in Human Review and its changes have not \
+                 been approved."
+                    .to_string(),
+            );
+        }
         let push_wanted =
             committed_ok && !to_push.is_empty() && options.auto_push && !push_held_for_review;
         // The push publishes the newest commit the plan owes a push, never the tip: a
@@ -4143,6 +4519,7 @@ pub async fn address_pr_review_inner(
                 message: Some(note.clone()),
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+            push_held = Some(note);
         }
         // A push publishes what it carries as the approved fixes, so each must be found in it.
         let proven = match (&pinned, &recovery) {
@@ -4165,8 +4542,42 @@ pub async fn address_pr_review_inner(
                 message: Some(note.clone()),
             });
             agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+            push_held = Some(note);
         }
-        if let (Some(pinned), Ok(published), Ok(())) = (pinned, recovery, proven) {
+        // A push publishes every commit the remote branch does not hold yet, so
+        // each of those must be one of the plan's fix commits.
+        let explained = match (&pinned, &recovery, &proven) {
+            (Some(Ok(commit)), Ok(_), Ok(())) => {
+                refuse_unexplained_commits(
+                    &working_dir,
+                    task.branch_name.as_deref(),
+                    &updated_plan,
+                    commit,
+                    Some(&cancel_rx),
+                )
+                .await
+            }
+            _ => Ok(()),
+        };
+        if let Err(why) = &explained {
+            let note = format!(
+                "Auto-push pushed nothing: {why}. Review the branch and publish it with Publish \
+                 to PR.{unpushed_replies_note}"
+            );
+            progress(PrReviewProgress {
+                task_id: task_id_str.clone(),
+                kind: "push_held_for_unexplained_commit".to_string(),
+                current: None,
+                total: None,
+                comment_id: None,
+                message: Some(note.clone()),
+            });
+            agent_summary.push_str(&format!("\n\n---\n\nNote: {note}\n"));
+            push_held = Some(note);
+        }
+        if let (Some(pinned), Ok(published), Ok(()), Ok(())) =
+            (pinned, recovery, proven, explained)
+        {
             progress(PrReviewProgress {
                 task_id: task_id_str.clone(),
                 kind: "push_started".to_string(),
@@ -4190,6 +4601,7 @@ pub async fn address_pr_review_inner(
                     Ok(())
                 }
             };
+            let pushed_commit = pinned.as_ref().ok().cloned();
             // The head may have moved while the fixes were being made. It is
             // read again here, so a push never lands on a review the plan did
             // not analyze.
@@ -4199,19 +4611,25 @@ pub async fn address_pr_review_inner(
                     format!(
                         "The fixes were made and kept in the checkout, but were not pushed: {e}"
                     )
-                }) {
+                })
+                .map_err(PushFailure::NotSent) {
                 Ok(()) => match pinned {
                     Ok(commit) => {
                         push_commit_gated(&working_dir, &branch, &commit, published.as_ref(), &stop_if_cancelled)
                             .await
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(PushFailure::NotSent(e)),
                 },
                 Err(e) => Err(e),
             };
             match gated_push {
                 Ok(b) => {
                     pushed = true;
+                    // The pull request's head is now the plan's own commit, on
+                    // top of the head the plan was analyzed at.
+                    if updated_plan.analyzed_head_oid.is_some() {
+                        updated_plan.analyzed_head_oid = pushed_commit;
+                    }
                     push_branch_name = Some(b.clone());
                     progress(PrReviewProgress {
                         task_id: task_id_str.clone(),
@@ -4222,7 +4640,9 @@ pub async fn address_pr_review_inner(
                         message: Some(b),
                     });
                 }
-                Err(e) => {
+                Err(failure) => {
+                    push_unconfirmed = matches!(failure, PushFailure::Unconfirmed(_));
+                    let e = failure.into_message();
                     push_error = Some(e.clone());
                     progress(PrReviewProgress {
                         task_id: task_id_str.clone(),
@@ -4261,6 +4681,8 @@ pub async fn address_pr_review_inner(
         }
     }
 
+    agent_summary.push_str(&timings.report());
+
     let skipped_ids: Vec<u64> = updated_plan
         .items
         .iter()
@@ -4281,6 +4703,8 @@ pub async fn address_pr_review_inner(
         failed_ids,
         fix_errors,
         push_error,
+        push_unconfirmed,
+        push_held,
         // Apply never publishes replies; see `PrReviewApplyResult::auto_reply`.
         auto_reply: Some(false),
     };
@@ -4303,6 +4727,21 @@ pub async fn address_pr_review_inner(
     }
 
     Ok((result, updated_plan))
+}
+
+/// Gives every item of `plan` that is unchanged from its stored item the approval
+/// that item has. A changed item is left unapproved: the stored approval was for
+/// what it said before, and a new one is recorded only by the final save.
+async fn keep_stored_approvals(tasks: &Tasks, task_id: Uuid, plan: &mut PrReviewPlan) {
+    let tasks = tasks.read().await;
+    if let Some(stored) = tasks.get(&task_id).and_then(|t| t.pr_review_plan.as_ref()) {
+        for (item, held) in plan.items.iter_mut().zip(&stored.items) {
+            let unchanged = item.comment_id == held.comment_id
+                && item.decision == held.decision
+                && item.effective_proposed_change() == held.effective_proposed_change();
+            item.approved = unchanged && held.approved;
+        }
+    }
 }
 
 /// Saves `plan` on the Task while an Apply is still running, so a stop does not
@@ -4654,13 +5093,20 @@ fn owed_a_push(plan: &PrReviewPlan) -> Vec<usize> {
 /// Whether Auto-push would refuse to publish the committed fixes `plan` owes, for a
 /// reason that applying again does not change. These are the refusals of Apply's own push:
 /// the Task awaits its Human Review decision (`awaits_review`), the fix commits are not on
-/// one line of history, the push would carry a recovered commit, or the change of a fix is
-/// not found in the commit ([`refuse_unproven_fixes`]).
+/// one line of history, the push would carry a recovered commit, the change of a fix is
+/// not found in the commit ([`refuse_unproven_fixes`]), or it would publish a commit no fix
+/// made ([`unexplained_commits`]). A remote that cannot be read holds nothing here.
 ///
 /// `plan` no longer holds the recovered commits that the linked pull request's head was
 /// just seen to have ([`PrReviewPlan::release_recovered_commits`]), so any it still holds
 /// is one [`check_recovered_ancestors`] refuses.
-async fn auto_push_is_held(working_dir: &str, plan: &PrReviewPlan, awaits_review: bool) -> bool {
+async fn auto_push_is_held(
+    working_dir: &str,
+    branch: Option<&str>,
+    plan: &PrReviewPlan,
+    awaits_review: bool,
+    stop: Stop<'_>,
+) -> bool {
     let mut owed = owed_a_push(plan);
     owed.retain(|&idx| plan.items[idx].fix_uncommitted);
     if owed.is_empty() {
@@ -4672,6 +5118,83 @@ async fn auto_push_is_held(working_dir: &str, plan: &PrReviewPlan, awaits_review
     let Ok(commit) = owed_push_commit(working_dir, plan, &owed).await else { return true };
     !matches!(carried_recovered_commits(working_dir, plan, &commit).await, Ok(c) if c.is_empty())
         || refuse_unproven_fixes(working_dir, plan, &owed, &commit).await.is_err()
+        || matches!(
+            unexplained_commits(working_dir, branch, plan, &commit, stop).await,
+            Ok(c) if !c.is_empty()
+        )
+}
+
+/// The commits a push of `commit` would publish that no fix of the plan made:
+/// those the push destination's `branch` does not hold, other than the plan's fix
+/// commits. Where the destination has no such branch, the pull request head the
+/// plan was analyzed at stands for what is published. A plan that records no such
+/// head never reaches an Apply ([`check_plan_matches_pr_head`]).
+///
+/// `Err` when the destination or the history could not be read.
+async fn unexplained_commits(
+    working_dir: &str,
+    branch: Option<&str>,
+    plan: &PrReviewPlan,
+    commit: &str,
+    stop: Stop<'_>,
+) -> Result<Vec<String>, String> {
+    let remote = read_push_branch(working_dir, branch, stop).await;
+    let published = match remote.tip() {
+        Some(tip) => tip.to_string(),
+        None if remote.is_absent() => match &plan.analyzed_head_oid {
+            Some(head) => head.clone(),
+            None => return Ok(Vec::new()),
+        },
+        None => return Err(remote.unavailable().unwrap_or("unknown error").to_string()),
+    };
+    let git_dir = git_read_dir(working_dir).await?;
+    let listed = crate::host_process::tokio_command(program("git"))
+        .args(["--no-replace-objects", "rev-list", commit, "--not", &published, "--"])
+        .env("GIT_GRAFT_FILE", crate::worktree::restack::NO_GRAFTS)
+        .current_dir(git_dir)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| format!("the commits to be pushed could not be listed: {e}"))?;
+    if !listed.status.success() {
+        return Err(format!(
+            "the commits to be pushed could not be listed: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .filter(|c| !plan.items.iter().any(|i| i.fix_commit.as_deref() == Some(*c)))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Refuses a push of `commit` that would publish [`unexplained_commits`].
+async fn refuse_unexplained_commits(
+    working_dir: &str,
+    branch: Option<&str>,
+    plan: &PrReviewPlan,
+    commit: &str,
+    stop: Stop<'_>,
+) -> Result<(), String> {
+    let found = unexplained_commits(working_dir, branch, plan, commit, stop)
+        .await
+        .map_err(|why| {
+            format!(
+                "which commits it would publish could not be checked: {}",
+                why.trim_end_matches('.')
+            )
+        })?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<&str> = found.iter().map(|c| short_oid(c)).collect();
+    Err(format!(
+        "it would also publish commits that no review fix of this plan made: {}",
+        named.join(", ")
+    ))
 }
 
 /// Refuses unless the change of every fix in `owed` is found in `commit`, the commit an
@@ -5503,7 +6026,14 @@ pub(in crate::commands) async fn reconcile_pr_review_fixes_inner(
         .await
         .get(&task_uuid)
         .is_some_and(|now| now.unapproved_human_review_delivery_refusal().is_some());
-    let auto_push_held = auto_push_is_held(&working_dir, &settled, awaits_review).await;
+    let auto_push_held = auto_push_is_held(
+        &working_dir,
+        task.branch_name.as_deref(),
+        &settled,
+        awaits_review,
+        None,
+    )
+    .await;
     // A plan whose last write failed is in memory alone, so it is written again even
     // when this read changes nothing: success here says the plan is on disk.
     let to_record = settled != stored || state.storage.review_plan_save_owed(task_uuid);
@@ -6424,11 +6954,48 @@ async fn save_review_state_releasing(
     tasks: &Tasks,
     storage: &Storage,
     task_id: Uuid,
-    mut plan: PrReviewPlan,
+    plan: PrReviewPlan,
     records: Option<Vec<PrReplyRecord>>,
     published: &[String],
 ) -> Result<(), String> {
+    write_review_state(
+        tasks,
+        storage,
+        task_id,
+        plan,
+        records,
+        published,
+        UnsavedPlan::Keep,
+        None,
+    )
+    .await
+}
+
+/// What memory holds after a write that left the file unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnsavedPlan {
+    /// The new plan: it may record work already done outside this process.
+    Keep,
+    /// The previous plan, so that asking again writes it.
+    Discard,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_review_state(
+    tasks: &Tasks,
+    storage: &Storage,
+    task_id: Uuid,
+    mut plan: PrReviewPlan,
+    records: Option<Vec<PrReplyRecord>>,
+    published: &[String],
+    unsaved: UnsavedPlan,
+    stop: Stop<'_>,
+) -> Result<(), String> {
     let mut tasks_w = tasks.write().await;
+    // Read under the lock: the wait for it is the last one before the write.
+    if crate::worktree::remote_read::is_stopped(stop) {
+        return Err("no approval was saved".to_string());
+    }
 
     let Some(task) = tasks_w.get(&task_id) else {
         // Explicit rather than a silent `Ok`: the caller is about to hand the
@@ -6460,9 +7027,15 @@ async fn save_review_state_releasing(
         })
         .collect();
 
-    let saved = storage
-        .save_project_tasks(project_id, &staged)
-        .map_err(|e| format!("Failed to save the PR review plan for task {task_id}: {e}"));
+    let saved = storage.save_project_tasks(project_id, &staged);
+    let on_disk = saved
+        .as_ref()
+        .map_or_else(crate::config::storage::board_write_published, |_| true);
+    let saved =
+        saved.map_err(|e| format!("Failed to save the PR review plan for task {task_id}: {e}"));
+    if !on_disk && unsaved == UnsavedPlan::Discard {
+        return saved;
+    }
     storage.note_review_plan_save(task_id, saved.is_err());
 
     // Committed to memory even when the write failed, which is the opposite of
@@ -8134,12 +8707,25 @@ async fn begin_pr_helper(
     task_id: Uuid,
     purpose: crate::queue::PrHelperPurpose,
 ) -> Result<(Option<PrHelperHold>, tokio::sync::watch::Receiver<bool>), String> {
+    begin_pr_owner(state, task_id, purpose, false).await
+}
+
+/// [`begin_pr_helper`], admitted as an Apply when `apply` is set.
+async fn begin_pr_owner(
+    state: &crate::AppState,
+    task_id: Uuid,
+    purpose: crate::queue::PrHelperPurpose,
+    apply: bool,
+) -> Result<(Option<PrHelperHold>, tokio::sync::watch::Receiver<bool>), String> {
     refuse_while_republish_pending(state, task_id).await?;
     match state.executor.get() {
         Some(executor) => {
-            let lease = executor
-                .try_begin_pr_helper(task_id, purpose)
-                .await
+            let admitted = if apply {
+                executor.try_begin_pr_apply(task_id, purpose).await
+            } else {
+                executor.try_begin_pr_helper(task_id, purpose).await
+            };
+            let lease = admitted
                 .map_err(|refusal| refusal.to_string())?;
             let cancel_rx = lease.cancel_receiver();
             Ok((Some(PrHelperHold::executor(lease)), cancel_rx))
@@ -8390,6 +8976,21 @@ async fn reserve_task_admitted_as(
         }
     }
     Ok(Some(reservation))
+}
+
+/// Ends the Task's active owner before a pull request state is written, except
+/// an Apply: only stopping or moving the Task cancels one. The caller holds the
+/// Task's lifecycle lease.
+async fn end_ownership_unless_applying(
+    state: &crate::AppState,
+    task_id: Uuid,
+) -> Result<(), String> {
+    let executor = state.executor.get();
+    if executor.is_some_and(|e| e.pr_apply_owns(task_id)) {
+        return Err(crate::queue::APPLY_OWNS_TASK.to_string());
+    }
+    let running = executor.map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
+    crate::lifecycle::end_active_ownership(running, task_id).await
 }
 
 /// [`reserve_task_for_pr_side_effect`] for the restack's own Resume and
@@ -12157,11 +12758,7 @@ async fn link_pr_to_task_reserved(
                 ) == PrObservationEffect::RecordsStateOnly
             });
     if !pinned && !held && ends_owner {
-        let running = state
-            .executor
-            .get()
-            .map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
-        crate::lifecycle::end_active_ownership(running, task_uuid)
+        end_ownership_unless_applying(state, task_uuid)
             .await
             .map_err(PrLinkFailure::NotRecorded)?;
     }
@@ -12787,11 +13384,7 @@ pub async fn refresh_task_pr_state(
                 ) == PrObservationEffect::RecordsStateOnly
             });
     if !pinned && !held && !holding {
-        let running = state
-            .executor
-            .get()
-            .map(|e| e.as_ref() as &dyn crate::lifecycle::ExecutionOwnership);
-        crate::lifecycle::end_active_ownership(running, task_uuid)
+        end_ownership_unless_applying(&state, task_uuid)
             .await
             .map_err(|e| format!("recording the pull request state failed: {e}"))?;
     }
@@ -13634,9 +14227,10 @@ async fn push_commit_gated(
     commit: &str,
     published: Option<&LinkedPrHead>,
     before_push: &(dyn Fn() -> Result<(), String> + Sync),
-) -> Result<String, String> {
-    let branch = checked_task_branch(branch)?;
-    ensure_jj_not_disabled(working_dir)?;
+) -> Result<String, PushFailure> {
+    use PushFailure::{NotSent, Rejected, Unconfirmed};
+    let branch = checked_task_branch(branch).map_err(NotSent)?;
+    ensure_jj_not_disabled(working_dir).map_err(NotSent)?;
     if is_jj_repo(working_dir).await {
         run_cmd(
             "jj",
@@ -13644,37 +14238,54 @@ async fn push_commit_gated(
             working_dir,
         )
         .await
-        .map_err(|e| format!("jj git export failed: {}", e))?;
+        .map_err(|e| NotSent(format!("jj git export failed: {}", e)))?;
     }
     let tip = git_branch_tip(working_dir, branch)
-        .await?
-        .ok_or_else(|| "the task branch does not exist, so nothing was pushed".to_string())?;
-    if !is_real_ancestor(working_dir, commit, &tip).await? {
-        return Err(
+        .await
+        .map_err(NotSent)?
+        .ok_or_else(|| NotSent("the task branch does not exist, so nothing was pushed".to_string()))?;
+    if !is_real_ancestor(working_dir, commit, &tip).await.map_err(NotSent)? {
+        return Err(NotSent(
             "the review fix commit is not on the task branch, so nothing was pushed".to_string(),
-        );
+        ));
     }
     let mut git_args: Vec<String> = Vec::new();
-    if let Some(git_dir) = jj_git_dir_arg(working_dir).await? {
+    if let Some(git_dir) = jj_git_dir_arg(working_dir).await.map_err(NotSent)? {
         git_args.push(git_dir);
     }
     let refspec = format!("{commit}:refs/heads/{branch}");
-    git_args.extend(["push", "-u"].map(String::from));
+    git_args.extend(["push", "-u", "--porcelain"].map(String::from));
     if let Some(head) = published {
-        require_real_ancestor(working_dir, &head.tip, commit).await?;
+        require_real_ancestor(working_dir, &head.tip, commit)
+            .await
+            .map_err(NotSent)?;
         git_args.push(format!("--force-with-lease=refs/heads/{branch}:{}", head.tip));
     }
     let destination = published.map_or("origin", |head| head.destination.as_str());
     git_args.extend(["--", destination, &refspec].map(String::from));
     #[cfg(test)]
     before_gate_hook::run(working_dir);
-    before_push()?;
-    let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
-    run_cmd("git", &git_args, working_dir)
+    before_push().map_err(NotSent)?;
+    let output = crate::host_process::tokio_command(program("git"))
+        .args(&git_args)
+        .current_dir(working_dir)
+        .output()
         .await
-        .map_err(|e| format!("git push failed: {}", redact_urls_in(&e)))?;
+        .map_err(|e| NotSent(format!("git push failed: Failed to run git: {e}")))?;
+    if !output.status.success() {
+        let porcelain = redact_urls_in(&String::from_utf8_lossy(&output.stdout));
+        let stderr = redact_urls_in(&String::from_utf8_lossy(&output.stderr));
+        let message = format!("git push failed: {}\n{}", porcelain.trim(), stderr.trim());
+        return Err(if push_was_rejected(&porcelain) {
+            Rejected(message)
+        } else {
+            Unconfirmed(message)
+        });
+    }
     // A push by object ID cannot record the upstream.
-    track_pushed_branch(working_dir, branch).await?;
+    track_pushed_branch(working_dir, branch)
+        .await
+        .map_err(Unconfirmed)?;
     Ok(branch.to_string())
 }
 
@@ -15771,6 +16382,8 @@ mod tests {
             failed_ids: Vec::new(),
             fix_errors: Vec::new(),
             push_error: None,
+            push_unconfirmed: false,
+            push_held: None,
             auto_reply,
         }
     }
@@ -16835,6 +17448,7 @@ mod tests {
                 prior.last_apply = Some(PrReviewApplyResult {
                     pushed: false,
                     push_error: Some("the push was rejected".to_string()),
+                    push_unconfirmed: false,
                     ..real_apply_at("2024-06-01T00:00:00Z", vec![42], Some(auto_reply))
                 });
 
@@ -18245,6 +18859,26 @@ mod review_plan_provenance {
         assert_eq!(ids, vec![Some(21), Some(22)]);
     }
 
+    /// An analysis with no comment left saves new findings onto the stored
+    /// plan. A copy loaded before it is still the same analysis.
+    #[test]
+    fn refreshed_findings_do_not_make_a_loaded_plan_stale() {
+        let sent = plan_analyzed_at(Some(ANALYZED));
+        let mut stored = sent.clone();
+        stored.findings = vec![crate::domain::task::PrReviewFinding {
+            comment_id: Some(1),
+            kind: crate::domain::task::PrCommentKind::Inline,
+            author: "reviewer".to_string(),
+            path: None,
+            line: None,
+            url: None,
+            severity: None,
+            resolved: true,
+            outdated: false,
+        }];
+        assert!(stored_plan_for_apply(Some(&stored), &sent).is_ok());
+    }
+
     #[test]
     fn apply_needs_a_stored_plan_and_a_sent_plan_that_is_the_stored_one() {
         let stored = plan_analyzed_at(Some(ANALYZED));
@@ -18575,8 +19209,29 @@ mod review_plan_provenance {
             failed_ids: Vec::new(),
             fix_errors: fix_errors.iter().map(|s| s.to_string()).collect(),
             push_error: None,
+            push_unconfirmed: false,
+            push_held: None,
             auto_reply: Some(false),
         }
+    }
+
+    /// The browser's copy cannot carry the Apply's unserialized push fields, so
+    /// their absence must not make it look stale.
+    #[test]
+    fn a_copy_without_the_unserialized_push_fields_is_accepted() {
+        let (_task, mut stored) = analyzed_plan_with_items();
+        let mut record = apply_record(&[]);
+        record.push_unconfirmed = true;
+        record.push_held = Some("held".to_string());
+        stored.last_apply = Some(record);
+
+        let sent: PrReviewPlan =
+            serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+
+        let returned = sent.last_apply.as_ref().expect("round-tripped");
+        assert!(!returned.push_unconfirmed && returned.push_held.is_none());
+        refuse_stale_delivery_records(&stored, &sent).expect("the copy is not stale");
+        refuse_stale_copy_for_discuss(&stored, &sent).expect("the copy is not stale");
     }
 
     /// A copy the browser backfilled on load from `last_apply` is the same plan
@@ -18597,6 +19252,8 @@ mod review_plan_provenance {
             failed_ids: Vec::new(),
             fix_errors: Vec::new(),
             push_error: None,
+            push_unconfirmed: false,
+            push_held: None,
             auto_reply: None,
         });
         legacy.items[0].fix_done = false;

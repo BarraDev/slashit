@@ -94,6 +94,8 @@ mod pr_status;
 mod pr_recovery;
 #[path = "product_acceptance/pr_comment_review.rs"]
 mod pr_comment_review;
+#[path = "product_acceptance/pr_apply_reopen.rs"]
+mod pr_apply_reopen;
 #[path = "product_acceptance/pr_comment_analyze.rs"]
 mod pr_comment_analyze;
 #[path = "product_acceptance/project_rail.rs"]
@@ -136,6 +138,8 @@ mod task_sort;
 mod done_window;
 #[path = "product_acceptance/task_deletion.rs"]
 mod task_deletion;
+#[path = "product_acceptance/reload_continuity.rs"]
+mod reload_continuity;
 
 /// How long the board gets to render the finished task.
 const RENDER_DEADLINE: Duration = Duration::from_secs(30);
