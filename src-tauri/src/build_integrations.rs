@@ -352,8 +352,11 @@ fn template_code(template: &str) -> String {
         if close == "%}" && code[tag..].trim_matches(|c: char| c == '-' || c.is_whitespace()) == "raw" {
             while let Some((_, after)) = rest.split_once("{%") {
                 rest = after;
-                if after.trim_start_matches(|c: char| c == '-' || c.is_whitespace()).starts_with("endraw") {
-                    rest = after.split_once("%}").map_or("", |(_, after)| after);
+                // Only the whole `endraw` tag closes the block.
+                let name = after.strip_prefix('-').unwrap_or(after).trim_start();
+                let end = name.strip_prefix("endraw").map(str::trim_start);
+                if let Some(following) = end.and_then(|end| end.strip_prefix('-').unwrap_or(end).strip_prefix("%}")) {
+                    rest = following;
                     break;
                 }
             }

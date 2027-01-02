@@ -322,6 +322,8 @@ fn only_template_code_makes_a_template_location_dependent() {
         "{{ '}}' ~ cwd }}",
         "{# '#}{{ cwd }}",
         "{% raw %}{#{% endraw %}{{ cwd }}",
+        "{% raw %}{#{%- endraw -%}{{ cwd }}",
+        "{% raw %}{#{%-endraw-%}{{ cwd }}",
     ];
     for template in dependent {
         assert!(is_location_template(template), "{template}");
@@ -335,6 +337,7 @@ fn only_template_code_makes_a_template_location_dependent() {
         "{{ \"config_root\" ~ `PWD is file` }}",
         "{{ 'a\\' cwd' }}",
         "{% raw %}{{ cwd }}{% endraw %}",
+        "{% if false %}{% raw %}{% endraw_extra %}{{ cwd }}{% endraw %}{% endif %}stable",
     ];
     for template in safe {
         assert!(!is_location_template(template), "{template}");
@@ -345,7 +348,7 @@ fn only_template_code_makes_a_template_location_dependent() {
 fn turning_on_copies_a_template_that_only_mentions_a_location_name() {
     let tmp = tempfile::tempdir().unwrap();
     let (top, project) = (tmp.path(), tmp.path().join("project"));
-    let version = "{{ 'stable' }}{# cwd #}{{ '' ~ '' }}{% if 'read_file' == 'exec' %}{% endif %}";
+    let version = "{{ 'stable' }}{# cwd #}{{ '' ~ '' }}{% if 'read_file' == 'exec' %}{% endif %}{% if false %}{% raw %}{% endraw_extra %}{{ cwd }}{% endraw %}{% endif %}";
     write(&top.join("mise.toml"), &format!("[tools]\nrust = \"{version}\"\n"));
     write(&project.join("mise.toml"), "[tools]\nnode = \"24\"\n");
 
