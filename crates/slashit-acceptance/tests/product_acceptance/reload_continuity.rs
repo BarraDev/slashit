@@ -200,9 +200,15 @@ async fn live_work_then_losses(driver: &WebDriver, work: &Work<'_>, executed: Ex
         bail!("the first loss was not answered with a reload: {}", events[0]);
     }
     let replacement = await_renderer(work, Some(&renderer)).await?;
-    await_attached(work, &session_id, Some(&attached))
-        .await
-        .context("the reload brought back no page that attached to the terminal")?;
+    if let Err(error) = await_attached(work, &session_id, Some(&attached)).await {
+        // A replacement that died cannot attach, however long the wait.
+        return Err(error.context(format!(
+            "the reload brought back no page that attached to the terminal; \
+             recorded losses: {:?}; web processes now: {:?}",
+            losses(work),
+            renderers(work),
+        )));
+    }
     // Past the reload's deadline: a frontend that was not reported ready would
     // have raised the notice by now.
     tokio::time::sleep(PAST_RELOAD_TIMEOUT.saturating_sub(lost_at.elapsed())).await;
