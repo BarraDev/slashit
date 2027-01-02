@@ -349,12 +349,13 @@ fn template_code(template: &str) -> String {
             }
         }
         rest = &rest[end..];
-        if close == "%}" && code[tag..].trim_matches(|c: char| c == '-' || c.is_whitespace()) == "raw" {
+        if close == "%}" && code[tag..].trim_matches(|c: char| c == '-' || c.is_ascii_whitespace()) == "raw" {
             while let Some((_, after)) = rest.split_once("{%") {
                 rest = after;
-                // Only the whole `endraw` tag closes the block.
-                let name = after.strip_prefix('-').unwrap_or(after).trim_start();
-                let end = name.strip_prefix("endraw").map(str::trim_start);
+                // Only the whole `endraw` tag closes the block. Tera takes only
+                // ASCII whitespace inside it.
+                let name = after.strip_prefix('-').unwrap_or(after).trim_ascii_start();
+                let end = name.strip_prefix("endraw").map(str::trim_ascii_start);
                 if let Some(following) = end.and_then(|end| end.strip_prefix('-').unwrap_or(end).strip_prefix("%}")) {
                     rest = following;
                     break;
