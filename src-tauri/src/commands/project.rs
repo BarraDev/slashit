@@ -691,7 +691,7 @@ pub async fn delete_project(
         id,
     )
     .await?;
-    delete_project_committed(
+    let deleted = delete_project_committed(
         &state.project.projects,
         &state.task.tasks,
         &state.storage,
@@ -699,7 +699,10 @@ pub async fn delete_project(
         Some(&state.task.deliveries),
         id,
     )
-    .await
+    .await;
+    let tasks = state.task.tasks.read().await;
+    state.pr_applies.retain(|task_id| tasks.contains_key(&task_id));
+    deleted
 }
 
 async fn lock_project_conversation_for_deletion(

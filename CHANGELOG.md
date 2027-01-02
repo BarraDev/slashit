@@ -8,6 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- The Apply summary in PR Comment Review shows how long the Apply and each fix
+  agent run took. An Apply that completes but holds the requested Auto-push now
+  says so. The summary does not yet record validation commands and their results
+  for the trees they ran on, and it cannot be exported.
+- Auto-push pushes nothing when it would also publish a commit that no review
+  fix of the plan made, and names those commits.
+- After an Apply commits or pushes its own fixes, or leaves only their edits
+  uncommitted, it can be applied again without analyzing the comments again.
+- PR Comment Review can be closed while Apply runs. Apply continues, and
+  reopening the review shows its progress or how it ended (completed, partly
+  completed, cancelled, failed or unknown). Other pull request operations on
+  that Task are refused until it ends; stopping the Task still cancels it. A
+  pull request seen as open or merged that would move or finish the Task takes
+  effect on a later check, after Apply ends. When
+  no approved fix needs to be made, committed or pushed, Apply only records
+  approvals given or removed, and is refused if there are none; that refusal
+  leaves the previous Apply's status in place. Apply is also refused when it has
+  to read the pull request to find out whether a committed fix is still there
+  (Auto-push or "Make unconfirmed fixes again") and cannot. The operation status
+  is not kept across a SlashIt restart.
 - On Linux, SlashIt now reports the loss of the window's WebKit renderer
   process with one event in `logs/renderer.jsonl` in SlashIt's data
   directory, and reloads the window once, behind a loading screen. If the

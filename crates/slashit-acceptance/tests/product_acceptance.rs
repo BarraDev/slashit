@@ -94,6 +94,8 @@ mod pr_status;
 mod pr_recovery;
 #[path = "product_acceptance/pr_comment_review.rs"]
 mod pr_comment_review;
+#[path = "product_acceptance/pr_apply_reopen.rs"]
+mod pr_apply_reopen;
 #[path = "product_acceptance/pr_comment_analyze.rs"]
 mod pr_comment_analyze;
 #[path = "product_acceptance/project_rail.rs"]

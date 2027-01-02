@@ -243,6 +243,55 @@ pub async fn address_pr_review(
     serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
 }
 
+/// Mirrors `pr_apply::PrApplyOutcome` on the backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrApplyOutcome {
+    Completed,
+    Partial,
+    Cancelled,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state", content = "error")]
+pub enum PrApplyItemState {
+    Running,
+    Succeeded,
+    Failed(String),
+}
+
+/// The backend's latest Apply of a task. `outcome` is `None` while it runs.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PrApplyOperation {
+    pub attempt_id: uuid::Uuid,
+    pub dry_run: bool,
+    /// The pull request and analysis of the plan it was started from.
+    pub pr_url: String,
+    pub generated_at: chrono::DateTime<chrono::Utc>,
+    pub current: Option<usize>,
+    pub total: Option<usize>,
+    /// Keyed by comment id, as a string: a JSON object key.
+    pub items: std::collections::BTreeMap<String, PrApplyItemState>,
+    pub outcome: Option<PrApplyOutcome>,
+    pub error: Option<String>,
+    pub result: Option<crate::models::task::PrReviewApplyResult>,
+    pub plan: Option<crate::models::task::PrReviewPlan>,
+}
+
+/// `watched` is the attempt being followed, so that it is still answered if it
+/// was withdrawn for having nothing to do.
+pub async fn get_pr_apply_operation(
+    task_id: String,
+    watched: Option<String>,
+) -> Result<Option<PrApplyOperation>, String> {
+    let args = serde_json::json!({ "taskId": task_id, "watched": watched });
+    let args = serde_wasm_bindgen::to_value(&args).unwrap();
+    let response = invoke("get_pr_apply_operation", args).await?;
+    serde_wasm_bindgen::from_value(response).map_err(|e| e.to_string())
+}
+
 pub async fn discuss_pr_review_questions(
     task_id: String,
     plan: crate::models::task::PrReviewPlan,

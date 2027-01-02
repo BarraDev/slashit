@@ -107,6 +107,8 @@ const READ_ONLY: &[&str] = &[
     "get_issue",
     "get_prs",
     "get_pr",
+    // Reads the in-memory record of the Task's latest Apply.
+    "get_pr_apply_operation",
     "check_acli_available",
     "check_github_availability",
     "list_jira_projects",

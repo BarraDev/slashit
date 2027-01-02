@@ -73,7 +73,7 @@ slashit-app/
 │   ├── slashit-cli/         # The `slashit` command-line client
 │   ├── slashit-durable-fs/  # Per-file durable atomic replacement used by Task, config and Conversation storage
 │   ├── slashit-ipc/         # CLI control-channel protocol and transports
-│   └── slashit-review-content/ # Which version of a PR review comment a fix was made from (shared by backend and frontend)
+│   └── slashit-review-content/ # Review-fix rules: comment version a fix was made from, pending Apply work (shared by backend and frontend)
 ├── docs/             # Architecture and process docs
 ├── scripts/          # Repository checks (agent docs)
 ├── src/              # Frontend (Leptos 0.8 CSR, compiled to WASM)

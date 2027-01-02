@@ -1997,6 +1997,27 @@ pub struct FixedContent {
 }
 
 impl PrReviewItem {
+    /// Whether Apply has something to do for this item. The rule is
+    /// [`slashit_review_content::needs_apply`], which the frontend uses too.
+    pub fn needs_apply(&self, auto_push: bool, dry_run: bool, remake: bool) -> bool {
+        slashit_review_content::needs_apply(
+            &slashit_review_content::FixRecord {
+                approved_fix: self.approved && matches!(self.decision, PrReviewDecision::Fix),
+                done: self.fix_done,
+                has_effect: self.fix_effect.is_some(),
+                has_commit: self.fix_commit.is_some(),
+                uncommitted: self.fix_uncommitted,
+                unproven_on_pr: self.fix_unproven_on_pr,
+                commit_off_branch: self.fix_commit_off_branch,
+                commit_recovered: self.fix_commit_recovered,
+                reply_posted: self.reply_posted,
+            },
+            auto_push,
+            dry_run,
+            remake,
+        )
+    }
+
     /// The one fix instruction every consumer uses: the Human's override when
     /// it has text, otherwise the analysis's original proposal.
     pub fn effective_proposed_change(&self) -> &str {
@@ -2471,7 +2492,7 @@ pub enum PrReviewDecision {
     Question,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrReviewApplyResult {
     pub applied_at: chrono::DateTime<chrono::Utc>,
@@ -2507,6 +2528,14 @@ pub struct PrReviewApplyResult {
     /// disk; this records why.
     #[serde(default)]
     pub push_error: Option<String>,
+    /// The push was started and did not say whether the branch was updated.
+    /// Read only by the Apply that made it, so it is not persisted.
+    #[serde(skip)]
+    pub push_unconfirmed: bool,
+    /// Why the requested Auto-push published nothing although nothing failed.
+    /// Read only by the Apply that made it; `agent_summary` keeps the reason.
+    #[serde(skip)]
+    pub push_held: Option<String>,
     /// Whether this apply published replies itself. Applies from this change on
     /// never do, so they record `Some(false)`; an older apply may have recorded
     /// `Some(true)`, and `None` marks a result persisted before this field
@@ -2523,6 +2552,44 @@ pub struct PrReviewApplyResult {
     /// evidence (`in_reply_to_id`) rather than a guess.
     #[serde(default)]
     pub auto_reply: Option<bool>,
+}
+
+/// Compares what is serialized. The stale-plan guard compares the stored record
+/// with the copy the browser sends back, which cannot carry a skipped field.
+impl PartialEq for PrReviewApplyResult {
+    fn eq(&self, other: &Self) -> bool {
+        // Destructured in full, so a new field has to be placed here.
+        let Self {
+            applied_at,
+            agent_summary,
+            fixed_ids,
+            skipped_ids,
+            pushed,
+            push_branch,
+            replies_posted,
+            reply_errors,
+            dry_run,
+            failed_ids,
+            fix_errors,
+            push_error,
+            push_unconfirmed: _,
+            push_held: _,
+            auto_reply,
+        } = self;
+        *applied_at == other.applied_at
+            && *agent_summary == other.agent_summary
+            && *fixed_ids == other.fixed_ids
+            && *skipped_ids == other.skipped_ids
+            && *pushed == other.pushed
+            && *push_branch == other.push_branch
+            && *replies_posted == other.replies_posted
+            && *reply_errors == other.reply_errors
+            && *dry_run == other.dry_run
+            && *failed_ids == other.failed_ids
+            && *fix_errors == other.fix_errors
+            && *push_error == other.push_error
+            && *auto_reply == other.auto_reply
+    }
 }
 
 /// The coding Worker that runs a Task. Claude Code is the default, and the
