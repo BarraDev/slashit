@@ -293,6 +293,7 @@ fn turning_on_refuses_to_copy_an_inherited_location_dependent_template() {
         "[tools]\nrust = \"{{ read_file(path='rust-version') | trim }}\"\n",
         "[tools]\nrust = [{ version = \"1.99\", components = [\"{{ config_root }}\"] }]\n",
         "[tools.rust]\nversion = \"{% if 'pin' is file %}1.99{% else %}stable{% endif %}\"\n",
+        "[tools]\nrust = \"{{ read_toml(path='versions.toml')['rust'] }}\"\n",
     ];
     for parent in cases {
         let tmp = tempfile::tempdir().unwrap();
@@ -305,8 +306,54 @@ fn turning_on_refuses_to_copy_an_inherited_location_dependent_template() {
         assert!(error.contains("location-dependent template"), "{error}");
         assert_eq!(std::fs::read_to_string(project.join("mise.toml")).unwrap(), child);
     }
-    assert!(!is_location_template("{{ arch() }}"));
-    assert!(!is_location_template("path:/opt/cwd"));
+}
+
+#[test]
+fn only_template_code_makes_a_template_location_dependent() {
+    let dependent = [
+        "{{ read_json(path='v.json')['v'] }}",
+        "{{ read_yaml(path='v.yaml')['v'] }}",
+        "{{ config_source }}",
+        "{{- cwd -}}",
+        "{{ env['PWD'] }}",
+        "{{ env?[ \"PWD\" ] }}",
+        "{{ get_env(name='PWD') }}",
+        "{{ 'a\\'b' ~ cwd }}",
+        "{{ '}}' ~ cwd }}",
+        "{# '#}{{ cwd }}",
+        "{% raw %}{#{% endraw %}{{ cwd }}",
+    ];
+    for template in dependent {
+        assert!(is_location_template(template), "{template}");
+    }
+    let safe = [
+        "{{ arch() }}",
+        "path:/opt/cwd",
+        "{{ 'stable' }}{# cwd #}",
+        "{# {{ read_file(path='v') }} #}{{ 'stable' }}",
+        "{{ 'cwd' }} exec",
+        "{{ \"config_root\" ~ `PWD is file` }}",
+        "{{ 'a\\' cwd' }}",
+        "{% raw %}{{ cwd }}{% endraw %}",
+    ];
+    for template in safe {
+        assert!(!is_location_template(template), "{template}");
+    }
+}
+
+#[test]
+fn turning_on_copies_a_template_that_only_mentions_a_location_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (top, project) = (tmp.path(), tmp.path().join("project"));
+    let version = "{{ 'stable' }}{# cwd #}{{ '' ~ '' }}{% if 'read_file' == 'exec' %}{% endif %}";
+    write(&top.join("mise.toml"), &format!("[tools]\nrust = \"{version}\"\n"));
+    write(&project.join("mise.toml"), "[tools]\nnode = \"24\"\n");
+
+    write_option(&project, top, true, "stable", &no_env).unwrap().expect("an override");
+    assert!(is_on(&project, top, &no_env));
+    let text = std::fs::read_to_string(project.join("mise.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&text).expect(&text);
+    assert_eq!(doc["tools"]["rust"]["version"].as_str(), Some(version), "{text}");
 }
 
 #[test]

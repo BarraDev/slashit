@@ -288,21 +288,86 @@ fn is_on(dir: &Path, top: &Path, env: Env) -> bool {
 }
 
 /// Names in a mise template whose result depends on the directory it is
-/// rendered for.
+/// rendered for, or on the file it is written in. Relative paths given to the
+/// file functions and filters resolve from there.
 const LOCATION_NAMES: &[&str] = &[
-    "config_root", "cwd", "PWD", "exec", "read_file", "hash_file", "file_size", "last_modified", "absolute",
-    "canonicalize", "task_source_files",
+    "config_root", "config_source", "cwd", "PWD", "__tera_context", "exec", "read_file", "read_toml", "read_json",
+    "read_yaml", "hash_file", "file_size", "last_modified", "absolute", "canonicalize", "task_source_files",
 ];
 /// mise's template tests that look a path up.
 const PATH_TESTS: &[&str] = &["dir", "file", "exists"];
 
-/// Whether `value` is a template that can render differently in another
-/// directory.
-fn is_location_template(value: &str) -> bool {
-    if !value.contains("{{") && !value.contains("{%") {
-        return false;
+/// The code mise evaluates in `template`: what its tags hold, without comments,
+/// raw blocks and string literals. A literal that names an environment variable
+/// is kept.
+fn template_code(template: &str) -> String {
+    let mut code = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start..];
+        let close = match rest.get(..2) {
+            Some("{{") => "}}",
+            Some("{%") => "%}",
+            Some("{#") => {
+                rest = rest[2..].split_once("#}").map_or("", |(_, after)| after);
+                continue;
+            }
+            _ => {
+                rest = &rest[1..];
+                continue;
+            }
+        };
+        let tag = code.len();
+        let mut end = rest.len();
+        let mut chars = rest.char_indices().skip(2);
+        while let Some((at, c)) = chars.next() {
+            if rest[at..].starts_with(close) {
+                end = at + close.len();
+                break;
+            }
+            if !matches!(c, '\'' | '"' | '`') {
+                code.push(c);
+                continue;
+            }
+            let mut literal = String::new();
+            while let Some((_, next)) = chars.next() {
+                match next {
+                    '\\' => literal.extend(chars.next().map(|(_, escaped)| escaped)),
+                    _ if next == c => break,
+                    _ => literal.push(next),
+                }
+            }
+            // `env['PWD']`, `env?['PWD']` and `get_env(name='PWD')`.
+            let before: String = code[tag..].split_whitespace().collect();
+            let names_variable = before.ends_with("env[")
+                || before.ends_with("env?[")
+                || before.contains("get_env(") && before.ends_with("name=");
+            code.push(' ');
+            if names_variable {
+                code.push_str(&literal);
+                code.push(' ');
+            }
+        }
+        rest = &rest[end..];
+        if close == "%}" && code[tag..].trim_matches(|c: char| c == '-' || c.is_whitespace()) == "raw" {
+            while let Some((_, after)) = rest.split_once("{%") {
+                rest = after;
+                if after.trim_start_matches(|c: char| c == '-' || c.is_whitespace()).starts_with("endraw") {
+                    rest = after.split_once("%}").map_or("", |(_, after)| after);
+                    break;
+                }
+            }
+        }
+        code.push(' ');
     }
-    let words: Vec<&str> = value.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
+    code
+}
+
+/// Whether `value` is a template that can render differently from another
+/// directory or file.
+fn is_location_template(value: &str) -> bool {
+    let code = template_code(value);
+    let words: Vec<&str> = code.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).collect();
     words.iter().any(|word| LOCATION_NAMES.contains(word))
         || words.windows(2).any(|pair| matches!(pair[0], "is" | "not") && PATH_TESTS.contains(&pair[1]))
 }
